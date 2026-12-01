@@ -220,6 +220,10 @@ struct world_option {
 	string_t directory;
 	string_t path;
 	int64_t last_access; // 0 until resolved
+	// LastPlayed in MILLISECONDS exactly as level.dat stores it (0 until
+	// resolved, and for an UNREADABLE / NESTED row): the Beta sort key,
+	// see sworld_beta_order. last_access above is the same value / 1000.
+	int64_t last_played_ms;
 	int64_t byte_size;	 // 0 until resolved
 	uint8_t state;		 // enum world_row_state
 	// LEVEL_GAME_MODE, resolved with the rest of the row's level.dat
@@ -282,6 +286,60 @@ static bool world_dir_is_directory(const char* parent, const char* name) {
 }
 
 static bool sworld_ensure_directory_tree(const char* path);
+
+/* THE BETA ORDER of the Select World list. Beta 1.7.3 GuiSelectWorld.loadSaves
+ * (GuiSelectWorld.java:38-41) sorts the save list it gets from
+ * SaveConverterMcRegion.java:25-41 (one entry per readable save, carrying its
+ * last-played time), using SaveFormatComparator.func_22160_a
+ * (SaveFormatComparator.java:39):
+ * i.e. LastPlayed DESCENDING (most recently played first, compared in
+ * milliseconds), ties by the FOLDER name ascending (String.compareTo:
+ * case-sensitive, so "Beta" sorts before "alpha"). Folder names are unique in
+ * one directory, so the order is total and qsort's instability cannot show.
+ * strcmp compares unsigned bytes = UTF-8 code point order, which is Java's
+ * UTF-16 order for every name below U+E000 (all ASCII names exactly).
+ * CavEX keeps UNREADABLE / NESTED rows (Beta drops them): they carry
+ * LastPlayed 0 and so sort to the bottom, by folder name. */
+static int sworld_beta_order(const void* pa, const void* pb) {
+	const struct world_option* a = (const struct world_option*)pa;
+	const struct world_option* b = (const struct world_option*)pb;
+	if(a->last_played_ms < b->last_played_ms)
+		return 1;
+	if(a->last_played_ms > b->last_played_ms)
+		return -1;
+	return strcmp(string_get_cstr(a->directory), string_get_cstr(b->directory));
+}
+
+/* Sort the rows into the Beta order. string_t moves bitwise safely (no
+ * self-pointer in M*LIB's SSO union), and nothing is pushed or freed.
+ * reseat: after the final sort the selection follows the same identity rule
+ * reset() uses -- the session's remembered world (every player selection
+ * change remembers it) by FOLDER, never by index; with none remembered, row 0
+ * (the most recently played world), as a fresh list opens. Its row stays in
+ * the list window, and the pointer rule's memory restarts as "not on screen
+ * last frame", so an A press on the frame the rows move never answers with
+ * the pointer for a row whose world changed under it. A modal captured its
+ * path and name at open, so a re-sort under it cannot re-aim it. */
+static void sworld_sort_rows(bool reseat) {
+	size_t n = worlds ? stack_size(worlds) : 0;
+	if(n < 2)
+		return;
+	qsort(worlds->data, n, sizeof(struct world_option), sworld_beta_order);
+	if(!reseat)
+		return;
+	const struct world_option* rows = (const struct world_option*)worlds->data;
+	const char* remembered = play_session_world_dir();
+	gui_selection = 0;
+	for(size_t i = 0; remembered && remembered[0] && i < n; i++) {
+		if(strcmp(string_get_cstr(rows[i].directory), remembered) == 0) {
+			gui_selection = i;
+			break;
+		}
+	}
+	slotlist_select(&world_slots, gui_selection, true);
+	sworld_reveal_selection();
+	sworld_rest = (struct osk_pointer_rest) {false, -1};
+}
 
 static void screen_sworld_reset(struct screen* s, int width, int height) {
 	/* Returning from the sound gate's Back also drops its pending reason. */
@@ -413,6 +471,7 @@ static void screen_sworld_reset(struct screen* s, int width, int height) {
 				// with it doubles as the unresolved-row label -- no "Missing name" flash.
 				string_init_set_str(opt.name, dir->d_name);
 				opt.last_access = 0;
+				opt.last_played_ms = 0;
 				opt.byte_size = 0;
 				opt.state = WORLD_ROW_PENDING;
 				// `opt` is an uninitialised stack local with per-field
@@ -444,6 +503,13 @@ static void screen_sworld_reset(struct screen* s, int width, int height) {
 		world_copy_journals_free(journals);
 		closedir(d);
 	}
+
+	/* WORLD-LIST ORDER (CI-WORLDLIST 2026-12-01): never the readdir order.
+	 * Every row is still unresolved here (LastPlayed 0), so Beta's comparator
+	 * reduces to its tie-break, the directory name: the same list on NTFS,
+	 * ext4 and the Wii's FAT (creation order) alike. The final Beta order
+	 * lands once every row has resolved (screen_sworld_resolve_step). */
+	sworld_sort_rows(false);
 
 	slotlist_set_count(&world_slots, screen_sworld_count());
 	/* IDENTITY RESTORE, after the enumeration is COMPLETE and before the
@@ -1310,9 +1376,9 @@ static size_t screen_sworld_resolve_step(size_t budget) {
 		e->needs_convert = import_convert_notice_needed(&la);
 		if(!level_archive_read(&la, LEVEL_DISK_SIZE, &e->byte_size, 0))
 			e->byte_size = 0;
-		if(!level_archive_read(&la, LEVEL_LAST_PLAYED, &e->last_access, 0))
-			e->last_access = 0;
-		e->last_access /= 1000;
+		if(!level_archive_read(&la, LEVEL_LAST_PLAYED, &e->last_played_ms, 0))
+			e->last_played_ms = 0;
+		e->last_access = e->last_played_ms / 1000;
 		level_archive_destroy(&la);
 		e->state = WORLD_ROW_OK;
 	}
@@ -1320,6 +1386,11 @@ static size_t screen_sworld_resolve_step(size_t budget) {
 		int32_t ms = time_diff_ms(t0, time_get());
 		if(ms > 0 && (uint32_t)ms > resolve_step_max_ms)
 			resolve_step_max_ms = (uint32_t)ms;
+		/* The LAST row just resolved: every LastPlayed is known, so the list
+		 * takes Beta's order now, ONCE (no push, no reallocation: the rows
+		 * only change places, after the last write-back above). */
+		if(resolve_cursor >= screen_sworld_count())
+			sworld_sort_rows(true);
 	}
 	return done;
 }
@@ -2490,6 +2561,10 @@ static void screen_sworld_update(struct screen* s, float dt) {
 			// "1" means the first world of today's EAGER list -- and that list omitted
 			// unreadable saves entirely. So skip UNREADABLE rows, and WAIT rather than
 			// latch while a leading row is still PENDING.
+			/* The FIRST row is only final once every row has resolved (the
+			 * Beta order sorts by LastPlayed after the last resolve). */
+			if(!screen_sworld_settled())
+				return; // undecided -- try again next frame
 			size_t i = 0;
 			while(i < screen_sworld_count()) {
 				const struct world_option* o

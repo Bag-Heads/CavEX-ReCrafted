@@ -28,8 +28,8 @@
   },
   {
    "path": ".github/workflows/ci.yml",
-   "sha256": "82807761a6a64433c33430123e4c26ec87bb1976203324edb67c24ead65c9ece",
-   "size": 5947
+   "sha256": "10cab1de08bc35f88c523a35677e6d4407ab4a92305c57547038e5017c238441",
+   "size": 6877
   },
   {
    "path": ".github/workflows/pack-helper.yml",
@@ -4468,8 +4468,8 @@
   },
   {
    "path": "source/game/gui/r20_paint.h",
-   "sha256": "5c8e3cd7467a6fce637d2e28b8398e8693df308aa980ab3aec6ccd07235117a2",
-   "size": 7348
+   "sha256": "da0c11a65262bea6cbdcfbab592105ebd9036c45dee2e2285bd3c1f3457d0d23",
+   "size": 7520
   },
   {
    "path": "source/game/gui/recipe_browser.c",
@@ -4628,8 +4628,8 @@
   },
   {
    "path": "source/game/gui/screen_select_world.c",
-   "sha256": "5478311d7a0868b51b3db84c7cebd2c6c6ee40ee2f0d74e2e6ae41fece194e77",
-   "size": 133473
+   "sha256": "d82d68167a0b53a92700c77669a7590f915d1f6ec2330dfd661a01579ae72fb2",
+   "size": 137337
   },
   {
    "path": "source/game/gui/screen_sign.c",
@@ -4678,8 +4678,8 @@
   },
   {
    "path": "source/game/gui/screen_world_editor.h",
-   "sha256": "131a4d8a33726dad6ca39ccfed705de6e282d257cfeed6e840b3d9668c19ec18",
-   "size": 7404
+   "sha256": "0ac7e2671a2be49c7a56cbcc8e6909548e45e3381a4ecebaa4578b5a53b0f237",
+   "size": 7511
   },
   {
    "path": "source/game/gui/sign_editor.h",
@@ -6003,13 +6003,13 @@
   },
   {
    "path": "source/network/region_archive.c",
-   "sha256": "c25da56bb03701c4f6003d486bdd465adee6a12099f77b5800b3cf3f5146f681",
-   "size": 433879
+   "sha256": "c99e47e60b40884a6144f8643244793159966c35ec71ad34e3cf764f9b33d9e8",
+   "size": 435081
   },
   {
    "path": "source/network/region_archive.h",
-   "sha256": "3d0527ff36338243cac69996deb8d75fe19a8f4c643ef0edb61426de118f60a3",
-   "size": 67201
+   "sha256": "348680295883be1259aa79d7a1357a74ece8558b179fd69e281ff8a66ec6fc86",
+   "size": 67437
   },
   {
    "path": "source/network/region_pool.c",
@@ -8928,8 +8928,8 @@
   },
   {
    "path": "tests/support/frontend_screen_rig.h",
-   "sha256": "25e7df195f1e025a30169605bc2979c66e29b797910f2f59d8208f9e3f6d39b2",
-   "size": 37170
+   "sha256": "88b8bb0e540a9a1c7cd9ec636b5f860ec5bcdbc842730252f5fe404d1cd0e25e",
+   "size": 38224
   },
   {
    "path": "tests/support/g9_frozen_flood.h",
@@ -9308,8 +9308,8 @@
   },
   {
    "path": "tests/test_a2_transfer_transaction.c",
-   "sha256": "af58e30409b5cff6646806ee2e9cd3b9ab34b6e2201f424e8560f3c451031509",
-   "size": 236177
+   "sha256": "b4341463114fd81b8a309d5d3562d2b850875d1eaac25f6f9e5a93e2102df4ce",
+   "size": 236516
   },
   {
    "path": "tests/test_a2e_entity_generation.c",
@@ -14528,8 +14528,8 @@
   },
   {
    "path": "tests/test_ui_lock_world_forms.c",
-   "sha256": "8c5a2db46aad681ec043c5e1a0617554daa6a9f6458f118dc227308a0e78544a",
-   "size": 59598
+   "sha256": "805c2ae5d7abd944a668cc2fff02a3aa74cead2980ae773a6146af7b8dc456a0",
+   "size": 64328
   },
   {
    "path": "tests/test_uifix_main.py",
@@ -15288,8 +15288,8 @@
   },
   {
    "path": "tools/check_header_hygiene.py",
-   "sha256": "21be755e699a46ead4c2b40a70bda9ee6f6cf0533040aeb4644d0d6f54651c0c",
-   "size": 28351
+   "sha256": "b282bf1b4cbee1fa90e15589504cf1d52651de8c6fcfd44323538e952365fe7d",
+   "size": 37751
   },
   {
    "path": "tools/check_sd0_dma_buffer.sh",

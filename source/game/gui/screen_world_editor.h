@@ -4,13 +4,13 @@
 /* UI card 04: the locked world-name editor look, shared by Rename
  * (screen_rename_world.c) and the Create name / seed editors
  * (screen_create_world.c). A static function in a header on purpose: the two
- * screens are linked into different test targets without each other, and
- * this keeps ONE definition of the look without a new translation unit.
- * Include after gui_util.h, frontend_presentation.h and widget_osk.h. */
-
+ * screens link into different test targets: ONE look, no new TU. Self-contained. */
+#include "../../graphics/gui_util.h" /* gutil_* kit */
+#include "../../platform/input_owner.h" /* struct input_player_frame */
+#include "frontend_presentation.h" /* fep_* */
 #include "menu_header.h" /* menu_frame_ox (kit) */
 #include "r20_paint.h" /* DESIGN-BUILD 11-22: the r21 world-name editor */
-
+#include "widget_osk.h" /* struct osk_frontend, osk_frontend_reveal */
 #include <stdio.h>
 #include <string.h>
 

@@ -3698,6 +3698,11 @@ static uint64_t rs_card_hash(const char* dir, uint64_t h) {
 	return h;
 }
 static uint64_t rs_card(void) {
+	/* A2-SNAPSHOT (FLAKES.md): the save helper may still be finishing a batch
+	 * that began BEFORE the terminal (fsync, journal record, header, retire).
+	 * Hash the card only once it is idle -- a deterministic wait, no sleep.
+	 * A write that starts after the terminal still shows in rs_region_ops. */
+	region_archive_test_io_wait_idle();
 	return rs_card_hash(split_path, UINT64_C(14695981039346656037));
 }
 static unsigned rs_region_ops;

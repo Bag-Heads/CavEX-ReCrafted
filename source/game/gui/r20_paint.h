@@ -11,12 +11,12 @@
  * Everything here draws with the kit's own primitives (gutil_light_card,
  * gutil_title_strip for every inset well, the menu material's ink, the
  * pack's Beta button rows), so the per-pack menu materials reach these
- * screens through the kit.
- *
- * Include after gui_util.h, platform/gfx.h and platform/texture.h. */
-
+ * screens through the kit. Self-contained (header hygiene gate). */
 #include <stdbool.h>
 #include <stdint.h>
+#include "../../graphics/gui_util.h" /* gutil_*, menu_material_get */
+#include "../../platform/gfx.h"      /* gfx_texture, gfx_bind_texture */
+#include "../../platform/texture.h"  /* texture_gui_widgets */
 
 /* The r20 inks (render_r20_fable.py). Dark words on a light face take the
  * kit's menu material ink (r20_text_ink), so a pack's own menu colours reach

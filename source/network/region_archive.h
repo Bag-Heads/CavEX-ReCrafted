@@ -1170,4 +1170,10 @@ uint32_t region_save_failure_sub(void);
  * unchanged" from "publishes flat because failing". */
 uint32_t region_save_skip_unchanged_count(void);
 
+#ifdef CAVEWII_REGION_ARCHIVE_TEST
+/* Block until the save helper is idle: nothing running, queued or runnable
+ * that could write the card (see region_archive.c). Test pool only. */
+void region_archive_test_io_wait_idle(void);
+#endif
+
 #endif

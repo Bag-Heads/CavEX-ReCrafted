@@ -520,11 +520,34 @@ static const char* fe_archive_creative_dir;
 static const char* fe_archive_legacy_dir;
 static const char* fe_archive_unreadable_dir;
 static char fe_la_plain, fe_la_creative, fe_la_legacy;
+/* CI-WORLDLIST 2026-12-01: a case may give named folders a LastPlayed (ms),
+ * the Select World sort key (Beta SaveFormatComparator). Matched on the WHOLE
+ * last path component, so "w1" never matches "w10". NULL table (the default)
+ * = no LastPlayed tag, every read false, exactly as before. The screen reads a
+ * row's tags right after its create, so the current row's value lives here. */
+struct fe_archive_played {
+	const char* dir;
+	int64_t ms;
+};
+static const struct fe_archive_played* fe_archive_played_rows;
+static size_t fe_archive_played_count;
+static bool fe_la_has_played;
+static int64_t fe_la_played_ms;
 bool level_archive_create(struct level_archive* la, string_t filename) {
 	const char* path = string_get_cstr(filename);
 	memset(la, 0, sizeof(*la));
+	fe_la_has_played = false;
 	if(fe_archive_unreadable_dir && strstr(path, fe_archive_unreadable_dir))
 		return false;
+	{
+		const char* leaf = strrchr(path, '/');
+		leaf = leaf ? leaf + 1 : path;
+		for(size_t k = 0; k < fe_archive_played_count; k++)
+			if(!strcmp(leaf, fe_archive_played_rows[k].dir)) {
+				fe_la_has_played = true;
+				fe_la_played_ms = fe_archive_played_rows[k].ms;
+			}
+	}
 	/* non-NULL: destroy asserts on it; the address names the row's kind */
 	la->data = fe_archive_creative_dir && strstr(path, fe_archive_creative_dir) ? (void*)&fe_la_creative
 		: fe_archive_legacy_dir && strstr(path, fe_archive_legacy_dir) ? (void*)&fe_la_legacy
@@ -552,9 +575,12 @@ bool level_archive_create_new(struct level_archive* la, string_t directory,
 bool level_archive_read(struct level_archive* la, struct level_archive_tag tag,
 						void* result, size_t length) {
 	(void)la;
-	(void)tag;
-	(void)result;
 	(void)length;
+	if(fe_la_has_played && result
+	   && !strcmp(tag.name, LEVEL_LAST_PLAYED.name)) {
+		memcpy(result, &fe_la_played_ms, sizeof fe_la_played_ms);
+		return true;
+	}
 	return false;
 }
 bool level_archive_write(struct level_archive* la, struct level_archive_tag tag,

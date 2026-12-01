@@ -48,11 +48,18 @@ jobs:
   # evidence, not a staged release or real-Wii hardware proof.
   wii-build:
     runs-on: ubuntu-latest
-    # devkitpro/devkitppc:latest resolved 2026-09-02; re-resolve with
-    # `docker manifest inspect devkitpro/devkitppc:latest` (or the registry HTTP
-    # API) and update both the tag and digest together when the toolchain needs
-    # to move.
-    container: devkitpro/devkitppc:latest@sha256:44cb1a920e1ec3ec7c06767493c3b85f8d643d6137cc4661f0201895ac6e4967
+    # CI-BSS (2026-12-01): pinned to the RELEASE toolchain, not :latest. The
+    # 20260503 image (sha256:44cb1a92) carries devkitPPC GCC 16.1.0; the local
+    # release build uses GCC 15.2.0 (devkitPPC r49.2, devkitppc-gcc 15.2.0-7,
+    # newlib 4.6.0.20260123-4). Same source (d81ec23 code, run 46709890409):
+    # GCC 16.1.0's LTO code is +66,668 B of .text (ltrans partitions; sidecar
+    # libogc objects and libgcc move by tens of bytes; .bss -296 B), which put
+    # __bss_end at 0x80b95cdc vs 0x80b85cac and over the release ceiling.
+    # 20260221 is the last image before the release toolchain was installed
+    # (2026-03-14); the step below FAILS if its gcc is not 15.2.0, so a wrong
+    # pin can never pass silently. Move this pin only together with the
+    # release toolchain.
+    container: devkitpro/devkitppc:20260221@sha256:db8e39c73546d461d5606dc7dfed462a7d5957498502562e3b46769d02496cc1
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -60,6 +67,11 @@ jobs:
         run: |
           test -f "$DEVKITPRO/libogc/include/gccore.h"
           command -v catnip
+          # The release toolchain's compiler, or stop (CI-BSS).
+          v="$("$DEVKITPRO/devkitPPC/bin/powerpc-eabi-gcc" -dumpversion)"
+          echo "powerpc-eabi-gcc $v"
+          dkp-pacman -Q 2>/dev/null | grep -Ei 'devkitppc|newlib|libfat' || true
+          test "$v" = 15.2.0 || { echo "::error::container gcc $v is not the release toolchain's 15.2.0 (CI-BSS)"; exit 1; }
       - name: Build pinned patched libogc sidecar
         run: bash tools/build_libogc_sidecar.sh --container /tmp/cavewii-libogc-sidecar
       - name: Build sidecar-linked Wii image

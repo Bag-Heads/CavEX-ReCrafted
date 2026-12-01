@@ -10753,3 +10753,31 @@ bool region_archive_migrate_bed_metadata(
 	return region_bed_migrate_directory(world_name, WORLD_DIM_OVERWORLD, stats)
 		&& region_bed_migrate_directory(world_name, WORLD_DIM_NETHER, stats);
 }
+
+#ifdef CAVEWII_REGION_ARCHIVE_TEST
+/* A2-SNAPSHOT (FLAKES.md, test_a2_transfer_transaction restore rows): block
+ * until the save helper has nothing left to do that could touch the card --
+ * no publication running or queued (s_io_current / s_io_count), no deferred
+ * op running (s_rio_running) and none runnable in the FIFO. A deferred op
+ * parked FAILED waits for the server to re-arm it and touches no file; ops
+ * queued behind a test hold do not start. Both count as idle, so this never
+ * waits on the caller itself. region_archive_io_busy() alone misses queued
+ * work and the gap between two ops. Pure wait: unlike the world barriers it
+ * reconciles nothing, so the server state the test checks is unchanged. Kept
+ * at the end of the file so no Wii line number moves. */
+void region_archive_test_io_wait_idle(void) {
+	if(!s_io_started)
+		return;
+	thread_mutex_lock(&s_io_lock);
+	for(;;) {
+		bool running_op = s_rio_running
+			&& __atomic_load_n(&s_rio_running->state, __ATOMIC_ACQUIRE)
+				!= RIO_OP_FAILED;
+		if(!s_io_count && !s_io_current && !running_op
+		   && !rio_runnable_locked())
+			break;
+		thread_cond_wait(&s_io_idle, &s_io_lock);
+	}
+	thread_mutex_unlock(&s_io_lock);
+}
+#endif

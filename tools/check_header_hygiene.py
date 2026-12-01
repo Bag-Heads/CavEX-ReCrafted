@@ -405,6 +405,111 @@ STRATA = {
     },
 }
 
+# 2026-12-01 HARVEST (red CI, maintainer "Fix now"): 74 grants for the 105
+# include lines added 2026-10-05..2026-11-26. Why the list went stale: this
+# gate runs only in tools/ci.sh AFTER the gated ctest, which exits first while
+# ctest is red, and it is not in ctest / integ-gate.sh, so no batch saw it.
+# Each line: the commit that added the edge and the including file(s). Every
+# edge was checked to use the header (a declared name of the header appears in
+# the includer, or the header gates CW_TEST_PROFILES); none is a new cycle.
+# Counted direction debt like the 2026-08-27 harvest -- not an endorsement.
+_HARVEST_2026_12_01 = {
+    "source/block/": {
+        "source/network/inventory_chest_shared.h",  # 27be48417 block_chest.c: direction debt, include used
+        "source/worldgen/java_random.h",  # f049fa3d8 blocks.h: direction debt, include used
+    },
+    "source/item/": {
+        "source/entity/block_ray.h",  # 160239fd8 item_bucket.c: direction debt, include used
+        "source/network/map_fill.h",  # 5209c3f3c item_map.c: direction debt, include used
+        "source/worldgen/beta_math.h",  # 160239fd8 item_bucket.c: direction debt, include used
+    },
+    frozenset(_WORLD_MEMBERS): {
+        "source/block/block_leaves.h",  # a3ef1a51c chunk_mesher.c: direction debt, include used
+        "source/cNBT/nbt_pool.h",  # 7b88c8c5f stack.c: direction debt, include used
+        "source/game/client_spawner.h",  # d5b8df9b8 world.c: direction debt, include used
+        "source/graphics/texture_atlas.h",  # 3ae40e9d9 chunk_mesher.c: direction debt, include used
+        "source/platform/displaylist_scene_hash.h",  # 43c4c0c17 chunk.c: diagnostic/telemetry leaf (watchdog.h class)
+        "source/platform/g9_capture.h",  # 44663be68 chunk_mesher.c world.c: diagnostic/telemetry leaf (watchdog.h class)
+        "source/platform/g9_probe.h",  # 0c70b025d 2f18d992b chunk_mesher.c world.c: diagnostic/telemetry leaf (watchdog.h class)
+        "source/platform/hw_telemetry.h",  # 550c107d4 7b88c8c5f chunk.c chunk_mesher.c stack.c world.c: diagnostic/telemetry leaf (watchdog.h class)
+    },
+    "source/entity/": {
+        "source/config.h",  # 6793453d5 entity_local_player.c: direction debt, include used
+        "source/game/achievements/game_event.h",  # 7c41fa34f entity_local_player.c: direction debt, include used
+        "source/game/client_spawner.h",  # d5b8df9b8 entity.c: direction debt, include used
+        "source/game/seasonal.h",  # b89ada5c7 entity_monster.c: direction debt, include used
+        "source/game/stats/stats_beta.h",  # 5a9351e3f entity_local_player.c: direction debt, include used
+        "source/graphics/render_boat_model.h",  # faaf7df0a entity_boat.c: direction debt, include used
+        "source/graphics/texture_atlas.h",  # 6793453d5 entity_arrow.c: direction debt, include used
+        "source/network/client_world_payload.h",  # 1aebd52fe cd24208bf entity.c entity_local_player.c: direction debt, include used
+        "source/network/server_local_guest.h",  # 1aebd52fe 7c41fa34f entity_arrow.c entity_monster.c: direction debt, include used
+        "source/network/vehicle_smoke_probe.h",  # 1aebd52fe entity_local_player.c: rig/test-profile seam (CW_TEST_PROFILES class)
+        "source/particle_diag.h",  # 54d5a6ccd entity.c: diagnostic/telemetry leaf (watchdog.h class)
+        "source/platform/hw_telemetry.h",  # 6793453d5 entity_local_player.c: diagnostic/telemetry leaf (watchdog.h class)
+        "source/platform/player_skin.h",  # d27cbd4e8 entity_remote_player.c: direction debt, include used
+        "source/platform/time.h",  # 61cc98871 entity_local_player.h: direction debt, include used
+    },
+    "source/network/": {
+        "source/block/bed_meta.h",  # 6fce2ebd1 region_archive.c server_local.c: direction debt, include used
+        "source/block/block_slipperiness.h",  # 1aebd52fe server_local.c: direction debt, include used
+        "source/block/piston_mobility.h",  # 22b5392ae client_interface.c: direction debt, include used
+        "source/block/redstone_piston.h",  # 22b5392ae client_interface.c: direction debt, include used
+        "source/chunk_mesher.h",  # 155d22624 client_interface.c: direction debt, include used
+        "source/entity/mob_motion.h",  # 5731de823 server_local.c: direction debt, include used
+        "source/game/achievements/game_event.h",  # 160239fd8 22be5015b e1ee4a0ec inventory_achievements.c server_local.c server_local_guest.c server_remote_protocol.c: direction debt, include used
+        "source/game/client_session.h",  # 1aebd52fe vehicle_smoke_probe.c: direction debt, include used
+        "source/game/client_spawner.h",  # d5b8df9b8 client_interface.c: direction debt, include used
+        "source/game/gui/loading_tips.h",  # 6900161ab client_interface.c: direction debt, include used
+        "source/game/gui/portal_notice.h",  # 19d3afaae server_local_guest.c: direction debt, include used
+        "source/game/new_player_journey.h",  # be10bc0a7 server_local.c: rig/test-profile seam (CW_TEST_PROFILES class)
+        "source/game/split_guest_respawn_script.h",  # 3ae11ce7e server_local.c: rig/test-profile seam (CW_TEST_PROFILES class)
+        "source/game/split_nether_death_script.h",  # 3d0a8258e server_local.c: rig/test-profile seam (CW_TEST_PROFILES class)
+        "source/game/split_recovery_script.h",  # 082383a8c server_local.c: rig/test-profile seam (CW_TEST_PROFILES class)
+        "source/game/test_profiles.h",  # 08f9ccfc7 d65d2da94 server_local.c server_local_guest.h server_transfer.c vehicle_smoke_probe.h: rig/test-profile seam (CW_TEST_PROFILES class)
+        "source/graphics/render_lightning.h",  # 9a251929f client_interface.c server_remote_protocol.c: direction debt, include used
+        "source/item/items/item_bucket.h",  # 160239fd8 server_local.c: direction debt, include used
+        "source/platform/g9_capture.h",  # 44663be68 server_local.c server_world.c: diagnostic/telemetry leaf (watchdog.h class)
+        "source/platform/g9_probe.h",  # 0c70b025d client_interface.c server_world.c: diagnostic/telemetry leaf (watchdog.h class)
+        "source/platform/g9_worst_tick.h",  # 1418224d2 client_interface.c region_archive.c server_local.c server_world.c: diagnostic/telemetry leaf (watchdog.h class)
+        "source/platform/hw_tel_diag.h",  # 49993f7e2 client_admission.h: diagnostic/telemetry leaf (watchdog.h class)
+        "source/platform/map_overbudget.h",  # 9137684ff map_fill.c server_local.c: diagnostic/telemetry leaf (watchdog.h class)
+        "source/platform/service_observer.h",  # c2b4db9a7 client_interface.c region_archive.c server_local.c server_world.c: diagnostic/telemetry leaf (watchdog.h class)
+        "source/worldgen/beta_math.h",  # 1aebd52fe server_local.c: direction debt, include used
+    },
+    "source/graphics/": {
+        "source/block/bed_meta.h",  # 6fce2ebd1 render_block.c: direction debt, include used
+        "source/block/block_leaves.h",  # a3ef1a51c f83f58d80 render_item.c render_piston_moving.c: direction debt, include used
+    },
+    "source/platform/": {
+        "source/cNBT/buffer.h",  # b47a21281 hw_telemetry.c: direction debt, include used
+        "source/network/client_world_payload.h",  # aa95a8680 texture.c: direction debt, include used
+        "source/network/save_path.h",  # 0dd513ef4 watchdog.c: direction debt, include used
+        "source/particle_diag.h",  # 54d5a6ccd hw_telemetry.h: diagnostic/telemetry leaf (watchdog.h class)
+    },
+    "source/game/": {
+        "source/block/bed_meta.h",  # 6fce2ebd1 camera.c: direction debt, include used
+        "source/block/block_leaves.h",  # 677d0bd9d client_display_tick.c: direction debt, include used
+        "source/cNBT/nbt.h",  # b0b6bf983 soak_world_identity.h: direction debt, include used
+        "source/entity/actor_ident.h",  # cbc541f05 game_event.h: direction debt, include used
+        "source/entity/entity_local_player.h",  # 409a46ae0 autopilot.c camera.c: direction debt, include used
+        "source/entity/entity_minecart.h",  # f725c78ec screen_ingame.c: direction debt, include used
+        "source/entity/entity_monster.h",  # d5b8df9b8 client_spawner.c: direction debt, include used
+        "source/entity/entity_painting.h",  # 22b5392ae attack_assist.c: direction debt, include used
+        "source/entity/entity_primed_tnt.h",  # d5b8df9b8 client_spawner.c: direction debt, include used
+        "source/entity/los.h",  # d23ff1d28 vehicle_smoke_script.c: direction debt, include used
+        "source/network/save_reload_probe.h",  # d025d399b save_reload_script.c: rig/test-profile seam (CW_TEST_PROFILES class)
+        "source/network/split_offer_piston_probe.h",  # f939bd288 split_offer_piston_script.h: rig/test-profile seam (CW_TEST_PROFILES class)
+        "source/network/vehicle_smoke_probe.h",  # 1aebd52fe client_session.c vehicle_smoke_script.h: rig/test-profile seam (CW_TEST_PROFILES class)
+        "source/network/world_copy.h",  # b1de7153b dd7b6e8f7 screen_convert_backup.c screen_create_world.c screen_select_world.c: direction debt, include used
+        "source/worldgen/populate.h",  # 3da0eec4c backdrop_bake.c: direction debt, include used
+    },
+    "source/worldgen/": {
+        "source/lighting.h",  # 06715d221 cave.c worldgen.c worldgen_hell.c: direction debt, include used
+    },
+}
+for _k, _v in _HARVEST_2026_12_01.items():
+    STRATA[_k] = STRATA[_k] | _v
+
 
 def find_headers():
     out = []

@@ -36,6 +36,13 @@
  *      P2-3 (maintainer ruling): no Details card and no Random seed key --
  *      a blank seed is Beta's random seed; the seed editor is the default
  *      keyboard profile, whose Random key has no rect.
+ *   O  (CI-WORLDLIST 2026-12-01) the list ORDER is Beta's, never the
+ *      directory-listing order: GuiSelectWorld.loadSaves sorts with
+ *      SaveFormatComparator (LastPlayed descending, ties by folder name,
+ *      case-sensitive). Folders are made in an order that is neither the
+ *      sorted one nor NTFS's case-insensitive one; until every row has
+ *      resolved the list is in folder-name order; the selected world keeps
+ *      its identity through the final sort.
  *   K  (r2, P2-2 + P2-4) the REAL Rename screen under the IR pointer,
  *      checklist 1-4 (typed keys, blank space, loss frame ends on Back, no
  *      commit on the reacquire frame); its commit key reads "Rename", every
@@ -237,6 +244,93 @@ static bool wf_labels_are(const char* const* want, int n, const char** got,
 		if(strcmp(want[k], got[k]))
 			return false;
 	return true;
+}
+
+/* ---- O: the Beta order --------------------------------------------------- */
+/* Beta 1.7.3 GuiSelectWorld.java:41 sorts the save list with
+ * SaveFormatComparator.java:39: LastPlayed descending, then the
+ * folder name by String.compareTo (case-sensitive: 'B' 66 < 'a' 97). */
+static const char* const wf_order_made[] = {
+	/* creation order: what the Wii's FAT lists today */
+	"w_mid", "apple", "w_new", "a_tie", "w_old", "Banana", "B_tie"};
+#define WF_ORDER_N (sizeof wf_order_made / sizeof wf_order_made[0])
+static const struct fe_archive_played wf_order_played[] = {
+	{"w_mid", 2000}, {"w_new", 5000}, {"a_tie", 2000}, {"w_old", 1000},
+	{"B_tie", 2000}}; /* apple, Banana: no LastPlayed tag = 0 */
+static void wf_order_clean(void) {
+	for(size_t k = 0; k < WF_ORDER_N; k++) {
+		char path[128];
+		snprintf(path, sizeof(path), WF_SAVES "/%s", wf_order_made[k]);
+		wf_rmdir(path);
+	}
+}
+static void wf_order_expect(const char* const* want, const char* what) {
+	assert(screen_sworld_test_row_count() == WF_ORDER_N);
+	for(size_t k = 0; k < WF_ORDER_N; k++) {
+		const char* dir = NULL;
+		assert(screen_sworld_test_row(k, NULL, &dir, NULL, NULL, NULL) >= 0);
+		if(strcmp(dir, want[k])) {
+			fprintf(stderr, "[order] %s: row %zu is \"%s\", Beta wants \"%s\"\n",
+					what, k, dir, want[k]);
+			assert(!"the world list is not in Beta's order");
+		}
+	}
+}
+static void case_beta_order(const struct wf_roles* r) {
+	static const char* const by_name[WF_ORDER_N] = {
+		"B_tie", "Banana", "a_tie", "apple", "w_mid", "w_new", "w_old"};
+	static const char* const beta[WF_ORDER_N] = {
+		"w_new", "B_tie", "a_tie", "w_mid", "w_old", "Banana", "apple"};
+	wf_pointer_off();
+	wf_saves_make(0);
+	wf_order_clean();
+	for(size_t k = 0; k < WF_ORDER_N; k++) {
+		char path[128];
+		snprintf(path, sizeof(path), WF_SAVES "/%s", wf_order_made[k]);
+		assert(wf_mkdir(path) == 0);
+	}
+	fe_archive_played_rows = wf_order_played;
+	fe_archive_played_count = sizeof wf_order_played / sizeof wf_order_played[0];
+
+	/* the session remembers w_old: reset seats the selection on it by folder */
+	play_session_enter_fresh();
+	assert(play_session_remember_world("w_old"));
+	screen_set(&screen_select_world);
+	assert(screen_sworld_test_pending() == WF_ORDER_N);
+	wf_order_expect(by_name, "unresolved (folder-name tie-break)");
+	assert(screen_sworld_test_gui_selection() == 6);
+	/* one row short of the end: still the folder-name order */
+	assert(screen_sworld_test_resolve_step(WF_ORDER_N - 1) == WF_ORDER_N - 1);
+	wf_order_expect(by_name, "one row unresolved");
+	assert(screen_sworld_test_resolve_step(8) == 1 && screen_sworld_test_pending() == 0);
+	wf_order_expect(beta, "resolved (LastPlayed desc, then folder)");
+	const char* dir = NULL;
+	(void)screen_sworld_test_row(screen_sworld_test_gui_selection(), NULL, &dir,
+								 NULL, NULL, NULL);
+	assert(screen_sworld_test_gui_selection() == 4 && !strcmp(dir, "w_old")
+		   && "the selected world lost its identity in the final sort");
+	/* D-pad UP from w_old (row 4) lands on the row DRAWN above it: w_mid */
+	wf_idle_frame();
+	wf_tap(r->up);
+	(void)screen_sworld_test_row(screen_sworld_test_gui_selection(), NULL, &dir,
+								 NULL, NULL, NULL);
+	assert(!strcmp(dir, "w_mid") && "UP after the sort did not move to the row above");
+	/* reopened with nothing remembered: the same order again (deterministic),
+	 * and the highlight on row 0, the most recently played world -- never
+	 * the row the folder-name order happened to put first (B_tie) */
+	play_session_enter_fresh();
+	screen_set(&screen_select_world);
+	assert(screen_sworld_test_gui_selection() == 0);
+	while(screen_sworld_test_resolve_step(8)) {}
+	wf_order_expect(beta, "reopened");
+	(void)screen_sworld_test_row(screen_sworld_test_gui_selection(), NULL, &dir,
+								 NULL, NULL, NULL);
+	assert(screen_sworld_test_gui_selection() == 0 && !strcmp(dir, "w_new")
+		   && "a fresh list does not open on the most recently played world");
+
+	fe_archive_played_rows = NULL;
+	fe_archive_played_count = 0;
+	wf_order_clean();
 }
 
 /* ---- E: the empty list --------------------------------------------------- */
@@ -1393,6 +1487,7 @@ static void run_family(enum fe_family fam) {
 	fe_attach(fam);
 	struct wf_roles r = wf_roles_for(fam);
 	case_empty(&r);
+	case_beta_order(&r);
 	case_long_list(&r);
 	case_r20_picture(&r);
 	case_play_worlds(&r);
@@ -1419,6 +1514,12 @@ int main(int argc, char** argv) {
 	for(size_t k = 0; k < 32; k++) {
 		char path[192];
 		snprintf(path, sizeof(path), WF_RUN_DIR "/" WF_SAVES "/world%02zu", k);
+		wf_rmdir(path);
+	}
+	/* case O's folders, left behind when an earlier run aborted mid-case */
+	for(size_t k = 0; k < WF_ORDER_N; k++) {
+		char path[192];
+		snprintf(path, sizeof(path), WF_RUN_DIR "/" WF_SAVES "/%s", wf_order_made[k]);
 		wf_rmdir(path);
 	}
 	wf_rmdir(WF_RUN_DIR "/" WF_SAVES);
