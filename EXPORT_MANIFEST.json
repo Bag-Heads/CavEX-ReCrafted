@@ -48,8 +48,8 @@
   },
   {
    "path": "CHANGES.md",
-   "sha256": "0991f6c9714b5fcf24add87c75d64ac4a5a951f71715557f49065595f2017433",
-   "size": 9804
+   "sha256": "6b1a76aa1768cfe4989c3c413b891b85cbec52ba773f5c9cb256bccbfd25638a",
+   "size": 9882
   },
   {
    "path": "CMakeLists.txt",
@@ -178,8 +178,8 @@
   },
   {
    "path": "README.md",
-   "sha256": "fcaeb8ba509d72b1c69f833d20efb5790932f1552bb0abfd8136c40fb20a5984",
-   "size": 11809
+   "sha256": "429a3d56ac74ecacf5c823ebd7873753f12d5ec92bcc0ffc8f1f9586927e42f4",
+   "size": 15360
   },
   {
    "path": "VERSION",
@@ -1562,14 +1562,19 @@
    "size": 1670
   },
   {
+   "path": "docs/beta_sounds_help.md",
+   "sha256": "a4f8c027582395afa587b55d4c105cb9a79d5a5d006d076e10dbcf27961561b5",
+   "size": 7518
+  },
+  {
    "path": "docs/controls_sheet.md",
-   "sha256": "f4b56a042c4779ce1ffff38b33251ab8083f816f07ccf65916072634e54e1397",
-   "size": 44922
+   "sha256": "0edeccbfd47bf5025e1d55c69ab4d684cd4b155c9cf1e5e023d51fc405e3ed68",
+   "size": 45690
   },
   {
    "path": "docs/release-install.md",
-   "sha256": "68d56ae26ece13ee3936dbbadb527949ce23dc8799558bfb7cc51c6286d82980",
-   "size": 13978
+   "sha256": "dd64326900fe9b0dabf48a2e0aca72370f07fb2ad4c184f8fdcb920452e44754",
+   "size": 14105
   },
   {
    "path": "docs/screenshots/crafting.png",
@@ -1665,6 +1670,11 @@
    "path": "docs/site/style.css",
    "sha256": "699a1fd05337988fd4118fed3aae1fe6e27443b29ad9d6371dd91081398dce2f",
    "size": 11311
+  },
+  {
+   "path": "docs/whats-new-0.1.2.md",
+   "sha256": "616ccabf2ea58e8da958d9ee976770db23393e5e95faa3a9d2b089527fb0d748",
+   "size": 10673
   },
   {
    "path": "icon.png",

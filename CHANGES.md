@@ -11,7 +11,7 @@ Changes since 0.1.1.
 - **Custom player skins.** They only change how you look on your own screen.
 - **Split-screen Nether is on by default.** Two players can travel through a portal together.
 - **New menus and screens** for the title, world list, crafting, chests, packs, connecting and errors.
-- **Change texture packs in split-screen**, from your own pane.
+- **Player 1 can change texture packs in split-screen** without leaving the world (Game menu > Options... > Game options > Texture packs...).
 - **Settings for each player:** look speed, invert look, attack assist and button hints.
 - **Holiday looks** for Halloween, Christmas, Holy Week and Easter. They come on by date and only change how things look.
 - **New Earth & Ash art**, and more Isabella art for Easter and Holy Week.

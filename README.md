@@ -4,7 +4,7 @@ A blocky survival and building game for the Nintendo Wii. It plays like Beta 1.7
 
 [![Title screen on a real Wii](docs/screenshots/title.png)](docs/screenshots/title.png)
 
-**[Download](../../releases/latest)** · **[Install](#install-wii)** · **[Controls](#controls-playing)** · **[Texture packs](#texture-packs)** · **[What changed](CHANGES.md)** · **[Known issues](KNOWN_ISSUES.md)**
+**[Download](../../releases/latest)** · **[Install](#install-wii)** · **[Update](#updating-from-an-older-version)** · **[New in 0.1.2](docs/whats-new-0.1.2.md)** · **[Controls](#controls-playing)** · **[Texture packs](#texture-packs)** · **[What changed](CHANGES.md)** · **[Known issues](KNOWN_ISSUES.md)**
 
 Latest release: **0.1.2** (2026-12-01).
 
@@ -19,15 +19,15 @@ A game engine made for the Wii, built on CavEX (xtreme8000) and fCavEX. The goal
 - **Plays like Beta 1.7.3.** Redstone machines (torches, wire, repeaters, pistons), fluids, mob spawning, recipes and world generation follow Beta, checked by golden and oracle tests.
 - **Two-player split-screen** on one Wii, including Nether travel together (far land is off while split, by design).
 - **Far land.** Distant terrain is drawn beyond the normal view distance (optional LOD setting).
-- **Statistics screen like Beta** (Game menu > Statistics), with each player's own numbers in split-screen.
-- **Custom player skins** (your own screen only).
-- **Holiday looks** that switch on by date (decoration only; the world's rules never change).
+- **Statistics screen like Beta** (Game menu > Statistics), with each player's own numbers in split-screen. [How it works](docs/whats-new-0.1.2.md#statistics-screen)
+- **Custom player skins** (your own screen only). [How to add one](docs/whats-new-0.1.2.md#custom-player-skins)
+- **Holiday looks** that switch on by date (decoration only; the world's rules never change). [Dates and details](docs/whats-new-0.1.2.md#holiday-looks)
 - **Your own Beta 1.7.3 textures and sounds**, imported on the Wii, no PC needed.
 - **Beta 1.7.3 servers** in offline mode.
 - **Runs from an SD card or a USB stick.**
 - **Saving and reloading worlds**, with a new-world tutorial.
 
-What changed in each release is in [`CHANGES.md`](CHANGES.md).
+How the new 0.1.2 features work, with the exact buttons: [`docs/whats-new-0.1.2.md`](docs/whats-new-0.1.2.md). What changed in each release is in [`CHANGES.md`](CHANGES.md).
 
 ## Screenshots
 All pictures are from a real Wii. They show the game with the player's own Beta 1.7.3 textures imported. Those textures are **not included**; the game comes with the Earth & Ash pack.
@@ -52,18 +52,35 @@ You need a Wii with the Homebrew Channel and a FAT32 SD card or USB stick. Full 
 
 If `config.json` is lost or broken the game falls back to `config_wii.json`.
 
-### Upgrading from 0.1.1 or 0.1.0
-- On the first launch of 0.1.2 the game copies your 0.1.1 (and 0.1.0) saves, settings and texture packs into `apps/cavex-recrafted/` and leaves the originals untouched.
-- The first start after an upgrade takes a few minutes while it copies. It shows a note when it is done; receipts are in `.migration-v1/` inside the new folder.
-- If the power goes out during the copy, your old files are untouched; start the game again and it finishes.
-- Anything it cannot identify is left where it is for you to copy by hand.
-- **Check your settings and open a copied world before you delete anything.**
-- Upstream CavEX (`apps/cavex`) is never touched and can sit side by side.
-
-Details: [storage and migration](docs/release-install.md#upgrading-from-011-or-010).
-
 ### Beta sounds
 Sounds are not inside the Beta jar. See [Where are my Beta sounds?](docs/release-install.md#where-are-my-beta-sounds).
+
+## Updating from an older version
+Follow these steps in order and nothing of yours is lost. The game never changes or deletes your old files; only you do, at the very end.
+
+1. **Back up first.** Put the SD card or USB stick in your PC and copy the whole `apps` folder to your PC. If the card root also has loose `saves`, `stats` or `texturepacks` folders or a `config.json` from an old install, copy those too.
+2. **Download and check the new zip.** Get it from [Releases](../../releases/latest), unzip it on your PC and run `sha256sum -c SHA256SUMS` in the unzipped folder. Every line must say OK.
+3. **Copy the new `apps` folder onto the same card or stick** that holds your old install, so you get `apps/cavex-recrafted/boot.dol`. Do not delete anything first.
+   - If `apps/cavex-recrafted/` is already there, let your PC **merge** the folders and replace files with the same name. Never delete the old folder and never pick an option that replaces the whole folder (on a Mac, hold Option while dragging and choose **Merge**).
+   - The zip only brings the game's own files: `boot.dol`, `meta.xml`, `icon.png`, `config_wii.json`, `assets/`, `templates/`, `texturepacks/README.txt` and `texturepacks/isabella-ii/`. It has no `config.json`, no `saves/`, no `stats/`, no `skins/` and no pack of yours, so your settings, worlds, statistics, achievements, skins and imported packs stay as they are.
+4. **Start the game from that card or stick** in the Homebrew Channel (pick **CavEX: ReCrafted**). Started from SD it uses the SD card; started from USB it uses the USB stick.
+5. **Coming from 0.1.1 or 0.1.0: let the first start finish.** The game looks in the old places (`apps/CavEX/`, `apps/CaveWii_v2/` and the card root) and copies your settings, worlds, statistics with achievements, and texture and sound packs into `apps/cavex-recrafted/`. It checks every copied file against the original.
+   - The screen says **Updating ReCrafted** and shows what it is copying and "Item N of M". This takes a few minutes.
+   - It is best to leave the Wii on. If the power does go out, your old files are untouched; start the game again and the copy starts over and finishes.
+   - If the card is too full, what did not fit waits and is copied on a later start, once there is room.
+6. **Read the note at the end.**
+   - "Your verified ReCrafted data was copied. Original folders were kept." means everything it recognised came over.
+   - A note about conflicts means something with the same name was already in the new folder. The copy in the new folder was kept and the old one was left alone. A world found in two places shows up a second time as "<name> (other copy)".
+   - "A pack chosen on the other storage device was not moved." means your old texture or sound pack is on the other device (SD versus USB). Choose it or import it again from **Texture Packs**.
+   - A **Worlds not moved** card on the title screen names the folder where those worlds still are. Copy them by hand if you want them.
+   - Files the game could not identify (a loose jar, a pack from somewhere else) are never copied. Copy them by hand. The receipts are text files in `apps/cavex-recrafted/.migration-v1/`.
+7. **Check before you delete anything.** Open **Options** and look at your settings. Open **Play game**, load each world you care about, look around, then **Save and quit**. In a world, press Home and open **Achievements** and **Statistics**.
+8. **Beta textures and sounds.** A pack you had chosen is copied and stays chosen. If your Beta sounds are missing, or to get the holiday looks on your Beta pack, import your Beta files once more: **Texture Packs** > **Import Beta 1.7.3**. Importing again keeps the Beta sounds you already have.
+9. **Only now, remove the old install.** When everything is there and your backup from step 1 is safe, delete the old `apps/CavEX/` folder yourself so the Homebrew Channel stops showing two entries. Do this **only if that folder was your ReCrafted install**. If it is a separate upstream CavEX install, keep it.
+
+**Later updates (0.1.2 to a newer version)** use steps 1 to 4 only: back up, check the zip, merge the new `apps/cavex-recrafted/` over the old one, start the game. Files of yours that sit inside `assets/` or `texturepacks/isabella-ii/` are replaced by the new ones, so keep your own packs in their own folder under `texturepacks/`.
+
+More detail: [storage and migration](docs/release-install.md#upgrading-from-011-or-010).
 
 ## Controls (playing)
 Full sheet: [`docs/controls_sheet.md`](docs/controls_sheet.md) section 1. Menus and the chat keyboard are in sections 2 and 3 of that sheet.
@@ -92,11 +109,10 @@ In game, your coordinates and FPS show on screen. Turn them off with `ui.show_co
 ## Real Beta servers
 Joins Beta 1.7.3 servers (protocol 14) in **offline mode** (`online-mode=false`). Mojang/Minecraft.net online-mode authentication is **not** supported. Tested against a pinned vanilla Beta 1.7.3 server.
 
-## Storage and updates
-- Install in `apps/cavex-recrafted/` on the SD card or USB stick. All Wii game data stays inside that folder.
-- Verified 0.1.0/0.1.1 data is copied on first launch; originals and upstream CavEX are kept. See [storage and migration](docs/release-install.md#upgrading-from-011-or-010).
-- After checking the migrated settings and saving/reloading your worlds, back up the originals and delete the old ReCrafted `apps/CavEX/` folder yourself to remove its duplicate Homebrew Channel entry. If that folder is a separate upstream CavEX install, keep it.
-- A texture or sound pack you had chosen stays chosen and is copied too. Import your Beta files again only if it was not the chosen pack, or if it was on the other storage device (the game then shows "A pack chosen on the other storage device was not moved.").
+## Storage
+- The game lives in `apps/cavex-recrafted/` on the SD card or USB stick. Everything it saves stays inside that folder: `config.json`, `saves/`, `stats/`, `skins/` and `texturepacks/`.
+- Upstream CavEX in its own folder is never touched.
+- Updating: see [Updating from an older version](#updating-from-an-older-version).
 
 ## Texture packs
 - Default: **Earth & Ash**, original art, CC0 1.0.

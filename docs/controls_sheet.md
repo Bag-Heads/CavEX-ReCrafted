@@ -103,6 +103,18 @@ remember where the discard lives.
 | Swap Inventory / Crafting (inventory and workbench; chests and furnaces have no page swap) | **tap Nunchuk C** | **tap ZL** | **brief C-stick left or right, then let it centre** |
 | Close / Back / Cancel | **Button 1** | **X** | **Y** |
 | Pause menu | **Home** | **Home** | **Start** |
+| Statistics screen: change tab (General / Blocks / Items) | **Minus / Plus** | **full L / full R** | **L / R** |
+| Statistics screen: turn pages; on Blocks and Items, pick a column | **D-pad Up / Down**; **D-pad Left / Right** | same | same |
+| Statistics screen: sort by the picked column (Blocks and Items) | **A** | **A** | **A** |
+
+**Home (Start on the GameCube pad) closes an open menu** -- inventory, chest,
+furnace, crafting, sign -- like Esc in Beta. **Press it again for the Game
+menu.**
+
+**The Statistics screen** opens from the Game menu: **Statistics**, to the
+right of **Achievements**. In split-screen each player opens it in their own
+pane. The Close button (**Done**) or **B** goes back to the Game menu; Home /
+Start goes straight back to the world.
 
 Those two list rows are the only menu navigation the game has to TELL you
 about, so the two list screens say it themselves: a one-line hint sits in the

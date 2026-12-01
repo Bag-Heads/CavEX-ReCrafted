@@ -12,8 +12,8 @@ listed in the release notes for each version.
 - A Wii Remote with Nunchuk. A Classic Controller and a GameCube controller
   also work.
 - The release zip: `CavEX-ReCrafted-<version>-Wii.zip`.
-  A zip whose name ends in `-UNCERTIFIED` has no real-Wii proof behind it.
-  Treat it as a test build.
+  A zip whose name ends in `-UNCERTIFIED` did not pass every one of our
+  release checks; it still boots and plays on a real Wii.
 
 ## 1. Check the download
 Unzip somewhere on your PC first. Then run this inside the unzipped folder:
@@ -118,10 +118,11 @@ the fallback.
 - **Classic Controller** and **GameCube controller**: full schemes. Every
   button is listed in the [controls sheet](controls_sheet.md).
 - If a controller disconnects (batteries, out of range, Nunchuk unplugged),
-  the game pauses and waits. When it comes back, let go of every control,
-  then press a button to resume. A button held across the reconnect does not
-  resume the game. In two-player split-screen, a new controller takes over a
-  player whose controller is gone.
+  its player gets a reconnect screen (in single player the game pauses; in
+  split-screen the other player keeps playing). When the controller is back,
+  let go of every control, then choose **Resume**. A button held across the
+  reconnect does not resume the game. In two-player split-screen, a new
+  controller takes over a player whose controller is gone.
 - Every screen shows one button-hint row at the bottom. Classic L/R/ZL/ZR
   keycaps are lettered in the pack's font; PC builds show keyboard and mouse
   key caps. A new controller shows a notice card; a lost one shows a
@@ -153,15 +154,15 @@ No Minecraft files ship in this zip. If you own Beta 1.7.3 you can build a
    wait for the result screen. A good result says **Beta 1.7.3 imported** and
    **Textures found: yes | N sounds imported** with N above 0 (after a re-import with only the jar, N can be 0 and the
    screen says **Your existing Beta sounds were kept.** instead). If it asks, pick
-   "Beta 1.7.3" in the list and press **Apply Pack**.
+   "Beta 1.7.3" in the list and press **A** (**Use pack**).
 3. Check it: start a world and listen. Beta's sounds and the C418 music sound
    different from the built-in ones.
    Importing again with only the jar keeps the sounds, music and records your Beta 1.7.3 pack already has.
    Re-importing keeps your old pack as `texturepacks/Beta-1.7.3-old-N`; delete it by hand to free space.
-4. To go back to the built-in sounds: **Texture Packs**, press the top-right
-   button until it says **Sounds**, pick **Built-in sounds**, press
-   **Apply Pack**. Your Beta textures stay. This list is not available inside
-   a world.
+4. To go back to the built-in sounds: **Texture Packs**, switch to the
+   **Sounds** tab, move to **Built-in sounds** and press **A** (**Use
+   pack**). It switches right away. Your Beta textures stay. Sounds cannot be
+   changed inside a world.
 
 Longer step-by-step help: [Where are my Beta
 sounds?](beta_sounds_help.md).
@@ -220,7 +221,7 @@ only the jar, there are no sounds to recover.
 **If you hear the old sounds:** the result screen said "Sounds aren't
 inside the jar". The importer did not find a `resources`
 folder with files in it inside `beta/.minecraft/`. Check where you put it. Or
-you did not press **Apply Pack** for the Sounds list (step 4 shows the screen).
+you did not choose the pack in the Sounds list (step 4 shows how).
 
 **If the result says some sounds were skipped:** the text reads "N sounds were
 skipped: the Wii ran out of memory". Your jar and your files are fine. Import
