@@ -2457,6 +2457,11 @@ static void check_async_publication_leaves_the_server_thread(
 	uint32_t rj0[24], rj1[24], rj2[24];
 	region_archive_io_async_enable(true);
 	region_archive_test_fsync_delay(50);
+	/* The census counts an fsync on entry, before the 50 ms stall: without the
+	 * gate a helper scheduled before the read below has already counted one
+	 * (GitHub ubuntu-26.04, ctest -j4, 2026-12-01). The gate holds only OTHER
+	 * threads, so a synchronous batch_end is still counted here. */
+	region_archive_test_fsync_gate(true);
 	region_archive_journal_stats(rj0);
 	region_archive_batch_begin(&ra);
 	for(int k = 0; k < 4; k++) {
@@ -2469,6 +2474,7 @@ static void check_async_publication_leaves_the_server_thread(
 		   && "region_archive_batch_end must not have paid a single fsync: "
 			  "the payload barrier, the journal fsync and the sector fsync "
 			  "all belong to the helper thread now");
+	region_archive_test_fsync_gate(false);
 	region_archive_test_publish_wait(&ra);
 	region_archive_journal_stats(rj2);
 	/* Three publication fsyncs, plus the one region_journal_open pays the

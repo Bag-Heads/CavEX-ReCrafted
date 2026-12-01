@@ -846,6 +846,9 @@ void region_archive_test_fail_next(enum region_archive_test_fail_stage stage);
  * read the fsync census at a known instant and prove the publication left the
  * calling thread. */
 void region_archive_test_fsync_delay(uint32_t ms);
+/* While armed, every fsync on a thread other than the arming one waits,
+ * uncounted, until the arming thread disarms (false). */
+void region_archive_test_fsync_gate(bool armed);
 /* Fail the nth covering fsync call once (1-based; zero disarms). */
 void region_archive_test_fsync_fail_after(uint32_t n);
 /* Block until this handle has no asynchronous publication in flight. Since

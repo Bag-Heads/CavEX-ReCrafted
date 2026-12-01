@@ -4,6 +4,7 @@ from contextlib import redirect_stderr
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -228,8 +229,17 @@ def test_usb_selectors(fixtures, tool_dir, powershell):
                    "-WiiHost", "127.0.0.1", "-Argv0", "usb:/apps/cavex-recrafted/boot.dol"]
             if collector:
                 # Stub only telemetry, so the production wrapper still selects and fetches reports.
-                stub = out / "no-telemetry.cmd"
-                stub.write_text("@exit /b 0\n")
+                # The stub must be a native program for the host: on Linux a .cmd file is
+                # not executable, so pwsh hands it to the desktop opener (UseShellExecute,
+                # xdg-open) instead of running it: it fails at once without xdg-open and
+                # hung the GitHub ubuntu-26.04 runner into the 40 s timeout (2026-12-01).
+                if os.name == "nt":
+                    stub = out / "no-telemetry.cmd"
+                    stub.write_text("@exit /b 0\n")
+                else:
+                    stub = out / "no-telemetry"
+                    stub.write_text("#!/bin/sh\nexit 0\n")
+                    stub.chmod(0o755)
                 cmd += ["-StagePort", str(port), "-StageReportConnectTimeoutSeconds", "1", "-OutRoot", str(out),
                         "-RunId", "usbread-fake", "-ExpectedBuild", "usbread-fake", "-Python", str(stub)]
                 reports = out / "stage_mailbox"

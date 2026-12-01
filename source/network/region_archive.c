@@ -2769,6 +2769,27 @@ static bool region_test_fsync_fail(void) {
 void region_archive_test_fsync_delay(uint32_t ms) {
 	__atomic_store_n(&s_test_fsync_delay_ms, ms, __ATOMIC_RELAXED);
 }
+/* The census counts an fsync as it is ENTERED, before the stall, so a stall
+ * alone leaves a window: a helper that runs before the caller reads the census
+ * has already counted (GitHub ubuntu-26.04 at ctest -j4, 2026-12-01). While
+ * the gate is armed, an fsync on any thread OTHER than the arming one waits
+ * here, uncounted, until the arming thread disarms it; the arming thread's own
+ * fsyncs are never held, so a publication that regressed back onto it is still
+ * counted at once. */
+static int s_test_fsync_gate;
+static unsigned long s_test_fsync_gate_owner;
+void region_archive_test_fsync_gate(bool armed) {
+	if(armed)
+		s_test_fsync_gate_owner = (unsigned long)pthread_self();
+	__atomic_store_n(&s_test_fsync_gate, armed ? 1 : 0, __ATOMIC_RELEASE);
+}
+static void region_test_fsync_gate_wait(void) {
+	while(__atomic_load_n(&s_test_fsync_gate, __ATOMIC_ACQUIRE)
+		  && (unsigned long)pthread_self() != s_test_fsync_gate_owner) {
+		struct timespec ts = {0, 1000000L};
+		nanosleep(&ts, NULL);
+	}
+}
 static void region_test_fsync_delay(void) {
 	uint32_t ms = __atomic_load_n(&s_test_fsync_delay_ms, __ATOMIC_RELAXED);
 	if(!ms)
@@ -2781,6 +2802,9 @@ static void region_test_fsync_delay(void) {
 #endif
 
 static bool region_durable_uw_impl(FILE* f) {
+#ifdef CAVEWII_REGION_ARCHIVE_TEST
+	region_test_fsync_gate_wait();
+#endif
 	journal_stat(4, 1);
 #ifdef CAVEWII_REGION_ARCHIVE_TEST
 	region_test_fsync_delay();

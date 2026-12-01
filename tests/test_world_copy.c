@@ -621,7 +621,16 @@ static void test_cancel_cleanup_fault(void) {
 		struct world_copy* c = ready_copy();
 		const struct world_copy_result* r = world_copy_get_result(c);
 		world_copy_start(c, UINT64_MAX);
-		while(r->copied_bytes * 4 < r->bytes * 3) assert(world_copy_step(c, 1) == WORLD_COPY_COPYING);
+		/* "Most of the tree written" = three quarters of the bytes AND a root
+		 * holding more than the marker and the folder being filled. The copy
+		 * walks readdir order, which is per filesystem (ext4 hashes names with
+		 * a per-filesystem seed), so the 1 MB region file may come first; then
+		 * the byte mark alone is reached with only .incomplete and region/ at
+		 * the root (GitHub ubuntu-26.04 runner, 2026-12-01). Keep copying to
+		 * the next root entry instead of depending on the order. */
+		while(r->copied_bytes * 4 < r->bytes * 3
+			  || !r->destination[0] || !exists(r->destination) || child_count(r->destination) <= 2)
+			assert(world_copy_step(c, 1) == WORLD_COPY_COPYING);
 		char destination[WORLD_COPY_PATH_MAX], marker[WORLD_COPY_PATH_MAX];
 		strcpy(destination, r->destination);
 		path_join(marker, sizeof(marker), destination, ".incomplete");

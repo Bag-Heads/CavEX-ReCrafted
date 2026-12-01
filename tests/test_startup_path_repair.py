@@ -224,6 +224,8 @@ struct world_option { const char *directory, *path; int state; };
 static struct world_option rows[1]={{"retained-world","saves/retained-world",WORLD_ROW_OK}};
 static struct { void* data; } list={rows}, *worlds=&list;
 static size_t screen_sworld_count(void) { return count; }
+/* Every stub row is resolved (WORLD_ROW_OK), so the list is settled. */
+static bool screen_sworld_settled(void) { return true; }
 #define string_get_cstr(s) (s)
 #define LOAD_SAVE 0
 static int screen_select_world;

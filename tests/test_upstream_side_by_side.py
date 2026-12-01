@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,22 @@ from contextlib import nullcontext
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import upstream_side_by_side as b5
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def shown_text(result):
+    """The words a PowerShell run printed, without host formatting.
+
+    pwsh 7 (the GitHub ubuntu-26.04 runner, 2026-12-01) prints an uncaught
+    throw in ConciseView: ANSI colours, and the message wrapped at the host
+    width with each continuation line prefixed by "     | ". Windows
+    PowerShell 5.1 prints it on one line. Strip the colours and the
+    continuation prefixes and collapse whitespace, so the check is on the
+    message the script threw, on either host."""
+    text = _ANSI.sub("", result.stdout + result.stderr)
+    text = re.sub(r"\n[ \t]*\|[ \t]?", " ", text)
+    return " ".join(text.split())
 
 
 class FakeCard:
@@ -239,7 +256,7 @@ class RunnerTest(unittest.TestCase):
                     str(ROOT / "tools/run_staged_wii_hardware.ps1"), "-WiiHost", "fake.invalid", *options],
                     capture_output=True, text=True, timeout=10)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("require save_migrate with collection enabled", result.stdout + result.stderr)
+                self.assertIn("require save_migrate with collection enabled", shown_text(result))
 
     def test_real_runner_success_and_failures_cleanup_and_verdict(self):
         powershell = shutil.which("powershell") or shutil.which("pwsh")
@@ -299,7 +316,7 @@ class RunnerTest(unittest.TestCase):
                 elif mode == "old-receipt":
                     self.assertEqual(calls, [])
                     self.assertEqual(old.read_text(), '{"old":"unfinished"}')
-                    self.assertIn("unfinished receipt", result.stdout + result.stderr)
+                    self.assertIn("unfinished receipt", shown_text(result))
                 else:
                     self.assertEqual(calls[0], "prepare", result.stdout + result.stderr)
                     if mode in ("stage-unreachable", "stage-recovers"):

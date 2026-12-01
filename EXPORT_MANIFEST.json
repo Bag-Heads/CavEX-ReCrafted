@@ -6003,13 +6003,13 @@
   },
   {
    "path": "source/network/region_archive.c",
-   "sha256": "c99e47e60b40884a6144f8643244793159966c35ec71ad34e3cf764f9b33d9e8",
-   "size": 435081
+   "sha256": "b4ec6d44532fbf9f2bf3ac8e306d857613439a21af56c59b25deaf1aa57258ab",
+   "size": 436162
   },
   {
    "path": "source/network/region_archive.h",
-   "sha256": "348680295883be1259aa79d7a1357a74ece8558b179fd69e281ff8a66ec6fc86",
-   "size": 67437
+   "sha256": "424ff8550ec491f737bc0a2ed846bf5b9a471b2ab7dfc7b792519556c2992f55",
+   "size": 67617
   },
   {
    "path": "source/network/region_pool.c",
@@ -13083,8 +13083,8 @@
   },
   {
    "path": "tests/test_region_index_journal_equiv.c",
-   "sha256": "3c2ec6addcddc4e6c6d3d6d462d63e94fd0d96d8f5086d5b1cee5d0acb4af75e",
-   "size": 123123
+   "sha256": "6c40f210662ef5bb1640845815a8a0d247f05923a1133b569becd5aeb346be7c",
+   "size": 123495
   },
   {
    "path": "tests/test_region_load_stat_lru.c",
@@ -14093,8 +14093,8 @@
   },
   {
    "path": "tests/test_stage_fetch_retries.py",
-   "sha256": "6ad52d606029f13dca7c54636161d49c7d7e57ce8cc598fd115c88dcfa83cd76",
-   "size": 12188
+   "sha256": "a9396f125dedbb46fa9e9ef77c5c6872d743288fffcc5e2283605e98b1560e08",
+   "size": 12769
   },
   {
    "path": "tests/test_stage_line_reader.ps1",
@@ -14153,8 +14153,8 @@
   },
   {
    "path": "tests/test_startup_path_repair.py",
-   "sha256": "e22a4a90944b6e8d1874b244738b4d686f94f8e1f5dd6727695eb84cf775d6be",
-   "size": 15052
+   "sha256": "cca8e5e847d87b372ee8cd4878d6ca324765f96cbc1ae1b2aa5c7845380ef2e2",
+   "size": 15182
   },
   {
    "path": "tests/test_startup_retirement.c",
@@ -14558,8 +14558,8 @@
   },
   {
    "path": "tests/test_upstream_side_by_side.py",
-   "sha256": "4e6d03f791b7bb54006c0bd01c93e5ebd0ea49cc5604cea9491d5c357b2f5670",
-   "size": 18050
+   "sha256": "18ded56dc461c8952f0c3bc814401449611b11da3197b97eb20cbcb0e15c8689",
+   "size": 18731
   },
   {
    "path": "tests/test_use_item_no_target.c",
@@ -14853,8 +14853,8 @@
   },
   {
    "path": "tests/test_world_copy.c",
-   "sha256": "192104505ec486d7435c9b2999e02896ee3b6129c3c848e16879a86432bb23b2",
-   "size": 36745
+   "sha256": "6d89ad1aaaf6a32194870a0f7f1fc99eff1628abd3ac74fe28ed905d2c3a5da0",
+   "size": 37339
   },
   {
    "path": "tests/test_world_copy_profile.c",
