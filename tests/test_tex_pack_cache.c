@@ -313,6 +313,12 @@ int main(void) {
 	if(!gstate.config_user.root)
 		gstate.config_user.root = json_value_init_object();
 	set_pack("pack");
+	/* Pin an out-of-season date (0615, the seasonal tests' "Off" date) so the
+	 * run never depends on the day it runs: a seasonal load is never cached
+	 * (texture_cache.c, "seasonal look: loaded fresh, never cached"), and this
+	 * test is about the cache. Seasonal cache behaviour is covered by
+	 * test_seasonal_chest_pack (K1) and its siblings. */
+	assert(config_set_int(&gstate.config_user, "debug.seasonal_force_date", 615));
 
 	/* T0 */
 	check(load(), "T0 setup: the synthetic fixture loads completely");

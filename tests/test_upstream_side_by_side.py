@@ -226,6 +226,8 @@ class FixtureTest(unittest.TestCase):
                 stage.saves_tree()
 
 
+@unittest.skipUnless(shutil.which("powershell") or shutil.which("pwsh"),
+                     "PowerShell (powershell or pwsh) is not available on this host")
 class RunnerTest(unittest.TestCase):
     def test_switches_require_migration_collection_and_a_complete_pair(self):
         powershell = shutil.which("powershell") or shutil.which("pwsh")

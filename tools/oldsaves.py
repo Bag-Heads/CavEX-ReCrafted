@@ -628,10 +628,10 @@ def run_matrix(native, version, schema=False, oracle=None):
 
 def outside_repo(path):
     resolved = path.resolve()
-    # Path.is_relative_to is unavailable before Python 3.9.
-    try:
-        resolved.relative_to(REPO)
-    except ValueError:
+    # Neither Path.is_relative_to (Python 3.9+) nor relative_to (which calls
+    # is_relative_to internally on Python 3.12): plain parents membership,
+    # the same test on every Python 3.
+    if resolved != REPO and REPO not in resolved.parents:
         return resolved
     raise ValueError("private output must be outside checkout")
 

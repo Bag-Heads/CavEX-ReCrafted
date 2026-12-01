@@ -39,3 +39,36 @@ foreach(test test_map_trace_replay test_map_gen_servicer test_map_gen_servicer_n
     cavex_private_test_input(${test} tests/oracle/mapfill/beta-1.7.3/trace/TAPE-DIGESTS.json)
 endforeach()
 cavex_private_test_input(test_lightceil tests/oracle/lighting/lightceil)
+# Private Earth & Ash woodcut generators (artwork/cc0-pack/*.py); the shipped
+# atlases stay public, the generator sources do not.
+cavex_private_test_input(test_ea_woodcut_pack artwork/cc0-pack/full_items.py)
+# Private Shelly power-cycle receipt fixture; the test also reads the private
+# git history (git show f93cd2c59:tools/wii_power_ble.py), absent from this export.
+cavex_private_test_input(test_pickup_reload_collector tests/fixtures/pickup_reload/receipt_ok.json)
+# Private 0.1.1 card config fixture (storage-migration staging).
+foreach(test test_new_player_fixtures test_new_player_collector)
+    cavex_private_test_input(${test} tests/fixtures/storage_migration/config-0.1.1.json)
+endforeach()
+foreach(test test_storage_migration)
+    cavex_private_test_input(${test} tests/fixtures/storage_migration/config-0.1.0.json)
+endforeach()
+# Private Wii stage-server helper sources (rig tooling, not in this export).
+foreach(test test_stage_connection test_stage_diag test_astra_startup)
+    cavex_private_test_input(${test} tools/wii_stage_server/source/main.c)
+endforeach()
+# test_astra_startup also reads the private docs/new_player_journey.md.
+cavex_private_test_input(test_astra_startup docs/new_player_journey.md)
+# Private complete Earth & Ash source pack and its generators.
+cavex_private_test_input(test_armour_outline_peak artwork/cc0-pack/earth-and-ash-complete/gui/items.png)
+cavex_private_test_input(test_ea_redo_terrain artwork/cc0-pack/ea_redo_terrain.py)
+# Private 0.1.2 channel banner design sources.
+cavex_private_test_input(test_title_logo channel/banner/designs/d2/tex_banner_tablet.png)
+# Private G9 lighting observer (original-JAR comparison tooling).
+cavex_private_test_input(test_observer_tmp_cleanup tests/oracle/lighting/g9_option_b/compare/run_observer.py)
+# test_robotfix_b4 drives the maintainer's private rig-job helpers from the
+# job folder named in tools/soak_rebind_proof.py (JOB); absent off that PC.
+if(TEST test_robotfix_b4 AND NOT EXISTS "C:/tmp/cavex-jobs/fix012-1104/walkerfix/r5_s1_prepare.py")
+    set_tests_properties(test_robotfix_b4 PROPERTIES DISABLED TRUE)
+    set_property(TEST test_robotfix_b4 APPEND PROPERTY LABELS missing_private_input)
+    message(STATUS "test_robotfix_b4: excluded -- missing private input C:/tmp/cavex-jobs/fix012-1104/walkerfix (tools/soak_rebind_proof.py JOB)")
+endif()

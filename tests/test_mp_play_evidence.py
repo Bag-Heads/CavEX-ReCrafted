@@ -18,6 +18,7 @@ through the shipped `--replay` entry point end to end.
 import hashlib
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -503,6 +504,10 @@ class MpPlayEvidenceTest(unittest.TestCase):
         # Receipt logs and negative tapes are generated synthetic data; *.log
         # is deliberately absent from a fresh public checkout.
         write_fixtures(cls.replay_fixtures)
+        # good_contract2/ is a committed recording, not generated: replay it
+        # from the same scratch directory (read-only copy).
+        shutil.copytree(FIXTURES / 'good_contract2',
+                        cls.replay_fixtures / 'good_contract2')
 
 
     def test_receipts_graded_on_device_failure(self):

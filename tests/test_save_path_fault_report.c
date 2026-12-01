@@ -2,7 +2,16 @@
  * This proves independence from save_path's gate, not libfat/IOS liveness. */
 #include "network/save_path.h"
 #include "platform/thread.h"
+#ifndef _WIN32
+/* glibc's <fcntl.h> (below) defines the host struct stat via <bits/stat.h>;
+ * the p04 shim's <sys/stat.h> defines its own. Name the shim's one apart so
+ * both fit in this file. This test never dereferences either struct. */
+#define stat p04_shim_stat
+#endif
 #include <sys/iosupport.h>
+#ifndef _WIN32
+#undef stat
+#endif
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>

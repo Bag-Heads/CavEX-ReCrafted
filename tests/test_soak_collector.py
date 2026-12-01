@@ -1,5 +1,5 @@
 """Offline duration/route/collector integration; never connects to a rig."""
-import sys, tempfile, unittest, math, subprocess
+import sys, tempfile, unittest, math, subprocess, shutil
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -131,6 +131,7 @@ class SoakTests(unittest.TestCase):
  def test_default_no_leak_gate(self):
   with tempfile.TemporaryDirectory() as td:
    c=self.collector(td,False);self.assertIsNone(c.leak_judge)
+ @unittest.skipUnless(shutil.which('powershell'),'powershell.exe is not available on this host')
  def test_powershell_forwarding_and_validation(self):
   repo=Path(__file__).resolve().parents[1]
   for file in ('run_wii_hardware.ps1','run_staged_wii_hardware.ps1','stage_wii_dol.ps1','collect_staged_wii.ps1'):

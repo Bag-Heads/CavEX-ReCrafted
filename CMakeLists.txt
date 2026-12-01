@@ -2261,6 +2261,10 @@ set_tests_properties(test_beta_import_jar_blur PROPERTIES WORKING_DIRECTORY "${C
 add_executable(test_beta_import_season tests/test_beta_import_season.c ${_cw_beta_import_sources})
 target_compile_definitions(test_beta_import_season PRIVATE PLATFORM_PC)
 target_compile_options(test_beta_import_season PRIVATE -UNDEBUG -Wno-format-truncation)
+# The fread seam is a link-time --wrap: glibc's _FORTIFY_SOURCE (on by default
+# with Ubuntu's gcc at -O1+) turns sized fread calls into __fread_chk, which the
+# wrap never sees, so the injected read fault silently did not fire on Linux.
+target_compile_options(test_beta_import_season PRIVATE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 target_include_directories(test_beta_import_season PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(test_beta_import_season ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB m)
@@ -14564,7 +14568,7 @@ target_compile_definitions(test_save_path_native_equiv PRIVATE PLATFORM_WII)
 target_include_directories(test_save_path_native_equiv PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/tests/support/p04_sdk
 	${CMAKE_CURRENT_SOURCE_DIR}/source)
-target_link_libraries(test_save_path_native_equiv ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(test_save_path_native_equiv ${CMAKE_THREAD_LIBS_INIT} m)
 target_link_options(test_save_path_native_equiv PRIVATE -Wl,--wrap=getcwd)
 set_target_properties(test_save_path_native_equiv PROPERTIES C_STANDARD 11)
 add_test(NAME test_save_path_native_equiv COMMAND test_save_path_native_equiv)
@@ -14577,7 +14581,7 @@ target_compile_definitions(test_save_path_fault_report PRIVATE PLATFORM_WII)
 target_include_directories(test_save_path_fault_report PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/tests/support/p04_sdk
 	${CMAKE_CURRENT_SOURCE_DIR}/source)
-target_link_libraries(test_save_path_fault_report ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(test_save_path_fault_report ${CMAKE_THREAD_LIBS_INIT} m)
 set_target_properties(test_save_path_fault_report PROPERTIES C_STANDARD 11)
 add_test(NAME test_save_path_fault_report COMMAND test_save_path_fault_report)
 set_tests_properties(test_save_path_fault_report PROPERTIES TIMEOUT 40)
@@ -17327,7 +17331,6 @@ if(BUILD_TESTING)
 	endforeach()
 endif()
 
-include(cmake/PublicTestInputs.cmake)
 
 # ---- Build-graph validation (review batch, 2026-08-27) ----
 # Runs at configure time in every BUILD_TESTING config (the CI verify leg).
@@ -17689,6 +17692,8 @@ add_test(NAME test_mem1_holes_tools COMMAND ${Python3_EXECUTABLE}
  ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mem1_holes_tools.py)
 set_tests_properties(test_mem1_holes_tools PROPERTIES TIMEOUT 60)
 endif()
+# Public snapshot: after every add_test, so each private-input guard sees its test.
+include(cmake/PublicTestInputs.cmake)
 # CCACHE-FILEPATH: CMake < 3.19 has no DEFER; tag the tests here instead (see
 # _cw_tests_source_dir_env near include(CTest)). Keep this block LAST.
 if(CMAKE_VERSION VERSION_LESS 3.19)

@@ -23,6 +23,7 @@ prelude = prelude.replace('static uint64_t gettime(void) { static uint64_t t; re
     'static uint64_t clock_us; static uint64_t gettime(void) { return clock_us++; }\n'
     'static uint64_t ticks_to_millisecs(uint64_t t) { return t / 1000; }')
 prelude += r'''
+#include <limits.h> /* UINT_MAX in the copied mem2.c code; glibc has no transitive include */
 #include "platform/hw_tel_diag.h"
 static struct mem2_pool s_pool_far, s_pool_view, s_pool_column;
 static unsigned depth, emitted, formatted;

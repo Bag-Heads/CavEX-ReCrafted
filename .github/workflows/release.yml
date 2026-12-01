@@ -31,7 +31,7 @@ on:
     inputs:
       release_tag:
         description: >-
-          Tag of the GitHub Release whose attached CaveWii_v2-*.zip asset
+          Tag of the GitHub Release whose attached CavEX-ReCrafted-*-Wii*.zip asset
           should be validated (e.g. v0.1.0). This workflow never builds a
           release itself -- see the header comment in this file.
         required: true
@@ -71,7 +71,7 @@ jobs:
                pre-release build; the packaging script marks it
                UNCERTIFIED in the zip name and provenance.json either way)
             4. Create the GitHub Release for this tag by hand and upload
-               the resulting dist/CaveWii_v2-*.zip as its asset. This
+               the resulting dist/CavEX-ReCrafted-*-Wii*.zip as its asset. This
                workflow never does this step for you -- publishing is a
                human decision, on purpose.
             5. Re-run THIS workflow via "Run workflow" (workflow_dispatch),
@@ -92,14 +92,14 @@ jobs:
           mkdir -p dl
           gh release download "${{ inputs.release_tag }}" \
             --repo "${{ github.repository }}" \
-            --pattern 'CaveWii_v2-*.zip' \
+            --pattern 'CavEX-ReCrafted-*-Wii*.zip' \
             --dir dl
           ls -la dl
 
       - name: Unzip + verify SHA256SUMS
         run: |
           set -euo pipefail
-          ZIP="$(ls dl/CaveWii_v2-*.zip | head -1)"
+          ZIP="$(ls dl/CavEX-ReCrafted-*-Wii*.zip | head -1)"
           echo "validating: $ZIP"
           mkdir -p extracted
           python3 -m zipfile -e "$ZIP" extracted
@@ -110,7 +110,7 @@ jobs:
       - name: Check the SD-card-shaped layout
         run: |
           set -euo pipefail
-          ZIP_BASENAME="$(basename "$(ls dl/CaveWii_v2-*.zip | head -1)")"
+          ZIP_BASENAME="$(basename "$(ls dl/CavEX-ReCrafted-*-Wii*.zip | head -1)")"
           # A stock (non-sidecar) .dol must never ship as a release asset --
           # belt (filename), in addition to the suspenders (gates check,
           # next step) that inspect the zip's own provenance.json.

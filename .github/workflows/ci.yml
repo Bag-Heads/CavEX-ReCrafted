@@ -64,6 +64,27 @@ jobs:
         run: bash tools/build_libogc_sidecar.sh --container /tmp/cavewii-libogc-sidecar
       - name: Build sidecar-linked Wii image
         run: make DEVKITPPC=$DEVKITPRO/devkitPPC DEVKITPRO=$DEVKITPRO LIBOGC_LIB=/tmp/cavewii-libogc-sidecar/stage-lib
+      # Evidence for a refused link (e.g. the __bss_end ceiling gate): print the
+      # image layout and the largest static symbols, and keep the link map, so a
+      # failure carries its cause instead of only a byte count. Read-only.
+      - name: Image layout evidence (on build failure)
+        if: failure()
+        run: |
+          ELF=CaveWii_v2.elf
+          test -f "$ELF" || { echo "no $ELF was linked"; exit 0; }
+          "$DEVKITPRO/devkitPPC/bin/powerpc-eabi-gcc" --version | head -1
+          "$DEVKITPRO/devkitPPC/bin/powerpc-eabi-readelf" -SW "$ELF" | grep -E '\] \.(init|text|rodata|sdata2|eh_frame|data|sdata|sbss|bss) '
+          "$DEVKITPRO/devkitPPC/bin/powerpc-eabi-nm" "$ELF" | grep -E ' (__bss_start|__bss_end|__Arena1Lo)$'
+          echo "largest 40 symbols (address, size hex, type, name):"
+          "$DEVKITPRO/devkitPPC/bin/powerpc-eabi-nm" -S --size-sort "$ELF" | tail -40
+          dkp-pacman -Q 2>/dev/null | grep -Ei 'devkitppc|libogc|libfat|newlib' || true
+      - name: Upload link map (on build failure)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wii-build-failure-linkmap
+          path: build/CaveWii_v2.elf.map
+          if-no-files-found: ignore
       - name: Wii stack usage check (2026-08-26 boot-death class guard)
         run: MAKEFLAGS=LIBOGC_LIB=/tmp/cavewii-libogc-sidecar/stage-lib bash tools/check_wii_stack_usage.sh
       - name: Checksum + provenance (CI-only sidecar build)
