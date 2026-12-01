@@ -28,8 +28,8 @@
   },
   {
    "path": ".github/workflows/ci.yml",
-   "sha256": "200b399c0e37904d3d54583c462b330ca5d7fd19ab3815b48c39a804dc51eeb2",
-   "size": 4666
+   "sha256": "82807761a6a64433c33430123e4c26ec87bb1976203324edb67c24ead65c9ece",
+   "size": 5947
   },
   {
    "path": ".github/workflows/pack-helper.yml",
@@ -43,8 +43,8 @@
   },
   {
    "path": ".github/workflows/release.yml",
-   "sha256": "df2cfd126d33317abfee2ef49e7a6e5160c602c8f3e63fe7b06aa0981e7277ee",
-   "size": 8260
+   "sha256": "670133b685cad88fc714448a2d4289c4dce4f61be44dc94a0552882e77251245",
+   "size": 8310
   },
   {
    "path": ".gitignore",
@@ -63,8 +63,8 @@
   },
   {
    "path": "CMakeLists.txt",
-   "sha256": "1ef87ca8369cc6f98ac1cc015ea275c9281d7912b987774fc151340402ddc09a",
-   "size": 1160129
+   "sha256": "9e9ee2b460f28bddcf6bd78b32c3d0868b64df8ec5c243813ff6f5e79e014067",
+   "size": 1160549
   },
   {
    "path": "CMakePresets.json",
@@ -1548,8 +1548,8 @@
   },
   {
    "path": "cmake/PublicTestInputs.cmake",
-   "sha256": "00046099b8bfeef15309dced64e40650b94f2c7f4a7a81c3be6b54abb2d009e6",
-   "size": 3164
+   "sha256": "1882fff8ca834f57afcbf3c1228e0cf0375e9c4b9edeecf20d33c272047d498b",
+   "size": 5510
   },
   {
    "path": "cmake/check_column_dedup_goldens.cmake",
@@ -11748,8 +11748,8 @@
   },
   {
    "path": "tests/test_memdiag_wii.py",
-   "sha256": "6456e1764b980ad0b6ea47ddbb85cc9940d4792357ec74f558f38a3f4f5dd2f0",
-   "size": 17110
+   "sha256": "7ff0dd887e2518f6934b63982140fe6f6da7c9dd45324b61c8b9159aed4b53a4",
+   "size": 17204
   },
   {
    "path": "tests/test_menu_activate_rule.c",
@@ -12123,8 +12123,8 @@
   },
   {
    "path": "tests/test_mp_play_evidence.py",
-   "sha256": "78cb82b77c12a94b1254797cd05729de1579eabc6f3436098abbb1daf0da18bb",
-   "size": 119800
+   "sha256": "0839a04779892ec196b770c89bbcf8800fbc321bfcc96dae327bdae932aa079f",
+   "size": 120068
   },
   {
    "path": "tests/test_mp_play_map.c",
@@ -13333,8 +13333,8 @@
   },
   {
    "path": "tests/test_save_path_fault_report.c",
-   "sha256": "439139f1b7af235ca90c12090301e5153bf8f407ac0c0fca081a0dd4e73da003",
-   "size": 7524
+   "sha256": "f294cc15f23a4780a5fe43cb818cd50a7de835b6512575df976c941440bd0c06",
+   "size": 7834
   },
   {
    "path": "tests/test_save_path_native_equiv.c",
@@ -13698,8 +13698,8 @@
   },
   {
    "path": "tests/test_soak_collector.py",
-   "sha256": "5200e9253e1a26e6f2ee560351962a4b0bdd4b0599b583599ec1202caa6386cb",
-   "size": 8058
+   "sha256": "cd3e56a32fa76d4b65b1d931813745eb5fad4daedebe6d39512e81a33e33af0d",
+   "size": 8163
   },
   {
    "path": "tests/test_soak_distance.py",
@@ -14278,8 +14278,8 @@
   },
   {
    "path": "tests/test_tex_pack_cache.c",
-   "sha256": "ec6d06b497341f7eb5a79e4351c207ba4eacf777dfaca12ca83ae1e4a5225fd0",
-   "size": 30797
+   "sha256": "09aab15ae4dd00d9df2c20171ebe08acf0235ec76c378d7ddc7c114c823c50e0",
+   "size": 31227
   },
   {
    "path": "tests/test_text_color_codes.c",
@@ -14558,8 +14558,8 @@
   },
   {
    "path": "tests/test_upstream_side_by_side.py",
-   "sha256": "f213b22db7bc6dd24d836b8d9126ec52483d23a87ef9d3e0b82f96996cd30d8f",
-   "size": 17891
+   "sha256": "4e6d03f791b7bb54006c0bd01c93e5ebd0ea49cc5604cea9491d5c357b2f5670",
+   "size": 18050
   },
   {
    "path": "tests/test_use_item_no_target.c",
@@ -15708,8 +15708,8 @@
   },
   {
    "path": "tools/oldsaves.py",
-   "sha256": "688969ee05b8eb1e14455f06f00f0c511f1a8a2aef300efc27cfee2be8f11b08",
-   "size": 40609
+   "sha256": "76bcb08786953157c98013317ae8c75ac4c9838ba5a1f48443c32c9c80b49703",
+   "size": 40731
   },
   {
    "path": "tools/pack_helper/__init__.py",
