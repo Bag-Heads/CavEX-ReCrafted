@@ -53,7 +53,7 @@
 	      nonce, the uptime and a per-boot sequence, so a COMPLETE report left on the card
 	      by an EARLIER boot can be told from this one's. Without it "no file was written
 	      this boot" (WD_WRITE_NONE / FAILED / FALLBACK) and a whole report sitting at
-	      sd:/hang_report.txt are two facts a reader cannot reconcile.
+	      sd:/apps/cavex-recrafted/hang_report.txt are two facts a reader cannot reconcile.
 	  (8) SINKS THAT SURVIVE TO HARDWARE -- world_ilist_overrun_count() and the far-slot
 	      starvation run must reach the F3 overlay and the watchdog report (text + cell
 	      bars). This is (2)'s defect class again: a counter whose only reader is
@@ -490,7 +490,7 @@ static void check_every_phase_is_stamped(void) {
 }
 
 // --- (7) boot/build IDENTITY on every report ---------------------------------
-// A stale, COMPLETE report from an EARLIER boot sitting at sd:/hang_report.txt used to be
+// A stale, COMPLETE report from an EARLIER boot sitting at sd:/apps/cavex-recrafted/hang_report.txt used to be
 // byte-for-byte as convincing as one this boot wrote -- and WD_WRITE_NONE / FAILED /
 // FALLBACK all mean "nothing was written THIS boot", so the status row and the card
 // contradicted each other with no way to reconcile them. Three things have to differ
@@ -776,7 +776,7 @@ static void check_hang_reports_do_not_overwrite_each_other(void) {
 	const char* base = HW_TELEMETRY_HANG_REPORT_PATH;
 
 	// Report 1 keeps the CANONICAL name -- the whole compatibility argument. Every
-	// existing collector, and every human who knows sd:/hang_report.txt, keeps working.
+	// existing collector, and every human who knows sd:/apps/cavex-recrafted/hang_report.txt, keeps working.
 	assert(wd_report_path_for_seq(buf, sizeof(buf), base, 0) == base);
 	assert(wd_report_path_for_seq(buf, sizeof(buf), base, 1) == base);
 
@@ -846,7 +846,7 @@ static void check_sequenced_reports_are_collected(void) {
 	} sinks[] = {
 		{"source/platform/hw_telemetry.c", "wd_report_path_for_seq",
 		 "the crash mailbox replays only report 1, so stalls 2..8 are never sent"},
-		{"tools/wii_stage_server/source/stage_manifest_paths.h", "sd:/hang_report_8.txt",
+		{"tools/wii_stage_server/source/stage_manifest_paths.h", "sd:/apps/cavex-recrafted/hang_report_8.txt",
 		 "the stage server does not serve the sequenced reports, so they cannot be "
 		 "fetched"},
 		{"tools/run_staged_wii_hardware.ps1", "hang_report_",
@@ -924,9 +924,9 @@ static void check_fallback_reports_are_collected(void) {
 		char* text = read_source(sinks[i].path);
 		// hw_telemetry.c names them through the macros; the tools spell the literal path.
 		bool ok = strstr(text, "HW_TELEMETRY_HANG_REPORT_FALLBACK_PATH")
-			|| strstr(text, "sd:/apps/CavEX/hang_report.txt");
+			|| strstr(text, "sd:/apps/cavex-recrafted/diagnostics/hang_report.txt");
 		bool ok2 = strstr(text, "HW_TELEMETRY_FBGUARD_REPORT_FALLBACK_PATH")
-			|| strstr(text, "sd:/apps/CavEX/fbguard_report.txt");
+			|| strstr(text, "sd:/apps/cavex-recrafted/diagnostics/fbguard_report.txt");
 		if(!ok || !ok2) {
 			fprintf(stderr, "test_watchdog_phase: %s omits a fallback report path -- %s\n",
 					sinks[i].path, sinks[i].why);

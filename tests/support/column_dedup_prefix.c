@@ -86,8 +86,12 @@ static void checkpoint(unsigned event) {
 	struct stack* queue = &gstate.world.lighting_flood_queue;
 	VALUE(queue->index);
 	assert(queue->element_size >= 3 * sizeof(w_coord_t) + sizeof(bool));
-	for(size_t i = 0; i < queue->index; i++)
-		bytes((uint8_t*)queue->data + i * queue->element_size, 3 * sizeof(w_coord_t) + sizeof(bool));
+	for(size_t i = 0; i < queue->index; i++) {
+		uint8_t entry[16];
+		assert(queue->element_size <= sizeof(entry));
+		stack_at(queue, entry, i);
+		bytes(entry, 3 * sizeof(w_coord_t) + sizeof(bool));
+	}
 	VALUE(client_piston_moving_count());
 	client_piston_moving_visit(moving, NULL);
 	VALUE(particle_test_count());
@@ -97,7 +101,11 @@ static void checkpoint(unsigned event) {
 		bytes(p.pos, sizeof(p.pos)); bytes(p.pos_old, sizeof(p.pos_old));
 		bytes(p.vel, sizeof(p.vel)); bytes(p.tex_uv, sizeof(p.tex_uv));
 		VALUE(p.size); VALUE(p.age); VALUE(p.lifetime); VALUE(p.tex);
-		VALUE(p.gravity); VALUE(p.r); VALUE(p.g); VALUE(p.b); VALUE(p.ignore_light); VALUE(p.atlas);
+		VALUE(p.gravity); VALUE(p.r); VALUE(p.g); VALUE(p.b); VALUE(p.ignore_light);
+		VALUE(p.portal); VALUE(p.portal_y);
+		/* bit-fields: typeof cannot take them, so copy to plain locals */
+		unsigned atlas = p.atlas, spawner_fx = p.spawner_fx;
+		VALUE(atlas); VALUE(spawner_fx);
 	}
 }
 static void consume(const struct client_rpc* rpc, void* unused) {

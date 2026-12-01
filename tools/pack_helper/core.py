@@ -17,8 +17,10 @@ import struct
 import sys
 import tempfile
 import threading
+import unicodedata
 import uuid
 import zipfile
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Optional
 
@@ -74,8 +76,9 @@ def _limits(overrides: Optional[dict]) -> dict:
 
 
 def _safe_rel(raw: str, limits: dict) -> str:
-    if not raw or "\x00" in raw or "\\" in raw:
-        raise PackError("unsafe_path", "empty, NUL, or backslash path", raw)
+    if not raw or "\x00" in raw:
+        raise PackError("unsafe_path", "empty or NUL path", raw)
+    raw = raw.replace("\\", "/")
     if len(raw.encode("utf-8")) > limits["path_bytes"]:
         raise PackError("path_too_long", "archive path is too long", raw)
     if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
@@ -144,7 +147,11 @@ def _modern_marker(paths) -> Optional[str]:
 
 def _zip_inventory(source: Path, limits: dict) -> list[dict]:
     if not zipfile.is_zipfile(source):
-        raise PackError("invalid_archive", "source is not a valid ZIP archive")
+        with source.open("rb") as stream:
+            signature = stream.read(8)
+        if source.suffix.lower() in (".rar", ".7z") or signature.startswith((b"Rar!", b"7z\xbc\xaf\x27\x1c")):
+            raise PackError("invalid_archive", "This archive format cannot be imported; re-zip it as .zip.")
+        raise PackError("invalid_archive", "This file is not a valid ZIP archive. Re-zip the pack as a normal .zip and try again.")
     files: list[dict] = []
     seen: dict[str, str] = {}
     total = 0
@@ -157,19 +164,22 @@ def _zip_inventory(source: Path, limits: dict) -> list[dict]:
             if modern:
                 raise PackError("modern_format", MODERN_MESSAGE, modern)
             for info in archive.infolist():
-                # On Windows zipfile normalizes a stored backslash to '/'
-                # while constructing ZipInfo. Inspect the local header too so
-                # an ambiguous name cannot become acceptable by normalization.
+                # ZipInfo truncates NUL names and may normalize backslashes on
+                # Windows. Check the original local name before normalization.
                 raw_archive.seek(info.header_offset)
                 header = raw_archive.read(30)
                 if len(header) != 30 or header[:4] != b"PK\x03\x04":
                     raise PackError("invalid_archive", "invalid ZIP local header", info.filename)
                 name_len, _extra_len = struct.unpack_from("<HH", header, 26)
                 raw_name = raw_archive.read(name_len)
-                if b"\\" in raw_name or b"\x00" in raw_name:
-                    raise PackError("unsafe_path", "backslash or NUL archive path", info.filename)
+                if b"\x00" in raw_name or "\x00" in info.orig_filename:
+                    raise PackError("unsafe_path", "NUL archive path", info.filename)
                 archive_name = info.filename[:-1] if info.is_dir() and info.filename.endswith("/") else info.filename
                 path = _safe_rel(archive_name, limits)
+                local_name = raw_name.decode("utf-8" if info.flag_bits & 0x800 else "cp437")
+                local_path = _safe_rel(local_name.rstrip("/\\") if info.is_dir() else local_name, limits)
+                if path != local_path:
+                    raise PackError("invalid_archive", "ZIP local and central names disagree", path)
                 mode = (info.external_attr >> 16) & 0o170000
                 if mode == stat.S_IFLNK:
                     raise PackError("symlink", "symbolic links are not allowed", path)
@@ -177,27 +187,39 @@ def _zip_inventory(source: Path, limits: dict) -> list[dict]:
                     continue
                 folded = path.casefold()
                 if folded in seen:
-                    raise PackError("case_collision", "paths collide on a case-insensitive filesystem", path)
+                    raise PackError("case_collision", "Files '{0}' and '{1}' have the same name on a Wii card. Rename or remove one, then try again.".format(seen[folded], path), path)
                 seen[folded] = path
                 if info.flag_bits & 1:
                     raise PackError("encrypted", "encrypted archive entries are not supported", path)
+                if len(files) >= limits["files"]:
+                    raise PackError("too_many_files", "archive has too many files")
+                files.append({"path": path, "archive_path": info.filename,
+                              "size": info.file_size, "category": _category(path)})
+            _check_prefix_collisions(files)
+            files = [row for row in files if not _game_cache(row["path"])]
+            # Determine the actual shared wrapper before applying loader
+            # limits: extras/terrain.png beside terrain.png is unused junk.
+            _, logical_files = _strip_wrapper(files)
+            for row in logical_files:
+                if not _game_file(row["logical_path"]):
+                    continue
+                path = row["path"]
+                info = archive.getinfo(row["archive_path"])
                 if info.file_size > limits["file_bytes"]:
                     raise PackError("file_too_large", "entry exceeds the decoded size limit", path)
                 total += info.file_size
                 if total > limits["total_bytes"]:
                     raise PackError("archive_too_large", "archive exceeds the decoded size limit")
-                if len(files) >= limits["files"]:
-                    raise PackError("too_many_files", "archive has too many files")
                 if info.compress_size == 0:
                     if info.file_size:
                         raise PackError("compression_bomb", "non-empty entry has no compressed payload", path)
                 elif info.file_size > info.compress_size * limits["ratio"]:
                     raise PackError("compression_bomb", "entry compression ratio exceeds the limit", path)
-                files.append({"path": path, "size": info.file_size, "category": _category(path)})
-            _check_prefix_collisions(files)
-            corrupt = archive.testzip()
-            if corrupt is not None:
-                raise PackError("corrupt_archive", "archive CRC verification failed", corrupt)
+                # Never decompress unused data (including oversized junk).
+                # Loaded entries still receive full bounded CRC validation.
+                with archive.open(info) as stream:
+                    while stream.read(64 * 1024):
+                        pass
     except (zipfile.BadZipFile, OSError) as exc:
         raise PackError("invalid_archive", "cannot read archive: {0}".format(exc)) from exc
     return files
@@ -210,7 +232,18 @@ def is_client_jar(kind: str, files: list[dict]) -> bool:
     ships every texture the game draws, so a jar missing one is damaged or
     modded and must not import as "OK" with silent bundled fallbacks
     (2026-10-30 audit F2)."""
-    return any(f["path"].endswith(".class") for f in files)
+    paths = [f.get("logical_path", f["path"]).casefold() for f in files]
+    if any(path.startswith("net/minecraft/") and path.endswith(".class") for path in paths):
+        return True
+    # Obfuscated jars can also lack a named Minecraft class. Require both a
+    # Java manifest and the client art tree for that fallback; a stray mod
+    # class alone does not make a texture pack a client.
+    code = ("net/minecraft/client/minecraft.class" in paths
+            or (any("/" not in path and path.endswith(".class") for path in paths)
+                and "meta-inf/manifest.mf" in paths))
+    return (code and all(any(path.startswith(root + "/") and path in _cached_texture_paths()
+                            for path in paths)
+                    for root in ("armor", "environment", "item")))
 
 
 def client_jar_textures(conversion_map: dict) -> list[str]:
@@ -252,18 +285,23 @@ def _folder_inventory(source: Path, limits: dict) -> list[dict]:
                 raise PackError("special_file", "only regular files are allowed", rel)
             folded = rel.casefold()
             if folded in seen:
-                raise PackError("case_collision", "paths collide on a case-insensitive filesystem", rel)
+                raise PackError("case_collision", "Files '{0}' and '{1}' have the same name on a Wii card. Rename or remove one, then try again.".format(seen[folded], rel), rel)
             seen[folded] = rel
-            if st.st_size > limits["file_bytes"]:
-                raise PackError("file_too_large", "file exceeds the size limit", rel)
-            total += st.st_size
-            if total > limits["total_bytes"]:
-                raise PackError("archive_too_large", "folder exceeds the size limit")
             if len(files) >= limits["files"]:
                 raise PackError("too_many_files", "folder has too many files")
             files.append({"path": rel, "size": st.st_size, "category": _category(rel)})
     if walk_errors:
         raise PackError("folder_unreadable", "cannot inspect folder: {0}".format(walk_errors[0]))
+    files = [row for row in files if not _game_cache(row["path"])]
+    _, logical_files = _strip_wrapper(files)
+    for row in logical_files:
+        if not _game_file(row["logical_path"]):
+            continue
+        if row["size"] > limits["file_bytes"]:
+            raise PackError("file_too_large", "file exceeds the size limit", row["path"])
+        total += row["size"]
+        if total > limits["total_bytes"]:
+            raise PackError("archive_too_large", "folder exceeds the size limit")
     return files
 
 
@@ -281,20 +319,92 @@ def _source_info(source: os.PathLike | str, limits: dict) -> tuple[Path, str, li
 
 
 def _strip_wrapper(files: list[dict]) -> tuple[Optional[str], list[dict]]:
-    useful = [f for f in files if f["category"] != "ignored" or f["path"].lower() == "pack.txt"]
-    if not useful:
-        return None, files
-    first_parts = [f["path"].split("/", 1) for f in useful]
+    files = [dict(f, logical_path=f["path"]) for f in files if not _mac_metadata(f["path"])]
     asset_roots = {"gui", "mob", "armor", "item", "environment", "misc", "art", "font",
                    "sound", "newsound", "music", "newmusic", "streaming", "records",
-                   "assets", "textures"}
-    if (first_parts[0][0].casefold() not in asset_roots and
-            all(len(parts) == 2 and parts[0].casefold() == first_parts[0][0].casefold()
-                for parts in first_parts)):
-        prefix = first_parts[0][0] + "/"
-        adjusted = [dict(f, logical_path=f["path"][len(prefix):] if f["path"].startswith(prefix) else f["path"]) for f in files]
-        return prefix, adjusted
-    return None, [dict(f, logical_path=f["path"]) for f in files]
+                   "assets", "textures", "terrain", "title"}
+    wrapper = ""
+    for _ in range(2):
+        useful = [f for f in files if f["category"] != "ignored"
+                  or f["logical_path"].casefold() == "pack.txt"]
+        parts = [f["logical_path"].split("/", 1) for f in useful]
+        if (not parts or parts[0][0].casefold() in asset_roots
+                or not all(len(p) == 2 and p[0].casefold() == parts[0][0].casefold() for p in parts)):
+            break
+        prefix = parts[0][0] + "/"
+        wrapper += prefix
+        files = [dict(f, logical_path=f["logical_path"][len(prefix):]
+                      if f["logical_path"][:len(prefix)].casefold() == prefix.casefold()
+                      else f["logical_path"]) for f in files]
+    return wrapper or None, files
+
+
+def _mac_metadata(path: str) -> bool:
+    return any(part.casefold() in ("__macosx", ".ds_store") for part in path.split("/"))
+
+
+# The game keeps its own per-pack cache in the DIRECTORY <pack>/.cavewii/
+# (manifest.cwm, baked menu backdrop, transcoded audio;
+# source/platform/pack_manifest.h). It is never pack content: its files are
+# still validated like every other source entry (paths, case clashes, links,
+# counts), but they are dropped from the inventory, so they are not converted,
+# copied, noted or folded into a FOLDER pack's identity, and in an installed
+# copy they are not a hand edit. A regular FILE named ".cavewii" is not the
+# cache and stays an ordinary (hand-edit) file. The whole directory is
+# ignored, not just today's backdrop/manifest.cwm/audio entries, so a future
+# game cache never turns every booted pack back into "<pack>-2". Replacing a
+# pack deletes the cache with the old copy, so the game bakes a fresh one.
+# A ZIP pack's identity stays the hash of its exact archive bytes (a re-zip
+# changes it anyway through ZIP timestamps; see docs/pack_helper.md).
+# (PACKHELPER-BACKDROP-CACHE)
+GAME_CACHE_DIR = ".cavewii"
+
+
+def _game_cache(path: str) -> bool:
+    """Is *path* (posix, relative) a file inside a .cavewii DIRECTORY?"""
+    return any(part.casefold() == GAME_CACHE_DIR for part in path.split("/")[:-1])
+
+
+def _game_file(path: str) -> bool:
+    """Can this logical path, after wrapper removal, reach a game loader?"""
+    if _mac_metadata(path):
+        return False
+    logical = path.casefold()
+    return (logical in _cached_texture_paths() or logical == "title/splashes.txt"
+            or _audio_file(logical))
+
+
+@lru_cache(maxsize=1)
+def _cached_texture_paths():
+    from .conversion import load_map
+    return frozenset(name.casefold() for dest, spec in load_map()["assets"].items()
+                     if spec.get("strategy") not in ("composite_only", "bundled_only")
+                     for name in spec.get("source_names", [dest]))
+
+
+@lru_cache(maxsize=1)
+def _cached_sound_keys():
+    if (_bundle_root() / "mapping.json").is_file():
+        return frozenset(_load_import_map(None)["sound_keys"])
+    from . import owned_importer
+    return frozenset(owned_importer.sound_keys_and_max_variants()[0])
+
+
+def _audio_file(logical: str, import_map=None) -> bool:
+    parts = logical.casefold().split("/")
+    if len(parts) < 2:
+        return False
+    suffix = PurePosixPath(parts[-1]).suffix
+    stem = PurePosixPath(parts[-1]).stem
+    if parts[0] in ("music", "newmusic"):
+        return len(parts) == 2 and suffix == ".ogg"
+    if parts[0] == "streaming":
+        return len(parts) == 2 and stem in ("13", "cat") and suffix == ".ogg"
+    if parts[0] in ("sound", "newsound") and suffix in AUDIO_EXTENSIONS:
+        keys = import_map["sound_keys"] if import_map is not None else _cached_sound_keys()
+        key = ".".join(parts[1:-1] + [stem])
+        return key in keys or re.sub(r"[0-9]+$", "", key) in keys
+    return False
 
 
 def inspect(source, *, resources_path=None, limits=None) -> dict:
@@ -312,7 +422,9 @@ def inspect(source, *, resources_path=None, limits=None) -> dict:
         images = sum(f["category"] == "image" for f in files)
         audio = sum(f["category"] == "audio" for f in files)
         if images == 0 and audio == 0:
-            raise PackError("no_legacy_assets", "no legacy textures or audio were found")
+            if any(f["path"].lower().endswith(".zip") for f in files):
+                raise PackError("nested_archive", "This pack contains another ZIP; unzip it first, then choose the pack inside.")
+            raise PackError("no_legacy_assets", "No Beta textures or sounds were found. Choose a pack containing terrain.png, gui/ or mob/ textures, or a sounds folder.")
         result.update({
             "ok": True,
             "source": {"path": str(path), "kind": kind, "name": path.stem if kind == "zip" else path.name},
@@ -432,14 +544,8 @@ def _emit(progress, phase: str, current: int, total: int, path: Optional[str] = 
 # players see, "Beta 1.7.3", is the manifest's display_name.
 BETA_PACK_NAME = "Beta-1.7.3"
 BETA_DISPLAY_NAME = "Beta 1.7.3"
-# Same rules as the in-game importer (source/platform/beta_import.c, Coder A
-# 2026-10-30): the manifest "name" is what the Texture Packs list shows
-# (texturepacks_display_name). The previous import in the SAME folder under
-# any spelling ("beta-1.7.3" is that folder on FAT) is replaced whole, never
-# merged; one without the helper/importer manifest is kept, renamed
-# "Beta-1.7.3-old" ("-old2", ...). Earlier imports under other names
-# ("Beta 1.7.3", "minecraft", "b1.7.3", "b1.7.3-<hash>") are removed only when
-# they carry the manifest, i.e. the helper wrote them.
+# Historical names are recognized for legacy cleanup. T3 imports replace
+# only a content-matched, intact helper copy, regardless of folder spelling.
 BETA_REPLACE_RE = re.compile(r"^(beta 1\.7\.3|minecraft|b1\.7\.3(-[0-9a-f]{10})?)$",
                              re.IGNORECASE)
 # Other leftovers of earlier helper versions (with the helper's manifest):
@@ -454,8 +560,40 @@ def _pack_folder_name(name: str) -> str:
 
 
 def _unique_name(name: str) -> str:
-    clean = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip(".-") or "imported-pack"
-    return clean[:48]
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "-", _display_name(name)).strip(".-")
+    clean = clean[:48] or "pack-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    if clean.split(".", 1)[0].upper() in {"CON", "PRN", "AUX", "NUL"} | {
+            prefix + str(n) for prefix in ("COM", "LPT") for n in range(1, 10)}:
+        clean = "pack-" + clean
+    return clean
+
+
+def _display_name(name: str) -> str:
+    normalized = unicodedata.normalize("NFKD", name)
+    clean = "".join(ch for ch in normalized if 32 <= ord(ch) < 127)
+    clean = " ".join(clean.split())
+    # Accents transliterate; scripts absent from the Wii font use a stable
+    # suffix, preserving any readable portion instead of identical placeholders.
+    if any(ord(ch) >= 127 and not unicodedata.combining(ch) for ch in normalized):
+        clean = (clean[:38].strip() + " " if clean else "Pack ") + hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    return clean[:63] or "Pack " + hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+
+
+def _source_digest(path: Path, kind: str, files: list[dict]) -> str:
+    """Hash exact archive bytes or a deterministic folder tree, in bounded RAM."""
+    digest = hashlib.sha256()
+    entries = [("", path)] if kind == "zip" else [
+        (row["path"], path / Path(*PurePosixPath(row["path"]).parts))
+        for row in sorted(files, key=lambda row: row["path"])]
+    for rel, candidate in entries:
+        _reject_reparse(candidate, "source file")
+        if kind != "zip":
+            digest.update(rel.encode("utf-8") + b"\0")
+            digest.update(str(candidate.stat().st_size).encode("ascii") + b"\0")
+        with candidate.open("rb") as stream:
+            for block in iter(lambda: stream.read(64 * 1024), b""):
+                digest.update(block)
+    return digest.hexdigest()
 
 
 def _write_file(root: Path, rel: str, data: bytes) -> dict:
@@ -480,7 +618,6 @@ def _prepare_audio(source_path: Path, source_kind: str, source_files: list[dict]
                    resources_path, staging: Path, import_map: dict, transcoder,
                    limits, warnings, written):
     """Adapt validated inputs to the established importer implementation."""
-    accepted_roots = ("sound/", "newsound/", "music/", "newmusic/", "streaming/")
     inputs = [(source_path, source_kind, source_files)]
     if resources_path is not None:
         resource_root, resource_kind, resource_files = _source_info(resources_path, limits)
@@ -493,9 +630,9 @@ def _prepare_audio(source_path: Path, source_kind: str, source_files: list[dict]
         for input_root, input_kind, entries in inputs:
             for entry in entries:
                 logical = entry.get("logical_path", entry["path"])
-                if entry["category"] != "audio" or not logical.casefold().startswith(accepted_roots):
+                if entry["category"] != "audio" or not _audio_file(logical, import_map):
                     continue
-                data = _read_source(input_root, input_kind, entry["path"], limits["file_bytes"])
+                data = _read_source(input_root, input_kind, entry.get("archive_path", entry["path"]), limits["file_bytes"])
                 target = provider / Path(*PurePosixPath(logical).parts)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():
@@ -506,7 +643,6 @@ def _prepare_audio(source_path: Path, source_kind: str, source_files: list[dict]
                 target.write_bytes(data)
                 staged_any = True
         if not staged_any:
-            warnings.append("No compatible owned audio was found; existing/default audio remains effective.")
             return
 
         native = _find_transcoder(transcoder)
@@ -527,15 +663,19 @@ def _prepare_audio(source_path: Path, source_kind: str, source_files: list[dict]
             finally:
                 importer.FROZEN_MAPPING = previous_mapping
         statuses = []
+        skipped_files = []
         for row in results:
             statuses.append(row.get("status"))
             statuses.extend(variant.get("status") for variant in row.get("variants", ()))
+            for variant in [row] + row.get("variants", []):
+                if variant.get("status", "").startswith("skipped_") and variant.get("source"):
+                    skipped_files.append(Path(variant["source"]).relative_to(provider).as_posix())
         skipped = [status for status in statuses
                    if status in ("skipped_variant_overflow", "skipped_transcode_failed")]
         if skipped:
-            warnings.append("Some sound effects were skipped because conversion failed or the engine variant limit was reached.")
+            warnings.append("Sound files skipped (conversion failed or too many variants): " + ", ".join(skipped_files))
         if "skipped_duplicate_name" in statuses:
-            warnings.append("A duplicate music filename was skipped according to the legacy importer precedence rule.")
+            warnings.append("Duplicate music files skipped: " + ", ".join(skipped_files))
         for path in sorted(p for p in staging.rglob("*") if p.is_file()):
             rel = path.relative_to(staging).as_posix()
             if rel in before:
@@ -634,8 +774,12 @@ def _auto_resources(jar: Path, scratch: Path):
 
 
 def prepare(source, destination, look="crisp", progress=None, *, resources_path=None,
-            transcoder=None, mapping_path=None, import_mapping_path=None, limits=None) -> dict:
-    """Convert *source* into a new, immutable prepared-pack directory."""
+            transcoder=None, mapping_path=None, import_mapping_path=None, limits=None,
+            discover_resources=True) -> dict:
+    """Convert *source* into a new, immutable prepared-pack directory.
+
+    Set discover_resources=False to skip automatic audio discovery for a jar.
+    """
     with tempfile.TemporaryDirectory(prefix="cavewii-sounds-") as scratch:
         notes = []
         try:
@@ -655,12 +799,22 @@ def prepare(source, destination, look="crisp", progress=None, *, resources_path=
                     source = found
                     if note:
                         notes.append(note)
-            if resources_path is None and picked_source.is_file():
+            if (discover_resources and resources_path is None and picked_source.is_file()
+                    and picked_source.suffix.lower() == ".jar"):
+                jar_scan = inspect(picked_source, limits=limits)
+                logical_paths = {f.get("logical_path", f["path"]).casefold() for f in jar_scan["files"]}
                 # No sounds folder chosen: look where the launcher keeps Beta's
                 # sounds for this jar (2026-10-30 real-Wii run: the real
                 # .minecraft/versions/b1.7.3/b1.7.3.jar imported NO audio
                 # because nothing searched .minecraft/resources).
-                found, note = _auto_resources(picked_source, Path(scratch) / "auto")
+                found, note = (_auto_resources(picked_source, Path(scratch) / "auto")
+                               if (jar_scan["ok"] and is_client_jar("zip", jar_scan["files"])
+                                   and "net/minecraft/client/minecraft.class" in logical_paths
+                                   and all(any(alias.casefold() in logical_paths
+                                               for alias in spec.get("source_names", [dest]))
+                                           for dest, spec in _load_conversion(mapping_path)[1]["assets"].items()
+                                           if spec.get("strategy") not in ("composite_only", "bundled_only", "animation_sheet")))
+                               else (None, None))
                 if found is not None:
                     resources_path = found
                     notes.append(note)
@@ -701,6 +855,11 @@ def _prepare(source, destination, look="crisp", progress=None, *, resources_path
         destination = Path(destination).expanduser()
         _reject_reparse(destination, "preparation destination")
         source_path = Path(scan["source"]["path"])
+        source_identity = {"name": scan["source"]["name"], "kind": scan["source"]["kind"],
+                           "sha256": _source_digest(source_path, scan["source"]["kind"], scan["files"])}
+        if resources_path is not None:
+            rpath, rkind, rfiles = _source_info(resources_path, lim)
+            source_identity["resources_sha256"] = _source_digest(rpath, rkind, rfiles)
         if destination.resolve() == source_path or (source_path.is_dir() and destination.resolve().is_relative_to(source_path)):
             raise PackError("destination_inside_source", "destination must be separate from the source")
         destination.mkdir(parents=True, exist_ok=True)
@@ -733,12 +892,16 @@ def _prepare(source, destination, look="crisp", progress=None, *, resources_path
             if dest:
                 selected.append((entry, logical, dest))
         audio_only = not selected and scan["totals"]["audio"] > 0
-        if not selected and not audio_only:
-            raise PackError("no_supported_assets", "no supported legacy texture paths were found")
         # A client jar ships every texture the game draws. One that lacks any
         # is damaged or modded: refuse it by name instead of importing "OK"
         # with bundled art in the gaps (2026-10-30 audit F2).
         if is_client_jar(scan["source"]["kind"], scan["files"]):
+            if scan["source"]["kind"] != "zip" or source_path.suffix.casefold() != ".jar":
+                raise PackError(
+                    "minecraft_game_code",
+                    "This source contains Minecraft game code, not a texture pack. "
+                    "Use the original b1.7.3.jar or a plain texture pack zip. "
+                    "Nothing was installed.")
             present = {dest for _entry, _logical, dest in selected}
             missing = [dest for dest in client_jar_textures(conversion_map) if dest not in present]
             if missing:
@@ -750,6 +913,10 @@ def _prepare(source, destination, look="crisp", progress=None, *, resources_path
                     "It is damaged or modded. Pick an unmodified b1.7.3.jar (the Minecraft "
                     "Launcher re-downloads it if you start Beta 1.7.3 once). Nothing was "
                     "installed.".format(len(missing), shown), missing[0])
+        if not selected and not audio_only:
+            if any(f["path"].lower().endswith(".zip") for f in scan["files"]):
+                raise PackError("nested_archive", "This pack contains another ZIP; unzip it first, then choose the pack inside.")
+            raise PackError("no_supported_assets", "No usable Beta textures were found. Choose a pack containing terrain.png, gui/ or mob/ textures.")
         # Every image the pack DOES supply must convert. A corrupt, odd-sized
         # or unsupported-scale (e.g. 256x) file used to be swapped for CavEX's
         # own art while the import reported success, so the player saw the
@@ -757,8 +924,12 @@ def _prepare(source, destination, look="crisp", progress=None, *, resources_path
         # stops the import and names the file and the reason.
         for index, (entry, logical, dest) in enumerate(selected, 1):
             _emit(progress, "convert", index, len(selected), logical)
-            data = _read_source(source_path, scan["source"]["kind"], entry["path"], lim["file_bytes"])
+            data = _read_source(source_path, scan["source"]["kind"], entry.get("archive_path", entry["path"]), lim["file_bytes"])
             try:
+                if dest == "mob/char.png" and conversion._png_dimensions(data, dest, conversion_map["limits"]) == (64, 64):
+                    report_files.append({"path": logical, "category": "texture", "status": "skipped"})
+                    result["warnings"].append("Skipped {0}: 64x64 is a newer player skin, not the Beta 64x32 layout; bundled player art will be used.".format(logical))
+                    continue
                 converted = conversion.convert_image(data, dest, look,
                                                      conversion_map=conversion_map)
             except Exception as exc:
@@ -779,7 +950,7 @@ def _prepare(source, destination, look="crisp", progress=None, *, resources_path
             logical = entry.get("logical_path", entry["path"])
             if not audio_only and logical.casefold() == "title/splashes.txt":
                 data = _read_source(source_path, scan["source"]["kind"],
-                                    entry["path"], lim["file_bytes"])
+                                    entry.get("archive_path", entry["path"]), lim["file_bytes"])
                 record = _write_file(staging, "title/splashes.txt", data)
                 record.update({"source": logical, "category": "text", "status": "copied"})
                 written.append(record)
@@ -789,14 +960,21 @@ def _prepare(source, destination, look="crisp", progress=None, *, resources_path
         # real b1.7.3.jar always produced "22 unsupported layouts", which read
         # like a fault on every successful import (2026-10-30 audit).
         for entry in scan["files"]:
-            if entry["category"] != "image":
-                continue
             logical = entry.get("logical_path", entry["path"])
-            if logical.casefold() in by_source:
+            if logical.casefold() in by_source or logical.casefold() == "title/splashes.txt":
+                continue
+            if entry["category"] == "audio" and _game_file(logical):
                 continue
             status = "reserved" if logical.casefold() in reserved_sources else "unused"
-            report_files.append({"path": logical, "category": "texture", "status": status})
-        selected_destinations = {dest for _entry, _logical, dest in selected}
+            report_files.append({"path": logical, "category": entry["category"], "status": status})
+        unused = [row["path"] for row in report_files if row["status"] in ("unused", "reserved")
+                  and row["path"].casefold() not in ("pack.txt", "pack.png")]
+        if unused:
+            shown = ", ".join(unused[:10])
+            if len(unused) > 10:
+                shown += " and {0} more".format(len(unused) - 10)
+            result["warnings"].append("Skipped files the game does not use: " + shown)
+        selected_destinations = {row["path"] for row in written}
         for dest, spec in assets.items():
             if audio_only:
                 continue
@@ -909,14 +1087,24 @@ def _prepare(source, destination, look="crisp", progress=None, *, resources_path
             raise PackError("no_supported_assets", "No compatible textures or audio could be imported.")
         name = (BETA_PACK_NAME if is_client_jar(scan["source"]["kind"], scan["files"])
                 else _unique_name(scan["source"]["name"]))
+        _, current_kind, current_files = _source_info(source_path, lim)
+        _, current_files = _strip_wrapper(current_files)
+        if _source_digest(source_path, current_kind, current_files) != source_identity["sha256"]:
+            raise PackError("source_changed", "The source pack changed during import. Nothing was installed; try again.")
+        if resources_path is not None:
+            rpath, rkind, rfiles = _source_info(resources_path, lim)
+            if _source_digest(rpath, rkind, rfiles) != source_identity["resources_sha256"]:
+                raise PackError("source_changed", "The sounds folder changed during import. Nothing was installed; try again.")
         manifest = {
             "schema_version": SCHEMA_VERSION,
-            "name": BETA_DISPLAY_NAME if name == BETA_PACK_NAME else name,
+            "name": BETA_DISPLAY_NAME if name == BETA_PACK_NAME else _display_name(scan["source"]["name"]),
+            "folder_name": name,
             "look": look,
-            "source": {"name": scan["source"]["name"], "kind": scan["source"]["kind"]},
+            "source": source_identity,
             "files": [{k: row[k] for k in ("path", "size", "sha256")} for row in written],
         }
-        manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        manifest["manifest_sha256"] = hashlib.sha256(_manifest_bytes(manifest)).hexdigest()
+        manifest_bytes = _manifest_bytes(manifest)
         (staging / MANIFEST_NAME).write_bytes(manifest_bytes)
         final = parent / (_unique_name(name) + "-" + uuid.uuid4().hex[:10])
         os.replace(staging, final)
@@ -935,15 +1123,33 @@ def _prepare(source, destination, look="crisp", progress=None, *, resources_path
 
 def _read_manifest(prepared: Path) -> dict:
     try:
-        manifest = json.loads((prepared / MANIFEST_NAME).read_text(encoding="utf-8"))
+        path = prepared / MANIFEST_NAME
+        if path.stat().st_size > DEFAULT_LIMITS["file_bytes"]:
+            raise PackError("prepared_invalid", "prepared manifest exceeds the size limit")
+        manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise PackError("prepared_invalid", "prepared pack manifest is missing or invalid") from exc
-    if manifest.get("schema_version") != SCHEMA_VERSION or not isinstance(manifest.get("files"), list):
+    if (not isinstance(manifest, dict) or manifest.get("schema_version") != SCHEMA_VERSION
+            or not isinstance(manifest.get("files"), list)):
         raise PackError("prepared_invalid", "prepared pack manifest version is unsupported")
     return manifest
 
 
-def _verify_prepared(prepared: Path, manifest: dict):
+def _manifest_bytes(manifest: dict) -> bytes:
+    return (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _manifest_intact(pack: Path, manifest: dict) -> bool:
+    content = dict(manifest)
+    expected = content.pop("manifest_sha256", None)
+    return (expected == hashlib.sha256(_manifest_bytes(content)).hexdigest()
+            and (pack / MANIFEST_NAME).read_bytes() == _manifest_bytes(manifest))
+
+
+def _verify_prepared(prepared: Path, manifest: dict, game_cache_ok: bool = False):
+    """Every file is a manifest row with its exact bytes. With *game_cache_ok*
+    (an installed copy, never a prepared one) the game's top-level .cavewii/
+    cache is not counted as an unverified file; links inside it still are."""
     for entry in prepared.rglob("*"):
         _reject_reparse(entry, "prepared file or folder")
     expected = set()
@@ -975,12 +1181,14 @@ def _verify_prepared(prepared: Path, manifest: dict):
     if any(p.is_symlink() for p in entries):
         raise PackError("prepared_changed", "prepared directory contains a symbolic link")
     actual = {p.relative_to(prepared).as_posix().casefold() for p in entries if p.is_file()}
+    if game_cache_ok:
+        actual = {rel for rel in actual if not (rel.startswith(GAME_CACHE_DIR + "/"))}
     if actual != expected | {MANIFEST_NAME.casefold()}:
         raise PackError("prepared_changed", "prepared directory contains unverified files")
 
 
 def _boot_path(sd_root: Path) -> Optional[Path]:
-    for relative in ("apps/CavEX/boot.dol", "CavEX-ReCrafted.exe", "CavEX-ReCrafted",
+    for relative in ("apps/cavex-recrafted/boot.dol", "CavEX-ReCrafted.exe", "CavEX-ReCrafted",
                      "cavewii_v2.exe", "cavewii_v2"):
         candidate = sd_root / relative
         if candidate.is_file() and not candidate.is_symlink():
@@ -995,13 +1203,18 @@ def validate_destination(destination, select=True) -> Path:
     if not root_input.is_dir():
         raise PackError("sd_root_missing", "Choose an existing SD card or CavEX folder.")
     root = root_input.resolve()
+    data_home(root)
     boot = _boot_path(root)
     if boot is None:
         raise PackError("game_not_installed",
                         "Put CavEX on the SD card first: copy the release zip's files to the "
-                        "card's top folder (so sd:/apps/CavEX/boot.dol exists), then choose "
+                        "card's top folder (so sd:/apps/cavex-recrafted/boot.dol exists), then choose "
                         "that SD card here. For the PC game, choose the folder with "
                         "CavEX-ReCrafted.exe and config.json.")
+    if boot.parent.name == "cavex-recrafted":
+        with boot.open("rb") as game:
+            if b"CavEX: ReCrafted" not in game.read(32 * 1024 * 1024):
+                raise PackError("game_not_installed", "The app folder does not contain an identified CavEX: ReCrafted build.")
     if select:
         with boot.open("rb") as game:
             audio_capable = b"paths.audiopack\x00" in game.read(32 * 1024 * 1024)
@@ -1090,26 +1303,21 @@ def _load_config(path: Path) -> tuple[dict, Optional[bytes], bool]:
 
 
 def config_targets(root: Path) -> list[tuple[Path, str]]:
-    """Every settings file the game can load at this location, with the
-    shipped default each one falls back to (main.c: config_load_user_or_default
-    reads "config.json" from the working folder, else config_wii.json /
-    config_pc.json beside it).
-
-    A Homebrew Channel launch passes argv[0] = sd:/apps/CavEX/boot.dol,
-    and libfat's fatInitDefault then makes the APP folder the working folder;
-    a launcher without arguments leaves the card root. The release therefore
-    ships config.json in both places (docs/release-install.md section 2), and
-    the helper must switch the pack in both: writing only sd:/config.json left
-    every HBC launch on the default art while the helper said "done"
-    (2026-10-30 audit F1). The app-folder file comes first: it is the one an
-    HBC launch reads. Pack paths stay "texturepacks/<name>": on the Wii
-    config_read_path resolves a relative path from sd:/ (util.c
-    path_from_sd_root), whichever folder the config was read from."""
-    app_boot = root / "apps" / "CavEX" / "boot.dol"
+    """Wii has one settings file inside its identified app home; PC unchanged."""
+    app_boot = root / "apps" / "cavex-recrafted" / "boot.dol"
     if app_boot.is_file() and not app_boot.is_symlink():
-        return [(root / "apps" / "CavEX" / "config.json", "config_wii.json"),
-                (root / "config.json", "config_wii.json")]
+        return [(app_boot.parent / "config.json", "config_wii.json")]
     return [(root / "config.json", "config_pc.json")]
+
+
+def data_home(root: Path) -> Path:
+    """Only the new Wii install owns this namespace. Never write legacy roots."""
+    app = root / "apps" / "cavex-recrafted"
+    if not (app / "boot.dol").is_file():
+        return root
+    _reject_reparse(root / "apps", "apps directory")
+    _reject_reparse(app, "ReCrafted app home")
+    return app
 
 
 def _template_config(config_path: Path, default_name: str) -> tuple[dict, str]:
@@ -1236,7 +1444,7 @@ def old_beta_imports(sd_root, keep: Optional[str] = None) -> list[str]:
     """Earlier helper versions' Beta jar imports (texturepacks/b1.7.3-<hash>,
     texturepacks/minecraft, ...): only folders carrying the helper's own
     manifest, never the current one (*keep*) and never a player's folder."""
-    packs = Path(sd_root) / "texturepacks"
+    packs = data_home(Path(sd_root)) / "texturepacks"
     if not packs.is_dir():
         return []
     found = []
@@ -1256,11 +1464,52 @@ def remove_old_imports(sd_root, names) -> list[str]:
     for name in names:
         if name not in allowed:
             raise PackError("not_an_old_import", "not an earlier helper import; left alone", name)
-        target = Path(sd_root) / "texturepacks" / name
+        target = data_home(Path(sd_root)) / "texturepacks" / name
         _reject_reparse(target, "old pack folder")
         shutil.rmtree(target)
         removed.append(name)
     return removed
+
+
+def _install_target(packs: Path, base: str, manifest: dict) -> tuple[Path, bool]:
+    """Reuse an intact import of these exact inputs; keep every other folder."""
+    entries = {entry.name.casefold(): entry for entry in packs.iterdir()}
+    source = manifest.get("source", {})
+    identity = (source.get("sha256"), source.get("resources_sha256"))
+    for entry in sorted(entries.values(), key=lambda p: p.name.casefold()):
+        if not identity[0]:
+            continue
+        try:
+            _reject_reparse(entry, "existing pack folder")
+            previous = _read_manifest(entry)
+            if not _manifest_intact(entry, previous):
+                continue
+            old_source = previous.get("source", {})
+            if not isinstance(old_source, dict):
+                continue
+            if (old_source.get("sha256"), old_source.get("resources_sha256")) != identity:
+                continue
+            _verify_prepared(entry, previous, game_cache_ok=True)
+            expected_dirs = {parent.as_posix().casefold()
+                             for row in previous["files"]
+                             for parent in PurePosixPath(row["path"]).parents
+                             if parent.as_posix() != "."}
+            actual_dirs = {rel for rel in (p.relative_to(entry).as_posix().casefold()
+                                           for p in entry.rglob("*") if p.is_dir())
+                           if rel != GAME_CACHE_DIR and not rel.startswith(GAME_CACHE_DIR + "/")}
+            if actual_dirs != expected_dirs:
+                continue
+            return entry, True
+        except (PackError, OSError, ValueError, TypeError, KeyError):
+            # No manifest, changed files, extra files/directories or an old
+            # manifest without an input digest: none proves safe replacement.
+            continue
+    index = 1
+    while True:
+        name = base if index == 1 else base[:48 - len(str(index)) - 1] + "-" + str(index)
+        if name.casefold() not in entries:
+            return packs / name, False
+        index += 1
 
 
 def install(prepared, sd_root, select=True, *, progress=None, audio_select=False,
@@ -1291,49 +1540,18 @@ def install(prepared, sd_root, select=True, *, progress=None, audio_select=False
         except PackError as exc:
             result["instructions"] = [str(exc)]
             raise
-        packs = root / "texturepacks"
+        packs = data_home(root) / "texturepacks"
         _reject_reparse(packs, "texturepacks directory")
         packs.mkdir(exist_ok=True)
-        base = _pack_folder_name(manifest.get("name", prepared_path.name))
-        # One folder per pack name: importing the same jar again REPLACES the
-        # helper's earlier copy instead of piling up b1.7.3-<random> folders
-        # (2026-10-30 audit). A same-named folder the helper did not write (no
-        # helper manifest) is never touched; that import gets a unique name.
-        target = packs / base
-        _reject_reparse(target, "existing pack folder")
-        replace_existing = False
-        beta_replaced = []
-        if base == BETA_PACK_NAME:
-            for entry in sorted(packs.iterdir()):
-                same = entry.name.casefold() == BETA_PACK_NAME.casefold()
-                if not (same or BETA_REPLACE_RE.match(entry.name)):
-                    continue
-                _reject_reparse(entry, "existing pack folder")
-                if not entry.is_dir():
-                    continue
-                if (entry / MANIFEST_NAME).is_file():
-                    beta_replaced.append(entry)
-                elif same:
-                    # Not ours: keep the player's files, out of the way.
-                    for index in range(1, 1000):
-                        aside = packs / (BETA_PACK_NAME + ("-old" if index == 1 else "-old%d" % index))
-                        if not aside.exists():
-                            break
-                    os.replace(entry, aside)
-                    result["kept_as"] = aside.name
-        elif target.exists():
-            if target.is_dir() and (target / MANIFEST_NAME).is_file():
-                replace_existing = True
-            else:
-                target = packs / (base + "-" + uuid.uuid4().hex[:10])
+        base = _pack_folder_name(manifest.get("folder_name", manifest.get("name", prepared_path.name)))
         for config_path, _default in config_targets(root):
             _reject_reparse(config_path, "config.json")
-        remnants = list(root.glob(".cavewii-install-*"))
+        remnants = list(data_home(root).glob(".cavewii-install-*"))
         if remnants:
             result["warnings"].append("A previous private install staging directory remains; it is not visible to CavEX and was left untouched.")
         # The staging directory lives beside texturepacks, not inside it, so
         # the game's directory scanner cannot expose an interrupted copy.
-        staging = Path(tempfile.mkdtemp(prefix=".cavewii-install-", dir=root))
+        staging = Path(tempfile.mkdtemp(prefix=".cavewii-install-", dir=data_home(root)))
         rows = manifest["files"]
         for index, row in enumerate(rows, 1):
             _emit(progress, "install", index, len(rows), row["path"])
@@ -1346,30 +1564,45 @@ def install(prepared, sd_root, select=True, *, progress=None, audio_select=False
                 os.fsync(copied.fileno())
             if hashlib.sha256(target_file.read_bytes()).hexdigest() != row["sha256"]:
                 raise PackError("copy_verify_failed", "installed file hash does not match", row["path"])
-        shutil.copyfile(prepared_path / MANIFEST_NAME, staging / MANIFEST_NAME)
-        if beta_replaced:
-            # Every earlier Beta import goes aside first (one of them may BE
-            # the target on a case-insensitive card), then the new pack is
-            # published, then the old copies are deleted. On failure the old
-            # folders come back.
-            retired = []
+        # Check after the copy/progress callbacks: the player may have edited
+        # an earlier import while this one was being prepared for publication.
+        target, replace_existing = _install_target(packs, base, manifest)
+        # The game reads this manifest's name into char shown[64], not pack.txt.
+        # Keep replacement names stable and leave room for the numbered suffix.
+        display = manifest["name"]
+        index = 1
+        if replace_existing:
+            display = _read_manifest(target)["name"]
+        elif target.name.casefold() != base.casefold():
+            index = int(target.name.rsplit("-", 1)[1])
+        used_names = set()
+        for entry in packs.iterdir():
+            if entry == target or not entry.is_dir():
+                continue
             try:
-                for entry in beta_replaced:
-                    aside = root / (".cavewii-replaced-" + uuid.uuid4().hex[:10])
-                    os.replace(entry, aside)
-                    retired.append((aside, entry))
-                os.replace(staging, target)
-            except OSError:
-                for aside, entry in reversed(retired):
-                    os.replace(aside, entry)
-                raise
-            for aside, _entry in retired:
-                shutil.rmtree(aside, ignore_errors=True)
-            result["replaced"] = [entry.name for entry in beta_replaced]
-        elif replace_existing:
+                _reject_reparse(entry, "existing pack folder")
+                other_name = _read_manifest(entry).get("name", entry.name)
+            except (PackError, OSError, ValueError):
+                other_name = entry.name
+            if not isinstance(other_name, str) or not other_name or not all(32 <= ord(ch) < 127 for ch in other_name):
+                other_name = entry.name
+            used_names.add(other_name[:63].casefold())
+        while True:
+            suffix = " ({0})".format(index) if index > 1 else ""
+            shown = display[:63 - len(suffix)] + suffix
+            if shown.casefold() not in used_names:
+                break
+            index += 1
+        installed_manifest = dict(manifest, name=shown, folder_name=target.name)
+        installed_manifest.pop("manifest_sha256", None)
+        installed_manifest["manifest_sha256"] = hashlib.sha256(_manifest_bytes(installed_manifest)).hexdigest()
+        (staging / MANIFEST_NAME).write_bytes(_manifest_bytes(installed_manifest))
+        if not replace_existing and target.name.casefold() != base.casefold():
+            result["warnings"].append("An existing pack was kept. This import uses the unique folder {0}.".format(target.name))
+        if replace_existing:
             # Move the old copy aside (same volume, so atomic), publish the new
             # one, then delete the old: the game never sees a half-written pack.
-            retired = root / (".cavewii-replaced-" + uuid.uuid4().hex[:10])
+            retired = data_home(root) / (".cavewii-replaced-" + uuid.uuid4().hex[:10])
             os.replace(target, retired)
             try:
                 os.replace(staging, target)
@@ -1378,6 +1611,7 @@ def install(prepared, sd_root, select=True, *, progress=None, audio_select=False
                 raise
             shutil.rmtree(retired, ignore_errors=True)
             result["replaced"] = True
+            result["warnings"].append("Replaced the unchanged previous import in {0} (same source content).".format(target.name))
         else:
             os.replace(staging, target)
         staging = None

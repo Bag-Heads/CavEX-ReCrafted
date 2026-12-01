@@ -9,7 +9,8 @@
  * rollback. Two identical worlds take the same seeded random edits; one
  * drains through the production kernel, the other through the frozen
  * bf92f3e33 flood (tests/support/g9_frozen_flood.h, the independent G9 R6
- * oracle) behind the same drain. After every drain and every checkpoint the
+ * oracle), with the 2026-11-05 approved Beta admission re-pin, behind
+ * the same drain. Evidence: tests/oracle/lighting/lightceil/r3-admission.json SHA256 b3ddbeccaa1e96c5d4282cd0f94f3079c91f7369485d2b26fecaa567e6eb863c. After every drain and every checkpoint the
  * ordered (x, y, z, value) write traces, the pop/push/write/depth counts,
  * the retained frontier and every resident column's arrays must be equal.
  */
@@ -28,7 +29,7 @@
 #endif
 #include <m-lib/m-string.h>
 #include "support/test_fixture_dir.h"
-#include "support/g9_frozen_flood.h"
+#include "support/lightceil_beta_admission.h"
 #include "block/blocks.h"
 #include "block/blocks_data.h"
 #include "item/items.h"
@@ -105,7 +106,7 @@ static enum lighting_drain_result frozen_kernel(
 	bool (*get_light)(void*, w_coord_t, w_coord_t, w_coord_t, uint8_t*, uint8_t*),
 	void (*set_light)(void*, w_coord_t, w_coord_t, w_coord_t, uint8_t), void* user) {
 	(void)set_light;
-	return g9_frozen_kernel(q, ignore_sky_light, ceiling, pops, st,
+	return lightceil_beta_reference(q, ignore_sky_light, ceiling, pops, st,
 		get_block, get_light, frozen_write, user);
 }
 

@@ -96,6 +96,9 @@ void gfx_blending(enum gfx_blend b) { (void)b; }
 void gfx_cull_func(enum cull_func f) { (void)f; }
 void gfx_entity_modulate(float r, float g, float b) { (void)r; (void)g; (void)b; }
 void gfx_entity_tint(float r, float g, float b, float a) { (void)r; (void)g; (void)b; (void)a; }
+void gfx_entity_tint_current(float* r, float* g, float* b, float* a) {
+	*r = *g = *b = *a = 0.0f;
+}
 void gfx_draw_quads(size_t n, const int16_t* p, const uint8_t* c, const uint16_t* uv) {
 	(void)n; (void)p; (void)c; (void)uv;
 }
@@ -107,6 +110,16 @@ void render_item_flat(struct item* item, struct item_data* stack, mat4 mv, bool 
 	(void)item; (void)stack; (void)mv; (void)ui; (void)env;
 }
 void render_item_update_light(uint8_t l) { (void)l; }
+/* PUMPKIN-HEAD-PARITY: render_entity_biped's worn-block draw (no player in
+ * this test wears anything; tests/test_pumpkin_head.c covers it). */
+void render_item_block(struct item* item, struct item_data* stack, mat4 mv,
+					   bool ui, enum render_item_env env) {
+	(void)item; (void)stack; (void)mv; (void)ui; (void)env;
+}
+bool render_item_block_worn(int id, uint8_t metadata, uint8_t light, mat4 view) {
+	(void)id; (void)metadata; (void)light; (void)view;
+	return false;
+}
 void entity_shadow(struct entity* e, struct AABB* a, mat4 view) { (void)e; (void)a; (void)view; }
 int underwater_overlay_sample_y(float p, float h, float o) { (void)h; (void)o; return (int)p; }
 float light_brightness_current(uint8_t light) { (void)light; return 1.0f; }
@@ -255,7 +268,8 @@ int main(void) {
 	check_cube_at("biped body (zombie)", 1, 16, 16, 8, 12, 4);
 
 	begin();
-	render_entity_player(view, 0.0f, 0.0f, 0.0f, 0, 0, false, 0.0f, false, NULL);
+	render_entity_player(view, 0.0f, 0.0f, 0.0f, 0, 0, false, 0.0f, false, NULL,
+		&texture_mob_char);
 	check_cube("biped head (player)", 0, 0, 8, 8, 8);
 	check_cube_at("biped body (player)", 1, 16, 16, 8, 12, 4);
 

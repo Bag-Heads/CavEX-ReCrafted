@@ -9,6 +9,7 @@
 	(at your option) any later version.
 */
 
+#include "../util.h"
 #include "../entity/entity_painting.h" // painting_art_by_title (MP_EVENT_ENTITY_PAINTING)
 #include "mp_entity_flags.h" // animation-parity pass: pure metadata byte0 decode
 #include "server_interface.h" // health_wire_to_internal (Packet8 scale seam)
@@ -52,7 +53,7 @@ static void cw_dispatch_trace(int kind, int packet_type) {
 	if(budget == 0 || CW_SD_TRACE_OFF())
 		return;
 	budget--;
-	FILE* f = fopen("sd:/cw_boot_trace.txt", "a");
+	FILE* f = fopen(storage_file(STORAGE_BOOT_TRACE), "a");
 	if(!f)
 		return;
 	fprintf(f, "process_event kind=%d ptype=%d\n", kind, packet_type);
@@ -97,7 +98,7 @@ static void cw_stack_paint(void) {
 	cw_paint_floor = (uint32_t*)lo;
 	if(CW_SD_TRACE_OFF())
 		return;
-	FILE* f = fopen("sd:/cw_boot_trace.txt", "a");
+	FILE* f = fopen(storage_file(STORAGE_BOOT_TRACE), "a");
 	if(f) {
 		fprintf(f, "stack_paint sp=%08lx top=%08lx painted=%lu\n",
 				(unsigned long)sp, (unsigned long)(uintptr_t)__ppc_main_sp,
@@ -114,7 +115,7 @@ static void cw_stack_scan(const char* label) {
 		p++;
 	unsigned long left
 		= (unsigned long)((uintptr_t)p - (uintptr_t)cw_paint_floor) + 4096u;
-	FILE* f = fopen("sd:/cw_boot_trace.txt", "a");
+	FILE* f = fopen(storage_file(STORAGE_BOOT_TRACE), "a");
 	if(f) {
 		fprintf(f, "%s stack_left=%lu low=%08lx\n", label, left,
 				(unsigned long)(uintptr_t)p);
@@ -127,7 +128,7 @@ static void cw_dispatch_trace_bare(const char* label) {
 	if(budget == 0 || CW_SD_TRACE_OFF())
 		return;
 	budget--;
-	FILE* f = fopen("sd:/cw_boot_trace.txt", "a");
+	FILE* f = fopen(storage_file(STORAGE_BOOT_TRACE), "a");
 	if(!f)
 		return;
 	fprintf(f, "%s\n", label);
@@ -740,6 +741,7 @@ void remote_process_srpc(struct server_rpc* call, void* user) {
 				remote_flush_sign_edit(impl);
 				return;
 			}
+			if(window == REMOTE_SIGN_EDIT_WINDOW) return;
 			struct mp_frame frame;
 			if(mp_encode_close_window(&frame, (int8_t)window))
 				queue_frame_playing(impl, &frame);
@@ -1062,20 +1064,103 @@ static void remote_own_status_sound(struct server_remote_impl* remote,
 	aux_sfx_sound(SOUND_RANDOM_HURT, px, py, pz, 1.0f, (a - b) * 0.2f + 1.0f);
 }
 
-/* mp-effects: Beta's PlayerControllerMP.syncCurrentPlayItem (:132-138)
- * compares inventory.currentItem with the last sent slot every tick. After a
- * login or respawn the server's player holds slot 0 (a fresh EntityPlayerMP;
- * currentItem is not saved), while this client keeps its selection, so the
- * selection is re-sent once there -- only when it differs from that 0, as
- * syncCurrentPlayItem's compare does (a slot-0 login stays byte-identical).
- * Without it the server places/uses the wrong item until the next scroll. */
-static void remote_resync_held_slot(struct server_remote_impl* remote) {
+/* Beta PlayerControllerMP.syncCurrentPlayItem (:132-138) compares the
+ * selected slot with its last sent value. Login's initial zero needs no
+ * packet. Respawn replaces InventoryPlayer (currentItem=0); force that zero
+ * when the old selection differed, including a server-side dimension move
+ * that retained the old held slot. */
+static void remote_resync_held_slot(struct server_remote_impl* remote, bool force_zero) {
 	int slot = clin_selected_hotbar_slot();
-	if(slot <= 0)
+	if(slot < 0 || (slot == 0 && !force_zero))
 		return;
 	struct mp_frame frame;
 	if(mp_encode_block_item_switch(&frame, (int16_t)slot))
 		(void)queue_frame_playing(remote, &frame);
+}
+
+/* The reliable main-thread backlog may outlive the inbox drained at pump
+ * entry. At Packet9 it still belongs to the OLD player: flush it through
+ * the normal bounded mailbox, retiring only window actions before another
+ * Packet100 can reuse an id. Other reliable messages keep their FIFO order. */
+static void remote_retire_window_request(struct server_rpc* call, void* owner) {
+	switch(call->type) {
+		case SRPC_WINDOW_CLICK:
+		case SRPC_WINDOW_DROP:
+		case SRPC_WINDOW_TRANSACTION:
+		case SRPC_WINDOW_CLOSE:
+		case SRPC_SIGN_SET:
+			return;
+		default:
+			remote_process_srpc(call, owner);
+	}
+}
+
+void remote_dispatch_block_action(int32_t nx, int32_t ny, int32_t nz,
+	uint8_t b1, uint8_t b2) {
+	/* instrumentType 0..4 map directly onto enum note_instrument's own
+	 * values; anything else falls through to harp, exactly like
+	 * Beta's own if-chain (no else/default that rejects). pitch is
+	 * consumed as the raw 0..255 byte -- noteblock_pitch's formula is
+	 * valid over that whole domain, not just the local note block's
+	 * own 0..24 state range. [740c583 BlockNote.playBlock]
+	 *
+	 * Adversarial-review MINOR closure: Beta's own World.playNoteAt
+	 * gates this entirely on `getBlockId(x,y,z) > 0` -- if the block
+	 * isn't there client-side (stale/unloaded chunk), Beta plays
+	 * NOTHING. Mirror that via clin_world_block_present (server_
+	 * remote.c has no gstate access of its own; see that seam's own
+	 * comment). [740c583 World.playNoteAt]
+	 * Deviation, documented not fixed: Beta's playBlock also calls
+	 * spawnParticle("note", ...) alongside the sound; this engine
+	 * has no client-driven remote particle-spawn RPC yet, so that
+	 * particle is dropped here -- cosmetic only, no simulation
+	 * effect. [740c583 BlockNote.playBlock]
+	 *
+	 * mp-effects (2026-10-29): superseded. Packet54 is a generic
+	 * BLOCK EVENT: World.playNoteAt calls
+	 * Block.blocksList[id].playBlock(world,x,y,z,b1,b2) for whatever
+	 * block is at (x,y,z) [740c583 World.playNoteAt:2339-2344]. The
+	 * client seam dispatches on the client world's block: a note
+	 * block also spawns its "note" particle (BlockNote.playBlock:69),
+	 * a piston runs its own client-side extend/retract
+	 * (BlockPistonBase.playBlock:82-170), anything else is a no-op
+	 * (and no longer plays a harp note). The sound is emitted here. */
+	enum clin_block_event_result what
+		= clin_remote_block_event(nx, ny, nz, b1, b2);
+	struct client_rpc call = {
+		.type = CRPC_SOUND,
+		.payload.sound = {
+			.pos = {(float)nx + 0.5f, (float)ny + 0.5f,
+				(float)nz + 0.5f},
+		},
+	};
+	if(what == CLIN_BLOCK_EVENT_NOTE) {
+		switch(b1) {
+			case 1: call.payload.sound.sound_id = SOUND_NOTE_BD; break;
+			case 2: call.payload.sound.sound_id = SOUND_NOTE_SNARE; break;
+			case 3: call.payload.sound.sound_id = SOUND_NOTE_HAT; break;
+			case 4:
+				call.payload.sound.sound_id = SOUND_NOTE_BASSATTACK;
+				break;
+			default: call.payload.sound.sound_id = SOUND_NOTE_HARP; break;
+		}
+		call.payload.sound.vol = 3.0f;
+		call.payload.sound.pitch = noteblock_pitch(b2);
+	} else if(what == CLIN_BLOCK_EVENT_PISTON_OUT) {
+		/* "tile.piston.out" 0.5F, rand*0.25F+0.6F, only after
+		 * tryExtend succeeded. The client's own unsynced roll, fixed
+		 * at its midpoint like the explosion/door sounds here. */
+		call.payload.sound.sound_id = SOUND_TILE_PISTON_OUT;
+		call.payload.sound.vol = 0.5f;
+		call.payload.sound.pitch = 0.725f;
+	} else if(what == CLIN_BLOCK_EVENT_PISTON_IN) {
+		/* "tile.piston.in" 0.5F, rand*0.15F+0.6F, unconditional. */
+		call.payload.sound.sound_id = SOUND_TILE_PISTON_IN;
+		call.payload.sound.vol = 0.5f;
+		call.payload.sound.pitch = 0.675f;
+	} else
+		return; /* no chunk, air, or a block whose playBlock is empty */
+	clin_process_direct_remote(&call);
 }
 
 bool process_event(struct server_remote* owner,
@@ -1297,7 +1382,7 @@ bool process_event(struct server_remote* owner,
 #ifdef PLATFORM_WII
 			cw_dispatch_trace_bare("post_keepalive");
 #endif
-			remote_resync_held_slot(remote); /* mp-effects: Packet16 */
+			remote_resync_held_slot(remote, false); /* mp-effects: Packet16 */
 			break;
 		case MP_EVENT_UPDATE_TIME: {
 			struct client_rpc call = {
@@ -1388,7 +1473,6 @@ bool process_event(struct server_remote* owner,
 			clin_process_direct_remote(&call);
 		} break;
 		case MP_EVENT_RESPAWN: {
-			remote->active_window = 0;
 			int8_t new_dimension = event->packet.payload.respawn_dimension;
 			if(new_dimension != WORLD_DIM_NETHER
 			   && new_dimension != WORLD_DIM_OVERWORLD) {
@@ -1396,7 +1480,23 @@ bool process_event(struct server_remote* owner,
 					"unsupported remote respawn dimension");
 				break;
 			}
+			/* No concurrent producer: input/pending/pump all run on main.
+			 * Each pass returns mailbox tokens; the finite backlog drains. */
+			do {
+				svin_rpc_flush_pending();
+				svin_process_messages(remote_retire_window_request, owner, false);
+			} while(svin_pending_count());
+			bool held_slot_changed = clin_selected_hotbar_slot() > 0;
 			thread_mutex_lock(&remote->lock);
+			/* Packet9 replaces the player/container in BOTH dimensions:
+			 * RetroMCP NetClientHandler.func_9448_a -> Minecraft.respawn.
+			 * Pending sign edits belong to the old body/world; never flush
+			 * them at old coordinates after the server changed dimension. */
+			remote->active_window = 0;
+			remote->sign_edit.active = false;
+			remote->sign_place_pending.armed = false;
+			remote->progress_window = 0;
+			remote->progress_cook = remote->progress_burn = remote->progress_fuel = 0;
 			bool dimension_changed = new_dimension != remote->dimension;
 			if(dimension_changed) {
 				remote->dimension = new_dimension;
@@ -1450,6 +1550,7 @@ bool process_event(struct server_remote* owner,
 				remote->mounted_vehicle_id = -1;
 				clin_process_direct_remote(&release);
 			}
+			clin_remote_respawn_windows();
 			if(!dimension_changed) {
 				/* Fix (2026-08-30, respawn-hunt investigation residual):
 				 * Beta's respawn always installs a FRESH, full-health player
@@ -1483,7 +1584,7 @@ bool process_event(struct server_remote* owner,
 					= health_wire_to_internal(20),
 				};
 				clin_process_direct_remote(&respawn_health);
-				remote_resync_held_slot(remote); /* mp-effects: Packet16 */
+				remote_resync_held_slot(remote, held_slot_changed); /* mp-effects: Packet16 */
 				break; /* Same-dimension respawn: no world swap [740c583
 						* NetClientHandler.handleRespawn]. */
 			}
@@ -1509,7 +1610,7 @@ bool process_event(struct server_remote* owner,
 				},
 			};
 			clin_process_direct_remote(&reset);
-			remote_resync_held_slot(remote); /* mp-effects: Packet16 */
+			remote_resync_held_slot(remote, held_slot_changed); /* mp-effects: Packet16 */
 		} break;
 		case MP_EVENT_MULTI_BLOCK_CHANGE: {
 			const struct mp_multi_block_change* change
@@ -1679,7 +1780,8 @@ bool process_event(struct server_remote* owner,
 			int8_t window = event->packet.payload.update_progressbar.window;
 			int16_t bar = event->packet.payload.update_progressbar.bar;
 			int16_t value = event->packet.payload.update_progressbar.value;
-			if(window < 0 || (bar != 0 && bar != 1 && bar != 2))
+			if(window < 0 || (uint8_t)window != remote->active_window
+			   || (bar != 0 && bar != 1 && bar != 2))
 				break; /* Retained-but-unhandled bar id: no non-furnace
 						* consumer exists yet [740c583
 						* Packet105UpdateProgressbar]. */
@@ -2537,21 +2639,15 @@ bool process_event(struct server_remote* owner,
 					= entry->ghast_attacking;
 			}
 			clin_process_direct_remote(&call);
-			/* Render follow-up: Packet33/34's look half (has_look) forwarded
-			 * the SAME way Packet32 does below -- REMOTE_ENTITY_PLAYER and
-			 * REMOTE_ENTITY_MOB both have a client-side consumer as of
-			 * 2026-08-26 residual item 2 (client_interface.c's
-			 * CRPC_ENTITY_LOOK case gates on ENTITY_REMOTE_PLAYER/
-			 * ENTITY_MONSTER; a mob's head yaw approaches this wire target via
-			 * its OWN dedicated pair -- entity.h's network_head_yaw comment --
-			 * falling back to movement-derived once consumed, Beta's
-			 * non-rotating case), so this is still scoped by kind rather than
-			 * sent unconditionally like CRPC_ENTITY_MOVE above (no other kind
-			 * has any orientation consumer). [740c583 Packet33RelEntityMoveLook]
-			 * [740c583 Packet34EntityTeleport] */
+			/* Packet33/34 forward wire look to players, mob heads and boats.
+			 * Boats convert this RPC's engine-frame degrees to Beta-frame
+			 * radians in the consumer, then approach over 3+4 ticks.
+			 * [NetClientHandler.handleEntity/handleEntityTeleport,
+			 * EntityBoat.setPositionAndRotation2, RetroMCP b1.7.3]. */
 			if(has_look
 			   && (entry->kind == REMOTE_ENTITY_PLAYER
-				   || entry->kind == REMOTE_ENTITY_MOB)) {
+				   || entry->kind == REMOTE_ENTITY_MOB
+				   || entry->kind == REMOTE_ENTITY_BOAT)) {
 				struct client_rpc look = {
 					.type = CRPC_ENTITY_LOOK,
 					.payload.entity_look = {
@@ -2579,14 +2675,23 @@ bool process_event(struct server_remote* owner,
 				= mp_byte_angle_to_degrees(event->packet.payload.entity_look.yaw);
 			entry->pitch = mp_byte_angle_to_degrees(
 				event->packet.payload.entity_look.pitch);
-			/* Render follow-up (2026-08-19; extended to mobs 2026-08-26
-			 * residual item 2): forward it the same way the
-			 * REL_ENTITY_MOVE_LOOK/ENTITY_TELEPORT branch above does, scoped
-			 * to REMOTE_ENTITY_PLAYER and REMOTE_ENTITY_MOB -- both now have a
-			 * client-side consumer for a networked head yaw (see that
-			 * branch's own comment). [740c583 Packet32EntityLook] */
+			/* Same look consumers as Packet33/34 above; Packet32 carries no
+			 * position delta. [NetClientHandler.handleEntity, RetroMCP b1.7.3]. */
 			if(entry->kind == REMOTE_ENTITY_PLAYER
-			   || entry->kind == REMOTE_ENTITY_MOB) {
+			   || entry->kind == REMOTE_ENTITY_MOB
+			   || entry->kind == REMOTE_ENTITY_BOAT) {
+				/* Packet32 is handleEntity with zero movement: it ALSO resets
+				 * the boat's position target, velocity and increments (3+4).
+				 * RetroMCP b1.7.3 NetClientHandler:216-227, EntityBoat:102-112. */
+				if(entry->kind == REMOTE_ENTITY_BOAT) {
+					struct client_rpc move = {.type = CRPC_ENTITY_MOVE,
+						.payload.entity_move = {.entity_id = (uint32_t)id,
+							.pos = {(float)mp_fixed32_to_double(entry->server_x),
+								(float)mp_fixed32_to_double(entry->server_y),
+								(float)mp_fixed32_to_double(entry->server_z)},
+							.approach_ticks = 3}};
+					clin_process_direct_remote(&move);
+				}
 				struct client_rpc look = {
 					.type = CRPC_ENTITY_LOOK,
 					.payload.entity_look = {
@@ -2876,77 +2981,11 @@ bool process_event(struct server_remote* owner,
 			remote->chat_lines_received++;
 			clin_process_direct_remote(&call);
 		} break;
-		case MP_EVENT_NOTE_BLOCK: {
-			/* instrumentType 0..4 map directly onto enum note_instrument's own
-			 * values; anything else falls through to harp, exactly like
-			 * Beta's own if-chain (no else/default that rejects). pitch is
-			 * consumed as the raw 0..255 byte -- noteblock_pitch's formula is
-			 * valid over that whole domain, not just the local note block's
-			 * own 0..24 state range. [740c583 BlockNote.playBlock]
-			 *
-			 * Adversarial-review MINOR closure: Beta's own World.playNoteAt
-			 * gates this entirely on `getBlockId(x,y,z) > 0` -- if the block
-			 * isn't there client-side (stale/unloaded chunk), Beta plays
-			 * NOTHING. Mirror that via clin_world_block_present (server_
-			 * remote.c has no gstate access of its own; see that seam's own
-			 * comment). [740c583 World.playNoteAt]
-			 * Deviation, documented not fixed: Beta's playBlock also calls
-			 * spawnParticle("note", ...) alongside the sound; this engine
-			 * has no client-driven remote particle-spawn RPC yet, so that
-			 * particle is dropped here -- cosmetic only, no simulation
-			 * effect. [740c583 BlockNote.playBlock]
-			 *
-			 * mp-effects (2026-10-29): superseded. Packet54 is a generic
-			 * BLOCK EVENT: World.playNoteAt calls
-			 * Block.blocksList[id].playBlock(world,x,y,z,b1,b2) for whatever
-			 * block is at (x,y,z) [740c583 World.playNoteAt:2339-2344]. The
-			 * client seam dispatches on the client world's block: a note
-			 * block also spawns its "note" particle (BlockNote.playBlock:69),
-			 * a piston runs its own client-side extend/retract
-			 * (BlockPistonBase.playBlock:82-170), anything else is a no-op
-			 * (and no longer plays a harp note). The sound is emitted here. */
-			int32_t nx = event->packet.payload.note_block.x;
-			int32_t ny = event->packet.payload.note_block.y;
-			int32_t nz = event->packet.payload.note_block.z;
-			uint8_t b1 = event->packet.payload.note_block.instrument;
-			uint8_t b2 = event->packet.payload.note_block.pitch;
-			enum clin_block_event_result what
-				= clin_remote_block_event(nx, ny, nz, b1, b2);
-			struct client_rpc call = {
-				.type = CRPC_SOUND,
-				.payload.sound = {
-					.pos = {(float)nx + 0.5f, (float)ny + 0.5f,
-						(float)nz + 0.5f},
-				},
-			};
-			if(what == CLIN_BLOCK_EVENT_NOTE) {
-				switch(b1) {
-					case 1: call.payload.sound.sound_id = SOUND_NOTE_BD; break;
-					case 2: call.payload.sound.sound_id = SOUND_NOTE_SNARE; break;
-					case 3: call.payload.sound.sound_id = SOUND_NOTE_HAT; break;
-					case 4:
-						call.payload.sound.sound_id = SOUND_NOTE_BASSATTACK;
-						break;
-					default: call.payload.sound.sound_id = SOUND_NOTE_HARP; break;
-				}
-				call.payload.sound.vol = 3.0f;
-				call.payload.sound.pitch = noteblock_pitch(b2);
-			} else if(what == CLIN_BLOCK_EVENT_PISTON_OUT) {
-				/* "tile.piston.out" 0.5F, rand*0.25F+0.6F, only after
-				 * tryExtend succeeded. The client's own unsynced roll, fixed
-				 * at its midpoint like the explosion/door sounds here. */
-				call.payload.sound.sound_id = SOUND_TILE_PISTON_OUT;
-				call.payload.sound.vol = 0.5f;
-				call.payload.sound.pitch = 0.725f;
-			} else if(what == CLIN_BLOCK_EVENT_PISTON_IN) {
-				/* "tile.piston.in" 0.5F, rand*0.15F+0.6F, unconditional. */
-				call.payload.sound.sound_id = SOUND_TILE_PISTON_IN;
-				call.payload.sound.vol = 0.5f;
-				call.payload.sound.pitch = 0.675f;
-			} else
-				break; /* no chunk, air, or a block whose playBlock is empty */
-			clin_process_direct_remote(&call);
-		} break;
+		case MP_EVENT_NOTE_BLOCK:
+			thread_mutex_lock(&remote->lock);
+			remote_block_action_locked(remote, event, true);
+			thread_mutex_unlock(&remote->lock);
+			break;
 		case MP_EVENT_EXPLOSION: {
 			double ex = event->packet.payload.explosion.x;
 			double ey = event->packet.payload.explosion.y;

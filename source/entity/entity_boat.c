@@ -23,14 +23,19 @@
 
 #include "../block/aabb.h"
 #include "../block/blocks_data.h"
-#include "../graphics/render_item.h"
+#include "../game/game_state.h" /* gstate.remote_session: Beta's multiplayerWorld branch */
+#include "../graphics/render_boat_model.h"
+#include "../platform/gfx.h"
+#include "../platform/texture.h"
 #include "../item/items.h"
 #include "../network/client_interface.h"
 #include "../network/server_interface.h"
 #include "../network/server_local.h"
 #include "../network/server_local_state.h" // full server state (split from server_local.h)
 #include "entity.h"
+#include "entity_local_player.h" /* STATS-PARITY r3: vehicle landing -> rider fall */
 #include "entity_boat.h"
+#include "../particle.h"
 
 // Server tracker cadence: the boat's onUpdate physics are shared+deterministic
 // between client and server (no RNG), so only periodic drift correction is
@@ -130,9 +135,34 @@ void boat_place_position(w_coord_t hit_x, w_coord_t hit_y, w_coord_t hit_z,
 	out[2] = (float)hit_z + 0.5f;
 }
 
+// Turn-toward-motion yaw [740c583: EntityBoat.onUpdate]. Beta computes
+// this in DEGREES from the BACKWARD delta (prevPos - pos); CaveWii
+// stores yaw in radians (orient[0]), so the wrap/clamp constants are
+// pre-converted (BOAT_YAW_TURN_MAX_RAD) rather than re-deriving degrees.
+static void boat_turn_toward_motion(struct entity* e) {
+	float dx = e->pos_old[0] - e->pos[0];
+	float dz = e->pos_old[2] - e->pos[2];
+	if(dx * dx + dz * dz > 0.001f) {
+		float target = atan2f(dz, dx);
+		float delta = target - e->orient[0];
+		while(delta >= GLM_PIf)
+			delta -= 2.0f * GLM_PIf;
+		while(delta < -GLM_PIf)
+			delta += 2.0f * GLM_PIf;
+		if(delta > BOAT_YAW_TURN_MAX_RAD)
+			delta = BOAT_YAW_TURN_MAX_RAD;
+		if(delta < -BOAT_YAW_TURN_MAX_RAD)
+			delta = -BOAT_YAW_TURN_MAX_RAD;
+		e->orient[0] += delta;
+	}
+}
+
 bool boat_advance(struct entity* e) {
 	assert(e);
 	glm_vec3_copy(e->pos, e->pos_old);
+	/* Beta EntityBoat.onUpdate -> Entity.onEntityUpdate snapshots rotation
+	 * before movement, so RenderManager interpolates this tick's yaw pair. */
+	glm_vec2_copy(e->orient, e->orient_old);
 
 	// Hit shake/damage decay, 1/tick.
 	// [740c583: EntityBoat.onUpdate] Positive hit-shake and damage counters
@@ -192,26 +222,36 @@ bool boat_advance(struct entity* e) {
 	struct AABB local_bbox;
 	entity_make_local_bbox(e, &local_bbox);
 	bool collided_horizontally = false;
+	const float move_y0 = e->pos[1]; /* STATS-PARITY r3 */
 	entity_try_move(e, e->pos, e->vel, &local_bbox, 1, &collided_horizontally,
 					&e->on_ground);
 	entity_try_move(e, e->pos, e->vel, &local_bbox, 0, &collided_horizontally,
 					&e->on_ground);
 	entity_try_move(e, e->pos, e->vel, &local_bbox, 2, &collided_horizontally,
 					&e->on_ground);
+	/* STATS-PARITY r3: moveEntity's updateFallState [Entity.java:419] for a
+	 * client copy only (statistics; motion untouched). */
+	entity_local_player_vehicle_moved(e, (double)e->pos[1] - (double)move_y0);
 
 	// var6 = sqrt(motionX^2+motionZ^2), read AFTER moveEntity -- i.e. the
 	// POST-collision (already axis-zeroed-if-blocked) speed.
 	float speed = sqrtf(e->vel[0] * e->vel[0] + e->vel[2] * e->vel[2]);
+	/* EntityBoat.java:225-242: wake draws are Entity.rand even in dry air.
+	 * Rendering stays on the client; preserve float/int(2)/boolean order. */
+	if(e->on_server) {
+		double wake_speed = sqrt((double)e->vel[0] * e->vel[0]
+			+ (double)e->vel[2] * e->vel[2]);
+		if(wake_speed > 0.15)
+			for(int i = 0; (double)i < 1.0 + wake_speed * 60.0; i++) {
+				(void)jrand_next_float(&e->gameplay_rng);
+				(void)jrand_next_int_bound(&e->gameplay_rng, 2);
+				(void)jrand_next_bool(&e->gameplay_rng);
+			}
+	}
 
-	// DEFERRED (adversarial-review finding #9, not in BOAT_DISPATCH.md's
-	// numbered scope): Beta spawns "splash" particles here whenever
-	// speed>0.15, independent of collided_horizontally -- 1+floor(speed*60)
-	// draws of Entity.rand (a per-instance, UNSEEDED java.util.Random, per
-	// the decompile; unrelated to the world/worldgen RNG stream, so skipping
-	// it is not a determinism risk). Purely cosmetic client-side VFX, no
-	// gameplay/test coverage in the dispatch. See BOAT_SLICE_NOTES.md.
-	// [740c583: EntityBoat.onUpdate] Splash particles appear above a
-	// horizontal speed of 0.15 blocks per tick.
+	/* EntityBoat.onUpdate:223-242; the shared advance runs on both
+	 * threads, but only the client may append to its particle ring. */
+	if(!e->on_server) particle_generate_beta_boat_wake(e->pos,e->vel,e->orient[0]);
 	if(collided_horizontally && speed > BOAT_LAND_CRASH_SPEED_THRESHOLD) {
 		// LAND CRASH [740c583: EntityBoat.onUpdate]: horizontal collision at
 		// speed above 0.15 kills the boat, dropping three planks and two
@@ -228,25 +268,7 @@ bool boat_advance(struct entity* e) {
 	e->vel[1] *= BOAT_DRAG_Y; // Y differs from X/Z on purpose
 	e->vel[2] *= BOAT_DRAG_XZ;
 
-	// Turn-toward-motion yaw [740c583: EntityBoat.onUpdate]. Beta computes
-	// this in DEGREES from the BACKWARD delta (prevPos - pos); CaveWii
-	// stores yaw in radians (orient[0]), so the wrap/clamp constants are
-	// pre-converted (BOAT_YAW_TURN_MAX_RAD) rather than re-deriving degrees.
-	float dx = e->pos_old[0] - e->pos[0];
-	float dz = e->pos_old[2] - e->pos[2];
-	if(dx * dx + dz * dz > 0.001f) {
-		float target = atan2f(dz, dx);
-		float delta = target - e->orient[0];
-		while(delta >= GLM_PIf)
-			delta -= 2.0f * GLM_PIf;
-		while(delta < -GLM_PIf)
-			delta += 2.0f * GLM_PIf;
-		if(delta > BOAT_YAW_TURN_MAX_RAD)
-			delta = BOAT_YAW_TURN_MAX_RAD;
-		if(delta < -BOAT_YAW_TURN_MAX_RAD)
-			delta = -BOAT_YAW_TURN_MAX_RAD;
-		e->orient[0] += delta;
-	}
+	boat_turn_toward_motion(e);
 
 	// DEFERRED (not in BOAT_DISPATCH.md's numbered scope): the entity-push
 	// exchange with OTHER boats (applyEntityCollision) and the 4-corner
@@ -266,6 +288,56 @@ static bool boat_tick_client(struct entity* e) {
 	// entity_primed_tnt.c's awaiting_destroy precedent).
 	if(e->data.boat.awaiting_destroy)
 		return false;
+	/* Remote-server branch [740c583 EntityBoat.onUpdate:149-180]: in
+	 * multiplayerWorld the boat never runs buoyancy/steering physics. While
+	 * increments remain it eases toward the wire target by (target - pos) / k;
+	 * once they are spent it drifts by its reinstalled server motion
+	 * (onGround halves it) and decays it by 0.99/0.95/0.99. Beta's boat
+	 * NEVER decrements boatTimeSinceHit/boatCurrentDamage (only set at :22,
+	 * :66, :94), so nothing decays here. Armed only by a remote
+	 * CRPC_ENTITY_MOVE (approach_ticks + 4); the local server never arms it,
+	 * so SP/split prediction is unchanged. pos_old = pos is
+	 * World.updateEntity's lastTickPos sample (:1288). Rotation below is
+	 * the same shortest-arc approach in radians; the shared helper uses degrees.
+	 * [RetroMCP b1.7.3 EntityBoat.onUpdate:159-170]. */
+	if(gstate.remote_session) {
+		glm_vec3_copy(e->pos, e->pos_old);
+		glm_vec2_copy(e->orient, e->orient_old);
+		if(e->network_increments > 0) {
+			float n = (float)e->network_increments;
+			float dyaw = e->network_orient[0] - e->orient[0];
+			while(dyaw < -GLM_PIf)
+				dyaw += 2.0F * GLM_PIf;
+			while(dyaw >= GLM_PIf)
+				dyaw -= 2.0F * GLM_PIf;
+			e->orient[0] += dyaw / n;
+			e->orient[1] += (e->network_orient[1] - e->orient[1]) / n;
+			entity_network_approach_tick(e, false);
+		} else {
+			e->pos[0] += e->vel[0];
+			e->pos[1] += e->vel[1];
+			e->pos[2] += e->vel[2];
+			if(e->on_ground) {
+				e->vel[0] *= 0.5F;
+				e->vel[1] *= 0.5F;
+				e->vel[2] *= 0.5F;
+			}
+			e->vel[0] *= 0.99F;
+			e->vel[1] *= 0.95F;
+			e->vel[2] *= 0.99F;
+		}
+		return false;
+	}
+	/* EntityBoat.onUpdate:121 -> Entity.onEntityUpdate:168,543-545:
+	 * local prediction needs the same pre-move flow push as the server's
+	 * server_local_splash_tick. The remote interpolation branch returns above;
+	 * entry sound/RNG still belongs to the server, so only probe/push here. */
+	/* STATS-PARITY r3: in water, Entity.onEntityUpdate zeroes fallDistance
+	 * [Entity.java:194] (this client copy's; statistics only). */
+	if(entity_handle_water_movement(e, e->pos[0],
+		(double)e->pos[1] - (double)e->y_offset + (double)e->y_size,
+		e->pos[2], e->width, e->height))
+		e->fall_distance = 0.0F;
 	if(boat_advance(e))
 		e->data.boat.awaiting_destroy = true;
 	return false;
@@ -351,6 +423,9 @@ static bool boat_tick_server(struct entity* e, struct server_local* s) {
 	// coupling reads it. CaveWii models exactly one possible occupant (the
 	// local player -- struct entity_boat.occupant_id's own comment), so
 	// s->player IS the (only) possible rider whenever occupied.
+	/* EntityBoat.java:121 -> Entity.java:168-198,543-545, before buoyancy. */
+	(void)server_local_splash_tick(s, e, &e->base_was_in_water);
+	const struct server_player* boat_rider = NULL;
 	if(e->data.boat.occupied) {
 		/* S1-a2: resolve the RIDER identity rather than assuming the host.
 		 * Beta reads riddenByEntity.motionX/Z [740c583 EntityBoat.onUpdate];
@@ -371,10 +446,16 @@ static bool boat_tick_server(struct entity* e, struct server_local* s) {
 		} else {
 		e->data.boat.rider_vel_x = rider->rider_vel_x;
 		e->data.boat.rider_vel_z = rider->rider_vel_z;
+		boat_rider = rider;
 		}
 	}
 
-	if(boat_advance(e)) {
+	/* BOAT-SOLID r2: the boat's own move stops at every other entity's box
+	 * [EntityBoat.java:36-38 getCollisionBox], its rider excepted. */
+	entity_vehicle_solid_begin(s, e, boat_rider);
+	const bool boat_destroyed = boat_advance(e);
+	entity_vehicle_solid_end();
+	if(boat_destroyed) {
 		// LAND CRASH destroy side effects
 		// [740c583: EntityBoat.onUpdate destroy branch]. Same drop shape as
 		// attackEntityFrom's >40 branch -- see server_local.c's
@@ -423,52 +504,20 @@ static void entity_boat_render(struct entity* e, mat4 view, float tick_delta) {
 	(void)entity_get_block(e, (w_coord_t)floorf(pos_lerp[0]),
 						   (w_coord_t)floorf(pos_lerp[1]),
 						   (w_coord_t)floorf(pos_lerp[2]), &in_block);
-	render_item_update_light((in_block.torch_light << 4) | in_block.sky_light);
+	uint8_t light=(in_block.torch_light << 4) | in_block.sky_light;
 
-	// No dedicated 3D boat mesh/texture exists in this tree yet -- Beta's own
-	// asset is a SEPARATE "/item/boat.png" model texture, distinct from the
-	// items.png inventory-icon atlas [740c583: RenderBoat.func_157_a]. Render
-	// the boat's own flat item icon as a placeholder world billboard,
-	// matching the entity_primed_tnt.c precedent (an entity without a custom
-	// mesh reuses its item icon). A modeled boat mesh is future
-	// rendering-polish work, not a simulation gap; see BOAT_SLICE_NOTES.md.
-	struct item_data stack = {.id = ITEM_BOAT, .count = 1, .durability = 0};
-	struct item* item = item_get(&stack);
-	if(!item || !item->renderItem)
-		return;
-
-	mat4 model, mv;
-	glm_translate_make(model, pos_lerp);
-	// RenderBoat.func_157_a rotates around Y by 180 degrees minus yaw_deg.
-	// [740c583: RenderBoat]. CaveWii stores yaw in radians (orient[0]); the
-	// mesh-facing convention (180 degrees = PI radians) carries over exactly.
-	glm_rotate_y(model, GLM_PIf - e->orient[0], model);
-
-	// Hit shake -- IDENTICAL formula to RenderMinecart's (entity_minecart.c
-	// precedent), confirmed by decompile: both vehicle classes share this
-	// rock-about-local-X shape byte for byte.
-	// [740c583: RenderBoat.func_157_a]
-	{
-		float shake_f = (float)e->data.boat.shake_ticks - tick_delta;
-		float dmg_f = (float)e->data.boat.damage_taken - tick_delta;
-		if(dmg_f < 0.0f)
-			dmg_f = 0.0f;
-		if(shake_f > 0.0f)
-			glm_rotate_x(model,
-						 glm_rad(sinf(shake_f) * shake_f * dmg_f / 10.0f
-								 * (float)e->data.boat.shake_dir),
-						 model);
-	}
-
-	glm_scale_uni(model, BOAT_WIDTH);
-	glm_translate(model, (vec3){-0.5f, -0.15f, -0.5f});
-	glm_mat4_mul(view, model, mv);
-	item->renderItem(item, &stack, mv, false, R_ITEM_ENV_ENTITY);
+	mat4 mv;
+	render_boat_pose(view, e->pos_old, e->pos,
+		e->orient_old[0], e->orient[0], e->data.boat.shake_ticks,
+		e->data.boat.damage_taken, e->data.boat.shake_dir, tick_delta, mv);
+	render_boat_model(mv, light);
 
 	struct AABB bbox;
 	aabb_setsize_centered(&bbox, BOAT_WIDTH * 0.5f, 0.25f, BOAT_WIDTH * 0.5f);
 	aabb_translate(&bbox, pos_lerp[0], pos_lerp[1] - 0.04f, pos_lerp[2]);
 	entity_shadow(e, &bbox, view);
+	gfx_matrix_modelview(view);
+	gfx_bind_texture(&texture_terrain);
 }
 
 void entity_boat(uint32_t id, struct entity* e, bool server, void* world) {
@@ -478,6 +527,10 @@ void entity_boat(uint32_t id, struct entity* e, bool server, void* world) {
 	// [740c583: EntityBoat.<init>(World)]
 	entity_set_size(e, BOAT_WIDTH, BOAT_HEIGHT, BOAT_HEIGHT * 0.5f);
 	e->id = id;
+	if(server) {
+		struct server_world* w = world;
+		entity_lifetime_rng_seed(&e->gameplay_rng, w->seed, w->dimension, id);
+	}
 	e->type = ENTITY_BOAT;
 	e->name = "Boat";
 	e->tick_server = boat_tick_server;
@@ -501,4 +554,9 @@ void entity_boat(uint32_t id, struct entity* e, bool server, void* world) {
 	e->data.boat.been_attacked = false; // [740c583: Entity.<init>] Start with the attacked flag clear.
 	e->data.boat.rider_vel_x = 0.0f;
 	e->data.boat.rider_vel_z = 0.0f;
+	glm_vec3_zero(e->data.boat.net_vel); /* no Packet28 seen yet */
+	/* Same malloc trap as the cart: the client tick reads network_increments. */
+	e->network_increments = 0;
+	glm_vec3_zero(e->network_pos);
+	glm_vec2_zero(e->network_orient);
 }

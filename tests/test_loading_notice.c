@@ -15,6 +15,8 @@
 #include <string.h>
 
 #include "game/gui/loading_notice.h"
+#include "graphics/gui_util.h"
+#include "game/gui/screen.h"
 #include "graphics/gfx_settings.h"
 
 static void test_wording(void) {
@@ -179,11 +181,39 @@ static void test_boot_gate(void) {
 	printf("PASS boot_gate\n");
 }
 
+/* BOOTGATE: the credits own player 0's input (and draw) only on front-end
+   screens. A world reached without the title (hw_run profile, config
+   autoload) must get its clicks/uses: vehicle smoke p0 saddle_timeout_st3
+   was screen_ingame->update skipped under a never-ending gate. */
+static void test_boot_gate_owner(void) {
+	/* front end: unchanged -- cards up or A still held owns the title */
+	assert(loading_notice_boot_owns_input(true, false, &screen_title));
+	assert(loading_notice_boot_owns_input(false, true, &screen_title));
+	assert(loading_notice_boot_owns_input(true, true, &screen_title));
+	assert(!loading_notice_boot_owns_input(false, false, &screen_title));
+	assert(loading_notice_boot_owns_input(true, false, &screen_select_world));
+	assert(!loading_notice_boot_world_screen(&screen_title));
+	assert(!loading_notice_boot_world_screen(&screen_select_world));
+	assert(!loading_notice_boot_world_screen(NULL));
+	assert(!loading_notice_boot_owns_input(false, false, NULL));
+	/* a world loaded or loading: never, whatever the gate state */
+	struct screen* world[] = {&screen_ingame, &screen_load_world,
+		&screen_death, &screen_sound_gate};
+	for(size_t k = 0; k < sizeof(world) / sizeof(world[0]); k++) {
+		assert(!loading_notice_boot_owns_input(true, false, world[k]));
+		assert(!loading_notice_boot_owns_input(false, true, world[k]));
+		assert(!loading_notice_boot_owns_input(true, true, world[k]));
+		assert(loading_notice_boot_world_screen(world[k]));
+	}
+	printf("PASS boot_gate_owner\n");
+}
+
 int main(void) {
 	test_wording();
 	test_boot_layout();
 	test_strip_layout();
 	test_boot_gate();
+	test_boot_gate_owner();
 	printf("ALL PASS test_loading_notice\n");
 	return 0;
 }

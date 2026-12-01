@@ -23,9 +23,9 @@
     Examples:
       # the stray FILE the old space-truncating put left behind
       tools\delete_wii_stage_path.ps1 -WiiHost 192.0.2.72 -Mode file `
-        -RemotePath "sd:/apps/CavEX/saves/CaveWii"
+        -RemotePath "sd:/apps/cavex-recrafted/saves/CaveWii"
       tools\delete_wii_stage_path.ps1 -WiiHost 192.0.2.72 -Mode tree `
-        -RemotePath "sd:/apps/CavEX/saves/CavEX Tutorial"
+        -RemotePath "sd:/apps/cavex-recrafted/saves/CavEX Tutorial"
 #>
 [CmdletBinding()]
 param(
@@ -49,7 +49,10 @@ if([string]::IsNullOrWhiteSpace($WiiHost) -or [string]::IsNullOrWhiteSpace($Remo
     Write-CwFail "-WiiHost and -RemotePath are required"
     exit $script:CwSavesExit.Refused
 }
-$problem = Get-CwStagePathProblem -Path $RemotePath
+$validationPath = $RemotePath
+if($RemotePath.StartsWith('usb:/', [StringComparison]::Ordinal)) { $validationPath = 'sd:/' + $RemotePath.Substring(5) }
+$problem = Get-CwStagePathProblem -Path $validationPath
+if($RemotePath.Length -gt 255) { $problem = 'path longer than 255 bytes' }
 if($null -ne $problem) {
     Write-CwFail "refusing -RemotePath '$RemotePath': $problem"
     exit $script:CwSavesExit.Refused

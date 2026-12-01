@@ -26,6 +26,9 @@
 #define HW_RUN_FAR_VIEW_DISTANCE_MIN 10 // == server_local_state.h MAX_VIEW_DISTANCE (PC)
 #else
 #define HW_RUN_FAR_VIEW_DISTANCE_MIN 5 // == server_local_state.h MAX_VIEW_DISTANCE (Wii)
+/* Rig-only arm-hook settings, zero after init or any refused parse. */
+int hw_run_soak_seconds(void);
+
 #endif
 // == server_local_state.h MAX_FAR_VIEW_DISTANCE_CAP: 16 chunks on BOTH
 // platforms (2026-09-03, Stage-2 reach sweep -- matches Beta 1.7.3's "Far"
@@ -37,6 +40,9 @@
 #define HW_RUN_FAR_VIEW_DISTANCE_MAX (HW_RUN_FAR_VIEW_DISTANCE_MIN + 6) // 10+6 == 16
 #else
 #define HW_RUN_FAR_VIEW_DISTANCE_MAX (HW_RUN_FAR_VIEW_DISTANCE_MIN + 11) // 5+11 == 16
+/* Rig-only arm-hook settings, zero after init or any refused parse. */
+int hw_run_soak_seconds(void);
+
 #endif
 
 // --cw-far-storage override (S2 measurement, docs/stage2_lod_plan_2026-09-03.md).
@@ -251,6 +257,48 @@ enum hw_run_profile {
 	 * real select-world load, hash compare (source/game/save_reload_script.h,
 	 * source/network/save_reload_probe.h). Appended. */
 	HW_RUN_PROFILE_SAVE_RELOAD_3M,
+	HW_RUN_PROFILE_NEW_PLAYER_JOURNEY,
+	/* NETHER-DEATH-PROFILE: split_dims_6m's guest-first (order 1) portal
+	 * travel until host and guest are both in the Nether, then the host dies
+	 * there by the disclosed test-only lethal call, presses Respawn, dies once
+	 * more near spawn and respawns, while the guest jumps and digs
+	 * (source/game/split_nether_death_script.h). Appended. */
+	HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M,
+	/* PICKUP-WII-ROW (the real-Wii row for PICKUP-CHUNK): fresh superflat
+	 * world, one test stack dropped at the standing player with no block
+	 * edit, saved on the ground by an autosave, picked up, the next autosave
+	 * sweep writes the entity-only chunk, then the COLLECTOR cuts the mains
+	 * (no Save and quit). A second launch of the same profile with
+	 * --cw-autoload-name <that world> reloads it and reports inventory and
+	 * ground counts. World shape and arm are heartbeat_selftest's; the run
+	 * length is staged. Device half: server_local.c pickup_row; contract:
+	 * tools/pickup_reload_evidence.py. Test-profile builds only
+	 * (CW_TEST_PROFILES=0: the name is unknown). Appended. */
+	HW_RUN_PROFILE_PICKUP_RELOAD_3M,
+	/* SPLITMENU-PERF: the menu frame-time measurement robot
+	 * (source/game/split_menus_perf_script.h). A fresh disposable superflat
+	 * world made from the title by the driver; full screen first (the guest's
+	 * auto-join held back), then split with both players: ingame, bag (the
+	 * creative picker with -Set debug.smp_creative=1), chest, large chest,
+	 * furnace, dispenser, each held 12 s with highlight moves and clicks and
+	 * reported as one frame-time row. No forced F3 overlay (it would be in
+	 * every measured frame), no far-ring override, no SD trace. The driver
+	 * owns completion (290 s cap inside this 300 s window). Contract:
+	 * tools/split_menus_perf_evidence.py. Test-profile builds only
+	 * (CW_TEST_PROFILES=0: the name is unknown). Appended. */
+	HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M,
+	/* (this header does not include test_profiles.h; its default is 1) */
+#if !defined(CW_TEST_PROFILES) || CW_TEST_PROFILES
+	/* GUEST-RESPAWN-PROFILE: the split-screen GUEST dies in the Overworld of
+	 * an ordinary generated world (seed 12345) by the disclosed test-only
+	 * lethal call and presses its REAL death-screen Respawn; then dies once
+	 * more, presses Respawn, presses Leave game while that respawn is
+	 * LOADING, joins again (dead) and presses Respawn
+	 * (source/game/split_guest_respawn_script.h). Test-profile builds only
+	 * (CW_TEST_PROFILES=0: neither the value nor the name exists).
+	 * Appended. */
+	HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M,
+#endif
 };
 
 /* host_vehicle_smoke_8m's run kind. NONE = not given (a parse error for that
@@ -281,6 +329,14 @@ enum hw_run_cworld_mode {
 };
 
 struct hw_run_config {
+	/* Parsed run arguments only; never read from player config. */
+	bool npj_new_world, npj_power_quit;
+	bool npj_allow_tutorial;
+	char npj_open_world[96]; /* exact directory leaf; empty = legacy selection */
+	bool npj_expect_recovery;
+	int npj_dupe_check;
+	int npj_jar; /* enum npj_jar: unspecified is refused at parse completion. */
+	int npj_cancel_at, npj_play_seconds;
 	bool tps_cpu; /* --cw-tps-cpu: qualified thread CPU observer */
 	// --cw-settle: post-world_loaded settle observer (source/main.c arms
 	// settle_observer_start() on this field alone). Split from tps_cpu
@@ -447,7 +503,7 @@ struct hw_run_config {
 	// (menu_autopilot_arm_copy_route) instead of menus_dwell. wcc_variant is
 	// enum menu_ap_copy_variant (0 ok, 1 low_space, 2 write_error,
 	// 3 interrupt, 4 recover; --cw-wcc-variant); wcc_root names the per-run
-	// worlds folder sd:/apps/CavEX/wcc_runs/<wcc_root> (--cw-wcc-root,
+	// worlds folder sd:/apps/cavex-recrafted/wcc_runs/<wcc_root> (--cw-wcc-root,
 	// [A-Za-z0-9_]{1,40}, REQUIRED by the profile; recover reuses the
 	// interrupt run's root). Both flags are refused on every other profile.
 	bool world_copy_convert;
@@ -587,6 +643,8 @@ struct hw_run_config {
 	// preamble and the --cw-seed parse for the two halves of that rule.
 	bool seed_from_profile;
 	int64_t seed;
+	/* Opt-in soak waypoint companion prefix, never a player setting. */
+	char soak_route[192];
 	// --cw-set key=value (repeatable, up to HW_RUN_CW_SET_MAX): run-scoped
 	// INTEGER config override for staged hardware runs (2026-09-08,
 	// lane/carve-observer-boot). Motivating case: the two-anchor scene
@@ -652,10 +710,46 @@ void hw_run_config_init(struct hw_run_config* cfg);
 bool hw_run_periodic_sd_trace(const struct hw_run_config* cfg);
 const char* hw_run_profile_name(enum hw_run_profile profile);
 bool hw_run_profile_from_name(const char* name, enum hw_run_profile* out);
+/* MEM1-HEADROOM (game/test_profiles.h): false for a profile whose driver is
+ * compiled out of this build (CW_TEST_PROFILES=0: host_vehicle_smoke_8m,
+ * split_nether_death_3m); --cw-profile refuses it with "not in this build".
+ * True for every profile when CW_TEST_PROFILES=1. */
+bool hw_run_profile_in_build(enum hw_run_profile profile);
 /* Profiles whose mechanics need Peaceful (no Nether mob hits/pushes on the
  * host). main.c forces difficulty 0 for these, so a runner no longer has to
  * remember -Set game.difficulty=0. split_dims_6m only. */
 bool hw_run_profile_forces_peaceful(enum hw_run_profile profile);
+/* split_dims_6m leg order, "debug.split_dims_order" (read by main.c when the
+ * profile arms; -Set takes integers). 0, the default, and every unknown value
+ * is the original host-first run: the guest clears the frame around the host,
+ * the host goes to the Nether and back, then the guest crosses. 1 is guest
+ * first, the player-reported order (P2FIRST): the host steps out of its frame,
+ * the guest crosses while the host waits, the host follows, the guest returns
+ * first, the host returns (the Nether drains and is released), and the guest
+ * crosses again so the run ends with the views in different dimensions.
+ * Pure test-harness sequencing; main.c split_dims_portal_step drives it. */
+enum hw_split_dims_leg {
+	HW_SPLIT_DIMS_LEG_HOST_STEP_OUT,
+	HW_SPLIT_DIMS_LEG_GUEST_CLEAR,
+	HW_SPLIT_DIMS_LEG_HOST_TRIP,	  /* order 0: host to the Nether and back */
+	HW_SPLIT_DIMS_LEG_GUEST_CROSS,
+	HW_SPLIT_DIMS_LEG_HOST_FOLLOW,	  /* order 1: host to the Nether */
+	HW_SPLIT_DIMS_LEG_GUEST_RETURN,	  /* order 1: guest home first */
+	HW_SPLIT_DIMS_LEG_HOST_RETURN,	  /* order 1: host home, Nether drains */
+	HW_SPLIT_DIMS_LEG_GUEST_RECROSS,  /* order 1: guest to the Nether again */
+	HW_SPLIT_DIMS_LEG_DONE,
+};
+int hw_run_split_dims_order(int config_value);
+enum hw_split_dims_leg hw_run_split_dims_first_leg(int order);
+enum hw_split_dims_leg hw_run_split_dims_next_leg(int order,
+	enum hw_split_dims_leg leg);
+/* The guest's body moves on this leg (else the host's). */
+bool hw_run_split_dims_leg_guest(enum hw_split_dims_leg leg);
+/* This leg changes the mover's dimension. */
+bool hw_run_split_dims_leg_travels(enum hw_split_dims_leg leg);
+/* May the host's return input start? Always in order 0; in order 1 only once
+ * the guest is home (the guest returns first). */
+bool hw_run_split_dims_host_may_return(int order, enum hw_split_dims_leg leg);
 /* host_vehicle_smoke_8m kind names: "boat" / "pig" / "cart" (NONE -> ""). */
 const char* hw_run_vehicle_kind_name(enum hw_run_vehicle_kind kind);
 void hw_run_apply_profile(struct hw_run_config* cfg, enum hw_run_profile profile);
@@ -713,7 +807,29 @@ bool hw_run_auto_exit_ready(const struct hw_run_config* cfg,
 // would overflow a 32-bit int past ~2.1e6 s, and elapsed_ms is a uint32
 // millisecond counter (~49.7 days of range) -- a duration beyond what that
 // counter can express is simply never reached instead of wrapping into a
-// false completion. Pure/deterministic -- no time_get(), no I/O.
+// false completion. Default calls are pure. Opt-in run-clock soaks retain
+// the first completion-poll epoch so loading cannot shorten heartbeat coverage.
 bool hw_run_duration_reached_ms(uint32_t elapsed_ms, int duration_seconds);
+
+/* Journey-only, main-thread batch. One frame emits at most a diagnostic plus
+ * its step (or a cancel plus its step). No next tick until these exact bytes
+ * are admitted. Four slots also cover config/diff in that frame; overflow is
+ * an explicit failure, never a dropped event. No I/O or sleeping here. */
+struct hw_run_npj_emit {
+	char lines[4][2304];
+	unsigned count, next;
+	uint32_t since_ms;
+	bool waiting;
+	const char* failure;
+};
+bool hw_run_npj_emit_queue(struct hw_run_npj_emit* q, const char* line);
+/* emit: NULL means admitted, telemetry_ring_full means retry next frame,
+ * any other constant reason is a permanent refusal. false means pending or
+ * failed; failure distinguishes them. A whole batch has a 10-second bound. */
+bool hw_run_npj_emit_pump(struct hw_run_npj_emit* q, uint32_t now_ms,
+	const char* (*emit)(const char*));
+
+/* Rig-only arm-hook settings, zero after init or any refused parse. */
+int hw_run_soak_seconds(void);
 
 #endif

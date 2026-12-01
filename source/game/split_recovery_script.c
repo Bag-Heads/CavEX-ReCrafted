@@ -15,12 +15,14 @@
 #include <string.h>
 
 #include "../block/blocks_data.h"
+#include "../item/item_types.h"
 #include "../entity/entity.h"
 
 #include "../item/inventory.h"
 #include "../item/window_container.h"
 #include "../network/server_interface.h"
 #include "../platform/controller_events.h"
+#include "../platform/thread.h"
 #include "client_session.h"
 #include "hw_run.h"
 #include "split_layout.h"
@@ -67,6 +69,40 @@
  * up to twice too fast (delta review 2026-09-17). */
 #define SR_LOWER_CREDIT_CAP_MS 100u
 
+/* ROBOT-SPLITMENU (2026-11-22): the bounded waits of the three SPLITMENU-HUD-2
+ * frames in P1. Each is its own named failure, never the phase timeout. */
+#define SR_UI_WAIT_MS 5000u	  /* a menu open / close to be OBSERVED */
+#define SR_SHOT_WAIT_MS 3000u /* main.c's writer to report the frame written */
+/* A press is one edge. If it has not taken effect it is repeated at this
+ * cadence, never every frame: the first frame after a recovery is eaten by
+ * the menu's own neutral gate (local_menu_host_update), and a close can need
+ * a reply. A press is only ever sent while the state it changes is still
+ * observed unchanged, so a repeat can never toggle the menu back. */
+#define SR_REPRESS_FRAMES 15u
+/* ROBOT-R12KIT (debug.sr_r12_kit=1 only). The guest's kit must be OBSERVED in
+ * its client inventory this long after admission, or P0 fails by name; and
+ * the c1 frame waits at most this long for the recipe list's cold sweep. */
+#define SR_KIT_WAIT_MS 5000u
+#define SR_SWEEP_WAIT_MS 3000u
+
+/* P1's ROBOT-SPLITMENU steps. Numbered from 20 so P1's original steps 0..10
+ * keep their numbers (and their `step < 6` meaning). Order of a run:
+ *   INV_OPEN, INV_SHOT, 0 (loss), LOSTCARD, 1..4, PAUSE_OPEN, PAUSE_SHOT,
+ *   PAUSE_CLOSE, 5..9, INV_CLOSE, 10. */
+enum {
+	SR_P1_INV_OPEN = 20, /* guest presses the gameplay OPEN role */
+	SR_P1_INV_SHOT,		 /* claim 1 frame, then the marker */
+	SR_P1_LOSTCARD,		 /* claim 2 frame: lost card over the open inventory */
+	SR_P1_PAUSE_OPEN,	 /* collapsed: the surviving host presses HOME */
+	SR_P1_PAUSE_SHOT,	 /* claim 3 frame */
+	SR_P1_PAUSE_CLOSE,
+	SR_P1_INV_CLOSE,	 /* after the recovery the guest closes the inventory */
+	/* ROBOT-R12KIT, kit runs only, between INV_OPEN and INV_SHOT: the recipe
+	 * list's first cold sweep (or its 3000 ms cap). Appended so every other
+	 * step keeps its number; it is outside the "lost" range in sr_phase_p1. */
+	SR_P1_INV_SWEEP,
+};
+
 struct sr_baseline {
 	bool set;
 	uint32_t hash, used;
@@ -102,6 +138,30 @@ static struct {
 	/* P0 */
 	bool world_asked;
 	bool residency_walks;
+	/* ROBOT-SPLITMENU: P1's inventory / lost-card / solo-Pause steps and their
+	 * three frames belong to split_recovery_6m ALONE. split_portal_quit_4m
+	 * arms this same driver for its P0..P2 and must keep the exact marker
+	 * stream (and frame times) it had. */
+	bool splitmenu;
+	/* ROBOT-R12KIT: debug.sr_r12_kit=1 on an armed run (split_recovery_r12_kit).
+	 * false -- the default -- leaves every step, frame and marker as it was. */
+	bool r12_kit;
+	bool kit_wait_set;	 /* the bounded wait for the kit started at admission */
+	uint32_t kit_wait_ms;
+	/* r2: the server half is armed by THIS driver, and only between "the rig
+	 * world this run created is loaded" and "the kit was seen" -- never at
+	 * boot. True while that window is open (sr_kit_server). */
+	bool kit_server_armed;
+	uint32_t sweep_ms;	 /* how long c1 waited for the recipe sweep */
+	/* SR-KIT-PICKUP (diagnostic only): the pickup rows are logged once each
+	 * (pre-dig per actor, baseline per actor, the failure), the last dug
+	 * cell per actor, and one refused row waiting to be re-sent. */
+	bool diag_pre_dig[2];
+	bool diag_cell_set[2];
+	int diag_cell[2][3];
+	char diag_pend[512];
+	bool diag_pend_valid;
+	bool sweep_capped;	 /* ... and whether it gave up at SR_SWEEP_WAIT_MS */
 	float walk_x[2], walk_z[2];
 	unsigned walk_actor;
 	bool autoload_asked;	 /* H2: arm_autoload is a ONE-SHOT, emit or not */
@@ -141,6 +201,7 @@ static struct {
 	unsigned frames_at_collapse;
 	unsigned neutral_frames;
 	int guest_phase_at_loss;
+	unsigned ui_presses; /* presses a ROBOT-SPLITMENU open/close step sent */
 
 	/* P2 */
 	uint64_t leave_gen;
@@ -159,7 +220,20 @@ static struct {
 
 /* ---- plumbing ---------------------------------------------------------- */
 
+/* ROBOT-R12KIT r2: open / close the server half's delivery window through
+ * main.c's hook. Closing is idempotent and is what every failure, reset and
+ * the kit's own arrival do, so a pending kit can never outlive the rig-world
+ * window it was opened for. */
+static void sr_kit_server(bool on) {
+	if(on == s.kit_server_armed)
+		return;
+	s.kit_server_armed = on;
+	if(s.hooks.r12_kit_server)
+		s.hooks.r12_kit_server(s.hooks.user, on);
+}
+
 void split_recovery_reset(void) {
+	sr_kit_server(false); /* before the hooks are forgotten */
 	memset(&s, 0, sizeof(s));
 }
 
@@ -175,10 +249,21 @@ void split_recovery_arm(const struct hw_run_config* cfg,
 	s.hooks = *hooks;
 	s.armed = true;
 	s.residency_walks = cfg->profile == HW_RUN_PROFILE_SPLIT_RECOVERY_6M;
+	s.splitmenu = cfg->profile == HW_RUN_PROFILE_SPLIT_RECOVERY_6M;
 }
 
 bool split_recovery_armed(void) {
 	return s.armed;
+}
+
+void split_recovery_r12_kit(bool on) {
+	s.r12_kit = s.armed && on;
+	if(!s.r12_kit)
+		sr_kit_server(false);
+}
+
+bool split_recovery_r12_kit_on(void) {
+	return s.armed && s.r12_kit;
 }
 
 enum split_recovery_phase split_recovery_phase_now(void) {
@@ -196,6 +281,15 @@ unsigned split_recovery_step_now(void) {
 bool split_recovery_rig_create_allowed(const char* directory) {
 	return s.armed && directory
 		&& strcmp(directory, SPLIT_RECOVERY_RIG_WORLD) == 0;
+}
+
+const char* split_recovery_shot_name(unsigned shot) {
+	switch(shot) {
+		case SPLIT_RECOVERY_SHOT_INVENTORY: return "sr-c1-inv";
+		case SPLIT_RECOVERY_SHOT_LOSTCARD: return "sr-c2-lostcard";
+		case SPLIT_RECOVERY_SHOT_SOLOPAUSE: return "sr-c3-solopause";
+		default: return NULL;
+	}
 }
 
 static const char* sr_phase_name(void) {
@@ -326,6 +420,7 @@ static void sr_fail_at(const char* marker, const char* diag) {
 	(void)sr_mark(key, false, "\"diag\":\"%s\"", escaped);
 	snprintf(status, sizeof(status), "%s:%s", phase, diag);
 	s.phase = SPLIT_RECOVERY_FAILED;
+	sr_kit_server(false); /* ROBOT-R12KIT r2: no failed run leaves a kit pending */
 	if(!s.done_sent && s.hooks.profile_done) {
 		s.done_sent = true;
 		s.hooks.profile_done(s.hooks.user, status);
@@ -348,6 +443,7 @@ static void sr_step(unsigned next) {
 	s.step = next;
 	s.step_start_ms = s.now_ms;
 	s.frames_in_step = 0;
+	s.ui_presses = 0;
 	s.step_latched = false;
 	s.step_reading_ms = 0;
 	s.step_frame_ms = 0;
@@ -356,7 +452,11 @@ static void sr_step(unsigned next) {
 static uint32_t sr_phase_budget(void) {
 	switch(s.phase) {
 		case SPLIT_RECOVERY_P0: return SPLIT_RECOVERY_P0_MS;
-		case SPLIT_RECOVERY_P1: return SPLIT_RECOVERY_P1_MS;
+		/* r2: the longer P1 is split_recovery_6m's alone; every other
+		 * profile that arms this driver times out exactly where it did. */
+		case SPLIT_RECOVERY_P1:
+			return s.splitmenu ? SPLIT_RECOVERY_P1_SPLITMENU_MS
+							   : SPLIT_RECOVERY_P1_MS;
 		case SPLIT_RECOVERY_P2: return SPLIT_RECOVERY_P2_MS;
 		case SPLIT_RECOVERY_P3: return SPLIT_RECOVERY_P3_MS;
 		case SPLIT_RECOVERY_P4: return SPLIT_RECOVERY_P4_MS;
@@ -458,6 +558,158 @@ static uint32_t sr_inventory_count(struct client_session* session) {
 	return total;
 }
 
+/* SR-KIT-PICKUP (2026-11-24, diagnostic only; merge/SR-KIT-PICKUP-DIAG.md).
+ * r4_rec (debug.sr_r12_kit=1) failed "pickup never observed: actor 0" with
+ * the host's dig applied; the artifacts cannot say whether the server never
+ * collected the drop or the host's CLIENT view hid it. These rows say: the
+ * client view (used, total, hash, hotbar 0), the server's own summary of the
+ * host inventory (host only), and the dug cell as the client world reads it.
+ * Rows go to hooks.diag_emit, never into the marker stream, so every graded
+ * row and seq stays byte-identical; nothing here steers the driver. */
+/* SR-KIT-PICKUP r2 (Astra r1): the host-inventory snapshot box. One platform
+ * mutex guards the words and the valid flag; both sides copy the whole
+ * struct under it, so a reader sees one publish entire or nothing. The
+ * reader only TRIES the lock (thread_mutex_try_guard: the main thread never
+ * blocks on the server thread) and reports BUSY otherwise. s_inv_box_ready is
+ * set with a release store after the mutex exists; publish/get acquire-load
+ * it, so neither touches an uninitialised mutex. Armed runs only. */
+static struct thread_mutex s_inv_box_lock;
+static uint32_t s_inv_box_ready;
+static struct {
+	bool valid;
+	uint32_t w[SPLIT_RECOVERY_INV_WORDS];
+} s_inv_box;
+
+bool split_recovery_inv_box_init(void) {
+	if(__atomic_load_n(&s_inv_box_ready, __ATOMIC_ACQUIRE))
+		return true;
+	if(!thread_mutex_init(&s_inv_box_lock))
+		return false;
+	s_inv_box.valid = false;
+	__atomic_store_n(&s_inv_box_ready, 1u, __ATOMIC_RELEASE);
+	return true;
+}
+
+void split_recovery_inv_box_publish(const uint32_t w[SPLIT_RECOVERY_INV_WORDS]) {
+	if(!w || !__atomic_load_n(&s_inv_box_ready, __ATOMIC_ACQUIRE))
+		return;
+	thread_mutex_lock(&s_inv_box_lock);
+	memcpy(s_inv_box.w, w, sizeof(s_inv_box.w));
+	s_inv_box.valid = true;
+	thread_mutex_unlock(&s_inv_box_lock);
+}
+
+int split_recovery_inv_box_get(uint32_t out[SPLIT_RECOVERY_INV_WORDS]) {
+	if(!out || !__atomic_load_n(&s_inv_box_ready, __ATOMIC_ACQUIRE))
+		return SPLIT_RECOVERY_INV_NONE;
+	struct thread_mutex_guard guard;
+	if(!thread_mutex_try_guard(&s_inv_box_lock, &guard))
+		return SPLIT_RECOVERY_INV_BUSY;
+	bool valid = s_inv_box.valid;
+	if(valid)
+		memcpy(out, s_inv_box.w, sizeof(s_inv_box.w));
+	thread_mutex_release_guard(&s_inv_box_lock, &guard);
+	return valid ? SPLIT_RECOVERY_INV_OK : SPLIT_RECOVERY_INV_NONE;
+}
+
+static void sr_inv_words_client(struct client_session* session,
+								uint32_t w[SPLIT_RECOVERY_INV_WORDS]) {
+	struct inventory* inv = sr_inventory(session);
+	uint32_t used = 0;
+	w[2] = sr_inventory_hash(session, &used);
+	w[0] = used;
+	w[1] = sr_inventory_count(session);
+	struct item_data item = {0};
+	w[3] = 0;
+	if(inv && inventory_get_slot(inv, INVENTORY_SLOT_HOTBAR, &item) && item.id
+	   && item.count)
+		w[3] = (uint32_t)item.id << 8 | item.count;
+}
+
+static void sr_diag_flush(void) {
+	if(s.diag_pend_valid && s.hooks.diag_emit
+	   && s.hooks.diag_emit(s.hooks.user, s.diag_pend))
+		s.diag_pend_valid = false;
+}
+
+static void sr_pickup_diag(const struct split_recovery_ctx* ctx,
+						   const char* when, unsigned actor) {
+	if(!s.hooks.diag_emit || !ctx)
+		return;
+	sr_diag_flush();
+	if(s.diag_pend_valid)
+		return; /* one row in flight at a time; this one is dropped */
+	struct client_session* who = actor ? ctx->guest : ctx->host;
+	uint32_t c[SPLIT_RECOVERY_INV_WORDS] = {0}, v[SPLIT_RECOVERY_INV_WORDS] = {0};
+	sr_inv_words_client(who, c);
+	char server[160] = "null";
+	int got = actor == 0 && s.hooks.host_server_inventory
+		? s.hooks.host_server_inventory(s.hooks.user, v)
+		: SPLIT_RECOVERY_INV_NONE;
+	if(got == SPLIT_RECOVERY_INV_OK)
+		snprintf(server, sizeof(server),
+				 "{\"used\":%u,\"total\":%u,\"hash\":%u,\"hot0\":[%u,%u]}",
+				 v[0], v[1], v[2], v[3] >> 8, v[3] & 0xFFu);
+	else if(got == SPLIT_RECOVERY_INV_BUSY)
+		snprintf(server, sizeof(server), "\"busy\"");
+	char cell[96] = "null";
+	if(s.diag_cell_set[actor]) {
+		uint32_t id = 0, meta = 0;
+		bool known = s.hooks.block_at
+			&& s.hooks.block_at(s.hooks.user, s.diag_cell[actor][0],
+								s.diag_cell[actor][1], s.diag_cell[actor][2],
+								&id, &meta);
+		snprintf(cell, sizeof(cell), "{\"x\":%d,\"y\":%d,\"z\":%d,\"id\":%d}",
+				 s.diag_cell[actor][0], s.diag_cell[actor][1],
+				 s.diag_cell[actor][2], known ? (int)id : -1);
+	}
+	int n = snprintf(s.diag_pend, sizeof(s.diag_pend),
+		"{\"event\":\"sr_pickup_diag\",\"when\":\"%s\",\"actor\":%u,"
+		"\"ms\":%u,\"digs\":%u,\"before\":%u,"
+		"\"client\":{\"used\":%u,\"total\":%u,\"hash\":%u,\"hot0\":[%u,%u]},"
+		"\"server\":%s,\"cell\":%s}",
+		when, actor, s.now_ms, s.digs, s.pickup_before, c[0], c[1], c[2],
+		c[3] >> 8, c[3] & 0xFFu, server, cell);
+	if(n <= 0 || (size_t)n >= sizeof(s.diag_pend))
+		return;
+	s.diag_pend_valid = true;
+	sr_diag_flush();
+}
+
+/* ROBOT-R12KIT: every kit slot is in the guest's CLIENT inventory, exactly --
+ * the server's per-slot echo has landed, so no pickup count taken after this
+ * can be moved by the kit arriving. */
+static bool sr_r12_kit_observed(struct client_session* guest) {
+	struct inventory* inv = sr_inventory(guest);
+	if(!inv)
+		return false;
+#define SR_KIT_SEEN(slot_, id_, count_) \
+	{ \
+		struct item_data item = {0}; \
+		if(!inventory_get_slot(inv, (slot_), &item) || item.id != (id_) \
+		   || item.count != (count_)) \
+			return false; \
+	}
+	SPLIT_RECOVERY_R12_KIT(SR_KIT_SEEN)
+#undef SR_KIT_SEEN
+	return true;
+}
+
+/* ROBOT-R12KIT: the hotbar index the guest's dug dirt is in. With the kit
+ * hotbar 0 holds the picture's stone and the pickup takes the first empty
+ * hotbar slot (7, SPLIT_RECOVERY_R12_KIT_DIRT_HOTBAR), so "hold slot 0"
+ * would place stone. 0 when no dirt is seen. */
+static uint8_t sr_guest_dirt_hotbar(struct client_session* guest) {
+	struct inventory* inv = sr_inventory(guest);
+	for(size_t k = 0; inv && k < INVENTORY_SIZE_HOTBAR; k++) {
+		struct item_data item = {0};
+		if(inventory_get_slot(inv, INVENTORY_SLOT_HOTBAR + k, &item)
+		   && item.id == BLOCK_DIRT && item.count)
+			return (uint8_t)k;
+	}
+	return 0;
+}
+
 /* True while the body lies inside a single column AND has stopped moving
  * entirely. Both halves are load-bearing and both were learned from the real
  * app: a straddling body does not fall into the cell it digs (so it never
@@ -555,9 +807,91 @@ static void sr_guest_dig_cell(unsigned i, int* x, int* y, int* z) {
 static void sr_frame(struct input_player_frame* f, bool connected) {
 	memset(f, 0, sizeof(*f));
 	f->connected = connected;
-	f->category = INPUT_CAT_NUNCHUK;
-	for(int b = 0; b < IB_COUNT; b++)
-		f->glyphs[b] = -1;
+	/* ROBOT-SPLITMENU follow-up (lead 2026-11-22): the robot presents the
+	 * floor controller (Wii Remote + Nunchuk) -- category and glyphs from the
+	 * configured bindings, as the menus_dwell walker does -- so the menus it
+	 * opens draw their hint rows (main.c draws with this frame when armed).
+	 * Glyphs are presentation only; input reads levels/edges, never glyphs.
+	 * Only an armed driver builds this frame. */
+	input_prompt_frame_present(f, INPUT_CAT_NUNCHUK);
+}
+
+/* ---- ROBOT-SPLITMENU observation helpers --------------------------------- */
+
+/* The guest's screen is its personal inventory, hosted in its own split pane:
+ * the owner-local menu host is up on window 0 (the crafting station for the
+ * player inventory, UI card 13 -- a windowed hotbar row, the same
+ * hud_menu_draw_hotbar path as a chest). Production state only. */
+static bool sr_guest_inventory_open(const struct split_recovery_ctx* ctx) {
+	const struct local_menu_host* host = &ctx->guest->menu_host;
+	return host->mode != LOCAL_MENU_NONE && host->window == WINDOWC_INVENTORY
+		&& host->split_owned;
+}
+
+/* An owner's pane height, from the same split_layout_rect main.c uses for
+ * both drawing and input. 0 when there is nothing to compute it from. */
+static int sr_pane_h(const struct split_recovery_ctx* ctx, unsigned owner) {
+	if(!ctx->layout || ctx->screen_h <= 0)
+		return 0;
+	return split_layout_rect(ctx->layout, owner, ctx->screen_h).height;
+}
+
+/* A real split pane: two views, the menu's 240 rows fit, and the pane is not
+ * the whole screen. */
+static bool sr_guest_pane_split(const struct split_recovery_ctx* ctx) {
+	int pane = sr_pane_h(ctx, 1);
+	return ctx->view_count == 2 && pane >= 240 && pane < ctx->screen_h;
+}
+
+/* True on the frames an open/close step should send its press: the first, then
+ * every SR_REPRESS_FRAMES while the state is still observed unchanged. */
+static bool sr_press_now(void) {
+	if((s.frames_in_step - 1u) % SR_REPRESS_FRAMES != 0)
+		return false;
+	s.ui_presses++;
+	return true;
+}
+
+/* Ask main.c for frame `shot` and wait, bounded, for its writer to report it.
+ * Returns true once the frame is on disk AND was written inside its bounds.
+ * The caller sends NO input while it waits, so the frame is the state it
+ * observed. A failure is published on `marker` with the frame's own name.
+ *
+ * ORDER (r2, Astra blocker 2): the two time bounds are judged BEFORE the
+ * "written" bit is believed, so a frame that did get written, but slowly or
+ * late, can never pass:
+ *   1. any write attempt longer than SPLIT_RECOVERY_SHOT_WRITE_MAX_MS ->
+ *      "write too slow" (the main loop was stalled that long);
+ *   2. the step older than SR_SHOT_WAIT_MS -> "written too late" if the file
+ *      exists (several slow-ish attempts), else "never written";
+ *   3. only then: written -> accepted. */
+static bool sr_shot(const struct split_recovery_ctx* ctx,
+					struct split_recovery_actions* out, unsigned shot,
+					const char* marker) {
+	const bool written = (ctx->shots_written & (1u << shot)) != 0;
+	const uint32_t write_ms = ctx->shot_write_ms[shot];
+	const uint32_t waited = s.now_ms - s.step_start_ms;
+	char diag[80];
+	if(write_ms > SPLIT_RECOVERY_SHOT_WRITE_MAX_MS) {
+		snprintf(diag, sizeof(diag), "frame %s write too slow %u ms",
+				 split_recovery_shot_name(shot), write_ms);
+		sr_fail_at(marker, diag);
+		return false;
+	}
+	if(waited >= SR_SHOT_WAIT_MS) {
+		if(written)
+			snprintf(diag, sizeof(diag), "frame %s written too late %u ms",
+					 split_recovery_shot_name(shot), waited);
+		else
+			snprintf(diag, sizeof(diag), "frame %s never written",
+					 split_recovery_shot_name(shot));
+		sr_fail_at(marker, diag);
+		return false;
+	}
+	if(written)
+		return true;
+	out->shot = (uint8_t)shot;
+	return false;
 }
 
 /* ---- phases ------------------------------------------------------------- */
@@ -608,12 +942,30 @@ static void sr_phase_p0(const struct split_recovery_ctx* ctx,
 				}
 				s.world_asked = true;
 			}
-			if(ctx->world_loaded && !ctx->world_switch_pending && ctx->host_body)
+			if(ctx->world_loaded && !ctx->world_switch_pending && ctx->host_body) {
+				/* ROBOT-R12KIT r2: only NOW -- the rig world this run created
+				 * (create_world accepted, above) is loaded -- may the server
+				 * hand out the kit. A run that failed before this line never
+				 * armed it. The server also checks the world's name itself. */
+				if(s.r12_kit)
+					sr_kit_server(true);
 				sr_step(1);
+			}
 			return;
 		case 1: /* the existing synthetic join admits the guest */
 			if(!sr_guest_admitted(ctx))
 				return;
+			/* ROBOT-R12KIT: nothing is counted, dug or snapshotted until the
+			 * kit is in the guest's client inventory. Bounded and named. */
+			if(s.r12_kit && !sr_r12_kit_observed(ctx->guest)) {
+				if(!s.kit_wait_set) {
+					s.kit_wait_set = true;
+					s.kit_wait_ms = s.now_ms;
+				} else if(s.now_ms - s.kit_wait_ms >= SR_KIT_WAIT_MS)
+					sr_fail("r12 kit never observed");
+				return;
+			}
+			sr_kit_server(false); /* seen (or never armed): the window closes */
 			if(sr_mark("p0.guest_admitted",
 					   true, "\"gen\":%llu,\"entity\":%u,\"x\":%.2f,\"y\":%.2f,"
 					   "\"z\":%.2f",
@@ -688,14 +1040,25 @@ static void sr_phase_p0(const struct split_recovery_ctx* ctx,
 				s.host_col_set = true;
 			}
 			s.pickup_before = sr_inventory_count(ctx->host);
-			if(sr_dig(true, fx, fy, fz)) /* a refused post retries next frame */
+			if(!s.diag_pre_dig[0]) { /* SR-KIT-PICKUP: before the first dig */
+				s.diag_pre_dig[0] = true;
+				sr_pickup_diag(ctx, "pre_dig", 0);
+			}
+			if(sr_dig(true, fx, fy, fz)) { /* a refused post retries next frame */
+				s.diag_cell[0][0] = fx;
+				s.diag_cell[0][1] = fy;
+				s.diag_cell[0][2] = fz;
+				s.diag_cell_set[0] = true;
 				sr_step(4);
+			}
 			return;
 		}
 		case 4: /* the drop must be OBSERVED in the host's own inventory */
 			if(sr_inventory_count(ctx->host) <= s.pickup_before) {
-				if(s.now_ms - s.step_start_ms >= SR_PICKUP_WAIT_MS)
+				if(s.now_ms - s.step_start_ms >= SR_PICKUP_WAIT_MS) {
+					sr_pickup_diag(ctx, "pickup_fail", 0); /* SR-KIT-PICKUP */
 					sr_fail("pickup never observed: actor 0");
+				}
 				return;
 			}
 			sr_step(++s.digs < SPLIT_RECOVERY_HOST_DIGS ? 3 : 5);
@@ -748,14 +1111,25 @@ static void sr_phase_p0(const struct split_recovery_ctx* ctx,
 					return;
 				}
 				s.pickup_before = sr_inventory_count(ctx->guest);
-				if(sr_dig(false, dx, dy, dz))
+				if(!s.diag_pre_dig[1]) { /* SR-KIT-PICKUP */
+					s.diag_pre_dig[1] = true;
+					sr_pickup_diag(ctx, "pre_dig", 1);
+				}
+				if(sr_dig(false, dx, dy, dz)) {
+					s.diag_cell[1][0] = dx;
+					s.diag_cell[1][1] = dy;
+					s.diag_cell[1][2] = dz;
+					s.diag_cell_set[1] = true;
 					sr_step(6);
+				}
 			}
 			return;
 		case 6: /* the drop must be OBSERVED in the guest own inventory */
 			if(sr_inventory_count(ctx->guest) <= s.pickup_before) {
-				if(s.now_ms - s.step_start_ms >= SR_PICKUP_WAIT_MS)
+				if(s.now_ms - s.step_start_ms >= SR_PICKUP_WAIT_MS) {
+					sr_pickup_diag(ctx, "pickup_fail", 1); /* SR-KIT-PICKUP */
 					sr_fail("pickup never observed: actor 1");
+				}
 				return;
 			}
 			sr_step(++s.digs < SPLIT_RECOVERY_GUEST_DIGS ? 5 : 7);
@@ -764,6 +1138,9 @@ static void sr_phase_p0(const struct split_recovery_ctx* ctx,
 			struct server_rpc call = {.type = SRPC_HOTBAR_SLOT,
 									  .payload.hotbar_slot.slot = 0};
 			bool by_host = s.cycle == SPLIT_RECOVERY_BLOCKS - 1;
+			if(s.r12_kit && !by_host) /* the dirt is not in hotbar 0 */
+				call.payload.hotbar_slot.slot
+					= sr_guest_dirt_hotbar(ctx->guest);
 			if(by_host ? sr_post_host(&call) : sr_post(&call))
 				sr_step(8);
 			return;
@@ -825,8 +1202,10 @@ static void sr_phase_p0(const struct split_recovery_ctx* ctx,
 					   "\"actor\":0,\"inv_hash\":%u,\"inv_used\":%u,\"x\":%.2f,"
 					   "\"y\":%.2f,\"z\":%.2f",
 					   s.base[0].hash, s.base[0].used, s.base[0].x,
-					   s.base[0].y, s.base[0].z))
+					   s.base[0].y, s.base[0].z)) {
+				sr_pickup_diag(ctx, "baseline", 0); /* SR-KIT-PICKUP */
 				sr_step(11);
+			}
 			return;
 		case 11:
 			sr_record_baseline(ctx->guest, &s.base[1], sr_raw[1]);
@@ -847,8 +1226,12 @@ static void sr_phase_p0(const struct split_recovery_ctx* ctx,
 					   "\"y\":%.2f,\"z\":%.2f",
 					   s.base[1].hash, s.base[1].used, s.base[1].x,
 					   s.base[1].y, s.base[1].z)) {
+				sr_pickup_diag(ctx, "baseline", 1); /* SR-KIT-PICKUP */
 				s.guest_phase_at_loss = (int)ctx->guest->local_phase;
 				sr_enter(SPLIT_RECOVERY_P1);
+				/* ROBOT-SPLITMENU: the inventory opens BEFORE the loss. */
+				if(s.splitmenu)
+					sr_step(SR_P1_INV_OPEN);
 			}
 			return;
 		default:
@@ -862,10 +1245,106 @@ static void sr_phase_p1(const struct split_recovery_ctx* ctx,
 	/* Until the deliberate resume the guest's device is GONE; afterwards it is
 	 * present. Both are expressed as the owned frame main.c substitutes into
 	 * the production recovery handler, never as a hand-written phase. */
+	/* ROBOT-SPLITMENU: the device is gone from step 0 (the loss) up to step 5,
+	 * and through the lost-card frame and the host's Pause that sit inside
+	 * that window; it is present before the loss (the inventory open) and
+	 * from step 6 on. */
+	const bool lost = s.step < 6
+		|| (s.step >= SR_P1_LOSTCARD && s.step <= SR_P1_PAUSE_CLOSE);
 	out->guest_frame_valid = true;
-	sr_frame(&out->guest_frame, s.step >= 6);
+	sr_frame(&out->guest_frame, !lost);
 	const struct controller_recovery* rec = &ctx->guest->menu_host.recovery;
 	switch(s.step) {
+		case SR_P1_INV_OPEN:
+			/* SPLITMENU-HUD-2 claim 1. The guest opens its inventory through
+			 * the REAL input path: the gameplay OPEN role
+			 * (screen_ingame_action_role[SCREEN_INGAME_ACT_OPEN_INVENTORY],
+			 * IB_OPEN_INVENTORY) on its owned frame, which
+			 * local_menu_host_frame turns into local_menu_host_open. There is
+			 * no chest in the rig world and no give/creative shortcut, and
+			 * the inventory is the same windowed-row path. */
+			if(sr_guest_inventory_open(ctx)) {
+				sr_step(s.r12_kit ? SR_P1_INV_SWEEP : SR_P1_INV_SHOT);
+				return;
+			}
+			if(s.now_ms - s.step_start_ms >= SR_UI_WAIT_MS) {
+				sr_fail_at("inventory_open", "inventory never observed open");
+				return;
+			}
+			if(sr_press_now())
+				out->guest_frame.pressed[IB_OPEN_INVENTORY] = true;
+			return;
+		case SR_P1_INV_SWEEP: {
+			/* ROBOT-R12KIT: the c1 frame must show the recipe list, not
+			 * "Checking recipes...". Neutral frames until the station's first
+			 * cold sweep has been swapped in (recipe_station.cache_valid,
+			 * read-only), or SR_SWEEP_WAIT_MS; at the cap the frame is still
+			 * written and the marker says so ("sweep":"cap_3000ms"). Its own
+			 * step, so INV_SHOT's 3000 ms write bound starts afterwards. */
+			if(!sr_guest_inventory_open(ctx)) {
+				sr_fail_at("inventory_open",
+						   "inventory closed before its frame");
+				return;
+			}
+			const struct recipe_station* station
+				= &ctx->guest->recipes.station;
+			const uint32_t waited = s.now_ms - s.step_start_ms;
+			const bool swept = station->open && station->cache_valid;
+			if(!swept && waited < SR_SWEEP_WAIT_MS)
+				return;
+			s.sweep_ms = waited;
+			s.sweep_capped = !swept;
+			sr_step(SR_P1_INV_SHOT);
+			return;
+		}
+		case SR_P1_INV_SHOT: {
+			/* Neutral frames only: the frame written is the open inventory. */
+			int pane = sr_pane_h(ctx, 1);
+			if(!s.step_latched) {
+				if(!sr_guest_inventory_open(ctx)) {
+					sr_fail_at("inventory_open",
+							   "inventory closed before its frame");
+					return;
+				}
+				if(!sr_guest_pane_split(ctx)) {
+					char diag[96];
+					snprintf(diag, sizeof(diag),
+							 "inventory not in a split pane: views=%u "
+							 "pane_h=%d screen_h=%d", ctx->view_count, pane,
+							 ctx->screen_h);
+					sr_fail_at("inventory_open", diag);
+					return;
+				}
+				if(!sr_shot(ctx, out, SPLIT_RECOVERY_SHOT_INVENTORY,
+							"inventory_open"))
+					return;
+				s.step_latched = true; /* the frame is written: judge once */
+			}
+			/* ROBOT-R12KIT: a kit run's marker also names how the sweep wait
+			 * ended; without the kit the row is the one it always was. */
+			if(s.r12_kit
+				? sr_mark("p1.inventory_open", true,
+					   "\"mode\":%u,\"window\":%u,\"views\":%u,"
+					   "\"pane_h\":%d,\"screen_h\":%d,\"shot\":\"%s\","
+					   "\"write_ms\":%u,\"sweep\":\"%s\",\"sweep_ms\":%u",
+					   (unsigned)ctx->guest->menu_host.mode,
+					   (unsigned)ctx->guest->menu_host.window, ctx->view_count,
+					   pane, ctx->screen_h,
+					   split_recovery_shot_name(SPLIT_RECOVERY_SHOT_INVENTORY),
+					   ctx->shot_write_ms[SPLIT_RECOVERY_SHOT_INVENTORY],
+					   s.sweep_capped ? "cap_3000ms" : "done", s.sweep_ms)
+				: sr_mark("p1.inventory_open", true,
+					   "\"mode\":%u,\"window\":%u,\"views\":%u,"
+					   "\"pane_h\":%d,\"screen_h\":%d,\"shot\":\"%s\","
+					   "\"write_ms\":%u",
+					   (unsigned)ctx->guest->menu_host.mode,
+					   (unsigned)ctx->guest->menu_host.window, ctx->view_count,
+					   pane, ctx->screen_h,
+					   split_recovery_shot_name(SPLIT_RECOVERY_SHOT_INVENTORY),
+					   ctx->shot_write_ms[SPLIT_RECOVERY_SHOT_INVENTORY]))
+				sr_step(0); /* now lose the controller, inventory still open */
+			return;
+		}
 		case 0:
 			if(rec->phase == CONTROLLER_RECOVERY_NONE)
 				return; /* the handler has not consumed the lost frame yet */
@@ -881,8 +1360,54 @@ static void sr_phase_p1(const struct split_recovery_ctx* ctx,
 					   "\"reason\":%u,\"rec_phase\":%u,\"owns_pause\":%s",
 					   (unsigned)rec->reason, (unsigned)rec->phase,
 					   rec->owns_pause ? "true" : "false"))
+				sr_step(s.splitmenu ? SR_P1_LOSTCARD : 1);
+			return;
+		case SR_P1_LOSTCARD: {
+			/* SPLITMENU-HUD-2 claim 2: the controller-lost card is up (step 0
+			 * observed the production recovery machine gated) OVER the
+			 * inventory that was open when the controller went. Both are
+			 * asserted, not waited for -- a container that closed on the
+			 * loss, or a pane already sliding away, is not the claimed
+			 * picture and must say so. The frame is asked for inside the
+			 * 5 s grace, while the pane is still its full split height. */
+			int pane = sr_pane_h(ctx, 1);
+			if(!s.step_latched) {
+				if(rec->phase == CONTROLLER_RECOVERY_NONE) {
+					sr_fail_at("lostcard_over_inventory",
+							   "lost card gone before its frame");
+					return;
+				}
+				if(!sr_guest_inventory_open(ctx)) {
+					sr_fail_at("lostcard_over_inventory",
+							   "inventory closed under the lost card");
+					return;
+				}
+				if(!sr_guest_pane_split(ctx) || ctx->layout->target >= 1.0F) {
+					char diag[96];
+					snprintf(diag, sizeof(diag),
+							 "pane collapsing before the lost card frame: "
+							 "pane_h=%d screen_h=%d", pane, ctx->screen_h);
+					sr_fail_at("lostcard_over_inventory", diag);
+					return;
+				}
+				if(!sr_shot(ctx, out, SPLIT_RECOVERY_SHOT_LOSTCARD,
+							"lostcard_over_inventory"))
+					return;
+				s.step_latched = true;
+			}
+			if(sr_mark("p1.lostcard_over_inventory", true,
+					   "\"rec_phase\":%u,\"mode\":%u,\"window\":%u,"
+					   "\"pane_h\":%d,\"screen_h\":%d,\"shot\":\"%s\","
+					   "\"write_ms\":%u",
+					   (unsigned)rec->phase,
+					   (unsigned)ctx->guest->menu_host.mode,
+					   (unsigned)ctx->guest->menu_host.window, pane,
+					   ctx->screen_h,
+					   split_recovery_shot_name(SPLIT_RECOVERY_SHOT_LOSTCARD),
+					   ctx->shot_write_ms[SPLIT_RECOVERY_SHOT_LOSTCARD]))
 				sr_step(1);
 			return;
+		}
 		case 1:
 			if((int)ctx->guest->local_phase != s.guest_phase_at_loss
 			   || !sr_guest_admitted(ctx)) {
@@ -985,9 +1510,86 @@ static void sr_phase_p1(const struct split_recovery_ctx* ctx,
 					   "\"transition_ms\":%u,\"frames\":%u,\"boundary\":%.3f",
 					   transition, s.frames_at_done - s.frames_at_collapse,
 					   ctx->layout->boundary))
-				sr_step(5);
+				sr_step(s.splitmenu ? SR_P1_PAUSE_OPEN : 5);
 			return;
 		}
+		case SR_P1_PAUSE_OPEN:
+			/* SPLITMENU-HUD-2 claim 3 (NB2). The guest is still lost and its
+			 * pane has collapsed, so the HOST is the survivor: two views, the
+			 * host's pane the full screen tall. It opens its Pause with HOME
+			 * on its owned frame -- the same production seam P3 uses
+			 * (main.c's owner loop -> local_pause_frame). */
+			out->host_frame_valid = true;
+			sr_frame(&out->host_frame, true);
+			if(ctx->host->pause.open) {
+				sr_step(SR_P1_PAUSE_SHOT);
+				return;
+			}
+			if(s.now_ms - s.step_start_ms >= SR_UI_WAIT_MS) {
+				sr_fail_at("solo_pause", "host pause never observed open");
+				return;
+			}
+			if(sr_press_now())
+				out->host_frame.pressed[IB_HOME] = true;
+			return;
+		case SR_P1_PAUSE_SHOT: {
+			out->host_frame_valid = true;
+			sr_frame(&out->host_frame, true); /* neutral: nothing closes it */
+			int pane = sr_pane_h(ctx, 0);
+			/* The ONE test main.c uses to size a split owner's Pause for both
+			 * draw and input (split_layout.h). False = the full-screen Pause,
+			 * with its hearts and hotbar. */
+			bool strip = split_layout_pause_strip(pane, ctx->screen_h);
+			if(!s.step_latched) {
+				if(!ctx->host->pause.open) {
+					sr_fail_at("solo_pause", "host pause closed before its frame");
+					return;
+				}
+				if(ctx->view_count != 2 || ctx->screen_h <= 0 || strip) {
+					char diag[96];
+					snprintf(diag, sizeof(diag),
+							 "host pane not the full screen: views=%u "
+							 "pane_h=%d screen_h=%d", ctx->view_count, pane,
+							 ctx->screen_h);
+					sr_fail_at("solo_pause", diag);
+					return;
+				}
+				if(!sr_shot(ctx, out, SPLIT_RECOVERY_SHOT_SOLOPAUSE,
+							"solo_pause"))
+					return;
+				s.step_latched = true;
+			}
+			if(sr_mark("p1.solo_pause", true,
+					   "\"views\":%u,\"pane_h\":%d,\"screen_h\":%d,"
+					   "\"strip\":%s,\"page\":%u,\"shot\":\"%s\","
+					   "\"write_ms\":%u",
+					   ctx->view_count, pane, ctx->screen_h,
+					   strip ? "true" : "false",
+					   (unsigned)ctx->host->pause.page,
+					   split_recovery_shot_name(SPLIT_RECOVERY_SHOT_SOLOPAUSE),
+					   ctx->shot_write_ms[SPLIT_RECOVERY_SHOT_SOLOPAUSE]))
+				sr_step(SR_P1_PAUSE_CLOSE);
+			return;
+		}
+		case SR_P1_PAUSE_CLOSE:
+			/* HOME is Resume on the Pause menu page (local_pause.c). The
+			 * recovery checks below continue only once it is OBSERVED shut. */
+			out->host_frame_valid = true;
+			sr_frame(&out->host_frame, true);
+			if(!ctx->host->pause.open) {
+				if(sr_mark("p1.solo_pause_closed", true,
+						   "\"open\":false,\"presses\":%u", s.ui_presses))
+					sr_step(5);
+				return;
+			}
+			if(s.now_ms - s.step_start_ms >= SR_UI_WAIT_MS) {
+				sr_fail_at("solo_pause_closed",
+						   "host pause never observed closed");
+				return;
+			}
+			if(sr_press_now())
+				out->host_frame.pressed[IB_HOME] = true;
+			return;
 		case 5: /* one frame boundary so the present frame below is a NEW one */
 			s.neutral_frames = 0;
 			sr_step(6);
@@ -1024,7 +1626,29 @@ static void sr_phase_p1(const struct split_recovery_ctx* ctx,
 			if(sr_mark("p1.view_restored", true,
 					   "\"boundary\":%.3f,\"restore_ms\":%u",
 					   ctx->layout->boundary, s.now_ms - s.collapse_begin_ms))
-				sr_step(10);
+				sr_step(s.splitmenu ? SR_P1_INV_CLOSE : 10);
+			return;
+		case SR_P1_INV_CLOSE:
+			/* The guest closes its inventory with the menu CLOSE role
+			 * (IB_INVENTORY, container_menu_read_player_owned) and the
+			 * existing checks continue only once it is OBSERVED closed: P2
+			 * opens the guest's Pause next and must not open it over a
+			 * container. An inventory production already closed is reported
+			 * as it is (presses 0), never pressed at. */
+			if(!sr_guest_inventory_open(ctx)) {
+				if(sr_mark("p1.inventory_closed", true,
+						   "\"mode\":%u,\"presses\":%u",
+						   (unsigned)ctx->guest->menu_host.mode, s.ui_presses))
+					sr_step(10);
+				return;
+			}
+			if(s.now_ms - s.step_start_ms >= SR_UI_WAIT_MS) {
+				sr_fail_at("inventory_closed",
+						   "inventory never observed closed");
+				return;
+			}
+			if(sr_press_now())
+				out->guest_frame.pressed[IB_INVENTORY] = true;
 			return;
 		case 10: {
 			uint32_t used = 0;
@@ -1531,6 +2155,7 @@ void split_recovery_frame(const struct split_recovery_ctx* ctx,
 	}
 	uint32_t previous_ms = s.now_ms;
 	s.now_ms = ctx->now_ms - s.base_ms; /* unsigned: wrap-safe */
+	sr_diag_flush(); /* SR-KIT-PICKUP: a refused diagnostic row, again */
 	/* The worst frame gap inside whatever window is being timed, so a timing
 	 * FAIL can say whether one long frame or the machine caused it (M7). */
 	if(s.clock_set && s.now_ms > previous_ms

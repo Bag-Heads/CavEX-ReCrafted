@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "0.1.1",
-  "map_revision": "1.4.0",
+  "release_version": "0.1.2",
+  "map_revision": "1.8.0",
   "limits": {
     "max_encoded_bytes": 33554432,
     "max_dimension": 4096,
@@ -236,6 +236,7 @@
     "armor/diamond_1.png": {"source_names": ["armor/diamond_1.png"], "required": false, "fallback": "bundled", "strategy": "region_grid", "canonical_size": [64, 32], "supported_scales": [1, 2, 4, 8], "grid": [8, 4]},
     "armor/diamond_2.png": {"source_names": ["armor/diamond_2.png"], "required": false, "fallback": "bundled", "strategy": "region_grid", "canonical_size": [64, 32], "supported_scales": [1, 2, 4, 8], "grid": [8, 4]},
     "item/arrows.png": {"source_names": ["item/arrows.png"], "required": false, "fallback": "bundled", "strategy": "sheet", "canonical_size": [32, 32], "supported_scales": [1, 2, 4, 8]},
+    "item/boat.png": {"source_names": ["item/boat.png"], "required": false, "fallback": "bundled", "strategy": "sheet", "canonical_size": [64, 32], "supported_scales": [1, 2, 4, 8]},
     "item/cart.png": {"source_names": ["item/cart.png"], "required": false, "fallback": "bundled", "strategy": "region_grid", "canonical_size": [64, 32], "supported_scales": [1, 2, 4, 8], "grid": [8, 4]},
     "art/kz.png": {"source_names": ["art/kz.png"], "required": false, "fallback": "bundled", "strategy": "cell_grid", "canonical_size": [256, 256], "supported_scales": [1, 2, 4, 8], "grid": [16, 16]},
     "environment/clouds.png": {"source_names": ["environment/clouds.png"], "required": false, "fallback": "bundled", "strategy": "sheet", "canonical_size": [256, 256], "supported_scales": [1, 2, 4, 8]},
@@ -246,6 +247,7 @@
     "misc/mapbg.png": {"source_names": ["misc/mapbg.png"], "required": false, "fallback": "bundled", "strategy": "sheet", "canonical_size": [64, 64], "supported_scales": [1, 2, 4, 8]},
     "misc/mapicons.png": {"source_names": ["misc/mapicons.png"], "required": false, "fallback": "bundled", "strategy": "cell_grid", "canonical_size": [32, 32], "supported_scales": [1, 2, 4, 8], "grid": [4, 4], "look": "crisp"},
     "misc/water.png": {"source_names": ["misc/water.png"], "required": false, "fallback": "bundled", "strategy": "sheet", "canonical_size": [16, 16], "supported_scales": [1, 2, 4, 8]},
+    "misc/pumpkinblur.png": {"source_names": ["misc/pumpkinblur.png"], "required": false, "fallback": "bundled", "strategy": "sheet", "canonical_size": [256, 256], "supported_scales": [1, 2, 4, 8]},
     "terrain/sun.png": {"source_names": ["terrain/sun.png"], "required": false, "fallback": "bundled", "strategy": "sheet", "canonical_size": [32, 32], "supported_scales": [1, 2, 4, 8]},
     "terrain/moon.png": {"source_names": ["terrain/moon.png"], "required": false, "fallback": "bundled", "strategy": "sheet", "canonical_size": [32, 32], "supported_scales": [1, 2, 4, 8]},
     "controls.png": {"source_names": ["controls.png"], "required": false, "fallback": "bundled", "strategy": "bundled_only", "canonical_size": [256, 256], "supported_scales": [1]},

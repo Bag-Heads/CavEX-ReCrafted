@@ -367,6 +367,18 @@ static void check_origin(void) {
 	make_world(d, false, true);
 	assert(origin_of(d, &notice) == LEVEL_ORIGIN_BETA && !notice);
 
+	/* T19: AppleDouble metadata must neither classify a world nor consume
+	 * one of the bounded region-probe slots. All bytes here are synthetic. */
+	sub(d, sizeof d, "appledouble");
+	make_world(d, false, true);
+	write_region(d, &(struct chunk_spec) {.cavewii_marker = true, .signs = NOSIGN});
+	snprintf(sp, sizeof sp, "%s/region/r.0.0.mcr", d);
+	snprintf(lp, sizeof lp, "%s/region/._r.0.0.mcr", d);
+	assert(rename(sp, lp) == 0);
+	write_region(d, &(struct chunk_spec) {.last_update = 98765, .signs = NOSIGN});
+	assert(origin_of(d, &notice) == LEVEL_ORIGIN_BETA && !notice);
+	puts("PASS AppleDouble region ignored by origin scanner");
+
 	/* Pre-06-11 CavEX dev save, server-style level.dat, CaveWii chunk. */
 	sub(d, sizeof d, "cavex_chunk");
 	make_world(d, false, true);
@@ -620,9 +632,10 @@ static void check_power_cut(void) {
 		 "regions), resume to v5, sign 6->4 once, iron 95->200 once");
 }
 
-int main(void) {
-	char base[512];
-	assert(test_fixture_dir("test_dropin_beta_import", base, sizeof base));
+int main(int argc, char** argv) {
+	char base[512], prefix[512];
+	snprintf(prefix, sizeof prefix, "%s/test_dropin_beta_import", argc > 1 ? argv[1] : ".");
+	assert(test_fixture_dir(prefix, base, sizeof base));
 	snprintf(s_root, sizeof s_root, "%s", base);
 	assert(MKDIR(s_root) == 0);
 	check_origin();

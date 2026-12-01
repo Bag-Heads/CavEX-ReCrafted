@@ -55,6 +55,7 @@
 #include <string.h>
 
 #include "../source/game/hw_run.h"
+#include "../source/game/test_profiles.h"
 
 #define ARGS_PATH "test_hw_run_args_parse.tmp"
 
@@ -149,7 +150,7 @@ static void run_vector(const struct vector* v) {
 // hardening lane investigates. NOT PROVIDED to this lane run -- paste the
 // exact bytes here as a byte-array literal the moment the orchestrator
 // supplies them (a `fetch_wii_stage_file.ps1` pull of
-// sd:/apps/CavEX/cw_run_args.txt from the affected card, or a
+// sd:/apps/cavex-recrafted/cw_run_args.txt from the affected card, or a
 // card-reader copy), e.g.:
 //
 //   static const unsigned char VECTOR_1_FROM_CARD[] = {
@@ -1290,6 +1291,196 @@ static void test_split_portal_quit_profile(void) {
 	assert(!hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err));
 }
 
+/* P2FIRST: "debug.split_dims_order" picks the leg order of split_dims_6m.
+ * 0 (and every unknown value) is the original host-first run, leg for leg;
+ * 1 sends the GUEST into the Nether first while the host waits, the host
+ * follows, the guest returns first, the host returns, the guest crosses again. */
+static void test_split_dims_leg_order(void) {
+	assert(hw_run_split_dims_order(0) == 0);
+	assert(hw_run_split_dims_order(1) == 1);
+	assert(hw_run_split_dims_order(2) == 0 && hw_run_split_dims_order(-1) == 0);
+	/* order 0: unchanged host-first sequence */
+	static const enum hw_split_dims_leg host_first[] = {
+		HW_SPLIT_DIMS_LEG_GUEST_CLEAR, HW_SPLIT_DIMS_LEG_HOST_TRIP,
+		HW_SPLIT_DIMS_LEG_GUEST_CROSS, HW_SPLIT_DIMS_LEG_DONE};
+	enum hw_split_dims_leg leg = hw_run_split_dims_first_leg(0);
+	for(unsigned i = 0; i < 4; i++) {
+		assert(leg == host_first[i]);
+		leg = hw_run_split_dims_next_leg(0, leg);
+	}
+	assert(leg == HW_SPLIT_DIMS_LEG_DONE);
+	/* order 1: guest first */
+	static const enum hw_split_dims_leg guest_first[] = {
+		HW_SPLIT_DIMS_LEG_HOST_STEP_OUT, HW_SPLIT_DIMS_LEG_GUEST_CLEAR,
+		HW_SPLIT_DIMS_LEG_GUEST_CROSS, HW_SPLIT_DIMS_LEG_HOST_FOLLOW,
+		HW_SPLIT_DIMS_LEG_GUEST_RETURN, HW_SPLIT_DIMS_LEG_HOST_RETURN,
+		HW_SPLIT_DIMS_LEG_GUEST_RECROSS, HW_SPLIT_DIMS_LEG_DONE};
+	leg = hw_run_split_dims_first_leg(1);
+	bool guest_travelled = false, host_travelled = false;
+	for(unsigned i = 0; i < 8; i++) {
+		assert(leg == guest_first[i]);
+		bool travel = hw_run_split_dims_leg_travels(leg);
+		if(travel && hw_run_split_dims_leg_guest(leg))
+			guest_travelled = true;
+		if(travel && !hw_run_split_dims_leg_guest(leg)) {
+			assert(guest_travelled); /* the host never travels before P2 */
+			host_travelled = true;
+		}
+		leg = hw_run_split_dims_next_leg(1, leg);
+	}
+	assert(guest_travelled && host_travelled && leg == HW_SPLIT_DIMS_LEG_DONE);
+	/* the host's way home waits for the guest's return in order 1 only */
+	assert(hw_run_split_dims_host_may_return(0, HW_SPLIT_DIMS_LEG_HOST_TRIP));
+	assert(!hw_run_split_dims_host_may_return(1, HW_SPLIT_DIMS_LEG_HOST_FOLLOW));
+	assert(!hw_run_split_dims_host_may_return(1, HW_SPLIT_DIMS_LEG_GUEST_RETURN));
+	assert(hw_run_split_dims_host_may_return(1, HW_SPLIT_DIMS_LEG_HOST_RETURN));
+	/* who moves: order 1 starts with the host stepping out (no travel) */
+	assert(!hw_run_split_dims_leg_guest(HW_SPLIT_DIMS_LEG_HOST_STEP_OUT)
+		   && !hw_run_split_dims_leg_travels(HW_SPLIT_DIMS_LEG_HOST_STEP_OUT));
+	assert(hw_run_split_dims_leg_guest(HW_SPLIT_DIMS_LEG_GUEST_CROSS)
+		   && hw_run_split_dims_leg_travels(HW_SPLIT_DIMS_LEG_GUEST_CROSS));
+	assert(hw_run_split_dims_next_leg(1, HW_SPLIT_DIMS_LEG_DONE)
+		   == HW_SPLIT_DIMS_LEG_DONE);
+	printf("PASS split_dims leg order (host-first unchanged, guest-first)\n");
+}
+
+/* PICKUP-WII-ROW: pickup_reload_3m. The cut leg enters a fresh world through
+ * the ordinary "+new" autoload; the reload leg is the same profile with the
+ * staged --cw-autoload-name. Default completion (the collector ends the cut
+ * leg by cutting the mains), heartbeat_selftest's superflat Overworld; the
+ * run length and the seed are staged. */
+static void test_pickup_reload_profile(void) {
+	struct hw_run_config cfg;
+	enum hw_run_profile profile;
+	char err[128];
+	assert(hw_run_profile_from_name("pickup_reload_3m", &profile));
+	assert(profile == HW_RUN_PROFILE_PICKUP_RELOAD_3M);
+	assert(!hw_run_profile_from_name("pickup_reload", &profile));
+	assert(hw_run_profile_in_build(HW_RUN_PROFILE_PICKUP_RELOAD_3M));
+	assert(!strcmp(hw_run_profile_name(HW_RUN_PROFILE_PICKUP_RELOAD_3M),
+				   "pickup_reload_3m"));
+	write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-profile pickup_reload_3m");
+	assert(hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err));
+	assert(cfg.enabled && cfg.profile == HW_RUN_PROFILE_PICKUP_RELOAD_3M);
+	assert(cfg.duration_seconds == 60 && !cfg.driver_owns_completion);
+	assert(cfg.autoload_new && !cfg.autoload_name[0] && cfg.auto_exit);
+	assert(cfg.superflat && cfg.force_overworld && !cfg.split_guest);
+	assert(!cfg.save_reload && !cfg.vehicle_smoke && !cfg.menu_autopilot);
+	assert(!cfg.seed_set && cfg.far_view_distance == -1);
+	/* The cut leg, exactly as stage_wii_dol.ps1 writes it. */
+	write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-profile pickup_reload_3m "
+		"--cw-duration 360 --cw-seed 12345");
+	assert(hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err));
+	assert(cfg.duration_seconds == 360 && cfg.autoload_new);
+	assert(cfg.seed_set && cfg.seed == 12345);
+	/* The reload leg. */
+	write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-profile pickup_reload_3m "
+		"--cw-duration 90 --cw-seed 12345 --cw-autoload-name 7");
+	assert(hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err));
+	assert(cfg.profile == HW_RUN_PROFILE_PICKUP_RELOAD_3M);
+	assert(cfg.duration_seconds == 90 && !strcmp(cfg.autoload_name, "7"));
+}
+
+/* SPLITMENU-PERF: split_menus_perf_5m. The driver makes its own world from
+ * the title (no autoload) and owns completion; superflat Overworld, pinned
+ * seed, the guest armed (the driver holds its join back for the full-screen
+ * half). A frame-time measurement: no forced F3 overlay, no SD trace, no
+ * far-ring override. Creative is an integer --cw-set (staged by -Set) or
+ * --cw-cworld-mode. */
+static void test_split_menus_perf_profile(void) {
+	struct hw_run_config cfg;
+	enum hw_run_profile profile;
+	char err[128];
+	assert(hw_run_profile_from_name("split_menus_perf_5m", &profile));
+	assert(profile == HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M);
+	assert(!hw_run_profile_from_name("split_menus_perf", &profile));
+	assert(hw_run_profile_in_build(HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M));
+	assert(!strcmp(hw_run_profile_name(HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M),
+				   "split_menus_perf_5m"));
+	write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-profile split_menus_perf_5m");
+	assert(hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err));
+	assert(cfg.enabled && cfg.profile == HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M);
+	assert(cfg.duration_seconds == 300 && cfg.driver_owns_completion);
+	assert(!cfg.autoload_new && !cfg.autoload_name[0] && cfg.auto_exit);
+	assert(cfg.superflat && cfg.force_overworld);
+	assert(cfg.split_guest && !cfg.split_guest_walk && !cfg.split_guest_actions
+		&& !cfg.split_recovery);
+	assert(!cfg.force_overlay && cfg.far_view_distance == -1);
+	assert(!cfg.save_reload && !cfg.vehicle_smoke && !cfg.menu_autopilot
+		&& !cfg.autopilot_walk && !cfg.autopilot_aim && !cfg.autopilot_place);
+	assert(cfg.seed_set && cfg.seed == 12345);
+	assert(cfg.cworld_mode == HW_RUN_CWORLD_MODE_SURVIVAL);
+	assert(!hw_run_periodic_sd_trace(&cfg));
+	/* The creative run, exactly as stage_wii_dol.ps1 writes -Set. */
+	write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-profile split_menus_perf_5m "
+		"--cw-set debug.smp_creative=1");
+	assert(hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err));
+	assert(cfg.profile == HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M);
+	assert(cfg.cw_set_n == 1 && !strcmp(cfg.cw_set[0].key, "debug.smp_creative")
+		&& cfg.cw_set[0].value == 1 && cfg.cw_set_malformed == 0);
+	write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-profile split_menus_perf_5m "
+		"--cw-cworld-mode creative");
+	assert(hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err));
+	assert(cfg.cworld_mode == HW_RUN_CWORLD_MODE_CREATIVE);
+	/* A staged world name cannot point the robot at a player's world: the
+	 * profile takes no autoload at all when it is written first ... */
+	write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-autoload-name 7 "
+		"--cw-profile split_menus_perf_5m");
+	assert(hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err));
+	assert(!cfg.autoload_new && !cfg.autoload_name[0]);
+	puts("PASS split_menus_perf_5m profile (driver-owned, no overlay, no SD trace)");
+}
+
+/* NETHER-DEATH-PROFILE: registered by its full name only, Peaceful by
+ * profile, driver-owned, split_dims_6m's two-body superflat fixture. */
+static void test_split_nether_death_profile(void) {
+	struct hw_run_config cfg;
+	enum hw_run_profile profile;
+	char err[128];
+	assert(hw_run_profile_from_name("split_nether_death_3m", &profile));
+	assert(profile == HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M);
+	assert(!hw_run_profile_from_name("split_nether_death", &profile));
+	assert(hw_run_profile_forces_peaceful(HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M));
+	write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-profile "
+		"split_nether_death_3m");
+	assert(hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err));
+	assert(cfg.enabled && cfg.profile == HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M);
+	assert(cfg.duration_seconds == 180 && cfg.driver_owns_completion);
+	assert(cfg.split_guest && cfg.split_guest_walk && !cfg.split_recovery);
+	assert(!cfg.split_guest_actions && !cfg.vehicle_smoke);
+	assert(cfg.superflat && cfg.force_overworld);
+	assert(cfg.seed_set && cfg.seed == 12345);
+	printf("PASS split_nether_death_3m profile\n");
+}
+
+#if CW_TEST_PROFILES
+/* GUEST-RESPAWN-PROFILE: registered by its full name only (test-profile
+ * builds), Peaceful by profile, driver-owned, ordinary terrain (not
+ * superflat), seed 12345, the guest auto-joined and not walked. */
+static void test_split_guest_respawn_profile(void) {
+	struct hw_run_config cfg;
+	enum hw_run_profile profile;
+	char err[128];
+	assert(hw_run_profile_from_name("split_guest_respawn_3m", &profile));
+	assert(profile == HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M);
+	assert(!hw_run_profile_from_name("split_guest_respawn", &profile));
+	assert(hw_run_profile_forces_peaceful(HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M));
+	write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-profile "
+		"split_guest_respawn_3m");
+	assert(hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err));
+	assert(cfg.enabled && cfg.profile == HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M);
+	assert(cfg.duration_seconds == 180 && cfg.driver_owns_completion);
+	assert(cfg.split_guest && !cfg.split_guest_walk && !cfg.split_recovery);
+	assert(!cfg.split_guest_actions && !cfg.vehicle_smoke);
+	assert(!cfg.autopilot_keepup && !cfg.autopilot_walk);
+	assert(!cfg.superflat && cfg.force_overworld && cfg.autoload_new);
+	assert(cfg.seed_set && cfg.seed == 12345);
+	cfg.enabled = true;
+	assert(!hw_run_periodic_sd_trace(&cfg));
+	printf("PASS split_guest_respawn_3m profile\n");
+}
+#endif
+
 static void test_split_dims_profile(void) {
 	struct hw_run_config cfg;
 	enum hw_run_profile profile;
@@ -1604,6 +1795,19 @@ static void test_profile_table_pinned(void) {
 		 * reload); no autoload, no walk, no menu_autopilot script, no far
 		 * ring. */
 		{"save_reload_3m",      180, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 1},
+		{"new_player_journey", 1800, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0},
+		/* NETHER-DEATH-PROFILE: split_dims_6m's fixture, driver-owned. */
+		{"split_nether_death_3m", 180, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 6, 1},
+		/* PICKUP-WII-ROW: ordinary "+new" autoload and duration completion;
+		 * the collector ends the cut leg by cutting the mains. */
+		{"pickup_reload_3m",     60, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, -1, 1},
+		/* SPLITMENU-PERF: the menu frame-time robot. Driver-owned, its own
+		 * world from the title, the guest armed, and force_overlay 0: the
+		 * forced F3 text would be drawn in every measured frame. */
+		{"split_menus_perf_5m", 300, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, -1, 0},
+		/* GUEST-RESPAWN-PROFILE: two standing bodies on ordinary terrain,
+		 * the ordinary "+new" autoload, driver-owned. */
+		{"split_guest_respawn_3m", 180, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 6, 1},
 	};
 	const size_t rows = sizeof table / sizeof *table;
 	struct hw_run_config cfg;
@@ -1937,7 +2141,203 @@ static void test_world_copy_convert_flags(void) {
 	puts("PASS: world_copy_convert flags gated, validated, root required");
 }
 
-int main(void) {
+static void test_soak_minutes(void) {
+ const char* profiles[] = {"far_walk_6m", "split_anchor_6m", "split_dims_6m",
+  "mp_lan_walk_10m", "perf_stress_5m", "save_reload_3m"};
+ for(unsigned i = 0; i < sizeof profiles / sizeof profiles[0]; i++) {
+  struct hw_run_config cfg; char err[256];
+  char* args[] = {"t", "--cw-tel-host", "pull", "--cw-profile", (char*)profiles[i],
+   "--cw-soak-minutes", "60"};
+  hw_run_config_init(&cfg);
+  assert(hw_run_parse_args(&cfg, 7, args, err, sizeof err));
+  assert(cfg.duration_seconds == 3600);
+  assert(hw_run_soak_seconds() == 3600);
+  if(i < 4) {
+   assert(!cfg.superflat && cfg.seed_set && cfg.seed == 12345);
+   assert(strcmp(cfg.soak_route, "cw_soak_route") == 0);
+  } else assert(!cfg.soak_route[0]);
+  if(i == 0 || i == 3) {
+   assert(cfg.autopilot_keepup && !cfg.autopilot_walk && !cfg.autopilot_unstick);
+  }
+  if(i == 1) assert(cfg.anchor_sep == 0 && cfg.split_guest && cfg.split_guest_walk);
+ }
+ const char* bad[] = {"9", "10", "181", "30x", "999999999999999999999999"};
+ for(unsigned i=0; i<sizeof bad/sizeof bad[0]; i++) {
+  struct hw_run_config cfg; char err[256];
+  char* a[]={"t","--cw-tel-host","pull","--cw-profile","far_walk_6m","--cw-soak-minutes",(char*)bad[i]};
+  assert(!hw_run_parse_args(&cfg,7,a,err,sizeof err));
+  assert(!cfg.enabled && hw_run_soak_seconds()==0);
+ }
+ struct hw_run_config cfg; char err[256];
+ char* wrong[]={"t","--cw-tel-host","pull","--cw-profile","heartbeat_selftest","--cw-soak-minutes","30"};
+ assert(!hw_run_parse_args(&cfg,7,wrong,err,sizeof err));
+ char* conflict[]={"t","--cw-tel-host","pull","--cw-profile","far_walk_6m","--cw-soak-minutes","30","--cw-duration","360"};
+ assert(!hw_run_parse_args(&cfg,9,conflict,err,sizeof err));
+ char* reordered[]={"t","--cw-tel-host","pull","--cw-soak-minutes","30","--cw-duration","1800","--cw-profile","far_walk_6m"};
+ assert(hw_run_parse_args(&cfg,9,reordered,err,sizeof err));
+ assert(cfg.duration_seconds==1800 && hw_run_soak_seconds()==1800);
+ assert(!hw_run_duration_reached_ms(42000,1800));
+ assert(!hw_run_duration_reached_ms(1841999,1800));
+ assert(hw_run_duration_reached_ms(1842000,1800));
+ assert(!hw_run_tps_duration_end(&cfg,1800.0F));
+ assert(hw_run_tps_duration_end(&cfg,1842.0F));
+ char* normal[]={"t","--cw-tel-host","pull","--cw-profile","far_walk_6m"};
+ assert(hw_run_parse_args(&cfg,5,normal,err,sizeof err));
+ assert(cfg.duration_seconds==360 && cfg.autopilot_walk && !cfg.autopilot_keepup);
+ assert(hw_run_soak_seconds()==0);
+ assert(!cfg.soak_route[0]);
+ char* planned[]={"t","--cw-tel-host","pull","--cw-profile","split_dims_6m",
+  "--cw-soak-minutes","30","--cw-soak-route","sd:/apps/CaveWii/route", "--cw-seed","42"};
+ assert(hw_run_parse_args(&cfg,11,planned,err,sizeof err));
+ assert(!cfg.superflat && cfg.seed == 42);
+ assert(strcmp(cfg.soak_route,"sd:/apps/CaveWii/route")==0);
+ const char* refused_profiles[]={"far_walk_6m","perf_stress_5m","save_reload_3m"};
+ for(unsigned i=0;i<3;i++) {
+  char* a[]={"t","--cw-tel-host","pull","--cw-profile",(char*)refused_profiles[i],
+   "--cw-soak-route","route","--cw-soak-minutes","60"};
+  assert(!hw_run_parse_args(&cfg,i==0?7:9,a,err,sizeof err));
+  assert(!cfg.enabled && !cfg.soak_route[0] && hw_run_soak_seconds()==0);
+ }
+ const char* invalid_paths[]={"", "route with spaces", "route\nnext"};
+ for(unsigned i=0;i<3;i++) {
+  planned[8]=(char*)invalid_paths[i];
+  assert(!hw_run_parse_args(&cfg,11,planned,err,sizeof err));
+ }
+ puts("PASS: soak durations opt in across all six profiles");
+}
+
+/* ROBOTFIX: compare the full parsed config for real B4 stager output before
+ * and after removing redundant defaults. The old vector exceeds the file
+ * loader's argc cap, so only its reference side uses the uncapped argv parser. */
+static int compare_b4_args(const char* original, const char* compact) {
+	char text[512], err[256];
+	FILE* f = fopen(original, "rb");
+	assert(f);
+	size_t n = fread(text, 1, sizeof(text)-1, f);
+	assert(n > 0 && !ferror(f) && fgetc(f) == EOF);
+	fclose(f); text[n] = 0;
+	char* args[64];
+	int count = 1; args[0] = (char*)"cw_run_args";
+	for(char* p = strtok(text, " \t\r\n"); p; p = strtok(NULL, " \t\r\n")) {
+		assert(count < 64); args[count++] = p;
+	}
+	assert(count > 32); /* B4's actual rejected vectors, including argv[0]. */
+	struct hw_run_config before, after;
+	assert(hw_run_parse_args(&before, count, args, err, sizeof err));
+	int seconds = hw_run_soak_seconds();
+	hw_run_config_init(&after); /* A missing compact file must compare disabled. */
+	assert(hw_run_parse_file(&after, compact, err, sizeof err));
+	assert(memcmp(&before, &after, sizeof before) == 0);
+	assert(hw_run_soak_seconds() == seconds);
+	printf("PASS B4 full hw_run_config byte-identical, old argc=%d soak=%ds\n", count, seconds);
+	return 0;
+}
+
+/* MEM1-HEADROOM item A: which profiles this build carries. Built twice: the
+ * ordinary target (CW_TEST_PROFILES default 1, every profile in) and
+ * test_hw_run_args_parse_ship (-DCW_TEST_PROFILES=0, run as --profiles-in-build
+ * only), where the two test-only driver profiles must fail the parse
+ * explicitly and every other profile, split_dims_6m and split_offer_piston_2m
+ * included, must still parse. */
+static void test_profiles_in_build(void) {
+	static const char* const kept[] = {"split_dims_6m", "split_play_8m",
+		"split_offer_piston_2m", "perf_stress_5m", "far_walk_6m",
+		"mp_play_10m"};
+	static const char* const gated[] = {"host_vehicle_smoke_8m",
+		"split_nether_death_3m"};
+	struct hw_run_config cfg;
+	char err[160];
+	char line[160];
+	for(size_t i = 0; i < sizeof kept / sizeof *kept; i++) {
+		enum hw_run_profile p;
+		assert(hw_run_profile_from_name(kept[i], &p));
+		assert(hw_run_profile_in_build(p));
+		snprintf(line, sizeof line, "--cw-tel-host 1.1.1.1 --cw-profile %s",
+				 kept[i]);
+		write_text(ARGS_PATH, line);
+		err[0] = 0;
+		bool ok = hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err);
+		if(!ok)
+			fprintf(stderr, "kept profile %s refused: %s\n", kept[i], err);
+		assert(ok);
+		assert(cfg.enabled && cfg.profile == p);
+	}
+	for(size_t i = 0; i < sizeof gated / sizeof *gated; i++) {
+		enum hw_run_profile p;
+		assert(hw_run_profile_from_name(gated[i], &p)); /* still a name */
+		snprintf(line, sizeof line, "--cw-tel-host 1.1.1.1 --cw-profile %s%s",
+				 gated[i], i == 0 ? " --cw-vehicle-kind boat" : "");
+		write_text(ARGS_PATH, line);
+		err[0] = 0;
+		bool ok = hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err);
+#if CW_TEST_PROFILES
+		assert(hw_run_profile_in_build(p));
+		assert(ok && cfg.enabled && cfg.profile == p);
+#else
+		assert(!hw_run_profile_in_build(p));
+		assert(!ok && !cfg.enabled);
+		assert(strstr(err, "profile not in this build") != NULL);
+		assert(strstr(err, gated[i]) != NULL);
+#endif
+	}
+	/* PICKUP-WII-ROW: pickup_reload_3m exists only in test-profile builds; in
+	 * the shipping build it is not even a name (nothing of it is compiled). */
+	{
+		enum hw_run_profile p;
+		write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-profile pickup_reload_3m");
+		err[0] = 0;
+		bool ok = hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err);
+#if CW_TEST_PROFILES
+		assert(hw_run_profile_from_name("pickup_reload_3m", &p));
+		assert(ok && cfg.enabled && cfg.profile == p);
+#else
+		assert(!hw_run_profile_from_name("pickup_reload_3m", &p));
+		assert(!ok && !cfg.enabled);
+		assert(strstr(err, "unknown --cw-profile") != NULL);
+#endif
+	}
+	/* SPLITMENU-PERF: split_menus_perf_5m, the same rule. */
+	{
+		enum hw_run_profile p;
+		write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-profile split_menus_perf_5m");
+		err[0] = 0;
+		bool ok = hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err);
+#if CW_TEST_PROFILES
+		assert(hw_run_profile_from_name("split_menus_perf_5m", &p));
+		assert(ok && cfg.enabled && cfg.profile == p);
+#else
+		assert(!hw_run_profile_from_name("split_menus_perf_5m", &p));
+		assert(!ok && !cfg.enabled);
+		assert(strstr(err, "unknown --cw-profile") != NULL);
+#endif
+	}
+	/* GUEST-RESPAWN-PROFILE: split_guest_respawn_3m, the same rule. */
+	{
+		write_text(ARGS_PATH, "--cw-tel-host 1.1.1.1 --cw-profile split_guest_respawn_3m");
+		err[0] = 0;
+		bool ok = hw_run_parse_file(&cfg, ARGS_PATH, err, sizeof err);
+		enum hw_run_profile p;
+#if CW_TEST_PROFILES
+		assert(hw_run_profile_from_name("split_guest_respawn_3m", &p));
+		assert(ok && cfg.enabled && cfg.profile == p);
+#else
+		assert(!hw_run_profile_from_name("split_guest_respawn_3m", &p));
+		assert(!ok && !cfg.enabled);
+		assert(strstr(err, "unknown --cw-profile") != NULL);
+#endif
+	}
+	remove(ARGS_PATH);
+	printf("PASS profiles in build (CW_TEST_PROFILES=%d)\n", CW_TEST_PROFILES);
+}
+
+int main(int argc, char** argv) {
+	if(argc == 4 && strcmp(argv[1], "--compare-b4-args") == 0)
+		return compare_b4_args(argv[2], argv[3]);
+	if(argc == 2 && strcmp(argv[1], "--profiles-in-build") == 0) {
+		test_profiles_in_build();
+		return 0;
+	}
+ test_soak_minutes();
 	test_world_copy_convert_flags();
 	test_periodic_sd_trace_exact_profile_set();
 	for(size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++)
@@ -1989,6 +2389,14 @@ int main(void) {
 	test_mp_play_10m_takes_the_endpoint_and_the_nonce();
 	test_split_portal_quit_profile();
 	test_split_dims_profile();
+	test_split_nether_death_profile();
+#if CW_TEST_PROFILES
+	test_split_guest_respawn_profile();
+#endif
+	test_pickup_reload_profile();
+	test_split_menus_perf_profile();
+	test_profiles_in_build();
+	test_split_dims_leg_order();
 	test_profile_table_pinned();
 	test_fuzz_never_crashes_and_stays_bounded();
 	test_hw_overlay_switch_equivalence();

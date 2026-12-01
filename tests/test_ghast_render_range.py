@@ -26,6 +26,9 @@ void entity_fireball_render(struct entity* e, struct camera* c, float td) {
 void entity_thrown_render(struct entity* e, struct camera* c, float td) {
     assert(0 && "ordinary ghast draw must not take the thrown icon path");
 }
+void entity_fish_bobber_render(struct entity* e, struct camera* c, float td) {
+    assert(0 && "ordinary ghast draw must not take the fishing-bobber path");
+}
 static void draw(struct entity* e, mat4 view, float td) {
     assert(td == .5F); draws++;
 }

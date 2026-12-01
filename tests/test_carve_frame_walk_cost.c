@@ -26,7 +26,12 @@
  *   part 1  how many carve events one far column extraction actually produces
  *           (the number that rules per-allocation bookkeeping out);
  *   part 2  the cost gate: a modelled main-loop/server interleave with the
- *           observer armed must stay under 2x the unarmed cost;
+ *           observer armed must stay under 2x the unarmed cost. The WORK is
+ *           counted (observer events on the server path, reconciliations on
+ *           the main loop) and those counts are the regression guard; the 2x
+ *           cost ratio is the median of paired armed/unarmed samples on the
+ *           thread's own CPU clock (see TIMING below), so load on the host
+ *           neither fails it nor lets a contaminated baseline pass it;
  *   part 3  the identity gate: with the walk interval forced back to 1 (the
  *           pre-fix per-frame cadence) the emitted carve_attrib / carve_tenant
  *           / carve_census records for a scripted allocation sequence are
@@ -98,7 +103,13 @@
  * pre-change Windows record dump and the Linux dump, both normalized, hash to
  * this same value, so no record content or order changed. Previous golden
  * 0x23445235c006be33. */
-#define CARVE_FRAME_WALK_GOLDEN_HASH UINT64_C(0x7a2efff6642dc8c7)
+/* Re-pinned 2026-11-06 (lead, CARVEGOLD A-EVIDENCE.md): ZLIBPOOL 7b88c8c5f moved the
+ * initial light queues to MEM2, so records 16/32/49/65/81 bill 2304 B as light_mem2
+ * instead of light_heap; every other byte and the part-2 cost gates are unchanged. */
+/* Re-pinned 2026-11-08 (S2LQ): the client light-queue census now bills its
+ * page owner and page headers. Old pin a7d2828c0a02db5e still reproduces
+ * with the pre-S2LQ carve_observer.c. */
+#define CARVE_FRAME_WALK_GOLDEN_HASH UINT64_C(0x17e8d733beb38f04)
 
 /* ------------------------------------------------------------------ part 1 */
 static unsigned long ev_count[CARVE_OWNER + 1];
@@ -109,6 +120,11 @@ static void counting(enum carve_action action, uintptr_t p, uintptr_t q,
 		ev_count[action]++;
 }
 
+static unsigned long ev_total(void) {
+	return ev_count[CARVE_ALLOC] + ev_count[CARVE_FREE] + ev_count[CARVE_TAG]
+		+ ev_count[CARVE_RESIZE] + ev_count[CARVE_TRANSFER];
+}
+
 static unsigned long far_column_events(struct server_local* s, int cx, int cz) {
 	static struct far_rpc_slot slot;
 	memset(ev_count, 0, sizeof(ev_count));
@@ -116,8 +132,7 @@ static unsigned long far_column_events(struct server_local* s, int cx, int cz) {
 	bool got = server_world_extract_far_skin(&s->world, cx, cz, &slot, false);
 	mem2_carve_observe = NULL;
 	assert(got);
-	return ev_count[CARVE_ALLOC] + ev_count[CARVE_FREE] + ev_count[CARVE_TAG]
-		+ ev_count[CARVE_RESIZE] + ev_count[CARVE_TRANSFER];
+	return ev_total();
 }
 
 /* ------------------------------------------------------------------ part 2 */
@@ -132,35 +147,194 @@ static unsigned long far_column_events(struct server_local* s, int cx, int cz) {
  * The ledger-size-INDEPENDENT regression guard is the reconciliation COUNT
  * asserted below -- 16 for 960 frames, against 960 before. */
 enum { LEDGER = 4000, COLUMNS = 64, FRAMES_PER_COLUMN = 15 };
-static void* ledger[LEDGER];
+/* The extraction-only gate carries a THREE times larger population. Nothing a
+ * correct observer does per carve event depends on how many blocks are live
+ * (one hash probe), so its ratio stays at 1.0x; a per-event cost that scales
+ * with the ledger -- a scan, however read-only, which no event or ledger count
+ * can see -- is multiplied by 12,000 here and cannot stay under the limit. */
+enum { LEDGER_BIG = 12000 };
+static void* ledger[LEDGER_BIG];
 static struct far_rpc_slot slot;
 
-static void ledger_fill(void) {
-	for(unsigned i = 0; i < LEDGER; i++) {
+static void ledger_fill(unsigned count) {
+	for(unsigned i = 0; i < count; i++) {
 		size_t n = 64 + (i % 5) * 16;
 		ledger[i] = mem2_tag(mem2_alloc(n), n,
 							 (i % 3) ? CARVE_COLUMN : CARVE_LIST);
 		assert(ledger[i]);
 	}
 }
-static void ledger_drop(void) {
-	for(unsigned i = 0; i < LEDGER; i++)
+static void ledger_drop(unsigned count) {
+	for(unsigned i = 0; i < count; i++)
 		mem2_free(ledger[i]);
+}
+
+/* One band of COLUMNS far columns: the server thread's own work. */
+static void extract_columns(struct server_local* s, int base) {
+	for(unsigned c = 0; c < COLUMNS; c++)
+		assert(server_world_extract_far_skin(&s->world, base + (int)c * 3,
+											 base - (int)c * 3, &slot, false));
+}
+
+/* The server path's observer WORK, counted (2026-11-16,
+ * CARVE-WALK-COST-FLAKE). Arming must add nothing to the server thread but one
+ * ledger operation per carve event: no reconciliation, no extra allocation, no
+ * ledger growth. Each of those is a count, so each is asserted exactly, and no
+ * CPU load on the host can move them. The observer's own callback stays
+ * installed (`chained` counts, then calls it), so this is the real armed path
+ * and not a model of it. What a count CANNOT see is how much each of those
+ * operations costs -- that is the timed extraction gate's job (LEDGER_BIG). */
+static carve_callback chained_to;
+static void chained(enum carve_action action, uintptr_t p, uintptr_t q,
+					size_t bytes, size_t aux) {
+	counting(action, p, q, bytes, aux);
+	chained_to(action, p, q, bytes, aux);
+}
+static unsigned long extract_events(struct server_local* s, bool armed,
+									int base, unsigned long per_column) {
+	if(armed) assert(carve_observer_start());
+	ledger_fill(LEDGER);
+	struct carve_ledger_stat before, after;
+	carve_observer_ledger(&before);
+	memset(ev_count, 0, sizeof(ev_count));
+	chained_to = mem2_carve_observe; /* the observer's, or NULL when unarmed */
+	mem2_carve_observe = armed ? chained : counting;
+	extract_columns(s, base);
+	mem2_carve_observe = chained_to;
+	unsigned long events = ev_total();
+	carve_observer_ledger(&after);
+	if(armed) {
+		/* No reconciliation ever runs on the server path... */
+		assert(carve_observer_walk_count() == 0);
+		/* ...and the ledger is tracking (not disabled, never full), holds
+		 * exactly what it held before, never grew past one column's
+		 * transient planes, and sits at a load factor that keeps a probe
+		 * run short. */
+		assert(before.enabled && after.enabled && after.full == 0);
+		assert(before.live >= LEDGER && after.live == before.live);
+		assert(after.peak <= before.live + per_column);
+		assert(after.peak * 4 <= after.capacity);
+	}
+	ledger_drop(LEDGER);
+	if(armed) assert(carve_observer_stop());
+	return events;
+}
+
+/* TIMING (2026-11-16, CARVE-WALK-COST-FLAKE, round 2). The two cost gates
+ * were ratios of best-of-three WALL-CLOCK legs of about 4 ms each, and twice a
+ * full `ctest -j6` read 2.01x / 2.04x against the 2.0 limit with unchanged
+ * code (GATE20 2026-11-09, gate43 2026-11-16): one preemption is longer than a
+ * whole leg. Three things replace that, and the limit itself is unchanged:
+ *
+ *   1. The clock is the calling thread's own CPU time (cpu_now), which does
+ *      not advance while the thread is switched out. Preemption -- the thing
+ *      that inflated a leg four-fold -- is no longer in the sample at all,
+ *      for the armed leg or for the baseline.
+ *   2. Every armed sample is PAIRED with the unarmed sample taken right next
+ *      to it in the same round (order alternating round by round), and the
+ *      statistic is the MEDIAN of the per-round ratios. Whatever the host
+ *      still does to a sample (cold cache after a switch, a busy sibling
+ *      core) it does to both halves of a pair, and a round it hits unevenly
+ *      is one outlier the median discards -- high or low.
+ *   3. The number of rounds is FIXED. There is no early exit and no retry, so
+ *      a lucky round cannot end the measurement. (Round 1 of this card
+ *      resampled until min(armed)/min(unarmed) passed; review R161 showed a
+ *      baseline that stays inflated then lets a 3x regression through --
+ *      4/9 ms, then 4/3 ms. gate_selftest replays exactly that and requires
+ *      this gate to refuse it.)
+ *
+ * A real >= 2x cost can therefore pass only if the baseline alone is inflated
+ * in MOST rounds while its paired armed leg is not, on a clock that does not
+ * count time spent switched out. Rounds past the third get fresh column bands
+ * (leg_base), so no leg is served by a worldgen cache another one warmed. */
+enum { TIMING_ROUNDS = 9, PRE_ROUNDS = 3 };
+static int leg_base(unsigned leg, unsigned round) {
+	return round < 3 ? 2000 + (int)leg * 2000 + (int)round * 400
+					 : 100000 + (int)round * 2000 + (int)leg * 400;
+}
+/* CPU time consumed by the calling thread, in an arbitrary but fixed unit
+ * (only ratios are used). Declared by hand on Windows: <windows.h> defines
+ * `near` and `far` as macros, which this codebase uses as identifiers. */
+#ifdef _WIN32
+__declspec(dllimport) void* __stdcall GetCurrentThread(void);
+__declspec(dllimport) int __stdcall QueryThreadCycleTime(void*,
+	unsigned long long*);
+static double cpu_now(void) {
+	unsigned long long cycles = 0;
+	int ok = QueryThreadCycleTime(GetCurrentThread(), &cycles);
+	assert(ok);
+	return (double)cycles;
+}
+#else
+static double cpu_now(void) {
+	struct timespec t;
+	int rc = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+	assert(rc == 0);
+	return (double)t.tv_sec * 1e9 + (double)t.tv_nsec;
+}
+#endif
+/* The gate statistic: median of the paired ratios on[i] / off[i] (the upper
+ * median for an even count, so a tie is never resolved in the gate's favour).
+ * A pair without a usable baseline counts as infinitely expensive. */
+static double paired_median(const double* on, const double* off, unsigned n) {
+	double r[TIMING_ROUNDS];
+	assert(n >= 1 && n <= TIMING_ROUNDS);
+	for(unsigned i = 0; i < n; i++) {
+		double v = off[i] > 0 ? on[i] / off[i] : 1e30;
+		unsigned k = i;
+		for(; k > 0 && r[k - 1] > v; k--)
+			r[k] = r[k - 1];
+		r[k] = v;
+	}
+	return r[n / 2];
+}
+static double min_of(const double* v, unsigned n) {
+	double m = v[0];
+	for(unsigned i = 1; i < n; i++)
+		if(v[i] < m) m = v[i];
+	return m;
+}
+/* The gate logic on injected timings (ms; true cost 1 unarmed, 3 armed unless
+ * said otherwise). No clock, no host: these hold or fail identically anywhere. */
+static void gate_selftest(void) {
+	/* R161's counterexample, as given: the baseline reads 4 (inflated) all
+	 * the way, the armed leg reads 9 three times and then a clean 3. The
+	 * round-1 logic passed it (min 3 / min 4 = 0.75x); this one must not. */
+	static const double r161_off[] = {4, 4, 4, 4}, r161_on[] = {9, 9, 9, 3};
+	assert(min_of(r161_on, 4) / min_of(r161_off, 4) < 2.0);
+	assert(paired_median(r161_on, r161_off, 4) >= 2.0);
+	/* Its two-round form (4/9 then 4/3). */
+	assert(paired_median(r161_on + 2, r161_off + 2, 2) >= 2.0);
+	/* A 3x regression over a full run with the baseline alone inflated
+	 * four-fold in four of the nine rounds, and one clean armed leg next to
+	 * each: every one of those rounds reads 0.75x, the median still says 3x. */
+	static const double c_off[] = {1, 4, 1, 4, 1, 4, 1, 4, 1};
+	static const double c_on[] = {3, 3, 3, 3, 9, 3, 3, 3, 3};
+	assert(paired_median(c_on, c_off, 9) >= 2.0);
+	/* Exactly at the limit is not under it. */
+	static const double e_off[] = {1, 1, 1}, e_on[] = {2, 2, 2};
+	assert(!(paired_median(e_on, e_off, 3) < 2.0));
+	/* A healthy 1.6x with the ARMED leg hit hard in four of nine rounds (what
+	 * failed the old best-of-three) passes, as it should. */
+	static const double h_off[] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
+	static const double h_on[] = {1.6, 9, 1.6, 7, 1.6, 12, 1.6, 8, 1.6};
+	assert(paired_median(h_on, h_off, 9) < 2.0);
+	/* No baseline at all is a failure, not a division by zero. */
+	static const double z_off[] = {0, 0, 0}, z_on[] = {1, 1, 1};
+	assert(paired_median(z_on, z_off, 3) >= 2.0);
 }
 
 /* Far columns only -- the server thread's own work, with the observer armed
  * (every mem2_alloc/mem2_free of the extraction going through the ledger) or
  * not. This is the brief's literal gate, and the measurement that rules per-
- * allocation bookkeeping out as the cause. */
+ * allocation bookkeeping out as the cause. Returns thread CPU time. */
 static double extract_only(struct server_local* s, bool armed, int base) {
 	if(armed) assert(carve_observer_start());
-	ledger_fill();
-	ptime_t t0 = time_get();
-	for(unsigned c = 0; c < COLUMNS; c++)
-		assert(server_world_extract_far_skin(&s->world, base + (int)c * 3,
-											 base - (int)c * 3, &slot, false));
-	double dt = time_diff_s(t0, time_get());
-	ledger_drop();
+	ledger_fill(LEDGER_BIG);
+	double t0 = cpu_now();
+	extract_columns(s, base);
+	double dt = cpu_now() - t0;
+	ledger_drop(LEDGER_BIG);
 	if(armed) assert(carve_observer_stop());
 	return dt;
 }
@@ -170,25 +344,25 @@ static double extract_only(struct server_local* s, bool armed, int base) {
  * far columns. FRAMES_PER_COLUMN = 15 is four far columns per modelled second,
  * the rate the observer-free real-Wii run sustained (anchor_ready at 48 s).
  * `interval` 1 is the pre-fix per-frame reconciliation, 0 means leave the
- * production default. */
+ * production default. Returns thread CPU time. */
 static double interleaved(struct server_local* s, struct world* w, bool armed,
 						  uint32_t interval, int base, unsigned* walks) {
 	if(armed) {
 		assert(carve_observer_start());
 		if(interval) carve_observer_walk_interval(interval);
 	}
-	ledger_fill();
+	ledger_fill(LEDGER);
 	uint32_t frame = 1;
-	ptime_t t0 = time_get();
+	double t0 = cpu_now();
 	for(unsigned c = 0; c < COLUMNS; c++) {
 		for(unsigned f = 0; f < FRAMES_PER_COLUMN; f++, frame++)
 			carve_observer_frame(w, frame, c, 0, false);
 		assert(server_world_extract_far_skin(&s->world, base + (int)c * 3,
 											 base - (int)c * 3, &slot, false));
 	}
-	double dt = time_diff_s(t0, time_get());
+	double dt = cpu_now() - t0;
 	*walks = armed ? carve_observer_walk_count() : 0;
-	ledger_drop();
+	ledger_drop(LEDGER);
 	if(armed) assert(carve_observer_stop());
 	return dt;
 }
@@ -300,41 +474,62 @@ int main(void) {
 
 	/* Part 2 -- the cost gates. Every leg runs over its own band of columns
 	 * so no leg can be served by another's worldgen cache. */
-	/* Best of three per leg: the gate is a cost ratio, and a scheduler
-	 * hiccup on a shared CI box is noise, not evidence. */
-	double x_off = 1e9, x_on = 1e9;
-	for(unsigned r = 0; r < 3; r++) {
-		double a = extract_only(s, false, 2000 + (int)r * 400);
-		double b = extract_only(s, true, 4000 + (int)r * 400);
-		if(a < x_off) x_off = a;
-		if(b < x_on) x_on = b;
+	/* COUNTED first: the same 64 columns produce exactly the same carve
+	 * events armed as unarmed -- per_column each, the number part 1 measured
+	 * -- so arming adds one O(1) ledger operation per event to the server
+	 * thread and nothing else (extract_events asserts the rest). */
+	unsigned long ev_off = extract_events(s, false, 1000, per_column);
+	unsigned long ev_on = extract_events(s, true, 1400, per_column);
+	printf("far extraction only, %u columns: %lu carve events unarmed, %lu "
+		   "armed, 0 reconciliations\n", (unsigned)COLUMNS, ev_off, ev_on);
+	assert(ev_off == COLUMNS * per_column);
+	assert(ev_on == ev_off);
+
+	/* Then timed (TIMING): the gate's own logic first, on injected numbers. */
+	gate_selftest();
+	double x_off[TIMING_ROUNDS], x_on[TIMING_ROUNDS];
+	for(unsigned r = 0; r < TIMING_ROUNDS; r++) {
+		if(r & 1) x_on[r] = extract_only(s, true, leg_base(1, r));
+		x_off[r] = extract_only(s, false, leg_base(0, r));
+		if(!(r & 1)) x_on[r] = extract_only(s, true, leg_base(1, r));
 	}
-	double x_ratio = x_off > 0 ? x_on / x_off : 0;
-	printf("far extraction only, %u columns: unarmed %.4f s, armed %.4f s "
-		   "(%.2fx) -- %.1f us/column unarmed\n", (unsigned)COLUMNS, x_off,
-		   x_on, x_ratio, x_off * 1e6 / COLUMNS);
+	double x_ratio = paired_median(x_on, x_off, TIMING_ROUNDS);
+	printf("far extraction only, %u columns, %u live blocks: armed/unarmed "
+		   "CPU time %.2fx (median of %u pairs; best legs %.2fx)\n",
+		   (unsigned)COLUMNS, (unsigned)LEDGER_BIG, x_ratio,
+		   (unsigned)TIMING_ROUNDS, min_of(x_on, TIMING_ROUNDS)
+			   / min_of(x_off, TIMING_ROUNDS));
 	assert(x_ratio < 2.0);
 
 	unsigned walks_pre = 0, walks_post = 0, walks_none = 0;
-	double i_off = 1e9, i_pre = 1e9, i_post = 1e9;
-	for(unsigned r = 0; r < 3; r++) {
-		double a = interleaved(s, &w, false, 0, 6000 + (int)r * 400, &walks_none);
-		double b = interleaved(s, &w, true, 1, 8000 + (int)r * 400, &walks_pre);
-		double c = interleaved(s, &w, true, 0, 10000 + (int)r * 400, &walks_post);
-		if(a < i_off) i_off = a;
-		if(b < i_pre) i_pre = b;
-		if(c < i_post) i_post = c;
+	double i_off[TIMING_ROUNDS], i_pre[PRE_ROUNDS], i_post[TIMING_ROUNDS];
+	for(unsigned r = 0; r < TIMING_ROUNDS; r++) {
+		if(r & 1)
+			i_post[r] = interleaved(s, &w, true, 0, leg_base(4, r), &walks_post);
+		i_off[r] = interleaved(s, &w, false, 0, leg_base(2, r), &walks_none);
+		if(!(r & 1))
+			i_post[r] = interleaved(s, &w, true, 0, leg_base(4, r), &walks_post);
+		/* COUNTED, every round, before any clock is looked at: this is the
+		 * regression guard, and it does not depend on the ledger size or on
+		 * what else the host is doing. Per-frame reconciliation is 960 walks
+		 * here; the census cadence is 16 (+2: the first frame and rounding). */
+		assert(walks_none == 0);
+		assert(walks_post <= COLUMNS * FRAMES_PER_COLUMN
+				   / CARVE_FRAME_WALK_FRAMES + 2);
+		if(r < PRE_ROUNDS) {
+			i_pre[r] = interleaved(s, &w, true, 1, leg_base(3, r), &walks_pre);
+			assert(walks_pre == COLUMNS * FRAMES_PER_COLUMN);
+		}
 	}
-	double pre_ratio = i_off > 0 ? i_pre / i_off : 0;
-	double post_ratio = i_off > 0 ? i_post / i_off : 0;
-	printf("main-loop interleave (%u columns, %u frames each): unarmed %.4f s, "
-		   "armed BEFORE %.4f s (%.2fx, %u reconciliations), armed AFTER "
-		   "%.4f s (%.2fx, %u reconciliations)\n", (unsigned)COLUMNS,
-		   (unsigned)FRAMES_PER_COLUMN, i_off, i_pre, pre_ratio, walks_pre,
-		   i_post, post_ratio, walks_post);
-	assert(walks_pre == COLUMNS * FRAMES_PER_COLUMN);
-	assert(walks_post <= COLUMNS * FRAMES_PER_COLUMN
-			   / CARVE_FRAME_WALK_FRAMES + 2);
+	double post_ratio = paired_median(i_post, i_off, TIMING_ROUNDS);
+	double pre_ratio = paired_median(i_pre, i_off, PRE_ROUNDS);
+	printf("main-loop interleave (%u columns, %u frames each): armed BEFORE "
+		   "%.2fx (median of %u pairs, %u reconciliations), armed AFTER %.2fx "
+		   "(median of %u pairs; best legs %.2fx; %u reconciliations)\n",
+		   (unsigned)COLUMNS, (unsigned)FRAMES_PER_COLUMN, pre_ratio,
+		   (unsigned)PRE_ROUNDS, walks_pre, post_ratio,
+		   (unsigned)TIMING_ROUNDS, min_of(i_post, TIMING_ROUNDS)
+			   / min_of(i_off, TIMING_ROUNDS), walks_post);
 	assert(post_ratio < 2.0);
 	assert(post_ratio < pre_ratio);
 

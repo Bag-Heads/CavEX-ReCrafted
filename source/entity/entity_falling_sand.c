@@ -71,14 +71,9 @@ static void falling_sand_advance(struct entity* e) {
 }
 
 /* Beta's onUpdate leads with `if (this.blockID == 0) { this.setEntityDead();
- * } else { ... }`. Omitted here (not silently dropped): block_id is set once
- * at construction to BLOCK_SAND or BLOCK_GRAVEL by every caller
- * (block_sand_try_to_fall only ever passes info->block->type from a live
- * sand/gravel cell) and never mutated afterward, so the guard is provably
- * unreachable on every path this port can construct -- unlike Beta, where a
- * SUBCLASS could theoretically be built with id 0 via the no-arg
- * constructor, a path this port's own entity_falling_sand() constructor
- * signature does not expose. */
+ * return; }` (EntityFallingSand.java:55-59). C35 r2: an imported Beta record
+ * can carry Tile 0 (and any other block id), so the server tick now runs that
+ * guard; the client copy waits for the server's DESTROY as for a landing. */
 static bool entity_client_tick(struct entity* e) {
 	assert(e);
 	/* The server owns removal. A locally predicted landing must not delete
@@ -131,6 +126,17 @@ static void falling_sand_drop_item(struct entity* e, struct server_local* s) {
 
 static bool entity_server_tick(struct entity* e, struct server_local* s) {
 	assert(e && s);
+	/* EntityFallingSand.onUpdate reads/moves/writes only worldObj
+	 * (RetroMCP EntityFallingSand.java:37-68). Resolve its lifetime before
+	 * collision can dereference the stored pointer. A retired entity is
+	 * removed; a live entity dispatched in another world's pass waits. */
+	struct server_world* w = server_local_entity_world(s, e);
+	if(!w)
+		return true;
+	if(w != block_world(s))
+		return false;
+	if(e->data.falling_sand.block_id == 0)
+		return true; /* EntityFallingSand.java:55-59: dead, nothing dropped */
 	e->data.falling_sand.fall_time++;
 	falling_sand_advance(e);
 
@@ -146,10 +152,10 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 	 * once its (still nearly unmoved) floor position still reads back the
 	 * carried id. [decompile 740c583 EntityFallingSand.onUpdate] */
 	struct block_data here;
-	if(server_world_get_block(block_world(s), fx, fy, fz, &here)
+	if(server_world_get_block(w, fx, fy, fz, &here)
 	   && here.type == e->data.falling_sand.block_id)
 		server_world_set_block(
-			(struct server_world*)e->world, fx, fy, fz, (struct block_data) {.type = BLOCK_AIR, .metadata = 0});
+			w, fx, fy, fz, (struct block_data) {.type = BLOCK_AIR, .metadata = 0});
 
 	if(e->on_ground) {
 		e->vel[0] *= FALLING_SAND_GROUND_DRAG;
@@ -170,7 +176,7 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 		bool placed = block_sand_can_place_at(s, fx, fy, fz)
 			&& !block_sand_can_fall_below(s, fx, fy - 1, fz)
 			&& server_world_set_block(
-				   (struct server_world*)e->world, fx, fy, fz,
+				   w, fx, fy, fz,
 				   (struct block_data) {
 					   .type = e->data.falling_sand.block_id, .metadata = 0});
 		if(!placed)
@@ -199,9 +205,7 @@ static void entity_render(struct entity* e, mat4 view, float tick_delta) {
 		.durability = 0,
 		.count = 1,
 	};
-	struct item* item = item_get(&stack);
-	if(!item || !item->renderItem)
-		return;
+	struct item* item = item_get(&stack); /* fallback only (C35 r3) */
 
 	vec3 pos;
 	glm_vec3_lerp(e->pos_old, e->pos, tick_delta, pos);
@@ -215,7 +219,13 @@ static void entity_render(struct entity* e, mat4 view, float tick_delta) {
 	glm_translate_make(model, pos);
 	glm_translate(model, (vec3) {-0.5f, -0.5f, -0.5f});
 	glm_mat4_mul(view, model, modelview);
-	item->renderItem(item, &stack, modelview, false, R_ITEM_ENV_ENTITY);
+	/* C35 r3 (R33 P2), C41: Beta's renderBlockFallingSand for every carried
+	 * block (render_item_falling_block: per-side getBlockTextureFromSide at
+	 * the block's static bounds); the item renderer only where there is no
+	 * 3D block path. */
+	if(!render_item_falling_block(e->data.falling_sand.block_id, modelview)
+	   && item && item->renderItem)
+		item->renderItem(item, &stack, modelview, false, R_ITEM_ENV_ENTITY);
 }
 
 void entity_falling_sand(uint32_t id, struct entity* e, bool server,

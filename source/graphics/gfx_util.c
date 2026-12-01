@@ -190,17 +190,23 @@ static void gutil_render_stars(mat4 view_matrix, float time) {
 }
 
 
-void gutil_clouds(mat4 view_matrix, float brightness) {
-	gutil_clouds_owned(view_matrix, brightness, &gstate.players[0].camera, time_get());
+/* Beta RenderGlobal.java:29,598,753 (sibling mcb173-retromcp): starts at
+ * zero, advances in updateClouds, never rebased from a world's clock.
+ * Unsigned storage gives defined wrap; render it as Beta's signed Java int. */
+static uint32_t s_cloud_ticks;
+
+void gutil_cloud_tick(void) {
+	s_cloud_ticks++;
 }
 
-void gutil_clouds_owned(mat4 view_matrix, float brightness, const struct camera* camera, ptime_t now) {
+void gutil_clouds(mat4 view_matrix, float brightness, float partial) {
+	gutil_clouds_owned(view_matrix, brightness, &gstate.players[0].camera, partial);
+}
+
+void gutil_clouds_owned(mat4 view_matrix, float brightness, const struct camera* camera, float partial) {
 	assert(view_matrix);
 
-	float cloud_pos = (gstate.world_time
-					   + time_diff_s(gstate.world_time_start, now)
-						   * 1000.0F / DAY_TICK_MS)
-		* 12.0F / 400.0F;
+	float cloud_pos = ((float)(int32_t)s_cloud_ticks + partial) * 0.03F;
 
 	vec3 shift = {roundf(camera->x / 12.0F) * 12.0F
 					  - (cloud_pos - roundf(cloud_pos / 12.0F) * 12.0F),

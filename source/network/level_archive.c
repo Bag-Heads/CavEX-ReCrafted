@@ -35,8 +35,48 @@ int fsync(int fd);
 #endif
 
 #include "level_archive.h"
+#include "ckpt_undo.h" /* CKPT_UNDO_NAME only: no call into that module */
 #ifdef PLATFORM_WII
 #include "save_path.h"
+#endif
+
+/* CKPT-ORDER: see level_archive_undo_guard_bypass in the header. */
+static bool s_undo_guard_bypass;
+void level_archive_undo_guard_bypass(bool on) { s_undo_guard_bypass = on; }
+/* Is there an undo journal beside this level.dat? Only ENOENT says no; an
+ * error we cannot read is treated as "there may be one". */
+static bool level_undo_journal_blocks(const char* file_name) {
+	if(s_undo_guard_bypass)
+		return false;
+	const char* slash = strrchr(file_name, '/');
+	const char* back = strrchr(file_name, '\\');
+	if(back && (!slash || back > slash))
+		slash = back;
+	size_t dir = slash ? (size_t)(slash - file_name) + 1 : 0;
+	char path[512];
+	if(dir + sizeof(CKPT_UNDO_NAME) > sizeof(path))
+		return true;
+	memcpy(path, file_name, dir);
+	memcpy(path + dir, CKPT_UNDO_NAME, sizeof(CKPT_UNDO_NAME));
+	errno = 0;
+	FILE* f = fopen(path, "rb");
+	if(f) {
+		fclose(f);
+		return true;
+	}
+	return errno != ENOENT;
+}
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+static int s_test_flush_fault;
+void level_archive_test_flush_fault(int kind) { s_test_flush_fault = kind; }
+static bool level_test_flush_fault_take(int kind) {
+	if(s_test_flush_fault != kind)
+		return false;
+	s_test_flush_fault = 0;
+	return true;
+}
+#else
+#define level_test_flush_fault_take(kind) false
 #endif
 #include "../item/item_nbt.h"
 #include "level_template.h"
@@ -561,7 +601,7 @@ enum level_world_origin level_archive_world_origin(const struct level_archive* l
 				while(files < 2 && probe.chunks < LEVEL_ORIGIN_PROBE_CHUNKS
 					  && !probe.cavewii_marker && (e = readdir(d))) {
 					size_t n = strlen(e->d_name);
-					if(n < 5 || strcmp(e->d_name + n - 4, ".mcr"))
+					if(!strncmp(e->d_name, "._", 2) || n < 5 || strcmp(e->d_name + n - 4, ".mcr"))
 						continue;
 					string_t path;
 					string_init_printf(path, "%s/%s", string_get_cstr(dir),
@@ -592,6 +632,46 @@ enum level_world_origin level_archive_world_origin(const struct level_archive* l
 }
 
 
+/* SAVE-C: an absent scalar is created, never a refusal. Beta's WorldInfo reads
+ * every Data field with getLong/getInteger/getBoolean, which return 0 for an
+ * absent key (WorldInfo.java:15-34, NBTTagCompound.java:113-154), and its
+ * writer sets every one of them on each save (WorldInfo.java:87-105). Worlds
+ * from before Beta 1.5 have no weather fields at all, and some tools drop
+ * SizeOnDisk/LastPlayed/Time. A present key of the wrong type still refuses:
+ * Beta's cast throws on it. Strings are not created here (the only string
+ * written, LevelName, is never absent on a world CaveWii can open). */
+static nbt_node* level_archive_create_scalar(nbt_node* root,
+											 struct level_archive_tag tag) {
+	const char* leaf = strrchr(tag.name, '.');
+	if(!leaf || leaf == tag.name || !leaf[1])
+		return NULL;
+	size_t parent_len = (size_t)(leaf - tag.name);
+	char parent_path[64];
+	if(parent_len >= sizeof(parent_path))
+		return NULL;
+	memcpy(parent_path, tag.name, parent_len);
+	parent_path[parent_len] = '\0';
+	nbt_node* parent = nbt_find_by_path(root, parent_path);
+	if(!parent || parent->type != TAG_COMPOUND || !parent->payload.tag_compound)
+		return NULL;
+	size_t name_len = strlen(leaf + 1) + 1;
+	nbt_node* node = calloc(1, sizeof(*node));
+	struct nbt_list* entry = malloc(sizeof(*entry));
+	char* name = malloc(name_len);
+	if(!node || !entry || !name) {
+		free(node);
+		free(entry);
+		free(name);
+		return NULL;
+	}
+	memcpy(name, leaf + 1, name_len);
+	node->type = tag.type; /* payload zeroed: Beta's absent-key value */
+	node->name = name;
+	entry->data = node;
+	list_add_tail(&entry->entry, &parent->payload.tag_compound->entry);
+	return node;
+}
+
 static bool level_archive_write_internal(nbt_node* root,
 										 struct level_archive_tag tag,
 										 void* data) {
@@ -599,6 +679,8 @@ static bool level_archive_write_internal(nbt_node* root,
 
 	nbt_node* node = nbt_find_by_path(root, tag.name);
 
+	if(!node && tag.type != TAG_STRING)
+		node = level_archive_create_scalar(root, tag);
 	if(!node || node->type != tag.type)
 		return false;
 
@@ -852,8 +934,12 @@ bool level_archive_read_player_spawn(struct level_archive* la, bool* present,
 	assert(la && la->data && present && x && y && z);
 	*present = false;
 	nbt_node* player = level_player_compound(la);
+	/* C40: an ABSENT Player (an SMP server world, whose players live in
+	 * players/<name>.dat) is Beta's fresh EntityPlayer with no bed spawn: World.
+	 * spawnPlayerWithLoadedChunks reads no tag (World.java:236-241). Only a
+	 * present Player that is not a compound is malformed. */
 	if(!player)
-		return false;
+		return !nbt_find_by_path(la->data, ".Data.Player");
 	nbt_node* nodes[3];
 	unsigned counts[3];
 	level_player_spawn_nodes(player, nodes, counts);
@@ -968,8 +1054,19 @@ bool level_archive_read_inventory(struct level_archive* la,
 	assert(la->data);
 
 	nbt_node* inv = nbt_find_by_path(la->data, LEVEL_PLAYER_INVENTORY.name);
-	if(!inv)
-		return false;
+	if(!inv) {
+		/* C40 (BetaFat): no Player at all (an SMP server world, or a world
+		 * never played) is Beta's fresh EntityPlayer, whose InventoryPlayer is
+		 * empty (EntityPlayer.java:24-27; World.java:236-241 reads no tag).
+		 * Keeping the previous in-memory inventory here carried the world
+		 * played before on this server (items and armor) into this one. A
+		 * present Player without a readable Inventory stays a failure (CR-02:
+		 * the caller keeps the live inventory and logs it). */
+		if(nbt_find_by_path(la->data, ".Data.Player"))
+			return false;
+		inventory_clear(inventory);
+		return true;
+	}
 
 	/* CR-02, docs/audit_2026-08-20_code_review.md: TRANSACTIONAL parse. The old
 	 * code called inventory_clear() on the LIVE inventory up front and then wrote
@@ -1059,16 +1156,16 @@ bool level_archive_write_inventory(struct level_archive* la,
 	return true;
 }
 
-// could use float* instead of vec3, but not sure of possible alignment for vec3
-// (right now this means we can read three values at most)
-static bool read_vector(nbt_node* node, nbt_type type, vec3 result,
+/* RetroMCP Entity.java:750-791 / NBTTagDouble.java:17-22: Pos and
+ * Motion are doubles throughout NBT and live state; only Rotation is float. */
+static bool read_vector(nbt_node* node, nbt_type type, double result[3],
 						size_t amount) {
 	if(!node || node->type != TAG_LIST || !node->payload.tag_list || !result
 	   || amount > 3)
 		return false;
 
 	size_t k = 0;
-	vec3 parsed = {0.0f, 0.0f, 0.0f};
+	double parsed[3] = {0.0, 0.0, 0.0};
 	struct list_head* current;
 	list_for_each(current, &node->payload.tag_list->entry) {
 		nbt_node* obj = list_entry(current, struct nbt_list, entry)->data;
@@ -1079,8 +1176,8 @@ static bool read_vector(nbt_node* node, nbt_type type, vec3 result,
 				case TAG_FLOAT: value = obj->payload.tag_float; break;
 				default: return false;
 			}
-			parsed[k] = (float)value;
-			if(!isfinite(value) || !isfinite(parsed[k]))
+			parsed[k] = value;
+			if(!isfinite(value))
 				return false;
 			k++;
 		} else {
@@ -1090,7 +1187,7 @@ static bool read_vector(nbt_node* node, nbt_type type, vec3 result,
 
 	if(k != amount)
 		return false;
-	memcpy(result, parsed, amount * sizeof(float));
+	memcpy(result, parsed, amount * sizeof(double));
 	return true;
 }
 
@@ -1109,7 +1206,7 @@ static bool vector_shape_valid(const nbt_node* node, nbt_type type,
 	return count == amount;
 }
 
-static bool write_vector(nbt_node* node, nbt_type type, vec3 data,
+static bool write_vector(nbt_node* node, nbt_type type, const double data[3],
 						 size_t amount) {
 	if(!data || !vector_shape_valid(node, type, amount))
 		return false;
@@ -1141,7 +1238,7 @@ bool level_player_position_values_valid(double x, double y, double z) {
 		&& fabs(z) <= LEVEL_PLAYER_XZ_LIMIT;
 }
 
-static bool player_position_valid(const vec3 position) {
+static bool player_position_valid(const double position[3]) {
 	return position && level_player_position_values_valid(
 		position[0], position[1], position[2]);
 }
@@ -1153,9 +1250,12 @@ bool level_player_velocity_values_valid(float x, float y, float z) {
 		&& fabsf(z) <= LEVEL_PLAYER_VELOCITY_LIMIT;
 }
 
-static bool player_velocity_valid(const vec3 velocity) {
-	return velocity && level_player_velocity_values_valid(
-		velocity[0], velocity[1], velocity[2]);
+static bool player_velocity_valid(const double velocity[3]) {
+	return velocity && isfinite(velocity[0]) && isfinite(velocity[1])
+		&& isfinite(velocity[2])
+		&& fabs(velocity[0]) <= LEVEL_PLAYER_VELOCITY_LIMIT
+		&& fabs(velocity[1]) <= LEVEL_PLAYER_VELOCITY_LIMIT
+		&& fabs(velocity[2]) <= LEVEL_PLAYER_VELOCITY_LIMIT;
 }
 
 bool level_player_rotation_values_valid(float x, float y) {
@@ -1196,8 +1296,9 @@ static bool ensure_player_compound(struct level_archive* la) {
 	return true;
 }
 
-bool level_archive_write_player(struct level_archive* la, vec3 position,
-								vec2 rotation, vec3 velocity,
+bool level_archive_write_player_exact(struct level_archive* la,
+								const double position[3], vec2 rotation,
+								const double velocity[3],
 								enum world_dim dimension) {
 	assert(la && la->data);
 	if((position && !player_position_valid(position))
@@ -1244,7 +1345,7 @@ bool level_archive_write_player(struct level_archive* la, vec3 position,
 		return false;
 
 	if(rotation
-	   && !write_vector(rot, TAG_FLOAT, (vec3) {rotation[0], rotation[1], 0.0F},
+	   && !write_vector(rot, TAG_FLOAT, (double[3]) {rotation[0], rotation[1], 0.0F},
 						2))
 		return false;
 
@@ -1254,6 +1355,18 @@ bool level_archive_write_player(struct level_archive* la, vec3 position,
 	la->modified = true;
 
 	return true;
+}
+
+/* Compatibility boundary for callers whose live state is already float. */
+bool level_archive_write_player(struct level_archive* la, vec3 position,
+		vec2 rotation, vec3 velocity, enum world_dim dimension) {
+	double pos[3], vel[3];
+	for(size_t k = 0; k < 3; k++) {
+		if(position) pos[k] = position[k];
+		if(velocity) vel[k] = velocity[k];
+	}
+	return level_archive_write_player_exact(la, position ? pos : NULL,
+		rotation, velocity ? vel : NULL, dimension);
 }
 
 /* M1 (Fable A2T-SERVER-REVIEW): the raw Player pose/dimension payloads, copied
@@ -1709,8 +1822,9 @@ bool level_archive_read_player_health(struct level_archive* la, int16_t* out) {
 	return true;
 }
 
-bool level_archive_read_player(struct level_archive* la, vec3 position,
-							   vec2 rotation, vec3 velocity,
+bool level_archive_read_player_exact(struct level_archive* la,
+							   double position[3], vec2 rotation,
+							   double velocity[3],
 							   enum world_dim* dimension) {
 	assert(la && la->data);
 
@@ -1730,7 +1844,7 @@ bool level_archive_read_player(struct level_archive* la, vec3 position,
 	if(dimension && !level_archive_read(la, LEVEL_PLAYER_DIMENSION, &dim, 0))
 		return false;
 
-	vec3 parsed_position, parsed_velocity, parsed_rotation;
+	double parsed_position[3], parsed_velocity[3], parsed_rotation[3];
 	if(position
 	   && (!read_vector(pos, TAG_DOUBLE, parsed_position, 3)
 		   || !player_position_valid(parsed_position)))
@@ -1766,6 +1880,35 @@ bool level_archive_read_player(struct level_archive* la, vec3 position,
 		*dimension = (dim == -1) ? WORLD_DIM_NETHER : WORLD_DIM_OVERWORLD;
 
 	return true;
+}
+
+bool level_archive_read_player(struct level_archive* la, vec3 position,
+		vec2 rotation, vec3 velocity, enum world_dim* dimension) {
+	double pos[3], vel[3];
+	if(!level_archive_read_player_exact(la, position ? pos : NULL, rotation,
+		velocity ? vel : NULL, dimension))
+		return false;
+	for(size_t k = 0; k < 3; k++) {
+		if(position) position[k] = (float)pos[k];
+		if(velocity) velocity[k] = (float)vel[k];
+	}
+	return true;
+}
+
+/* Entity.readFromNBT, RetroMCP Entity.java:765-788: preserve each saved
+ * double unless abs(component)>10; restore OnGround without a physics tick.
+ * Missing/malformed legacy fields retain the caller's fresh-body defaults. */
+void level_archive_read_player_motion(struct level_archive* la,
+		double motion[3], bool* on_ground) {
+	double parsed[3];
+	nbt_node* node = nbt_find_by_path(la->data, LEVEL_PLAYER_VELOCITY.name);
+	if(read_vector(node, TAG_DOUBLE, parsed, 3)) {
+		for(size_t k = 0; k < 3; k++)
+			motion[k] = fabs(parsed[k]) > 10.0 ? 0.0 : parsed[k];
+	}
+	node = nbt_find_by_path(la->data, ".Data.Player.OnGround");
+	if(node && node->type == TAG_BYTE)
+		*on_ground = node->payload.tag_byte != 0;
 }
 
 // Write the tree to disk via Beta's safe rotation (SaveHandler does the same
@@ -1809,6 +1952,11 @@ static enum level_flush_prep level_archive_flush_prepare(struct level_archive* l
 	return LEVEL_FLUSH_WRITE;
 }
 
+/* SAVE-ON-CARVE-EMPTY r3: commits that installed no no-op baseline. */
+static uint32_t level_snapshot_dropped;
+uint32_t level_archive_snapshot_dropped_count(void) {
+	return level_snapshot_dropped;
+}
 static bool level_archive_flush_write(const nbt_node* exact_c,
 									  const char* file_name,
 									  nbt_node** out_snapshot, bool diag) {
@@ -1818,16 +1966,34 @@ static bool level_archive_flush_write(const nbt_node* exact_c,
 #ifdef PLATFORM_WII
 	save_path_set_parent(file_name);
 #endif
+	if(level_undo_journal_blocks(file_name)) {
+		fprintf(stderr, "[level_archive] level.dat not rewritten: an "
+						"interrupted save (%s) must be undone first\n",
+				CKPT_UNDO_NAME);
+		return false;
+	}
 	string_t tmp_name, old_name;
 	string_init_printf(tmp_name, "%s_new", file_name);
 	string_init_printf(old_name, "%s_old", file_name);
 
 	bool ok = false;
+	/* SAVE-ON-CARVE-EMPTY: the level.dat write (the checkpoint's commit
+	 * point) and its read-back check run in the save reserve -- gzip codec,
+	 * dump and record buffers, the decode -- so a full or fragmented carve
+	 * cannot fail the commit. In the default mode this is GUARANTEED: it runs
+	 * on the server thread, which also runs every chunk save, one after the
+	 * other, so the scope is always free here. NOT guaranteed in deferred-I/O
+	 * mode (experimental.g9_save_io_int=1, off by default): the autosave's
+	 * background level.dat write runs on the I/O worker and can meet a chunk
+	 * save holding the scope; whichever save loses takes the original
+	 * shared-codec carve path, with its old carve dependency. */
+	const bool scoped = nbt_save_scope_begin();
 	SAVE_DIAG(SERVER_DIAG_FLUSH_OPEN);
 	FILE* f = fopen(string_get_cstr(tmp_name), "wb");
 	if(f) {
 		SAVE_DIAG(SERVER_DIAG_FLUSH_DUMP);
-		ok = nbt_dump_file(exact, f, STRAT_GZIP) == NBT_OK;
+		ok = !level_test_flush_fault_take(1)
+			&& nbt_dump_file(exact, f, STRAT_GZIP) == NBT_OK;
 		/* Durability barrier BEFORE the renames (the doctrine already applied
 		 * to the journal and the region archives): fflush reaches only
 		 * libfat's cache on the Wii; fsync (libfat f_sync) forces the bytes
@@ -1864,9 +2030,27 @@ static bool level_archive_flush_write(const nbt_node* exact_c,
 		if(ok && check->type == TAG_COMPOUND) {
 			new_snapshot = check->payload.tag_compound->data;
 			check->payload.tag_compound->data = NULL;
+			/* SAVE-ON-CARVE-EMPTY r3: the committed image outlives this save,
+			 * so it leaves the reserve (one exact carve block of the
+			 * uncompressed level.dat size). It is OPTIONAL: its only reader is
+			 * level_archive_flush_prepare's no-op check (skip rewriting an
+			 * unchanged level.dat). Unknown and preserved tags live in the
+			 * parsed tree la->data, never in this image. Refused = the save
+			 * still commits and installs NO baseline: the next save always
+			 * writes, then takes a new image. The commit needs no carve. */
+			nbt_node* kept = nbt_scope_sentinel_unreserve(new_snapshot);
+			if(!kept) {
+				nbt_free_scope_sentinel(new_snapshot);
+				level_snapshot_dropped++;
+				fprintf(stderr, "[level_archive] committed without a no-op "
+								"baseline (image copy refused); the next save "
+								"rewrites level.dat\n");
+			}
+			new_snapshot = kept;
 		}
 		nbt_free(check_exact); nbt_free(check);
 	}
+	if(scoped) nbt_save_scope_end();
 	if(ok) {
 		// Rotation: _old may not exist (first save) and level.dat may not
 		// exist (fresh world). A failed primary rotation gates publication.
@@ -1875,8 +2059,8 @@ static bool level_archive_flush_write(const nbt_node* exact_c,
 		SAVE_DIAG(SERVER_DIAG_FLUSH_RENAME_OLD);
 		bool rotated = rename(file_name, string_get_cstr(old_name)) == 0;
 		SAVE_DIAG(SERVER_DIAG_FLUSH_RENAME_NEW);
-		ok = (rotated || errno == ENOENT) && rename(string_get_cstr(tmp_name), file_name)
-			== 0;
+		ok = (rotated || errno == ENOENT) && !level_test_flush_fault_take(2)
+			&& rename(string_get_cstr(tmp_name), file_name) == 0;
 		if(!ok) // restore the original so the world stays openable
 			rename(string_get_cstr(old_name), file_name);
 		if(ok)
@@ -1890,7 +2074,7 @@ static bool level_archive_flush_write(const nbt_node* exact_c,
 	if(ok)
 		*out_snapshot = new_snapshot;
 	else
-		free(new_snapshot);
+		nbt_free_scope_sentinel(new_snapshot);
 	string_clear(tmp_name);
 	string_clear(old_name);
 	return ok;
@@ -1898,12 +2082,14 @@ static bool level_archive_flush_write(const nbt_node* exact_c,
 
 static void level_archive_flush_install(struct level_archive* la,
 										nbt_node* new_snapshot) {
-	if(new_snapshot) {
-		/* Compare the NEXT save with the last committed image, not the image
-		 * from initial load (A -> B -> A must really write A). */
-		free(la->data->payload.tag_compound->data);
-		la->data->payload.tag_compound->data = new_snapshot;
-	}
+	/* Compare the NEXT save with the last committed image, not the image
+	 * from initial load (A -> B -> A must really write A). A commit without
+	 * an image (SAVE-ON-CARVE-EMPTY r3: its copy was refused) drops the old
+	 * baseline too -- it no longer names what is on the card -- so the next
+	 * save writes unconditionally. */
+	if(la->data->type != TAG_COMPOUND) return;
+	nbt_free_scope_sentinel(la->data->payload.tag_compound->data);
+	la->data->payload.tag_compound->data = new_snapshot;
 }
 
 static bool level_archive_flush(struct level_archive* la) {
@@ -1948,7 +2134,7 @@ static void level_archive_settle(struct level_archive* la, bool wait) {
 		/* Re-dirty, never clear: a newer modification may already have set
 		 * it, and the next save rewrites the CURRENT tree. */
 		la->modified = true;
-		nbt_free(job->new_snapshot);
+		nbt_free_scope_sentinel(job->new_snapshot);
 	}
 	nbt_free(job->exact);
 	string_clear(job->file_name);
@@ -2034,7 +2220,7 @@ static int64_t level_archive_dir_size(const char* dir) {
 		 * Filter before stat so their lifetime/cache capacity cannot affect
 		 * the persisted SizeOnDisk. Still reject directories via S_ISREG. */
 		size_t len = strlen(e->d_name);
-		if(len < 4 || strcmp(e->d_name + len - 4, ".mcr") != 0)
+		if(!strncmp(e->d_name, "._", 2) || len < 4 || strcmp(e->d_name + len - 4, ".mcr") != 0)
 			continue;
 		string_t p;
 		string_init_printf(p, "%s/%s", dir, e->d_name);

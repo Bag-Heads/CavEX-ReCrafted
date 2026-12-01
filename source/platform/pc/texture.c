@@ -38,9 +38,28 @@ void tex_gfx_clear(struct tex_gfx* tex) {
 	*tex = (struct tex_gfx) {0};
 }
 
+#ifdef CAVEWII_TESTING
+/* Test-only upload fault seam (SEASONAL-PERF-FIX r3 tests; absent from the
+ * game): when set, called before every upload with its format and whether it
+ * is the atlas path; false = that upload fails like a real one (the image is
+ * freed, the slot untouched). texture.c includes this file, so a link-time
+ * --wrap cannot reach these calls. */
+bool (*tex_test_upload_hook)(enum tex_format type, bool atlas);
+#define TEX_TEST_UPLOAD_FAULT(type, atlas)                                     \
+	do {                                                                       \
+		if(tex_test_upload_hook && !tex_test_upload_hook((type), (atlas))) {   \
+			free(img);                                                         \
+			return false;                                                      \
+		}                                                                      \
+	} while(0)
+#else
+#define TEX_TEST_UPLOAD_FAULT(type, atlas) ((void)0)
+#endif
+
 bool tex_gfx_load(struct tex_gfx* tex, void* img, size_t width, size_t height,
 				  enum tex_format type, bool linear) {
 	assert(tex && img && width > 0 && height > 0);
+	TEX_TEST_UPLOAD_FAULT(type, false);
 
 	/* GL errors are sticky. Drain and report any older error so the check below
 	 * attributes only this upload instead of either ignoring an OOM or blaming a
@@ -60,8 +79,15 @@ bool tex_gfx_load(struct tex_gfx* tex, void* img, size_t width, size_t height,
 	}
 
 	glBindTexture(GL_TEXTURE_2D, new_id);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
-				 GL_UNSIGNED_BYTE, img);
+	if(type == TEX_FMT_I8_PLANE) {
+		/* one byte per pixel in, luminance out (the shader reads .r) */
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, width, height, 0,
+					 GL_LUMINANCE, GL_UNSIGNED_BYTE, img);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	} else
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
+					 GL_UNSIGNED_BYTE, img);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
 					linear ? GL_LINEAR : GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
@@ -85,7 +111,7 @@ bool tex_gfx_load(struct tex_gfx* tex, void* img, size_t width, size_t height,
 	tex->width = width;
 	tex->height = height;
 	tex->id = new_id;
-	tex->data_bytes = width * height * 4;
+	tex->data_bytes = width * height * (type == TEX_FMT_I8_PLANE ? 1 : 4);
 	tex->lods = 1;
 	tex->linear = linear;
 	return true;
@@ -95,6 +121,7 @@ bool tex_gfx_load_atlas(struct tex_gfx* tex, void* img, size_t width,
 						size_t height, enum tex_format type,
 						const struct tex_atlas_grid* grid) {
 	assert(tex && img && width > 0 && height > 0);
+	TEX_TEST_UPLOAD_FAULT(type, true);
 
 	// Only the atlas format flows through the mip-chain path (terrain.png,
 	// particles.png) -- same gate as wii/texture.c. Anything else (or a grid
@@ -185,7 +212,9 @@ void tex_cache_texel_free(void* p) {
 bool tex_gfx_restore(struct tex_gfx* tex, void* data, size_t data_bytes,
 					 size_t width, size_t height, enum tex_format type,
 					 unsigned lods, bool linear, bool atlas) {
-	if(lods != 1 || data_bytes != width * height * 4 || !width || !height) {
+	/* TEX_FMT_I8_PLANE (the leaf light mask) is never cached or restored */
+	if(lods != 1 || data_bytes != width * height * 4 || !width || !height
+	   || type == TEX_FMT_I8_PLANE) {
 		free(data);
 		return false;
 	}
@@ -205,6 +234,8 @@ void tex_gfx_subimage(struct tex_gfx* tex, int x, int y, int w, int h,
 	assert(tex && rgba && w > 0 && h > 0);
 	if(!tex->data || !tex->id)
 		return;
+	if(tex->fmt == TEX_FMT_I8_PLANE)
+		return; /* an RGBA sub-image has no meaning for a one-byte plane */
 	if(x < 0 || y < 0 || (size_t)(x + w) > tex->width
 	   || (size_t)(y + h) > tex->height)
 		return; // never write outside the atlas
@@ -236,6 +267,12 @@ void tex_gfx_bind(struct tex_gfx* tex, int slot) {
 
 void tex_gfx_lookup(struct tex_gfx* tex, int x, int y, uint8_t* color) {
 	assert(tex && color);
+	if(tex->fmt == TEX_FMT_I8_PLANE) { /* one byte per pixel in the mirror */
+		uint8_t v = tex->data[((unsigned int)x % tex->width)
+			+ ((unsigned int)y % tex->height) * tex->width];
+		color[0] = color[1] = color[2] = color[3] = v;
+		return;
+	}
 
 	memcpy(color,
 		   tex->data

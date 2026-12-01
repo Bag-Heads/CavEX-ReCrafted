@@ -2,7 +2,7 @@
 /* docs/achievements_design.md section 9, row `test_achievements_core`:
  *
  *   each of the 16 triggers fires from its event; each non-trigger (wrong
- *   item id, ghast/slime/wolf kill, pig fall <= 5, rail sq-dist 999) does
+ *   item id, ghast/slime/wolf kill, pig fall <= 5, rail < 1000 blocks) does
  *   not; parent locked -> dropped and not counted; repeat increments count
  *   without a second toast; toast content and 3.0 s window
  *
@@ -22,6 +22,7 @@
 
 #include "entity/monsters_object.h"
 #include "game/achievements/achievements.h"
+#include "platform/time.h"
 /* For the one assertion that B4 READS a counter through the same fold B2
  * writes it with (R1 lead item 2); everything else here is B2's own surface. */
 #include "game/achievements/achievements_api.h"
@@ -152,10 +153,11 @@ static void emit_trigger(int a) {
 		case 10: emit_item(GE_FURNACE_TAKEN, GE_AUTH_SERVER, 350, 1); break;
 		case 11:
 			/* The origin is set on the first mounted move and NOT checked on
-			 * it (Beta's `else if`); 30^2 + 10^2 = 1000 is the exact
-			 * threshold [design 1.1 row 11]. */
+			 * it (Beta's `else if`); Beta's getSqDistanceTo returns the ROOT
+			 * [ChunkCoordinates.java:64-70], so 600^2 + 800^2 = 1000^2 is the
+			 * exact 1000-block threshold (PR-ACH-MONSTER). */
 			emit_ride(GE_MOUNT_MINECART, 0, 0, 0, 10);
-			emit_ride(GE_MOUNT_MINECART, 30, 10, 0, 10);
+			emit_ride(GE_MOUNT_MINECART, 600, 800, 0, 10);
 			break;
 		case 12: emit_item(GE_CRAFT_TAKEN, GE_AUTH_SERVER, 268, 1); break;
 		case 13: emit_simple(GE_KILLED, GE_AUTH_SERVER, MONSTER_ZOMBIE); break;
@@ -224,12 +226,14 @@ static void test_non_triggers(void) {
 	emit_simple(GE_KILLED, GE_AUTH_SERVER, MONSTER_COW);
 	/* EntityPig.fall needs f > 5.0F, so exactly 5.0 blocks is a non-trigger. */
 	emit_pig_fall(5.0F);
-	/* Rail: strictly below the squared 1000. The design row says "999", but
-	 * 999 = 8*124 + 7 is one of the integers Legendre's three-square theorem
-	 * excludes, so no integer block offset can produce it; 998 =
-	 * 31^2 + 6^2 + 1^2 is the closest reachable value below the threshold. */
+	/* Rail: strictly below 1000 BLOCKS (Beta's getSqDistanceTo returns
+	 * Math.sqrt of the int sum [ChunkCoordinates.java:64-70]). PR-ACH-MONSTER
+	 * RED: the old rule awarded at a squared 1000 (~31.6 blocks), so 32 and
+	 * 31/6/1 must NOT award; 999^2 + 44^2 = 999937 is just below 1000^2. */
 	emit_ride(GE_MOUNT_MINECART, 0, 0, 0, 10);
 	emit_ride(GE_MOUNT_MINECART, 31, 6, 1, 10);
+	emit_ride(GE_MOUNT_MINECART, 32, 0, 0, 10);
+	emit_ride(GE_MOUNT_MINECART, 999, 44, 0, 10);
 	achievements_tick();
 
 	assert(!ach_unlocked(p0(), 11));
@@ -327,6 +331,11 @@ static void test_toast_content_and_window(void) {
 	 * has just begun [design 1.3]. */
 	assert(elapsed < ACH_NOTICE_WINDOW_MS);
 	assert(elapsed < 500u);
+	/* T20: time_diff_ms is (from,to). Reversing it pins the module clock
+	 * to ACH_NOTICE_WINDOW_MS on PC, hiding the elapsed notice time. */
+	ptime_t begin = time_get();
+	while(time_diff_ms(begin, time_get()) < 25) { }
+	assert(achievements_debug_now_ms() >= now + 25u);
 
 	/* (b) the openInventory hint is a persistent FLAG, not a queued toast
 	 * (R1 LOW 11): it is on from the moment a profile with openInventory
@@ -872,8 +881,8 @@ static void test_emit_time_classification(void) {
 static void test_the_tick_resets_the_rail_origin(void) {
 	/* (a) the bug, stated as the test: ride away, lose the dismount, then
 	 * mount again far from the old origin and take ONE tick. Without the
-	 * reset the first tick of the second ride is 200^2 from the stale origin
-	 * and awards onARail from a standing start. */
+	 * reset the first tick of the second ride is 2000 blocks from the stale
+	 * origin and awards onARail from a standing start. */
 	fresh_local();
 	unlock_ancestors(11);
 	emit_ride(GE_MOUNT_MINECART, 0, 0, 0, 5);
@@ -884,8 +893,8 @@ static void test_the_tick_resets_the_rail_origin(void) {
 	 * dismounting, which is exactly what Beta still resets on. */
 	emit_simple(GE_TICK, GE_AUTH_CLIENT, GE_TICK_NOT_RIDING);
 	achievements_tick();
-	emit_ride(GE_MOUNT_MINECART, 200, 0, 0, 5); /* the NEW origin */
-	emit_ride(GE_MOUNT_MINECART, 205, 0, 0, 5); /* 25 from it: no award */
+	emit_ride(GE_MOUNT_MINECART, 2000, 0, 0, 5); /* the NEW origin */
+	emit_ride(GE_MOUNT_MINECART, 2005, 0, 0, 5); /* 5 from it: no award */
 	achievements_tick();
 	assert(!ach_unlocked(p0(), 11));
 
@@ -900,7 +909,7 @@ static void test_the_tick_resets_the_rail_origin(void) {
 		game_event_emit(&ev);
 		achievements_tick();
 	}
-	emit_ride(GE_MOUNT_MINECART, 32, 0, 0, 5); /* 1024 from the origin */
+	emit_ride(GE_MOUNT_MINECART, 1000, 0, 0, 5); /* 1000 blocks: award */
 	achievements_tick();
 	assert(ach_unlocked(p0(), 11));
 
@@ -911,7 +920,7 @@ static void test_the_tick_resets_the_rail_origin(void) {
 	emit_ride(GE_MOUNT_MINECART, 0, 0, 0, 5);
 	emit_move(GE_MOVED, GE_AUTH_CLIENT, GE_MOVE_WALK, 7);
 	achievements_tick();
-	emit_ride(GE_MOUNT_MINECART, 32, 0, 0, 5);
+	emit_ride(GE_MOUNT_MINECART, 1000, 0, 0, 5);
 	achievements_tick();
 	assert(ach_unlocked(p0(), 11));
 	assert(general_of(2000u) == 7u); /* and it still counted the distance */

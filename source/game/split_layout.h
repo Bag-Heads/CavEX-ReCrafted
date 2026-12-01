@@ -57,4 +57,17 @@ static inline struct split_layout_rect split_layout_rect(
 		: (struct split_layout_rect){0, boundary};
 }
 
+/* SPLITMENU-HUD-2 (Fable red team NB2): does this pane's Pause go into the
+ * centred 240-row compact strip? Only when the pane is shorter than the
+ * screen. A pane the full screen tall -- the survivor of a collapsed split
+ * (the other owner lost for SPLIT_LAYOUT_GRACE_SECONDS) -- is in effect
+ * full screen, so its Pause is the full-screen Pause with the hearts and
+ * hotbar under it (the full-screen rule), exactly like the single view's
+ * Pause (main.c: 240 below gfx_height, else the full height). main.c uses
+ * this ONE test for both the draw and the input of a split owner's Pause,
+ * so it is drawn where it is hit. */
+static inline bool split_layout_pause_strip(int pane_height, int screen_height) {
+	return pane_height != screen_height;
+}
+
 #endif

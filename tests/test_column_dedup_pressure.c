@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 CaveWii_v2 contributors
- * Production 256-slot pool, real delayed RPCs and real NULL allocations.
+ * Production configured pool, real delayed RPCs and real NULL allocations.
  * No page-limit seam. Independent packed snapshots pin presentation values. */
 #include "support/split_residency_fixture.h"
 #include "column_view.h"
@@ -58,8 +58,10 @@ static struct column_view_stats stats(void) {
 	column_view_get_stats(&s);
 	return s;
 }
-static struct server_chunk* columns[18];
-static struct chunk_rpc_slot* expected[18];
+#define FILL_COLUMNS ((COLUMN_VIEW_POOL_PAGES + 127) / 128)
+#define TEST_COLUMNS (FILL_COLUMNS + 2)
+static struct server_chunk* columns[TEST_COLUMNS];
+static struct chunk_rpc_slot* expected[TEST_COLUMNS];
 static unsigned column_x(unsigned n) { return (n == 1 ? 16 : n == 16 ? 1 : n) * 16; }
 static struct chunk* client(unsigned n) {
 	return world_find_chunk(&gstate.world, column_x(n), 64, 0);
@@ -102,7 +104,7 @@ static void capture_recovery(struct server_rpc* rpc, void* unused) {
 	}
 }
 static void fill(struct server_local* s) {
-	for(unsigned n = 0; n < 18; n++) {
+	for(unsigned n = 0; n < TEST_COLUMNS; n++) {
 		server_world_begin_update(&s->world);
 		assert(server_world_load_chunk(&s->world, column_x(n) / 16, 0, &columns[n]));
 		struct server_chunk* sc = columns[n];
@@ -113,21 +115,22 @@ static void fill(struct server_local* s) {
 		expected[n] = calloc(1, sizeof(*expected[n]));
 		assert(expected[n]);
 		memset(expected[n]->ids, BLOCK_STONE, 32768);
-		/* 16 columns x 16 ID pages fills the real 256-page pool.
-		 * Victims 0/1 then push divergence beyond capacity. */
-		if(n >= 2)
-			memset(expected[n]->ids, BLOCK_GLASS,
-				COLUMN_VIEW_POOL_PAGES / 16 * COLUMN_VIEW_PAGE_CELLS);
+		/* Fill exactly the physical pool, at most 128 ID pages per column. */
+		if(n >= 2) {
+			unsigned pages = COLUMN_VIEW_POOL_PAGES - (n - 2) * 128;
+			if(pages > 128) pages = 128;
+			memset(expected[n]->ids, BLOCK_GLASS, pages * COLUMN_VIEW_PAGE_CELLS);
+		}
 		queue(n, expected[n]); clin_update_drain();
 		compare(n);
 	}
 	/* Dictionary growth relocates its entries. Resolve the final addresses
 	 * before the writer or any of the subsequent gap/replacement checks. */
-	for(unsigned n = 0; n < 18; n++) {
+	for(unsigned n = 0; n < TEST_COLUMNS; n++) {
 		columns[n] = dict_server_chunks_get(s->world.chunks, S_CHUNK_ID(column_x(n) / 16, 0));
 		assert(columns[n] && columns[n]->backing);
 	}
-	assert(stats().pages == COLUMN_VIEW_POOL_PAGES && stats().live_views == 18);
+	assert(stats().pages == COLUMN_VIEW_POOL_PAGES && stats().live_views == TEST_COLUMNS);
 }
 static void run(unsigned mode) {
 	struct column_view_stats before_stats = stats();
@@ -256,9 +259,9 @@ static void run(unsigned mode) {
 	assert(stats().peak_pages == after_stats.peak_pages);
 	assert(column_view_pool_shutdown() && !column_view_pool_present());
 	assert(!stats().live_views && !stats().pages && !stats().fallback_live);
-	for(unsigned n = 0; n < 18; n++) free(expected[n]);
+	for(unsigned n = 0; n < TEST_COLUMNS; n++) free(expected[n]);
 	split_destroy(s);
-	printf("PASS real 256-slot pressure mode %u: %s; simulation write retained\n",
+	printf("PASS configured-pool pressure mode %u: %s; simulation write retained\n",
 		mode, (const char*[]){"first allocation NULL -> emergency",
 		"retired in failed-allocation gap -> rescan",
 		"RPC/relight/replacement freed pages in failed-allocation gap -> rescan",
@@ -311,7 +314,7 @@ static void editing_burst(unsigned exhausted) {
 	/* Replace fixture snapshot divergence with a real editing burst that
 	 * puts all 256 decoded ID/meta pages on one anchor. Timed materialisation
 	 * must patch that worst occupancy, not just memcpy an empty-page victim. */
-	for(unsigned n = 2; n < 18; n++) { queue(n, NULL); clin_update_drain(); }
+	for(unsigned n = 2; n < TEST_COLUMNS; n++) { queue(n, NULL); clin_update_drain(); }
 	assert(stats().pages == 0);
 	for(unsigned page = 0; page < 128; page++)
 		column_view_set(client(1)->view, page * 256,
@@ -403,7 +406,7 @@ static void editing_burst(unsigned exhausted) {
 	column_view_test_page_limit(COLUMN_VIEW_POOL_PAGES);
 	chunk_mesher_test_hold_worker(false); chunk_mesher_shutdown();
 	assert(column_view_pool_shutdown());
-	for(unsigned n = 0; n < 18; n++) free(expected[n]);
+	for(unsigned n = 0; n < TEST_COLUMNS; n++) free(expected[n]);
 	split_destroy(s);
 	struct burst_times samples[] = {burst_main, burst_server, burst_recovery};
 	for(unsigned i = 0; i < 3; i++) {

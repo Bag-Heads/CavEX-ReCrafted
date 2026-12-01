@@ -10,6 +10,7 @@
 #include "support/test_fixture_dir.h"
 #include "network/server_transfer.h"
 #include "network/server_local_guest.h"
+#include "network/entity_archive.h"
 #include "network/server_local_state.h"
 #include "network/server_local.h"
 #include "network/client_interface.h"
@@ -299,7 +300,23 @@ static void test_owned_gameplay_reply_routes(void) {
 	clin_update_drain();
 	assert(body.health == 24 && host.health == 160);
 	assert(guest->sleeping && guest->sleep_timer == 47);
-	assert(strlen(guest->hud_message) == 47);
+	assert(sizeof guest->hud_message == sizeof toast.payload.hud_message);
+	assert(strlen(guest->hud_message) == sizeof toast.payload.hud_message - 1);
+	assert(!memcmp(guest->hud_message, toast.payload.hud_message,
+		sizeof toast.payload.hud_message - 1));
+	assert(guest->hud_message[sizeof guest->hud_message - 1] == '\0');
+	/* T4-DESIGN A requires the enlarged notice intact; existing Beta text
+	 * must also survive the same guest route unchanged. */
+	const char* messages[] = {"You can only sleep at night",
+		"Your home bed was missing or obstructed",
+		"1 damaged chunks were rebuilt; copies kept in quarantine"};
+	for(unsigned k = 0; k < sizeof messages / sizeof *messages; k++) {
+		snprintf(toast.payload.hud_message, sizeof toast.payload.hud_message,
+			"%s", messages[k]);
+		assert(clin_rpc_send_local(&toast,1,18));
+		clin_update_drain();
+		assert(!strcmp(guest->hud_message, messages[k]));
+	}
 	assert(!memcmp(&host_before, &gstate.players[0], sizeof(host_before)));
 	assert(!guest->local_reply_failed);
 	/* Position/world packets still require terrain admission. Entity-id
@@ -2246,6 +2263,13 @@ static void test_guest_action_verbs(struct server_local* server,
 		assert(hookp && *hookp && (*hookp)->type == ENTITY_FISH);
 		assert((*hookp)->data.fish.angler_actor.slot == ACTOR_SLOT_GUEST);
 		assert((*hookp)->data.fish.angler_actor.generation == live.generation);
+		/* SPLITSAVE: Beta EntityPlayer.java:326-337 persists no fish link.
+		 * Checkpoint and the autosave level-state writer leave this real cast live. */
+		struct entity live_hook_before = **hookp;
+		assert(server_local_guest_checkpoint(server));
+		assert(server_local_test_save_player_state(server));
+		assert(guest->fish_entity_id == guest_hook_id
+			&& !memcmp(*hookp, &live_hook_before, sizeof(live_hook_before)));
 		/* (B7) a HOST bobber id must SURVIVE the guest hook's own clear -- the
 		 * cross-actor half the S1-a2 test asserted vacuously (0 before and 0
 		 * after). Park a nonzero id on the host and drive the guest hook to its
@@ -3560,6 +3584,23 @@ static void test_guest_handshake(struct server_local* server) {
 	puts("PASS guest handshake: install-before-confirm, stale replies, pre-admission input, cancellation, OOM, save retry and queue pressure");
 }
 
+/* FIXTURE-SEED sweep knob (GUEST-DMG-SEED): CW_FIXTURE_SEED=N (decimal,
+ * 0..1000000) gives test_guest_lifetime's world the runtime Random of the
+ * (N+1)-th draw of a fresh process; unset = 13, the suite's own draw. A
+ * malformed value aborts (no silent fallback). */
+static uint32_t fixture_seed_advances(void) {
+	const char* s = getenv("CW_FIXTURE_SEED");
+	if(!s || !*s) return 13;
+	char* end = NULL;
+	unsigned long v = strtoul(s, &end, 10);
+	if(*s == '-' || !end || *end || v > 1000000ul) {
+		fprintf(stderr, "CW_FIXTURE_SEED='%s': want 0..1000000\n", s);
+		abort();
+	}
+	fprintf(stderr, "[fixture-seed] CW_FIXTURE_SEED=%lu\n", v);
+	return (uint32_t)v;
+}
+
 static void test_guest_lifetime(void) {
 	char path[256];
 	test_fixture_dir("test_local_guest",path,sizeof(path));
@@ -3591,6 +3632,16 @@ static void test_guest_lifetime(void) {
 	assert(level_archive_create_new(&server.level,server.level_name,12345,(vec3){4,72,4}));
 	assert(level_archive_save(&server.level));
 	/* This save/reopen fixture deliberately owns the Overworld slot. */
+	/* FIXTURE-SEED: this fixture's world Random is a runtime `new Random()`
+	 * drawn from the PROCESS-GLOBAL seed uniquifier (server_world.c
+	 * s_jrand_seed_uniquifier, Beta's Random.seedUniquifier), which every
+	 * earlier runtime draw in the process advances; the damage pipeline's
+	 * drops ("allocate-before-clear" below) then depended on how many
+	 * fixtures ran first. Reset it here so this fixture and everything after
+	 * it draw the same streams in any case order. Default 13 = the draw this
+	 * suite was written against (the former JOIN-BOUND r3 pin,
+	 * -3427329461055979427, under the default CW_TEST_SEED). */
+	server_world_test_reset_jrand_uniquifier(fixture_seed_advances());
 	server_world_create(&server.worlds[0],server.level_name,WORLD_DIM_OVERWORLD,12345,true);
 	server.worlds[0].local = &server; /* production load binds archive/session owner */
 	server.worlds[0].session = &server; /* A1a (D1): the owning session (callbacks, services); not the archive binding `local` */
@@ -3634,7 +3685,13 @@ static void test_guest_lifetime(void) {
 	guest->inventory.items[INVENTORY_SLOT_ARMOR]=(struct item_data){.id=310,.durability=273,.count=1};
 	guest->inventory.hotbar_slot=7;
 	guest->has_bed_spawn=true;guest->bed_spawn_x=12;guest->bed_spawn_y=70;guest->bed_spawn_z=-9;
-	guest->x=19.5;guest->z=-12.25;guest->rx=35;guest->fall_distance=2.5F;guest->health=17;
+	/* PLAYERSTATE: Entity.java:750-791, NBTTagDouble.java:17-22.
+	 * Exact double pose/motion must survive real guest leave/disk/rejoin. */
+	guest->x=19.1234567890123;guest->y=72.1234567890123;
+	guest->z=-12.1234567890123;guest->rx=35;guest->fall_distance=2.5F;guest->health=17;
+	guest->vel_x=0.123456789012345;guest->motion_y=-0.234567890123456;
+	guest->vel_z=0.345678901234567;guest->on_ground=true;
+	guest->fire=137;guest->oxygen=41;
 	assert(server_local_guest_publish(&server,source));
 	clin_update_drain();
 	assert(windowc_get_latest(gstate.players[1].windows[0])->items[INVENTORY_SLOT_MAIN].count==13);
@@ -3698,7 +3755,11 @@ static void test_guest_lifetime(void) {
 	assert(guest->inventory.items[INVENTORY_SLOT_MAIN].count==13);
 	assert(guest->inventory.items[INVENTORY_SLOT_ARMOR].durability==273);
 	assert(guest->inventory.hotbar_slot==7 && guest->health==17);
-	assert(guest->x==19.5 && guest->z==-12.25 && guest->rx==35 && guest->fall_distance==2.5F);
+	assert(guest->x==19.1234567890123 && guest->y==72.1234567890123
+		&& guest->z==-12.1234567890123 && guest->rx==35 && guest->fall_distance==2.5F);
+	assert(guest->vel_x==0.123456789012345 && guest->motion_y==-0.234567890123456
+		&& guest->vel_z==0.345678901234567 && guest->on_ground);
+	assert(guest->fire==137 && guest->oxygen==41);
 	/* A delayed owner-1 fall sample from the retired generation cannot add to
 	 * the persisted scalar or damage the replacement body. */
 	float rejoin_fall = guest->fall_distance;
@@ -4689,6 +4750,7 @@ static void test_guest_damage_pipeline(struct server_local* server,
 			   && server->guest_generation == live.generation);
 		assert(server->guest_respawn_phase == GUEST_RESPAWN_PREPARED
 			&& "the crafting-input drop must deterministically fail close");
+		struct item_data death_pre[INVENTORY_SIZE]; /* GUEST-DMG-SEED */
 		{
 			/* The injected allocation can be consumed by the real inventory-close
 			 * callback. That failure keeps the corpse/plan retryable. */
@@ -4730,6 +4792,25 @@ static void test_guest_damage_pipeline(struct server_local* server,
 			o16_world_before = server->rand_src;
 			o16_host_before = *server_local_player_rand(server, &server->player);
 			o16_guest_before = *server_local_player_rand(server, guest);
+			/* GUEST-DMG-SEED r2 (Astra): the failed respawn / close attempts
+			 * above must not have touched the stacks this case knows, checked
+			 * against where they were set, not against the snapshot below:
+			 * slot 9 = the dirt x19 the live-autosave fixture leaves the guest
+			 * (chest CHEST_SLOT_MAIN dirt x19, restored into the guest's slot 9,
+			 * test_local_guest.c "assert(guest->inventory.items[INVENTORY_SLOT_MAIN].count==19)"),
+			 * slots 5..7 = the coal x1/x2/x3 injected before the first
+			 * respawn above. */
+			assert(guest->inventory.items[9].id == BLOCK_DIRT
+				   && guest->inventory.items[9].count == 19
+				   && guest->inventory.items[9].durability == 0
+				   && "the earlier failed attempts must keep slot 9");
+			for(int a = 0; a < 3; a++)
+				assert(guest->inventory.items[5 + a].id == ITEM_COAL
+					   && guest->inventory.items[5 + a].count == a + 1
+					   && guest->inventory.items[5 + a].durability == 0
+					   && "the earlier failed attempts must keep slots 5..7");
+			/* GUEST-DMG-SEED: what the guest holds as it dies (below). */
+			memcpy(death_pre, guest->inventory.items, sizeof death_pre);
 			assert(svin_rpc_send_from(live, &respawn));
 			server_local_test_process_messages(server);
 			clin_update_drain();
@@ -4748,15 +4829,54 @@ static void test_guest_damage_pipeline(struct server_local* server,
 			&& !gstate.players[1].local_gameplay_ready
 			&& gstate.players[1].local_player == client_body_before
 			&& gstate.players[1].local_respawn_epoch == server->guest_respawn_epoch);
-		/* G6: InventoryPlayer.dropAllItems drops mainInventory (hotbar, then
-		 * slots 9..35) BEFORE armorInventory, so the FIRST death allocation
-		 * (the one forced to fail) is now the guest's main slot 9 stack, not
-		 * armor slot 5: slot 9 is retained, all three armor stacks drop. */
-		assert(guest->inventory.items[9].id != 0
-			   && !guest->inventory.items[5].id && !guest->inventory.items[6].id
+		/* G6 + GUEST-DMG-SEED: Beta InventoryPlayer.dropAllItems
+		 * (InventoryPlayer.java:320-335) drops mainInventory[0..35] in index
+		 * order, then armorInventory[0..3]. In this port's 45-slot window that
+		 * is the hotbar 36..44 (mainInventory[0..8]), then 9..35, then the
+		 * armour boots, legs, chest, helmet = 8, 7, 6, 5. Written out here on
+		 * purpose (not read from server_local_death_drop_order) so a wrong
+		 * product order fails. The crafting grid (0..4) was emptied by the
+		 * close before the death. The forced failure hits the FIRST held
+		 * stack in this order -- usually slot 9, but the seed decides whether
+		 * the guest picked up the bed test_valid_guest_bed_respawn's lone half
+		 * dropped (Beta BlockBed.onNeighborBlockChange:118-122, random offset
+		 * Block.dropBlockAsItem_do:337-345) into hotbar slot 36 first. Exactly
+		 * that stack is retained, byte for byte; every other slot is empty. */
+		static const uint8_t beta_drop_order[40] = {
+			36, 37, 38, 39, 40, 41, 42, 43, 44,
+			9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+			26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+			8, 7, 6, 5};
+		int failed_slot = -1;
+		for(int k = 0; k < 40 && failed_slot < 0; k++)
+			if(death_pre[beta_drop_order[k]].id)
+				failed_slot = beta_drop_order[k];
+		assert(failed_slot >= 0 && "the dying guest must hold a stack to drop");
+		for(int slot = 0; slot < INVENTORY_SIZE; slot++) {
+			const struct item_data* now = &guest->inventory.items[slot];
+			if(slot == failed_slot)
+				assert(now->id == death_pre[slot].id
+					   && now->count == death_pre[slot].count
+					   && now->durability == death_pre[slot].durability
+					   && now->nbt_record == death_pre[slot].nbt_record
+					   && "allocate-before-clear must retain only the failed slot drop");
+			else
+				assert(!now->id
+					   && "allocate-before-clear must retain only the failed slot drop");
+		}
+		/* The old unconditional armour-area guarantee, kept explicitly: slot 9
+		 * (held, asserted before the death) precedes them in Beta order, so
+		 * slots 5..7 are never the failed drop and always end empty. */
+		assert(!guest->inventory.items[5].id && !guest->inventory.items[6].id
 			   && !guest->inventory.items[7].id
 			   && "allocate-before-clear must retain only the failed slot drop");
+		/* What this proves: WHICH stack takes the failed allocation (the first
+		 * held one in Beta order), that it alone is retained byte for byte,
+		 * and that every other held stack drops exactly once (matched by
+		 * id/count/damage/record below). Not proven here: the order in which
+		 * the later drops were spawned. */
 		size_t death_drops = 0, death_drop_items = 0;
+		bool death_drop_seen[INVENTORY_SIZE] = {false};
 		dict_entity_it_t drop_it;
 		dict_entity_it(drop_it, server->entities);
 		while(!dict_entity_end_p(drop_it)) {
@@ -4768,8 +4888,29 @@ static void test_guest_damage_pipeline(struct server_local* server,
 			   && fabsf(e->pos[2] - (float)server->guest_respawn_death_z) < 0.01f) {
 				death_drops++;
 				death_drop_items += e->data.item.item.count;
+				/* GUEST-DMG-SEED: each drop is one held stack, used once. */
+				const struct item_data* got = &e->data.item.item;
+				int match = -1;
+				for(int k = 0; k < 40 && match < 0; k++) {
+					int slot = beta_drop_order[k];
+					const struct item_data* want = &death_pre[slot];
+					if(slot != failed_slot && want->id && !death_drop_seen[slot]
+					   && want->id == got->id && want->count == got->count
+					   && want->durability == got->durability
+					   && want->nbt_record == got->nbt_record)
+						match = slot;
+				}
+				assert(match >= 0
+					   && "every death drop must be exactly one held stack, never duplicated");
+				death_drop_seen[match] = true;
 			}
 			dict_entity_next(drop_it);
+		}
+		for(int k = 0; k < 40; k++) {
+			int slot = beta_drop_order[k];
+			assert((slot == failed_slot || !death_pre[slot].id
+					|| death_drop_seen[slot])
+				   && "every held stack but the failed one must drop exactly once");
 		}
 		assert(death_drops >= 2 && "successful drops need a loaded chunk owner");
 		o16_guest_rng_check(server, guest, death_drops);
@@ -7211,21 +7352,38 @@ static void test_join_capacity_release(unsigned scenario) {
 	clin_test_set_consume_observer(join_cap_consumer, NULL);
 	join_cap_drop_reply = scenario == 4;
 	join_cap_start(&s, 401);
-	uint32_t retired_generation = s.worlds[1].generation;
 	if(scenario != 1) join_cap_timeout(&s);
 	if(scenario == 4) {
-		assert(!clin_capacity_release(join_cap_reply[0].ticket)); /* reply refusal auto-freed */
-		assert(s.guest_join_cap.timed_out_id && !s.guest_join_cap.cleanup_ticket[0]
-			&& !s.guest_join_cap.cleanup_ticket[1]);
-		join_cap_start(&s, 402); /* unknown timeout never blocks a new Join */
+		/* JOIN-BOUND escalation round 2 (lossless capacity replies): the
+		 * reply the transport refused is KEPT with its grant and re-offered;
+		 * it is no longer dropped and auto-freed. The Join timed out
+		 * meanwhile, so the late OK only returns the capacity. */
+		clin_update_drain(); /* a client frame: the kept reply is re-offered */
+		assert(clin_capacity_join_replies_kept() == 0 && join_cap_reply_n == 2);
+		assert(join_cap_reply[1].id == join_cap_reply[0].id
+			&& join_cap_reply[1].ticket == join_cap_reply[0].ticket
+			&& join_cap_reply[1].result == CLIN_CAP_OK);
+		uint64_t kept_mem1 = 0, kept_mem2 = 0; unsigned kept_contexts = 0;
+		clin_capacity_held(&kept_mem1, &kept_mem2, &kept_contexts);
+		assert(kept_contexts == 1); /* the grant was not thrown away */
+		assert(s.guest_join_cap.flight_id == join_cap_reply[0].id
+			&& !s.guest_join_cap.cleanup_ticket[0] && !s.guest_join_cap.cleanup_ticket[1]);
+		join_cap_deliver(&s, 1); /* the retried reply reaches the server */
+		assert(!s.guest_join_cap.flight_id && !s.guest_actor);
+		server_local_guest_join_capacity_tick(&s); (void)server_transfer_step(&s);
+		clin_update_drain();
+		assert(join_cap_releases == 1 && !clin_capacity_release(join_cap_reply[0].ticket));
+		join_cap_reply_n = join_cap_releases = 0;
+		join_cap_start(&s, 402); /* and a new Join asks at once */
 	}
 	if(scenario == 2 || scenario == 3) {
-		/* Keep both requests on one live server generation: A's timeout may
-		 * retire it, so re-admit before B, and ask the real client for a share
-		 * of A's held generation by restoring this storage-boundary handle. */
-		struct server_world* w = server_local_world_admit(&s, WORLD_DIM_NETHER);
-		assert(w); w->generation = retired_generation;
+		/* JOIN-BOUND (one live capacity request, lead ruling 2026-11-25):
+		 * Join B arrives while A's timed-out request is still unanswered.
+		 * B WAITS for A's answer inside its own budget; it sends no second
+		 * RESERVE (which the client would refuse "busy" against A's grant). */
 		join_cap_start(&s, 402);
+		assert(!s.guest_join_cap.request_id && join_cap_reply_n == 1
+			&& s.guest_join_cap.flight_id == join_cap_reply[0].id);
 		for(unsigned i = 0; i < SERVER_TRANSFER_CAP_RELEASE_QUEUE; i++)
 			s.transfer_cap_release_q[i] = 0x10000000u + i;
 		s.transfer_cap_release_n = SERVER_TRANSFER_CAP_RELEASE_QUEUE;
@@ -7235,7 +7393,7 @@ static void test_join_capacity_release(unsigned scenario) {
 		nbt_find_by_path(s.level.data, ".Data.CaveWiiGuest.Health")->payload.tag_short = -1;
 		join_cap_drain_status = true;
 	}
-	join_cap_deliver(&s, scenario == 4 ? 1 : 0);
+	join_cap_deliver(&s, 0);
 	assert(scenario != 1 || (!s.guest_join_cap.pending
 		&& s.world_slot_state[1] == SERVER_WORLD_SLOT_EMPTY));
 	uint64_t held_mem1 = 0, held_mem2 = 0; unsigned held_contexts = 0;
@@ -7243,37 +7401,40 @@ static void test_join_capacity_release(unsigned scenario) {
 	assert(held_contexts == 1 && held_mem1 && held_mem2);
 	assert(!client_ctx_registry_current(clin_world_contexts(), 1));
 	printf("Join scenario %u ticket %u after refusal: held_contexts=%u MEM1=%llu MEM2=%llu pending=%u slot_state=%u\n",
-		scenario, join_cap_reply[scenario == 4 ? 1 : 0].ticket, held_contexts,
+		scenario, join_cap_reply[0].ticket, held_contexts,
 		(unsigned long long)held_mem1, (unsigned long long)held_mem2,
 		(unsigned)s.guest_join_cap.pending, (unsigned)s.world_slot_state[1]);
 	fflush(stdout);
-	assert(join_cap_owns(&s, join_cap_reply[scenario == 4 ? 1 : 0].ticket));
+	assert(join_cap_owns(&s, join_cap_reply[0].ticket));
 	if(scenario == 2 || scenario == 3) {
-		join_cap_deliver(&s, 0); /* duplicate latest-timeout OK consumes no owner */
+		/* A's late OK is durable debt in a Join cleanup slot (refused
+		 * transport, full release queue). B still waits: no RESERVE goes out
+		 * while that debt is held. */
+		assert(s.guest_join_cap.pending && !s.guest_join_cap.request_id
+			&& !s.guest_join_cap.flight_id);
+		join_cap_deliver(&s, 0); /* duplicate late OK consumes no owner */
+		assert(join_cap_owns(&s, join_cap_reply[0].ticket)
+			&& !s.guest_join_cap.cleanup_ticket[1]);
 		if(scenario == 3) {
 			join_cap_drain_status = true;
 			join_cap_timeout(&s); /* A's known debt survives B's reset */
 			assert(join_cap_owns(&s, join_cap_reply[0].ticket));
 			join_cap_pressure();
-		} else {
-			nbt_find_by_path(s.level.data, ".Data.CaveWiiGuest.Health")->payload.tag_short = -1;
-			join_cap_drain_status = true;
 		}
-		join_cap_deliver(&s, 1);
-		assert(join_cap_owns(&s, join_cap_reply[0].ticket)
-			&& join_cap_owns(&s, join_cap_reply[1].ticket));
-		assert(s.guest_join_cap.cleanup_ticket[0] != s.guest_join_cap.cleanup_ticket[1]);
 		clin_drain_discard();
-		/* New requests are refused only for known cleanup, before resetting it. */
+		/* New requests are refused while B waits (2) or for known cleanup
+		 * (3), before resetting anything. */
 		uint32_t counter = s.guest_join_cap.counter;
 		struct server_rpc join = {.type = SRPC_LOCAL_GUEST,
 			.payload.local_guest = {.ticket = 403, .action = LOCAL_GUEST_JOIN}};
 		assert(svin_rpc_send(&join)); server_local_test_process_messages(&s);
-		assert(!s.guest_join_cap.pending && s.guest_join_cap.counter == counter);
-		assert(join_cap_owns(&s, join_cap_reply[0].ticket)
-			&& join_cap_owns(&s, join_cap_reply[1].ticket));
-		/* Remove only synthetic boundary records; both real admission tickets
-		 * are still live and owned in the Join cleanup slots. */
+		assert(s.guest_join_cap.pending == (scenario == 2)
+			&& s.guest_join_cap.counter == counter);
+		assert(scenario != 2 || s.guest_join_cap.join_ticket == 402);
+		assert(join_cap_owns(&s, join_cap_reply[0].ticket));
+		assert(join_cap_reply_n == 1); /* still ONE request: A's */
+		/* Remove only synthetic boundary records; A's real admission ticket
+		 * is still live and owned in the Join cleanup slot. */
 		s.transfer_cap_release_n = 0;
 	}
 	clin_drain_discard();
@@ -7282,8 +7443,31 @@ static void test_join_capacity_release(unsigned scenario) {
 	server_local_guest_join_capacity_tick(&s);
 	(void)server_transfer_step(&s);
 	clin_update_drain();
-	assert(join_cap_releases == ((scenario == 2 || scenario == 3) ? 2u : 1u));
-	for(unsigned i = scenario == 4 ? 1 : 0; i < join_cap_reply_n; i++) {
+	assert(join_cap_releases == 1u);
+	if(scenario == 2) {
+		/* B asked only once A's debt had gone back (its RELEASE was queued
+		 * ahead of B's RESERVE), so the client GRANTS it. The body cannot be
+		 * created, so B's grant is durable debt too and is released exactly
+		 * once: two real tickets, two owners, no duplicate. */
+		assert(s.guest_join_cap.pending && s.guest_join_cap.request_id
+			&& join_cap_reply_n == 2 && join_cap_reply[1].result == CLIN_CAP_OK
+			&& join_cap_reply[1].ticket != join_cap_reply[0].ticket);
+		nbt_find_by_path(s.level.data, ".Data.CaveWiiGuest.Health")->payload.tag_short = -1;
+		join_cap_pressure();
+		join_cap_drain_status = true;
+		join_cap_deliver(&s, 1);
+		assert(!s.guest_join_cap.pending && !s.guest_actor
+			&& join_cap_owns(&s, join_cap_reply[1].ticket));
+		clin_drain_discard();
+		nbt_find_by_path(s.level.data, ".Data.CaveWiiGuest.Health")->payload.tag_short = MAX_PLAYER_HEALTH;
+		server_local_guest_join_capacity_tick(&s);
+		(void)server_transfer_step(&s);
+		clin_update_drain();
+		assert(join_cap_releases == 2u);
+	}
+	if(scenario == 3)
+		assert(join_cap_reply_n == 1); /* B timed out waiting: never a second request */
+	for(unsigned i = 0; i < join_cap_reply_n; i++) {
 		bool consumed = false;
 		for(unsigned k = 0; k < join_cap_releases; k++)
 			consumed |= join_cap_consumed_ticket[k] == join_cap_reply[i].ticket;
@@ -7293,7 +7477,7 @@ static void test_join_capacity_release(unsigned scenario) {
 	assert(!s.guest_join_cap.cleanup_ticket[0] && !s.guest_join_cap.cleanup_ticket[1]);
 	assert(!s.guest_actor && s.player.health == MAX_PLAYER_HEALTH);
 	server_local_guest_join_capacity_tick(&s); (void)server_transfer_step(&s);
-	clin_update_drain(); assert(join_cap_releases == ((scenario == 2 || scenario == 3) ? 2u : 1u));
+	clin_update_drain(); assert(join_cap_releases == (scenario == 2 ? 2u : 1u));
 	/* Once actual cleanup settles, the ordinary Join succeeds and a COMMIT
 	 * echo must not release its committed slot owner. */
 	join_cap_reply_n = 0;
@@ -7640,19 +7824,62 @@ static void publication_unwatch(void) {
 	clin_column_observe_publish = NULL;
 	client_settle_observe = NULL;
 }
-static unsigned publication_pressure(struct server_local* s, unsigned leave) {
+/* JOIN-BOUND r2: the client drains the inbox and the pending FIFO, but a
+ * held batch reservation and the lowered cap stay as they are -- so a test
+ * can then prove that a Leave/Cancel (not the drain) drops the reservation. */
+static void publication_drain_keep_reservation(void) {
 	publication_unwatch();
+	for(;;) {
+		clin_drain_discard();
+		if(clin_rpc_flush_pending()) break;
+	}
 	clin_drain_discard();
+}
+/* JOIN-BOUND: drain the inbox AND the pending FIFO, and restore its cap. */
+static void publication_relieve(void) {
+	publication_unwatch();
+	for(;;) {
+		clin_drain_discard();
+		if(clin_rpc_flush_pending()) break;
+	}
+	clin_drain_discard();
+	clin_rpc_batch_release();
+	clin_test_set_pending_capacity(0);
+}
+/* JOIN-BOUND: a guest batch is now admitted into the ordered FIFO whenever it
+ * has room (a short token supply alone no longer refuses it), so the refusal
+ * fixture is the one that still refuses: every inbox token taken AND the FIFO
+ * at its (test-lowered) cap. `leave` is kept for the callers' loops; no token
+ * is left free (a free token would let the flush move fillers mid-check). */
+#define PUBLICATION_FIFO_CAP 4u
+/* JOIN-BOUND-RESERVE-STALL: a held reservation is honoured from the ring's
+ * spare entries on the batch's next attempt, so "the FIFO is full" now
+ * includes them. With the inbox and the (test-lowered) ring already full, an
+ * earlier batch of `filler` -- refused once, then admitted into the spare
+ * room, the production path -- occupies all of it; the batch under test is
+ * then refused on EVERY attempt until the client drains. */
+static void publication_spare_full(const struct client_rpc* filler, uint64_t generation) {
+	struct client_rpc spare[CLIN_RPC_LOCAL_BATCH_MAX];
+	for(unsigned i = 0; i < CLIN_RPC_LOCAL_BATCH_MAX; i++) spare[i] = *filler;
+	bool first = clin_rpc_send_local_batch(spare, CLIN_RPC_LOCAL_BATCH_MAX, generation);
+	bool second = clin_rpc_send_local_batch(spare, CLIN_RPC_LOCAL_BATCH_MAX, generation);
+	assert(!first && second && clin_rpc_batch_reserved() == 0);
+	(void)first; (void)second;
+}
+static unsigned publication_pressure(struct server_local* s, unsigned leave) {
+	(void)leave;
+	publication_relieve();
+	clin_test_set_pending_capacity(PUBLICATION_FIFO_CAP);
 	struct client_rpc filler = {.type = CRPC_LOCAL_GUEST,
 		.payload.local_guest = {.owner = 1, .generation = s->guest_generation,
 			.ticket = s->guest_ticket + 1, .result = LOCAL_GUEST_ATTACHED}};
 	unsigned capacity = 0;
 	while(clin_try_rpc_send_local(&filler, 1, s->guest_generation)) capacity++;
-	assert(capacity == 16 && leave <= capacity);
-	clin_drain_discard();
-	for(unsigned i = leave; i < capacity; i++)
-		assert(clin_try_rpc_send_local(&filler, 1, s->guest_generation));
-	publication_watch(leave);
+	assert(capacity == 16);
+	for(unsigned i = 0; i < PUBLICATION_FIFO_CAP; i++)
+		assert(clin_rpc_send_local(&filler, 1, s->guest_generation)); /* deferred */
+	publication_spare_full(&filler, s->guest_generation);
+	publication_watch(0);
 	return capacity;
 }
 static void publication_snapshot_order(unsigned count) {
@@ -7748,10 +7975,10 @@ static void test_guest_publication_retry(void) {
 			publication_pressure(&s, free_tokens);
 			assert(!server_local_guest_publish(&s, source));
 			assert(!publication_n && !publication_columns && !publication_settles);
-			assert(clin_rpc_headroom(free_tokens) && !clin_rpc_headroom(free_tokens + 1));
+			assert(clin_rpc_batch_reserved() == count); /* JOIN-BOUND: room held */
 		}
 		/* Invalid later view/cursor must not leak the earlier base messages. */
-		clin_drain_discard(); publication_watch(16);
+		publication_relieve(); clin_rpc_batch_release(); publication_watch(16);
 		if(views) active.capacity++;
 		else p->inventory.picked_item.id = UINT16_MAX;
 		assert(!server_local_guest_publish(&s, source) && !publication_n);
@@ -7779,7 +8006,7 @@ static void test_guest_publication_retry(void) {
 		assert(s.guest_accept_publish.pending && !s.guest_snapshot_sent && !publication_n);
 		server_local_guest_join_capacity_tick(&s);
 		assert(s.guest_accept_publish.pending && !publication_n);
-		clin_drain_discard(); publication_watch(16);
+		publication_relieve(); publication_watch(16);
 		/* Production retries intentionally follow pause/loading early returns;
 		 * the mailbox owns the first attempt, then retries wait for an active
 		 * update without repeating committed effects (Opus P02 ruling). */
@@ -7794,7 +8021,7 @@ static void test_guest_publication_retry(void) {
 	p->inventory.hotbar_slot = INVENTORY_SIZE_HOTBAR;
 	publication_pressure(&s, 0); publication_accept(&s, source);
 	assert(s.guest_accept_publish.pending && s.guest_accept_publish.result == LOCAL_GUEST_REJECTED);
-	clin_drain_discard(); publication_watch(16);
+	publication_relieve(); publication_watch(16);
 	server_local_guest_join_capacity_tick(&s);
 	assert(publication_n == 1 && publication_calls[0].payload.local_guest.result == LOCAL_GUEST_REJECTED);
 	assert(!s.guest_snapshot_sent && !s.guest_accept_publish.pending);
@@ -7807,7 +8034,7 @@ static void test_guest_publication_retry(void) {
 		if(stale == 0) s.guest_generation++;
 		if(stale == 1) s.worlds[0].generation++;
 		if(stale == 2) s.transfer[1].open = true;
-		clin_drain_discard(); publication_watch(16);
+		publication_relieve(); publication_watch(16);
 		server_local_guest_join_capacity_tick(&s);
 		assert(!s.guest_accept_publish.pending && !publication_n);
 		s.guest_generation = source.generation; s.worlds[0].generation = generation;
@@ -7838,10 +8065,15 @@ static void test_guest_publication_retry(void) {
 			s.transfer[1].actor_slot = ACTOR_SLOT_GUEST;
 			s.transfer[1].actor_generation = source.generation;
 		}
-		clin_drain_discard(); publication_watch(16);
 		if(scenario == 6) {
-			publication_unwatch();
+			/* JOIN-BOUND r2: Leave while the refused respawn batch still
+			 * holds its 9-slot reservation -- the Leave drops it. */
+			publication_drain_keep_reservation();
+			assert(clin_rpc_batch_reserved() == 6); /* health + 3 snapshot + correction + READY */
 			assert(server_local_guest_leave(&s, source));
+			assert(clin_rpc_batch_reserved() == 0);
+			publication_relieve(); publication_watch(16);
+			publication_unwatch();
 			assert(!s.guest_respawn_publish.pending && !s.guest_accept_publish.pending);
 			assert(server_local_guest_create(&s, &source));
 			s.guest_ticket = 902;
@@ -7849,6 +8081,7 @@ static void test_guest_publication_retry(void) {
 			assert(!publication_n && !s.guest_respawn_publish.pending);
 			break;
 		}
+		publication_relieve(); publication_watch(16);
 		server_local_guest_respawn_poll(&s);
 		assert(!s.guest_respawn_publish.pending && p->ticks_existed == 19);
 		if(scenario < 2) {
@@ -7879,19 +8112,22 @@ static void test_guest_publication_retry(void) {
 	publication_unwatch();
 	/* Leave/replacement also clears a pending ACCEPT before the next update. */
 	publication_pressure(&s, 0); publication_accept(&s, source);
-	assert(s.guest_accept_publish.pending);
-	clin_drain_discard(); publication_unwatch();
+	assert(s.guest_accept_publish.pending && clin_rpc_batch_reserved() == 4);
+	publication_drain_keep_reservation();
+	assert(clin_rpc_batch_reserved() == 4);
 	server_local_guest_control(&s, (struct server_rpc_source){0},
 		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
 			.ticket=s.guest_ticket,.action=LOCAL_GUEST_CANCEL}});
 	assert(!s.guest_actor && !s.guest_accept_publish.pending);
+	assert(clin_rpc_batch_reserved() == 0); /* JOIN-BOUND r2: Cancel dropped it */
+	publication_relieve();
 	clin_drain_discard();
 	assert(client_session_unbind_local(&gstate.players[1], gstate.players[1].local_generation));
 	server_world_discard(&s.worlds[0]);
 	inventory_destroy(&s.player.inventory, &s.player);
 	dict_entity_clear(s.entities); level_archive_destroy(&s.level);
 	string_clear(s.level_name); test_fixture_dir_cleanup(path);
-	puts("PASS P01 publication: full/near-full atomic refusal; ACCEPT/respawn retries and ordering; stale lifetime/world/epoch/transfer/leave cancellation; exclusive producer callbacks; host isolation");
+	puts("PASS P01 publication: full-FIFO atomic refusal with held room (JOIN-BOUND); ACCEPT/respawn retries and ordering; stale lifetime/world/epoch/transfer/leave cancellation; exclusive producer callbacks; host isolation");
 }
 
 /* R2 body witnesses: F4R2Witness.java on the retained JVM; EntityLiving's
@@ -8260,12 +8496,1879 @@ static void test_r2_native_rng(void) {
 	puts("PASS F4.R2 native leave/re-admission: failed save preserves lifetime; new Join resets it; duplicate Join preserves it; native GAMEPLAY reuses retired ID with new generation");
 }
 
+/* SPLITSAVE goldens, hand-derived from the local Beta decompile:
+ * EntityPlayer.java:326-337 saves no fish link; ContainerChest.java:8,16
+ * and Slot.java:26,34 use the cart's IInventory directly. Thus two viewers
+ * share one cargo set. EntityMinecart.java:136-163 drains that set on death;
+ * Container.java:154-160 drops only each viewer's cursor on close. */
+static unsigned splitsave_diamonds(const struct server_local* s) {
+	unsigned count = 0;
+	dict_entity_it_t it;
+	for(dict_entity_it(it, s->entities); !dict_entity_end_p(it); dict_entity_next(it)) {
+		const struct entity* e = dict_entity_ref(it)->value;
+		if(e && e->type == ENTITY_ITEM && e->data.item.item.id == ITEM_DIAMOND)
+			count += e->data.item.item.count;
+	}
+	return count;
+}
+
+static void test_splitsave(unsigned scenario) {
+	char path[256];
+	test_fixture_dir("test_splitsave", path, sizeof(path));
+	assert(MAKE_DIR(path) == 0);
+	static struct server_local s;
+	server_local_init(&s, false, false, false, false, false, false, false);
+	string_set_str(s.level_name, path);
+	assert(level_archive_create_new(&s.level, s.level_name, 12345, (vec3){4,72,4}));
+	server_world_create(&s.worlds[0], s.level_name, WORLD_DIM_OVERWORLD, 12345, true);
+	s.worlds[0].local = s.worlds[0].session = &s;
+	struct server_chunk* chunk = NULL;
+	assert(server_world_load_chunk(&s.worlds[0], 0, 0, &chunk));
+	s.player.active_inventory = &s.player.inventory;
+	s.player.inventory.reply = ignore_reply;
+	s.player.has_pos = s.player.finished_loading = true;
+	s.player.x = s.player.z = 4; s.player.y = 72;
+	s.player.health = MAX_PLAYER_HEALTH;
+	struct server_rpc_source source;
+	assert(server_local_guest_create(&s, &source));
+	struct server_player* guest = s.guest_actor;
+	guest->has_pos = guest->finished_loading = true;
+	guest->inventory.reply = ignore_reply;
+	if(scenario >= 4) {
+		/* R2: Beta ContainerChest slots refer to InventoryPlayer directly;
+		 * EntityMinecart.canInteractWith rejects isDead or distanceSq > 64. */
+		struct entity* cart = server_local_spawn_minecart_type((vec3){4,72,4}, &s, 1);
+		assert(cart);
+		/* Add in double: float(72 + 1.62f) shifts feet by 2.74e-6, so an
+		 * otherwise exact eight-block boundary would really exceed 64. */
+		guest->x = guest->z = 4; guest->y = 72.0 + PLAYER_EYE_HEIGHT;
+		s.player.y = 72.0 + PLAYER_EYE_HEIGHT;
+		struct server_player* actor = (scenario == 4 || scenario == 12 || scenario == 13)
+			? &s.player : guest;
+		actor->inventory.items[INVENTORY_SLOT_MAIN] =
+			(struct item_data){.id=ITEM_DIAMOND,.count=12};
+		assert(server_local_open_entity_inventory_for(&s, actor,
+			&inventory_logic_minecart_chest, CHEST_SIZE, cart->id,
+			WINDOWC_MINECART_CHEST, WINDOW_TYPE_CHEST));
+		struct inventory* view = actor->active_inventory;
+		view->reply = ignore_reply;
+		set_inv_slot_t changes; set_inv_slot_init(changes);
+		if(scenario == 4 || scenario == 13) {
+			if(scenario == 13) {
+				actor->inventory.items[INVENTORY_SLOT_MAIN] = (struct item_data){0};
+				view->items[CHEST_SLOT_MAIN] = (struct item_data){0};
+				cart->data.minecart.inventory[0] = view->items[0] =
+					(struct item_data){.id=ITEM_DIAMOND,.count=12};
+			}
+			(void)inventory_quick_move(view, actor, scenario == 4 ? CHEST_SLOT_MAIN : 0, changes);
+			assert(scenario == 4 ? cart->data.minecart.inventory[0].count == 12
+				: !cart->data.minecart.inventory[0].id);
+			assert(server_local_test_save_player_state(&s));
+			/* Persist cart owner to its real region, then reload both owners
+			 * without calling either window-close hook (power-cut witness). */
+			server_world_light_drain(&s.worlds[0]);
+			clin_drain_discard();
+			assert(server_world_save_chunk(&s.worlds[0], true, 0, 0));
+			clin_drain_discard();
+			assert(server_world_load_chunk(&s.worlds[0], 0, 0, &chunk));
+			struct level_archive disk;
+			assert(level_archive_create(&disk, s.level_name));
+			struct inventory reloaded;
+			assert(inventory_create(&reloaded, &inventory_logic_player, &s,
+				actor, INVENTORY_SIZE, 0, 0, 0));
+			assert(level_archive_read_inventory(&disk, &reloaded));
+			unsigned total = 0;
+			dict_entity_it_t carts;
+			for(dict_entity_it(carts, s.entities); !dict_entity_end_p(carts); dict_entity_next(carts)) {
+				struct entity* restored = dict_entity_ref(carts)->value;
+				if(restored->type == ENTITY_MINECART)
+					for(size_t k = 0; k < CHEST_SIZE_STORAGE; k++)
+						if(restored->data.minecart.inventory[k].id == ITEM_DIAMOND)
+							total += restored->data.minecart.inventory[k].count;
+			}
+			for(size_t k = INVENTORY_SLOT_MAIN; k < INVENTORY_SIZE; k++)
+				if(reloaded.items[k].id == ITEM_DIAMOND) total += reloaded.items[k].count;
+			fprintf(stderr, "R2 host save without close: diamonds=%u expected=12\n", total);
+			assert(total == 12);
+			inventory_destroy(&reloaded, actor); level_archive_destroy(&disk);
+			puts("PASS R2 host Quick Move/save/reload without close: exactly 12 diamonds");
+		} else if(scenario == 10) {
+			/* Two distinct cursors cannot fit one cursor even with full bags.
+			 * Checked Beta close must preserve both through ordinary drops. */
+			for(size_t k = CHEST_SLOT_MAIN; k < CHEST_SIZE; k++)
+				view->items[k] = (struct item_data){.id=ITEM_DIAMOND,.count=64};
+			actor->inventory.picked_item = (struct item_data){.id=BLOCK_STONE,.count=3};
+			view->picked_item = (struct item_data){.id=ITEM_COAL,.count=6};
+			assert(server_local_guest_checkpoint(&s));
+			assert(server_local_test_save_player_state(&s));
+			assert(actor->active_inventory == &actor->inventory);
+			unsigned stone = 0, coal = 0;
+			dict_entity_it_t drops;
+			for(dict_entity_it(drops, s.entities); !dict_entity_end_p(drops); dict_entity_next(drops)) {
+				struct entity* e = dict_entity_ref(drops)->value;
+				if(e->type != ENTITY_ITEM) continue;
+				if(e->data.item.item.id == BLOCK_STONE) stone += e->data.item.item.count;
+				if(e->data.item.item.id == ITEM_COAL) coal += e->data.item.item.count;
+			}
+			assert(stone == 3 && coal == 6);
+			server_world_light_drain(&s.worlds[0]);
+			clin_drain_discard();
+			assert(server_world_save_chunk(&s.worlds[0], true, 0, 0));
+			clin_drain_discard();
+			assert(server_world_load_chunk(&s.worlds[0], 0, 0, &chunk));
+			stone = coal = 0;
+			for(dict_entity_it(drops, s.entities); !dict_entity_end_p(drops); dict_entity_next(drops)) {
+				struct entity* e = dict_entity_ref(drops)->value;
+				if(e->type != ENTITY_ITEM) continue;
+				if(e->data.item.item.id == BLOCK_STONE) stone += e->data.item.item.count;
+				if(e->data.item.item.id == ITEM_COAL) coal += e->data.item.item.count;
+			}
+			assert(stone == 3 && coal == 6);
+			crash_guest(&s);
+			assert(server_local_guest_create(&s, &source));
+			guest = s.guest_actor;
+			assert(!guest->inventory.picked_item.id);
+			for(size_t k = INVENTORY_SLOT_MAIN; k < INVENTORY_SIZE; k++)
+				assert(guest->inventory.items[k].id == ITEM_DIAMOND
+					&& guest->inventory.items[k].count == 64);
+			puts("PASS R2 incompatible cursors/full inventory: checked close, both drops exactly once");
+			view = NULL;
+		} else if(scenario == 5 || scenario == 6) {
+			/* Isolate the original refusal: scenario 5 has NO cart cursor. */
+			actor->inventory.picked_item = (struct item_data){.id=ITEM_DIAMOND,.count=3};
+			if(scenario == 6) view->picked_item = (struct item_data){.id=ITEM_DIAMOND,.count=6};
+			assert(server_local_guest_checkpoint(&s));
+			assert(server_local_test_save_player_state(&s));
+			crash_guest(&s);
+			assert(server_local_guest_create(&s, &source));
+			guest = s.guest_actor;
+			assert(guest->active_inventory == &guest->inventory);
+			assert(guest->inventory.picked_item.id == ITEM_DIAMOND);
+			assert(guest->inventory.picked_item.count == (scenario == 5 ? 3 : 9));
+			assert(guest->inventory.items[INVENTORY_SLOT_MAIN].count == 12);
+			puts("PASS R2 nonempty base cursor/cart checkpoint: detached reload preserves both cursors");
+			view = NULL;
+		} else {
+			cart->data.minecart.inventory[0] = (struct item_data){.id=ITEM_DIAMOND,.count=7};
+			view->items[0] = cart->data.minecart.inventory[0];
+			if(scenario == 7) {
+				struct chunk_entities owners = {0};
+				assert(server_local_gather_chunk_entities(&s, 0, 0, &owners));
+				assert(server_local_try_release_chunk_entities(&s, &owners));
+				chunk_entities_free(&owners);
+				assert(view->invalidated);
+			} else if(scenario == 14) {
+				uint32_t id = cart->id;
+				cart->delay_destroy = 0;
+				(void)server_local_test_tick_entities(&s);
+				assert(!dict_entity_get(s.entities, id) && view->invalidated);
+			} else if(scenario == 11) {
+				/* Same free/reset boundary used by secondary world eviction. */
+				uint32_t id = cart->id;
+				free(cart); dict_entity_erase(s.entities, id);
+				server_local_entity_sections_reset_slot(&s, 0);
+				assert(view->invalidated);
+			} else if(scenario == 12) {
+				cart->pos[0] = 12.01f;
+				/* No click at all: the server tick must close a rolling cart. */
+				run_hazard_update(&s, false);
+				assert(actor->active_inventory == &actor->inventory);
+				assert(cart->data.minecart.inventory[0].count == 7);
+				puts("PASS R2 rolling cart beyond eight blocks closes without a click");
+				view = NULL;
+			} else if(scenario == 8) {
+				/* Inclusive 8-block boundary; movement past it rejects clicks. */
+				cart->pos[0] = 12;
+				assert(view->logic->pre_action(view, actor, 0, false, changes));
+				cart->pos[0] = 12.01f;
+			} else {
+				/* Dead but not reaped yet: Quick Move must call cart's guard. */
+				cart->delay_destroy = 0;
+			}
+			if(view) {
+				struct item_data moved = inventory_quick_move(view, actor, 0, changes);
+				assert(!moved.id && view->invalidated);
+				assert(!inventory_action(view, actor, 0, false, changes));
+				assert(!view->picked_item.id);
+				assert(view->items[CHEST_SLOT_MAIN].count == 12);
+				puts("PASS R2 removed/dead/distant cart rejects ordinary and Quick Move actions");
+			}
+		}
+		if(view) assert(server_local_close_active_inventory_for(&s, actor));
+		set_inv_slot_clear(changes);
+	} else if(scenario == 0) {
+		/* Live EntityFish and angler link, not a nonzero id sentinel. */
+		guest->inventory.items[INVENTORY_SLOT_HOTBAR] =
+			(struct item_data){.id=ITEM_FISHING_ROD,.count=1};
+		uint32_t id = server_local_gen_id(&s);
+		struct entity** hook = dict_entity_safe_get(s.entities, id);
+		*hook = malloc(sizeof(**hook)); assert(*hook);
+		entity_fish(id, *hook, true, &s.worlds[0]);
+		(*hook)->data.fish.angler_actor = server_local_actor_ident(&s, guest);
+		guest->fish_entity_id = id;
+		struct entity before = **hook;
+		assert(server_local_guest_checkpoint(&s));
+		/* Same level-state writer as autosave, followed by a durable barrier. */
+		assert(server_local_test_save_player_state(&s));
+		assert(guest->fish_entity_id == id && !memcmp(*hook, &before, sizeof(before)));
+		crash_guest(&s);
+		assert(server_local_guest_create(&s, &source));
+		guest = s.guest_actor;
+		assert(!guest->fish_entity_id && dict_entity_get(s.entities, id));
+		assert(guest->inventory.items[INVENTORY_SLOT_HOTBAR].id == ITEM_FISHING_ROD);
+		puts("PASS SPLITSAVE live bobber: checkpoint + autosave writer; detached reload; live hook untouched");
+	} else {
+		struct entity* cart = server_local_spawn_minecart_type(
+			(vec3){4,70,4}, &s, 1);
+		assert(cart);
+		cart->data.minecart.inventory[0] = (struct item_data){.id=ITEM_DIAMOND,.count=12};
+		if(scenario == 1)
+			guest->inventory.picked_item = (struct item_data){.id=BLOCK_STONE,.count=3};
+		assert(server_local_open_entity_inventory_for(&s, guest,
+			&inventory_logic_minecart_chest, CHEST_SIZE, cart->id,
+			WINDOWC_MINECART_CHEST, WINDOW_TYPE_CHEST));
+		struct inventory* view = guest->active_inventory;
+		view->reply = ignore_reply;
+		set_inv_slot_t changes; set_inv_slot_init(changes);
+		if(scenario == 1) {
+			assert(!guest->inventory.picked_item.id && view->picked_item.id == BLOCK_STONE);
+			assert(inventory_action(view, guest, 1, false, changes));
+			assert(!view->picked_item.id && cart->data.minecart.inventory[1].count == 3);
+			/* Take half: 6 in cargo, 6 on cursor. Player main/crafting also
+			 * survive without persisting any cart runtime identity. */
+			assert(inventory_action(view, guest, 0, true, changes));
+			view->items[CHEST_SLOT_MAIN] = (struct item_data){.id=BLOCK_DIRT,.count=19};
+			guest->inventory.items[INVENTORY_SLOT_CRAFTING] =
+				(struct item_data){.id=BLOCK_LOG,.count=2};
+			assert(server_local_guest_checkpoint(&s));
+			assert(server_local_test_save_player_state(&s));
+			assert(guest->active_inventory == view && view->picked_item.count == 6);
+			assert(cart->data.minecart.inventory[0].count == 6);
+			/* Independently persist/reload cart owner NBT, as the world save does. */
+			struct chunk_entities owners = {0}; void* arena = NULL;
+			assert(server_local_gather_chunk_entities(&s, 0, 0, &owners));
+			struct nbt_list* built = chunk_entities_build(&owners, &arena);
+			assert(built && arena);
+			nbt_node saved = {.type=TAG_LIST,.payload.tag_list=built};
+			struct chunk_entities parsed = {0};
+			assert(chunk_entities_parse(&saved, 0, 0, &parsed) && parsed.count == 1);
+			chunk_entities_free(&owners);
+			uint32_t id = cart->id;
+			crash_guest(&s);
+			free(cart); dict_entity_erase(s.entities, id);
+			assert(server_local_restore_chunk_entities(&s, &parsed));
+			chunk_entities_free(&parsed); chunk_entities_build_free(arena);
+			assert(server_local_guest_create(&s, &source));
+			guest = s.guest_actor;
+			assert(guest->active_inventory == &guest->inventory);
+			assert(guest->inventory.picked_item.id == ITEM_DIAMOND
+				&& guest->inventory.picked_item.count == 6);
+			assert(guest->inventory.items[INVENTORY_SLOT_MAIN].count == 19);
+			assert(guest->inventory.items[INVENTORY_SLOT_CRAFTING].count == 2);
+			struct entity* restored = NULL;
+			dict_entity_it_t it;
+			for(dict_entity_it(it, s.entities); !dict_entity_end_p(it); dict_entity_next(it))
+				if(dict_entity_ref(it)->value->type == ENTITY_MINECART)
+					restored = dict_entity_ref(it)->value;
+			assert(restored && restored->data.minecart.inventory[0].count == 6);
+			assert(restored->data.minecart.inventory[1].id == BLOCK_STONE
+				&& restored->data.minecart.inventory[1].count == 3);
+			puts("PASS SPLITSAVE open cart checkpoint/reload: 6 cargo + 6 cursor, main/crafting intact, no entity window");
+		} else {
+			assert(server_local_open_entity_inventory_for(&s, &s.player,
+				&inventory_logic_minecart_chest, CHEST_SIZE, cart->id,
+				WINDOWC_MINECART_CHEST, WINDOW_TYPE_CHEST));
+			struct inventory* host = s.player.active_inventory;
+			host->reply = ignore_reply;
+			if(scenario == 2) {
+				/* No clicks: twelve cargo, plus two independent cursors. */
+				view->picked_item = (struct item_data){.id=ITEM_DIAMOND,.count=2};
+				host->picked_item = (struct item_data){.id=ITEM_DIAMOND,.count=3};
+			} else {
+				assert(inventory_action(view, guest, 0, true, changes));
+				assert(cart->data.minecart.inventory[0].count == 6);
+				assert(host->items[0].count == 6);
+				set_inv_slot_reset(changes);
+				/* Quick Move also writes through and updates the other viewer. */
+				(void)inventory_quick_move(host, &s.player, 0, changes);
+				assert(!cart->data.minecart.inventory[0].id && !view->items[0].id);
+			}
+			uint32_t id = cart->id;
+			/* Common explosion/lightning/attack destruction primitive. */
+			server_local_minecart_break_drops(&s, cart);
+			free(cart); dict_entity_erase(s.entities, id);
+			if(scenario == 3) {
+				/* A queued click after destruction cannot take a stale copy. */
+				assert(!inventory_action(view, guest, 0, false, changes));
+				(void)inventory_quick_move(host, &s.player, 0, changes);
+			}
+			assert(server_local_close_active_inventory_for(&s, guest));
+			assert(server_local_close_active_inventory_for(&s, &s.player));
+			unsigned expected = scenario == 2 ? 17 : 6;
+			fprintf(stderr, "SPLITSAVE destroyed cart: diamonds=%u expected=%u\n",
+				splitsave_diamonds(&s), expected);
+			assert(splitsave_diamonds(&s) == expected);
+			if(scenario == 3)
+				assert(s.player.inventory.items[INVENTORY_SLOT_HOTBAR+8].count == 6);
+			puts("PASS SPLITSAVE destroy open cart: one cargo set, shared viewers, cursor-only close");
+		}
+		set_inv_slot_clear(changes);
+	}
+	/* Discard fixture state; this cleanup must not checkpoint over the witness. */
+	guest = s.guest_actor;
+	guest->inventory.reply = ignore_reply;
+	guest->inventory.picked_item = (struct item_data){0};
+	assert(server_local_guest_leave(&s, source));
+	dict_entity_it_t it;
+	for(dict_entity_it(it, s.entities); !dict_entity_end_p(it); dict_entity_next(it))
+		free(dict_entity_ref(it)->value);
+	dict_entity_reset(s.entities);
+	server_world_discard(&s.worlds[0]);
+	inventory_destroy(&s.player.inventory, &s.player);
+	dict_entity_clear(s.entities); level_archive_destroy(&s.level);
+	string_clear(s.level_name); test_fixture_dir_cleanup(path);
+}
+
+
+/* ===== JOIN-BOUND (contract merge/JOIN-BOUND-CONTRACT.md, 2026-11-25) ======
+ * A Join that has no admitted body yet ends in admission or in a truthful,
+ * retryable failure within 600 server updates of the first accepted request,
+ * and the guest snapshot can never be starved by other server output. The
+ * fixture is the P01 publication fixture (real token pool and pending FIFO). */
+#define JB_FILLER_TICKET_OFFSET 1u
+static uint32_t jb_filler_sent, jb_filler_seen;
+static bool jb_filler_order_ok = true;
+struct jb_seen {
+	unsigned installed, offer, denied, failed, ready, snapshot_before_installed;
+	unsigned window_items;
+	uint8_t failed_reason, denied_reason;
+};
+static void jb_fill(struct server_local* s, unsigned n) {
+	for(unsigned i = 0; i < n; i++) {
+		struct client_rpc filler = {.type = CRPC_LOCAL_GUEST,
+			.payload.local_guest = {.owner = 1, .generation = s->guest_generation,
+				.ticket = s->guest_ticket + JB_FILLER_TICKET_OFFSET,
+				.result = LOCAL_GUEST_ATTACHED, .entity_id = ++jb_filler_sent}};
+		/* the ordinary deferring send: into the FIFO when no token is free */
+		assert(clin_rpc_send_local(&filler, 1, s->guest_generation));
+	}
+}
+/* The client drains up to n envelopes (n = 0: everything), in order. */
+static unsigned jb_pop(struct server_local* s, unsigned n, struct jb_seen* seen) {
+	unsigned popped = 0;
+	struct client_rpc rpc;
+	while((!n || popped < n) && clin_test_inbox_pop(&rpc, NULL)) {
+		popped++;
+		if(rpc.type == CRPC_WINDOW_ITEMS) seen->window_items++;
+		if(rpc.type != CRPC_LOCAL_GUEST) continue;
+		if(rpc.payload.local_guest.ticket == s->guest_ticket + JB_FILLER_TICKET_OFFSET) {
+			jb_filler_order_ok &= rpc.payload.local_guest.entity_id == jb_filler_seen + 1;
+			jb_filler_seen = rpc.payload.local_guest.entity_id;
+			continue;
+		}
+		switch(rpc.payload.local_guest.result) {
+			case LOCAL_GUEST_INSTALLED:
+				seen->installed++;
+				seen->snapshot_before_installed = seen->window_items;
+				break;
+			case LOCAL_GUEST_OFFER: seen->offer++; break;
+			case LOCAL_GUEST_GAMEPLAY_DENIED:
+				seen->denied++;
+				seen->denied_reason = rpc.payload.local_guest.join_reason;
+				break;
+			case LOCAL_GUEST_JOIN_LOADING_FAILED:
+				seen->failed++;
+				seen->failed_reason = rpc.payload.local_guest.join_reason;
+				break;
+			case LOCAL_GUEST_GAMEPLAY_READY: seen->ready++; break;
+			default: break;
+		}
+	}
+	return popped;
+}
+/* Drain everything still owed, the pending FIFO included. */
+static void jb_drain_all(struct server_local* s, struct jb_seen* seen) {
+	for(unsigned guard = 0; guard < 4096; guard++) {
+		jb_pop(s, 0, seen);
+		if(clin_rpc_flush_pending()) { jb_pop(s, 0, seen); return; }
+	}
+	assert(!"jb_drain_all: the FIFO never emptied");
+}
+static void jb_control(struct server_local* s, struct server_rpc_source source,
+	enum local_guest_action action) {
+	struct server_rpc call = {.type = SRPC_LOCAL_GUEST,
+		.payload.local_guest = {.ticket = s->guest_ticket, .action = action,
+			.owner = 1, .generation = source.generation}};
+	assert(svin_rpc_send_from(source, &call));
+	server_local_test_process_messages(s);
+}
+static void jb_setup(struct server_local* s, char* path, size_t path_size,
+	struct server_rpc_source* source) {
+	assert(clin_init() && svin_init());
+	test_fixture_dir("test_join_bound", path, path_size);
+	assert(MAKE_DIR(path) == 0);
+	memset(s, 0, sizeof(*s));
+	server_local_init(s, false, false, false, false, false, false, false);
+	string_set_str(s->level_name, path);
+	assert(level_archive_create_new(&s->level, s->level_name, 12345, (vec3){4,72,4}));
+	server_world_create(&s->worlds[0], s->level_name, WORLD_DIM_OVERWORLD, 12345, true);
+	s->worlds[0].local = s->worlds[0].session = s;
+	s->player.active_inventory = &s->player.inventory;
+	s->player.has_pos = s->player.finished_loading = true;
+	s->player.x = 4; s->player.y = 72; s->player.z = 4;
+	s->player.health = MAX_PLAYER_HEALTH;
+	s->player.dimension = WORLD_DIM_OVERWORLD;
+	assert(server_local_set_split_enabled(s, true));
+	clin_drain_discard();
+	memset(&gstate.players[1], 0, sizeof(gstate.players[1]));
+	assert(server_local_guest_create(s, source));
+	s->guest_ticket = 911;
+	assert(client_session_bind_local(&gstate.players[1], source->generation));
+	gstate.players[1].local_ticket = s->guest_ticket;
+	gstate.players[1].local_phase = CLIENT_GUEST_INSTALLING;
+	jb_filler_sent = jb_filler_seen = 0;
+	jb_filler_order_ok = true;
+}
+static void jb_teardown(struct server_local* s, char* path) {
+	clin_drain_discard();
+	(void)clin_rpc_flush_pending();
+	clin_drain_discard();
+	if(s->guest_actor)
+		server_local_guest_control(s, (struct server_rpc_source){0},
+			&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+				.ticket=s->guest_ticket,.action=LOCAL_GUEST_CANCEL}});
+	clin_drain_discard();
+	(void)client_session_unbind_local(&gstate.players[1], gstate.players[1].local_generation);
+	memset(&gstate.players[1], 0, sizeof(gstate.players[1]));
+	server_world_discard(&s->worlds[0]);
+	inventory_destroy(&s->player.inventory, &s->player);
+	dict_entity_clear(s->entities); level_archive_destroy(&s->level);
+	string_clear(s->level_name); test_fixture_dir_cleanup(path);
+}
+
+/* RED 1 (cause A, r4_pks): the client inbox is full AND the server keeps
+ * producing every update, so the pending FIFO is never empty. The ACCEPT
+ * snapshot + INSTALLED must still reach the client, in order behind what was
+ * already queued, with not one filler dropped or reordered. */
+static void test_join_bound_starved_accept(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	jb_setup(&s, path, sizeof(path), &source);
+	static struct server_player host_before;
+	memcpy(&host_before, &s.player, sizeof(host_before));
+	jb_fill(&s, 16 + 20); /* 16 inbox tokens taken + 20 queued */
+	struct jb_seen seen = {0};
+	jb_control(&s, source, LOCAL_GUEST_ACCEPT);
+	unsigned installed_tick = 0;
+	for(unsigned tick = 1; tick <= 60 && !seen.installed; tick++) {
+		jb_pop(&s, 4, &seen);      /* the client drains a little */
+		jb_fill(&s, 4);            /* and the server produces as much again */
+		server_local_guest_join_capacity_tick(&s);
+		if(seen.installed) installed_tick = tick;
+	}
+	printf("  JOIN-BOUND starved ACCEPT: INSTALLED after %u updates "
+		"(fillers sent %u, seen %u, order %s)\n", installed_tick,
+		jb_filler_sent, jb_filler_seen, jb_filler_order_ok ? "kept" : "BROKEN");
+	assert(seen.installed == 1 && s.guest_snapshot_sent);
+	assert(seen.snapshot_before_installed >= 1); /* snapshot first, then INSTALLED */
+	jb_drain_all(&s, &seen);
+	assert(jb_filler_order_ok && jb_filler_seen == jb_filler_sent); /* none dropped */
+	assert(!memcmp(&s.player, &host_before, sizeof(host_before))); /* host untouched */
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND starved accept: snapshot admitted in FIFO order under a saturated queue, nothing dropped");
+}
+
+/* RED 2: the 600-update TOTAL bound from the first accepted request, across
+ * every phase, without reset on retries or on a changing refusal reason.
+ * 599 waits are not a failure; the 600th is, with the LAST reason. */
+static void test_join_bound_deadline(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	jb_setup(&s, path, sizeof(path), &source);
+	struct jb_seen seen = {0};
+	jb_control(&s, source, LOCAL_GUEST_ACCEPT);
+	jb_drain_all(&s, &seen);
+	assert(seen.installed == 1);
+	jb_control(&s, source, LOCAL_GUEST_CONFIRM);
+	jb_drain_all(&s, &seen);
+	/* updates 1..299: split-screen switched off under the join */
+	unsigned update = 0;
+	for(; update < 300; update++) {
+		s.split_enabled = false;
+		jb_control(&s, source, LOCAL_GUEST_GAMEPLAY);
+		server_local_guest_join_capacity_tick(&s);
+		jb_drain_all(&s, &seen);
+	}
+	assert(seen.denied && seen.denied_reason == LOCAL_GUEST_JOIN_REASON_SPLIT_OFF);
+	/* updates 300..598: the switch is back, the column never published */
+	s.split_enabled = true;
+	for(; update < 599; update++) {
+		jb_control(&s, source, LOCAL_GUEST_GAMEPLAY);
+		server_local_guest_join_capacity_tick(&s);
+		jb_drain_all(&s, &seen);
+	}
+	assert(seen.denied_reason == LOCAL_GUEST_JOIN_REASON_TERRAIN);
+	assert(!seen.failed && !s.guest_join_wait.failed && s.guest_actor && !s.guest_gameplay);
+	assert(s.guest_join_wait.wait_ticks == 599); /* never reset by the reason change */
+	server_local_guest_join_capacity_tick(&s); /* update 600 */
+	jb_drain_all(&s, &seen);
+	assert(seen.failed == 1 && seen.failed_reason == LOCAL_GUEST_JOIN_REASON_TERRAIN);
+	assert(s.guest_join_wait.failed && !s.guest_gameplay);
+	/* stale replies of the retired attempt cannot admit or revive it */
+	jb_control(&s, source, LOCAL_GUEST_GAMEPLAY);
+	jb_drain_all(&s, &seen);
+	assert(!s.guest_gameplay && seen.failed == 1 && !seen.ready);
+	for(unsigned k = 0; k < 50; k++) server_local_guest_join_capacity_tick(&s);
+	jb_drain_all(&s, &seen);
+	assert(seen.failed == 1); /* exactly one failure for this generation */
+	/* Retry: Leave, then a fresh Join -- one body, a fresh full budget */
+	assert(server_local_guest_leave(&s, source));
+	assert(!s.guest_actor);
+	clin_drain_discard();
+	struct server_rpc_source again;
+	assert(server_local_guest_create(&s, &again));
+	s.guest_ticket = 912;
+	assert(s.guest_actor && again.generation != source.generation);
+	assert(!s.guest_join_wait.failed);
+	server_local_guest_join_capacity_tick(&s);
+	assert(s.guest_join_wait.armed && s.guest_join_wait.wait_ticks == 1);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND deadline: 599 waits, failure on update 600 with the last reason, no reset on reason change, stale replies inert, retry = one body");
+}
+
+/* RED 3: a Join that never gets past ACCEPT (the client never answers) is
+ * bounded the same way, and a cancel during the wait retires it at once. */
+static void test_join_bound_unconfirmed(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	jb_setup(&s, path, sizeof(path), &source);
+	struct jb_seen seen = {0};
+	for(unsigned update = 0; update < 599; update++)
+		server_local_guest_join_capacity_tick(&s);
+	jb_drain_all(&s, &seen);
+	assert(!seen.failed && s.guest_actor);
+	server_local_guest_join_capacity_tick(&s);
+	jb_drain_all(&s, &seen);
+	assert(seen.failed == 1 && seen.failed_reason == LOCAL_GUEST_JOIN_REASON_UNKNOWN);
+	/* an ACCEPT that finally arrives for the retired attempt publishes nothing */
+	jb_control(&s, source, LOCAL_GUEST_ACCEPT);
+	server_local_guest_join_capacity_tick(&s);
+	jb_drain_all(&s, &seen);
+	assert(!seen.installed && !s.guest_snapshot_sent);
+	jb_teardown(&s, path);
+	/* cancel mid-wait */
+	jb_setup(&s, path, sizeof(path), &source);
+	for(unsigned update = 0; update < 100; update++)
+		server_local_guest_join_capacity_tick(&s);
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=s.guest_ticket,.action=LOCAL_GUEST_CANCEL}});
+	assert(!s.guest_actor && !s.guest_join_wait.armed && !s.guest_join_wait.failed);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND unconfirmed: a silent client fails at update 600 (reason unknown), late ACCEPT inert, cancel retires at once");
+}
+
+/* RED 4: the FIFO itself is full. The refused guest batch HOLDS its room
+ * across updates (reason "Server busy") and the retry is admitted while the
+ * server keeps producing. (JOIN-BOUND-RESERVE-STALL: the room is the ring's
+ * spare entries; ordinary output is no longer made to wait for it.) A
+ * drainer thread plays the client (the real one drains on MAIN while the
+ * server thread produces). */
+static struct server_local* jb_drain_server;
+static struct jb_seen jb_drain_seen;
+static unsigned jb_drain_stop;
+static void* jb_drainer(void* arg) {
+	(void)arg;
+	while(!__atomic_load_n(&jb_drain_stop, __ATOMIC_ACQUIRE))
+		if(!jb_pop(jb_drain_server, 1, &jb_drain_seen))
+			thread_msleep(1);
+	return NULL;
+}
+static void test_join_bound_ring_full(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	jb_setup(&s, path, sizeof(path), &source);
+	clin_test_set_pending_capacity(24);
+	jb_fill(&s, 16 + 24); /* inbox full, FIFO at its cap */
+	memset(&jb_drain_seen, 0, sizeof(jb_drain_seen));
+	jb_control(&s, source, LOCAL_GUEST_ACCEPT);
+	assert(!s.guest_snapshot_sent && s.guest_accept_publish.pending);
+	assert(s.guest_join_wait.reason == LOCAL_GUEST_JOIN_REASON_SERVER_BUSY);
+	assert(clin_rpc_batch_reserved() == 4); /* snapshot 3 + INSTALLED */
+	jb_drain_server = &s;
+	__atomic_store_n(&jb_drain_stop, 0u, __ATOMIC_RELEASE);
+	struct thread drainer;
+	assert(thread_create(&drainer, jb_drainer, NULL, 64));
+	unsigned admitted_at = 0;
+	for(unsigned tick = 1; tick <= 40; tick++) {
+		jb_fill(&s, 8); /* steady server output, every update */
+		server_local_guest_join_capacity_tick(&s);
+		if(!admitted_at && s.guest_snapshot_sent) admitted_at = tick;
+	}
+	while(!clin_rpc_flush_pending()) /* the producer flushes its own FIFO */
+		thread_msleep(1);
+	thread_msleep(50);
+	__atomic_store_n(&jb_drain_stop, 1u, __ATOMIC_RELEASE);
+	thread_join(&drainer);
+	jb_drain_all(&s, &jb_drain_seen);
+	printf("  JOIN-BOUND full FIFO: admitted on update %u, INSTALLED %u, fillers %u/%u, order %s\n",
+		admitted_at, jb_drain_seen.installed, jb_filler_seen, jb_filler_sent,
+		jb_filler_order_ok ? "kept" : "BROKEN");
+	assert(admitted_at && admitted_at <= 2 && jb_drain_seen.installed == 1);
+	assert(clin_rpc_batch_reserved() == 0);
+	assert(jb_filler_order_ok && jb_filler_seen == jb_filler_sent);
+	clin_test_set_pending_capacity(0);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND full FIFO: reservation held across updates, the retry is admitted while the server keeps producing, nothing dropped");
+}
+
+
+/* ===== JOIN-BOUND round 2 (Astra r1 + Fable REJECT) ======================= */
+/* The last LOCAL_GUEST status the client inbox holds for `ticket`, after a
+ * full drain (inbox + FIFO). Returns its result, or -1. */
+static int jb_last_status(uint64_t ticket, uint8_t* reason) {
+	int result = -1;
+	struct client_rpc rpc;
+	for(unsigned guard = 0; guard < 4096; guard++) {
+		while(clin_test_inbox_pop(&rpc, NULL))
+			if(rpc.type == CRPC_LOCAL_GUEST && rpc.payload.local_guest.ticket == ticket) {
+				result = rpc.payload.local_guest.result;
+				if(reason) *reason = rpc.payload.local_guest.join_reason;
+			}
+		if(clin_rpc_flush_pending()) break;
+	}
+	while(clin_test_inbox_pop(&rpc, NULL))
+		if(rpc.type == CRPC_LOCAL_GUEST && rpc.payload.local_guest.ticket == ticket) {
+			result = rpc.payload.local_guest.result;
+			if(reason) *reason = rpc.payload.local_guest.join_reason;
+		}
+	return result;
+}
+/* FIFO at a lowered cap, every inbox token taken: no guest batch fits. */
+static void jb_ring_full(struct server_local* s, unsigned cap) {
+	clin_test_set_pending_capacity(cap);
+	jb_fill(s, 16 + cap);
+}
+/* The client drains everything owed; the reservation and cap are KEPT. */
+static void jb_drain_keep(struct server_local* s) {
+	struct jb_seen seen = {0};
+	jb_drain_all(s, &seen);
+}
+static void jb_ring_relieve(struct server_local* s) {
+	struct jb_seen seen = {0};
+	jb_drain_all(s, &seen);
+	clin_test_set_pending_capacity(0);
+}
+
+/* R2 item 1: every release path drops a held batch reservation -- a Cancel
+ * under a refused ACCEPT, and a Leave with a failure notice still owed.
+ * Asserted BEFORE anything relieves the FIFO. */
+static void test_join_bound_r2_release(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	jb_setup(&s, path, sizeof(path), &source);
+	jb_ring_full(&s, 8);
+	jb_control(&s, source, LOCAL_GUEST_ACCEPT);
+	assert(s.guest_accept_publish.pending && clin_rpc_batch_reserved() == 4);
+	jb_drain_keep(&s); /* room for the Cancel's own replies, reservation kept */
+	assert(clin_rpc_batch_reserved() == 4);
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=s.guest_ticket,.action=LOCAL_GUEST_CANCEL}});
+	assert(!s.guest_actor);
+	assert(clin_rpc_batch_reserved() == 0); /* Cancel released it */
+	jb_ring_relieve(&s);
+	jb_teardown(&s, path);
+	/* the owed failure notice (1 slot) and a Leave */
+	jb_setup(&s, path, sizeof(path), &source);
+	for(unsigned u = 0; u < 599; u++) server_local_guest_join_capacity_tick(&s);
+	jb_ring_full(&s, 8);
+	server_local_guest_join_capacity_tick(&s); /* update 600: notice cannot be sent */
+	assert(s.guest_join_wait.failed && s.guest_join_wait.notice_owed);
+	assert(clin_rpc_batch_reserved() == 1);
+	jb_drain_keep(&s);
+	assert(clin_rpc_batch_reserved() == 1);
+	assert(server_local_guest_leave(&s, source));
+	assert(clin_rpc_batch_reserved() == 0); /* Leave released it */
+	jb_ring_relieve(&s);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND r2 release: Cancel under a refused ACCEPT and Leave with an owed notice drop the reservation");
+}
+
+/* JOIN-BOUND-RESERVE-STALL: the positive side of the saturation fixtures.
+ * With the ORDINARY FIFO full and nothing else (jb_ring_full: no earlier
+ * batch in the spare entries), the real ACCEPT batch is refused once and
+ * admitted on the very next update although the client drained NOTHING, and
+ * no server send waited for it. */
+static void test_join_bound_reserve_spare(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	jb_setup(&s, path, sizeof(path), &source);
+	jb_ring_full(&s, 8);
+	uint32_t exhausted0 = 0, exhausted = 0, sum_us, max_us, waits;
+	clin_rpc_pending_stats(NULL, NULL, NULL, &exhausted0);
+	clin_rpc_wait_take(&sum_us, &max_us, &waits);
+	jb_control(&s, source, LOCAL_GUEST_ACCEPT);
+	assert(!s.guest_snapshot_sent && s.guest_accept_publish.pending);
+	assert(s.guest_join_wait.reason == LOCAL_GUEST_JOIN_REASON_SERVER_BUSY);
+	assert(clin_rpc_batch_reserved() == 4); /* snapshot 3 + INSTALLED */
+	server_local_guest_join_capacity_tick(&s); /* the next update, no drain */
+	assert(s.guest_snapshot_sent && !s.guest_accept_publish.pending);
+	assert(clin_rpc_batch_reserved() == 0);
+	assert(s.guest_join_wait.reason == LOCAL_GUEST_JOIN_REASON_UNKNOWN);
+	clin_rpc_pending_stats(NULL, NULL, NULL, &exhausted);
+	clin_rpc_wait_take(&sum_us, &max_us, &waits);
+	(void)sum_us; (void)max_us;
+	assert(exhausted == exhausted0 && waits == 0); /* no server send waited */
+	struct jb_seen seen = {0};
+	jb_drain_all(&s, &seen);
+	assert(seen.installed == 1 && seen.window_items == 1);
+	clin_test_set_pending_capacity(0);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND reserve spare: ordinary FIFO full, ACCEPT batch refused once then admitted on the next update with nothing drained");
+}
+
+/* R2 item 7: CONFIRM after the failure is inert; a refused batch's "Server
+ * busy" is cleared once the batch is admitted, so a later expiry reports the
+ * truth; and the full-FIFO case without any drainer thread. */
+static void test_join_bound_r2_confirm_and_stale_reason(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	jb_setup(&s, path, sizeof(path), &source);
+	jb_ring_full(&s, 8);
+	jb_control(&s, source, LOCAL_GUEST_ACCEPT);
+	assert(!s.guest_snapshot_sent
+		&& s.guest_join_wait.reason == LOCAL_GUEST_JOIN_REASON_SERVER_BUSY);
+	/* deterministic, single thread: the client drains 12 envelopes, the
+	 * server produces nothing; the next update admits the held batch */
+	struct jb_seen seen = {0};
+	jb_pop(&s, 12, &seen);
+	server_local_guest_join_capacity_tick(&s);
+	assert(s.guest_snapshot_sent && !s.guest_accept_publish.pending);
+	assert(clin_rpc_batch_reserved() == 0);
+	assert(s.guest_join_wait.reason == LOCAL_GUEST_JOIN_REASON_UNKNOWN); /* not stale */
+	jb_ring_relieve(&s);
+	/* never CONFIRMed: expire, then a late CONFIRM is inert */
+	while(!s.guest_join_wait.failed) server_local_guest_join_capacity_tick(&s);
+	uint8_t reason = 0xFF;
+	assert(jb_last_status(s.guest_ticket, &reason) == LOCAL_GUEST_JOIN_LOADING_FAILED);
+	assert(reason == LOCAL_GUEST_JOIN_REASON_UNKNOWN);
+	jb_control(&s, source, LOCAL_GUEST_CONFIRM);
+	assert(!s.guest_confirmed);
+	assert(jb_last_status(s.guest_ticket, NULL) != LOCAL_GUEST_ATTACHED);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND r2: late CONFIRM inert, stale 'Server busy' cleared on admission, deterministic full-FIFO admission");
+}
+
+/* R2 item 5: the immediate refusals carry the contract reasons, through the
+ * real JOIN handler. */
+static void test_join_bound_r2_refusal_reasons(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	jb_setup(&s, path, sizeof(path), &source);
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=s.guest_ticket,.action=LOCAL_GUEST_CANCEL}});
+	clin_drain_discard();
+	uint8_t reason = 0xFF;
+	s.host_respawn_phase = HOST_RESPAWN_PHASE_PREPARED;
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=921,.action=LOCAL_GUEST_JOIN}});
+	assert(jb_last_status(921, &reason) == LOCAL_GUEST_REJECTED);
+	assert(reason == LOCAL_GUEST_JOIN_REASON_HOST_RESPAWN);
+	s.host_respawn_phase = HOST_RESPAWN_PHASE_IDLE;
+	s.transfer[0].open = true;
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=922,.action=LOCAL_GUEST_JOIN}});
+	assert(jb_last_status(922, &reason) == LOCAL_GUEST_REJECTED);
+	assert(reason == LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE);
+	s.transfer[0].open = false;
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND r2 refusals: Join during host respawn / transfer is REJECTED with its contract reason");
+}
+
+/* R2 items 3-5: a cross-dimension Join's capacity wait is part of the ONE
+ * 600-update budget (expiry at >= 600), a capacity reply after expiry or
+ * after Cancel creates nothing, the body inherits the time already spent,
+ * Retry works, and a capacity refusal names a contract reason. */
+static void jb_cap_setup(struct server_local* s, char* path, size_t size) {
+	test_fixture_dir("test_join_bound_cap", path, size);
+	assert(MAKE_DIR(path) == 0);
+	memset(s, 0, sizeof(*s));
+	server_local_init(s, false, false, false, false, false, false, false);
+	string_set_str(s->level_name, path);
+	assert(level_archive_create_new(&s->level, s->level_name, 12345, (vec3){4,72,4}));
+	server_world_create(&s->worlds[0], s->level_name, WORLD_DIM_OVERWORLD, 12345, true);
+	s->worlds[0].local = s->worlds[0].session = s;
+	s->player.active_inventory = &s->player.inventory;
+	s->player.has_pos = s->player.finished_loading = true;
+	s->player.x = 4; s->player.y = 72; s->player.z = 4;
+	s->player.health = MAX_PLAYER_HEALTH; s->player.dimension = WORLD_DIM_OVERWORLD;
+	struct server_rpc_source guest;
+	assert(server_local_guest_create(s, &guest));
+	assert(server_local_guest_checkpoint(s));
+	assert(server_local_guest_leave(s, guest));
+	nbt_find_by_path(s->level.data, ".Data.CaveWiiGuest.Dimension")->payload.tag_int = -1;
+	assert(level_archive_save(&s->level));
+	assert(svin_init());
+	assert(server_local_set_split_enabled(s, true));
+	assert(clin_world_payloads_set_enabled(true));
+	clin_capacity_reset();
+	join_cap_reply_n = join_cap_releases = 0;
+	clin_capacity_set_reply_sender(join_cap_capture);
+	clin_drain_discard();
+}
+static void jb_cap_teardown(struct server_local* s, char* path) {
+	clin_update_drain(); /* the client PROCESSES what is owed (RELEASEs included) */
+	if(s->guest_actor)
+		(void)server_local_guest_leave(s, (struct server_rpc_source){
+			.slot = 1, .generation = s->guest_generation});
+	server_transfer_on_world_vacated(s, 1); /* a committed Join slot owner */
+	for(unsigned k = 0; k < 4; k++) {
+		server_local_guest_join_capacity_tick(s); (void)server_transfer_step(s);
+		clin_update_drain();
+	}
+	/* nothing of any leg may keep client capacity (MEM1/MEM2/context) */
+	uint64_t held_mem1 = 0, held_mem2 = 0; unsigned held_contexts = 0;
+	clin_capacity_held(&held_mem1, &held_mem2, &held_contexts);
+	printf("  JOIN-BOUND capacity teardown: held contexts %u MEM1 %llu MEM2 %llu\n",
+		held_contexts, (unsigned long long)held_mem1, (unsigned long long)held_mem2);
+	assert(held_contexts == 0 && !held_mem1 && !held_mem2);
+	clin_capacity_set_reply_sender(NULL);
+	server_local_worlds_discard_secondary(s); server_world_discard(&s->worlds[0]);
+	clin_drain_discard(); assert(clin_world_payloads_set_enabled(false));
+	inventory_destroy(&s->player.inventory, &s->player);
+	dict_entity_clear(s->entities); level_archive_destroy(&s->level);
+	string_clear(s->level_name); test_fixture_dir_cleanup(path);
+}
+static void test_join_bound_r2_capacity(void) {
+	static struct server_local s;
+	char path[256];
+	/* (a) expiry at exactly 600 updates; a reply after it creates nothing */
+	jb_cap_setup(&s, path, sizeof(path));
+	join_cap_start(&s, 931);
+	for(unsigned u = 1; u < LOCAL_GUEST_JOIN_DEADLINE_TICKS; u++) {
+		server_local_guest_join_capacity_tick(&s);
+		assert(s.guest_join_cap.pending);
+	}
+	server_local_guest_join_capacity_tick(&s); /* update 600 */
+	assert(!s.guest_join_cap.pending);
+	uint8_t reason = 0xFF;
+	assert(jb_last_status(931, &reason) == LOCAL_GUEST_REJECTED);
+	assert(reason == LOCAL_GUEST_JOIN_REASON_UNKNOWN); /* "Join timed out" */
+	join_cap_deliver(&s, 0); /* the late OK */
+	assert(!s.guest_actor && !s.guest_owned);
+	jb_cap_teardown(&s, path);
+	/* (b) a reply at update 599 creates the body, which inherits the 599 */
+	jb_cap_setup(&s, path, sizeof(path));
+	join_cap_start(&s, 932);
+	for(unsigned u = 1; u < LOCAL_GUEST_JOIN_DEADLINE_TICKS; u++)
+		server_local_guest_join_capacity_tick(&s);
+	assert(s.guest_join_cap.pending);
+	join_cap_deliver(&s, 0);
+	assert(s.guest_actor && !s.guest_gameplay);
+	assert(s.guest_join_wait.armed
+		&& s.guest_join_wait.wait_ticks == LOCAL_GUEST_JOIN_DEADLINE_TICKS - 1);
+	server_local_guest_join_capacity_tick(&s); /* the 600th update of the Join */
+	assert(s.guest_join_wait.failed);
+	jb_cap_teardown(&s, path);
+	/* (c) Cancel retires the pending request: the late reply creates
+	 * nothing, and the Retry starts a fresh request */
+	jb_cap_setup(&s, path, sizeof(path));
+	join_cap_start(&s, 933);
+	uint32_t old_request = s.guest_join_cap.request_id;
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=933,.action=LOCAL_GUEST_CANCEL}});
+	assert(!s.guest_join_cap.pending);
+	assert(jb_last_status(933, NULL) == LOCAL_GUEST_LEFT);
+	join_cap_deliver(&s, 0); /* the late OK of the cancelled request */
+	assert(!s.guest_actor && !s.guest_owned);
+	for(unsigned k = 0; k < 4; k++) {
+		server_local_guest_join_capacity_tick(&s); (void)server_transfer_step(&s);
+		clin_update_drain();
+	}
+	join_cap_reply_n = 0;
+	join_cap_start(&s, 934); /* Retry */
+	assert(s.guest_join_cap.request_id != old_request);
+	join_cap_deliver(&s, 0);
+	assert(s.guest_actor && s.guest_ticket == 934);
+	jb_cap_teardown(&s, path);
+	/* (d) a capacity refusal is REJECTED with a contract reason, no HUD text */
+	jb_cap_setup(&s, path, sizeof(path));
+	join_cap_start(&s, 935);
+	join_cap_reply[0].result = CLIN_CAP_BUSY;
+	join_cap_deliver(&s, 0);
+	struct client_rpc rpc;
+	int result = -1; bool hud = false;
+	reason = 0xFF;
+	for(unsigned guard = 0; guard < 64; guard++) {
+		while(clin_test_inbox_pop(&rpc, NULL)) {
+			if(rpc.type == CRPC_HUD_MESSAGE) hud = true;
+			if(rpc.type == CRPC_LOCAL_GUEST && rpc.payload.local_guest.ticket == 935) {
+				result = rpc.payload.local_guest.result;
+				reason = rpc.payload.local_guest.join_reason;
+			}
+		}
+		if(clin_rpc_flush_pending()) break;
+	}
+	assert(result == LOCAL_GUEST_REJECTED && reason == LOCAL_GUEST_JOIN_REASON_SERVER_BUSY);
+	assert(!hud); /* no uncontracted "Player 2's world cannot open now" */
+	assert(!s.guest_actor);
+	/* fixture: the real client answered OK and holds the reservation; only
+	 * the delivered result was rewritten to BUSY, so return it here */
+	assert(clin_capacity_release(join_cap_reply[0].ticket));
+	jb_cap_teardown(&s, path);
+	puts("PASS JOIN-BOUND r2 capacity: one 600-update budget incl. the capacity wait (expiry at 600), late/cancelled replies create nothing, Retry works, refusal reason");
+}
+
+/* ===== JOIN-BOUND third try (Astra r2 blocker + Fable items) ============== */
+/* Every inbox token taken and the FIFO at its (lowered) cap with ordinary
+ * output, and the FIFO's spare entries taken by an earlier (harmless) batch
+ * (publication_spare_full): nothing more can be admitted until the client
+ * drains. No guest generation needed. */
+static void jb_fill_plain_full(unsigned cap) {
+	clin_drain_discard();
+	for(;;) { /* empty the FIFO first: the cap can only move while it is empty */
+		clin_drain_discard();
+		if(clin_rpc_flush_pending()) break;
+	}
+	clin_drain_discard();
+	clin_test_set_pending_capacity(cap);
+	struct client_rpc harmless = {.type = CRPC_PLAYER_SET_HEALTH};
+	while(clin_try_rpc_send(&harmless)) {}
+	for(unsigned i = 0; i < cap; i++) clin_rpc_send(&harmless); /* deferred, no wait */
+	publication_spare_full(&harmless, 1); /* and the spare room (see there) */
+}
+/* Drain everything; count LOCAL_GUEST statuses of `ticket` with `result`. */
+static unsigned jb_count_status(uint64_t ticket, int result) {
+	unsigned n = 0;
+	struct client_rpc rpc;
+	for(unsigned guard = 0; guard < 4096; guard++) {
+		while(clin_test_inbox_pop(&rpc, NULL))
+			n += rpc.type == CRPC_LOCAL_GUEST && rpc.payload.local_guest.ticket == ticket
+				&& rpc.payload.local_guest.result == result;
+		if(clin_rpc_flush_pending()) break;
+	}
+	while(clin_test_inbox_pop(&rpc, NULL))
+		n += rpc.type == CRPC_LOCAL_GUEST && rpc.payload.local_guest.ticket == ticket
+			&& rpc.payload.local_guest.result == result;
+	return n;
+}
+
+/* A: with the inbox AND the FIFO full and nobody draining, the capacity
+ * expiry's REJECTED and a Cancel's LEFT never park the server: every update
+ * returns at once (a waiting send would hit the exhaustion deadline, lowered
+ * here to 300 ms, and fault the publication), and each reply lands exactly
+ * once as soon as the client drains. */
+static void test_join_bound_r3_nonblocking_replies(void) {
+	static struct server_local s;
+	char path[256];
+	clin_test_set_rpc_exhaustion_timeout_ms(300);
+	/* (1) capacity expiry under full queues */
+	jb_cap_setup(&s, path, sizeof(path));
+	join_cap_start(&s, 941);
+	for(unsigned u = 1; u < LOCAL_GUEST_JOIN_DEADLINE_TICKS; u++)
+		server_local_guest_join_capacity_tick(&s);
+	jb_fill_plain_full(8);
+	ptime_t t0 = time_get();
+	unsigned updates = 0;
+	for(; updates < 50; updates++) /* the expiring update and 49 more */
+		server_local_guest_join_capacity_tick(&s);
+	int32_t ms = (int32_t)time_diff_ms(t0, time_get());
+	printf("  JOIN-BOUND r3: 50 updates under full queues took %d ms\n", (int)ms);
+	assert(!clin_rpc_publication_faulted()); /* nothing waited on a token */
+	assert(updates == 50 && ms < 250);
+	assert(!s.guest_join_cap.pending && clin_rpc_status_parked() == 1);
+	unsigned rejected = jb_count_status(941, LOCAL_GUEST_REJECTED); /* the client drains */
+	for(unsigned u = 0; u < 4; u++) server_local_guest_join_capacity_tick(&s);
+	rejected += jb_count_status(941, LOCAL_GUEST_REJECTED);
+	assert(rejected == 1); /* exactly once */
+	assert(clin_rpc_status_parked() == 0);
+	clin_test_set_pending_capacity(0);
+	join_cap_deliver(&s, 0); /* its late OK only returns the capacity */
+	jb_cap_teardown(&s, path);
+	/* (2) a Cancel under full queues */
+	struct server_rpc_source source;
+	jb_setup(&s, path, sizeof(path), &source);
+	clin_test_set_rpc_exhaustion_timeout_ms(300);
+	jb_fill_plain_full(8);
+	uint64_t ticket = s.guest_ticket;
+	t0 = time_get();
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=ticket,.action=LOCAL_GUEST_CANCEL}});
+	for(unsigned u = 0; u < 20; u++) server_local_guest_join_capacity_tick(&s);
+	ms = (int32_t)time_diff_ms(t0, time_get());
+	assert(!clin_rpc_publication_faulted() && ms < 250);
+	assert(!s.guest_actor && clin_rpc_status_parked() == 1);
+	unsigned left = 0;
+	for(unsigned u = 0; u < 4 && !left; u++) {
+		left += jb_count_status(ticket, LOCAL_GUEST_LEFT);
+		server_local_guest_join_capacity_tick(&s);
+	}
+	left += jb_count_status(ticket, LOCAL_GUEST_LEFT);
+	assert(left == 1 && clin_rpc_status_parked() == 0);
+	clin_test_set_pending_capacity(0);
+	clin_test_set_rpc_exhaustion_timeout_ms(0);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND r3 A: expiry REJECTED and Cancel LEFT never wait under full queues; each lands once when room frees");
+}
+
+/* B: transient guest_create refusals carry truthful reasons. */
+static void test_join_bound_r3_transient_reasons(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	jb_setup(&s, path, sizeof(path), &source);
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=s.guest_ticket,.action=LOCAL_GUEST_CANCEL}});
+	clin_drain_discard();
+	uint8_t reason = 0xFF;
+	s.input_ack_pending = 7; /* host input hand-off in flight */
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=951,.action=LOCAL_GUEST_JOIN}});
+	assert(jb_last_status(951, &reason) == LOCAL_GUEST_REJECTED);
+	assert(reason == LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE);
+	s.input_ack_pending = 0;
+	s.player.finished_loading = false; /* host not loaded */
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=952,.action=LOCAL_GUEST_JOIN}});
+	assert(jb_last_status(952, &reason) == LOCAL_GUEST_REJECTED);
+	assert(reason == LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE);
+	s.player.finished_loading = true;
+	s.guest_respawn_cap.timed_out_id = 0x77; /* respawn cleanup still owed */
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=953,.action=LOCAL_GUEST_JOIN}});
+	assert(jb_last_status(953, &reason) == LOCAL_GUEST_REJECTED);
+	assert(reason == LOCAL_GUEST_JOIN_REASON_HOST_RESPAWN);
+	s.guest_respawn_cap.timed_out_id = 0;
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND r3 B: transient refusals say 'Host is changing worlds' / 'Host is respawning'");
+}
+
+/* C: Cancel, Retry, Cancel. Re-pinned by the Fable escalation: the Retry
+ * WAITS for the cancelled request's answer instead of sending a second
+ * RESERVE (one live capacity request), and the late OK returns its capacity. */
+static void test_join_bound_r3_retired_ids(void) {
+	static struct server_local s;
+	char path[256];
+	jb_cap_setup(&s, path, sizeof(path));
+	join_cap_start(&s, 961);
+	const uint32_t first = s.guest_join_cap.request_id;
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=961,.action=LOCAL_GUEST_CANCEL}});
+	assert(!s.guest_join_cap.pending && s.guest_join_cap.flight_id == first);
+	clin_update_drain();
+	for(unsigned k = 0; k < 4; k++) {
+		server_local_guest_join_capacity_tick(&s); (void)server_transfer_step(&s);
+		clin_update_drain();
+	}
+	{
+		struct server_rpc join = {.type = SRPC_LOCAL_GUEST,
+			.payload.local_guest = {.ticket = 962, .action = LOCAL_GUEST_JOIN}};
+		assert(svin_rpc_send(&join));
+		server_local_test_process_messages(&s);
+		/* the Retry waits: no second RESERVE while the first is unanswered */
+		assert(s.guest_join_cap.pending && !s.guest_join_cap.request_id);
+		clin_update_drain();
+	}
+	server_local_guest_control(&s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=962,.action=LOCAL_GUEST_CANCEL}});
+	assert(!s.guest_join_cap.pending);
+	assert(join_cap_reply_n == 1 && s.guest_join_cap.flight_id == first);
+	join_cap_deliver(&s, 0); /* the cancelled request's late OK */
+	assert(!s.guest_actor && !s.guest_join_cap.flight_id);
+	jb_cap_teardown(&s, path); /* asserts no client capacity is left held */
+	puts("PASS JOIN-BOUND r3 C: Cancel, Retry, Cancel -- the Retry waits for the one live request; its late OK returns the capacity");
+}
+
+/* ===== JOIN-BOUND Fable escalation (Astra r3 blockers 1-4) ================
+ * 1 a saturated status path can never park the server or overflow;
+ * 2 a parked status keeps its place against ALL later output;
+ * 3 the client sees the TRUE latest reason of its ticket;
+ * 4 capacity ownership is exact: one live request, no eviction. */
+struct jb_rec { int type; uint64_t ticket; int result; uint8_t reason; int32_t mark; double x; };
+/* The client drains everything (inbox + FIFO + parked statuses) and records
+ * each envelope in arrival order. `s` (optional) runs the guest update between
+ * drains, as the server thread does. */
+static unsigned jb_record_all(struct server_local* s, struct jb_rec* out, unsigned cap) {
+	unsigned n = 0, idle = 0;
+	struct client_rpc rpc;
+	for(unsigned guard = 0; guard < 4096 && idle < 3; guard++) {
+		unsigned got = 0;
+		while(clin_test_inbox_pop(&rpc, NULL)) {
+			got++;
+			assert(n < cap);
+			out[n] = (struct jb_rec){.type = (int)rpc.type, .mark = -1};
+			if(rpc.type == CRPC_LOCAL_GUEST) {
+				out[n].ticket = rpc.payload.local_guest.ticket;
+				out[n].result = rpc.payload.local_guest.result;
+				out[n].reason = rpc.payload.local_guest.join_reason;
+				out[n].x = rpc.payload.local_guest.x;
+			} else if(rpc.type == CRPC_PLAYER_SET_HEALTH)
+				out[n].mark = rpc.payload.player_set_health.health;
+			else if(rpc.type == CRPC_SET_BLOCK)
+				out[n].mark = rpc.payload.set_block.x;
+			n++;
+		}
+		if(s) server_local_guest_join_capacity_tick(s);
+		const bool flushed = clin_rpc_flush_pending();
+		idle = (!got && flushed) ? idle + 1 : 0;
+	}
+	assert(idle == 3);
+	return n;
+}
+static void jb_primary(struct server_local* s, uint64_t ticket, enum local_guest_action action) {
+	server_local_guest_control(s, (struct server_rpc_source){0},
+		&(struct server_rpc){.type=SRPC_LOCAL_GUEST,.payload.local_guest={
+			.ticket=ticket,.action=action}});
+}
+
+/* Blocker 1: inbox and FIFO full, nobody draining, and 40 distinct Join
+ * tickets each owed a reply (the r3 queue held 32 and then WAITED on a token:
+ * with the exhaustion deadline at 300 ms that wait faults the publication).
+ * The server never waits; the newest ticket -- the only one the client can
+ * still hold -- gets its reply exactly once; nothing arrives twice or out of
+ * order. */
+static void test_join_bound_esc_saturated(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	jb_setup(&s, path, sizeof(path), &source);
+	const uint64_t session = s.guest_ticket;
+	clin_test_set_rpc_exhaustion_timeout_ms(300);
+	jb_fill_plain_full(8);
+	uint32_t retired0 = 0, retired = 0;
+	clin_rpc_status_stats(NULL, NULL, &retired0);
+	const ptime_t t0 = time_get();
+	/* the session's own ticket is owed a status first (a re-sent JOIN) ... */
+	jb_primary(&s, session, LOCAL_GUEST_JOIN);
+	assert(clin_rpc_status_parked() == 1);
+	for(unsigned k = 0; k < 40; k++) { /* ... then 40 other tickets */
+		jb_primary(&s, 2000 + k, LOCAL_GUEST_CANCEL); /* each is owed LEFT */
+		server_local_guest_join_capacity_tick(&s);
+		assert(clin_rpc_status_parked() <= CLIN_RPC_STATUS_LANE); /* the bound */
+	}
+	clin_rpc_status_stats(NULL, NULL, &retired);
+	/* 41 tickets, CLIN_RPC_STATUS_LANE places: the statuses of the tickets
+	 * the client had already replaced were retired -- never the session's,
+	 * never the newest */
+	assert(clin_rpc_status_parked() == CLIN_RPC_STATUS_LANE
+		&& retired - retired0 == 41u - CLIN_RPC_STATUS_LANE);
+	const int32_t ms = (int32_t)time_diff_ms(t0, time_get());
+	printf("  JOIN-BOUND esc 1: 40 owed tickets under full queues took %d ms\n", (int)ms);
+	assert(!clin_rpc_publication_faulted()); /* nothing waited on a token */
+	assert(ms < 250);
+	static struct jb_rec rec[512];
+	unsigned n = jb_record_all(&s, rec, 512), newest = 0, own = 0;
+	uint64_t last = 0;
+	for(unsigned i = 0; i < n; i++) {
+		if(rec[i].type == CRPC_LOCAL_GUEST && rec[i].ticket == session) {
+			assert(rec[i].result == LOCAL_GUEST_OFFER && !last); /* first, as posted */
+			own++;
+		}
+		if(rec[i].type != CRPC_LOCAL_GUEST || rec[i].ticket < 2000) continue;
+		assert(rec[i].result == LOCAL_GUEST_LEFT);
+		assert(rec[i].ticket > last); /* in order, never twice */
+		last = rec[i].ticket;
+		newest += rec[i].ticket == 2039;
+	}
+	assert(newest == 1 && last == 2039 && own == 1);
+	assert(clin_rpc_status_parked() == 0 && clin_rpc_status_faults() == 0);
+	clin_test_set_pending_capacity(0);
+	clin_test_set_rpc_exhaustion_timeout_ms(0);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND esc 1: 40 owed tickets under full queues never wait; the live ticket's reply lands once, in order");
+}
+
+/* Blocker 2: a status produced while the queues are full keeps its place:
+ * ordinary output produced AFTER it (plain sends, and a block update that
+ * would join an open pack) is delivered after it. */
+static void test_join_bound_esc_interleave(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	static struct jb_rec rec[512];
+	jb_setup(&s, path, sizeof(path), &source);
+	jb_primary(&s, s.guest_ticket, LOCAL_GUEST_CANCEL);
+	clin_test_set_rpc_exhaustion_timeout_ms(300);
+	jb_fill_plain_full(8);
+	jb_primary(&s, 3001, LOCAL_GUEST_CANCEL); /* status A: owed LEFT */
+	struct client_rpc rpc;
+	for(unsigned k = 0; k < 4; k++) assert(clin_test_inbox_pop(&rpc, NULL));
+	/* the server's next ordinary output, with no guest update in between */
+	clin_rpc_send(&(struct client_rpc){.type = CRPC_PLAYER_SET_HEALTH,
+		.payload.player_set_health = {.health = 101}});
+	clin_rpc_send(&(struct client_rpc){.type = CRPC_PLAYER_SET_HEALTH,
+		.payload.player_set_health = {.health = 102}});
+	assert(!clin_rpc_publication_faulted());
+	unsigned n = jb_record_all(&s, rec, 512);
+	int a = -1, b = -1, c = -1;
+	for(unsigned i = 0; i < n; i++) {
+		if(rec[i].type == CRPC_LOCAL_GUEST && rec[i].ticket == 3001) {
+			assert(a < 0 && rec[i].result == LOCAL_GUEST_LEFT);
+			a = (int)i;
+		}
+		if(rec[i].mark == 101) { assert(b < 0); b = (int)i; }
+		if(rec[i].mark == 102) { assert(c < 0); c = (int)i; }
+	}
+	printf("  JOIN-BOUND esc 2: status at %d, later output at %d and %d\n", a, b, c);
+	assert(a >= 0 && b >= 0 && c >= 0);
+	assert(a < b && b < c); /* the status is not overtaken */
+	/* a block update may not join a pack that sits AHEAD of a status */
+	clin_test_set_pending_capacity(8);
+	struct client_rpc harmless = {.type = CRPC_PLAYER_SET_HEALTH};
+	while(clin_try_rpc_send(&harmless)) {}
+	clin_rpc_send(&(struct client_rpc){.type = CRPC_SET_BLOCK,
+		.payload.set_block = {.x = 201}}); /* deferred: the open pack tail */
+	jb_primary(&s, 3002, LOCAL_GUEST_CANCEL);
+	clin_rpc_send(&(struct client_rpc){.type = CRPC_SET_BLOCK,
+		.payload.set_block = {.x = 202}});
+	n = jb_record_all(&s, rec, 512);
+	a = b = c = -1;
+	for(unsigned i = 0; i < n; i++) {
+		if(rec[i].type == CRPC_LOCAL_GUEST && rec[i].ticket == 3002) { assert(a < 0); a = (int)i; }
+		if(rec[i].type == CRPC_SET_BLOCK && rec[i].mark == 201) { assert(b < 0); b = (int)i; }
+		if(rec[i].type == CRPC_SET_BLOCK && rec[i].mark == 202) { assert(c < 0); c = (int)i; }
+	}
+	assert(a >= 0 && b >= 0 && c >= 0 && b < a && a < c);
+	clin_test_set_pending_capacity(0);
+	clin_test_set_rpc_exhaustion_timeout_ms(0);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND esc 2: a status owed under full queues is delivered before all later output (plain and packed)");
+}
+
+/* Blocker 3: denied for terrain, then host respawn, then terrain again, all
+ * while the queues are full. The client must end on the TRUE latest reason
+ * (the r3 queue merged the third into the first and ended on "respawn"). */
+static void test_join_bound_esc_latest_reason(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	static struct jb_rec rec[512];
+	jb_setup(&s, path, sizeof(path), &source);
+	struct jb_seen seen = {0};
+	jb_control(&s, source, LOCAL_GUEST_ACCEPT);
+	jb_drain_all(&s, &seen);
+	jb_control(&s, source, LOCAL_GUEST_CONFIRM);
+	jb_drain_all(&s, &seen);
+	assert(seen.installed == 1 && s.guest_confirmed);
+	clin_test_set_rpc_exhaustion_timeout_ms(300);
+	jb_fill_plain_full(8);
+	jb_control(&s, source, LOCAL_GUEST_GAMEPLAY); /* terrain */
+	s.host_respawn_phase = HOST_RESPAWN_PHASE_PREPARED;
+	jb_control(&s, source, LOCAL_GUEST_GAMEPLAY); /* host respawn */
+	s.host_respawn_phase = HOST_RESPAWN_PHASE_IDLE;
+	jb_control(&s, source, LOCAL_GUEST_GAMEPLAY); /* terrain again */
+	assert(!clin_rpc_publication_faulted() && !s.guest_gameplay);
+	unsigned n = jb_record_all(&s, rec, 512), denied = 0;
+	int last_reason = -1;
+	for(unsigned i = 0; i < n; i++)
+		if(rec[i].type == CRPC_LOCAL_GUEST && rec[i].ticket == s.guest_ticket
+		   && rec[i].result == LOCAL_GUEST_GAMEPLAY_DENIED) {
+			denied++;
+			last_reason = rec[i].reason;
+		}
+	printf("  JOIN-BOUND esc 3: %u denial(s) delivered, last reason %d\n", denied, last_reason);
+	assert(denied >= 1 && last_reason == LOCAL_GUEST_JOIN_REASON_TERRAIN);
+	assert(denied == 1); /* one status per ticket: the latest */
+	clin_test_set_pending_capacity(0);
+	clin_test_set_rpc_exhaustion_timeout_ms(0);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND esc 3: terrain -> respawn -> terrain under full queues ends on 'terrain'");
+}
+
+static unsigned jb_cap_held_contexts(struct server_local* s) {
+	for(unsigned k = 0; k < 4; k++) {
+		server_local_guest_join_capacity_tick(s); (void)server_transfer_step(s);
+		clin_update_drain();
+	}
+	uint64_t mem1 = 0, mem2 = 0; unsigned contexts = 0;
+	clin_capacity_held(&mem1, &mem2, &contexts);
+	return contexts;
+}
+/* Blocker 4: ten Joins into the other dimension, each cancelled, and the
+ * FIRST request's OK arrives last. Its capacity must come back (the r3
+ * 8-deep memory had evicted that request id and leaked the reservation). */
+static void test_join_bound_esc_capacity_exact(void) {
+	static struct server_local s;
+	char path[256];
+	jb_cap_setup(&s, path, sizeof(path));
+	join_cap_start(&s, 971);
+	jb_primary(&s, 971, LOCAL_GUEST_CANCEL);
+	assert(!s.guest_join_cap.pending);
+	for(unsigned k = 1; k < 10; k++) {
+		struct server_rpc join = {.type = SRPC_LOCAL_GUEST,
+			.payload.local_guest = {.ticket = 971 + k, .action = LOCAL_GUEST_JOIN}};
+		assert(svin_rpc_send(&join));
+		server_local_test_process_messages(&s);
+		assert(s.guest_join_cap.pending);
+		clin_update_drain(); /* the client answers whatever was asked */
+		jb_primary(&s, 971 + k, LOCAL_GUEST_CANCEL);
+		assert(!s.guest_join_cap.pending);
+		server_local_guest_join_capacity_tick(&s);
+		clin_update_drain();
+	}
+	const unsigned replies = join_cap_reply_n;
+	assert(replies >= 1 && join_cap_reply[0].result == CLIN_CAP_OK);
+	for(unsigned i = 1; i < replies; i++) join_cap_deliver(&s, i);
+	join_cap_deliver(&s, 0); /* the FIRST request's OK, last */
+	assert(!s.guest_actor && !s.guest_owned && !s.guest_join_cap.pending);
+	const unsigned held = jb_cap_held_contexts(&s);
+	printf("  JOIN-BOUND esc 4: %u capacity request(s) answered for 10 cancelled Joins; client contexts held after the late OK: %u\n",
+		replies, held);
+	assert(held == 0); /* nothing leaked */
+	assert(replies == 1); /* ONE live request: the nine Retries waited for it */
+	assert(!s.guest_join_cap.flight_id);
+	jb_cap_teardown(&s, path);
+	/* (b) a TIMED-OUT request is still the one owner: A times out
+	 * unanswered; five more Joins wait for its answer and send nothing;
+	 * A's OK arrives last and goes back; then a Retry asks and is admitted. */
+	jb_cap_setup(&s, path, sizeof(path));
+	join_cap_start(&s, 981);
+	const uint32_t a_id = s.guest_join_cap.request_id;
+	for(unsigned u = 0; u < LOCAL_GUEST_JOIN_DEADLINE_TICKS; u++)
+		server_local_guest_join_capacity_tick(&s);
+	assert(!s.guest_join_cap.pending && s.guest_join_cap.flight_id == a_id);
+	clin_drain_discard();
+	for(unsigned k = 1; k <= 5; k++) {
+		struct server_rpc join = {.type = SRPC_LOCAL_GUEST,
+			.payload.local_guest = {.ticket = 981 + k, .action = LOCAL_GUEST_JOIN}};
+		assert(svin_rpc_send(&join));
+		server_local_test_process_messages(&s);
+		assert(s.guest_join_cap.pending && !s.guest_join_cap.request_id);
+		clin_update_drain();
+		jb_primary(&s, 981 + k, LOCAL_GUEST_CANCEL);
+		assert(!s.guest_join_cap.pending);
+		clin_drain_discard();
+	}
+	assert(join_cap_reply_n == 1 && s.guest_join_cap.flight_id == a_id);
+	join_cap_deliver(&s, 0); /* A's OK, last */
+	assert(!s.guest_actor && !s.guest_join_cap.flight_id);
+	assert(jb_cap_held_contexts(&s) == 0);
+	join_cap_reply_n = 0;
+	join_cap_start(&s, 990); /* Retry: its own request goes out at once */
+	join_cap_deliver(&s, 0);
+	assert(s.guest_actor && s.guest_ticket == 990);
+	jb_cap_teardown(&s, path);
+	puts("PASS JOIN-BOUND esc 4: 10 cancelled capacity Joins, first OK last -- one live request, no client capacity left held; a timed-out request stays the one owner until answered");
+}
+
+/* Blocker 2, the two remaining routes into the output order.
+ * (i) EXHAUSTION: the FIFO is full and the server keeps producing, so every
+ * send waits for one client token and pushes the FIFO head out. A parked
+ * status must leave exactly at its place there too (a drainer thread plays
+ * the client). (ii) The Join failure notice that found no room is still
+ * owed: a GAMEPLAY retry arriving meanwhile may not put a DENIED ahead of
+ * it. */
+static struct jb_rec jb_order_rec[512];
+static unsigned jb_order_n, jb_order_stop;
+static bool jb_order_take(void) {
+	struct client_rpc rpc;
+	if(!clin_test_inbox_pop(&rpc, NULL)) return false;
+	assert(jb_order_n < 512);
+	jb_order_rec[jb_order_n] = (struct jb_rec){.type = (int)rpc.type, .mark = -1};
+	if(rpc.type == CRPC_LOCAL_GUEST)
+		jb_order_rec[jb_order_n].ticket = rpc.payload.local_guest.ticket;
+	else if(rpc.type == CRPC_PLAYER_SET_HEALTH)
+		jb_order_rec[jb_order_n].mark = rpc.payload.player_set_health.health;
+	jb_order_n++;
+	return true;
+}
+static void* jb_order_drainer(void* arg) {
+	(void)arg;
+	while(!__atomic_load_n(&jb_order_stop, __ATOMIC_ACQUIRE)) {
+		(void)jb_order_take();
+		thread_msleep(1); /* a slow client: the server outruns it and exhausts */
+	}
+	return NULL;
+}
+static void test_join_bound_esc_order_routes(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	static struct jb_rec rec[512];
+	/* (i) exhaustion */
+	jb_setup(&s, path, sizeof(path), &source);
+	jb_primary(&s, s.guest_ticket, LOCAL_GUEST_CANCEL);
+	jb_fill_plain_full(8);
+	jb_primary(&s, 4001, LOCAL_GUEST_CANCEL); /* status A, parked behind 8 */
+	assert(clin_rpc_status_parked() == 1);
+	uint32_t exhausted0 = 0, exhausted = 0;
+	clin_rpc_pending_stats(NULL, NULL, NULL, &exhausted0);
+	jb_order_n = 0;
+	__atomic_store_n(&jb_order_stop, 0u, __ATOMIC_RELEASE);
+	struct thread drainer;
+	assert(thread_create(&drainer, jb_order_drainer, NULL, 64));
+	for(int i = 0; i < 60; i++) {
+		if(i == 30) jb_primary(&s, 4002, LOCAL_GUEST_CANCEL); /* status B */
+		clin_rpc_send(&(struct client_rpc){.type = CRPC_PLAYER_SET_HEALTH,
+			.payload.player_set_health = {.health = (int16_t)(1000 + i)}});
+	}
+	while(!clin_rpc_flush_pending()) thread_msleep(1);
+	__atomic_store_n(&jb_order_stop, 1u, __ATOMIC_RELEASE);
+	thread_join(&drainer);
+	while(jb_order_take()) {} /* what the client had not reached yet */
+	clin_rpc_pending_stats(NULL, NULL, NULL, &exhausted);
+	assert(!clin_rpc_publication_faulted());
+	int a = -1, b = -1, first = -1, m29 = -1, m30 = -1, prev = 999;
+	for(unsigned i = 0; i < jb_order_n; i++) {
+		const struct jb_rec* r = &jb_order_rec[i];
+		if(r->type == CRPC_LOCAL_GUEST && r->ticket == 4001) { assert(a < 0); a = (int)i; }
+		if(r->type == CRPC_LOCAL_GUEST && r->ticket == 4002) { assert(b < 0); b = (int)i; }
+		if(r->mark >= 1000) {
+			assert(r->mark == prev + 1); /* ordinary output: complete, in order */
+			prev = r->mark;
+			if(r->mark == 1000) first = (int)i;
+			if(r->mark == 1029) m29 = (int)i;
+			if(r->mark == 1030) m30 = (int)i;
+		}
+	}
+	printf("  JOIN-BOUND esc 5: %u exhaustion waits; status A at %d (first later output at %d), status B at %d (between %d and %d)\n",
+		(unsigned)(exhausted - exhausted0), a, first, b, m29, m30);
+	assert(prev == 1059 && exhausted > exhausted0); /* the exhaustion route ran */
+	assert(clin_rpc_status_faults() == 0); /* release-build order check: clean */
+	assert(a >= 0 && a < first);
+	assert(b > m29 && b < m30);
+	clin_test_set_pending_capacity(0);
+	jb_teardown(&s, path);
+	/* (ii) the owed failure notice */
+	jb_setup(&s, path, sizeof(path), &source);
+	struct jb_seen seen = {0};
+	jb_control(&s, source, LOCAL_GUEST_ACCEPT);
+	jb_drain_all(&s, &seen);
+	jb_control(&s, source, LOCAL_GUEST_CONFIRM);
+	jb_drain_all(&s, &seen);
+	while(s.guest_join_wait.wait_ticks < LOCAL_GUEST_JOIN_DEADLINE_TICKS - 1)
+		server_local_guest_join_capacity_tick(&s);
+	jb_drain_all(&s, &seen);
+	jb_fill_plain_full(8);
+	server_local_guest_join_capacity_tick(&s); /* update 600: no room for the notice */
+	assert(s.guest_join_wait.failed && s.guest_join_wait.notice_owed);
+	jb_control(&s, source, LOCAL_GUEST_GAMEPLAY); /* a retry, meanwhile */
+	assert(s.guest_join_wait.notice_owed && clin_rpc_status_parked() == 0);
+	unsigned n = jb_record_all(&s, rec, 512), failed = 0, denied = 0;
+	for(unsigned i = 0; i < n; i++)
+		if(rec[i].type == CRPC_LOCAL_GUEST && rec[i].ticket == s.guest_ticket) {
+			failed += rec[i].result == LOCAL_GUEST_JOIN_LOADING_FAILED;
+			denied += rec[i].result == LOCAL_GUEST_GAMEPLAY_DENIED;
+		}
+	assert(failed == 1 && !denied && !s.guest_join_wait.notice_owed);
+	jb_control(&s, source, LOCAL_GUEST_GAMEPLAY); /* after the notice: DENIED as before */
+	n = jb_record_all(&s, rec, 512);
+	for(unsigned i = 0; i < n; i++)
+		if(rec[i].type == CRPC_LOCAL_GUEST && rec[i].ticket == s.guest_ticket) {
+			failed += rec[i].result == LOCAL_GUEST_JOIN_LOADING_FAILED;
+			denied += rec[i].result == LOCAL_GUEST_GAMEPLAY_DENIED;
+		}
+	assert(failed == 1 && denied == 1 && !s.guest_gameplay);
+	clin_test_set_pending_capacity(0);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND esc 5: a parked status keeps its place through the exhaustion route; no DENIED ahead of an owed failure notice");
+}
+
+/* ===== JOIN-BOUND escalation round 2 (Astra r4 + Opus adversarial) ======== */
+/* The server inbox and the ordinary action allowance, full: the next
+ * ordinary message (a capacity reply is one) is refused by svin_rpc_send. */
+static unsigned jb_svin_flood(void) {
+	unsigned n = 0;
+	struct server_rpc filler = {.type = SRPC_HOTBAR_SLOT};
+	while(n < 4096 && svin_rpc_send(&filler)) n++;
+	assert(n && n < 4096);
+	return n;
+}
+/* The server consumes everything the client has queued (no client update). */
+static void jb_svin_pump(struct server_local* s) {
+	for(unsigned k = 0; k < 16; k++) {
+		svin_rpc_flush_pending();
+		server_local_test_process_messages(s);
+	}
+}
+static void jb_join_request(struct server_local* s, uint64_t ticket) {
+	struct server_rpc join = {.type = SRPC_LOCAL_GUEST,
+		.payload.local_guest = {.ticket = ticket, .action = LOCAL_GUEST_JOIN}};
+	assert(svin_rpc_send(&join));
+	jb_svin_pump(s);
+}
+
+/* Item 1: capacity replies are lossless. Two Joins in a row find the server
+ * inbox flooded when the client answers their RESERVE (the real svin sender
+ * refuses the reply; the first reply is refused a second time on its retry),
+ * and both time out unanswered. The replies must still arrive: both request
+ * owners are settled and a third Join is admitted. (Before: the client
+ * dropped each refused reply, both owner slots stayed held for ever and every
+ * later cross-dimension Join timed out until the world was reloaded.) */
+static void test_join_bound_esc2_lossless_replies(void) {
+	static struct server_local s;
+	char path[256];
+	jb_cap_setup(&s, path, sizeof(path));
+	clin_capacity_set_reply_sender(NULL); /* the real sender, through svin */
+	for(unsigned round = 0; round < 2; round++) {
+		jb_join_request(&s, 1001 + round);
+		/* the first Join asks; the second WAITS for the first one's answer */
+		assert(s.guest_join_cap.pending
+			&& !s.guest_join_cap.request_id == (round == 1));
+		(void)jb_svin_flood();
+		clin_update_drain(); /* reply refused (round 0), re-offer refused (round 1) */
+		assert(clin_capacity_join_replies_kept() == 1); /* kept with its grant */
+		jb_svin_pump(&s); /* the flood drains; no reply was in it */
+		assert(s.guest_join_cap.pending && !s.guest_actor);
+		for(unsigned u = 0; u < LOCAL_GUEST_JOIN_DEADLINE_TICKS; u++)
+			server_local_guest_join_capacity_tick(&s);
+		assert(!s.guest_join_cap.pending); /* "Join timed out", truthfully */
+		assert(s.guest_join_cap.flight_id); /* the one request, still owned */
+	}
+	jb_join_request(&s, 1003);
+	assert(s.guest_join_cap.pending);
+	for(unsigned k = 0; k < 24 && !s.guest_actor; k++) {
+		clin_update_drain(); /* the client re-offers what it kept, in order */
+		jb_svin_pump(&s);
+		server_local_guest_join_capacity_tick(&s); (void)server_transfer_step(&s);
+	}
+	printf("  JOIN-BOUND esc2 1: after the reply was refused twice: body %s, owner in flight %u\n",
+		s.guest_actor ? "created" : "MISSING", (unsigned)s.guest_join_cap.flight_id);
+	fflush(stdout);
+	assert(s.guest_actor && s.guest_ticket == 1003);
+	assert(!s.guest_join_cap.flight_id);
+	assert(clin_capacity_join_replies_kept() == 0 && clin_capacity_join_replies_lost() == 0);
+	jb_cap_teardown(&s, path); /* asserts no client capacity is left held */
+	/* (b) a client that answers nothing at all (the fixture withholds every
+	 * reply): the next Join waits its whole budget behind the unanswered
+	 * request, never sends its own, and ends in the truthful "Join timed
+	 * out" -- logged and counted, the server never waiting. The answer then
+	 * arrives and the next Join is admitted. */
+	jb_cap_setup(&s, path, sizeof(path));
+	uint32_t f0[2], f1[2];
+	server_local_guest_join_faults(f0);
+	join_cap_start(&s, 1011);
+	for(unsigned u = 0; u < LOCAL_GUEST_JOIN_DEADLINE_TICKS; u++)
+		server_local_guest_join_capacity_tick(&s);
+	clin_drain_discard();
+	assert(s.guest_join_cap.flight_id && join_cap_reply_n == 1);
+	jb_join_request(&s, 1012);
+	assert(s.guest_join_cap.pending && !s.guest_join_cap.request_id);
+	const ptime_t t0 = time_get();
+	for(unsigned u = 0; u < LOCAL_GUEST_JOIN_DEADLINE_TICKS; u++)
+		server_local_guest_join_capacity_tick(&s);
+	assert((int32_t)time_diff_ms(t0, time_get()) < 250); /* the host never waits */
+	uint8_t reason = 0xFF;
+	assert(!s.guest_join_cap.pending
+		&& jb_last_status(1012, &reason) == LOCAL_GUEST_REJECTED
+		&& reason == LOCAL_GUEST_JOIN_REASON_UNKNOWN); /* "Join timed out" */
+	server_local_guest_join_faults(f1);
+	assert(f1[1] == f0[1] + 1 && f1[0] == f0[0]); /* counted: heartbeat join_fault[2] */
+	assert(join_cap_reply_n == 1); /* it never added a second live request */
+	join_cap_deliver(&s, 0);
+	assert(!s.guest_join_cap.flight_id);
+	assert(jb_cap_held_contexts(&s) == 0);
+	join_cap_reply_n = 0;
+	join_cap_start(&s, 1014);
+	join_cap_deliver(&s, 0);
+	assert(s.guest_actor && s.guest_ticket == 1014);
+	jb_cap_teardown(&s, path);
+	puts("PASS JOIN-BOUND esc2 1: a capacity reply refused twice by a flooded server inbox is kept and re-offered; a Join waits for it, the next one is admitted, nothing held; a silent client gives 'Join timed out', counted, and heals when it answers");
+}
+
+/* Item 2: GAMEPLAY_READY never parks the server. Inbox and FIFO full, nobody
+ * draining, exhaustion deadline 300 ms: the admission reply returns at once
+ * and lands exactly once, after everything queued before it. */
+static void test_join_bound_esc2_ready_nonblocking(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	static struct jb_rec rec[512];
+	jb_setup(&s, path, sizeof(path), &source);
+	struct jb_seen seen = {0};
+	jb_control(&s, source, LOCAL_GUEST_ACCEPT);
+	jb_drain_all(&s, &seen);
+	jb_control(&s, source, LOCAL_GUEST_CONFIRM);
+	jb_drain_all(&s, &seen);
+	assert(s.guest_confirmed);
+	/* fixture: the body is admitted (the idempotent re-request path answers
+	 * READY through the same send as a first admission) */
+	s.guest_gameplay = true;
+	s.guest_entity_id = server_local_gen_id(&s);
+	s.guest_actor->finished_loading = true;
+	clin_test_set_rpc_exhaustion_timeout_ms(300);
+	jb_fill_plain_full(8);
+	const ptime_t t0 = time_get();
+	jb_control(&s, source, LOCAL_GUEST_GAMEPLAY);
+	jb_control(&s, source, LOCAL_GUEST_GAMEPLAY); /* the client re-asks */
+	const int32_t ms = (int32_t)time_diff_ms(t0, time_get());
+	printf("  JOIN-BOUND esc2 2: READY under full queues took %d ms\n", (int)ms);
+	fflush(stdout);
+	assert(!clin_rpc_publication_faulted() && ms < 250);
+	assert(clin_rpc_status_parked() == 1); /* one READY: the repeat kept it */
+	{ /* the client frees a little room, then the server's later output */
+		struct client_rpc rpc;
+		for(unsigned k = 0; k < 4; k++) assert(clin_test_inbox_pop(&rpc, NULL));
+	}
+	clin_rpc_send(&(struct client_rpc){.type = CRPC_PLAYER_SET_HEALTH,
+		.payload.player_set_health = {.health = 301}});
+	assert(!clin_rpc_publication_faulted());
+	unsigned n = jb_record_all(&s, rec, 512);
+	int ready = -1, later = -1, fill = -1;
+	for(unsigned i = 0; i < n; i++) {
+		if(rec[i].type == CRPC_LOCAL_GUEST && rec[i].ticket == s.guest_ticket
+		   && rec[i].result == LOCAL_GUEST_GAMEPLAY_READY) {
+			assert(ready < 0); /* exactly once */
+			ready = (int)i;
+		}
+		if(rec[i].mark == 301) later = (int)i;
+		if(rec[i].mark == 0) fill = (int)i; /* the last filler queued before */
+	}
+	assert(ready >= 0 && fill >= 0 && later >= 0);
+	assert(fill < ready && ready < later); /* at its place in the one order */
+	assert(clin_rpc_status_faults() == 0);
+	s.guest_gameplay = false; /* fixture state off before the release */
+	clin_test_set_pending_capacity(0);
+	clin_test_set_rpc_exhaustion_timeout_ms(0);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND esc2 2: GAMEPLAY_READY under full queues never waits; lands once, in order");
+}
+
+/* Item 3 (contract amendment 2026-11-25 (3)): the client ignores every
+ * status of a ticket it has replaced -- the only statuses a full lane may
+ * retire. Each kind is fed to client_session_local_status for the OLD ticket
+ * in each waiting phase: the session does not change by one byte. */
+static void test_join_bound_esc2_client_ignores_replaced(void) {
+	static const int kinds[] = {LOCAL_GUEST_OFFER, LOCAL_GUEST_INSTALLED,
+		LOCAL_GUEST_ATTACHED, LOCAL_GUEST_REJECTED, LOCAL_GUEST_LEFT,
+		LOCAL_GUEST_LEAVE_FAILED, LOCAL_GUEST_GAMEPLAY_DENIED,
+		LOCAL_GUEST_GAMEPLAY_READY, LOCAL_GUEST_JOIN_LOADING_FAILED};
+	static const enum client_guest_phase phases[] = {CLIENT_GUEST_REQUESTED,
+		CLIENT_GUEST_INSTALLING, CLIENT_GUEST_CONFIRMING, CLIENT_GUEST_ATTACHED,
+		CLIENT_GUEST_LEAVING, CLIENT_GUEST_FAILED};
+	static struct client_session g, before;
+	unsigned fed = 0;
+	for(unsigned p = 0; p < sizeof phases / sizeof *phases; p++) {
+		memset(&g, 0, sizeof g);
+		assert(client_session_request_local_join(&g));
+		const uint64_t old_ticket = g.local_ticket;
+		/* the client replaces that ticket: Cancel settled, Join again */
+		g.local_phase = CLIENT_GUEST_IDLE;
+		g.local_pending = false;
+		assert(client_session_request_local_join(&g));
+		assert(g.local_ticket != old_ticket);
+		g.local_phase = phases[p];
+		g.local_generation = 77;
+		for(unsigned k = 0; k < sizeof kinds / sizeof *kinds; k++)
+			for(unsigned gen = 0; gen < 2; gen++) {
+				memcpy(&before, &g, sizeof g);
+				struct client_rpc call = {.type = CRPC_LOCAL_GUEST,
+					.payload.local_guest = {.ticket = old_ticket,
+						.generation = gen ? 77 : 0, .result = kinds[k],
+						.join_reason = LOCAL_GUEST_JOIN_REASON_TERRAIN}};
+				client_session_local_status(&g, &call);
+				assert(!memcmp(&before, &g, sizeof g));
+				fed++;
+			}
+	}
+	printf("PASS JOIN-BOUND esc2 3: the client ignores all %u statuses of a replaced ticket (9 kinds x 2 generations x 6 phases), session byte-identical\n", fed);
+}
+
+/* ===== JOIN-BOUND escalation round 4 (Astra r5 + Opus) ==================== */
+/* Item 1: a parked GAMEPLAY_READY is never replaced by a DENIED. The host
+ * crosses a portal while the admission reply is still parked and the guest
+ * re-asks: an admitted guest is answered READY again (with its current
+ * pose), never DENIED; the guest installs and nothing times out. */
+static void test_join_bound_esc4_ready_survives_host_portal(void) {
+	static struct server_local s;
+	char path[256];
+	struct server_rpc_source source;
+	static struct jb_rec rec[512];
+	jb_setup(&s, path, sizeof(path), &source);
+	struct jb_seen seen = {0};
+	jb_control(&s, source, LOCAL_GUEST_ACCEPT);
+	jb_drain_all(&s, &seen);
+	jb_control(&s, source, LOCAL_GUEST_CONFIRM);
+	jb_drain_all(&s, &seen);
+	s.guest_gameplay = true; /* fixture: the body is admitted */
+	s.guest_entity_id = server_local_gen_id(&s);
+	s.guest_actor->finished_loading = true;
+	clin_test_set_rpc_exhaustion_timeout_ms(300);
+	jb_fill_plain_full(8);
+	jb_control(&s, source, LOCAL_GUEST_GAMEPLAY); /* READY, parked */
+	assert(clin_rpc_status_parked() == 1);
+	s.player.finished_loading = false; /* the host is crossing a portal */
+	jb_control(&s, source, LOCAL_GUEST_GAMEPLAY); /* the guest re-asks */
+	s.guest_actor->x += 3.0; /* ... and again after its body moved */
+	const double pose_x = s.guest_actor->x;
+	jb_control(&s, source, LOCAL_GUEST_GAMEPLAY);
+	assert(!clin_rpc_publication_faulted());
+	s.player.finished_loading = true;
+	unsigned n = jb_record_all(&s, rec, 512), ready = 0, denied = 0, failed = 0;
+	double last_x = -1.0;
+	for(unsigned i = 0; i < n; i++)
+		if(rec[i].type == CRPC_LOCAL_GUEST && rec[i].ticket == s.guest_ticket) {
+			if(rec[i].result == LOCAL_GUEST_GAMEPLAY_READY) { ready++; last_x = rec[i].x; }
+			denied += rec[i].result == LOCAL_GUEST_GAMEPLAY_DENIED;
+			failed += rec[i].result == LOCAL_GUEST_JOIN_LOADING_FAILED;
+		}
+	printf("  JOIN-BOUND esc4 1: READY %u, DENIED %u, last READY x %.1f (body x %.1f)\n",
+		ready, denied, last_x, pose_x);
+	fflush(stdout);
+	assert(ready == 1 && !denied); /* the guest installs: READY, never DENIED */
+	assert(last_x == pose_x); /* the repeated READY carries the current pose */
+	for(unsigned u = 0; u < LOCAL_GUEST_JOIN_DEADLINE_TICKS + 100; u++)
+		server_local_guest_join_capacity_tick(&s);
+	n = jb_record_all(&s, rec, 512);
+	for(unsigned i = 0; i < n; i++)
+		failed += rec[i].type == CRPC_LOCAL_GUEST
+			&& rec[i].result == LOCAL_GUEST_JOIN_LOADING_FAILED;
+	assert(!failed && !s.guest_join_wait.failed); /* nothing times out */
+	assert(clin_rpc_status_faults() == 0);
+	s.guest_gameplay = false; /* fixture state off before the release */
+	clin_test_set_pending_capacity(0);
+	clin_test_set_rpc_exhaustion_timeout_ms(0);
+	jb_teardown(&s, path);
+	puts("PASS JOIN-BOUND esc4 1: a parked READY survives the host's portal; the repeat is READY with the current pose; nothing times out");
+}
+
+/* Items 2-4 (capacity). */
+static void test_join_bound_esc4_release_order(void) {
+	static struct server_local s;
+	char path[256];
+	/* Item 2: A is cancelled; its late OK arrives while the transport is
+	 * busy, so A's RELEASE waits in the transfer queue. The client then
+	 * drains, and the Retry B arrives. B's RESERVE must NOT overtake A's
+	 * RELEASE (the client would answer "busy" against A's grant). */
+	jb_cap_setup(&s, path, sizeof(path));
+	join_cap_start(&s, 1021);
+	jb_primary(&s, 1021, LOCAL_GUEST_CANCEL);
+	join_cap_pressure();
+	join_cap_deliver(&s, 0); /* A's late OK: its RELEASE is refused, queued */
+	assert(s.transfer_cap_release_n == 1);
+	clin_drain_discard(); /* the client drains: the transport is free again */
+	jb_join_request(&s, 1022);
+	for(unsigned k = 0; k < 8 && join_cap_reply_n < 2; k++) {
+		clin_update_drain();
+		server_local_guest_join_capacity_tick(&s); (void)server_transfer_step(&s);
+	}
+	clin_update_drain();
+	assert(join_cap_reply_n == 2);
+	printf("  JOIN-BOUND esc4 2: the Retry's capacity answer after a queued RELEASE: %s\n",
+		join_cap_reply[1].result == CLIN_CAP_OK ? "granted" : "REFUSED");
+	fflush(stdout);
+	assert(join_cap_reply[1].result == CLIN_CAP_OK); /* not "busy" */
+	join_cap_deliver(&s, 1);
+	assert(s.guest_actor && s.guest_ticket == 1022);
+	jb_cap_teardown(&s, path);
+	puts("PASS JOIN-BOUND esc4 2: a Retry's RESERVE waits behind its predecessor's queued RELEASE and is granted");
+}
+static void test_join_bound_esc4_reserve_retry(void) {
+	static struct server_local s;
+	char path[256];
+	/* Item 3: the Join arrives while server output is busy: its RESERVE
+	 * cannot be sent this update. It is retried, nonblocking, inside the
+	 * budget -- not failed at once with "Server busy". */
+	jb_cap_setup(&s, path, sizeof(path));
+	join_cap_pressure();
+	jb_join_request(&s, 1031);
+	assert(s.guest_join_cap.pending && !s.guest_join_cap.request_id); /* waits */
+	for(unsigned u = 0; u < 5; u++) /* still busy: still waiting, no id burnt */
+		server_local_guest_join_capacity_tick(&s);
+	assert(s.guest_join_cap.pending && !s.guest_join_cap.request_id);
+	clin_drain_discard(); /* output has room again */
+	server_local_guest_join_capacity_tick(&s);
+	assert(s.guest_join_cap.request_id);
+	clin_update_drain();
+	assert(join_cap_reply_n == 1 && join_cap_reply[0].result == CLIN_CAP_OK);
+	join_cap_deliver(&s, 0);
+	assert(s.guest_actor && s.guest_ticket == 1031);
+	jb_cap_teardown(&s, path);
+	puts("PASS JOIN-BOUND esc4 3: a RESERVE that cannot be sent is retried inside the budget, not failed 'Server busy'");
+}
+static void test_join_bound_esc4_session_ids(void) {
+	static struct server_local s;
+	char path[256];
+	/* Item 4: request ids are unique across sessions, so a reply kept from
+	 * an earlier session can never match a new request. */
+	jb_cap_setup(&s, path, sizeof(path));
+	join_cap_start(&s, 1040);
+	const uint32_t first_id = s.guest_join_cap.request_id;
+	join_cap_deliver(&s, 0);
+	assert(s.guest_actor);
+	jb_cap_teardown(&s, path);
+	jb_cap_setup(&s, path, sizeof(path)); /* a new session */
+	join_cap_start(&s, 1041);
+	printf("  JOIN-BOUND esc4 4: first request id of two sessions: %08x, %08x\n",
+		(unsigned)first_id, (unsigned)s.guest_join_cap.request_id);
+	fflush(stdout);
+	assert(s.guest_join_cap.request_id != first_id);
+	{ /* a reply from the earlier session: not this session's request */
+		struct server_rpc stale = {.type = SRPC_CAPACITY_REPLY,
+			.payload.capacity_reply = {.request_id = first_id,
+				.result = CLIN_CAP_OK, .ticket = 424242}};
+		assert(svin_rpc_send(&stale));
+		server_local_test_process_messages(&s);
+		assert(s.guest_join_cap.pending && !s.guest_actor
+			&& !s.transfer_cap_release_n);
+	}
+	join_cap_deliver(&s, 0);
+	assert(s.guest_actor && s.guest_ticket == 1041);
+	jb_cap_teardown(&s, path);
+	puts("PASS JOIN-BOUND esc4 4: request ids are unique across sessions; an earlier session's reply matches nothing");
+}
+
 int main(int argc, char** argv) {
+	/* JOIN-BOUND r3: "join-bound-late" runs the default suite with the round-2
+	 * Join tests moved to the end -- the same tests in the other order. */
+	const bool join_bound_late = argc > 1 && !strcmp(argv[1], "join-bound-late");
 	blocks_init();items_init();recipe_init();
 	/* The split-screen guest BODY lives in the shared client entity store. */
 	dict_entity_init(gstate.entities);
+	if(argc > 1 && !strcmp(argv[1], "splitsave")) {
+		assert(clin_init() && svin_init());
+		test_splitsave(argc > 2 ? (unsigned)atoi(argv[2]) : 0);
+		return 0;
+	}
 	if(getenv("CW_F4RNG_R2_NATIVE_ONLY")) {
 		test_r2_native_rng(); return 0;
+	}
+	if(argc > 1 && !strcmp(argv[1], "join-bound")) {
+		unsigned which = argc > 2 ? (unsigned)atoi(argv[2]) : 0;
+		if(!which || which == 1) test_join_bound_starved_accept();
+		if(!which || which == 2) test_join_bound_deadline();
+		if(!which || which == 3) test_join_bound_unconfirmed();
+		if(!which || which == 4) test_join_bound_ring_full();
+		if(!which || which == 5) { test_join_bound_r2_release(); test_join_bound_reserve_spare(); }
+		if(!which || which == 6) test_join_bound_r2_confirm_and_stale_reason();
+		if(!which || which == 7) test_join_bound_r2_refusal_reasons();
+		if(!which || which == 8) { assert(clin_init()); test_join_bound_r2_capacity(); }
+		if(!which || which == 9) { assert(clin_init()); test_join_bound_r3_nonblocking_replies(); }
+		if(!which || which == 10) test_join_bound_r3_transient_reasons();
+		if(!which || which == 11) { assert(clin_init()); test_join_bound_r3_retired_ids(); }
+		if(!which || which == 12) test_join_bound_esc_saturated();
+		if(!which || which == 13) test_join_bound_esc_interleave();
+		if(!which || which == 14) test_join_bound_esc_latest_reason();
+		if(!which || which == 15) { assert(clin_init()); test_join_bound_esc_capacity_exact(); }
+		if(!which || which == 16) test_join_bound_esc_order_routes();
+		if(!which || which == 17) { assert(clin_init()); test_join_bound_esc2_lossless_replies(); }
+		if(!which || which == 18) test_join_bound_esc2_ready_nonblocking();
+		if(!which || which == 19) test_join_bound_esc2_client_ignores_replaced();
+		if(!which || which == 20) test_join_bound_esc4_ready_survives_host_portal();
+		if(!which || which == 21) { assert(clin_init()); test_join_bound_esc4_release_order(); }
+		if(!which || which == 22) { assert(clin_init()); test_join_bound_esc4_reserve_retry(); }
+		if(!which || which == 23) { assert(clin_init()); test_join_bound_esc4_session_ids(); }
+		return 0;
 	}
 	if(argc > 1 && !strcmp(argv[1], "publication-retry")) {
 		test_guest_publication_retry(); test_r2_native_rng(); return 0;
@@ -8294,14 +10397,63 @@ int main(int argc, char** argv) {
 	 * is the explicit lifetime boundary before real provider tokens. */
 	memset(&gstate.players[1],0,sizeof(gstate.players[1]));
 	test_guest_publication_retry();
+	test_join_bound_starved_accept();
+	test_join_bound_deadline();
+	test_join_bound_unconfirmed();
+	test_join_bound_ring_full();
+	if(!join_bound_late) { /* natural place, beside the round-1 Join tests */
+		test_join_bound_r2_release();
+		test_join_bound_reserve_spare();
+		test_join_bound_r2_confirm_and_stale_reason();
+		test_join_bound_r2_refusal_reasons();
+		test_join_bound_r2_capacity();
+		test_join_bound_r3_nonblocking_replies();
+		test_join_bound_r3_transient_reasons();
+		test_join_bound_r3_retired_ids();
+		test_join_bound_esc_saturated();
+		test_join_bound_esc_interleave();
+		test_join_bound_esc_latest_reason();
+		test_join_bound_esc_capacity_exact();
+		test_join_bound_esc_order_routes();
+		test_join_bound_esc2_lossless_replies();
+		test_join_bound_esc2_ready_nonblocking();
+		test_join_bound_esc2_client_ignores_replaced();
+		test_join_bound_esc4_ready_survives_host_portal();
+		test_join_bound_esc4_release_order();
+		test_join_bound_esc4_reserve_retry();
+		test_join_bound_esc4_session_ids();
+	}
 	test_r2_native_rng();
 	test_guest_lifetime();
+	for(unsigned scenario = 0; scenario < 15; scenario++) test_splitsave(scenario);
 	test_saved_dead_guest_rejoin();
 	test_two_body_placement_obstruction();
 	for(unsigned scenario = 0; scenario < 3; scenario++)
 		test_join_capacity_barrier(scenario);
 	for(unsigned scenario = 0; scenario < 5; scenario++)
 		test_join_capacity_release(scenario);
+	if(join_bound_late) { /* the reverse order: proves no order dependence */
+		test_join_bound_r2_release();
+		test_join_bound_reserve_spare();
+		test_join_bound_r2_confirm_and_stale_reason();
+		test_join_bound_r2_refusal_reasons();
+		test_join_bound_r2_capacity();
+		test_join_bound_r3_nonblocking_replies();
+		test_join_bound_r3_transient_reasons();
+		test_join_bound_r3_retired_ids();
+		test_join_bound_esc_saturated();
+		test_join_bound_esc_interleave();
+		test_join_bound_esc_latest_reason();
+		test_join_bound_esc_capacity_exact();
+		test_join_bound_esc_order_routes();
+		test_join_bound_esc2_lossless_replies();
+		test_join_bound_esc2_ready_nonblocking();
+		test_join_bound_esc2_client_ignores_replaced();
+		test_join_bound_esc4_ready_survives_host_portal();
+		test_join_bound_esc4_release_order();
+		test_join_bound_esc4_reserve_retry();
+		test_join_bound_esc4_session_ids();
+	}
 	for(unsigned kind = 0; kind < 3; kind++)
 		if(test_mounted_vehicle_record(kind, false)) return 1;
 	puts("test_local_guest: PASS");

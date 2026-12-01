@@ -97,7 +97,7 @@ static nbt_node* read_tree(unsigned arm) {
 	assert(n > 1 && n < 1024 * 1024);
 	uint8_t* bytes = malloc(n - 1); assert(bytes);
 	assert(fread(bytes, 1, n - 1, f) == n - 1);
-	nbt_node* tree = nbt_parse_compressed(bytes, n - 1);
+	nbt_node* tree = nbt_parse_compressed_retained(bytes, n - 1);
 	free(bytes); return tree;
 }
 static void import_marker(unsigned arm) {
@@ -142,7 +142,7 @@ int main(void) {
 	 * scope validator may authorize rewriting it. Retained item bodies with
 	 * no End byte are also refused, matching clone_lossless's NULL result. */
 	const uint8_t nul_scope[] = {10,0,0,8,0,1,'x',0,3,'a',0,'b',0};
-	nbt_node* bad = nbt_parse(nul_scope, sizeof nul_scope); assert(bad);
+	nbt_node* bad = nbt_parse_retained(nul_scope, sizeof nul_scope); assert(bad);
 	assert(!item_nbt_scope_writable(bad)); nbt_free(bad);
 	struct nbt_list empty; INIT_LIST_HEAD(&empty.entry);
 	nbt_node marker = {.type=TAG_BYTE_ARRAY, .payload.tag_byte_array={.length=0,.data=NULL}};

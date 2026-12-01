@@ -1,0 +1,224 @@
+{
+  "schema": "WALKERFIX_R5_S3_FROZEN1",
+  "status": "PASS",
+  "seed": 42,
+  "profile": "split_dims_6m",
+  "scope": "individual native bodies plus live handoff; no simultaneous-world or Wii proof",
+  "original_prep_status": "FAIL",
+  "original_prep_reconciliation": "diagnostic receipts verified with lease failure",
+  "world_origin": "original pre-setup generated diagnostic save, not postbridge clone",
+  "current_whole_source_sha256": "1a7c2dde041b359095f91dd8372dcf52d5491710448613d47a4598685f9e8c59",
+  "world_files": {
+    "chests.dat": {
+      "size": 86017,
+      "sha256": "9562ef5a226f020f0dea5c5e249894711d6429ddbd1706f3c712e40428d99ef8"
+    },
+    "chests.dat_old": {
+      "size": 86017,
+      "sha256": "9562ef5a226f020f0dea5c5e249894711d6429ddbd1706f3c712e40428d99ef8"
+    },
+    "DIM-1/region/r.-1.0.mcr": {
+      "size": 163840,
+      "sha256": "5ad51b0a513f67d9de729db9d9c8e8df4d999baff54543ae984b35264be4fbc4"
+    },
+    "level.dat": {
+      "size": 471,
+      "sha256": "b5fa87273cbdff6394d48225883404cdb64150cb2d411269dfab72cdefd4b1d7"
+    },
+    "level.dat_old": {
+      "size": 454,
+      "sha256": "368e9951557b10c95173fc63a955e24af622dea38423369b89c07ebee5b17336"
+    },
+    "region/r.-4.4.mcr": {
+      "size": 876544,
+      "sha256": "4dd437be263964ac01335a0774d3d2767b7b08ccfc2d40dfc40ce7e1c4c53049"
+    },
+    "region/r.-4.5.mcr": {
+      "size": 131072,
+      "sha256": "f80e1c7deb0feefe5a56dd31fef0695371f994cb2ada55ae75cb73d6101b3c44"
+    },
+    "region/r.-5.4.mcr": {
+      "size": 1191936,
+      "sha256": "9ddb9cc267fec68de5a6f79e6002bfe9499a7fe5f4c95c340186f6a7565488e2"
+    },
+    "region/r.-5.5.mcr": {
+      "size": 172032,
+      "sha256": "0bc75956c564e08429c2147897de1807bef8d77d57bd3004e4c7809df0c96932"
+    },
+    "signs.dat": {
+      "size": 19457,
+      "sha256": "51cc03dcaf4556c822f0f93d1768a1286d15ba08504d2710f58a010439536a81"
+    },
+    "signs.dat_old": {
+      "size": 19457,
+      "sha256": "51cc03dcaf4556c822f0f93d1768a1286d15ba08504d2710f58a010439536a81"
+    }
+  },
+  "files": {
+    "r5-s3-run01/result.json": "6ab1e0565ed10c5809dd25938b7a6c3a4fa3f136b6d7bc3f505d229343bef4a9",
+    "r5-s3-run01/setup.json": "b47cf7f2f550259ccd00abf2004235e5fb2b8175f6b5ca160b85c9fe24f7edbf",
+    "r5-s3-run01/fixture.json": "d00ba2a840c92f98f092672583c142536efa0044d1a80668c9776dc8838f4031",
+    "r5-s3-run01/root-lease-incident.json": "77e8f19c108326e26fce6f1aa0739f9f138abb9c7681e50874b0de25fd16213f",
+    "r5-s3-run01/root-lease-resolution.json": "bdb6083c26f2dacab3bb22f36387a1b021673d694c0afd421d29bd6ddbabfe9e",
+    "r5-s3-run01/fixture.log": "a31505390f20303fdc4cc80e9422a62a6754e00532e81e7880d0a71f2f393de7",
+    "r5-s3-run01/fixture.resources.json": "67ff5f8e54b58e32deb76414227a0cf90a5bf11b8426d74e2e70c9da4169bd77",
+    "r5-s3-run01/setup.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "r5-s3-run01/setup.resources.json": "86bc0120049b79e2ffcad0c6849a116cdb4727be012f3fceb74f0e6e86ded066",
+    "r5-s3-run01/setup-source.c": "b2d1de5891486cab6f57adcdb5a2089aba5e179e3385879bdeae47278304fb55",
+    "r5-s3-run01/soak_terrain_diag.exe": "b8f79a6b0c8d8b2165cc6060d99c0a307a1e8b62bb65bff072e256a4ec0f7334",
+    "r5-s3-reconciliation01/result.json": "5bcc243b8dc1527ebdae1fcda4c22027526f93aca8c9df83f2cfba0103e60dc4",
+    "r5-s3-capture03/result.json": "7f8a82775e5af8df9bb45f12f60a3930f3172c02c272e5b414ea81db521c8e4d",
+    "r5-s3-capture03/host-terrain.bin": "7cf1eb406acd76b12a81cd9a990f0d93b607d6b6c5c684a3d0c6315c8c067bc7",
+    "r5-s3-capture03/guest-terrain.bin": "445f718ace5514f6c5c9c975aa9dfcb2dcc87eb1503a2604de535e751c755a2d",
+    "r5-s3-capture03/host-terrain.json": "1142ed28207ec571fe0655b84b78d8e5397e22210d258bdcd9e5277652510be8",
+    "r5-s3-capture03/guest-terrain.json": "cfb375d3d7a7938a7632bb27185d7c3c63c93585e26e7fb894b21f3dc9084290",
+    "r5-s3-capture03/host.log": "1cfec7f675c24aaa648e6f1ac9387eb3f07e30cccd3d4d48d5e4a1eee42218a2",
+    "r5-s3-capture03/guest.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "r5-s3-capture03/host.resources.json": "9d7252cf3f65376a0f05d5f063389e0abb4f6178a275a30a0a17ad448688294a",
+    "r5-s3-capture03/guest.resources.json": "8ad7e7082b645f67a0abcb5f9951d438f243abbec6966c9f8dcec3158c5b5d25",
+    "r5-s3-capture03/soak_terrain_diag.exe": "c577f45ac179fdc54291c5deab5ec6f92d3ab0ef5c85d8fb2dfa6799d0236207",
+    "r5-s3-route07/planned.json": "4c7a997ec90312c36c1ea77d2f12cbaef0d2ea55e2b7f184499d0f3d8f532d0c",
+    "r5-s3-route07/host-terrain.bin": "a2e0217f5fa928dba3f1a0d6c8f852e4d6569504ae6aa436003989e3d72af17a",
+    "r5-s3-route07/guest-terrain.bin": "445f718ace5514f6c5c9c975aa9dfcb2dcc87eb1503a2604de535e751c755a2d",
+    "r5-s3-route07/planned.p0.route": "717d44d1857829aaa24f992d6f0260b857193ed2c766cd29d4dd1f9c9bed16b5",
+    "r5-s3-route07/planned.p1.route": "27595154c2db94ae1516b73d03abf64a1bfc89fdf5bcfc8b9c8ced2470b180af",
+    "r5-s3-handoff-run14/result.json": "a1e3c5bb86a3ada96c9132c56a8518175ccea49d5f37fcce802e6663ce3757a6",
+    "r5-s3-handoff-run14/native.log": "7bff708715ebe713fdd2e363015a82a36384e24371e654dfa8b2385b758842bf",
+    "r5-s3-handoff-run14/setup-route.json": "7f8b9e4deaf78d889fbdfe2c6d8ee4e25622cf2ac39007f3cbc8ce75bea7259c",
+    "r5-s3-handoff-run14/s3_handoff.exe": "1119e488c660e9b7e91a390c8b3780a970cb48d7f6435d9d31ae4e150d580fdd",
+    "r5-s3-native-run07/result.json": "f93c8ac0464c5873b65f69a94d67bc8d8b9f395d75865e83562f4cac003d9485",
+    "r5-s3-native-run07/actor0.log": "0a608452937cf9e3dc479023cfbccda344b36fa25d8bce19a423fd48a827be5c",
+    "r5-s3-native-run07/actor1.log": "2d0603397e4c42658e5dd844adff272ba3cc55f931adf85721c22590f514ee22",
+    "r5-s3-native-build07/test_soak_r5_walk.exe": "2eed1ea861e95eb465fc4745d251b4f5752733accea216d3f5096d79bf39c91e",
+    "r5-s3-native-build07/build-identity.json": "3aed9302dcf3f52a74ebbe31d290d3395356ad13dd1926214ed62fb937953ad2",
+    "r5-native-run11/build-identity.json": "5bd39358655f1e2762bf984ed209304d0c4e06b3b716d93406838daa7db4d925",
+    "r5-native-run11/test_soak_r5_walk.exe": "bdd3b2f92089374ea4e3cd84090249517c24fe7689d26f5d4ed0e47b83159bad",
+    "r5-native-equivalence09/result.json": "baadf2eb44d43e96ab03eb5a69da4b430c04c188aea3498bef93dfb3bb704fda",
+    "r5-native-equivalence09/actor0.log": "59c19c130e8d428eed345da4a1c460cfdd62a18a88340af54c0d90d53fcb5894",
+    "r5-native-equivalence09/actor1.log": "dc06e2f611a6f2d826ef413cf0172caa860000fc63c5035be6d6d66198983f80",
+    "r5-s3-native-prep07/identity-v3.json": "2517303aa50fadbc7405deb2a3a8174d5e63159fa35b931c21d4966b811b0c52",
+    "r5-s3-native-prep07/test_soak_s3_native.shadow.c": "5fb47335042bb10cf700de6e8414a29da8bd41f85271bd242c773e790ac0a0f6",
+    "r5-native-prep09/identity-v3.json": "4dad08ff3a6fd763aaa741225060a232573a937640b21d45d84b19a423d7580b",
+    "r5-native-prep09/test_soak_r5_walk.v3.shadow.c": "4dc9594134167d98c127c22634f8de10c77fefc2b3376b50c29323568089a0c2",
+    "r5-s3-handoff-prep01/identity.json": "158e7e0ea0d6bc22e185a7da3af48006eb54b01f6c7366c24ec35ab4921e46e3",
+    "r5-s3-handoff-prep01/test_soak_s3_handoff.shadow.c": "e6bd2ec815343dd0e10be401dcfa34f55c1f285539760cad53d76ed008e7298e",
+    "r5-s3-capture03-prep/identity.json": "73bdc4c59c584d6a5ea00996c335868f911a0306e3efe71fd45a5e71a7673790",
+    "r5-s3-capture03-prep/soak_terrain_s3_evict_retry.c": "fc2bff91ad8170f731751958eabb55f43e1c4e31631625b4526f250400b941e7",
+    "r5-frozen/s1-42/planned.p0.route": "2dd00cd9f4d88d2f025c1e6be32c2692d9cb8f4be68d998528880255b912114f",
+    "r5-frozen/s1-42/manifest.json": "bc12d81ad86f0c43888d3e9c172ba7fd0ecc13883850e96f6c9ae289198f9f92",
+    "r5-frozen/s2-42/manifest.json": "1ec9e4c8f60841d1cb465669557f4c0cb21de8f4f43dbe769017592a74625f8b",
+    "r5-s3-run01/world/chests.dat": "9562ef5a226f020f0dea5c5e249894711d6429ddbd1706f3c712e40428d99ef8",
+    "r5-s3-run01/world/chests.dat_old": "9562ef5a226f020f0dea5c5e249894711d6429ddbd1706f3c712e40428d99ef8",
+    "r5-s3-run01/world/level.dat": "b5fa87273cbdff6394d48225883404cdb64150cb2d411269dfab72cdefd4b1d7",
+    "r5-s3-run01/world/level.dat_old": "368e9951557b10c95173fc63a955e24af622dea38423369b89c07ebee5b17336",
+    "r5-s3-run01/world/signs.dat": "51cc03dcaf4556c822f0f93d1768a1286d15ba08504d2710f58a010439536a81",
+    "r5-s3-run01/world/signs.dat_old": "51cc03dcaf4556c822f0f93d1768a1286d15ba08504d2710f58a010439536a81",
+    "r5-s3-run01/world/region/r.-4.4.mcr": "4dd437be263964ac01335a0774d3d2767b7b08ccfc2d40dfc40ce7e1c4c53049",
+    "r5-s3-run01/world/region/r.-4.5.mcr": "f80e1c7deb0feefe5a56dd31fef0695371f994cb2ada55ae75cb73d6101b3c44",
+    "r5-s3-run01/world/region/r.-5.4.mcr": "9ddb9cc267fec68de5a6f79e6002bfe9499a7fe5f4c95c340186f6a7565488e2",
+    "r5-s3-run01/world/region/r.-5.5.mcr": "0bc75956c564e08429c2147897de1807bef8d77d57bd3004e4c7809df0c96932",
+    "r5-s3-run01/world/DIM-1/region/r.-1.0.mcr": "5ad51b0a513f67d9de729db9d9c8e8df4d999baff54543ae984b35264be4fbc4"
+  },
+  "planned_ow_biomes": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    11
+  ],
+  "visited_ow_biomes": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    11
+  ],
+  "host_outward_blocks_by_declared_spawn": {
+    "original_s1_declared": 3899.724508595503,
+    "generated_setup_declared": 3930.816746271242
+  },
+  "nether_visited_witnesses": {
+    "netherrack_hills": {
+      "ms": 23450,
+      "point": [
+        -303,
+        84,
+        269
+      ],
+      "feet_y": 84.00000299999999,
+      "support_block": 87,
+      "on_ground": true
+    },
+    "soul_sand": {
+      "ms": 65150,
+      "point": [
+        -324,
+        66,
+        195
+      ],
+      "feet_y": 65.87500299999999,
+      "support_block": 88,
+      "on_ground": true
+    }
+  },
+  "actor_terminals": [
+    {
+      "event": "generated_walk_result",
+      "status": "PASS",
+      "actor": 0,
+      "dimension": 0,
+      "seed": 42,
+      "observed_ms": 1800000,
+      "requested_seconds": 1800,
+      "measured_ticks": 36000,
+      "measured_physics_calls": 36000,
+      "first_controller_ms": 50,
+      "terminal_ticks": 2,
+      "terminal_observed_ms": 1800100,
+      "max_radial_blocks": 3930.31665,
+      "end_radial_blocks": 3930.31665,
+      "terminal_end_radial_blocks": 3930.630127,
+      "windows": 6,
+      "waypoint": 4798,
+      "replans": 0,
+      "controller_ended": true,
+      "failure": "",
+      "loaded_columns": 918,
+      "evicted_columns": 909
+    },
+    {
+      "event": "generated_walk_result",
+      "status": "PASS",
+      "actor": 1,
+      "dimension": -1,
+      "seed": 42,
+      "observed_ms": 1800000,
+      "requested_seconds": 1800,
+      "measured_ticks": 36000,
+      "measured_physics_calls": 36000,
+      "first_controller_ms": 50,
+      "terminal_ticks": 3,
+      "terminal_observed_ms": 1800150,
+      "max_radial_blocks": 111.688934,
+      "end_radial_blocks": 28.465694,
+      "terminal_end_radial_blocks": 28.639753,
+      "windows": 6,
+      "waypoint": 365,
+      "replans": 0,
+      "controller_ended": true,
+      "failure": "",
+      "loaded_columns": 657,
+      "evicted_columns": 648
+    }
+  ]
+}

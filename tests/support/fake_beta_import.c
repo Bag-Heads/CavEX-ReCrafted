@@ -58,3 +58,11 @@ void beta_import_set_selector(bi_select_fn fn) {
 }
 
 void beta_import_recover(void) {}
+
+uint8_t* beta_import_pack_blur(const char* pack_dir, size_t* width,
+							   size_t* height, bool* importer_pack) {
+	(void)pack_dir;
+	*width = *height = 0;
+	*importer_pack = false;
+	return NULL; /* no jar in the headless suites: the bundled view */
+}

@@ -603,6 +603,64 @@ static void check_world_list(bool published) {
 	assert(visible == (published ? 2 : 1)); check_source();
 }
 
+/* LANE 3 WAVE 2B: a cleanup that FAILS after Cancel (the REMOVE fault).
+ * Cancel with most of the tree written, then removal number n of the cleanup
+ * fails, for n = 0 .. until a cleanup has fewer removals than that: copied
+ * files, the sub-directories, the root marker, the root directory and the
+ * journal are each hit. Every case: FAILED / cleanup_error with the path
+ * named; the source byte-identical; the leftover still authorised for
+ * recovery (the journal names it; the folder is marked, or empty, or gone);
+ * the world list hides it; release changes nothing on disk; and the next
+ * survey removes exactly the leftover. */
+static void test_cancel_cleanup_fault(void) {
+	uint64_t source_before = snapshot_tree(source);
+	size_t inside = 0, root = 0, journal = 0;
+	bool finished = false;
+	for(size_t n = 0; !finished; n++) {
+		assert(n < 200);
+		struct world_copy* c = ready_copy();
+		const struct world_copy_result* r = world_copy_get_result(c);
+		world_copy_start(c, UINT64_MAX);
+		while(r->copied_bytes * 4 < r->bytes * 3) assert(world_copy_step(c, 1) == WORLD_COPY_COPYING);
+		char destination[WORLD_COPY_PATH_MAX], marker[WORLD_COPY_PATH_MAX];
+		strcpy(destination, r->destination);
+		path_join(marker, sizeof(marker), destination, ".incomplete");
+		assert(exists(marker) && has_journal(destination) && child_count(destination) > 2);
+		world_copy_test_fail_after(c, WORLD_COPY_FAULT_REMOVE, n);
+		world_copy_cancel(c);
+		drain(c);
+		if(r->state == WORLD_COPY_CANCELLED) {
+			/* fewer than n + 1 removals: the fault was never reached */
+			assert(!r->cleanup_error && r->error == WORLD_COPY_OK);
+			assert(!exists(destination) && !has_journal(destination));
+			assert(world_copy_destroy(c) == WORLD_COPY_OK);
+			finished = true;
+		} else {
+			assert(r->state == WORLD_COPY_FAILED && r->error == WORLD_COPY_CLEANUP_ERROR);
+			assert(r->cleanup_error == EIO && r->system_error == EIO);
+			size_t dlen = strlen(destination);
+			if(!strcmp(r->error_path, destination)) root++;
+			else if(!strncmp(r->error_path, destination, dlen) && r->error_path[dlen] == '/') inside++;
+			else { assert(r->error_path[0] && !exists(destination)); journal++; }
+			/* the evidence a later survey needs */
+			assert(has_journal(destination));
+			assert(!exists(destination) || exists(marker) || child_count(destination) == 0);
+			uint64_t disk = snapshot_tree(fixture);
+			world_copy_release(c);
+			assert(world_copy_test_open_handles() == 0 && snapshot_tree(fixture) == disk);
+			check_world_list(false); /* the leftover is not offered as a world */
+			c = ready_copy(); /* the next survey recovers it */
+			assert(!exists(destination) && !has_journal(destination));
+			assert(world_copy_destroy(c) == WORLD_COPY_OK);
+		}
+		assert(child_count(fixture) == 1);
+		assert(snapshot_tree(source) == source_before); check_source();
+	}
+	printf("world_copy: cleanup fault after cancel: %u inside the tree, %u at the root (marker, folder), %u at the journal\n",
+		(unsigned)inside, (unsigned)root, (unsigned)journal);
+	assert(inside >= 2 && root == 2 && journal == 1);
+}
+
 static void test_crash_every_boundary(void) {
 	bool journal_only = false, empty_unmarked = false, marked = false, ready = false, mid_copy = false;
 	bool published_journal = false, done_seen = false;
@@ -804,6 +862,7 @@ int main(int argc, char** argv) {
 	test_copy_faults();
 	test_low_space_cancel_and_creation_collision();
 	test_interruption_recovery(argv[0]);
+	test_cancel_cleanup_fault();
 	test_crash_every_boundary();
 	test_recovery_ownership();
 	test_unmarked_recovery();
@@ -811,6 +870,6 @@ int main(int argc, char** argv) {
 	erase_copy_fixture(source);
 	assert(child_count(fixture) == 1 && child_count(source) == 0);
 	assert(remove_dir(source) == 0 && remove_dir(fixture) == 0);
-	puts("world_copy: PASS (bounded survey/copy, hashes, gzip LevelName, collisions, write/close/flush faults, low space, cancel, journal-gated every-boundary visibility including mkdir before marker, absent/empty/complete recovery, nonempty unmarked preservation, disk-neutral release)");
+	puts("world_copy: PASS (bounded survey/copy, hashes, gzip LevelName, collisions, write/close/flush faults, low space, cancel, a failing cleanup after cancel at every removal, journal-gated every-boundary visibility including mkdir before marker, absent/empty/complete recovery, nonempty unmarked preservation, disk-neutral release)");
 	return 0;
 }

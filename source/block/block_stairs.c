@@ -195,7 +195,7 @@ static size_t drop_cobblestone(struct block_info* this, struct item_data* it,
 }
 
 struct block block_wooden_stairs = {
-	.name = "Stairs",
+	.name = "Wooden Stairs",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial1,
@@ -232,7 +232,7 @@ struct block block_wooden_stairs = {
 };
 
 struct block block_stone_stairs = {
-	.name = "Stairs",
+	.name = "Stone Stairs",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial2,

@@ -61,17 +61,17 @@
   "files": [
     {
       "file": "ms2_12345_client.gz",
-      "compressed_bytes": 500579,
-      "sha256": "65997e7f227d046ebce80b94664887cadd83a8350525e0bcd647694cb2bdb59e",
-      "decoded_bytes": 2377188,
-      "decoded_sha256": "32bd44b18e178e0160521e37a201aa19c86a2f8a8ab9e0eb135eb13fc06611ca"
+      "compressed_bytes": 500621,
+      "sha256": "568989b279d9bda455bed882bcad8b926a8542576ec7b8e287d2616546e5c7d9",
+      "decoded_bytes": 2380608,
+      "decoded_sha256": "d1b55ab4f56c254a8fd8a1109e3847eb6a4befa2555daec7ac26a9d7715108cb"
     },
     {
       "file": "ms2_12345_render.gz",
-      "compressed_bytes": 4586921,
-      "sha256": "1ec6964bacb71288a01281d24a7566d0a0c5c9d1fe35d0ebbe880b3e70d4eecb",
+      "compressed_bytes": 4588004,
+      "sha256": "99525c96f0042f16bc65428e6d82dec8e0de7aca2badf8ea9bbd35a8a85586ff",
       "decoded_bytes": 25187728,
-      "decoded_sha256": "823a38e9f43891ab1d763ab214acdbf4396fa5826035f0f2d5f8ebd3312f701f"
+      "decoded_sha256": "4799fd100d9b55ff5e32e50e71fa483dd24e408bfbadee16d50ae6c3ab98be42"
     },
     {
       "file": "ms2_12345_server.gz",
@@ -82,24 +82,24 @@
     },
     {
       "file": "ms2_42_client.gz",
-      "compressed_bytes": 321907,
-      "sha256": "5d01df19eb7b4fa1cc4e35ff29c601a0072bcef97f1d99196fc3b451546e7d9f",
-      "decoded_bytes": 1957032,
-      "decoded_sha256": "cab2663c88e5d7c98e51db21ea3d7ea2e7e9a2ea049bc54bf083da361be5b8f9"
+      "compressed_bytes": 320792,
+      "sha256": "ee8dd729d8e9903cd866173ff0a3d568b15f059a700330e5c34e0aeeb8faafdc",
+      "decoded_bytes": 1943676,
+      "decoded_sha256": "2c9ac5f2b353c09c3deaab473468db435a43e983a8aa05a20ae263e9ea5b055b"
     },
     {
       "file": "ms2_42_render.gz",
-      "compressed_bytes": 5393398,
-      "sha256": "acf3f8efcb1e26ec3cd8b07e4db52b7fdb1c228309f93e7db31e72b668c909d3",
+      "compressed_bytes": 5395983,
+      "sha256": "1e3d5529d2be5d920918d7f2db951076daea9debe6da701e502a04556f34d50d",
       "decoded_bytes": 27995356,
-      "decoded_sha256": "32b24c69a73f997d47edaf7d866d30df730e657de4de3a8865192e4d7cf4a4bb"
+      "decoded_sha256": "1dc3ffe1cbb1c5807dbc5fc1f0b837b5565d87626020f8eda11aba53be0441e0"
     },
     {
       "file": "ms2_42_server.gz",
-      "compressed_bytes": 26217,
-      "sha256": "19b5956b5a35c79a623a3ad4e672479ad4eba959e40105592c4fb2afb7f608f8",
+      "compressed_bytes": 26589,
+      "sha256": "e2f832b7418414cb922c1484d5b74bd943591a16acea0cbea47cb9b6a51e6619",
       "decoded_bytes": 56112,
-      "decoded_sha256": "cb216682666aafb335d4a4bb27b154e0ebc14d2c1438698c56c3140f5ac90d34"
+      "decoded_sha256": "451312d1d8756a520cee1507a030adeb76a2c7fbbcaf6ce66f58d34511dd92cc"
     }
   ],
   "fast_repin": {
@@ -440,5 +440,670 @@
     "complete_equivalence": "All six decoded HEAD+queue-only tapes exactly equal main, including unchanged seed42 render. No other batch change needed.",
     "stress_cause": "c16ebd6bd alone: reverting only launch height2.83->2.43 at HEAD reproduces04c925c187fcfb46; HEAD equals main307259424-byte stress stream; newba1ba693ff721f0e. First divergence tick1/entity11(arrow)/byte285 position: Y6.290963173->6.547310829.",
     "unmodified_checks": "All original full-tape comparators, assertions, fixture inputs and format retained; seed42 render file unchanged."
+  },
+  "fix012_1104_spawner_repin": {
+    "spawner_ordinal": 76,
+    "seeds": {
+      "12345": {
+        "old_rows": 66033,
+        "new_rows": 66047,
+        "spawner_rows": 14,
+        "first_added_rows": [
+          25,
+          52,
+          2610,
+          2677,
+          4986,
+          5041,
+          5170,
+          10225,
+          12877,
+          33215
+        ],
+        "old_equals_new_after_remove_spawner_and_renumber": true,
+        "first_raw_divergence": [
+          25,
+          [
+            0,
+            25,
+            1,
+            8,
+            3326940476,
+            1648028320,
+            1622657009,
+            694956018,
+            1253846536
+          ],
+          [
+            76,
+            25,
+            1,
+            7,
+            4287647263,
+            2874759698,
+            2286433162,
+            3759120192,
+            2711688592
+          ]
+        ],
+        "first_normalized_divergences": [],
+        "old_decoded_sha256": "32bd44b18e178e0160521e37a201aa19c86a2f8a8ab9e0eb135eb13fc06611ca",
+        "new_decoded_sha256": "d7a1d31d3ce90ba5e828e2987ca4ec137074e100e1b26910ae001aca54176215",
+        "server_identical": true,
+        "server_old_sha256": "000923ce94d4bdf2e375d89758d4b1148f884ddc4e30d538aa67eac8164dfa7d",
+        "server_new_sha256": "000923ce94d4bdf2e375d89758d4b1148f884ddc4e30d538aa67eac8164dfa7d"
+      },
+      "42": {
+        "old_rows": 54362,
+        "new_rows": 54374,
+        "spawner_rows": 12,
+        "first_added_rows": [
+          141,
+          288,
+          566,
+          624,
+          679,
+          1055,
+          1400,
+          2204,
+          4034,
+          6898
+        ],
+        "old_equals_new_after_remove_spawner_and_renumber": true,
+        "first_raw_divergence": [
+          141,
+          [
+            0,
+            141,
+            1,
+            60,
+            3612785273,
+            1230128873,
+            1737840901,
+            1853831313,
+            2881302634
+          ],
+          [
+            76,
+            141,
+            1,
+            59,
+            1273870407,
+            316268550,
+            3388269837,
+            3765832416,
+            841290975
+          ]
+        ],
+        "first_normalized_divergences": [],
+        "old_decoded_sha256": "cab2663c88e5d7c98e51db21ea3d7ea2e7e9a2ea049bc54bf083da361be5b8f9",
+        "new_decoded_sha256": "996bbdd784492484846ff585e8b071f16c1bee0a948a7312d7fe20fe7795403b",
+        "server_identical": true,
+        "server_old_sha256": "cb216682666aafb335d4a4bb27b154e0ebc14d2c1438698c56c3140f5ac90d34",
+        "server_new_sha256": "cb216682666aafb335d4a4bb27b154e0ebc14d2c1438698c56c3140f5ac90d34"
+      }
+    },
+    "old_head": "7062ee218be4a76c632850c411bd7a5a6a151d89",
+    "old_head_reproduction": {
+      "log": "C:/tmp/cavex-jobs/fix012-1104/TRIAGE-1107-head-runs.log",
+      "log_sha256": "c7bf80146fd7890cd0b17f1fbea5a77bc2b27ec8606498b2fd9bb60c9a745901",
+      "test": "test_column_dedup_state_equiv",
+      "passes": 3,
+      "seconds": [
+        104.92,
+        100.4,
+        99.34
+      ],
+      "source": "Lead-provided clean HEAD clone experiment; clone removed by triage worker, not rerun here."
+    },
+    "cause": "CRPC_SPAWNER=76 adds 14/12 cosmetic RPC boundaries. Removing only these records and renumbering sequence reproduces ALL old client bytes. Both complete server streams are identical. No particle fields are in this trace; column_dedup_prefix.c is linked only into test_column_dedup_overlay.",
+    "evidence": "C:/tmp/cavex-jobs/fix012-1104/s4/fixreds-trace-compare.json; fixreds-green1-3.log; fixreds-trace-compare.py"
+  },
+  "skyred3_repin": {
+    "ruling": "maintainer fast re-pin 2026-10-11",
+    "head_control": "8cfd4579151f20c170eff770dad3cd67f9f09a0a",
+    "old_files": [
+      {
+        "file": "ms2_12345_client.gz",
+        "compressed_bytes": 500838,
+        "sha256": "f47101cd494efd3e66988dd1b8c1323022e5dc0fc303a895910e608615e311d2",
+        "decoded_bytes": 2380572,
+        "decoded_sha256": "6abc8a67e6c0e2f92911c24e93079a9fa549361049b5e3b4e07eaff105782d35"
+      },
+      {
+        "file": "ms2_12345_render.gz",
+        "compressed_bytes": 4586921,
+        "sha256": "1ec6964bacb71288a01281d24a7566d0a0c5c9d1fe35d0ebbe880b3e70d4eecb",
+        "decoded_bytes": 25187728,
+        "decoded_sha256": "823a38e9f43891ab1d763ab214acdbf4396fa5826035f0f2d5f8ebd3312f701f"
+      },
+      {
+        "file": "ms2_12345_server.gz",
+        "compressed_bytes": 28909,
+        "sha256": "a7e67d5a1a1c8f764bdd01277052c46bfd8ace381ac9bf569fdb265c7f5e0108",
+        "decoded_bytes": 56112,
+        "decoded_sha256": "000923ce94d4bdf2e375d89758d4b1148f884ddc4e30d538aa67eac8164dfa7d"
+      },
+      {
+        "file": "ms2_42_client.gz",
+        "compressed_bytes": 321155,
+        "sha256": "3edb42b895dcae14643db6e0766eb88a267abf5313203cfa465ea338c47738cb",
+        "decoded_bytes": 1943640,
+        "decoded_sha256": "c94b845338c01759c831d15ef06b9b193fabfecf631a0321bf1725be9f657e4d"
+      },
+      {
+        "file": "ms2_42_render.gz",
+        "compressed_bytes": 5393398,
+        "sha256": "acf3f8efcb1e26ec3cd8b07e4db52b7fdb1c228309f93e7db31e72b668c909d3",
+        "decoded_bytes": 27995356,
+        "decoded_sha256": "32b24c69a73f997d47edaf7d866d30df730e657de4de3a8865192e4d7cf4a4bb"
+      },
+      {
+        "file": "ms2_42_server.gz",
+        "compressed_bytes": 26589,
+        "sha256": "e2f832b7418414cb922c1484d5b74bd943591a16acea0cbea47cb9b6a51e6619",
+        "decoded_bytes": 56112,
+        "decoded_sha256": "451312d1d8756a520cee1507a030adeb76a2c7fbbcaf6ce66f58d34511dd92cc"
+      }
+    ],
+    "new_files": [
+      {
+        "file": "ms2_12345_client.gz",
+        "compressed_bytes": 500630,
+        "sha256": "93e2c5a9e16c6971298a6044e128080cf7addf991caf44a44b0fc29da3e88012",
+        "decoded_bytes": 2380572,
+        "decoded_sha256": "35a71f21e0dd760d623d067705914f3e8def9ed7bf256ee7edcd0b178c7adc64"
+      },
+      {
+        "file": "ms2_12345_render.gz",
+        "compressed_bytes": 4586929,
+        "sha256": "ae9b65c9ca3ca5dd823c9b51e77fc33c379baebca8735f2cdda53658afd46510",
+        "decoded_bytes": 25187728,
+        "decoded_sha256": "17ba300b9035bc6ce6d3932b7bd41bf7503241e0ba2bee4addf3c94e45e44830"
+      },
+      {
+        "file": "ms2_12345_server.gz",
+        "compressed_bytes": 28909,
+        "sha256": "a7e67d5a1a1c8f764bdd01277052c46bfd8ace381ac9bf569fdb265c7f5e0108",
+        "decoded_bytes": 56112,
+        "decoded_sha256": "000923ce94d4bdf2e375d89758d4b1148f884ddc4e30d538aa67eac8164dfa7d"
+      },
+      {
+        "file": "ms2_42_client.gz",
+        "compressed_bytes": 320767,
+        "sha256": "34c987268f909cd4f5d5761f91a1f16b6c18e51a2531811cc78587fe9919e124",
+        "decoded_bytes": 1943640,
+        "decoded_sha256": "a7c89fb416406562389a48aad17a838df653c58bde976b6a8f1dd12580a94a15"
+      },
+      {
+        "file": "ms2_42_render.gz",
+        "compressed_bytes": 5393398,
+        "sha256": "acf3f8efcb1e26ec3cd8b07e4db52b7fdb1c228309f93e7db31e72b668c909d3",
+        "decoded_bytes": 27995356,
+        "decoded_sha256": "32b24c69a73f997d47edaf7d866d30df730e657de4de3a8865192e4d7cf4a4bb"
+      },
+      {
+        "file": "ms2_42_server.gz",
+        "compressed_bytes": 26589,
+        "sha256": "e2f832b7418414cb922c1484d5b74bd943591a16acea0cbea47cb9b6a51e6619",
+        "decoded_bytes": 56112,
+        "decoded_sha256": "451312d1d8756a520cee1507a030adeb76a2c7fbbcaf6ce66f58d34511dd92cc"
+      }
+    ],
+    "repetitions": 8,
+    "ticks_per_seed": 2000,
+    "evidence": "C:/tmp/cavex-jobs/fix012-1104/idxcheck/skyred/RESULT-SKYRED3.md",
+    "first_client": {
+      "12345": {
+        "first_byte": 3840,
+        "record_zero_based": 106,
+        "old_row": [
+          4294967295,
+          107,
+          1,
+          32,
+          3049032291,
+          2958831834,
+          334558889,
+          554200954,
+          4165201589
+        ],
+        "new_row": [
+          4294967295,
+          107,
+          1,
+          32,
+          3049032291,
+          2958831834,
+          2142533525,
+          3558186175,
+          4165201589
+        ],
+        "previous_new_row": [
+          0,
+          106,
+          1,
+          32,
+          3049032291,
+          2958831834,
+          2142533525,
+          3558186175,
+          4165201589
+        ],
+        "old_bytes": 2380572,
+        "new_bytes": 2380572
+      },
+      "42": {
+        "first_byte": 2116,
+        "record_zero_based": 58,
+        "old_row": [
+          4294967295,
+          59,
+          1,
+          32,
+          600275755,
+          2639146481,
+          1995879896,
+          3806056678,
+          2962767225
+        ],
+        "new_row": [
+          4294967295,
+          59,
+          1,
+          32,
+          600275755,
+          2639146481,
+          1995879896,
+          3905515086,
+          2962767225
+        ],
+        "previous_new_row": [
+          0,
+          58,
+          1,
+          32,
+          600275755,
+          2639146481,
+          1995879896,
+          3905515086,
+          2962767225
+        ],
+        "old_bytes": 1943640,
+        "new_bytes": 1943640
+      }
+    },
+    "first_drop": {
+      "12345": {
+        "first_divergent_client_sequence": 107,
+        "first_byte": 3840,
+        "first_field": "Sky",
+        "event": "post-drain (-1)",
+        "previous_equal_drain_sequence": 92,
+        "before_this_drain_all_client_records_equal": true,
+        "new_drain_preserves_preceding_snapshot": true,
+        "piston_events_before_difference": 0,
+        "dropped_set_block_inputs_since_previous_equal_drain": [
+          {
+            "seed": 12345,
+            "tick": 7,
+            "seq": 94,
+            "xyz": [
+              64,
+              8,
+              14
+            ],
+            "id": 11,
+            "meta": 0,
+            "sky": 0,
+            "torch": 0,
+            "absent": 1,
+            "far": 0
+          },
+          {
+            "seed": 12345,
+            "tick": 7,
+            "seq": 95,
+            "xyz": [
+              64,
+              10,
+              5
+            ],
+            "id": 11,
+            "meta": 0,
+            "sky": 0,
+            "torch": 0,
+            "absent": 1,
+            "far": 0
+          },
+          {
+            "seed": 12345,
+            "tick": 7,
+            "seq": 97,
+            "xyz": [
+              79,
+              6,
+              23
+            ],
+            "id": 11,
+            "meta": 0,
+            "sky": 0,
+            "torch": 0,
+            "absent": 1,
+            "far": 0
+          },
+          {
+            "seed": 12345,
+            "tick": 7,
+            "seq": 98,
+            "xyz": [
+              78,
+              8,
+              28
+            ],
+            "id": 11,
+            "meta": 0,
+            "sky": 0,
+            "torch": 0,
+            "absent": 1,
+            "far": 0
+          },
+          {
+            "seed": 12345,
+            "tick": 7,
+            "seq": 99,
+            "xyz": [
+              78,
+              5,
+              18
+            ],
+            "id": 11,
+            "meta": 0,
+            "sky": 0,
+            "torch": 0,
+            "absent": 1,
+            "far": 0
+          },
+          {
+            "seed": 12345,
+            "tick": 7,
+            "seq": 100,
+            "xyz": [
+              75,
+              6,
+              31
+            ],
+            "id": 11,
+            "meta": 0,
+            "sky": 0,
+            "torch": 0,
+            "absent": 1,
+            "far": 0
+          }
+        ],
+        "causal_control": "Candidate client_interface with HEAD world reproduces complete candidate tape; first differing boundary follows these absent-column SET_BLOCK inputs. All preceding records match HEAD."
+      },
+      "42": {
+        "first_divergent_client_sequence": 59,
+        "first_byte": 2116,
+        "first_field": "Block",
+        "event": "post-drain (-1)",
+        "previous_equal_drain_sequence": 46,
+        "before_this_drain_all_client_records_equal": true,
+        "new_drain_preserves_preceding_snapshot": true,
+        "piston_events_before_difference": 0,
+        "dropped_set_block_inputs_since_previous_equal_drain": [
+          {
+            "seed": 42,
+            "tick": 7,
+            "seq": 47,
+            "xyz": [
+              48,
+              8,
+              41
+            ],
+            "id": 11,
+            "meta": 0,
+            "sky": 0,
+            "torch": 15,
+            "absent": 1,
+            "far": 0
+          },
+          {
+            "seed": 42,
+            "tick": 7,
+            "seq": 48,
+            "xyz": [
+              6,
+              4,
+              62
+            ],
+            "id": 11,
+            "meta": 0,
+            "sky": 0,
+            "torch": 15,
+            "absent": 1,
+            "far": 0
+          },
+          {
+            "seed": 42,
+            "tick": 7,
+            "seq": 49,
+            "xyz": [
+              12,
+              8,
+              55
+            ],
+            "id": 11,
+            "meta": 0,
+            "sky": 0,
+            "torch": 15,
+            "absent": 1,
+            "far": 0
+          },
+          {
+            "seed": 42,
+            "tick": 7,
+            "seq": 50,
+            "xyz": [
+              8,
+              8,
+              61
+            ],
+            "id": 11,
+            "meta": 0,
+            "sky": 0,
+            "torch": 15,
+            "absent": 1,
+            "far": 0
+          },
+          {
+            "seed": 42,
+            "tick": 7,
+            "seq": 51,
+            "xyz": [
+              53,
+              2,
+              -14
+            ],
+            "id": 11,
+            "meta": 0,
+            "sky": 0,
+            "torch": 15,
+            "absent": 1,
+            "far": 0
+          }
+        ],
+        "causal_control": "Candidate client_interface with HEAD world reproduces complete candidate tape; first differing boundary follows these absent-column SET_BLOCK inputs. All preceding records match HEAD."
+      }
+    },
+    "render": "21 dirty-generation fields only; first record 856/tick 861, offset 7976252:171->169; every other byte identical; seed42 identical",
+    "isolation": "HEAD reproduces all six old tapes; candidate client_interface + HEAD world reproduces all six candidate tapes; server tapes unchanged",
+    "authority": "ChunkProviderClient.java:49-53 and EmptyChunk.java:41-61/84-92; regression traces, not a Beta oracle"
+  },
+  "c59_world_bottom_mirror_repin": {
+    "card": "WORLD-BOTTOM-MIRROR (C58 fix 6be2a5797, C59 re-pin)",
+    "reason": "render_block.c SIDE_BOTTOM now samples Beta renderBottomFace u = 16x, v = 16z (RenderBlocks.java:2854-2873,2926-2937), was v = 16 - 16z; only the texcoord v of world-cube bottom quads changes",
+    "cause_check": "the base 98c521008 (old render_block.c) passes test_column_dedup_render_equiv against the old pins; the fix fails it at render offset 2082 tick 5",
+    "decode_check": [
+      "C59 ms2_12345_render: 2000 records, 279596 quads, 31484 changed (all bottom-wound v mirrors), 601 lists changed, by list {1: 31484}, first (record, list, decoded byte) (0, 1, 2102); decoded 25187728==25187728 bytes",
+      "C59 ms2_42_render: 2000 records, 305444 quads, 31480 changed (all bottom-wound v mirrors), 747 lists changed, by list {1: 31480}, first (record, list, decoded byte) (1, 1, 2672); decoded 27995356==27995356 bytes"
+    ],
+    "decode_rule": "merge/c59_dedup_check.py: every record header, has flag, list header and non-bottom list (k % 13 not in {1,7}) byte-identical; every changed quad horizontal, SIDE_BOTTOM-wound, positions/light/tint equal, u equal, v mirrored inside the quad; equal decoded length",
+    "unchanged": "ms2_*_client.gz and ms2_*_server.gz (state tapes carry no mesh bytes)",
+    "old_files": [
+      {
+        "file": "ms2_12345_render.gz",
+        "compressed_bytes": 4586929,
+        "sha256": "ae9b65c9ca3ca5dd823c9b51e77fc33c379baebca8735f2cdda53658afd46510",
+        "decoded_bytes": 25187728,
+        "decoded_sha256": "17ba300b9035bc6ce6d3932b7bd41bf7503241e0ba2bee4addf3c94e45e44830"
+      },
+      {
+        "file": "ms2_42_render.gz",
+        "compressed_bytes": 5393398,
+        "sha256": "acf3f8efcb1e26ec3cd8b07e4db52b7fdb1c228309f93e7db31e72b668c909d3",
+        "decoded_bytes": 27995356,
+        "decoded_sha256": "32b24c69a73f997d47edaf7d866d30df730e657de4de3a8865192e4d7cf4a4bb"
+      }
+    ],
+    "new_files": [
+      {
+        "file": "ms2_12345_render.gz",
+        "compressed_bytes": 4588004,
+        "sha256": "99525c96f0042f16bc65428e6d82dec8e0de7aca2badf8ea9bbd35a8a85586ff",
+        "decoded_bytes": 25187728,
+        "decoded_sha256": "4799fd100d9b55ff5e32e50e71fa483dd24e408bfbadee16d50ae6c3ab98be42"
+      },
+      {
+        "file": "ms2_42_render.gz",
+        "compressed_bytes": 5395983,
+        "sha256": "1e3d5529d2be5d920918d7f2db951076daea9debe6da701e502a04556f34d50d",
+        "decoded_bytes": 27995356,
+        "decoded_sha256": "1dc3ffe1cbb1c5807dbc5fc1f0b837b5565d87626020f8eda11aba53be0441e0"
+      }
+    ],
+    "evidence": "C:/tmp/cavex-jobs/fix012-1104/merge/C58-BOTTOMMIRROR-RESULT.md (Round 2) and C59-R1.log"
+  },
+  "prered3_fire_flag_repin": {
+    "card": "PRE-RED-3 (FIRE-OVERLAY f185223ce, accepted release-blocker fix; re-pin 2026-11-23)",
+    "ruling": "maintainer fast re-pin 2026-10-11; same shape as fix012_1104_spawner_repin",
+    "fire_ordinal": 65,
+    "old_head": "770a9f10e (parent of f185223ce)",
+    "old_head_reproduction": "test_column_dedup_state_equiv PASS on 770a9f10e against the old pins; FAIL on f185223ce at client offset 504, tick 1, client 15 (merge/prered3/dedup-parent-770a9f10e.log, dedup-first-bad-f185223ce.log)",
+    "new_head": "4466e16e2 (product) + PRE-RED-3 test commits",
+    "new_head_captures": "3 complete --capture walks, all four state tapes byte-identical (compressed) 3/3",
+    "cause": "f185223ce publishes the solo host's CRPC_LOCAL_PLAYER_FIRE=65 on change (server_local_publish_split_fire); nothing was sent before, so the first tick after the player finished loading publishes the flag once (off). This walk never burns, respawns or admits a guest, so each seed gains exactly ONE presentation-only client row. Removing that row and renumbering the client sequence reproduces every old client byte; the row carries the same reset / full count / five plane hashes as the row before it (no voxel, height or light byte moved). Both server tapes are byte-identical; the render tapes are not touched.",
+    "old_files": [
+      {
+        "file": "ms2_12345_client.gz",
+        "compressed_bytes": 500630,
+        "sha256": "93e2c5a9e16c6971298a6044e128080cf7addf991caf44a44b0fc29da3e88012",
+        "decoded_bytes": 2380572,
+        "decoded_sha256": "35a71f21e0dd760d623d067705914f3e8def9ed7bf256ee7edcd0b178c7adc64"
+      },
+      {
+        "file": "ms2_42_client.gz",
+        "compressed_bytes": 320767,
+        "sha256": "34c987268f909cd4f5d5761f91a1f16b6c18e51a2531811cc78587fe9919e124",
+        "decoded_bytes": 1943640,
+        "decoded_sha256": "a7c89fb416406562389a48aad17a838df653c58bde976b6a8f1dd12580a94a15"
+      }
+    ],
+    "seeds": {
+      "12345": {
+        "old_rows": 66127,
+        "new_rows": 66128,
+        "fire_rows": 1,
+        "fire_row_indices": [
+          14
+        ],
+        "fire_row_state_equals_previous_row": true,
+        "old_equals_new_after_remove_fire_and_renumber": true,
+        "first_raw_divergence": [
+          14,
+          [
+            12,
+            15,
+            1,
+            4,
+            1769555488,
+            1769326195,
+            193504641,
+            3311568230,
+            3430719453
+          ],
+          [
+            65,
+            15,
+            1,
+            4,
+            1769555488,
+            1769326195,
+            193504641,
+            3311568230,
+            3430719453
+          ]
+        ],
+        "first_raw_divergence_byte": 504,
+        "old_decoded_bytes": 2380572,
+        "new_decoded_bytes": 2380608,
+        "old_decoded_sha256": "35a71f21e0dd760d623d067705914f3e8def9ed7bf256ee7edcd0b178c7adc64",
+        "new_decoded_sha256": "d1b55ab4f56c254a8fd8a1109e3847eb6a4befa2555daec7ac26a9d7715108cb",
+        "old_sha256": "93e2c5a9e16c6971298a6044e128080cf7addf991caf44a44b0fc29da3e88012",
+        "new_sha256": "568989b279d9bda455bed882bcad8b926a8542576ec7b8e287d2616546e5c7d9",
+        "old_compressed_bytes": 500630,
+        "new_compressed_bytes": 500621,
+        "server_identical": true,
+        "server_sha256": "a7e67d5a1a1c8f764bdd01277052c46bfd8ace381ac9bf569fdb265c7f5e0108"
+      },
+      "42": {
+        "old_rows": 53990,
+        "new_rows": 53991,
+        "fire_rows": 1,
+        "fire_row_indices": [
+          9
+        ],
+        "fire_row_state_equals_previous_row": true,
+        "old_equals_new_after_remove_fire_and_renumber": true,
+        "first_raw_divergence": [
+          9,
+          [
+            12,
+            10,
+            1,
+            4,
+            4014210676,
+            2001984121,
+            971819170,
+            3244171436,
+            716480729
+          ],
+          [
+            65,
+            10,
+            1,
+            4,
+            4014210676,
+            2001984121,
+            971819170,
+            3244171436,
+            716480729
+          ]
+        ],
+        "first_raw_divergence_byte": 324,
+        "old_decoded_bytes": 1943640,
+        "new_decoded_bytes": 1943676,
+        "old_decoded_sha256": "a7c89fb416406562389a48aad17a838df653c58bde976b6a8f1dd12580a94a15",
+        "new_decoded_sha256": "2c9ac5f2b353c09c3deaab473468db435a43e983a8aa05a20ae263e9ea5b055b",
+        "old_sha256": "34c987268f909cd4f5d5761f91a1f16b6c18e51a2531811cc78587fe9919e124",
+        "new_sha256": "ee8dd729d8e9903cd866173ff0a3d568b15f059a700330e5c34e0aeeb8faafdc",
+        "old_compressed_bytes": 320767,
+        "new_compressed_bytes": 320792,
+        "server_identical": true,
+        "server_sha256": "e2f832b7418414cb922c1484d5b74bd943591a16acea0cbea47cb9b6a51e6619"
+      }
+    },
+    "evidence": "C:/tmp/cavex-jobs/fix012-1104/merge/PRE-RED-3-RESULT.md; merge/prered3/dedup-trace-compare.json; merge/prered3/dedup_fire_repin.py"
   }
 }

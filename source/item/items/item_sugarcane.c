@@ -38,7 +38,7 @@ static bool onItemPlace(struct server_local* s, struct server_player* actor, str
 }
 
 struct item item_sugarcane = {
-	.name = "Sugarcane",
+	.name = "Sugar Canes",
 	.has_damage = false,
 	.max_stack = 64,
 	.fuel = 0,

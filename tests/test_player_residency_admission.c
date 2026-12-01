@@ -706,6 +706,11 @@ static uint64_t body_hash(uint64_t h, const struct server_player* p) {
 static void equiv_run(bool gate, uint64_t* trace, unsigned* rejects) {
 	server_local_test_set_residency_admission(gate);
 	struct server_local* s = admitted_fixture();
+	/* Loading takes a host-dependent number of updates. Start each trace at
+	 * the same save-batch phase, without discarding any retiring owner. */
+	for(unsigned i = 0; i < sizeof s->worlds / sizeof s->worlds[0]; i++)
+		assert(server_world_retiring_active(&s->worlds[i]) == 0);
+	s->save_batch_ticks = 0;
 	struct server_world* w0 = &s->worlds[0];
 	struct server_player* h = &s->player;
 	struct server_player* g = s->guest_actor;
@@ -2118,8 +2123,10 @@ static void case_sources(void) {
  * the cart's acknowledgement counters but add NO pending_throttle; ride
  * intents return UNCHANGED, correlated authority (the client retires its
  * request) without touching occupancy or the ride epoch. After release the
- * held steps never replay: a fresh tuple adds exactly its own step. The
- * guest has no cart verbs (svin slot-1 class): they stay unsupported. */
+ * held steps never replay: a fresh tuple adds exactly its own step. A
+ * guest tuple aimed at the host's cart is admitted at slot-1 ingress since
+ * MINECART-P2 (f725c78ec: P2 rides carts) but the authority consumes it
+ * with no effect (it touches only a cart the guest itself rides). */
 static uint32_t hc_ride_seq;
 static void host_rpc(struct server_local* s, struct server_rpc* call) {
 	bool was = s->paused;
@@ -2214,14 +2221,24 @@ static void case_held_controls(void) {
 	check(cart->data.minecart.pending_throttle == 1,
 		"held controls control: resident, one step = +1 throttle");
 	cart->data.minecart.pending_throttle = 0;
-	/* the guest has no cart verbs: unsupported stays unsupported */
+	/* MINECART-P2 (f725c78ec) made guest cart verbs a supported slot-1 route
+	 * (svin_rpc_send_from admits SRPC_MINECART_CONTROL); the guard moved to
+	 * the authority: server_local_process_minecart_control_for consumes a
+	 * guest tuple with no effect unless the guest itself rides that cart.
+	 * A valid same-epoch tuple for the HOST's cart must therefore neither
+	 * advance its counters, add throttle, rotate its epoch nor unseat the
+	 * host. */
+	const uint32_t hc_epoch = cart->data.minecart.ride_epoch;
 	struct server_rpc gc = hc_control(cart, 2, 2, 0);
 	bool queued = svin_rpc_send_from((struct server_rpc_source) {.slot = 1,
 		.generation = s->guest_generation}, &gc);
 	drain_server(s);
-	check(!queued && cart->data.minecart.control_seq == 1,
-		"held controls guest: a guest MINECART_CONTROL is not admitted "
-		"(unsupported route)");
+	check(queued && cart->data.minecart.control_seq == 1
+		&& cart->data.minecart.control_positive_steps == 1
+		&& cart->data.minecart.pending_throttle == 0
+		&& cart->data.minecart.ride_epoch == hc_epoch && hc_host_rides(cart),
+		"held controls guest: a guest MINECART_CONTROL for the host's cart is "
+		"admitted (MINECART-P2) but changes nothing on that cart");
 
 	/* RECOVERING: the host's footprint lands on a missing column (no pin) */
 	server_world_test_fail_gen_attempts(100000);
@@ -5209,8 +5226,9 @@ static void case_lifecycle_nether_respawn_far(void) {
  *   delayed   -- 400 failing ticks (inside the bound), then the column
  *                returns: admitted AT the saved pose, no failure, wait
  *                disarmed;
- *   permanent -- the wait TERMINATES exactly SERVER_TRANSFER_CLIENT_WAIT_TICKS
- *                + 1 updates after the first terrain denial: ONE
+ *   permanent -- (JOIN-BOUND) the Join TERMINATES on update
+ *                LOCAL_GUEST_JOIN_DEADLINE_TICKS (600) counted from its first
+ *                accepted request, reason "Terrain did not arrive": ONE
  *                LOCAL_GUEST_JOIN_LOADING_FAILED, the body never admitted
  *                and its residency state retired, the client stops asking and
  *                raises the visible notice (host HUD reason + join card);
@@ -5298,6 +5316,9 @@ static void case_lifecycle_saved_join_bounded(void) {
 	bool live_unknown = false;
 	granted = false;
 	const unsigned f1 = join_failed_msgs;
+	/* JOIN-BOUND: the budget counts from the first accepted Join request
+	 * (the staged body); whatever sj_join already ran counts too. */
+	const unsigned pre = s->guest_join_wait.wait_ticks;
 	for(unsigned i = 1; i <= 2 * SERVER_TRANSFER_CLIENT_WAIT_TICKS; i++) {
 		(void)client_session_request_local_gameplay(gc);
 		pump_handshake(s);
@@ -5319,18 +5340,21 @@ static void case_lifecycle_saved_join_bounded(void) {
 		(int)gc->local_phase,
 		client_session_local_admit_failure_reason(gc)
 			? client_session_local_admit_failure_reason(gc) : "");
-	/* the denial that arms the wait is processed inside update armed_at,
-	 * which already counts; the failure lands in update failed_at */
-	snprintf(label, sizeof label, "bounded join permanent: the wait "
-		"TERMINATED on update +%d of the first terrain denial (bound %u, "
-		"counted %u) with exactly ONE failure for this generation",
-		(int)failed_at - (int)armed_at + 1,
-		(unsigned)SERVER_TRANSFER_CLIENT_WAIT_TICKS,
-		(unsigned)s->guest_join_wait.wait_ticks);
-	check(armed_at > 0 && failed_at > 0
-		&& failed_at - armed_at + 1 == SERVER_TRANSFER_CLIENT_WAIT_TICKS + 1
-		&& s->guest_join_wait.wait_ticks
-			== SERVER_TRANSFER_CLIENT_WAIT_TICKS + 1
+	/* JOIN-BOUND (contract amendment 2026-11-25 (2)): ONE budget of
+	 * LOCAL_GUEST_JOIN_DEADLINE_TICKS updates for the whole unadmitted Join,
+	 * counted from the first accepted request (pre = updates sj_join already
+	 * spent), failing on the update where the count reaches the bound --
+	 * never re-armed by the terrain denials. */
+	snprintf(label, sizeof label, "bounded join permanent: the Join "
+		"TERMINATED on update %u of its whole-Join budget (bound %u, counted "
+		"%u, armed at loop update %u) with exactly ONE failure for this "
+		"generation", pre + failed_at,
+		(unsigned)LOCAL_GUEST_JOIN_DEADLINE_TICKS,
+		(unsigned)s->guest_join_wait.wait_ticks, armed_at);
+	check(failed_at > 0 && armed_at <= 1
+		&& pre + failed_at == LOCAL_GUEST_JOIN_DEADLINE_TICKS
+		&& s->guest_join_wait.wait_ticks == LOCAL_GUEST_JOIN_DEADLINE_TICKS
+		&& s->guest_join_wait.reason == LOCAL_GUEST_JOIN_REASON_TERRAIN
 		&& join_failed_msgs == f1 + 1 && s->guest_join_wait.failed
 		&& !s->guest_join_wait.armed, label);
 	check(!granted && !live_unknown && s->guest_actor == g
@@ -5342,7 +5366,7 @@ static void case_lifecycle_saved_join_bounded(void) {
 	const char* why = client_session_local_admit_failure_reason(gc);
 	check(gc->local_join_failed && gc->local_phase == CLIENT_GUEST_ATTACHED
 		&& !gc->local_gameplay_ready && why
-		&& strstr(why, "could not join")
+		&& !strcmp(why, "Terrain did not arrive") /* JOIN-BOUND reason */
 		&& client_session_local_admit_failure_present(gc, &gstate.players[0])
 		&& !client_session_request_local_gameplay(gc),
 		"bounded join permanent: VISIBLE retryable failure -- the reason is "

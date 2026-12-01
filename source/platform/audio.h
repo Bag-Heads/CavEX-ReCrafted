@@ -227,6 +227,28 @@ void audio_play3d(uint16_t sound_id, vec3 pos, float vol, float pitch);
    min(vol,1) * 0.25F * master [SoundManager.playSoundFX]. GUI clicks. */
 void audio_play_ui(uint16_t sound_id, float vol, float pitch);
 
+/* SPLIT-SOUND (local split-screen addition; Beta has one listener). One
+   listener per split pane, each tagged with the world its pane shows:
+   listener 0 = the audio_update camera in world0, listener 1 = pos1/yaw1 in
+   world1 (world pointers are opaque tags, compared only for equality).
+   While active, a positional sound is matched only against the listeners
+   of ITS world (audio_play3d_world, or the registered resolver for
+   client-local audio_play3d) with Beta's rule; the louder single result
+   plays, panned by that player's look (audio_mix.h), and the shared voice
+   pool steals by loudness with a per-listener floor. Inactive (the
+   default; full screen, online) = the original single-camera code. main.c
+   sets it once per frame before audio_update. Main thread only. */
+void audio_split_listeners_set(bool active, const void* world0, vec3 pos1,
+							   float yaw1_deg, const void* world1);
+bool audio_split_listeners_active(void);
+/* The world a client-local audio_play3d happened in (main.c registers the
+   selected world view). Consulted only while split listeners are active. */
+void audio_set_world_resolver(const void* (*fn)(void));
+/* audio_play3d for a sound whose world the caller knows (server CRPC_SOUND
+   applied into a world payload). The world is ignored while split is off. */
+void audio_play3d_world(const void* world, uint16_t sound_id, vec3 pos,
+						float vol, float pitch);
+
 /* Once per frame: store the listener and recompute every live voice's L/R
    gain from the current camera (the per-frame pan/attenuation decision —
    scout DECISIONS). Also reaps finished voices (poll model; the Wii backend

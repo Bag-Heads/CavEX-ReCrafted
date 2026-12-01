@@ -38,6 +38,13 @@ code = r'''
 #include "game/game_state.h"
 #include "graphics/render_entity_anchor.h"
 #include "light_brightness.h"
+#include "game/seasonal.h"
+#ifndef CANDIDATE
+/* SEASONAL-CODE: the frozen pre-W01 renderer predates the render-only
+ * seasonal head setter; with no season (never refreshed here) the candidate
+ * draws nothing extra, so the toggle-off tapes must still match exactly. */
+void render_entity_set_seasonal_head(int block_id) {(void)block_id;}
+#endif
 TEXTURES
 struct item* items[ITEMS_MAX];
 struct game_state gstate;
@@ -85,6 +92,15 @@ void render_item_flat(struct item* item,struct item_data* stack,mat4 mv,bool ui,
     (void)item;(void)ui;(void)env;tag(15);record(&stack->id,2);record(mv,sizeof(mat4));
 }
 void render_item_update_light(uint8_t l) {tag(16);record(&l,1);}
+/* PUMPKIN-HEAD-PARITY: render_entity_biped's worn-block path is player-only;
+ * no mob reaches it, so these must never be called here. */
+void render_item_block(struct item* item,struct item_data* stack,mat4 mv,bool ui,enum render_item_env env) {
+    (void)item;(void)stack;(void)mv;(void)ui;(void)env;assert(0);
+}
+bool render_item_block_worn(int id,uint8_t m,uint8_t l,mat4 v) {(void)id;(void)m;(void)l;(void)v;assert(0);return false;}
+/* Reads cached state only (no GPU call, nothing to record). Reports untinted:
+ * this rig compares toggle-off draw inputs, where no tint is held. */
+void gfx_entity_tint_current(float* r,float* g,float* b,float* a) {*r=*g=*b=*a=0;}
 bool entity_get_block(struct entity* e,w_coord_t x,w_coord_t y,w_coord_t z,struct block_data* b) {
     (void)e;(void)x;(void)y;(void)z;*b=(struct block_data){.torch_light=10,.sky_light=12};return true;
 }
@@ -234,6 +250,7 @@ with tempfile.TemporaryDirectory(prefix='cw-windup-render-') as temp:
              str(main),str(source),str(root/'source/entity/monsters_object.c'),
              str(root/'source/config.c'),str(root/'source/parson/parson.c'),
              str(root/'source/block/aabb.c'),
+             str(root/'source/game/seasonal.c'),
              '-lm','-o',str(exe)]
         if name=='candidate':cmd.insert(1,'-DCANDIDATE')
         subprocess.run(cmd,check=True)

@@ -35,6 +35,14 @@ extern struct item* items[ITEMS_MAX];
 void items_init(void);
 struct item* item_get(struct item_data* item);
 bool item_is_block(struct item_data* item);
+// PARITY-TEXT: the name Beta shows for this stack, i.e.
+// StringTranslate.translateNamedKey(ItemStack.getItemName()) [GuiContainer
+// .java:67] through en_US.lang. Per-damage names follow getItemNameIS:
+// wool [ItemCloth.java:18-20, colour ~meta & 15], dye [ItemDye.java:17-19],
+// slab [ItemSlab.java:18-20], coal/charcoal [ItemCoal.java:10-12]. A key
+// missing from en_US.lang (tile.tallgrass, tile.deadbush, ...) gives "" as
+// in Beta [StringTranslate.java:33-35]. NULL only for an unregistered id.
+const char* item_display_name(const struct item_data* item);
 // M4 S5: does this held item DO something on a right-click into open air (no
 // block, no entity under the crosshair)? The client's open-air IB_ACTION2
 // branch gates SRPC_USE_ITEM on this, and the server dispatches per held id.

@@ -1,3 +1,7 @@
+#ifndef CW_TEST_PROFILES
+#include "../game/test_profiles.h"
+#endif
+#line 1
 #include "../settle_observer.h"
 settle_callback server_settle_observe;
 /*
@@ -60,11 +64,23 @@ void (*server_carve_retirement)(struct server_local*, unsigned, uint32_t);
 #include "../entity/pathfinding.h" // FH-13: pathfinding_perf_tick_reset
 #include "../entity/los.h" // los_segment_blocked (finding #10: boat interact/attack LOS gate)
 #include "../game/respawn_clearance.h"
+#include "../game/new_player_journey.h"
+#include "../game/split_nether_death_script.h" /* NETHER-DEATH-PROFILE hook */
+#if CW_TEST_PROFILES
+#include "../game/split_guest_respawn_script.h" /* GUEST-RESPAWN-PROFILE hook */
+#else /* the shipping build keeps the parent's line numbers (__LINE__) */
+#line 64
+#endif
+#include "../game/split_recovery_script.h" /* ROBOT-R12KIT: the kit + its arm */
 #include "../game/difficulty.h" // next-gaps-0924 W1F: Beta difficulty contract
 #include "../game/achievements/game_event.h"
 #include "../block/redstone_piston_server.h" // piston_moving_te_tick (M4 settle driver)
 #include "../item/window_container.h"
+#include "../item/item_nbt.h" // item_nbt_read_list (CKPT-DEATH-DAMAGED r2)
+#include "../cNBT/nbt.h" // nbt_save_reserve_open (SAVE-ON-CARVE-EMPTY)
 #include "../item/items/item_map.h" // item_map_cache_flush_all (checkpoint/autosave hooks)
+#include "map_fill.h"
+#include "../platform/map_overbudget.h"
 #include "../item/items/item_bucket.h" // item_bucket_use_no_target (no-target bucket use)
 #include <stddef.h> // offsetof (A1c server_local_entity_world)
 #include "../platform/audio.h" // S0: SOUND_* ids + the block/mob sound tables
@@ -83,6 +99,7 @@ void (*server_carve_retirement)(struct server_local*, unsigned, uint32_t);
 #include "inventory_logic.h"
 #include "inventory_chest_shared.h"
 #include "level_archive.h"
+#include "world_copy.h" /* CONVERT-BACKUP-GONE r3: backup fingerprint */
 #include "../block/bed_meta.h" // PAR-BED-META decode + occupied bit
 #include "../block/jukebox_logic.h"  // jukebox_eject_offset
 #include "../block/noteblock_logic.h" // noteblock_instrument_for_material/_pitch
@@ -94,6 +111,7 @@ void (*server_carve_retirement)(struct server_local*, unsigned, uint32_t);
 #include "server_jukebox.h"
 #include "server_noteblock.h"
 #include "server_local.h"
+#include "ride_refuse_diag.h"
 #include "../block/block_slipperiness.h" /* G5 player friction */
 #include "../game/menu_dwell_demo.h"
 #include "server_local_state.h"
@@ -112,18 +130,52 @@ uint64_t server_local_achievement_epoch(struct server_local* s,
 	return actor == s->guest_actor && s->guest_gameplay ? s->guest_generation : 0;
 }
 
-static void server_local_achievement_fact(struct server_local* s, unsigned kind) {
+static void server_local_achievement_actor_emit(struct server_local* s,
+	const struct server_player* actor, struct game_event ev) {
+	uint64_t epoch = server_local_achievement_epoch(s, actor);
+	if(!epoch) return;
+	ev.authority = GE_AUTH_SERVER;
+	ev.who = server_local_actor_ident(s, actor);
+	ev.who.generation = epoch; /* host transport generation is zero */
+	game_event_emit(&ev);
+}
+
+void server_local_achievement_kill(struct server_local* s,
+	const struct server_player* killer, uint8_t victim_mob_id) {
+	server_local_achievement_actor_emit(s, killer,
+		(struct game_event) {.kind = GE_KILLED, .sub = victim_mob_id});
+}
+
+void server_local_achievement_pig_fall(struct server_local* s,
+	const struct server_player* rider, float fall_blocks) {
+	/* EntityPig.java:73 tests the float for flyPig (> 5F); STATS-PARITY r2:
+	 * the same landing reaches the rider's EntityPlayer.fall (Entity.fall:
+	 * 528-530), which counts fallOneCm from 2.0F (EntityPlayer.java:784). So
+	 * a landing is a fact from 2.0F; the consumer applies both thresholds. */
+	if(!(fall_blocks >= 2.0F)) return;
+	server_local_achievement_actor_emit(s, rider,
+		(struct game_event) {.kind = GE_PIG_FELL_WITH_RIDER,
+			.u.fall.f = fall_blocks});
+}
+
+/* STATS-HITCH: sub 0 for every fact except the periodic autosave
+ * checkpoint, which passes GE_CHECKPOINT_AUTOSAVE. */
+static void server_local_achievement_fact_sub(struct server_local* s, unsigned kind, unsigned sub) {
 	uint64_t epoch = server_local_achievement_epoch(s, &s->player);
-	if(epoch) game_event_emit(&(struct game_event){.kind = kind,
+	if(epoch) game_event_emit(&(struct game_event){.kind = kind, .sub = (uint8_t)sub,
 		.authority = GE_AUTH_SERVER, .who = {.slot = 0, .generation = epoch}});
-	if(s->guest_gameplay) game_event_emit(&(struct game_event){.kind = kind,
+	if(s->guest_gameplay) game_event_emit(&(struct game_event){.kind = kind, .sub = (uint8_t)sub,
 		.authority = GE_AUTH_SERVER,
 		.who = {.slot = 1, .generation = s->guest_generation}});
 	if(kind == GE_SESSION_END && s == s_achievement_server)
 		s_achievement_host_epoch = 0;
 }
+static void server_local_achievement_fact(struct server_local* s, unsigned kind) {
+	server_local_achievement_fact_sub(s, kind, 0);
+}
 #include "split_offer_piston_probe.h"
 #include "vehicle_smoke_probe.h" /* host_vehicle_smoke_8m producer sites */
+#include "ckpt_undo.h" // CKPT-ORDER: the live checkpoint's undo journal
 #include "checkpoint_journal_guard.h" // G6: refuse unresolved experimental journals
 static void server_local_actor_motion_release_credits(struct server_player* body);
 
@@ -948,10 +1000,10 @@ static bool server_local_entity_tick_reserve(struct server_local* s,
 	if(capacity > SIZE_MAX / sizeof(*s->entity_tick_keys))
 		return false;
 
-	void* grown = mem2_realloc(
+	void* grown = mem2_realloc_tagged(
 		s->entity_tick_keys,
 		s->entity_tick_capacity * sizeof(*s->entity_tick_keys),
-		capacity * sizeof(*s->entity_tick_keys));
+		capacity * sizeof(*s->entity_tick_keys), MEM2_T_SRV_MISC);
 	if(!grown)
 		return false; /* mem2_realloc retains the old buffer on failure */
 	s->entity_tick_keys = grown;
@@ -993,6 +1045,7 @@ static void server_local_membership_coords(double x, double y, double z,
  * World.updateEntity): append-here + lazy drop-there is the same order. */
 static bool server_local_entity_query_reserve(struct server_local* s,
 										 size_t needed);
+static void server_local_entity_sections_collect(struct server_local* s);
 
 /* A2-E: one index per world slot (Beta Chunk.entities[] belongs to a World). */
 static void server_local_entity_sections_ensure(struct server_local* s,
@@ -1004,9 +1057,28 @@ static void server_local_entity_sections_ensure(struct server_local* s,
 	}
 }
 
+/* Beta EntityMinecart.canInteractWith:811-812 rejects removed carts.
+ * entity_id == 0 checks missing owners after a whole-world dictionary reset;
+ * server_transfer's free_slot_entities ends at this same section-reset seam.
+ * Invalidation never drops cargo: it belongs to the saved/destroyed entity. */
+static void server_local_invalidate_cart_windows(struct server_local* s,
+	uint32_t entity_id) {
+	struct server_player* viewers[] = {&s->player, s->guest_actor};
+	for(size_t k = 0; k < sizeof(viewers) / sizeof(*viewers); k++) {
+		struct inventory* inv = viewers[k] ? viewers[k]->active_inventory : NULL;
+		if(!inv || inv->logic != &inventory_logic_minecart_chest) continue;
+		if(entity_id ? inv->entity_id != entity_id
+		   : dict_entity_get(s->entities, inv->entity_id) != NULL) continue;
+		inv->invalidated = true;
+		for(size_t slot = 0; slot < CHEST_SIZE_STORAGE; slot++)
+			inventory_clear_slot(inv, slot);
+	}
+}
+
 void server_local_entity_sections_reset_slot(struct server_local* s,
 											 uint8_t slot) {
 	assert(slot < SERVER_LOCAL_WORLD_SLOTS);
+	server_local_invalidate_cart_windows(s, 0);
 	/* v5: the guest's membership in this index dies with it (re-added by
 	 * its next refresh). */
 	if(s->guest_actor && s->guest_actor->chunk_world_slot == slot)
@@ -1020,6 +1092,7 @@ void server_local_entity_sections_reset_slot(struct server_local* s,
 		dict_entity_sections_next(it);
 		if(sec) {
 			mem2_free(sec->ids);
+			mem1_owner_release(MEM1_ENTITY_INDEX, sec, sizeof *sec);
 			free(sec);
 		}
 	}
@@ -1038,9 +1111,30 @@ void server_local_entity_sections_reset(struct server_local* s) {
  * Allocation failure leaves the list without the entry: the entity is then
  * invisible to the local query until its next membership change -- reported
  * through the world's reservation-violation channel, never silent. */
+/* The transition knows its departing key; no whole-index scan per append. */
+static void server_local_entity_sections_remove(struct server_local* s,
+	uint32_t id, int32_t cx, int32_t cy, int32_t cz) {
+	int64_t key = CHUNK_TO_ID(cx, cy, cz);
+	for(unsigned slot = 0; slot < SERVER_LOCAL_WORLD_SLOTS; slot++) {
+		if(!s->entity_sections_ready[slot]) continue;
+		struct server_entity_section** p = dict_entity_sections_get(s->entity_sections[slot], key);
+		struct server_entity_section* sec = p ? *p : NULL;
+		if(!sec) continue;
+		size_t kept = 0;
+		for(size_t i = 0; i < sec->count; i++)
+			if(sec->ids[i] != id) sec->ids[kept++] = sec->ids[i];
+		sec->count = kept;
+		if(kept) continue;
+		mem2_free(sec->ids);
+		mem1_owner_release(MEM1_ENTITY_INDEX, sec, sizeof *sec);
+		free(sec);
+		dict_entity_sections_erase(s->entity_sections[slot], key);
+	}
+}
+
 static void server_local_entity_sections_add(struct server_local* s,
-										 uint8_t world_slot, uint32_t id,
-										 int32_t cx, int32_t cy, int32_t cz) {
+										uint8_t world_slot, uint32_t id,
+										int32_t cx, int32_t cy, int32_t cz) {
 	server_local_entity_sections_ensure(s, world_slot);
 	int64_t key = CHUNK_TO_ID(cx, cy, cz);
 	struct server_entity_section** slot
@@ -1048,6 +1142,7 @@ static void server_local_entity_sections_add(struct server_local* s,
 	struct server_entity_section* sec = slot ? *slot : NULL;
 	if(!sec) {
 		sec = calloc(1, sizeof *sec);
+		mem1_owner_acquire(MEM1_ENTITY_INDEX, sec, sizeof *sec);
 		if(!sec) {
 			server_local_reservation_violation("entity section list alloc");
 			return;
@@ -1061,8 +1156,12 @@ static void server_local_entity_sections_add(struct server_local* s,
 	sec->count = w;
 	if(sec->count == sec->capacity) {
 		size_t cap = sec->capacity ? sec->capacity * 2 : 8;
-		uint32_t* grown = mem2_realloc(sec->ids, sec->capacity * sizeof(uint32_t),
-									   cap * sizeof(uint32_t));
+		/* PC realloc(NULL) is not counted as an alloc call, while free is.
+		 * Give first ownership its matching alloc; subsequent growth keeps
+		 * the same live allocation (Wii realloc(NULL) already does this). */
+		uint32_t* grown = sec->ids
+			? mem2_realloc_tagged(sec->ids, sec->capacity * sizeof(uint32_t), cap * sizeof(uint32_t), MEM2_T_SECTION)
+			: mem2_alloc_tagged(cap * sizeof(uint32_t), MEM2_T_SECTION);
 		if(!grown) {
 			server_local_reservation_violation("entity section list grow");
 			return;
@@ -1090,6 +1189,63 @@ static struct server_world* server_local_player_section_world(
 	/* A2-T: the host's committed world (slot 0 unless a COMMIT moved it) */
 	struct server_world* w = server_local_world_of(s, &s->player);
 	return w ? w : &s->worlds[0];
+}
+
+/* Beta World.java:1323-1333 / Chunk.java:381-390 removes old section
+ * membership. Our scalar-ID index validates lazily, but used to retain every
+ * visited list (including empty lists) until world reset. Reclaim only IDs
+ * the existing local query rejects, preserving every live list's order.
+ * All callers are server-owned, outside a section-query walk. */
+static void server_local_entity_sections_collect(struct server_local* s) {
+	for(unsigned slot = 0; slot < SERVER_LOCAL_WORLD_SLOTS; slot++) {
+		if(!s->entity_sections_ready[slot]) continue;
+		struct server_world* qw = &s->worlds[slot];
+		dict_entity_sections_it_t it;
+		dict_entity_sections_it(it, s->entity_sections[slot]);
+		while(!dict_entity_sections_end_p(it)) {
+			int64_t key = dict_entity_sections_ref(it)->key;
+			struct server_entity_section* sec = dict_entity_sections_ref(it)->value;
+			size_t kept = 0;
+			for(size_t i = 0; sec && i < sec->count; i++) {
+				uint32_t id = sec->ids[i];
+				bool live;
+				if(id == SERVER_ENTITY_SECTION_PLAYER) {
+					const struct server_player* p = &s->player;
+					live = p->has_pos && p->added_to_chunk
+						&& server_local_player_section_world(s) == qw
+						&& CHUNK_TO_ID(p->chunk_coord_x, p->chunk_coord_y, p->chunk_coord_z) == key;
+				} else if(id == SERVER_ENTITY_SECTION_GUEST) {
+					const struct server_player* g = s->guest_actor;
+					live = g && g->has_pos && g->added_to_chunk
+						&& g->chunk_world_slot == slot && server_local_world_of(s, g) == qw
+						&& CHUNK_TO_ID(g->chunk_coord_x, g->chunk_coord_y, g->chunk_coord_z) == key;
+				} else {
+					struct entity** pp = dict_entity_get(s->entities, id);
+					const struct entity* e = pp ? *pp : NULL;
+					live = e && e->added_to_chunk && server_local_entity_world(s, e) == qw
+						&& CHUNK_TO_ID(e->chunk_coord_x, e->chunk_coord_y, e->chunk_coord_z) == key;
+				}
+				if(live) sec->ids[kept++] = id;
+			}
+			if(sec) sec->count = kept;
+			if(kept) {
+				dict_entity_sections_next(it);
+			} else {
+				/* Without resize, erase changes only its own hash bucket.
+				 * Restart only on geometric shrink (M-lib m-dict.h). */
+				size_t mask = s->entity_sections[slot]->mask;
+				dict_entity_sections_next(it);
+				if(sec) {
+					mem2_free(sec->ids);
+					mem1_owner_release(MEM1_ENTITY_INDEX, sec, sizeof *sec);
+					free(sec);
+				}
+				dict_entity_sections_erase(s->entity_sections[slot], key);
+				if(mask != s->entity_sections[slot]->mask)
+					dict_entity_sections_it(it, s->entity_sections[slot]);
+			}
+		}
+	}
 }
 
 bool server_local_entity_query_local_w(struct server_local* s,
@@ -1217,6 +1373,9 @@ void server_local_refresh_entity_membership(struct server_local* s,
 	 * and never re-enters a successor's section. */
 	struct server_world* w = server_local_entity_world(s, e);
 	if(!w) {
+		if(e->added_to_chunk)
+			server_local_entity_sections_remove(s, e->id,
+				e->chunk_coord_x, e->chunk_coord_y, e->chunk_coord_z);
 		e->added_to_chunk = false;
 		return;
 	}
@@ -1226,6 +1385,9 @@ void server_local_refresh_entity_membership(struct server_local* s,
 
 	/* World.updateEntity removes from the old section first. A move into a
 	 * missing chunk leaves addedToChunk=false and retries on a later update. */
+	if(e->added_to_chunk)
+		server_local_entity_sections_remove(s, e->id,
+			e->chunk_coord_x, e->chunk_coord_y, e->chunk_coord_z);
 	e->added_to_chunk = false;
 	if(!server_world_is_chunk_loaded(w, cx, cz))
 		return;
@@ -1234,6 +1396,15 @@ void server_local_refresh_entity_membership(struct server_local* s,
 	e->chunk_coord_z = cz;
 	e->chunk_list_order = server_local_next_chunk_order(s);
 	e->added_to_chunk = true;
+	/* PICKUP-CHUNK r2 (Sol R121 P1): Chunk.addEntity sets the chunk's sticky
+	 * hasEntities on entry (Chunk.java:353), so a chunk an entity moves into
+	 * mid-sweep is save-eligible before the chunk it left is rewritten. */
+	{
+		struct server_chunk* hc
+			= dict_server_chunks_get(w->chunks, S_CHUNK_ID(cx, cz));
+		if(hc)
+			hc->has_entities = true;
+	}
 	/* P4b: Chunk.addEntity -- append to the new section's list */
 	server_local_entity_sections_add(s, w->world_index, e->id,
 									 e->chunk_coord_x, e->chunk_coord_y,
@@ -1245,6 +1416,9 @@ void server_local_refresh_player_membership(struct server_local* s) {
 	if(!s)
 		return;
 	if(!s->player.has_pos) {
+		if(s->player.added_to_chunk)
+			server_local_entity_sections_remove(s, SERVER_ENTITY_SECTION_PLAYER,
+				s->player.chunk_coord_x, s->player.chunk_coord_y, s->player.chunk_coord_z);
 		s->player.added_to_chunk = false;
 		return;
 	}
@@ -1259,6 +1433,9 @@ void server_local_refresh_player_membership(struct server_local* s) {
 	/* entityJoinedWorld forces the player's destination chunk. Cave's stream
 	 * may still be constructing that chunk, but the logical membership/order is
 	 * established now so later restored entities append behind the player. */
+	if(s->player.added_to_chunk)
+		server_local_entity_sections_remove(s, SERVER_ENTITY_SECTION_PLAYER,
+			s->player.chunk_coord_x, s->player.chunk_coord_y, s->player.chunk_coord_z);
 	s->player.chunk_coord_x = cx;
 	s->player.chunk_coord_y = server_local_clamp_entity_section(cy);
 	s->player.chunk_coord_z = cz;
@@ -1289,6 +1466,9 @@ void server_local_refresh_guest_membership(struct server_local* s) {
 		return;
 	struct server_world* w = server_local_world_of(s, g);
 	if(!g->has_pos || !w) {
+		if(g->added_to_chunk)
+			server_local_entity_sections_remove(s, SERVER_ENTITY_SECTION_GUEST,
+				g->chunk_coord_x, g->chunk_coord_y, g->chunk_coord_z);
 		g->added_to_chunk = false;
 		return;
 	}
@@ -1299,6 +1479,9 @@ void server_local_refresh_guest_membership(struct server_local* s) {
 	   && g->chunk_coord_x == cx && g->chunk_coord_y == cy
 	   && g->chunk_coord_z == cz)
 		return;
+	if(g->added_to_chunk)
+		server_local_entity_sections_remove(s, SERVER_ENTITY_SECTION_GUEST,
+			g->chunk_coord_x, g->chunk_coord_y, g->chunk_coord_z);
 	g->chunk_coord_x = cx;
 	g->chunk_coord_y = cy;
 	g->chunk_coord_z = cz;
@@ -1351,10 +1534,10 @@ static bool server_local_entity_query_reserve(struct server_local* s,
 	}
 	if(capacity > SIZE_MAX / sizeof(*s->entity_query_refs))
 		return false;
-	void* grown = mem2_realloc(
+	void* grown = mem2_realloc_tagged(
 		s->entity_query_refs,
 		s->entity_query_capacity * sizeof(*s->entity_query_refs),
-		capacity * sizeof(*s->entity_query_refs));
+		capacity * sizeof(*s->entity_query_refs), MEM2_T_SRV_MISC);
 	if(!grown)
 		return false;
 	s->entity_query_refs = grown;
@@ -1959,6 +2142,10 @@ struct server_player* server_local_vehicle_rider(struct server_local* s,
 	return rider;
 }
 
+static uint64_t server_local_rr_clock(void); /* VEHICLE-CART-REFUSE r2 */
+static void server_local_dismount_place(struct server_local* s,
+	struct server_player* rider, const struct entity* vehicle);
+
 void server_local_pig_clear_rider(struct entity* pig) {
 	if(!pig)
 		return;
@@ -2099,23 +2286,19 @@ void server_local_emit_splash(vec3 at, float mx, float my, float mz) {
 							1.0F + (rand_gen_flt(g) - rand_gen_flt(g)) * 0.4F);
 }
 
-/* The whole dry->wet splash edge for a server-ticked entity, shared by every
- * type that reaches Beta's Entity.onEntityUpdate splash: living entities,
- * items and arrows all call super.onUpdate() -- minecart, primed TNT and
- * falling sand RE-IMPLEMENT onUpdate without the super call and never splash,
- * so they get no call here. [740c583: EntityItem.onUpdate:37,
- * EntityArrow.onUpdate:87 vs EntityMinecart/EntityTNTPrimed/EntityFallingSand]
- * The latch+probe run EVERY tick (a stale dry latch would fake a splash the
- * moment the entity came into earshot); only the EMIT carries the 20-block
- * cull -- splash volume is clamped <=1 inside server_local_emit_splash, so
- * audio_play3d's own 16-block radius makes the cull output-identical (the
- * same argument as the mob footstep site). Probed POST-move at the entity's
- * own cell; motion terms are this tick's displacement = Beta's motionX/Y/Z. */
-/* The 20-block earshot cull shared by both splash edges below. */
-static void server_local_splash_emit_in_earshot(struct server_local* s,
-												struct entity* e, float mx,
-												float my, float mz) {
-	struct server_world* w = server_local_entity_world(s, e);
+/* Base entry event for callers of Entity.onUpdate/onEntityUpdate. Only the
+ * sound publication carries an earshot cull: volume <=1 has a 16-block
+ * playback radius. Callers supply the pre-movement verdict and motion. */
+/* Entity.onEntityUpdate:175-190 (Beta 1.7.3): sound pitch, then bubble
+ * x/z/vertical jitter, then splash x/z. Even a server with no listener must
+ * advance Entity.rand: these draws precede later gameplay rolls. Only sound
+ * publication is culled; particle rendering remains client-owned. */
+void server_local_water_entry(struct server_local* s, struct server_world* w,
+	struct java_random* rng, vec3 at, float width,
+	float mx, float my, float mz) {
+	float pitch_a = jrand_next_float(rng);
+	float pitch_b = jrand_next_float(rng);
+	float pitch = 1.0F + (pitch_a - pitch_b) * 0.4F;
 	struct server_player* listeners[SERVER_LOCAL_MAX_PRESENT_ACTORS];
 	size_t n = server_local_eligible_actors_w(s, w, listeners,
 		SERVER_LOCAL_MAX_PRESENT_ACTORS);
@@ -2125,37 +2308,40 @@ static void server_local_splash_emit_in_earshot(struct server_local* s,
 		   && (!p->finished_loading || server_local_actor_resolve(s,
 			   server_local_actor_ident(s, p)) != p)))
 			continue;
-		float pdx = (float)(p->x - e->pos[0]);
-		float pdy = (float)(p->y - PLAYER_EYE_HEIGHT - e->pos[1]);
-		float pdz = (float)(p->z - e->pos[2]);
+		float pdx = (float)(p->x - at[0]);
+		float pdy = (float)(p->y - PLAYER_EYE_HEIGHT - at[1]);
+		float pdz = (float)(p->z - at[2]);
 		if(!(pdx * pdx + pdy * pdy + pdz * pdz <= 20.0F * 20.0F))
 			continue;
 		float vol = sqrtf(mx * mx * 0.2F + my * my + mz * mz * 0.2F) * 0.2F;
 		if(vol > 1.0F)
 			vol = 1.0F;
-		struct random_gen* g = server_local_sound_rng();
-		server_local_emit_sound_w(w, SOUND_RANDOM_SPLASH, e->pos, vol,
-			1.0F + (rand_gen_flt(g) - rand_gen_flt(g)) * 0.4F);
-		break; /* one entity event/RNG pair, even when both panes hear it */
+		server_local_emit_sound_w(w, SOUND_RANDOM_SPLASH, at, vol, pitch);
+		break; /* one publication even when both panes hear it */
+	}
+	/* Keep Java's float loop bound, including non-integral widths. */
+	for(int i = 0; (float)i < 1.0F + width * 20.0F; i++) {
+		(void)jrand_next_float(rng); /* bubble x */
+		(void)jrand_next_float(rng); /* bubble z */
+		(void)jrand_next_float(rng); /* bubble motionY */
+	}
+	for(int i = 0; (float)i < 1.0F + width * 20.0F; i++) {
+		(void)jrand_next_float(rng); /* splash x */
+		(void)jrand_next_float(rng); /* splash z */
 	}
 }
 
-void server_local_splash_tick(struct server_local* s, struct entity* e,
+bool server_local_splash_tick(struct server_local* s, struct entity* e,
 							  bool* was_in_water) {
-	/* A1a (D1): probe the entity's OWN world (e->world is the server_world
-	 * the entity was constructed into), never a session default. */
-	struct server_world* w = e->world;
-	struct block_data c;
-	bool wet_now = w
-		&& server_world_get_block(w, (w_coord_t)floorf(e->pos[0]),
-								 (w_coord_t)floorf(e->pos[1]),
-								 (w_coord_t)floorf(e->pos[2]), &c)
-		&& (c.type == BLOCK_WATER_FLOW || c.type == BLOCK_WATER_STILL);
-	if(wet_now && !*was_in_water)
-		server_local_splash_emit_in_earshot(s, e, e->pos[0] - e->pos_old[0],
-											e->pos[1] - e->pos_old[1],
-											e->pos[2] - e->pos_old[2]);
-	*was_in_water = wet_now;
+	/* Entity.java:168,543-545: pre-movement AABB, flow push BEFORE pitch.
+	 * Use the caller's own world and preserve float-promoted box offsets. */
+	bool wet_now = entity_handle_water_movement(e, e->pos[0],
+		(double)e->pos[1] - (double)e->y_offset + (double)e->y_size,
+		e->pos[2], e->width, e->height);
+	server_local_splash_edge(s, e, wet_now, was_in_water);
+	if(wet_now)
+		e->fall_distance = 0.0F; /* Entity.java:197 */
+	return wet_now;
 }
 
 /* next-gaps-0924/W2 P3 (MOVE lane, separate hunk): the same edge with the
@@ -2163,14 +2349,13 @@ void server_local_splash_tick(struct server_local* s, struct entity* e,
  * `if(handleWaterMovement()) { if(!inWater && !isFirstUpdate) splash;
  * inWater = true; } else inWater = false;` -- for the mob and item ticks,
  * whose verdict is now entity_handle_water_movement (the ONE inWater
- * definition of that card). The volume terms are Beta's motionX/Y/Z. Arrows
- * keep server_local_splash_tick's foot-cell probe (not in that card). */
+ * definition of that card). The volume terms are Beta's motionX/Y/Z. */
 void server_local_splash_edge(struct server_local* s, struct entity* e,
 							  bool wet_now, bool* was_in_water) {
 	assert(s && e && was_in_water);
 	if(wet_now && !*was_in_water)
-		server_local_splash_emit_in_earshot(s, e, e->vel[0], e->vel[1],
-											e->vel[2]);
+		server_local_water_entry(s, server_local_entity_world(s, e),
+			&e->gameplay_rng, e->pos, e->width, e->vel[0], e->vel[1], e->vel[2]);
 	*was_in_water = wet_now;
 }
 
@@ -2386,8 +2571,12 @@ static enum archived_entity_kind server_entity_archive_kind(
 	case ENTITY_FIREBALL: return ARCHIVED_ENTITY_FIREBALL;
 	case ENTITY_BOAT: return ARCHIVED_ENTITY_BOAT;
 	case ENTITY_PRIMED_TNT:
+		/* C35 r2: Beta stores the fuse as a byte, setByte("Fuse",
+		 * (byte)fuse) (EntityTNTPrimed.java:89-92), so an imported 81..127
+		 * is a real fuse; a negative one never outlives its first update
+		 * (:67) and is read as 0 by entity_archive.c. */
 		return e->data.primed_tnt.fuse >= 0
-				&& e->data.primed_tnt.fuse <= TNT_FUSE_DEFAULT
+				&& e->data.primed_tnt.fuse <= INT8_MAX
 			? ARCHIVED_ENTITY_PRIMED_TNT
 			: 0;
 	/* Deliberately NOT persisted (entity_fish.c's file header carries the
@@ -2458,6 +2647,14 @@ static void server_entity_archive_copy(const struct entity* e,
 	 * fixes the Beta-NAMED "Fire" tag itself (the one a real Beta reader
 	 * understands) to carry the same real value instead of a fake 0/1. */
 	out->fire = e->on_fire ? 300 : 0;
+	/* SAVE-C: a loaded cart/boat/painting/arrow/throwable keeps the Fire and
+	 * Air it was read with (Entity.readFromNBT/writeToNBT, Entity.java:837-838,
+	 * 869-870); a Beta world's -1 must not become 0. Items and mobs override
+	 * both below from their own live fields. */
+	if(e->archived_common) {
+		out->fire = e->archived_fire;
+		out->air = e->archived_air;
+	}
 	out->fall_distance = e->fall_distance;
 
 	switch(e->type) {
@@ -2582,6 +2779,13 @@ static void server_entity_archive_copy(const struct entity* e,
 	case ENTITY_SNOWBALL: /* identical field pair; kind already distinguishes */
 		out->data.egg.owner_source_id = e->data.egg.owner_id;
 		out->data.egg.age = e->data.egg.age;
+		/* C35 r2: Beta's stuck/shake state (EntitySnowball.java:236-244). */
+		out->data.egg.x_tile = e->data.egg.x_tile;
+		out->data.egg.y_tile = e->data.egg.y_tile;
+		out->data.egg.z_tile = e->data.egg.z_tile;
+		out->data.egg.in_tile = e->data.egg.in_tile;
+		out->data.egg.shake = e->data.egg.shake;
+		out->data.egg.in_ground = e->data.egg.in_ground;
 		break;
 	case ENTITY_FIREBALL:
 		out->data.egg.owner_source_id = e->data.fireball.owner_id;
@@ -2849,8 +3053,13 @@ static void server_local_reconcile_rider_kind(struct server_local* s,
 	}
 }
 
-static void server_set_minecart_occupancy_impl(struct server_local* s,
-		struct entity* cart, bool occupied,
+/* MINECART-P2: `mounter` is the actor a MOUNT seats (host or admitted
+ * guest); a release ignores it and resolves the recorded rider. The host
+ * wrapper passes &s->player, whose wire id / identity are the old constants
+ * (SERVER_LOCAL_PLAYER_ENTITY_ID / ACTOR_IDENT_HOST), so every host write is
+ * byte-identical. */
+static void server_set_minecart_occupancy_for(struct server_local* s,
+		struct entity* cart, struct server_player* mounter, bool occupied,
 		uint32_t input_epoch, uint32_t request_seq) {
 	/* Also the single writer for the player's riding flag, so the footstep
 	 * gate can never disagree with the carts. Ordering note: the mount path
@@ -2858,16 +3067,17 @@ static void server_set_minecart_occupancy_impl(struct server_local* s,
 	 * (true), so the final write wins and is correct. */
 	/* G8-VEHICLE-SEAMS-01: a release clears the flag on the RECORDED rider
 	 * (resolved by lifetime; a departed one has no body left to clear), never
-	 * on the host by assumption. Mounting stays host-only (RIDE_INTENT). */
-	struct server_player* rider = &s->player;
+	 * on the host by assumption. MINECART-P2: the mounter is passed in. */
+	struct server_player* rider = mounter ? mounter : &s->player;
 	if(!occupied && cart->data.minecart.occupied)
 		rider = server_local_actor_resolve(s, cart->data.minecart.rider_actor);
 	if(rider && occupied)
 		rider->riding_minecart = true;
 	cart->data.minecart.occupied = occupied;
 	cart->data.minecart.occupant_id
-		= occupied ? SERVER_LOCAL_PLAYER_ENTITY_ID : 0;
-	cart->data.minecart.rider_actor = ACTOR_IDENT_HOST;
+		= occupied ? server_local_actor_wire_id(s, rider) : 0;
+	cart->data.minecart.rider_actor
+		= occupied ? server_local_actor_ident(s, rider) : ACTOR_IDENT_HOST;
 	if(rider && !occupied)
 		server_local_reconcile_rider_kind(s, rider, ENTITY_MINECART);
 	if(occupied)
@@ -2876,6 +3086,13 @@ static void server_set_minecart_occupancy_impl(struct server_local* s,
 		server_clear_minecart_control_session(cart);
 	cart->rightClickText = occupied ? "Dismount" : "Ride";
 	server_publish_minecart_occupancy_correlated(cart, input_epoch, request_seq);
+}
+
+static void server_set_minecart_occupancy_impl(struct server_local* s,
+		struct entity* cart, bool occupied,
+		uint32_t input_epoch, uint32_t request_seq) {
+	server_set_minecart_occupancy_for(s, cart, &s->player, occupied,
+		input_epoch, request_seq);
 }
 
 static void server_set_minecart_occupancy(struct server_local* s,
@@ -3383,6 +3600,14 @@ bool server_local_restore_chunk_entities_w(struct server_local* s,
 		case ARCHIVED_ENTITY_SNOWBALL:
 			entity_snowball(id, e, true, w, id);
 			e->data.egg.age = in->data.egg.age;
+			/* C35 r2: EntitySnowball.readEntityFromNBT (:246-254);
+			 * ticksInGround restarts at 0 as in Beta. */
+			e->data.egg.x_tile = in->data.egg.x_tile;
+			e->data.egg.y_tile = in->data.egg.y_tile;
+			e->data.egg.z_tile = in->data.egg.z_tile;
+			e->data.egg.in_tile = in->data.egg.in_tile;
+			e->data.egg.shake = in->data.egg.shake;
+			e->data.egg.in_ground = in->data.egg.in_ground;
 			break;
 		case ARCHIVED_ENTITY_FIREBALL: {
 			/* Acceleration is not persisted (Beta drops it too): reload as
@@ -3428,6 +3653,14 @@ bool server_local_restore_chunk_entities_w(struct server_local* s,
 			free(e);
 			dict_entity_erase(s->entities, id);
 			continue;
+		}
+		/* SAVE-C: the record's own common Fire/Air (Entity.java:869-870) for
+		 * every kind without a live per-kind field (see entity.h). */
+		if(in->kind != ARCHIVED_ENTITY_ITEM
+		   && in->kind != ARCHIVED_ENTITY_MONSTER) {
+			e->archived_common = true;
+			e->archived_fire = in->fire;
+			e->archived_air = in->air;
 		}
 
 		e->teleport(e, (vec3) {in->pos[0], in->pos[1], in->pos[2]});
@@ -3648,6 +3881,7 @@ bool server_local_restore_chunk_entities_w(struct server_local* s,
 				.payload.spawn_arrow.pos = {e->pos[0], e->pos[1], e->pos[2]},
 				.payload.spawn_arrow.vel = {e->vel[0], e->vel[1], e->vel[2]},
 				.payload.spawn_arrow.visual = e->data.arrow.visual,
+				.payload.spawn_arrow.in_ground = e->data.arrow.in_ground,
 			});
 			break;
 		case ENTITY_EGG:
@@ -3675,6 +3909,23 @@ bool server_local_restore_chunk_entities_w(struct server_local* s,
 			break;
 		case ENTITY_PAINTING:
 			server_publish_painting_spawn(s, e);
+			break;
+		case ENTITY_FALLING_SAND:
+			/* FALLDRAW: an imported/restored faller is ticked and lands on
+			 * the server; without this announce the client never had an
+			 * entity, so nothing drew in the air (Dolphin F1, build #8b).
+			 * Same payload as the live spawn and the column publisher
+			 * (server_local_spawn_falling_sand, ..._try_publish_entity_w). */
+			server_local_send_w(w, (struct client_rpc) {
+				.type = CRPC_SPAWN_FALLING_SAND,
+				.payload.spawn_falling_sand.entity_id = e->id,
+				.payload.spawn_falling_sand.block_id
+					= e->data.falling_sand.block_id,
+				.payload.spawn_falling_sand.pos
+					= {e->pos[0], e->pos[1], e->pos[2]},
+				.payload.spawn_falling_sand.vel
+					= {e->vel[0], e->vel[1], e->vel[2]},
+			});
 			break;
 		default: break;
 		}
@@ -3770,6 +4021,8 @@ bool server_local_try_release_chunk_entities_w(
 		struct entity** pp = dict_entity_get(s->entities, id);
 		if(!pp || !*pp)
 			continue;
+		if((*pp)->type == ENTITY_MINECART)
+			server_local_invalidate_cart_windows(s, id);
 		free(*pp);
 		dict_entity_erase(s->entities, id);
 	}
@@ -4004,10 +4257,11 @@ struct entity* server_local_spawn_falling_sand(struct server_local* s,
 	return e;
 }
 
-bool server_local_try_publish_entity_w(struct server_local* s,
-	const struct server_world* w, struct entity* e) {
-	if(!s || !w || !e || server_local_entity_world(s, e) != w)
-		return true;
+/* The spawn snapshot of `e` as the client needs it to draw the entity; false
+ * for a kind with no client spawn representation. Shared by the column
+ * publisher (try-send, resumable) and the world-load re-announce (blocking). */
+static bool server_local_entity_spawn_rpc(struct server_local* s,
+	struct entity* e, struct client_rpc* out) {
 	struct client_rpc rpc = {0};
 	switch(e->type) {
 	case ENTITY_ITEM:
@@ -4075,10 +4329,22 @@ bool server_local_try_publish_entity_w(struct server_local* s,
 			? e->data.arrow.item_id : e->type == ENTITY_EGG ? ITEM_EGG
 			: e->type == ENTITY_FISH ? ITEM_FISHING_ROD : ITEM_SNOW_BALL;
 		rpc.payload.spawn_arrow.fireball = e->type == ENTITY_FIREBALL;
+		if(e->type == ENTITY_FISH) {
+			struct server_player* angler
+				= server_local_actor_resolve(s, e->data.fish.angler_actor);
+			/* A retired angler must not become the zero-id host. */
+			rpc.payload.spawn_arrow.owner_id = angler
+				? server_local_actor_wire_id(s, angler) : UINT32_MAX;
+		}
 		memcpy(rpc.payload.spawn_arrow.pos, e->pos, sizeof(e->pos));
 		memcpy(rpc.payload.spawn_arrow.vel, e->vel, sizeof(e->vel));
-		if(e->type == ENTITY_ARROW)
+		if(e->type == ENTITY_ARROW) {
 			rpc.payload.spawn_arrow.visual = e->data.arrow.visual;
+			/* ARROW-BUBBLE r2: a stuck arrow re-announced after a load's
+			 * CRPC_WORLD_RESET or published by the secondary-world column
+			 * stream sends no MOVE while stuck, so the snapshot must say so. */
+			rpc.payload.spawn_arrow.in_ground = e->data.arrow.in_ground;
+		}
 		break;
 	case ENTITY_PRIMED_TNT:
 		rpc.type = CRPC_SPAWN_PRIMED_TNT;
@@ -4095,13 +4361,43 @@ bool server_local_try_publish_entity_w(struct server_local* s,
 		memcpy(rpc.payload.spawn_falling_sand.vel, e->vel, sizeof(e->vel));
 		break;
 	default:
-		return true; /* no client spawn representation */
+		return false; /* no client spawn representation */
 	}
+	*out = rpc;
+	return true;
+}
+
+bool server_local_try_publish_entity_w(struct server_local* s,
+	const struct server_world* w, struct entity* e) {
+	if(!s || !w || !e || server_local_entity_world(s, e) != w)
+		return true;
+	struct client_rpc rpc;
+	if(!server_local_entity_spawn_rpc(s, e, &rpc))
+		return true; /* no client spawn representation */
 	if(!server_local_try_send_w(w, rpc))
 		return false;
 	e->client_pub_slot = w->world_index;
 	e->client_pub_generation = w->generation;
 	return true;
+}
+
+/* SPAWNCHUNK-ENTITIES (C46): world-load re-announce of every slot-0 entity
+ * after CRPC_WORLD_RESET (see the call site). Blocking and in-order like the
+ * restore's own announces. It leaves client_pub_slot/_generation alone: those
+ * marks belong to the secondary-world column publisher (a2w_entity_published),
+ * which clears them when its stream starts, and no other slot-0 announce sets
+ * them either. */
+static void server_local_announce_slot0_entities(struct server_local* s) {
+	struct server_world* w = &s->worlds[0];
+	dict_entity_it_t it;
+	for(dict_entity_it(it, s->entities); !dict_entity_end_p(it);
+		dict_entity_next(it)) {
+		struct entity* e = dict_entity_ref(it)->value;
+		struct client_rpc rpc;
+		if(e && server_local_entity_world(s, e) == w
+		   && server_local_entity_spawn_rpc(s, e, &rpc))
+			server_local_send_w(w, rpc);
+	}
 }
 
 void server_local_set_boat_occupancy(
@@ -4279,7 +4575,8 @@ static bool server_local_place_boat_for(struct server_local* s,
 	size_t held_slot
 		= INVENTORY_SLOT_HOTBAR + inventory_get_hotbar(&player->inventory);
 	struct item_data* held = &player->inventory.items[held_slot];
-	if(held->id != ITEM_BOAT || held->count == 0)
+	/* N1STONE R1: a pinned stack is never spent (inventory rule, like Q). */
+	if(held->id != ITEM_BOAT || held->count == 0 || item_data_pinned(held))
 		return false;
 
 	w_coord_t hx, hy, hz;
@@ -4398,6 +4695,24 @@ static struct entity* server_local_prepare_item_w(
 	const float velocity[3], uint32_t death_transaction,
 	uint16_t death_sequence, uint8_t pickup_delay, struct server_local* s);
 
+/* DEATHNBT: a pinned record (nbt_record 255) is bound to the saved list it was
+ * read from. As a new runtime EntityItem it has no saved scope: item_nbt_emit
+ * writes an invalid length and the region save refuses the whole chunk
+ * (region_save stage=compress) -- every later save of that chunk fails. Beta's
+ * EntityItem saves only ItemStack.writeToNBT's id/Count/Damage
+ * (EntityItem.java:119-124, ItemStack.java:95-100), so a spawned item takes
+ * the held scalars. A template (1..254) is process-lifetime and emits its
+ * exact bytes, so it stays. An archived entity reloaded from its own region
+ * record is not spawned here and keeps its pin (entity_archive.c lossless
+ * rewrite). */
+static struct item_data server_local_item_entity_form(
+	const struct item_data* item) {
+	struct item_data out = *item;
+	if(item_data_pinned(&out))
+		out.nbt_record = 0;
+	return out;
+}
+
 /* G6 (vehicle-smoke-1004 O13; G6-citations.md): the player DEATH drop is
  * InventoryPlayer.dropAllItems -> EntityPlayer.dropPlayerItemWithRandomChoice
  * (stack, true) [CFR InventoryPlayer.java:277-288, EntityPlayer.java:294-304].
@@ -4483,6 +4798,26 @@ _Static_assert(INVENTORY_SLOT_HOTBAR == 36 && INVENTORY_SLOT_MAIN == 9
 			   "k_death_drop_order assumes the 45-slot window layout");
 
 
+/* NETHER-DEATH-CKPT size (B32: linked .dol over the ceiling): the death /
+ * journal transaction runs once per death press, never per tick. Keep its
+ * helpers out of line and size-optimized (the 7ff391ffb precedent; the C
+ * semantics, IEEE float evaluation (-ffp-contract=off) and RNG call order are
+ * the same at -Os, so the drops and their goldens are unchanged). */
+#if defined(__GNUC__) && !defined(__clang__)
+#define DEATH_COLD __attribute__((noinline, optimize("Os", "no-unroll-loops", "no-peel-loops")))
+#else
+#define DEATH_COLD
+#endif
+
+/* NETHER-DEATH-CKPT: the world a death transaction's drops, base saves and
+ * backing probes belong to (captured at the Respawn press). Slot 0 is the
+ * legacy routed-world death; a slot-1 Nether death runs the same transaction
+ * on its own world. */
+static struct server_world* server_local_death_drop_world(struct server_local* s) {
+	return &s->worlds[s->death_drop_slot < SERVER_LOCAL_WORLD_SLOTS
+					  ? s->death_drop_slot : 0];
+}
+
 static struct entity* server_local_prepare_item(
 	const float pos[3], const struct item_data* item, const float velocity[3],
 	uint32_t death_transaction, uint16_t death_sequence,
@@ -4501,7 +4836,7 @@ static struct entity* server_local_prepare_item_w(
 	struct entity* e = server_entity_alloc(s, entity_id);
 	if(!e)
 		return NULL;
-	entity_item(entity_id, e, true, w, *item);
+	entity_item(entity_id, e, true, w, server_local_item_entity_form(item));
 	e->teleport(e, (vec3) {pos[0], pos[1], pos[2]});
 	e->vel[0] = velocity[0];
 	e->vel[1] = velocity[1];
@@ -4962,9 +5297,9 @@ bool server_local_spawn_sourced_item_batch_for(
 	for(size_t i = 0; i < count; i++) {
 		size_t sequence = first_sequence + i;
 		const struct death_drop_record* record = &journal->records[sequence];
-		struct entity* entity = server_local_prepare_item(
-			record->pos, &record->item, record->vel,
-			journal->transaction_id, (uint16_t)sequence,
+		struct entity* entity = server_local_prepare_item_w(
+			server_local_death_drop_world(s), record->pos, &record->item,
+			record->vel, journal->transaction_id, (uint16_t)sequence,
 			death_drop_pickup_delay(record->provenance.kind), s);
 		/* Allocation failure is not an ownership failure: PREPARED recovery
 		 * reconstructs this exact record before any region checkpoint. */
@@ -5105,7 +5440,13 @@ static bool server_local_container_scatter_prepare(struct server_local* s,
 	uint32_t* ids, size_t* count, size_t cap) {
 	for(size_t slot = 0; slot < slot_count; slot++) {
 		struct item_data stack = slots[slot];
-		if(stack.id == 0 || stack.count == 0)
+		/* C33: a pinned placeholder is no stack; never create it. R28: the
+		 * placeholder is the Count-0 one (item_data_placeholder, N1STONE), so
+		 * a REAL pinned stack (record too long / pool full, e.g. Stone x1
+		 * dmg 0 with > 256 B of NBT) drops its id/Count/Damage like Beta's
+		 * onBlockRemoval (BlockChest.java:192-227); a Count-0 stack drops
+		 * nothing in Beta either (stackSize <= 0 exits, :206-211). */
+		if(stack.id == 0 || stack.count == 0 || item_data_placeholder(&stack))
 			continue;
 		vec3 pos;
 		server_local_container_scatter_offset(rng, x, y, z, pos);
@@ -5353,6 +5694,23 @@ static struct entity* server_local_drop_hotbar_item_for(struct server_local* s,
 	struct item_data held;
 	if(!inventory_get_slot(inv, slot, &held) || held.id == 0 || held.count == 0)
 		return NULL; // empty hand -> no-op (Beta: dropCurrentItem on null is a no-op)
+	/* C36 (maintainer 11-11, sign-off item 2 "A"): Q on a pinned stack
+	 * (nbt_record 255, Count >= 1 -- the Count-0 placeholder returned above:
+	 * Beta drops nothing for a 0-size stack) drops one like Beta. Beta's
+	 * InventoryPlayer.decrStackSize (InventoryPlayer.java:192-217) splits the
+	 * stack with ItemStack.splitStack (ItemStack.java:59-63): the piece and
+	 * the remainder are id/Count/Damage, and a Beta ItemStack holds nothing
+	 * else (readFromNBT/writeToNBT, ItemStack.java:95-108). So the slot is
+	 * unpinned first: the remainder becomes that plain Beta stack, which
+	 * item_nbt_write_list writes as id/Count/Damage (a changed pinned slot is
+	 * written as it now holds, PR-SAVE-B), and the piece is never a pinned
+	 * runtime entity (DEATHNBT: that made the chunk unsavable). Before this,
+	 * Q refused a pin, because inventory_consume never decrements one (a
+	 * consume of the still-pinned slot spawned a copy per press). The unpin
+	 * happens only after the entity allocation below succeeded. */
+	const bool unpin = item_data_pinned(&held);
+	if(unpin)
+		held = server_local_item_entity_form(&held);
 	struct server_world* drop_world = clin_world_payloads_enabled()
 		? server_local_world_of(s, player) : &s->worlds[0];
 	if(!drop_world)
@@ -5371,6 +5729,8 @@ static struct entity* server_local_drop_hotbar_item_for(struct server_local* s,
 	if(!e)
 		return NULL; // inventory untouched, client not yet notified -> no item loss
 
+	if(unpin) // C36: the slot now holds the plain Beta stack (see above)
+		inventory_set_slot(inv, slot, held);
 	if(all)
 		inventory_clear_slot(inv, slot);
 	else
@@ -9015,6 +9375,10 @@ static void server_local_wear_held_item(struct server_local* s,
 	size_t held_slot
 		= INVENTORY_SLOT_HOTBAR + inventory_get_hotbar(&player->inventory);
 	struct item_data* held = &player->inventory.items[held_slot];
+	/* N1STONE R1: a pinned stack never changes in its slot (the level.dat
+	 * writer refuses a changed pin, so wear would make the save fail). */
+	if(item_data_pinned(held))
+		return;
 	struct item_data before = *held;
 	item_stack_damage(held, amount);
 	if(before.id == held->id && before.durability == held->durability
@@ -9062,7 +9426,7 @@ static void server_local_saddle_pig(struct server_local* s,
 	size_t held_slot
 		= INVENTORY_SLOT_HOTBAR + inventory_get_hotbar(&player->inventory);
 	struct item_data* held = &player->inventory.items[held_slot];
-	if(held->id != ITEM_SADDLE || held->count == 0
+	if(held->id != ITEM_SADDLE || held->count == 0 || item_data_pinned(held)
 	   || pig->data.monster.saddled)
 		return;
 	pig->data.monster.saddled = true;
@@ -9894,6 +10258,18 @@ bool server_local_open_entity_inventory_for(struct server_local* s, struct serve
 			.payload.inventory_slot.slot = (uint8_t)slot,
 			.payload.inventory_slot.item = inv->items[slot],
 		});
+	/* The cart view carries Beta's single player cursor. Publish the move
+	 * alongside OPEN so both the base mirror and the new window agree. */
+	server_local_window_reply(&player->inventory, &(struct client_rpc){
+		.type = CRPC_INVENTORY_SLOT,
+		.payload.inventory_slot = {.window = WINDOWC_INVENTORY,
+			.slot = SPECIAL_SLOT_PICKED_ITEM, .item = player->inventory.picked_item},
+	});
+	server_local_window_reply(inv, &(struct client_rpc){
+		.type = CRPC_INVENTORY_SLOT,
+		.payload.inventory_slot = {.window = window,
+			.slot = SPECIAL_SLOT_PICKED_ITEM, .item = inv->picked_item},
+	});
 	return true;
 }
 
@@ -10023,7 +10399,9 @@ bool server_local_spill_active_container_found(struct server_local* s,
 		struct item_data drops[IRON_CHEST_SIZE_STORAGE];
 		size_t drop_count = 0;
 		for(size_t k = 0; k < count; k++)
-			if(inv->items[first + k].id != 0)
+			/* N1STONE: a Count-0 placeholder holds no items. */
+			if(inv->items[first + k].id != 0
+			   && !item_data_placeholder(&inv->items[first + k]))
 				drops[drop_count++] = inv->items[first + k];
 
 		if(drop_count > 0
@@ -10269,6 +10647,14 @@ static uint32_t server_local_alloc_death_transaction_id(
 	return candidate;
 }
 
+/* DEATHNBT: every death record becomes a runtime EntityItem; record exactly
+ * the form the spawn takes (server_local_item_entity_form: a pinned record
+ * drops its held scalars), so the live transfer and a crash replay agree. */
+static struct item_data server_local_death_record_item(
+	const struct item_data* item) {
+	return server_local_item_entity_form(item);
+}
+
 static bool server_local_plan_death_record(
 	struct server_local* s, struct death_drop_journal* journal,
 	const struct item_data* item, vec3 pos, bool throw,
@@ -10279,7 +10665,7 @@ static bool server_local_plan_death_record(
 		return false;
 	struct death_drop_record* record = &journal->records[journal->count++];
 	memset(record, 0, sizeof(*record));
-	record->item = *item;
+	record->item = server_local_death_record_item(item);
 	glm_vec3_copy(pos, record->pos);
 	record->provenance = provenance;
 	/* R08 F1 + O21: a player-owned close drop is dropPlayerItem -- the
@@ -10305,7 +10691,7 @@ static bool server_local_plan_death_scatter_record(
 		return false;
 	struct death_drop_record* record = &journal->records[journal->count++];
 	memset(record, 0, sizeof(*record));
-	record->item = *item;
+	record->item = server_local_death_record_item(item);
 	glm_vec3_copy(pos, record->pos);
 	record->provenance = provenance;
 	server_local_death_scatter_velocity(rng, record->vel);
@@ -10335,8 +10721,8 @@ static bool server_local_plan_death_container_slot(
 static bool server_local_chest_backing_exists(
 	struct server_local* s, w_coord_t x, w_coord_t y, w_coord_t z,
 	uint8_t expected_block) {
-	/* A1b: the host death journal runs in slot 0 (A2 owns per-world death). */
-	struct server_world* w = &s->worlds[0];
+	/* NETHER-DEATH-CKPT: the death transaction's own world (slot 0 legacy). */
+	struct server_world* w = server_local_death_drop_world(s);
 	if(server_local_chest_row_w(w, x, y, z) < 0)
 		return false;
 	struct block_data block;
@@ -10346,7 +10732,7 @@ static bool server_local_chest_backing_exists(
 
 static bool server_local_sign_backing_exists(
 	struct server_local* s, w_coord_t x, w_coord_t y, w_coord_t z) {
-	struct server_world* w = &s->worlds[0]; /* A1b: see chest twin above */
+	struct server_world* w = server_local_death_drop_world(s); /* see chest twin above */
 	if(server_local_sign_row_w(w, x, y, z) < 0)
 		return false;
 	struct block_data block;
@@ -10382,7 +10768,7 @@ static void server_local_project_post_close_inventory(
 		post[INVENTORY_SLOT_HOTBAR + k] = active->items[hotbar_slot + k];
 }
 
-static bool server_local_plan_death_drops(
+DEATH_COLD static bool server_local_plan_death_drops(
 	struct server_local* s, struct death_drop_journal* journal) {
 	vec3 pos = {(float)s->player.x, (float)s->player.y,
 				(float)s->player.z};
@@ -10470,66 +10856,31 @@ static bool server_local_plan_death_drops(
 		} else if(active->logic == &inventory_logic_furnace) {
 			struct block_data furnace_block;
 			bool missing = !server_world_get_block(
-					&s->world, active->x, active->y, active->z, &furnace_block)
+					server_local_death_drop_world(s), active->x, active->y,
+					active->z, &furnace_block)
 				|| (furnace_block.type != BLOCK_FURNACE
 					&& furnace_block.type != BLOCK_FURNACE_LIT)
-				|| furnace_te_lookup(
-					s, active->x, active->y, active->z) == NULL;
+				|| furnace_te_lookup_w(server_local_death_drop_world(s),
+					active->x, active->y, active->z) == NULL;
 			for(int k = 0; k < storage_count; k++) storage_missing[k] = missing;
 		} else if(active->logic == &inventory_logic_dispenser) {
 			struct block_data dispenser_block;
 			bool missing = !server_world_get_block(
-					&s->world, active->x, active->y, active->z,
-					&dispenser_block)
+					server_local_death_drop_world(s), active->x, active->y,
+					active->z, &dispenser_block)
 				|| dispenser_block.type != BLOCK_DISPENSER
-				|| dispenser_te_lookup(
-					s, active->x, active->y, active->z) == NULL;
+				|| dispenser_te_lookup_w(server_local_death_drop_world(s),
+					active->x, active->y, active->z) == NULL;
 			for(int k = 0; k < storage_count; k++) storage_missing[k] = missing;
 		} else if(active->logic == &inventory_logic_sign) {
 			cursor_drops = !server_local_sign_backing_exists(
 				s, active->x, active->y, active->z);
 		} else if(active->logic == &inventory_logic_minecart_chest) {
-			/* Storage minecart (minecart-slice). window is set for the cursor
-			 * provenance below (matched by inv_on_close); the row's
-			 * death_first/death_count are deliberately 0/0 -- unlike every
-			 * block-backed branch above, the cart's 27 slots are NEITHER
-			 * dropped as death loot NOR journaled into
-			 * journal->container_slots[] for crash-recovery replay here.
-			 *
-			 * Not dropped: the cart is a live, persistent world ENTITY that
-			 * survives the player's death exactly like a chest BLOCK does
-			 * (nothing here destroys it), so treating it as "backing missing"
-			 * and scattering its contents as death loot would be observably
-			 * wrong -- and unlike a chest, an entity can never actually BE
-			 * missing here (SRPC_ENTITY_ATTACK -- the only thing that could
-			 * destroy a cart -- itself refuses whenever any window is open).
-			 *
-			 * Not journaled for replay: death_drop_recovery.c's
-			 * apply_container_slots is hard-coded to WINDOWC_FURNACE /
-			 * WINDOWC_CHEST / WINDOWC_IRON_CHEST and treats any OTHER
-			 * journal->container_slots[] window as corruption (`return
-			 * false`) -- adding entries here without ALSO teaching that
-			 * function to resolve an entity id (as opposed to a block-
-			 * position tile-entity lookup, which is a materially different,
-			 * cross-cutting extension) would silently turn every future
-			 * crash-recovery run that touches this cart's chunk into a hard
-			 * failure. cursor_drops stays at its default `true` (matches
-			 * every branch above except sign): the cursor is player-owned,
-			 * unrelated to which container is open, and always drops on
-			 * death; inv_on_close (inventory_minecart_chest.c) is the
-			 * journal-aware transfer counterpart that actually spawns it,
-			 * using the SAME window/owner_x/y/z so the two sides match.
-			 *
-			 * Net effect: an ordinary Nether death (the entire non-crash
-			 * path -- what every real playthrough hits) commits normally;
-			 * server_local_close_active_inventory runs right after this
-			 * function returns and inv_on_close commits the cart's storage
-			 * exactly as it does on any other close. The one honest residual
-			 * gap -- a crash landing in the narrow window between THIS
-			 * journal's PREPARE and that immediately-following on_close
-			 * commit could lose an uncommitted in-window edit to the cart's
-			 * inventory -- is recorded in docs/deviations.md, not silently
-			 * dropped. */
+			/* Beta ContainerChest/Slot write the entity inventory directly.
+			 * Cargo already committed after each action stays with the cart;
+			 * destruction drains it exactly once and invalidates every view.
+			 * The death journal owns only the player's cursor here (matching
+			 * inv_on_close), never an entity's cargo as block-container slots. */
 		} else {
 			/* Unreachable while the assert above holds: every registry row has
 			 * an arm. Kept as the same fail-closed behaviour it always had. */
@@ -10683,8 +11034,24 @@ static bool server_local_live_bed_block(void* context, int x, int y, int z,
 	return server_world_get_block(world, x, y, z, out);
 }
 
+/* SDF r2: the world whose live chunks answer an Overworld respawn read: the
+ * routed slot when it is the Overworld (unchanged), else a live secondary
+ * Overworld slot (a split-screen session whose routed world is the Nether),
+ * else NULL -- the column then comes from the region archive. The archive
+ * read must not run while a live world holds that region open (the second
+ * open is refused: "journal_unverifiable"), and the live world is the newer
+ * copy anyway. Spawn coordinates and the push-up rule are unchanged. */
+static struct server_world* server_local_respawn_overworld(
+	struct server_local* s) {
+	if(s->world.dimension == WORLD_DIM_OVERWORLD)
+		return &s->worlds[0];
+	struct server_world* w
+		= server_local_world_for_dimension(s, WORLD_DIM_OVERWORLD);
+	return w && server_local_world_live(w) ? w : NULL;
+}
+
 static enum bed_respawn_result server_local_live_bed_respawn(
-	struct server_local* s, const struct server_player* player,
+	struct server_world* w, const struct server_player* player,
 	int* out_x, int* out_y, int* out_z) {
 	/* EntityPlayer.func_25060_a prepares the four chunks containing x/z +/-3
 	 * before inspecting the bed. Never interpret an unloaded cell as air. */
@@ -10695,15 +11062,15 @@ static enum bed_respawn_result server_local_live_bed_respawn(
 				player->bed_spawn_x + offsets[ix]);
 			w_coord_t cz = WCOORD_CHUNK_OFFSET(
 				player->bed_spawn_z + offsets[iz]);
-			if(!server_world_is_chunk_loaded(&s->world, cx, cz)) {
+			if(!server_world_is_chunk_loaded(w, cx, cz)) {
 				struct server_chunk* loaded = NULL;
-				if(!server_world_load_chunk(&s->world, cx, cz, &loaded)
+				if(!server_world_load_chunk(w, cx, cz, &loaded)
 				   || !loaded)
 					return BED_RESPAWN_RETRY;
 			}
 		}
 	return server_local_find_bed_respawn(
-		server_local_live_bed_block, &s->world, player->bed_spawn_x,
+		server_local_live_bed_block, w, player->bed_spawn_x,
 		player->bed_spawn_y, player->bed_spawn_z,
 		out_x, out_y, out_z);
 }
@@ -10801,8 +11168,8 @@ static enum bed_respawn_result server_local_archived_bed_respawn(
 	const size_t metadata_size = ids_size / 2;
 	struct archived_bed_reader reader = {
 		.server = s,
-		.ids = mem2_alloc(ids_size),
-		.metadata = mem2_alloc(metadata_size),
+		.ids = mem2_alloc_tagged(ids_size, MEM2_T_SECTION),
+		.metadata = mem2_alloc_tagged(metadata_size, MEM2_T_SECTION),
 	};
 	if(!reader.ids || !reader.metadata) {
 		mem2_free_sized(reader.ids, ids_size);
@@ -10954,11 +11321,12 @@ static enum bed_respawn_result server_local_respawn_clear_column(
 static enum bed_respawn_result server_local_anti_suffocate_column(
 	struct server_local* s, w_coord_t x, w_coord_t z, w_coord_t feet_y,
 	w_coord_t* out_feet_y) {
-	if(s->world.dimension == WORLD_DIM_OVERWORLD) {
+	struct server_world* ow = server_local_respawn_overworld(s);
+	if(ow) {
 		w_coord_t cx = WCOORD_CHUNK_OFFSET(x), cz = WCOORD_CHUNK_OFFSET(z);
-		const bool saved_pending = s->worlds[0].gen_pending[0];
-		const w_coord_t saved_px = s->worlds[0].gen_pending_x[0];
-		const w_coord_t saved_pz = s->worlds[0].gen_pending_z[0];
+		const bool saved_pending = ow->gen_pending[0];
+		const w_coord_t saved_px = ow->gen_pending_x[0];
+		const w_coord_t saved_pz = ow->gen_pending_z[0];
 		struct server_chunk* sc = NULL;
 		bool populated = false;
 		/* W3-s6: stamp the populate like the streaming loop does, so a Wii
@@ -10969,27 +11337,30 @@ static enum bed_respawn_result server_local_anti_suffocate_column(
 		watchdog_phase_srv(WDS_ENSURE_POPULATED);
 		watchdog_coord(cx, cz);
 		for(unsigned n = 0; n < 64 && !populated; n++)
-			populated = server_world_ensure_populated(&s->worlds[0], s, cx, cz,
+			populated = server_world_ensure_populated(ow, s, cx, cz,
 				&sc) && sc;
 		watchdog_phase_srv((enum wd_phase_srv)saved_phase);
-		s->worlds[0].gen_pending[0] = saved_pending;
-		s->worlds[0].gen_pending_x[0] = saved_px;
-		s->worlds[0].gen_pending_z[0] = saved_pz;
+		ow->gen_pending[0] = saved_pending;
+		ow->gen_pending_x[0] = saved_px;
+		ow->gen_pending_z[0] = saved_pz;
 		for(w_coord_t dx = 0; dx <= 1; dx++)
 			for(w_coord_t dz = 0; dz <= 1; dz++) {
 				w_coord_t ncx = WCOORD_CHUNK_OFFSET(x + dx);
 				w_coord_t ncz = WCOORD_CHUNK_OFFSET(z + dz);
-				if(server_world_is_chunk_loaded(&s->worlds[0], ncx, ncz))
+				if(server_world_is_chunk_loaded(ow, ncx, ncz))
 					continue;
 				struct server_chunk* loaded = NULL;
-				if(!server_world_load_chunk(&s->worlds[0], ncx, ncz, &loaded)
+				if(!server_world_load_chunk(ow, ncx, ncz, &loaded)
 				   || !loaded)
 					return BED_RESPAWN_RETRY;
 			}
 		struct spawn_clearance_reader reader = {
 			.read = server_local_live_bed_block,
-			.context = &s->worlds[0],
-			.live = s,
+			.context = ow,
+			/* The moving-piston table is read as the routed world's (the
+			 * unchanged slot-0 case); a secondary slot reads blocks only,
+			 * exactly like the archive reader it replaces. */
+			.live = ow == &s->worlds[0] ? s : NULL,
 		};
 		return server_local_respawn_clear_column(&reader, x, feet_y, z,
 			out_feet_y);
@@ -10998,8 +11369,8 @@ static enum bed_respawn_result server_local_anti_suffocate_column(
 	const size_t metadata_size = ids_size / 2;
 	struct archived_bed_reader archived = {
 		.server = s,
-		.ids = mem2_alloc(ids_size),
-		.metadata = mem2_alloc(metadata_size),
+		.ids = mem2_alloc_tagged(ids_size, MEM2_T_SECTION),
+		.metadata = mem2_alloc_tagged(metadata_size, MEM2_T_SECTION),
 	};
 	if(!archived.ids || !archived.metadata) {
 		mem2_free_sized(archived.ids, ids_size);
@@ -11046,6 +11417,35 @@ void server_local_send_hud_message(struct server_local* s, const char* msg) {
 	s_hud_messages_sent++;
 }
 uint32_t server_local_hud_messages_sent(void) { return s_hud_messages_sent; }
+
+void server_local_recovery_notice(struct server_local* s) {
+	if(!s->player.has_pos || !s->player.finished_loading) return;
+	uint32_t rebuilt = 0, saved = 0;
+	for(size_t i = 0; i < 2; i++) {
+		struct server_world* w = &s->worlds[i];
+		if(!w->chunks_ready) continue;
+		if((w->recovery_rebuilt != w->recovery_rebuilt_notified
+			|| w->recovery_saved != w->recovery_saved_notified)
+		   && w->current_tick - w->recovery_last_tick < 20) return;
+		rebuilt += w->recovery_rebuilt - w->recovery_rebuilt_notified;
+		saved += w->recovery_saved - w->recovery_saved_notified;
+	}
+	char text[128];
+	if(rebuilt) {
+		snprintf(text, sizeof text, "%u damaged chunks were rebuilt; copies kept in quarantine", rebuilt);
+		server_local_send_hud_message(s, text);
+	} else if(saved) {
+		snprintf(text, sizeof text, "%u chunks saved fresh; copies kept in quarantine", saved);
+		server_local_send_hud_message(s, text);
+	}
+	for(size_t i = 0; i < 2; i++) {
+		struct server_world* w = &s->worlds[i];
+		if(!w->chunks_ready) continue;
+		if(rebuilt) w->recovery_rebuilt_notified = w->recovery_rebuilt;
+		else if(saved) w->recovery_saved_notified = w->recovery_saved;
+	}
+}
+
 
 /* P4(b): the sleeping state machine, one call per world tick. Beta splits sleep across
    ~5 real seconds: sleepInBedAt only records state (EntityPlayer.java:537-596), the
@@ -11287,6 +11687,64 @@ static void server_local_sleep_correct_for(struct server_local* s,
 		return;
 	}
 	(void)server_local_guest_correct_position_for(s, s->guest_generation, flags);
+}
+
+/* DISMOUNT-POS: Beta's toggle-off dismount (EntityBoat/EntityPig/
+ * EntityMinecart.interact -> Entity.mountEntity on the vehicle already ridden)
+ * relocates the rider: setLocationAndAngles(vehicle.posX,
+ * vehicle.boundingBox.minY + vehicle.height, vehicle.posZ), and
+ * setLocationAndAngles adds the rider's yOffset, so the standing eye (this
+ * engine's server_player.y, PLAYER_EYE_HEIGHT above the feet) is the box top
+ * + 1.62 [Entity.java:1047-1052, :681-685]. The vehicle box is the entity's
+ * own Entity.setPosition box (entity_make_world_bbox: y2 = minY + height).
+ * No collision is resolved here: Beta does none either (a ceiling or wall
+ * is resolved by the client's own next ticks). Ridden ticks keep the rider's
+ * motion zero (the pig seat correction's flags), so the snap keeps it zero.
+ * The server owns the spot: it is sent on the owner's own correction route
+ * (host CRPC_PLAYER_POS with a fresh token, guest a BLOCKING
+ * LOCAL_GUEST_CORRECTION), which retires every seat sample already in
+ * flight, and it names the vehicle left so the owning client ends that seat
+ * relation locally at the same instant (a seat tether cannot re-seat the
+ * corrected body before the vehicle's own release arrives). A mount switch
+ * sends no such correction. Only the toggle-off
+ * paths call this; a mount switch (release_actor_mounts) does not relocate
+ * in Beta either (mountEntity's general branch only clears riddenByEntity). */
+static void server_local_dismount_place(struct server_local* s,
+	struct server_player* rider, const struct entity* vehicle) {
+	if(!s || !rider || !vehicle)
+		return;
+	/* VEHICLE-CART-REFUSE: diagnostic only (since_dismount on a refusal). */
+	ride_refuse_note_dismount(vehicle->id,
+		rider == &s->player ? RRW_HOST : RRW_GUEST, server_local_rr_clock());
+	struct AABB box;
+	entity_make_world_bbox(vehicle, &box);
+	rider->x = (double)vehicle->pos[0];
+	rider->y = (double)box.y2 + (double)PLAYER_EYE_HEIGHT;
+	rider->z = (double)vehicle->pos[2];
+	rider->vel_x = 0.0F;
+	rider->vel_y = 0.0F;
+	rider->vel_z = 0.0F;
+	const uint8_t flags = PLAYER_CORRECTION_POSITION_ONLY
+		| PLAYER_CORRECTION_ZERO_VEL_X | PLAYER_CORRECTION_ZERO_VEL_Y
+		| PLAYER_CORRECTION_ZERO_VEL_Z;
+	if(rider == &s->player) {
+		server_local_refresh_player_membership(s);
+		server_local_next_player_correction(s);
+		clin_rpc_send(&(struct client_rpc) {
+			.type = CRPC_PLAYER_POS,
+			.payload.player_pos = {
+				.position = {s->player.x, s->player.y, s->player.z},
+				.rotation = {s->player.rx, s->player.ry},
+				.correction_seq = s->player.correction_seq,
+				.correction_flags = flags,
+				.dismount = true,
+				.dismount_vehicle_id = vehicle->id,
+			},
+		});
+		return;
+	}
+	if(rider == s->guest_actor)
+		server_local_guest_dismount_correct(s, flags, vehicle->id);
 }
 
 /* ===== residency-1005: player residency admission ==========================
@@ -12952,8 +13410,9 @@ bool server_local_prepare_respawn_plan(
 		return true;
 	}
 	int x, y, z;
-	enum bed_respawn_result result = s->world.dimension == WORLD_DIM_OVERWORLD
-		? server_local_live_bed_respawn(s, &s->player, &x, &y, &z)
+	struct server_world* ow = server_local_respawn_overworld(s);
+	enum bed_respawn_result result = ow
+		? server_local_live_bed_respawn(ow, &s->player, &x, &y, &z)
 		: server_local_archived_bed_respawn(s, &s->player, &x, &y, &z);
 	if(result == BED_RESPAWN_RETRY)
 		return false;
@@ -12996,8 +13455,9 @@ bool server_local_prepare_guest_respawn(struct server_local* s,
 	};
 	if(player->has_bed_spawn) {
 		int x, y, z;
-		enum bed_respawn_result result = s->world.dimension == WORLD_DIM_OVERWORLD
-			? server_local_live_bed_respawn(s, player, &x, &y, &z)
+		struct server_world* ow = server_local_respawn_overworld(s);
+		enum bed_respawn_result result = ow
+			? server_local_live_bed_respawn(ow, player, &x, &y, &z)
 			: server_local_archived_bed_respawn(s, player, &x, &y, &z);
 		if(result == BED_RESPAWN_RETRY)
 			return false;
@@ -13008,6 +13468,17 @@ bool server_local_prepare_guest_respawn(struct server_local* s,
 			plan.keep_bed_spawn = true;
 		}
 	}
+#if CW_TEST_PROFILES
+	/* split_guest_respawn_3m press 2 (SGR-FAR-PRESS2), test-only and
+	 * one-shot: when that profile's server hook holds a PENDING far target,
+	 * the guest's no-bed plan starts SGR_FAR_DX blocks along +X. Only the
+	 * start column changes; the push-up scan below and everything after the
+	 * plan is the production path. Dormant: one relaxed load. */
+	if(!player->has_bed_spawn && player == s->guest_actor)
+		(void)server_local_guest_death_far_take(&plan.x, &plan.z);
+#else /* the shipping build keeps the parent's line numbers (__LINE__) */
+#line 13453
+#endif
 	if(!plan.keep_bed_spawn) {
 		w_coord_t clear_y;
 		if(server_local_anti_suffocate_column(s,
@@ -13021,15 +13492,26 @@ bool server_local_prepare_guest_respawn(struct server_local* s,
 	return true;
 }
 
+/* Tentative definition: the live-world checkpoint's failure stage (defined
+ * with its initializer further down), read by the Respawn press below. */
+static const char* s_checkpoint_fail_stage;
+/* CKPT-DEATH-DAMAGED: set only around the Respawn press's second
+ * "death_prepare" checkpoint (server_local_begin_death_drop_journal): the
+ * level state then stages each pinned stack of the dead host's inventory
+ * that level.dat cannot keep in the form its death drop takes
+ * (server_local_stage_drop_form / server_local_item_entity_form), the form
+ * the PREPARED record holds. */
+static bool s_death_prepare_drop_form;
+
 enum death_drop_begin_result {
 	DEATH_DROP_BEGIN_FAILED = 0,
 	DEATH_DROP_BEGIN_DURABLE,
 	DEATH_DROP_BEGIN_RECOVERY_REQUIRED,
 };
 
-static enum death_drop_begin_result server_local_begin_death_drop_journal(
+DEATH_COLD static enum death_drop_begin_result server_local_begin_death_drop_journal(
 	struct server_local* s, const struct server_respawn_plan* respawn) {
-	assert(s && s->world.dimension == WORLD_DIM_NETHER
+	assert(s && server_local_death_drop_world(s)->dimension == WORLD_DIM_NETHER
 		   && !s->death_drop_active);
 
 	/* NULL is the idle ownership invariant. Allocate before probing disk so the
@@ -13160,9 +13642,56 @@ static enum death_drop_begin_result server_local_begin_death_drop_journal(
 			= (w_coord_t)floor(s->player.z / CHUNK_SIZE);
 		chunk_count++;
 	}
+	/* CKPT-DEATH: the base saves below write chunks with no level.dat. They
+	 * put every unsaved change of those chunks on the card against the old
+	 * saved inventories (a split-screen guest's pickup or drop there), and
+	 * the PREPARED records hold the dead player's live inventory while a
+	 * chunk it picked an item up from still has that item on its saved
+	 * ground (Sol R90 P1 (b), solo too): a cut before the death save lost or
+	 * duplicated that item. So the whole live image is checkpointed first,
+	 * all-or-nothing (undo journal, every held world, level.dat last): the
+	 * base saves then re-write what that checkpoint committed, and PREPARED
+	 * replays the drops onto an image whose chunks and inventories agree.
+	 * Nothing has moved yet; a failure is the ordinary retryable begin
+	 * failure, with no exception (CKPT-DEATH-DAMAGED, Sol R105 P1: going on
+	 * without the checkpoint left the pickup on its chunk's saved ground AND
+	 * in the PREPARED drops, a dup after a cut).
+	 * An UNSAVABLE stack (nbt_record 255 that level.dat refuses to write: an
+	 * unreadable record, a capture OOM) must not block the respawn forever:
+	 * that refusal is in the "level state" stage, which has put nothing on the
+	 * card, and the checkpoint runs ONCE more with each pinned stack of the
+	 * dead host that level.dat cannot keep (r2: a savable pinned record stays
+	 * byte-exact, server_local_stage_drop_form) staged in its drop form (the
+	 * item the PREPARED record holds
+	 * and the death spawns: DEATHNBT, server_local_item_entity_form). Every
+	 * image is then whole: a cut before that level.dat undoes to the old one,
+	 * after it the inventory holds the stack in that form, after PREPARED the
+	 * replay drops it once. A Count-0 placeholder holds no items and stays
+	 * pinned (written back verbatim in its slot). Any refusal of the second
+	 * pass stays a refusal. Cost: one more checkpoint pass at the Respawn
+	 * press of every Nether death (not measured); a second pass only with a
+	 * refused level state. */
+	bool prepared = server_local_checkpoint_live_world(s, "death_prepare");
+	if(!prepared && !strcmp(s_checkpoint_fail_stage, "level state")) {
+		s_death_prepare_drop_form = true;
+		prepared = server_local_checkpoint_live_world(s, "death_prepare");
+		s_death_prepare_drop_form = false;
+		fprintf(stderr,
+				"[death_drop] death_prepare level state refused; drop-form pass %s\n",
+				prepared ? "ok" : "fail");
+	}
+	if(!prepared) {
+		s->player.entity_rand = player_rng_before;
+		s->rand_src = world_rng_before;
+		s->container_drop_rng = container_rng_before;
+		server_local_math_random_restore(&math_rng_before);
+		death_drop_journal_remove(s->level_name);
+		server_local_free_death_drop_journal(s);
+		return DEATH_DROP_BEGIN_FAILED;
+	}
 	for(size_t i = 0; i < chunk_count; i++)
 		if(!server_world_save_chunk_coherent( /* G9 R1: settled trial image */
-			   &s->world, chunks[i].x, chunks[i].z)) {
+			   server_local_death_drop_world(s), chunks[i].x, chunks[i].z)) {
 			s->player.entity_rand = player_rng_before;
 			s->rand_src = world_rng_before;
 			s->container_drop_rng = container_rng_before;
@@ -13182,7 +13711,7 @@ static enum death_drop_begin_result server_local_begin_death_drop_journal(
 	 * every resident handle, waiting for any in-flight helper publication.
 	 * It runs once per Nether death, in this held state; a failure is the
 	 * ordinary retryable begin failure. */
-	if(!server_world_sync_regions(&s->worlds[0])) { /* the coherent saves above: alias of worlds[0] */
+	if(!server_world_sync_regions(server_local_death_drop_world(s))) { /* the coherent saves above */
 		s->player.entity_rand = player_rng_before;
 		s->rand_src = world_rng_before;
 		s->container_drop_rng = container_rng_before;
@@ -13209,6 +13738,12 @@ static enum death_drop_begin_result server_local_begin_death_drop_journal(
 			s->death_drop_transfer_index = 0;
 			return DEATH_DROP_BEGIN_RECOVERY_REQUIRED;
 		}
+		/* DEATHNBT: this refusal keeps the player dead; never silent. */
+		fprintf(stderr,
+				"[death_drop] failed to publish prepared transaction %u"
+				" records=%zu containers=%zu\n",
+				journal->transaction_id, journal->count,
+				journal->container_count);
 		s->player.entity_rand = player_rng_before;
 		s->rand_src = world_rng_before;
 		s->container_drop_rng = container_rng_before;
@@ -13223,7 +13758,7 @@ static enum death_drop_begin_result server_local_begin_death_drop_journal(
 	return DEATH_DROP_BEGIN_DURABLE;
 }
 
-static bool server_local_materialize_death_drops(struct server_local* s) {
+DEATH_COLD static bool server_local_materialize_death_drops(struct server_local* s) {
 	assert(s && s->death_drop_active && s->death_drop_journal);
 	struct death_drop_journal* journal = s->death_drop_journal;
 	bool seen[DEATH_DROP_JOURNAL_MAX_RECORDS] = {false};
@@ -13255,9 +13790,9 @@ static bool server_local_materialize_death_drops(struct server_local* s) {
 		if(seen[sequence])
 			continue;
 		const struct death_drop_record* record = &journal->records[sequence];
-		struct entity* entity = server_local_prepare_item(
-			record->pos, &record->item, record->vel,
-			journal->transaction_id, (uint16_t)sequence,
+		struct entity* entity = server_local_prepare_item_w(
+			server_local_death_drop_world(s), record->pos, &record->item,
+			record->vel, journal->transaction_id, (uint16_t)sequence,
 			death_drop_pickup_delay(record->provenance.kind), s);
 		if(!entity) {
 			server_local_rollback_prepared_items(
@@ -13441,7 +13976,7 @@ bool server_local_spawn_destroyed_container_items(
 	return ok;
 }
 
-static bool server_local_apply_death_container_slots(struct server_local* s) {
+DEATH_COLD static bool server_local_apply_death_container_slots(struct server_local* s) {
 	assert(s && s->death_drop_active && s->death_drop_journal);
 	const struct death_drop_journal* journal = s->death_drop_journal;
 	for(size_t i = 0; i < journal->container_count; i++) {
@@ -13465,7 +14000,8 @@ static bool server_local_apply_death_container_slots(struct server_local* s) {
 			= owner ? owner->recovery : WINDOW_RECOVERY_NONE;
 		bool found = false;
 		if(kind == WINDOW_RECOVERY_TE_FURNACE) {
-			struct furnace_te* furnace = furnace_te_lookup_w(&s->worlds[0],
+			struct furnace_te* furnace = furnace_te_lookup_w(
+				server_local_death_drop_world(s),
 				slot->owner_x, slot->owner_y, slot->owner_z);
 			if(furnace && slot->owner_slot >= 0
 			   && slot->owner_slot <= FURNACE_SLOT_OUTPUT) {
@@ -13474,7 +14010,8 @@ static bool server_local_apply_death_container_slots(struct server_local* s) {
 			}
 		} else if(kind == WINDOW_RECOVERY_TE_DISPENSER) {
 			struct dispenser_te* dispenser = dispenser_te_lookup_w(
-				&s->worlds[0], slot->owner_x, slot->owner_y, slot->owner_z);
+				server_local_death_drop_world(s), slot->owner_x, slot->owner_y,
+				slot->owner_z);
 			if(dispenser && slot->owner_slot >= 0
 			   && slot->owner_slot < DISPENSER_TE_SLOTS) {
 				dispenser->items[slot->owner_slot] = slot->item;
@@ -13482,8 +14019,9 @@ static bool server_local_apply_death_container_slots(struct server_local* s) {
 			}
 		} else if(kind == WINDOW_RECOVERY_TE_CHEST && slot->owner_slot >= 0
 				  && slot->owner_slot < MAX_CHEST_SLOTS) {
-			int k = server_local_chest_row_w(&s->worlds[0], slot->owner_x,
-											 slot->owner_y, slot->owner_z);
+			int k = server_local_chest_row_w(server_local_death_drop_world(s),
+											 slot->owner_x, slot->owner_y,
+											 slot->owner_z);
 			if(k >= 0) {
 				s->chest_items[k][slot->owner_slot] = slot->item;
 				found = true;
@@ -13553,6 +14091,8 @@ static void server_local_world_switch_complete(struct server_local* s) {
 
 static uint32_t server_local_arm_input_handoff(struct server_local* s) {
 	assert(s && s->input_ack_pending == 0);
+	s->world_entry_pending = false;
+	s->world_entry_reset_queued = false;
 	s->input_epoch_counter++;
 	if(s->input_epoch_counter == 0)
 		s->input_epoch_counter++;
@@ -13600,6 +14140,7 @@ static void server_local_invalidate_client_chunk_stream_w(
 		sc->sent = false;
 		sc->a2w_pub_stage = 0;
 		sc->a2w_sign_cursor = 0;
+		sc->a2w_spawner_cursor = 0;
 		sc->a2w_entity_after_id = 0;
 		dict_server_chunks_next(it);
 	}
@@ -13668,16 +14209,83 @@ static void server_local_restart_host_stream(struct server_local* s) {
 	clin_rpc_send(&(struct client_rpc) {.type = CRPC_STREAM_RESET});
 }
 
+/* T4's ordinary archive loader owns quarantine/regeneration (Beta server
+ * ChunkProvider.loadChunk:34-65). Observe its existing persistent IO refusal
+ * only for the collision centre of a pending transition. */
+static const char* server_local_center_refusal(struct server_world* w,
+	double x, double z, w_coord_t* cx, w_coord_t* cz) {
+	if(!w || !isfinite(x) || !isfinite(z)
+	   || x < INT32_MIN || x > INT32_MAX || z < INT32_MIN || z > INT32_MAX)
+		return NULL;
+	*cx = WCOORD_CHUNK_OFFSET((w_coord_t)floor(x));
+	*cz = WCOORD_CHUNK_OFFSET((w_coord_t)floor(z));
+	return server_world_is_chunk_sent(w, *cx, *cz) ? NULL
+		: server_world_load_refusal(w, *cx, *cz);
+}
+
 static bool server_local_stop_for_terminal_load_failure(
-	struct server_local* s, bool center_ready) {
+	struct server_local* s, bool center_ready, bool retry_center) {
 	assert(s);
 	if(s->load_failure_terminal)
 		return true;
+	/* Entry refusal has its FIFO-reset-aware reason card. Later transitions
+	 * share the same three-attempt archive refusal and terminal barrier. */
+	const char* refusal = NULL;
+	struct server_world* refusal_world = &s->worlds[0];
+	w_coord_t refusal_x = 0, refusal_z = 0;
+	if(!center_ready && !s->world_entry_pending
+	   && !s->player.finished_loading
+	   && s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE
+	   && server_local_world_of(s, &s->player) == &s->worlds[0])
+		refusal = server_local_center_refusal(refusal_world,
+			s->player.x, s->player.z, &refusal_x, &refusal_z);
+	/* Split death keeps the corpse's pose/finished_loading; portal PREPARE
+	 * keeps the source membership. Neither describes the destination centre.
+	 * After COMMIT, presentation owns the current world's load barrier. */
+	for(unsigned owner = 0; !refusal && !s->world_entry_pending
+		 && s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE && owner < 2; owner++) {
+		struct server_player* p = owner ? s->guest_actor : &s->player;
+		if(!p || !p->has_pos
+		   || (owner && (!s->guest_owned || !s->guest_confirmed)))
+			continue;
+		struct server_world* w = NULL;
+		double x = p->x, z = p->z;
+		const struct server_transfer_txn* t = &s->transfer[owner];
+		if(!owner && s->host_respawn_phase == HOST_RESPAWN_PHASE_LOADING
+		   && s->host_respawn_anchor) {
+			w = &s->worlds[0];
+			x = s->host_respawn_x; z = s->host_respawn_z;
+		} else if(owner && server_local_guest_respawn_target(s)) {
+			w = server_local_guest_respawn_target(s);
+			x = s->guest_respawn_x; z = s->guest_respawn_z;
+		} else if(t->open && t->actor_slot == owner
+			&& t->actor_generation == (owner ? s->guest_generation : 0)
+			&& t->dst_slot < SERVER_LOCAL_WORLD_SLOTS
+			&& t->state >= SERVER_TRANSFER_PREPARING
+			&& t->state <= SERVER_TRANSFER_COMMIT_READY) {
+			w = &s->worlds[t->dst_slot];
+			x = t->pose.x; z = t->pose.z;
+		} else if((!owner && s->a2w_host_marker_pending)
+			|| (owner && s->a2w_guest_presentation && !p->finished_loading))
+			w = server_local_world_of(s, p);
+		if(w && server_local_world_live(w)) {
+			refusal = server_local_center_refusal(w, x, z, &refusal_x, &refusal_z);
+			if(refusal) refusal_world = w;
+		}
+	}
+	/* Retry must reach the refused destination once before the old three-
+	 * attempt record can rearm the card. Use the normal Beta provider path
+	 * (ChunkProvider.loadChunk:34-65); success retires that refusal record. */
+	if(refusal && retry_center) {
+		struct server_chunk* sc = NULL;
+		(void)server_world_load_chunk(refusal_world, refusal_x, refusal_z, &sc);
+		refusal = server_world_load_refusal(refusal_world, refusal_x, refusal_z);
+	}
 	bool drain_failed
 		= s->respawn_drain_save_failures >= RESPAWN_DRAIN_SAVE_ATTEMPTS;
-	if(s->player.finished_loading
+	if(!refusal && (s->player.finished_loading
 	   || (!drain_failed
-		   && (center_ready || s->load_wait_ticks <= LOAD_WATCHDOG_TICKS)))
+		   && (center_ready || s->load_wait_ticks <= LOAD_WATCHDOG_TICKS))))
 		return false;
 	/* The outer-ring watchdog may relax presentation completeness, but there is
 	 * no safe body to expose without the collision center. Persistent server-side
@@ -13690,8 +14298,42 @@ static bool server_local_stop_for_terminal_load_failure(
 	fprintf(stderr, "[server] %s; retaining loading barrier\n",
 		drain_failed ? "respawn drain save retry budget exhausted" :
 			"load center remained unavailable");
-	clin_rpc_send(&(struct client_rpc) {.type = CRPC_LOAD_FAILED});
+	struct client_rpc failed = {.type = CRPC_LOAD_FAILED};
+	if(refusal) {
+		snprintf(failed.payload.load_failed_reason,
+			sizeof failed.payload.load_failed_reason,
+			"Dimension %d chunk (%d,%d): %s", (int)refusal_world->dimension,
+			(int)refusal_x, (int)refusal_z, refusal);
+		fprintf(stderr, "[server] centre load refused: %s\n", refusal);
+	}
+	clin_rpc_send(&failed);
 	return true;
+}
+
+/* ROLLBACK-RESTORE-STUCK Tier B (server_transfer.c restore_stalled): a held
+ * rollback that cannot restore its source ring ends the session mid-play
+ * behind the terminal barrier. R138 P1: load_failure_terminal alone does not
+ * stop a session mid-play, so this reuses the light stop (G9 fault
+ * containment): server_world_stop_simulation stops every world, publication
+ * and RPC; every save path already honours server_local_light_stopped. Its
+ * card is this one (light_stop_published), sent first. Nothing further is
+ * simulated, published or saved: the card keeps its last whole state. No
+ * retry: the retained barriers need a restart. */
+SERVER_TRANSFER_COLD void server_local_transfer_terminal(struct server_local* s,
+	const char* reason) {
+	if(!s || s->load_failure_terminal)
+		return;
+	s->load_failure_terminal = true;
+	s->stream_recovery_epoch = 0;
+	death_telemetry_retire(s);
+	fprintf(stderr, "[server] %s; session stopped, nothing further published "
+			"or saved\n", reason ? reason : "");
+	struct client_rpc failed = {.type = CRPC_LOAD_FAILED};
+	snprintf(failed.payload.load_failed_reason,
+			 sizeof(failed.payload.load_failed_reason), "%s", reason ? reason : "");
+	clin_rpc_send(&failed);
+	s->light_stop_published = true;
+	server_world_stop_simulation(&s->worlds[0], SERVER_LIGHT_FAULT_TRANSFER_RESTORE);
 }
 
 #ifdef CAVEWII_SERVER_LOCAL_TEST
@@ -13706,10 +14348,21 @@ void server_local_test_archive_entity(const struct entity* e,
 	server_entity_archive_copy(e, out);
 }
 
+bool server_local_test_poll_center_load_failure(struct server_local* s) {
+	return server_local_stop_for_terminal_load_failure(s, false, false);
+}
+bool server_local_test_poll_ready_center_load_failure(struct server_local* s) {
+	return server_local_stop_for_terminal_load_failure(s, true, false);
+}
+void server_local_test_begin_load_transition(struct server_local* s,
+	enum server_world_switch_phase phase) {
+	server_local_world_switch_begin(s, phase);
+}
+
 void server_local_test_force_center_load_timeout(struct server_local* s) {
 	assert(s);
 	s->load_wait_ticks = LOAD_WATCHDOG_TICKS + 1;
-	(void)server_local_stop_for_terminal_load_failure(s, false);
+	(void)server_local_stop_for_terminal_load_failure(s, false, false);
 }
 #endif
 
@@ -14228,11 +14881,23 @@ static void server_local_host_respawn_reply(struct server_local* s,
 	});
 }
 
+/* The same-world Overworld transaction below reads the death chunk, drops the
+ * items and polls the respawn target in slot 0 (s->world). It owns the press
+ * only while BOTH bodies are in the Overworld AND committed to slot 0. A death
+ * in another slot (both bodies in a slot-1 Nether after the portal legs; b51
+ * nd1/nd2) falls through to server_local_respawn_request ->
+ * server_transfer_respawn_host: Beta respawns a Nether death in the Overworld
+ * (WorldProviderHell.canRespawnHere false -> Minecraft.respawn travels back;
+ * docs/portal_travel_design_2026-07-08.md "Respawn coupling") with the drops
+ * left in the death world (EntityPlayer.onDeath -> dropAllItems). */
 static bool server_local_host_respawn_owned(const struct server_local* s) {
 	return s->world.dimension == WORLD_DIM_OVERWORLD
+		&& s->player.dimension == WORLD_DIM_OVERWORLD
+		&& s->player.world_slot == 0
 		&& s->guest_owned && s->guest_confirmed && s->guest_gameplay
 		&& s->guest_actor
-		&& s->guest_actor->dimension == s->player.dimension;
+		&& s->guest_actor->dimension == s->player.dimension
+		&& s->guest_actor->world_slot == 0;
 }
 
 static void server_local_host_respawn_loading(struct server_local* s) {
@@ -14325,7 +14990,8 @@ static bool server_local_host_respawn_request(struct server_local* s,
 		const int i = server_local_death_drop_order[k];
 		struct item_data item;
 		inventory_get_slot(&s->player.inventory, i, &item);
-		if(!item.id)
+		/* N1STONE: a Count-0 placeholder holds no items; it stays. */
+		if(!item.id || item_data_placeholder(&item))
 			continue;
 		struct entity* drop = server_local_spawn_death_item_w(&s->worlds[0],
 			&s->player, s->host_respawn_death_x, s->host_respawn_death_y,
@@ -14544,8 +15210,224 @@ void server_local_respawn_fresh_body(struct server_local* s,
 		vsp_srv_respawn_stage(s, VSP_RS_FRESH);
 }
 
-bool server_local_respawn_request(struct server_local* s) {
+/* ===== NETHER-DEATH-CKPT: a host death in a slot-1 Nether ================
+ * Sol R131/R132 P1b: the host died in a Nether that lives in a SECONDARY world
+ * slot (slot 0 stays the Overworld after the A2-T portal legs). The plain
+ * transfer respawn dropped and cleared the inventory with no journal or
+ * checkpoint ordering, so a power cut after the death column reached the card
+ * and before the next level.dat left the items in BOTH (a dup). This route is
+ * the existing Nether death transaction run on the captured death world
+ * (server_local_death_drop_world): prepare checkpoint -> coherent source
+ * bases -> source sync -> PREPARED, then the live close/drops/fresh body; the
+ * deferred step materializes, checkpoints every held world, syncs, removes the
+ * journal and rehomes the fresh body into the live Overworld. Both worlds stay
+ * resident; slot 0 is never discarded or reloaded. Beta: the drops stay in the
+ * death world (EntityPlayer.onDeath -> InventoryPlayer.dropAllItems) and the
+ * fresh player appears at the Overworld spawn (Minecraft.respawn;
+ * docs/portal_travel_design_2026-07-08.md "Respawn coupling").
+ * Any state this route cannot finish (live close/plan divergence after
+ * PREPARED, a stale death world, retries exhausted) ends the WHOLE session
+ * without another save (server_local_death_slot_terminal): the card keeps the
+ * prepare image + PREPARED (+ undo), and the next load undoes, then replays
+ * the death exactly once. */
+enum { DEATH_SLOT_RETRY_TICKS = 20, DEATH_SLOT_MAX_ATTEMPTS = 5 };
+
+DEATH_COLD static void server_local_death_slot_terminal(struct server_local* s,
+											 const char* why) {
+	struct server_world* dw = server_local_death_drop_world(s);
+	fprintf(stderr,
+			"[death_drop] slot %u death transaction terminal: %s; session "
+			"stopped, nothing further saved (journals kept for the next load)\n",
+			(unsigned)dw->world_index, why);
+	s->death_world_evict = false;
+	s->death_world_retry_delay = 0;
+	server_world_stop_simulation(dw, SERVER_LIGHT_FAULT_DEATH_TRANSACTION);
+	if(!s->light_stop_published) {
+		s->light_stop_published = true;
+		s->light_stop_slot = dw->world_index;
+		s->load_failure_terminal = true;
+		struct client_rpc rpc = {.type = CRPC_LOAD_FAILED};
+		snprintf(rpc.payload.load_failed_reason,
+				 sizeof rpc.payload.load_failed_reason,
+				 "Could not continue the world (death save)");
+		clin_rpc_send(&rpc);
+	}
+}
+
+/* The live half after a durable PREPARED: the close, Beta's dropAllItems
+ * into the death world (journaled, so the transfer must match the plan), the
+ * fresh body. False: the live owners diverged from PREPARED (the caller ends
+ * the session; the durable plan is the authority). */
+DEATH_COLD static bool server_local_death_slot_transfer(struct server_local* s,
+	const struct server_respawn_plan* respawn) {
+	if(!server_local_close_active_inventory(s))
+		return false;
+	server_local_set_paused(s, false, -1);
+	vec3 death_drop_pos;
+	server_local_death_drop_pos(&s->player, death_drop_pos);
+	for(int k = 0; k < INVENTORY_SIZE; k++) {
+		const int i = k_death_drop_order[k];
+		struct item_data item;
+		inventory_get_slot(&s->player.inventory, i, &item);
+		if(!item.id || item_data_placeholder(&item)) /* N1STONE */
+			continue;
+		struct death_drop_provenance source = {
+			.kind = DEATH_DROP_OWNER_PLAYER_SLOT,
+			.window = WINDOWC_INVENTORY, .slot = (int16_t)i,
+		};
+		if(!server_local_spawn_sourced_item_batch(
+			   death_drop_pos, &item, &source, 1, false, false, s))
+			continue;
+		inventory_clear_slot(&s->player.inventory, i);
+		clin_rpc_send(&(struct client_rpc) {
+			.type = CRPC_INVENTORY_SLOT,
+			.payload.inventory_slot = {.window = WINDOWC_INVENTORY, .slot = i,
+				.item = s->player.inventory.items[i]},
+		});
+	}
+	struct item_data picked; /* B9: the held cursor */
+	if(inventory_get_picked_item(&s->player.inventory, &picked)) {
+		struct death_drop_provenance source = {
+			.kind = DEATH_DROP_OWNER_PLAYER_CURSOR,
+			.window = WINDOWC_INVENTORY, .slot = SPECIAL_SLOT_PICKED_ITEM,
+		};
+		if(server_local_spawn_sourced_item_batch(
+			   (vec3) {s->player.x, s->player.y, s->player.z}, &picked,
+			   &source, 1, false, false, s)) {
+			inventory_clear_picked_item(&s->player.inventory);
+			clin_rpc_send(&(struct client_rpc) {
+				.type = CRPC_INVENTORY_SLOT,
+				.payload.inventory_slot = {.window = WINDOWC_INVENTORY,
+					.slot = SPECIAL_SLOT_PICKED_ITEM,
+					.item = s->player.inventory.picked_item},
+			});
+		}
+	}
+	if(s->death_drop_transfer_index != s->death_drop_journal->count) {
+		fprintf(stderr,
+				"[death_drop] durable plan mismatch: transferred=%zu planned=%zu\n",
+				s->death_drop_transfer_index, s->death_drop_journal->count);
+		return false;
+	}
+	s->player.has_death_pos = false;
+	server_local_respawn_fresh_body(s, respawn);
+	server_local_refresh_player_membership(s);
+	/* Held (no input, no position samples) until the rehome's fresh-body
+	 * handoff: the corpse's client keeps sending samples meanwhile. */
+	s->player.finished_loading = false;
+	s->player.recipe_craft_ticket = 0;
+	s->player.recipe_craft_reason = RECIPE_CRAFT_INVALID_REQUEST;
+	/* audit #14 TARGET LATCH, as the legacy respawn below. */
+	dict_entity_it_t it;
+	for(dict_entity_it(it, s->entities); !dict_entity_end_p(it);
+		dict_entity_next(it)) {
+		struct entity* e = dict_entity_ref(it)->value;
+		if(e && e->type == ENTITY_MONSTER)
+			e->data.monster.aggro_time = 0;
+	}
+	return true;
+}
+
+/* One preparation attempt of a slot-1 Nether death (R2, Sol R136 P2): the
+ * destination preflight, the respawn plan, the prepare checkpoint/bases/
+ * PREPARED (server_local_begin_death_drop_journal), then the live transfer.
+ * NULL: done -- the transfer ran, the resume is armed, or the session ended
+ * (*ended). Else the named stage that refused with NOTHING moved; the caller
+ * retries it under the same bounded budget as every later stage. */
+DEATH_COLD static const char* server_local_death_slot_prepare(struct server_local* s,
+												   bool* ended) {
+	struct server_world* src = server_local_death_drop_world(s);
+	*ended = false;
+	if(src->generation != s->death_drop_generation
+	   || !server_local_world_live(src)) {
+		server_local_death_slot_terminal(s, "stale death world");
+		*ended = true;
+		return NULL;
+	}
+	/* Preflight the destination before any mutation: the rehome joins the
+	 * live Overworld, it never admits or loads one behind the transaction. */
+	struct server_world* ow
+		= server_local_world_for_dimension(s, WORLD_DIM_OVERWORLD);
+	if(!ow || ow == src || !server_local_world_live(ow))
+		return "destination";
+	if(s->player.has_death_pos) {
+		s->player.x = s->player.death_x;
+		s->player.y = s->player.death_y;
+		s->player.z = s->player.death_z;
+	}
+	struct server_respawn_plan respawn;
+	if(!server_local_prepare_respawn_plan(s, &respawn))
+		return "respawn_plan";
+	enum death_drop_begin_result begin
+		= server_local_begin_death_drop_journal(s, &respawn);
+	if(begin == DEATH_DROP_BEGIN_FAILED)
+		return "prepare";
+	s->death_slot_preparing = false;
+	s->death_slot_attempts = 0; /* the commit stages get their own budget */
+	if(begin == DEATH_DROP_BEGIN_RECOVERY_REQUIRED) {
+		/* PREPARED is visible but its sync is unproven and nothing has moved:
+		 * the deferred step re-stores it (bounded), then runs the transfer. */
+		s->death_slot_resume = true;
+		s->death_slot_plan[0] = respawn.x;
+		s->death_slot_plan[1] = respawn.y;
+		s->death_slot_plan[2] = respawn.z;
+		s->death_slot_keep_bed = respawn.keep_bed_spawn;
+		s->death_drop_recover_from_disk = false;
+		fprintf(stderr, "[death_drop] slot prepared journal published without "
+				"durable sync; re-store before the transfer\n");
+		return NULL;
+	}
+	if(!server_local_death_slot_transfer(s, &respawn)) {
+		server_local_death_slot_terminal(s, "live close/transfer diverged from PREPARED");
+		*ended = true;
+	}
+	return NULL;
+}
+
+/* The Respawn press: it captures the death world and owns the death from
+ * here on -- a refused preparation is retried automatically (the deferred
+ * step, DEATH_SLOT_RETRY_TICKS apart, DEATH_SLOT_MAX_ATTEMPTS in all), never
+ * answered RETRY forever. True: owned (a repeated press is absorbed). */
+DEATH_COLD static bool server_local_respawn_nether_slot(struct server_local* s,
+											 struct server_world* src) {
+	/* RESPAWN-TERMINAL-GUARD (R144 P2b): no death transaction behind a
+	 * terminal or a stopped simulation -- refused before any flag, journal
+	 * or card write, whatever the state of an actor transfer. */
+	if(s->load_failure_terminal || server_local_light_stopped(s))
+		return false;
+	if(s->death_drop_slot != 0
+	   && (s->death_slot_preparing || s->death_drop_active
+		   || s->death_world_evict))
+		return true;
+	if(s->death_drop_active || s->death_drop_journal || s->death_world_evict
+	   || !server_local_world_live(src))
+		return false;
+	s->death_drop_slot = src->world_index;
+	s->death_drop_generation = src->generation;
+	s->death_slot_attempts = 0;
+	s->death_slot_resume = false;
+	s->death_slot_preparing = true;
+	s->death_world_evict = true;
+	s->death_world_retry_delay = 0;
+	bool ended = false;
+	const char* failed = server_local_death_slot_prepare(s, &ended);
+	if(failed) {
+		s->death_slot_attempts = 1;
+		s->death_world_retry_delay = DEATH_SLOT_RETRY_TICKS;
+		fprintf(stderr, "[world_switch] slot death stage=%s result=retry "
+				"attempt=1 retry_ticks=%d\n", failed, DEATH_SLOT_RETRY_TICKS);
+	}
+	return true;
+}
+
+DEATH_COLD bool server_local_respawn_request(struct server_local* s) {
 	assert(s);
+	/* RESPAWN-TERMINAL-GUARD (R144 P2b): a terminal session (or any stopped
+	 * simulation) never respawns: the same refusal as the open-transfer check
+	 * below (false -> RETRY reply), with no side effect. Until now only Tier
+	 * B's still-open transfer (M4) and the stopped RPC drain held this. */
+	if(s->load_failure_terminal || server_local_light_stopped(s))
+		return false;
 	/* Stale/duplicate presses, mid-switch requests and not-yet-loaded worlds
 	 * are no-ops (has_pos+finished_loading is the established valid-player
 	 * convention; world_switch_begin below asserts IDLE). */
@@ -14563,8 +15445,55 @@ bool server_local_respawn_request(struct server_local* s) {
 	 * through the transfer module -- drops stay in the death world, the fresh
 	 * body is committed to the Overworld, neither world is torn down. The
 	 * legacy path below is byte-identical for the routed world. */
-	if(server_local_world_of(s, &s->player) != &s->worlds[0])
-		return server_transfer_respawn_host(s);
+	if(server_local_world_of(s, &s->player) != &s->worlds[0]) {
+		struct server_world* died_in = server_local_world_of(s, &s->player);
+		/* NETHER-DEATH-CKPT: a durable world's slot-1 Nether death is the
+		 * journaled transaction on that world (headless rigs without an
+		 * archive keep the plain transfer respawn). */
+		if(died_in && died_in->dimension == WORLD_DIM_NETHER && s->level.data
+		   && !string_empty_p(s->level_name))
+			return server_local_respawn_nether_slot(s, died_in);
+		if(!server_transfer_respawn_host(s))
+			return false;
+		/* SDF r2: a same-world respawn in a secondary Overworld slot (the
+		 * host died again after a split-screen Nether death). No world
+		 * changes, so no WORLD_RESET: the fresh body is presented through the
+		 * A2-W host marker (near ring at the spawn, then the fresh-body input
+		 * handoff); the body stays frozen until its exact ACK. */
+		if(server_local_world_of(s, &s->player) == died_in) {
+			s->a2w_host_presentation = s->guest_gameplay && s->guest_actor
+				&& s->guest_owned && s->guest_confirmed;
+			/* SDF r3 (Sol R106 P2): the client barrier BEFORE the positive
+			 * health. Without it the death screen's revive backstop
+			 * (screen_death.c, alive && world_loaded && !world_switch_pending)
+			 * showed gameplay at the corpse's pose while the server held the
+			 * new body for the marker. BEGIN (stamped with this world, player
+			 * 0's) puts the client behind the loading pane, keeping its world
+			 * like a cancelled switch; the marker's fresh-body handoff and its
+			 * ACK release it -- the same order as a death switch. */
+			server_local_send_w(died_in, (struct client_rpc) {
+				.type = CRPC_BEGIN_WORLD_SWITCH});
+			clin_rpc_send(&(struct client_rpc) {
+				.type = CRPC_PLAYER_SET_HEALTH,
+				.payload.player_set_health.health = s->player.health,
+			});
+			s->a2w_host_marker_fresh_body = true;
+			s->a2w_host_marker_pending = true;
+			s->a2w_host_marker_wait = 0;
+		} else {
+			/* NETHER-RESPAWN r2 (Sol R131 P1a): the fresh body joined ANOTHER
+			 * world (a Nether death in a secondary slot, the Overworld in slot
+			 * 0). Membership alone left view 0 bound to the death world on the
+			 * death screen. Present it exactly like the death rehome
+			 * (server_local_death_rehome_host): the A2-T host publish (BEGIN
+			 * stamped with the death world, WORLD_RESET to the Overworld, the
+			 * positive health, the stream), then the host marker with the
+			 * fresh-body input handoff after the near ring. */
+			s->a2w_host_marker_fresh_body = true;
+			server_local_host_transfer_publish(s, died_in->world_index);
+		}
+		return true;
+	}
 	/* Every drop below spawns where the lethal hit landed -- where Beta
 	 * dropped them at death time (EntityPlayer.onDeath -> dropAllItems). The
 	 * corpse may have drifted since (client physics keep ticking the dead
@@ -14582,6 +15511,21 @@ bool server_local_respawn_request(struct server_local* s) {
 		 * the bed at RESPAWN time: Minecraft.respawn -> func_25060_a). An
 		 * unreadable Overworld chunk is not proof that the bed is invalid:
 		 * stay dead; the next Respawn press retries. */
+		return false;
+	}
+	/* SDF r2: with a split-screen guest attached, the deferred death switch
+	 * cannot reload the routed world (the guest holds it); the fresh body
+	 * joins a live Overworld instead (server_local_death_rehome_host). Secure
+	 * that world NOW, before anything moves: a refusal (no slot, carve
+	 * headroom) leaves the host dead on the death screen with the world
+	 * running for the guest, and the next Respawn press retries -- instead of
+	 * a death switch that cannot complete behind the loading barrier. An
+	 * admitted world stays live (the vacant drain only evicts columns), so the
+	 * deferred rehome finds it again without a new allocation. */
+	if(nether_death && s->guest_actor
+	   && !server_local_world_admit(s, WORLD_DIM_OVERWORLD)) {
+		fprintf(stderr, "[world_switch] death stage=overworld_admit "
+						"result=refused (guest attached); Respawn retries\n");
 		return false;
 	}
 	/* Headless logic tests may construct no level archive/name at all. A real
@@ -14688,7 +15632,11 @@ bool server_local_respawn_request(struct server_local* s) {
 		struct item_data item;
 		inventory_get_slot(&s->player.inventory, i, &item);
 
-		if (item.id != 0) {
+		/* N1STONE: a Count-0 placeholder (unreadable saved record) holds no
+		 * items: it is never dropped and stays in its slot, so the record is
+		 * written back verbatim. Dropping it made real STONE x1 from nothing
+		 * on every death, and the reload re-created it. */
+		if (item.id != 0 && !item_data_placeholder(&item)) {
 			bool transferred;
 			if(journaled_death) {
 				struct death_drop_provenance source = {
@@ -17026,15 +17974,20 @@ static void server_local_flush_fireballs(struct server_local* s) {
 // returning its absolute slot index or -1. Beta's consumeInventoryItem scans the
 // whole inventory for the item; we keep the same hotbar-then-main priority the
 // pickup collect path uses. (The BOW is the held item, so the arrow lives elsewhere.)
+/* N1STONE R1: a pinned arrow stack is never spent (inventory_consume skips
+ * pins, so it fired forever); Beta's consumeInventoryItem takes the first
+ * arrow stack, here the first one that is not pinned. */
 static int find_arrow_slot(struct inventory* inv) {
 	for(size_t k = 0; k < INVENTORY_SIZE_HOTBAR; k++) {
 		size_t slot = k + INVENTORY_SLOT_HOTBAR;
-		if(inv->items[slot].id == ITEM_ARROW && inv->items[slot].count > 0)
+		if(inv->items[slot].id == ITEM_ARROW && inv->items[slot].count > 0
+		   && !item_data_pinned(&inv->items[slot]))
 			return (int)slot;
 	}
 	for(size_t k = 0; k < INVENTORY_SIZE_MAIN; k++) {
 		size_t slot = k + INVENTORY_SLOT_MAIN;
-		if(inv->items[slot].id == ITEM_ARROW && inv->items[slot].count > 0)
+		if(inv->items[slot].id == ITEM_ARROW && inv->items[slot].count > 0
+		   && !item_data_pinned(&inv->items[slot]))
 			return (int)slot;
 	}
 	return -1;
@@ -17194,7 +18147,8 @@ static void server_local_throw_thrown_item(struct server_local* s,
 
 	struct item_data held;
 	if(!inventory_get_hotbar_item(&player->inventory, &held)
-	   || held.id != item_id || held.count == 0)
+	   || held.id != item_id || held.count == 0
+	   || item_data_pinned(&held)) /* N1STONE R1: never spent */
 		return;
 
 	size_t slot
@@ -17323,6 +18277,8 @@ static void server_local_fishing_rod_cast(struct server_local* s,
 		.type = CRPC_SPAWN_ARROW,
 		.payload.spawn_arrow.entity_id = id,
 		.payload.spawn_arrow.item_id = ITEM_FISHING_ROD,
+		/* RenderFish:34-47 draws this angler's line, including split P2. */
+		.payload.spawn_arrow.owner_id = server_local_actor_wire_id(s, player),
 		.payload.spawn_arrow.pos = {e->pos[0], e->pos[1], e->pos[2]},
 		.payload.spawn_arrow.vel = {vel[0], vel[1], vel[2]},
 	});
@@ -17777,7 +18733,8 @@ void server_local_dispenser_scatter_contents(
 
 	for(int slot = 0; slot < DISPENSER_TE_SLOTS; slot++) {
 		struct item_data stack = items[slot];
-		if(stack.count == 0)
+		/* C33: a pinned placeholder is no stack; never create it. */
+		if(stack.count == 0 || item_data_placeholder(&stack))
 			continue;
 
 		vec3 pos;
@@ -18200,6 +19157,64 @@ static int16_t server_local_clamp_i16(int v) {
 	return (int16_t)(v < INT16_MIN ? INT16_MIN : (v > INT16_MAX ? INT16_MAX : v));
 }
 
+/* CKPT-DEATH-DAMAGED r2 (Sol R128 P1): ONLY a pinned stack the level writer
+ * cannot keep takes its drop form. item_nbt_write_list writes a pinned record
+ * back verbatim while its slot's saved record still reads as this same
+ * pinned stack (e.g. an unchanged imported record over 256 B): that one is
+ * savable and stays pinned, byte-exact. Any other pinned stack with items
+ * would refuse the whole write. r3 (Sol R129 P1): the saved list is read with
+ * the CHECKED reader; an incomplete read (no list, or any allocation failure,
+ * which leaves that record's slot empty) never counts as "unsavable": it
+ * returns false and the level state is refused (the ordinary retryable
+ * refusal). Out of line: its 270-B array stays off write_level_state's
+ * frame. */
+#if defined(CAVEWII_SERVER_LOCAL_TEST) && defined(CAVEWII_PRESERVE_TEST)
+static int s_test_drop_form_read_fault;
+/* One-shot: the k-th item_nbt record-read allocation of the NEXT drop-form
+ * classification read fails as if out of memory (later ones succeed). */
+void server_local_test_drop_form_read_fault(int k) {
+	s_test_drop_form_read_fault = k;
+}
+#endif
+static __attribute__((noinline)) bool server_local_stage_drop_form(
+	struct server_local* s, struct item_data items[INVENTORY_SIZE]) {
+	struct item_data saved[INVENTORY_SIZE];
+	memset(saved, 0, sizeof(saved));
+	nbt_node* inv = s->level.data
+		? nbt_find_by_path(s->level.data, LEVEL_PLAYER_INVENTORY.name) : NULL;
+	if(!inv)
+		return false;
+	bool oom = false;
+#if defined(CAVEWII_SERVER_LOCAL_TEST) && defined(CAVEWII_PRESERVE_TEST)
+	if(s_test_drop_form_read_fault > 0)
+		(void)item_nbt_test_fail_alloc_at(s_test_drop_form_read_fault);
+#endif
+	bool read = item_nbt_read_list_checked(inv, saved, INVENTORY_SIZE, true,
+										   &oom);
+#if defined(CAVEWII_SERVER_LOCAL_TEST) && defined(CAVEWII_PRESERVE_TEST)
+	if(s_test_drop_form_read_fault > 0) {
+		s_test_drop_form_read_fault = 0;
+		(void)item_nbt_test_fail_alloc_at(0);
+	}
+#endif
+	if(!read || oom) {
+		fprintf(stderr, "[death_drop] drop-form classification read %s\n",
+				oom ? "out of memory" : "failed");
+		return false;
+	}
+	for(size_t k = 0; k < INVENTORY_SIZE; k++) {
+		const struct item_data* it = &items[k];
+		if(!item_data_pinned(it) || it->count == 0)
+			continue;
+		if(item_data_pinned(&saved[k]) && saved[k].id == it->id
+		   && saved[k].durability == it->durability
+		   && saved[k].count == it->count)
+			continue; /* written back verbatim: savable */
+		items[k] = server_local_item_entity_form(it);
+	}
+	return true;
+}
+
 static bool server_local_write_level_state(struct server_local* s) {
 	/* G9 R3: after a light stop nothing of the session is written; the disk
 	 * keeps the last coherent images (the terminal tells the player). */
@@ -18238,11 +19253,32 @@ static bool server_local_write_level_state(struct server_local* s) {
 		last_played = s_test_last_played_ms; /* G9 R19 byte-exact runs */
 #endif
 	int64_t disk_size = level_archive_disk_size(&s->level);
+	/* Beta ContainerChest.java:22,27 / Slot.java:26: an open window's
+	 * player slots are the live InventoryPlayer. Snapshot those copies without
+	 * closing the GUI or clearing crafting/armor in the base inventory. */
+	struct item_data items[INVENTORY_SIZE];
+	memcpy(items, s->player.inventory.items, sizeof(items));
+	struct inventory snapshot = s->player.inventory;
+	snapshot.items = items;
+	const struct inventory* active = s->player.active_inventory;
+	if(active && active != &s->player.inventory) {
+		const struct window_desc* desc = window_registry_find(active->logic);
+		if(!desc || desc->capacity != active->capacity) return false;
+		if(desc->main_slot >= 0 && desc->hotbar_slot >= 0) {
+			memcpy(items + INVENTORY_SLOT_MAIN, active->items + desc->main_slot,
+				INVENTORY_SIZE_MAIN * sizeof(*items));
+			memcpy(items + INVENTORY_SLOT_HOTBAR, active->items + desc->hotbar_slot,
+				INVENTORY_SIZE_HOTBAR * sizeof(*items));
+		}
+	}
+	if(s_death_prepare_drop_form /* CKPT-DEATH-DAMAGED: see its declaration */
+	   && !server_local_stage_drop_form(s, items))
+		return false;
 	return counter_ok
-		&& level_archive_write_player(
-			   &s->level, (vec3) {s->player.x, s->player.y, s->player.z},
+		&& level_archive_write_player_exact(
+			   &s->level, (double[3]) {s->player.x, s->player.y, s->player.z},
 			   (vec2) {s->player.rx, s->player.ry}, NULL, s->player.dimension)
-		&& level_archive_write_inventory(&s->level, &s->player.inventory)
+		&& level_archive_write_inventory(&s->level, &snapshot)
 		&& level_archive_write(&s->level, LEVEL_TIME, &s->world_time)
 		&& level_archive_write(&s->level, LEVEL_LAST_PLAYED, &last_played)
 		&& level_archive_write(&s->level, LEVEL_DISK_SIZE, &disk_size)
@@ -18420,8 +19456,133 @@ static bool server_local_quit_excuses_unsaved(const struct server_world* w) {
 		&& w->ckpt_unsaved_z == s_quit_accept_unsaved.z;
 }
 
-static bool server_local_checkpoint_live_world(struct server_local* s,
+/* CKPT-ORDER: the undo journal's live side (ckpt_undo.h). */
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+static bool s_test_ckpt_undo_off;
+static int s_test_ckpt_fault;
+/* Run the checkpoint with no undo journal (chunks first, level.dat last
+ * only): what the journal adds is then the difference the tests see. */
+void server_local_test_ckpt_undo_off(bool off) { s_test_ckpt_undo_off = off; }
+/* One-shot. 2/3/4: a power cut -- the checkpoint stops dead, with no
+ * rollback and the journal left as it is -- after the chunk pass / after the
+ * region sync / after level.dat. (level.dat writer faults:
+ * level_archive_test_flush_fault.) */
+void server_local_test_ckpt_fault(int point) { s_test_ckpt_fault = point; }
+static bool server_local_test_ckpt_fault_take(int point) {
+	if(s_test_ckpt_fault != point)
+		return false;
+	s_test_ckpt_fault = 0;
+	return true;
+}
+#define CKPT_TEST_CUT(point)                                                 \
+	if(ok && server_local_test_ckpt_fault_take(point)) {                     \
+		fprintf(stderr, "[ckpt_undo] %s injected power cut %d\n", reason,     \
+				point);                                                      \
+		nbt_free(level_before);                                              \
+		return false;                                                        \
+	}
+#else
+#define CKPT_TEST_CUT(point)
+#endif
+
+/* Every world a checkpoint can write: slot 0 and each held secondary world
+ * (the Nether, a split-screen guest's dimension). */
+static bool server_local_ckpt_world_held(const struct server_local* s,
+										 uint8_t slot) {
+	return slot == 0
+		|| (server_world_chunks_ready(&s->worlds[slot])
+			&& s->world_slot_state[slot] != SERVER_WORLD_SLOT_EMPTY);
+}
+static bool server_local_ckpt_sync_all(struct server_local* s) {
+	bool ok = server_world_sync_regions(&s->worlds[0]);
+	for(uint8_t k = 1; k < SERVER_LOCAL_WORLD_SLOTS; k++)
+		if(server_local_ckpt_world_held(s, k)
+		   && !server_world_sync_regions(&s->worlds[k]))
+			ok = false;
+	return ok;
+}
+static struct region_archive* server_local_ckpt_undo_region(
+	void* ctx, enum world_dim dim, w_coord_t x, w_coord_t z) {
+	struct server_local* s = ctx;
+	for(uint8_t k = 0; k < SERVER_LOCAL_WORLD_SLOTS; k++) {
+		struct server_world* w = &s->worlds[k];
+		if(!server_local_ckpt_world_held(s, k) || w->dimension != dim)
+			continue;
+		/* The restored record is older than the live chunk again: it must
+		 * be written by the next save, whatever this pass cleared. */
+		struct server_chunk* sc
+			= dict_server_chunks_get(w->chunks, S_CHUNK_ID(x, z));
+		if(sc)
+			sc->modified = true;
+		return server_world_chunk_region_create(w, x, z);
+	}
+	return NULL; /* that world is gone: the journal stays for the next load */
+}
+static bool server_local_ckpt_undo_sync(void* ctx) {
+	return server_local_ckpt_sync_all(ctx);
+}
+/* 0/1: no journal is left behind; -1: one is, and it is still owed. */
+static int server_local_ckpt_undo_restore(struct server_local* s,
+										  bool barrier) {
+	/* After a failed pass, a barrier first: it reports and clears whatever
+	 * publication failure the pass latched, so the re-commits below are not
+	 * refused by it. */
+	if(barrier)
+		(void)server_local_ckpt_sync_all(s);
+	return ckpt_undo_restore(s->level_name,
+							 string_get_cstr(s->level.file_name),
+							 server_local_ckpt_undo_region,
+							 server_local_ckpt_undo_sync, s);
+}
+/* Start the journal. *armed stays false where there is nothing to protect or
+ * no way to capture: deferred region IO (experimental, default off) and a
+ * world that has no level.dat on the card yet. */
+static bool server_local_ckpt_undo_begin(struct server_local* s, bool* armed,
+										 const char** stage) {
+	*armed = false;
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+	if(s_test_ckpt_undo_off)
+		return true;
+#endif
+	/* Nothing unpublished from before the pass, the region helper idle, and
+	 * no background level.dat write in flight: what is on the card now is
+	 * the image a failed pass goes back to. Both region IO modes take this
+	 * barrier, so they keep writing the same bytes in the same order
+	 * (test_g9_save_io_equiv). */
+	level_archive_settle_pending(&s->level);
+	if(!server_local_ckpt_sync_all(s)) {
+		*stage = "region sync"; /* the stage this failure always had */
+		return false;
+	}
+	if(region_archive_deferred_io_enabled())
+		return true;
+	/* A journal still owed by an earlier failed pass goes first. */
+	if(server_local_ckpt_undo_restore(s, false) < 0)
+		return false;
+	uint32_t crc = 0;
+	bool missing = false;
+	if(!ckpt_undo_file_crc(string_get_cstr(s->level.file_name), &crc,
+						   &missing))
+		return missing;
+	if(!ckpt_undo_begin(s->level_name, crc))
+		return false;
+	*armed = true;
+	return true;
+}
+
+static bool server_local_checkpoint_live_world_uw_impl(struct server_local* s,
+#if CW_TEST_PROFILES
+#line 19532
+											const char* reason, uint32_t* travel_us) {
+#else
+#line 19532
 											const char* reason) {
+#endif
+#if CW_TEST_PROFILES
+#line 19530
+#else
+#line 19532
+#endif
 	/* G9 R1: no drain here. A failed checkpoint (or the guest-leave one)
 	 * resumes simulation, which must still see the pending light; the chunk
 	 * stage below writes a settled TRIAL image and rolls the live world back
@@ -18436,77 +19597,349 @@ static bool server_local_checkpoint_live_world(struct server_local* s,
 	s_checkpoint_fail_stage = "entity owners";
 	if(!server_local_checkpoint_entity_owners(s, reason))
 		return false;
+	/* CKPT-ORDER (save safety, no world rule): the pass is all-or-nothing.
+	 * Beta's World.saveWorld (World.java:278-297) writes level.dat -- the SP
+	 * player and inventory -- and then the chunks, and
+	 * ChunkProviderLoadOrGenerate.saveChunk (:129-137) swallows a chunk
+	 * IOException, so a failed or cut save leaves a picked-up item both in
+	 * the saved inventory and on the saved ground, or (chunks first) in
+	 * neither. Here: the level state is built in memory (a refusal still
+	 * writes nothing), an undo journal takes the stored record of every chunk
+	 * the pass writes (ckpt_undo.h), the chunks and the region barrier come
+	 * next, and level.dat is LAST: its rotation is the one commit point. Any
+	 * failure before it puts every stored record back and rolls the staged
+	 * level tree back to its clone, so another path's level_archive_save
+	 * cannot publish an inventory whose chunks are not on the card. The
+	 * legacy chest/sign snapshots follow the commit: an old chunk image may
+	 * still need the rows they replace. */
 	s_checkpoint_fail_stage = "level state";
-	bool ok = server_local_write_level_state(s);
+	nbt_node* level_before = s->level.data ? nbt_clone(s->level.data) : NULL;
+	const bool level_before_modified = s->level.modified;
+	bool ok = level_before && server_local_write_level_state(s);
+#if CW_TEST_PROFILES
+#line 19566
+	if(travel_us)
+		travel_us[0] = (uint32_t)time_diff_us(stage_start, time_get());
+#else
+#line 19566
+#endif
+#if CW_TEST_PROFILES
+#line 19565
+#else
+#line 19565
+#endif
 	fprintf(stderr,
 			"[world_switch] %s stage=level_state result=%s ms=%d chunks=%zu\n",
 			reason, ok ? "ok" : "fail",
 			(int)time_diff_ms(stage_start, time_get()), chunks);
-	if(!ok)
-		return false;
+	bool undo = false;
+	if(ok) {
+		s_checkpoint_fail_stage = "undo journal";
+#if CW_TEST_PROFILES
+#line 19575
+		stage_start = time_get();
+#else
+#line 19573
+#endif
+#if CW_TEST_PROFILES
+#line 19573
+#else
+#line 19572
+#endif
+		ok = server_local_ckpt_undo_begin(s, &undo, &s_checkpoint_fail_stage);
+#if CW_TEST_PROFILES
+#line 19577
+		if(travel_us)
+			travel_us[1] = (uint32_t)time_diff_us(stage_start, time_get());
+#else
+#line 19574
+#endif
+#if CW_TEST_PROFILES
+#line 19576
+#else
+#line 19573
+#endif
+		if(!ok)
+			fprintf(stderr, "[world_switch] %s stage=undo_journal result=fail\n",
+					reason);
+	}
 
-	stage_start = time_get();
-	s_checkpoint_fail_stage = "level.dat";
-	ok = level_archive_save(&s->level);
-	fprintf(stderr,
-			"[world_switch] %s stage=level_save result=%s ms=%d chunks=%zu\n",
-			reason, ok ? "ok" : "fail",
-			(int)time_diff_ms(stage_start, time_get()), chunks);
-	if(vsp_armed())
-		vsp_srv_checkpoint_stage(0, ok);
-	if(!ok)
-		return false;
+	/* H3 + CKPT-ORDER: every OTHER live world (the Nether, a split-screen
+	 * guest's dimension) checkpoints here, INSIDE the journal, on EVERY
+	 * checkpoint kind (Save and quit, guest leave, portal, death): the level
+	 * state staged above holds both players' inventories whatever the kind,
+	 * so a pickup in another world must reach the card with them, and a later
+	 * failure of this pass puts those chunk records back too. */
+	if(ok) {
+		s_checkpoint_fail_stage = "second world";
+#if CW_TEST_PROFILES
+#line 19592
+		stage_start = time_get();
+#else
+#line 19587
+#endif
+#if CW_TEST_PROFILES
+#line 19590
+#else
+#line 19586
+#endif
+		ok = server_local_worlds_checkpoint_secondary(s);
+#if CW_TEST_PROFILES
+#line 19594
+		if(travel_us)
+			travel_us[2] = (uint32_t)time_diff_us(stage_start, time_get());
+#else
+#line 19588
+#endif
+#if CW_TEST_PROFILES
+#line 19593
+#else
+#line 19587
+#endif
+		if(!ok)
+			fprintf(stderr, "server_local: secondary world checkpoint failed; "
+							"%s aborted\n", reason);
+	}
 
 	/* Chunk NBT is the atomic owner record: a CaveWii complete marker makes its
 	 * TileEntities list replace stale flat rows on load. Commit every chunk first,
 	 * then shrink the migration archives. A cut in between retains exactly the
 	 * marked chunk owner instead of publishing a legacy deletion before its
 	 * replacement EntityItem exists on disk. */
-	stage_start = time_get();
-	s_checkpoint_fail_stage = "chunk save";
-	ok = server_world_checkpoint_chunks(&s->world);
-	fprintf(stderr,
-			"[world_switch] %s stage=chunk_checkpoint result=%s ms=%d chunks=%zu total_ms=%d\n",
-			reason, ok ? "ok" : "fail",
-			(int)time_diff_ms(stage_start, time_get()), chunks,
-			(int)time_diff_ms(total_start, time_get()));
-	if(vsp_armed())
-		vsp_srv_checkpoint_stage(1, ok);
-	/* Slot 0 is the world server_world_checkpoint_chunks just passed over. */
-	const struct server_world* saved = &s->worlds[0];
-	if(!ok && server_local_quit_excuses_unsaved(saved)) {
-		/* Every other chunk was written by the same pass; the named ones keep
-		 * their last saved record on disk. Only their unsaved changes go. */
+	if(ok) {
+		stage_start = time_get();
+		s_checkpoint_fail_stage = "chunk save";
+		ok = server_world_checkpoint_chunks(&s->world);
+#if CW_TEST_PROFILES
+#line 19610
+		if(travel_us)
+			travel_us[3] = (uint32_t)time_diff_us(stage_start, time_get());
+#else
+#line 19602
+#endif
+#if CW_TEST_PROFILES
+#line 19609
+#else
+#line 19601
+#endif
 		fprintf(stderr,
-				"[quit_unsavable] %s quit anyway: dropping unsaved changes of %u chunk(s), first chunk=(%d,%d) reason=%s\n",
-				reason, (unsigned)saved->ckpt_unsaved_count,
-				(int)saved->ckpt_unsaved_x, (int)saved->ckpt_unsaved_z,
-				region_save_failure_stage_name(
-					(enum region_save_fail_stage)saved->ckpt_unsaved_stage));
-		ok = true;
+				"[world_switch] %s stage=chunk_checkpoint result=%s ms=%d chunks=%zu total_ms=%d\n",
+				reason, ok ? "ok" : "fail",
+				(int)time_diff_ms(stage_start, time_get()), chunks,
+				(int)time_diff_ms(total_start, time_get()));
+		if(vsp_armed())
+			vsp_srv_checkpoint_stage(1, ok);
+		/* Slot 0 is the world server_world_checkpoint_chunks just passed over. */
+		const struct server_world* saved = &s->worlds[0];
+		if(!ok && server_local_quit_excuses_unsaved(saved)) {
+			/* Every other chunk was written by the same pass; the named ones keep
+			 * their last saved record on disk. Only their unsaved changes go
+			 * (maintainer-ruled exception: level.dat still commits, so an item
+			 * moved between the player and a named chunk since its last save
+			 * is not protected). */
+			fprintf(stderr,
+					"[quit_unsavable] %s quit anyway: dropping unsaved changes of %u chunk(s), first chunk=(%d,%d) reason=%s\n",
+					reason, (unsigned)saved->ckpt_unsaved_count,
+					(int)saved->ckpt_unsaved_x, (int)saved->ckpt_unsaved_z,
+					region_save_failure_stage_name(
+						(enum region_save_fail_stage)saved->ckpt_unsaved_stage));
+			ok = true;
+		}
 	}
-	if(!ok)
-		return false;
-	s_checkpoint_fail_stage = "tile entities";
-	if(!server_local_checkpoint_legacy_tile_entities(s, reason))
-		return false;
+	CKPT_TEST_CUT(2)
 
 	/* Durability barrier (2026-07-27 cold-boot proof finding): the region LRU
 	 * keeps its FILE*s open across checkpoints, so on the Wii everything above
 	 * can still sit in libfat's cache -- a power cut here tore every region
 	 * file (8KB headers naming ~36 chunks, size stuck at 12KB, chunks
 	 * unreadable on the next boot). fsync each open region handle so the
-	 * checkpoint's own claim of success means the data is ON THE CARD. */
-	stage_start = time_get();
-	s_checkpoint_fail_stage = "region sync";
-	ok = server_world_sync_regions(&s->world);
-	fprintf(stderr, "[world_switch] %s stage=region_sync result=%s ms=%d\n",
-			reason, ok ? "ok" : "fail",
-			(int)time_diff_ms(stage_start, time_get()));
-	if(vsp_armed())
-		vsp_srv_checkpoint_stage(2, ok);
+	 * checkpoint's own claim of success means the data is ON THE CARD -- and,
+	 * CKPT-ORDER, before level.dat may name an inventory that depends on it. */
+	if(ok) {
+		stage_start = time_get();
+		s_checkpoint_fail_stage = "region sync";
+		ok = server_world_sync_regions(&s->world);
+#if CW_TEST_PROFILES
+#line 19649
+		if(travel_us)
+			travel_us[4] = (uint32_t)time_diff_us(stage_start, time_get());
+#else
+#line 19639
+#endif
+#if CW_TEST_PROFILES
+#line 19648
+#else
+#line 19638
+#endif
+		fprintf(stderr, "[world_switch] %s stage=region_sync result=%s ms=%d\n",
+				reason, ok ? "ok" : "fail",
+				(int)time_diff_ms(stage_start, time_get()));
+		if(vsp_armed())
+			vsp_srv_checkpoint_stage(2, ok);
+	}
+	CKPT_TEST_CUT(3)
+
+	if(ok) {
+		stage_start = time_get();
+		s_checkpoint_fail_stage = "level.dat";
+		/* The one writer allowed to replace level.dat while the journal
+		 * exists: this replacement IS the commit. */
+		level_archive_undo_guard_bypass(true);
+		ok = level_archive_save(&s->level);
+		level_archive_undo_guard_bypass(false);
+#if CW_TEST_PROFILES
+#line 19667
+		if(travel_us)
+			travel_us[5] = (uint32_t)time_diff_us(stage_start, time_get());
+#else
+#line 19655
+#endif
+#if CW_TEST_PROFILES
+#line 19666
+#else
+#line 19654
+#endif
+		fprintf(stderr,
+				"[world_switch] %s stage=level_save result=%s ms=%d chunks=%zu\n",
+				reason, ok ? "ok" : "fail",
+				(int)time_diff_ms(stage_start, time_get()), chunks);
+		if(vsp_armed())
+			vsp_srv_checkpoint_stage(0, ok);
+	}
+	CKPT_TEST_CUT(4)
+
+	if(ok) {
+		/* Committed by the level.dat rotation; the journal is dead weight. */
+		if(undo)
+			ckpt_undo_commit(s->level_name);
+		nbt_free(level_before);
+	} else {
+		if(undo) {
+			int restored = server_local_ckpt_undo_restore(s, true);
+			fprintf(stderr, "[world_switch] %s stage=undo_restore result=%s\n",
+					reason, restored < 0 ? "owed" : "ok");
+		}
+		if(level_before) {
+			/* Not committed: put the in-memory level.dat back exactly as it
+			 * was before this checkpoint staged anything. The next checkpoint
+			 * stages the live state again. lossless_blocked /
+			 * inventory_write_refused are NOT rolled back: a refused inventory
+			 * write stays a sticky save refusal until a later write succeeds
+			 * (tools/save_sweep.py pins it). */
+			nbt_free(s->level.data);
+			s->level.data = level_before;
+			s->level.modified = level_before_modified;
+		}
+	}
+	if(ok) {
+		s_checkpoint_fail_stage = "tile entities";
+		ok = server_local_checkpoint_legacy_tile_entities(s, reason);
+	}
 	if(ok) server_local_achievement_fact(s, GE_SESSION_CHECKPOINT);
 	return ok;
+}
+
+#if CW_TEST_PROFILES
+#line 19709
+static __attribute__((cold)) void travel_checkpoint_note(const char* reason, bool ok, ptime_t start,
+	const uint32_t us[6], const uint32_t before[24]) {
+	/* Server owns this mailbox's storage until main has copied it into the
+	 * sender ring. Saturation never overwrites an unsent row; seq/lost make
+	 * the bounded mailbox's missing events explicit on the next admitted row.
+	 * Counters measure published chunk deltas and compressed payload bytes
+	 * handed to commit_buffer, not total physical SD writes (journal/header
+	 * and level.dat bytes are not included). No save decision reads them. */
+	static struct hw_travel_diag travel[2];
+	static uint32_t travel_seq, travel_lost;
+	unsigned next = !strcmp(reason, "destination");
+	enum hw_tel_diag_kind kind = next ? HW_DIAG_TRAVEL_DESTINATION : HW_DIAG_TRAVEL;
+	uint32_t after[24];
+	travel_seq++;
+	if(hw_telemetry_diag_pending(kind)) {
+		travel_lost++;
+	} else {
+		region_archive_journal_stats(after);
+		const ptime_t epoch = {0};
+		travel[next] = (struct hw_travel_diag){
+			.up_ms = time_diff_us(epoch, time_get()) / 1000u,
+			.total_us = time_diff_us(start, time_get()),
+			.seq = travel_seq, .lost = travel_lost,
+			.chunks = after[1] - before[1], .bytes = after[18] - before[18],
+			.reason = reason, .ok = ok};
+		memcpy(travel[next].us, us, sizeof travel[next].us);
+		if(!hw_telemetry_diag_stage(kind | HW_DIAG_RAW, (const char*)&travel[next])) travel_lost++;
+	}
+}
+
+bool server_local_checkpoint_travel_destination(struct server_world* w) {
+	bool travel = hw_telemetry_active();
+	uint32_t us[6] = {0}, before[24];
+	ptime_t start = {0}, stage = {0};
+	if(travel) { region_archive_journal_stats(before); start = stage = time_get(); }
+	bool ok = server_world_checkpoint_chunks(w);
+	if(travel) { us[3] = (uint32_t)time_diff_us(stage, time_get()); stage = time_get(); }
+	if(ok) ok = server_world_sync_regions(w);
+	if(travel) {
+		us[4] = (uint32_t)time_diff_us(stage, time_get());
+		travel_checkpoint_note("destination", ok, start, us, before);
+	}
+	return ok;
+}
+
+#else
+#line 19695
+#endif
+#if CW_TEST_PROFILES
+#line 19751
+#else
+#line 19694
+#endif
+static bool server_local_checkpoint_live_world(struct server_local* s,
+											const char* reason) {
+#if CW_TEST_PROFILES
+#line 19756
+	bool travel = hw_telemetry_active()
+		&& (!strcmp(reason, "portal") || !strcmp(reason, "guest_travel"));
+	uint32_t us[6] = {0}, before[24];
+	ptime_t start = {0};
+	if(travel) { region_archive_journal_stats(before); start = time_get(); }
+#else
+#line 19697
+#endif
+#if CW_TEST_PROFILES
+#line 19758
+#else
+#line 19696
+#endif
+	unsigned uw_previous = hw_update_span_enter(HW_US_CHECKPOINT);
+	hw_update_reason(!strcmp(reason, "portal") ? 1u : !strcmp(reason, "death") ? 2u
+		: !strcmp(reason, "unload") ? 3u : !strcmp(reason, "guest_leave") ? 4u : 5u);
+#if CW_TEST_PROFILES
+#line 19764
+	bool uw_result = server_local_checkpoint_live_world_uw_impl(s, reason,
+		travel ? us : NULL);
+#else
+#line 19700
+	bool uw_result = server_local_checkpoint_live_world_uw_impl(s, reason);
+#endif
+#if CW_TEST_PROFILES
+#line 19763
+#else
+#line 19700
+#endif
+	hw_update_span_leave(uw_previous);
+#if CW_TEST_PROFILES
+#line 19767
+	if(travel) travel_checkpoint_note(reason, uw_result, start, us, before);
+#else
+#line 19702
+#endif
+#if CW_TEST_PROFILES
+#line 19765
+#else
+#line 19701
+#endif
+	return uw_result;
 }
 
 #ifdef CAVEWII_SERVER_LOCAL_TEST
@@ -18521,6 +19954,21 @@ bool server_local_test_checkpoint_live_world(struct server_local* s,
 bool server_local_checkpoint_guests(struct server_local* s) {
 	return s && s->player.has_pos && s->level.data
 		&& server_local_checkpoint_live_world(s, "guest_leave");
+}
+
+/* C80 CKPT-GUEST-TRAVEL: the guest's A2-T travel COMMIT is this same journaled
+ * all-or-nothing pass (every held world's chunks, then level.dat last), with
+ * the guest record staged at the travel destination by
+ * server_local_guest_commit_record. true = level.dat committed: a failure in
+ * the legacy flat-archive shrink that FOLLOWS the commit still leaves the
+ * committed image on the card (the chunks' complete markers win on load), so
+ * the record is durable and the travel must not roll back. */
+bool server_local_checkpoint_guest_travel(struct server_local* s) {
+	if(!s || !s->level.data)
+		return false;
+	if(server_local_checkpoint_live_world(s, "guest_travel"))
+		return true;
+	return !strcmp(s_checkpoint_fail_stage, "tile entities");
 }
 
 /* A0: returns true iff no world is held when it returns (the release
@@ -18596,20 +20044,9 @@ server_local_release_world_impl(struct server_local* s,
 	 * checkpoint of a user Save and quit (nothing attempted yet). */
 	if(vsp_armed() && persist && send_reset)
 		vsp_srv_checkpoint(s, VSP_CK_BEGIN, false);
-	if(persist && !server_local_worlds_checkpoint_secondary(s)) {
-		s_checkpoint_fail_stage = "second world";
-		fprintf(stderr,
-				"server_local: secondary world checkpoint failed; unload aborted\n");
-		if(send_reset) {
-			char msg[48];
-			snprintf(msg, sizeof(msg), "Save failed: %s", s_checkpoint_fail_stage);
-			server_local_send_hud_message(s, msg);
-			clin_rpc_send(&(struct client_rpc) {
-				.type = CRPC_RETURN_INGAME,
-			});
-		}
-		return false;
-	}
+	/* CKPT-ORDER: the secondary worlds checkpoint inside the "unload"
+	 * checkpoint below (same undo journal); a failure there reports the
+	 * stage "second world" through the same refusal path. */
 	if(persist && !server_local_checkpoint_live_world(s, "unload")) {
 		fprintf(stderr,
 				"server_local: world checkpoint failed; unload aborted\n");
@@ -18817,6 +20254,11 @@ bool server_local_unload_world_impl(struct server_local* s, bool send_reset) {
 		s->death_drop_prepared_durable = false;
 		s->death_drop_recover_from_disk = false;
 		s->death_drop_transfer_index = 0;
+		s->death_drop_slot = 0; /* NETHER-DEATH-CKPT: legacy route next */
+		s->death_drop_generation = 0;
+		s->death_slot_attempts = 0;
+		s->death_slot_resume = false;
+		s->death_slot_preparing = false;
 		death_telemetry_retire(s);
 	}
 	return released;
@@ -18933,6 +20375,9 @@ server_local_create_populate_scratch(void) {
 // identically. (A1b split it out so the world-load boundary can release one
 // slot's tile rows while keeping this session-level reset.)
 static void server_local_reset_map_cache(struct server_local* s) {
+	/* World-load boundary only: never starts a worker in a gameplay tick. */
+	if(!map_fill_reset())
+		fprintf(stderr, "[map_fill] MEM2/worker unavailable; cold samples pending\n");
 	for(size_t i = 0; i < MAX_MAP_CACHE; i++) s->map_cache_id[i] = INT32_MIN;
 	memset(s->map_cache_data, 0, sizeof(s->map_cache_data));
 	memset(s->map_cache_dirty, 0, sizeof(s->map_cache_dirty));
@@ -19904,12 +21349,54 @@ bool server_local_create_spawns(const char* dir, int64_t seed, bool superflat,
 	return true;
 }
 
+/* CONVERT-BACKUP-GONE (Sol R-UI09a P1-2, data loss; r3): a "Back up &
+ * convert" request carries, in its typed fields, the backup folder that flow
+ * published and that backup's identity: the byte size and SHA-256 of the
+ * level.dat world_copy wrote and synced (world_copy_result.level_fingerprint).
+ * The worker converts only if that folder is a directory, is not the world
+ * itself, has no .incomplete marker (world_copy publishes by removing it
+ * last) and its level.dat re-reads to exactly those bytes. A replacement
+ * folder (same name, other level.dat) or a copy elsewhere is not the backup.
+ * If the check fails nothing is converted: FAILED with may_have_changed
+ * false; the chain never ran. A request with no backup (Convert only,
+ * explicit consent) converts as before. */
+static bool server_local_convert_backup_ok(const struct svin_convert_request* req) {
+	struct stat st;
+	char probe[SVIN_CONVERT_PATH_MAX + 16];
+	struct world_copy_fingerprint want, got;
+	const char* backup = req->backup_path;
+	if(!backup[0] || !strcmp(backup, req->path) || stat(backup, &st) != 0
+	   || !S_ISDIR(st.st_mode))
+		return false;
+	snprintf(probe, sizeof(probe), "%s/.incomplete", backup);
+	if(stat(probe, &st) == 0 || errno != ENOENT)
+		return false;
+	snprintf(probe, sizeof(probe), "%s/level.dat", backup);
+	want.size = req->backup_level_size;
+	memcpy(want.sha256, req->backup_level_sha256, sizeof(want.sha256));
+	return world_copy_fingerprint_file(probe, &got)
+		&& world_copy_fingerprint_equal(&want, &got);
+}
+
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+/* Runs at the backup check point, immediately before the check: after the
+ * journal read, with only the check itself between it and the first
+ * operation that can modify the original. */
+static void (*s_convert_backup_check_hook)(const char* world,
+										  const char* backup);
+void server_local_test_convert_backup_check_hook(
+	void (*hook)(const char* world, const char* backup)) {
+	s_convert_backup_check_hook = hook;
+}
+#endif
+
 void server_local_convert_service(struct server_local* s) {
 	uint64_t ticket;
-	const char* path;
+	const struct svin_convert_request* req;
 	bool cancelled;
-	if(!svin_convert_take(&ticket, &path, &cancelled))
+	if(!svin_convert_take_typed(&ticket, &req, &cancelled))
 		return;
+	const char* path = req->path;
 	enum svin_convert_outcome outcome = SVIN_CONVERT_CANCELLED;
 	bool may_have_changed = false;
 	if(!cancelled) {
@@ -19926,7 +21413,33 @@ void server_local_convert_service(struct server_local* s) {
 			if(checkpoint_journal_allows_load(name, &verdict)) {
 				struct level_archive level;
 				outcome = SVIN_CONVERT_OPEN_FAILED;
-				if(level_archive_create(&level, name)) {
+				/* CONVERT-BACKUP-GONE r3: the backup is checked HERE, after
+				 * every blocking read above (the checkpoint journal) and
+				 * immediately before the first operation that can modify the
+				 * original: level_archive_create may restore level.dat from
+				 * level.dat_new/_old (level_archive.c), and the chain below
+				 * writes. Residual window: the check's own reads, then
+				 * level_archive_create's read of the ORIGINAL's level.dat
+				 * before any restore. Nothing in this process touches the
+				 * backup there (the screen only polls this ticket; this is
+				 * the server thread), and the console runs one process with
+				 * no other writer to the card, so no remover exists in that
+				 * window. */
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+				if(req->has_backup && s_convert_backup_check_hook)
+					s_convert_backup_check_hook(path, req->backup_path);
+#endif
+				bool backup_ok = !req->has_backup
+					|| server_local_convert_backup_ok(req);
+				if(!backup_ok) {
+					fprintf(stderr, "server_local: convert-only ticket=%llu "
+									"refused: the backup '%s' is gone, "
+									"unfinished or not the one published; "
+									"'%s' not converted\n",
+							(unsigned long long)ticket, req->backup_path, path);
+					outcome = SVIN_CONVERT_FAILED;
+				}
+				if(backup_ok && level_archive_create(&level, name)) {
 					/* Beta SaveConverterMcRegion.converMapToMCRegion, lines
 					 * 27-54 (1.7.3-LTS server decompile), converts archives and
 					 * stamps WorldInfo without
@@ -20002,6 +21515,15 @@ server_local_load_world_impl_ex(
 				"server_local: populate rollback scratch unavailable; load aborted\n");
 		return false;
 	}
+	/* SAVE-ON-CARVE-EMPTY: never enter a world whose chunks could not be
+	 * saved later. Normally already held since server_local_init (a no-op). */
+	if(!nbt_save_reserve_open(REGION_SAVE_RESERVE_BYTES)) {
+		fprintf(stderr,
+				"server_local: save reserve unavailable; load aborted\n");
+		snprintf(s_load_refusal_reason, sizeof(s_load_refusal_reason), "%s",
+				 "Not enough memory to save this world");
+		return false;
+	}
 	s->load_wait_ticks = 0;
 	s->load_failure_terminal = false;
 	s->respawn_drain_save_failures = 0;
@@ -20063,6 +21585,20 @@ server_local_load_world_impl_ex(
 		string_reset(s->level_name);
 		return false;
 	}
+	/* CKPT-ORDER: a checkpoint that was cut before its level.dat commit left
+	 * an undo journal; put its chunk records back before anything reads a
+	 * chunk or rewrites level.dat (ckpt_undo.h). A restore that cannot finish
+	 * keeps the journal and refuses the load: retrying is always safe. */
+	if(!ckpt_undo_recover_on_load(s->level_name,
+								  string_get_cstr(s->level.file_name))) {
+		fprintf(stderr, "[load] refused: the interrupted save of this world "
+						"could not be undone yet (ckpt_undo.dat kept)\n");
+		snprintf(s_load_refusal_reason, sizeof(s_load_refusal_reason), "%s",
+				 "Unfinished save can't be undone (card error). Try again.");
+		level_archive_discard(&s->level);
+		string_reset(s->level_name);
+		return false;
+	}
 	// PER-WORLD creative (LEVEL_GAME_MODE, 2026-09-01). Set on EVERY load,
 	// before anything can act on it, so a creative world cannot leak its mode
 	// into the next survival world loaded in the same session. Absent or
@@ -20086,7 +21622,7 @@ server_local_load_world_impl_ex(
 		return false;
 	}
 	{
-		vec3 pos;
+		double pos[3] = {0.0, 0.0, 0.0};
 		vec2 rot;
 		enum world_dim dim = WORLD_DIM_OVERWORLD;
 		/* Data.SpawnXYZ is a required triple, but imported/corrupt archives can
@@ -20127,7 +21663,7 @@ server_local_load_world_impl_ex(
 			   SPAWN_PROBE_PUSH_UP } spawn_probe = SPAWN_PROBE_NONE;
 		double first_join_eye = 0.0; /* REL-03 Beta double posY */
 		bool first_join_exact = false;
-		bool vsp_player_read = level_archive_read_player(&s->level, pos, rot,
+		bool vsp_player_read = level_archive_read_player_exact(&s->level, pos, rot,
 														 NULL, &dim);
 		float vsp_disk_pos[3] = {pos[0], pos[1], pos[2]};
 		if(!vsp_player_read) {
@@ -20147,7 +21683,8 @@ server_local_load_world_impl_ex(
 			used_world_spawn_fallback = true;
 		}
 		if(override) {
-			memcpy(pos, override->pos, sizeof(pos));
+			for(size_t k = 0; k < 3; k++)
+				pos[k] = override->pos[k];
 			memcpy(rot, override->rot, sizeof(rot));
 			dim = override->dimension;
 			used_world_spawn_fallback = false;
@@ -20226,6 +21763,17 @@ server_local_load_world_impl_ex(
 				s->player.vel_x = 0.0f;
 				s->player.vel_z = 0.0f;
 				server_local_actor_motion_reset(&s->player);
+				/* Beta Entity.readFromNBT (Entity.java:765-788) restores saved
+				 * Motion/OnGround after fresh lifetime bookkeeping is cleared.
+				 * Portal/death overrides carry their own arrival state. */
+				if(vsp_player_read && !override) {
+					double motion[3] = {0.0, 0.0, 0.0};
+					level_archive_read_player_motion(&s->level, motion,
+						&s->player.on_ground);
+					s->player.vel_x = motion[0];
+					s->player.motion_y = motion[1];
+					s->player.vel_z = motion[2];
+				}
 				s->player.hurt_resist_time = 0;
 				s->player.last_damage = 0;
 				s->player.damage_remainder = 0;
@@ -20235,6 +21783,14 @@ server_local_load_world_impl_ex(
 			s->player.has_pos = true;
 		}
 
+		/* SAVE-C r2 (R25): an ABSENT Time/rainTime/thunderTime is Beta's 0
+		 * (WorldInfo.java:21,26,28; NBTTagCompound.java:135-154), never the
+		 * value the previous world left in this server instance --
+		 * level_archive_read leaves the destination untouched on absence, and
+		 * since SAVE-C the save path creates the missing field from it. */
+		s->world_time = 0;
+		s->weather.rain_time = 0;
+		s->weather.thunder_time = 0;
 		level_archive_read(&s->level, LEVEL_TIME, &s->world_time, 0);
 
 		// Weather (WorldInfo raining/rainTime/thundering/thunderTime). Absent
@@ -20428,9 +21984,13 @@ server_local_load_world_impl_ex(
 			// over a cosmetic push-up.
 		} else if(spawn_probe == SPAWN_PROBE_BETA_EYE) {
 			first_join_exact = server_local_first_join_beta_eye(
-				s, pos, world_spawn_y + 1, &first_join_eye);
+				s, (vec3){pos[0], pos[1], pos[2]}, world_spawn_y + 1,
+				&first_join_eye);
 		} else if(spawn_probe == SPAWN_PROBE_PUSH_UP) {
-			server_local_first_join_push_up(s, pos);
+			vec3 probe = {pos[0], pos[1], pos[2]};
+			server_local_first_join_push_up(s, probe);
+			if(probe[1] != (float)pos[1])
+				pos[1] = probe[1];
 		}
 		if(spawn_probe != SPAWN_PROBE_NONE) {
 			s->player.x = pos[0];
@@ -20452,6 +22012,14 @@ server_local_load_world_impl_ex(
 			.payload.world_reset.world_index = s->worlds[0].world_index,
 			.payload.world_reset.world_generation = s->worlds[0].generation,
 		});
+		/* SPAWNCHUNK-ENTITIES (C46): the spawn probe above restored and
+		 * announced its chunk's saved Entities BEFORE this reset, and the
+		 * client clears its world on the reset, so they were invisible
+		 * (Dolphin, FallTex2); announce them again here. Blocking send: the
+		 * restore's own announces can fill the 16-token inbox and put this
+		 * reset behind pending output, where a try-send is refused with no
+		 * retry. The client replaces a duplicate id. */
+		server_local_announce_slot0_entities(s);
 
 		clin_rpc_send(&(struct client_rpc) {
 			.type = CRPC_PLAYER_SET_HEALTH,
@@ -20465,13 +22033,161 @@ server_local_load_world_impl_ex(
 
 bool server_local_load_world_impl(struct server_local* s,
 										 const string_t name) {
+	/* VEHICLE-CART-REFUSE r2: per-world diagnostic state (diagnostic only). */
+	ride_refuse_world_open();
+	/* Every menu entry (select/create/tutorial/split host) comes here, even
+	 * after another world has handed off input in the same boot. Death reloads
+	 * retain their switch phase; portal loads use _ex with an override. */
+	s->world_entry_pending = s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE;
+	if(s->world_entry_pending) {
+		while(s->chunk_load_notices) {
+			struct server_chunk_load_notice* next = s->chunk_load_notices->next;
+			free(s->chunk_load_notices);
+			s->chunk_load_notices = next;
+		}
+	}
+	s->world_entry_reset_queued = false;
 	bool loaded = server_local_load_world_impl_ex(s, name, NULL, false);
+	s->world_entry_reset_queued = loaded && s->world_entry_pending;
+	if(!loaded)
+		s->world_entry_pending = false;
 	if(loaded && !s->death_telemetry[SLD_SESSION])
 		death_telemetry_begin(s);
 	return loaded;
 }
 
-static bool server_local_death_world_reload(struct server_local* s) {
+/* SPLIT-DEATH-FREEZE: the deferred death switch with a split-screen guest
+ * attached. The routed world cannot be released while a guest is attached
+ * (A0, server_local_release_world_impl), so the legacy unload/reload retried
+ * every 20 ticks forever with the host on the loading screen and the world
+ * clock stopped for both players. Everything up to here is unchanged (drops,
+ * journal, the death checkpoint with the fresh body already in level.dat);
+ * only the world swap differs: the death world stays live with its drops
+ * (the guest may be in it) and the fresh body joins the live Overworld (the
+ * guest's world, or one admitted now), presented exactly like an A2-T host
+ * COMMIT (server_local_host_transfer_publish, then the host marker after the
+ * near ring). Beta's observable result is the same: the fresh player at the
+ * Overworld spawn [decompile 740c583 Minecraft.respawn:1419-1421]. False: no
+ * Overworld could be admitted (memory/slot refusal, already toasted); nothing
+ * changed and the caller retries on the live cadence. */
+DEATH_COLD static bool server_local_death_rehome_host(struct server_local* s) {
+	struct server_world* src = server_local_world_of(s, &s->player);
+	if(!src)
+		return false;
+	struct server_world* ow = server_local_world_admit(s, WORLD_DIM_OVERWORLD);
+	if(!ow || ow == src)
+		return false;
+	uint8_t src_slot = src->world_index;
+	server_local_rz_retire_body(&s->player);
+	s->player.world_slot = ow->world_index;
+	s->player.dimension = WORLD_DIM_OVERWORLD;
+	s->player.added_to_chunk = false;
+	server_local_refresh_player_membership(s);
+	/* The body is complete server-side (as in server_transfer_respawn_host);
+	 * the client's load screen is the A2-W presentation, released by the host
+	 * marker's exact input ACK. The slot-0 load completion must not run for
+	 * a body that is not in slot 0. */
+	s->player.finished_loading = true;
+	s->death_world_evict = false;
+	s->death_world_retry_delay = 0;
+	server_local_world_switch_complete(s);
+	++s->transfer_epoch;
+	s->a2w_host_marker_fresh_body = true;
+	server_local_host_transfer_publish(s, src_slot);
+	fprintf(stderr, "[world_switch] death stage=rehome result=ok src_slot=%u "
+					"dst_slot=%u (guest attached)\n",
+			(unsigned)src_slot, (unsigned)ow->world_index);
+	return true;
+}
+
+/* NETHER-DEATH-CKPT: the deferred step of a slot-1 Nether death (the tick
+ * top, the session frozen until it finishes): re-store an unproven PREPARED
+ * and run the transfer (resume), then the legacy commit order on the death
+ * world -- container write-back, materialize, the all-world death checkpoint,
+ * the region barriers, the journal removal -- then the rehome into the live
+ * Overworld. Each failure is retried on the live cadence at most
+ * DEATH_SLOT_MAX_ATTEMPTS times, then ends the session without another save. */
+DEATH_COLD static bool server_local_death_slot_commit(struct server_local* s) {
+	struct server_world* src = server_local_death_drop_world(s);
+	const char* stage = "rehome";
+	if(src->generation != s->death_drop_generation
+	   || !server_local_world_live(src)) {
+		server_local_death_slot_terminal(s, "stale death world");
+		return false;
+	}
+	if(s->death_slot_preparing) {
+		bool ended = false;
+		const char* failed = server_local_death_slot_prepare(s, &ended);
+		if(ended)
+			return false;
+		if(failed)
+			stage = failed;
+	}
+	if(s->death_slot_preparing) {
+		/* stage names the refused preparation step: retried below */
+	} else if(s->death_drop_active) {
+		stage = "journal_resync";
+		if(s->death_slot_resume) {
+			s->death_drop_prepared_durable
+				= death_drop_journal_store(s->level_name, s->death_drop_journal)
+				== DEATH_DROP_JOURNAL_STORE_DURABLE;
+			if(s->death_drop_prepared_durable) {
+				s->death_slot_resume = false;
+				struct server_respawn_plan plan = {
+					.x = s->death_slot_plan[0], .y = s->death_slot_plan[1],
+					.z = s->death_slot_plan[2],
+					.keep_bed_spawn = s->death_slot_keep_bed};
+				if(!server_local_death_slot_transfer(s, &plan)) {
+					server_local_death_slot_terminal(s,
+						"live close/transfer diverged from PREPARED");
+					return false;
+				}
+			}
+		}
+		if(!s->death_slot_resume) {
+			stage = "journal_checkpoint";
+			if(s->death_drop_prepared_durable
+			   && s->death_drop_transfer_index == s->death_drop_journal->count
+			   && server_local_close_active_inventory(s)
+			   && server_local_apply_death_container_slots(s)
+			   && server_local_materialize_death_drops(s)
+			   && server_local_checkpoint_live_world(s, "death_journal")
+			   && server_local_sync_regions_durable(s, "death_journal")
+			   && server_world_sync_regions(src)
+			   && death_drop_journal_remove(s->level_name)) {
+				s->death_drop_active = false;
+				s->death_drop_prepared_durable = false;
+				server_local_free_death_drop_journal(s);
+				s->death_slot_attempts = 0;
+				stage = "rehome";
+			}
+		}
+	}
+	if(!s->death_slot_preparing && !s->death_drop_active
+	   && server_local_death_rehome_host(s)) {
+		s->death_drop_slot = 0;
+		s->death_drop_generation = 0;
+		s->death_slot_attempts = 0;
+		return true;
+	}
+	if(++s->death_slot_attempts >= DEATH_SLOT_MAX_ATTEMPTS) {
+		char why[48];
+		snprintf(why, sizeof why, "%s failed %u times", stage,
+				 (unsigned)s->death_slot_attempts);
+		server_local_death_slot_terminal(s, why);
+		return false;
+	}
+	fprintf(stderr, "[world_switch] slot death stage=%s result=retry attempt=%u "
+			"retry_ticks=%d\n", stage, (unsigned)s->death_slot_attempts,
+			DEATH_SLOT_RETRY_TICKS);
+	s->death_world_evict = true;
+	s->death_world_retry_delay = DEATH_SLOT_RETRY_TICKS;
+	return false;
+}
+
+DEATH_COLD static bool server_local_death_world_reload(struct server_local* s) {
+	if(s->death_drop_slot != 0)
+		return server_local_death_slot_commit(s);
 	enum {
 		DEATH_RETRY_LIVE_TICKS = 20,
 		DEATH_RETRY_POSITIONLESS_TICKS = 500,
@@ -20559,17 +22275,23 @@ static bool server_local_death_world_reload(struct server_local* s) {
 				   == s->death_drop_journal->count
 			   && server_local_apply_death_container_slots(s)
 			   && server_local_materialize_death_drops(s)
-			   && server_local_checkpoint_entity_owners(s, "death_journal")
-			   && server_world_checkpoint_chunks(&s->world)
-			   && server_local_checkpoint_legacy_tile_entities(
-				   s, "death_journal")
-			   /* Durability barrier BEFORE the two irreversible steps below:
-			    * the journal is the ONLY recovery record for these chunks, so
-			    * it may not be removed -- and level.dat may not advance --
-			    * until every region write above is fsync'd on the card. */
+			   /* CKPT-DEATH: the death save IS the live-world checkpoint
+			    * (entity owners, undo journal, every other held world, the
+			    * chunks, the region barrier, level.dat LAST, then the legacy
+			    * tile snapshots). The level state it stages holds BOTH
+			    * players' inventories, so a split-screen guest's pickup in
+			    * another dimension must reach the card in the same
+			    * all-or-nothing pass: saved here by hand, slot 0 only, a cut
+			    * left that item on the ground AND in the guest's inventory.
+			    * A cut inside the pass leaves the undo journal and PREPARED:
+			    * the load undoes the chunks first, then replays the drops. */
+			   && server_local_checkpoint_live_world(s, "death_journal")
+			   /* Durability barrier BEFORE the irreversible step below: the
+			    * journal is the ONLY recovery record for these chunks, so it
+			    * may not be removed until every region write above is
+			    * fsync'd on the card (the checkpoint's own barrier already
+			    * gated level.dat; this one keeps gating the removal). */
 			   && server_local_sync_regions_durable(s, "death_journal")
-			   && server_local_write_level_state(s)
-			   && level_archive_save(&s->level)
 			   && death_drop_journal_remove(s->level_name)) {
 				s->death_drop_active = false;
 				s->death_drop_prepared_durable = false;
@@ -20592,6 +22314,20 @@ static bool server_local_death_world_reload(struct server_local* s) {
 			s->death_world_retry_delay = DEATH_RETRY_LIVE_TICKS;
 			string_clear(lvl);
 			return false;
+		}
+		if(s->guest_actor) {
+			/* SPLIT-DEATH-FREEZE: the release below always refuses while a
+			 * guest is attached; the fresh body joins the live Overworld. */
+			bool rehomed = server_local_death_rehome_host(s);
+			if(!rehomed) {
+				fprintf(stderr,
+						"[world_switch] death stage=rehome result=retry retry_ticks=%d\n",
+						DEATH_RETRY_LIVE_TICKS);
+				s->death_world_evict = true;
+				s->death_world_retry_delay = DEATH_RETRY_LIVE_TICKS;
+			}
+			string_clear(lvl);
+			return rehomed;
 		}
 		if(!server_local_discard_world_impl(s, false)) {
 			/* A0: checkpointed but not released (a partner is attached). The
@@ -20849,6 +22585,8 @@ static void server_local_portal_request_transfer(struct server_local* s) {
 	s->player.time_in_portal = 0.0F;
 	s->player.time_until_portal = 10;
 	if(rc == SERVER_TRANSFER_OK) {
+		/* The split transaction owns travel before its next-tick HOLD. */
+		hw_telemetry_portal_quit_switch_begun();
 		fprintf(stderr, "[world_switch] portal stage=a2t_request result=ok id=%u "
 						"dim=%d\n", (unsigned)id, (int)dst);
 		/* S2 portal.travel: the instant the dwell is consumed (Beta
@@ -20943,7 +22681,8 @@ bool server_local_host_world_marker(struct server_local* s) {
 		.payload.time_set = s->world_time,
 	});
 	uint32_t epoch = server_local_arm_input_handoff(s);
-	server_local_send_input_handoff(s, epoch, false);
+	server_local_send_input_handoff(s, epoch, s->a2w_host_marker_fresh_body);
+	s->a2w_host_marker_fresh_body = false;
 	if(recovering) s->player.finished_loading = true;
 	fprintf(stderr, "[a2w] host marker: epoch %u for slot %u\n", (unsigned)epoch,
 			hw ? (unsigned)hw->world_index : 0u);
@@ -21958,14 +23697,37 @@ static bool server_rpc_blocked_while_host_respawning(
  * intentionally separate from gameplay acceptance: a valid same-epoch tuple
  * advances the server counters even while a GUI/sleep/loading/reach barrier
  * discards its impulse, so it can never replay after the barrier clears. */
-static void server_local_process_minecart_control(
-	struct server_local* s, const struct server_rpc* call,
-	bool gameplay_allowed) {
-	assert(s && call && call->type == SRPC_MINECART_CONTROL);
+static void server_local_process_minecart_control_for(
+	struct server_local* s, struct server_player* actor,
+	const struct server_rpc* call, bool gameplay_allowed) {
+	assert(s && actor && call && call->type == SRPC_MINECART_CONTROL);
 	const uint32_t id = call->payload.minecart_control.entity_id;
 	struct entity** pp = dict_entity_get(s->entities, id);
 	struct entity* cart = pp ? *pp : NULL;
 	if(!cart || cart->type != ENTITY_MINECART)
+		return;
+	/* MINECART-P2: a guest tuple may only ever touch the cart the guest
+	 * itself rides (lifetime + wire id + world). Anything else -- the host's
+	 * cart, an empty one, a stale ride -- is consumed with no effect, so the
+	 * guest can neither push nor epoch-rotate a cart it is not riding. */
+	if(actor != &s->player
+	   && (!cart->data.minecart.occupied
+		   || !actor_ident_equal(cart->data.minecart.rider_actor,
+				  server_local_actor_ident(s, actor))
+		   || server_local_vehicle_rider(s, cart,
+				  cart->data.minecart.rider_actor,
+				  cart->data.minecart.occupant_id) != actor))
+		return;
+	/* R26 (Sol) 2: likewise a HOST tuple for a cart ANOTHER rider occupies
+	 * (the guest's) is consumed before any counter mutation or epoch
+	 * rotation -- otherwise it advances the guest's cumulative counters and
+	 * the guest's own identical tuple is then discarded as already accepted.
+	 * Empty carts and the host's own carts keep the original path (a stale
+	 * host tuple after dismount is still structurally acknowledged). In
+	 * single player every occupied cart is the host's: unchanged. */
+	if(actor == &s->player && cart->data.minecart.occupied
+	   && (cart->data.minecart.occupant_id != SERVER_LOCAL_PLAYER_ENTITY_ID
+		   || !actor_ident_is_host(cart->data.minecart.rider_actor)))
 		return;
 
 	const uint32_t epoch = call->payload.minecart_control.ride_epoch;
@@ -22010,15 +23772,15 @@ static void server_local_process_minecart_control(
 	cart->data.minecart.control_negative_steps = negative;
 
 	bool apply = gameplay_allowed
-		&& s->player.active_inventory == &s->player.inventory
+		&& actor->active_inventory == &actor->inventory
 		&& cart->data.minecart.occupied
 		&& cart->data.minecart.occupant_id
-			== SERVER_LOCAL_PLAYER_ENTITY_ID;
+			== server_local_actor_wire_id(s, actor);
 	if(apply) {
-		float dx = (float)(cart->pos[0] - s->player.x);
+		float dx = (float)(cart->pos[0] - actor->x);
 		float dy = (float)(cart->pos[1]
-						 - (s->player.y - PLAYER_EYE_HEIGHT));
-		float dz = (float)(cart->pos[2] - s->player.z);
+						 - (actor->y - PLAYER_EYE_HEIGHT));
+		float dz = (float)(cart->pos[2] - actor->z);
 		apply = dx * dx + dy * dy + dz * dz < 36.0F;
 	}
 	if(!apply) {
@@ -22033,6 +23795,285 @@ static void server_local_process_minecart_control(
 	else if(accumulated < INT32_MIN)
 		accumulated = INT32_MIN;
 	cart->data.minecart.pending_throttle = (int32_t)accumulated;
+}
+
+static void server_local_process_minecart_control(
+	struct server_local* s, const struct server_rpc* call,
+	bool gameplay_allowed) {
+	server_local_process_minecart_control_for(s, &s->player, call,
+		gameplay_allowed);
+}
+
+/* MINECART-P2: the guest's half of SRPC_MINECART_RIDE_INTENT. Beta
+ * EntityMinecart.interact (srcorigjava EntityMinecart.java:847-858) mounts
+ * ANY player on an empty type-0 cart, refuses a cart another player rides,
+ * and toggles the clicker's own ride off. Same desired-state protocol and the
+ * same reply shapes as the host case in server_local_process (one correlated
+ * CRPC_MINECART_OCCUPANCY for every structurally valid request), with the
+ * guest's own lifetime: the correlation epoch is the guest generation with
+ * SRPC_GUEST_RIDE_EPOCH_BIT (the guest has no input-handoff marker of its
+ * own; the bit keeps it distinct from the host's), and every gate reads the
+ * guest body. Written beside, not through, the host case so the host and
+ * single-player path stay byte-identical. */
+static bool server_local_entity_interaction_allowed(struct server_local* s,
+	const struct server_player* player, const struct entity* target);
+static void server_local_guest_send_scoped(struct server_local* s,
+	struct server_player* g, struct client_rpc call) {
+	if(!clin_world_payloads_enabled()) {
+		clin_rpc_send(&call);
+		return;
+	}
+	struct server_world* w = server_local_world_of(s, g);
+	if(w && server_local_world_live(w) && w->generation != 0)
+		server_local_send_w(w, call);
+}
+
+/* VEHICLE-CART-REFUSE: one diagnostic row per ride/mount refusal branch
+ * (ride_refuse_diag.h). Read-only on the world; called only on a refusal
+ * branch, never on an accepted ride, and never feeds a decision. */
+static uint8_t server_local_rr_who(struct server_local* s,
+	struct actor_ident id, bool occupied) {
+	if(!occupied)
+		return RRW_NONE;
+	if(actor_ident_is_host(id))
+		return RRW_HOST;
+	if(s->guest_actor
+	   && actor_ident_equal(id, server_local_actor_ident(s, s->guest_actor)))
+		return RRW_GUEST;
+	return RRW_OTHER;
+}
+static void server_local_ride_refused(struct server_local* s,
+	const struct server_player* actor, bool guest,
+	enum ride_refuse_reason reason, const struct entity* v,
+	uint32_t target_id, uint8_t verb, bool desired, uint32_t epoch,
+	uint32_t seq) {
+	struct ride_refuse_rec r;
+	memset(&r, 0, sizeof r);
+	r.reason = (uint8_t)reason;
+	r.verb = verb;
+	r.actor = guest ? RRW_GUEST : RRW_HOST;
+	r.vehicle_id = v ? v->id : target_id;
+	r.desired = desired;
+	r.req_epoch = epoch;
+	r.req_seq = seq;
+	r.dist2 = -1.0F;
+	if(v && v->type == ENTITY_MINECART) {
+		r.kind = RRK_CART;
+		r.occupied = v->data.minecart.occupied;
+		r.rider_id = v->data.minecart.occupant_id;
+		r.rider_actor = server_local_rr_who(s, v->data.minecart.rider_actor,
+			r.occupied);
+	} else if(v && v->type == ENTITY_BOAT) {
+		r.kind = RRK_BOAT;
+		r.occupied = v->data.boat.occupied;
+		r.rider_id = v->data.boat.occupant_id;
+		r.rider_actor = server_local_rr_who(s, v->data.boat.rider_actor,
+			r.occupied);
+	} else if(v && v->type == ENTITY_MONSTER
+			  && v->data.monster.id == MONSTER_PIG) {
+		r.kind = RRK_PIG;
+		r.occupied = v->data.monster.pig_ridden;
+		r.rider_id = v->data.monster.pig_rider_id;
+		r.rider_actor = server_local_rr_who(s,
+			v->data.monster.pig_rider_actor, r.occupied);
+	}
+	if(v && actor && actor->has_pos) {
+		/* the interaction gate's own basis (server_local_entity_interaction_allowed) */
+		float dx = (float)(v->pos[0] - actor->x);
+		float dy = (float)(v->pos[1] - (actor->y - PLAYER_EYE_HEIGHT));
+		float dz = (float)(v->pos[2] - actor->z);
+		r.dist2 = dx * dx + dy * dy + dz * dz;
+	}
+	ride_refuse_note(&r, server_local_rr_clock());
+}
+/* Round 2 (Sol R66 #2): a monotonic diagnostic clock in 50 ms server-tick
+ * units from the platform timer, never the world's mutable world_time (a
+ * new world restarts that, which froze the token bucket and aged
+ * dismounts across worlds). Server thread only. */
+static uint64_t server_local_rr_clock(void) {
+	static ptime_t epoch;
+	static bool set;
+	if(!set) {
+		epoch = time_get();
+		set = true;
+	}
+	int64_t us = time_diff_us(epoch, time_get());
+	return us > 0 ? (uint64_t)us / 50000u : 0u;
+}
+/* Which leg of server_local_entity_interaction_allowed refused (called only
+ * after it returned false; the same world/reach order, LOS is the rest). */
+static enum ride_refuse_reason server_local_rr_gate(struct server_local* s,
+	const struct server_player* p, const struct entity* t) {
+	struct server_world* w = server_local_world_of(s, p);
+	if(!w || server_local_entity_world(s, t) != w)
+		return RRF_WRONG_WORLD;
+	float dx = (float)(t->pos[0] - p->x);
+	float dy = (float)(t->pos[1] - (p->y - PLAYER_EYE_HEIGHT));
+	float dz = (float)(t->pos[2] - p->z);
+	return dx * dx + dy * dy + dz * dz >= 36.0F ? RRF_OUT_OF_REACH
+		: RRF_NO_LINE_OF_SIGHT;
+}
+/* ENTITY_USE refusal on a rideable target (boat, saddled pig) only. */
+static void server_local_ride_refused_use(struct server_local* s,
+	struct server_player* player, const struct entity* v,
+	enum ride_refuse_reason reason, bool desired) {
+	if(!v)
+		return;
+	if(v->type != ENTITY_BOAT
+	   && !(v->type == ENTITY_MONSTER && v->data.monster.id == MONSTER_PIG
+			&& v->data.monster.saddled))
+		return;
+	server_local_ride_refused(s, player, player != &s->player, reason, v,
+		v->id, RRV_ENTITY_USE, desired, 0, 0);
+}
+/* Round 2 (Sol R66 #1): a ride intent or entity use refused at a dispatch
+ * barrier BEFORE the ride handlers. `lookup` false (world switch / evict):
+ * the target is not resolved, an entity use is then noted with kind none. */
+static void server_local_rr_barrier(struct server_local* s,
+	struct server_player* actor, bool guest, const struct server_rpc* call,
+	enum ride_refuse_reason reason, bool lookup) {
+	if(call->type == SRPC_MINECART_RIDE_INTENT) {
+		const uint32_t id = call->payload.minecart_ride_intent.entity_id;
+		const struct entity* v = lookup && actor
+			? server_local_actor_entity_ref(s, actor, id) : NULL;
+		if(v && v->type != ENTITY_MINECART)
+			v = NULL;
+		server_local_ride_refused(s, actor, guest, reason, v, id,
+			RRV_RIDE_INTENT, call->payload.minecart_ride_intent.desired_occupied,
+			call->payload.minecart_ride_intent.input_epoch,
+			call->payload.minecart_ride_intent.request_seq);
+	} else if(call->type == SRPC_ENTITY_USE) {
+		const uint32_t id = call->payload.entity_use.entity_id;
+		const bool desired = call->payload.entity_use.desired_occupied;
+		if(lookup && actor)
+			server_local_ride_refused_use(s, actor,
+				server_local_actor_entity_ref(s, actor, id), reason, desired);
+		else
+			server_local_ride_refused(s, actor, guest, reason, NULL, id,
+				RRV_ENTITY_USE, desired, 0, 0);
+	}
+}
+/* The guest's server_local_guest_action_allowed legs, in its order. */
+static enum ride_refuse_reason server_local_rr_guest_reason(
+	struct server_local* s, const struct server_player* g) {
+	if(!s->guest_gameplay)
+		return RRF_GUEST_NOT_PLAYING;
+	if(s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE)
+		return RRF_WORLD_SWITCH;
+	if(s->death_world_evict)
+		return RRF_SERVER_BARRIER;
+	if(server_transfer_actor_inert(s, g)
+	   || (s->input_ack_pending != 0 && !server_transfer_guest_continuity(s)))
+		return RRF_INPUT_HANDOFF;
+	if(g->has_pos && !g->finished_loading)
+		return RRF_BODY_NOT_READY;
+	if(g->sleeping)
+		return RRF_ACTOR_SLEEPING;
+	if(g->health <= 0)
+		return RRF_ACTOR_DEAD;
+	return RRF_ACTOR_RECOVERING;
+}
+
+static void server_local_guest_minecart_ride_intent(struct server_local* s,
+	const struct server_rpc* call) {
+	struct server_player* g = s->guest_actor;
+	const uint32_t req_epoch = call->payload.minecart_ride_intent.input_epoch;
+	const uint32_t req_seq = call->payload.minecart_ride_intent.request_seq;
+	const uint32_t target_id = call->payload.minecart_ride_intent.entity_id;
+	const bool desired = call->payload.minecart_ride_intent.desired_occupied;
+	if(!g || !s->guest_gameplay || req_epoch == 0 || req_seq == 0
+	   || req_epoch != ((uint32_t)s->guest_generation
+						| SRPC_GUEST_RIDE_EPOCH_BIT)
+	   || !g->has_pos
+	   || !g->finished_loading) {
+		server_local_ride_refused(s, g, true,
+			!g || !s->guest_gameplay ? RRF_GUEST_NOT_PLAYING
+			: req_epoch == 0 || req_seq == 0
+				|| req_epoch != ((uint32_t)s->guest_generation
+								 | SRPC_GUEST_RIDE_EPOCH_BIT)
+				? RRF_STALE_EPOCH
+				: RRF_BODY_NOT_READY,
+			NULL, target_id, RRV_RIDE_INTENT, desired, req_epoch, req_seq);
+		return;
+	}
+	struct entity* cart = server_local_actor_entity_ref(s, g, target_id);
+	if(!cart || cart->type != ENTITY_MINECART) {
+		server_local_ride_refused(s, g, true, RRF_TARGET_MISSING, NULL,
+			target_id, RRV_RIDE_INTENT, desired, req_epoch, req_seq);
+		server_local_guest_send_scoped(s, g, (struct client_rpc) {
+			.type = CRPC_MINECART_OCCUPANCY,
+			.payload.minecart_occupancy.entity_id = target_id,
+			.payload.minecart_occupancy.input_epoch = req_epoch,
+			.payload.minecart_occupancy.request_seq = req_seq,
+		});
+		return;
+	}
+	/* A sleeping, dead, respawning or held body cannot mount or dismount
+	 * (as the host case), but its pending intent still retires. Type 1/2
+	 * carts never mount (EntityMinecart.java:859-870). */
+	if(g->sleeping || g->health <= 0
+	   || s->guest_respawn_phase != GUEST_RESPAWN_IDLE || g->rz.recovering
+	   || cart->data.minecart.minecart_type != 0) {
+		server_local_ride_refused(s, g, true,
+			g->sleeping ? RRF_ACTOR_SLEEPING
+			: g->health <= 0 ? RRF_ACTOR_DEAD
+			: s->guest_respawn_phase != GUEST_RESPAWN_IDLE ? RRF_ACTOR_RESPAWNING
+			: g->rz.recovering ? RRF_ACTOR_RECOVERING
+			: RRF_NOT_RIDEABLE,
+			cart, target_id, RRV_RIDE_INTENT, desired, req_epoch, req_seq);
+		server_publish_minecart_occupancy_correlated(cart, req_epoch, req_seq);
+		return;
+	}
+	const struct actor_ident me = server_local_actor_ident(s, g);
+	if(desired) {
+		if(g->active_inventory != &g->inventory
+		   || !server_local_entity_interaction_allowed(s, g, cart)
+		   || cart->data.minecart.occupied) {
+			server_local_ride_refused(s, g, true,
+				g->active_inventory != &g->inventory ? RRF_INVENTORY_OPEN
+				: !server_local_entity_interaction_allowed(s, g, cart)
+					? server_local_rr_gate(s, g, cart)
+				: actor_ident_equal(cart->data.minecart.rider_actor, me)
+					? RRF_ALREADY_RIDING
+					: RRF_OCCUPIED_BY_OTHER,
+				cart, target_id, RRV_RIDE_INTENT, desired, req_epoch, req_seq);
+			server_publish_minecart_occupancy_correlated(
+				cart, req_epoch, req_seq);
+			return;
+		}
+		server_local_release_actor_mounts(s, g, cart);
+		server_set_minecart_occupancy_for(s, cart, g, true, req_epoch,
+			req_seq);
+	} else if(cart->data.minecart.occupied
+			  && actor_ident_equal(cart->data.minecart.rider_actor, me)
+			  && cart->data.minecart.occupant_id
+				 == server_local_actor_wire_id(s, g)) {
+		server_set_minecart_occupancy_for(s, cart, g, false, req_epoch,
+			req_seq);
+		/* DISMOUNT-POS: the guest's toggle-off, as the host's. */
+		server_local_dismount_place(s, g, cart);
+	} else {
+		server_local_ride_refused(s, g, true,
+			cart->data.minecart.occupied ? RRF_DISMOUNT_OTHER_RIDER
+										 : RRF_DISMOUNT_NOT_OCCUPIED,
+			cart, target_id, RRV_RIDE_INTENT, desired, req_epoch, req_seq);
+		server_publish_minecart_occupancy_correlated(cart, req_epoch, req_seq);
+	}
+}
+
+static void server_local_guest_minecart_control(struct server_local* s,
+	const struct server_rpc* call) {
+	struct server_player* g = s->guest_actor;
+	if(!g || !s->guest_gameplay)
+		return;
+	/* Structurally consumed whatever the barriers say (as the host's); the
+	 * impulse applies only while the guest body could act. */
+	bool gameplay_allowed = g->health > 0 && !g->sleeping && g->has_pos
+		&& g->finished_loading && !g->rz.recovering
+		&& s->guest_respawn_phase == GUEST_RESPAWN_IDLE
+		&& !server_local_rpc_paused(s)
+		&& !server_transfer_actor_inert(s, g);
+	server_local_process_minecart_control_for(s, g, call, gameplay_allowed);
 }
 
 // Adversarial-review finding #10: Beta NetServerHandler.func_6006_a gates entity
@@ -22185,6 +24226,9 @@ void server_local_process_window_for(struct server_local* s,
 			set_inv_slot_t changes;
 			set_inv_slot_init(changes);
 			bool valid = !inv->invalidated && inventory_slot_valid(inv, call->payload.window_click.slot);
+			if(valid && inv->logic == &inventory_logic_minecart_chest)
+				valid = inv->logic->pre_action(inv, player,
+					call->payload.window_click.slot, false, changes);
 			/* Admission is checked again at every local sort click so an opener
 			 * queued after the grant cannot race the exclusive-viewer rule. */
 			if(call->payload.window_click.sort_chest)
@@ -22207,7 +24251,7 @@ void server_local_process_window_for(struct server_local* s,
 			/* C2 tiles (Fable A-H1/A-M1): a shared tile window (furnace /
 			 * dispenser) is refreshed from its backing TE BEFORE the pre-click
 			 * stack is captured and before EITHER branch -- Quick Move never
-			 * runs pre_action. The transaction is then judged against the TRUE
+			 * runs their pre_action. The transaction is judged against the TRUE
 			 * pre-click stack, as Beta's NetServerHandler compares against the
 			 * server's own slot, and no stale copy can be written back. The
 			 * refreshed slots ride the ordinary correction path on a refusal. */
@@ -22462,7 +24506,8 @@ static bool server_local_eat_held_for(struct server_local* s,
 	size_t slot = INVENTORY_SLOT_HOTBAR + inventory_get_hotbar(&player->inventory);
 	struct item_data* held = &player->inventory.items[slot];
 	struct item* it = item_get(held);
-	if(!it || !it->onItemPlace || !item_is_food(held->id) || held->count == 0)
+	if(!it || !it->onItemPlace || !item_is_food(held->id) || held->count == 0
+	   || item_data_pinned(held)) /* N1STONE R1: never spent */
 		return false;
 	struct item_data creative_held = *held;
 	struct item_data it_data = *held;
@@ -22494,6 +24539,8 @@ static bool server_local_bucket_use_for(struct server_local* s,
 	struct server_player* player) {
 	size_t slot = INVENTORY_SLOT_HOTBAR + inventory_get_hotbar(&player->inventory);
 	struct item_data* held = &player->inventory.items[slot];
+	if(item_data_pinned(held)) /* N1STONE R1: a pin never changes */
+		return false;
 	struct item_data creative_held = *held;
 	if(!item_bucket_use_no_target(s, player, held))
 		return false;
@@ -22762,7 +24809,12 @@ static void server_local_process_block_dig_for_body(struct server_local* s,
 								call->payload.block_dig.z + 0.5F},
 						(audio_block_sound_volume(blk.type) + 1.0F) / 2.0F,
 						audio_block_sound_pitch(blk.type) * 0.8F);
-					server_world_set_block(w, call->payload.block_dig.x,
+					/* STATS-PARITY r2: Beta's block-removed result (					 * PlayerControllerSP.java:25 / PlayerController.java:26):
+					 * the setter's own verdict; a refused write (e.g. a
+					 * lighting reservation failure) is no removal. Only the
+					 * statistic below reads it. */
+					const bool removed = server_world_set_block(w,
+										   call->payload.block_dig.x,
 										   call->payload.block_dig.y,
 										   call->payload.block_dig.z,
 										   (struct block_data) {
@@ -22815,7 +24867,7 @@ static void server_local_process_block_dig_for_body(struct server_local* s,
 							s, player,
 							item_wear_on_block_break(it_data.id, it, blk.type));
 
-					if(!tnt_primed && blocks[blk.type]
+					const bool harvestable = blocks[blk.type]
 					   && ((it
 							&& it->tool.type == blocks[blk.type]->digging.tool
 							&& it->tool.tier >= blocks[blk.type]->digging.min)
@@ -22823,7 +24875,25 @@ static void server_local_process_block_dig_for_body(struct server_local* s,
 						   // also harvested by shears (ItemShears.java:18-20).
 						   || (has_tool && item_shears_can_harvest(blk.type, it_data.id))
 						   || blocks[blk.type]->digging.min == TOOL_TIER_ANY
-						   || blocks[blk.type]->digging.tool == TOOL_TYPE_ANY)) {
+						   || blocks[blk.type]->digging.tool == TOOL_TYPE_ANY);
+					/* STATS-PARITY: Block.harvestBlock:521-522 counts
+					 * mineBlock[blockID] + 1 FIRST, whenever sendBlockRemoved
+					 * reaches it -- removed && canHarvestBlock
+					 * [PlayerControllerSP.java:22-41] -- whatever it then drops
+					 * (BlockIce/BlockLeaves-shears/BlockSnow count too:
+					 * BlockIce.java:20-21, BlockLeaves.java:159-165,
+					 * BlockSnow.java:50-60), and BlockTNT drops nothing from
+					 * harvestBlock either way, so the stat does not wait on
+					 * the prime branch below. Which ids have a counter (Beta's
+					 * disableStats) is the consumer's stat_canonical_block. */
+					/* Creative (a CaveWii addition, maintainer 2026-11-01;
+					 * Beta 1.7.3 has no creative mode) keeps counting: the
+					 * stat follows the removal, not the suppressed drops. */
+					if(removed && harvestable)
+						server_local_achievement_actor_emit(s, player,
+							(struct game_event) {.kind = GE_BLOCK_HARVESTED,
+								.u.item = {.id = blk.type, .count = 1}});
+					if(!tnt_primed && harvestable) {
 						// Beta ItemShears/BlockLeaves.harvestBlock: leaves broken while holding
 						// shears drop the leaf block itself instead of the normal sapling roll.
 						struct item_data shear_drop;
@@ -22914,27 +24984,41 @@ static void server_local_process_block_place_for_body(struct server_local* s,
 				struct block_data blk_where, blk_on;
 				/* A1d (D8): the placing actor's own world; NULL -> no place. */
 				struct server_world* w = server_local_world_of(s, player);
-				/* SNOW-002: resolve the clicked block and the held item
-				 * FIRST. Beta ItemReed.onItemUse [740c583 ItemReed.java:12-13]:
-				 * `if(world.getBlockId(x,y,z) == Block.snow.blockID) side = 0;`
-				 * -- for the three ItemReed-class items (Item.reed,
-				 * Item.cake, Item.redstoneRepeater) a click on a snow layer
-				 * targets the SNOW CELL itself with side 0 (bottom) and the
-				 * offset cell is never read, so an unreadable offset cell
-				 * must not block it. Every other item keeps the offset
-				 * target below. */
+				/* Beta ItemBlock.onItemUse:13-14 and ItemReed:12-13:
+				 * clicked snow is the destination, with side 0, before any
+				 * offset-cell read. ItemRedstone:9-39 also keeps clicked snow,
+				 * but preserves the side. ItemSign:10-35 always offsets a solid
+				 * clicked support; Block:471-474 + Material:23 allow snow in
+				 * that adjacent destination (not a direct snow click). */
 				struct item_data it_data;
 				inventory_get_hotbar_item(&player->inventory, &it_data);
-				bool reed_on_snow = false;
+				/* N1STONE R1: a pinned held stack is used as a bare hand: it
+				 * is never placed, eaten or used on the block (onItemPlace +
+				 * inventory_consume, which skips pins, placed forever), and
+				 * the clicked block sees an empty hand. */
+				struct item_data pinned_bare_hand = {0};
+				const bool held_pinned = item_data_pinned(&it_data);
+				if(held_pinned)
+					it_data = (struct item_data) {0};
+				bool item_block = it_data.id > 0 && it_data.id < 256;
+				bool snow_retarget_item = item_block
+					|| it_data.id == ITEM_REED || it_data.id == ITEM_CAKE
+					|| it_data.id == ITEM_REDSTONE_REPEATER
+					|| it_data.id == ITEM_REDSTONE;
+				/* ItemDoor:13-26 + BlockDoor.canPlaceBlockAt: like signs,
+				 * doors offset normally and accept snow in the destination. */
+				bool snow_replaceable_item = snow_retarget_item
+					|| it_data.id == ITEM_SIGN || it_data.id == ITEM_DOOR_WOOD
+					|| it_data.id == ITEM_DOOR_IRON;
+				bool place_on_snow = false;
 				bool where_ok = false;
 				if(w && server_world_get_block(
 					   w, call->payload.block_place.x,
 					   call->payload.block_place.y, call->payload.block_place.z,
 					   &blk_on)) {
-					reed_on_snow = blk_on.type == BLOCK_SNOW
-						&& (it_data.id == ITEM_REED || it_data.id == ITEM_CAKE
-							|| it_data.id == ITEM_REDSTONE_REPEATER);
-					if(reed_on_snow) {
+					place_on_snow = blk_on.type == BLOCK_SNOW
+						&& snow_retarget_item;
+					if(place_on_snow) {
 						x = y = z = 0;
 						blk_where = blk_on;
 						where_ok = true;
@@ -22965,8 +25049,8 @@ static void server_local_process_block_place_for_body(struct server_local* s,
 					struct item* it = item_get(&it_data);
 					size_t slot = INVENTORY_SLOT_HOTBAR
 						+ inventory_get_hotbar(&player->inventory);
-					struct item_data* held
-						= &player->inventory.items[slot];
+					struct item_data* held = held_pinned ? &pinned_bare_hand
+						: &player->inventory.items[slot];
 					/* CREATIVE no-consume: snapshot the held stack; restored
 					 * (and the client re-synced) after the WHOLE right-click
 					 * dispatch below. Restoring at the end -- instead of
@@ -23021,23 +25105,26 @@ static void server_local_process_block_place_for_body(struct server_local* s,
 						 * and face are not used [ItemBucket.java:12-28]. Same
 						 * ray as the no-target path; this dispatch already does
 						 * the slot sync and the creative restore. */
+						/* Beta NetServerHandler.handlePlace:342-343 removes
+						 * exhausted stacks; never call onUseOnBlock at count 0. */
 						bool used = item_bucket_is_bucket(held->id)
 							? item_bucket_use_no_target(s, player, held)
-							: (it && it->onUseOnBlock
+							: (held->count > 0 && it && it->onUseOnBlock
 							   && it->onUseOnBlock(s, player, held, &on, side));
 						bool placed = false;
 						struct item_data place_input = it_data;
-						/* SNOW-002: ItemReed-on-snow places with Beta side 0
-						 * (SIDE_BOTTOM) into the snow cell, which is
-						 * replaceable for these three items only (World
-						 * canBlockBePlacedAt [740c583 World.java:2090-2106]
-						 * lists Block.snow); snow's global place_ignore stays
-						 * false. The items' own support + obstruction checks
-						 * still run. */
+						/* World.canBlockBePlacedAt also replaces snow in an
+						 * adjacent destination. ItemBlock:44 refuses solid material
+						 * at y127; ItemReed has no such height/material gate. */
 						enum side place_side
-							= reed_on_snow ? SIDE_BOTTOM : side;
-						if(!used
-						   && (reed_on_snow || !blocks[blk_where.type]
+							= place_on_snow && it_data.id != ITEM_REDSTONE
+								? SIDE_BOTTOM : side;
+						bool solid_at_ceiling = item_block
+							&& where.y == WORLD_HEIGHT - 1
+							&& block_beta_material_is_solid(it_data.id);
+						if(!used && held->count > 0 && !solid_at_ceiling
+						   && ((snow_replaceable_item && blk_where.type == BLOCK_SNOW)
+							   || !blocks[blk_where.type]
 							   || blocks[blk_where.type]->place_ignore)
 						   && it && it->onItemPlace)
 							placed = it->onItemPlace(s, player, &it_data,
@@ -23275,6 +25362,10 @@ void server_local_minecart_break_drops(struct server_local* s,
 	struct server_world* w = server_local_entity_world(s, cart);
 	if(!w)
 		return;
+	/* Beta EntityMinecart.java:136-163 drains one shared cargo set.
+	 * Stable tick-tail close handles each viewer's private cursor. */
+	server_local_invalidate_cart_windows(s, cart->id);
+
 	if(cart->data.minecart.occupied)
 	    server_set_minecart_occupancy(s, cart, false);
 	struct item_data drop
@@ -23700,6 +25791,13 @@ static void server_local_process_entity_attack_for(struct server_local* s,
 		        ? entity_wolf_attack_from(m, s, dmg, 0, true, false, false,
 		                                  attacker_ident)
 		        : entity_monster_apply_damage(m, dmg, false);
+		    /* PR-ACH-MONSTER: the lethal hit's onDeath(attacker) credits the
+		       attacking player [EntityLiving.java:350-356 -> onDeath :396-405
+		       -> EntityPlayer.addToPlayerScore/onKillEntity]. ABSORBED covers a
+		       body already at health <= 0 (Beta returns false before onDeath),
+		       so this fires once per death. */
+		    if(damage_result != MONSTER_DAMAGE_ABSORBED && m->health <= 0)
+		      server_local_achievement_kill(s, player, m->data.monster.id);
 		    /* WEAPON WEAR -- Beta EntityPlayer.attackTargetEntityWithCurrentItem
 		       (740c583):
 		         the target's attackEntityFrom runs;       its result is DISCARDED
@@ -23780,10 +25878,16 @@ static void server_local_process_entity_use_for(struct server_local* s,
 		  // refusal; only when it returns false does the held stack's
 		  // useItemOnEntity fallback run. [740c583: NetServerHandler:475,
 		  // EntityPlayer.useCurrentItemOnEntity]
-		  if(!player->has_pos || !player->finished_loading)
+		  if(!player->has_pos || !player->finished_loading
+		     || player->active_inventory != &player->inventory) {
+		    server_local_ride_refused_use(s, player,
+		        server_local_actor_entity_ref(s, player,
+		            call->payload.entity_use.entity_id),
+		        !player->has_pos || !player->finished_loading
+		            ? RRF_BODY_NOT_READY : RRF_INVENTORY_OPEN,
+		        call->payload.entity_use.desired_occupied);
 		    break;
-		  if(player->active_inventory != &player->inventory)
-		    break;
+		  }
 		  uint32_t id = call->payload.entity_use.entity_id;
 		  /* A2-E review F2: only a body in this actor's own live world. */
 		  struct entity* a2e_target = server_local_actor_entity_ref(s, player, id);
@@ -23852,7 +25956,11 @@ static void server_local_process_entity_use_for(struct server_local* s,
 		    {
 		      size_t held_slot = INVENTORY_SLOT_HOTBAR
 		          + inventory_get_hotbar(&player->inventory);
-		      struct item_data* held = &player->inventory.items[held_slot];
+		      /* N1STONE R1: a pinned held stack acts as a bare hand. */
+		      struct item_data pinned_bare_hand = {0};
+		      struct item_data* held
+		          = item_data_pinned(&player->inventory.items[held_slot])
+		          ? &pinned_bare_hand : &player->inventory.items[held_slot];
 		      struct item_data held_before = *held;
 		      if(held->id == ITEM_COAL && held->count > 0) {
 		        if(--held->count == 0)
@@ -23882,14 +25990,22 @@ static void server_local_process_entity_use_for(struct server_local* s,
 		    if(boat->data.boat.occupied
 		       && server_local_vehicle_rider(s, boat,
 		              boat->data.boat.rider_actor, boat->data.boat.occupant_id)
-		              != player)
+		              != player) {
+		      server_local_ride_refused_use(s, player, boat,
+		          RRF_OCCUPIED_BY_OTHER,
+		          call->payload.entity_use.desired_occupied);
 		      break;
+		    }
 		    // Same Packet7UseEntity gate as the monster branch below [740c583:
 		    // NetServerHandler.func_6006_a] -- the shared validator (GB-06)
 		    // carries both the reach and the canEntityBeSeen leg finding #10
 		    // added here first.
-		    if(!server_local_entity_interaction_allowed(s, player, boat))
+		    if(!server_local_entity_interaction_allowed(s, player, boat)) {
+		      server_local_ride_refused_use(s, player, boat,
+		          server_local_rr_gate(s, player, boat),
+		          call->payload.entity_use.desired_occupied);
 		      break;
+		    }
 		    // Adversarial-review finding #6: this used to be an
 		    // unconditional toggle (!occupied) sent over a droppable,
 		    // unacknowledged local RPC -- exactly the pattern commit
@@ -23910,9 +26026,18 @@ static void server_local_process_entity_use_for(struct server_local* s,
 		    if(call->payload.entity_use.desired_occupied
 		       && !boat->data.boat.occupied)
 		      server_local_release_actor_mounts(s, player, boat);
+		    /* DISMOUNT-POS: a real toggle-off (this player was the
+		     * recorded rider, checked above) relocates it, Beta's
+		     * mountEntity on the ridden boat [Entity.java:1047-1052]. An
+		     * idempotent re-assertion of "not riding" moves nothing. */
+		    const bool boat_toggle_off
+		        = !call->payload.entity_use.desired_occupied
+		        && boat->data.boat.occupied;
 		    server_local_set_boat_occupancy_for(
 			    s, boat, player,
 			    call->payload.entity_use.desired_occupied);
+		    if(boat_toggle_off)
+		      server_local_dismount_place(s, player, boat);
 		    break;
 		  }
 		  if((*ptr)->type != ENTITY_MONSTER)
@@ -23921,17 +26046,38 @@ static void server_local_process_entity_use_for(struct server_local* s,
 		  // Same liveness guards as SRPC_ENTITY_ATTACK: a death-flop corpse and a
 		  // cap-retained pending blast are not interactable targets.
 		  if(m->data.monster.death_time > 0 || m->health <= 0
-		     || m->data.monster.explosion_pending)
+		     || m->data.monster.explosion_pending) {
+		    server_local_ride_refused_use(s, player, m, RRF_TARGET_DYING,
+		        call->payload.entity_use.desired_occupied);
 		    break;
+		  }
 		  // The shared func_6006_a authority gate (GB-06): reach AND
 		  // canEntityBeSeen, for USE exactly as for ATTACK -- Beta applies one
 		  // conjunction to both Packet7UseEntity legs.
 		  // [740c583: NetServerHandler.java:477-488]
-		  if(!server_local_entity_interaction_allowed(s, player, m))
+		  if(!server_local_entity_interaction_allowed(s, player, m)) {
+		      server_local_ride_refused_use(s, player, m,
+		          server_local_rr_gate(s, player, m), true);
 		      break;
+		  }
+		  if(m->data.monster.id == MONSTER_PIG && m->data.monster.saddled
+		     && m->data.monster.pig_ridden
+		     && !(actor_ident_equal(m->data.monster.pig_rider_actor,
+		              server_local_actor_ident(s, player))
+		          && m->data.monster.pig_rider_id
+		                 == server_local_actor_wire_id(s, player)))
+		      server_local_ride_refused_use(s, player, m,
+		          RRF_OCCUPIED_BY_OTHER, true);
 		  size_t held_slot = INVENTORY_SLOT_HOTBAR
 		      + inventory_get_hotbar(&player->inventory);
-		  struct item_data* held = &player->inventory.items[held_slot];
+		  /* N1STONE R1: a pinned held stack acts as a bare hand: it is never
+		   * spent (coal, dye, bone, saddle), worn (shears) or swapped
+		   * (bucket -> milk), so no item is made from nothing and the pin's
+		   * slot never changes. */
+		  struct item_data pinned_bare_hand = {0};
+		  struct item_data* held
+		      = item_data_pinned(&player->inventory.items[held_slot])
+		      ? &pinned_bare_hand : &player->inventory.items[held_slot];
 		  struct item_data held_before = *held;
 		  bool interact_handled = false;
 
@@ -23969,6 +26115,9 @@ static void server_local_process_entity_use_for(struct server_local* s,
 		    // only while pig_ridden is true (entity.h).
 		    if(m->data.monster.pig_ridden) {
 		      server_local_pig_clear_rider(m);
+		      /* DISMOUNT-POS: EntityPig.interact -> mountEntity toggle-off
+		       * relocates the rider onto the pig's box top. */
+		      server_local_dismount_place(s, player, m);
 		    } else {
 		      // Adversarial review finding 2: Entity.mountEntity's single-rider
 		      // invariant [740c583] -- switching mounts auto-releases whatever
@@ -24072,6 +26221,29 @@ static void server_local_process_entity_use_for(struct server_local* s,
 		vsp_srv_use_post(s, player, &vsp_pre, VSP_RPC_ENTITY_USE);
 }
 
+void server_local_portal_quit_trace(struct server_local* s, const char* marker,
+	uint32_t input_ready_epoch) {
+	if(!hw_telemetry_portal_quit_active()) return;
+	struct hw_portal_quit_barrier b = {
+		.request_id = s->transfer[ACTOR_SLOT_HOST].id,
+		.input_ready_epoch = input_ready_epoch,
+		.input_ack_pending = s->input_ack_pending,
+		.world_switch_phase = s->world_switch_phase,
+		.death_world_evict = s->death_world_evict,
+		.has_pos = s->player.has_pos,
+		.finished_loading = s->player.finished_loading,
+		.actor_inert = server_transfer_actor_inert(s, &s->player),
+		.transfer_open = s->transfer[ACTOR_SLOT_HOST].open,
+		.a2w_host_presentation = s->a2w_host_presentation,
+	};
+	/* For an UNLOAD neither transfer-control reply exception can apply. */
+	b.unload_rejected = b.world_switch_phase != SERVER_WORLD_SWITCH_IDLE
+		|| b.death_world_evict || (b.has_pos && !b.finished_loading)
+		|| b.input_ack_pending != 0 || b.actor_inert || b.transfer_open;
+	(void)hw_telemetry_emit_portal_quit_barrier(marker,
+		s->worlds[0].current_tick, &b);
+}
+
 static void server_local_process(struct server_rpc* call, void* user) {
 	assert(call && user);
 
@@ -24086,7 +26258,8 @@ static void server_local_process(struct server_rpc* call, void* user) {
 			 * (telemetry only; the host's world is slot 0 until A2). */
 			s->worlds[0].current_tick,
 			s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE
-				? "not_begun" : "begun");
+				&& !s->transfer[ACTOR_SLOT_HOST].open
+				&& !s->a2w_host_presentation ? "not_begun" : "begun");
 	/* The LIVE experimental-split switch (Astra option A). Answered BEFORE the
 	 * world-switch / loading / sleeping / death barriers below, exactly like
 	 * SRPC_STREAM_RECOVER and SRPC_RECIPE_CRAFT: this is an owner LIFECYCLE
@@ -24162,8 +26335,12 @@ static void server_local_process(struct server_rpc* call, void* user) {
 				return;
 			if(call->payload.input_ready.retry) {
 				if(!server_local_retry_handoff(s)) return;
-				s->input_ack_pending = 0;
 				s->load_failure_terminal = false;
+				if(!s->world_entry_pending
+				   && s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE
+				   && server_local_stop_for_terminal_load_failure(s, true, true))
+					return; /* retain the matching Retry token on renewed refusal */
+				s->input_ack_pending = 0;
 				if(s->stream_recovery_epoch != 0) {
 					server_local_restart_host_stream(s);
 					return;
@@ -24183,6 +26360,8 @@ static void server_local_process(struct server_rpc* call, void* user) {
 					clin_rpc_send(&(struct client_rpc) {.type = CRPC_STREAM_RESET});
 				return;
 			}
+			server_local_portal_quit_trace(s, "input_ready_accept",
+				call->payload.input_ready.epoch);
 			bool vsp_host_presentation = s->a2w_host_presentation;
 			if(s->player.has_pos && s->player.finished_loading
 			   && (s_achievement_server != s || !s_achievement_host_epoch)) {
@@ -24206,6 +26385,8 @@ static void server_local_process(struct server_rpc* call, void* user) {
 			s->stream_recovery_epoch = 0;
 			if(s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE)
 				server_local_world_switch_complete(s);
+			server_local_portal_quit_trace(s, "input_ready_release",
+				call->payload.input_ready.epoch);
 			if(s->furnace_demo_open_pending) {
 				s->furnace_demo_open_pending = false;
 				if(!server_local_open_inventory(
@@ -24297,7 +26478,12 @@ static void server_local_process(struct server_rpc* call, void* user) {
 	if(s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE
 	   || s->death_world_evict
 	   || (s->player.has_pos && !s->player.finished_loading)
-	   || rejected_handoff_action) {
+	   || rejected_handoff_action
+	   /* An accepted A2 request already owns both worlds, even before HOLD.
+	    * Beta b4968f5 EntityPlayerSP.onLivingUpdate/usePortal is synchronous;
+	    * our asynchronous equivalent must settle before a user unload.
+	    * This is an unload-only lifetime barrier, not a gameplay freeze. */
+	   || (call->type == SRPC_UNLOAD_WORLD && s->transfer[ACTOR_SLOT_HOST].open)) {
 		if(call->type == SRPC_UNLOAD_WORLD) {
 			(void)hw_telemetry_emit_portal_quit_server(
 				"unload_dropped_at_barrier", s->worlds[0].current_tick,
@@ -24317,27 +26503,50 @@ static void server_local_process(struct server_rpc* call, void* user) {
 		if(call->type == SRPC_LOAD_WORLD) {
 			string_clear(call->payload.load_world.name);
 		}
+		if(call->type == SRPC_MINECART_RIDE_INTENT
+		   || call->type == SRPC_ENTITY_USE)
+			server_local_rr_barrier(s, &s->player, false, call,
+				s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE
+					? RRF_WORLD_SWITCH
+				: rejected_handoff_action ? RRF_INPUT_HANDOFF
+				: s->player.has_pos && !s->player.finished_loading
+					? RRF_BODY_NOT_READY
+				: RRF_SERVER_BARRIER,
+				s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE
+					&& !s->death_world_evict);
 		return;
 	}
 	/* Beta EntityPlayer.isMovementBlocked returns true while sleeping, and the
 	 * sleep GUI prevents world/inventory actions. Enforce that on the authority
 	 * too so queued or forged RPCs cannot move or act during the bed sequence.
 	 * Lifecycle calls and WINDOW_CLOSE remain allowed. */
-	if(s->player.sleeping && server_rpc_blocked_while_sleeping(call->type))
+	if(s->player.sleeping && server_rpc_blocked_while_sleeping(call->type)) {
+		server_local_rr_barrier(s, &s->player, false, call,
+			RRF_ACTOR_SLEEPING, true);
 		return;
+	}
 	/* Deviation-#18 dwell: the dead body's crosshair actions drain inert (see
 	 * server_rpc_blocked_while_dead's Beta runTick citation). Corpse physics
 	 * (PLAYER_POS/STATE), window ops, RESPAWN and the lifecycle calls all
 	 * still flow. */
-	if(s->player.health <= 0 && server_rpc_blocked_while_dead(call->type))
+	if(s->player.health <= 0 && server_rpc_blocked_while_dead(call->type)) {
+		server_local_rr_barrier(s, &s->player, false, call, RRF_ACTOR_DEAD,
+			true);
 		return;
+	}
 	/* residency-1005/2: a body held by its residency recovery barrier takes
 	 * no crosshair action on terrain it cannot read (the dead set). */
-	if(s->player.rz.recovering && server_rpc_blocked_while_dead(call->type))
+	if(s->player.rz.recovering && server_rpc_blocked_while_dead(call->type)) {
+		server_local_rr_barrier(s, &s->player, false, call,
+			RRF_ACTOR_RECOVERING, true);
 		return;
+	}
 	if(server_local_host_respawn_active(s)
-	   && server_rpc_blocked_while_host_respawning(call->type))
+	   && server_rpc_blocked_while_host_respawning(call->type)) {
+		server_local_rr_barrier(s, &s->player, false, call,
+			RRF_ACTOR_RESPAWNING, true);
 		return;
+	}
 
 process_recovery_window_close:
 	if(vsp_armed() && call->type == SRPC_MINECART_RIDE_INTENT)
@@ -24414,8 +26623,17 @@ process_recovery_window_close:
 			if(req_epoch == 0 || req_seq == 0
 			   || req_epoch != s->input_epoch_counter
 			   || !s->player.has_pos || !s->player.finished_loading
-			   || s->input_ack_pending != 0)
+			   || s->input_ack_pending != 0) {
+				server_local_ride_refused(s, &s->player, false,
+					req_epoch == 0 || req_seq == 0
+						|| req_epoch != s->input_epoch_counter
+						|| s->input_ack_pending != 0
+						? RRF_STALE_EPOCH
+						: RRF_BODY_NOT_READY,
+					NULL, target_id, RRV_RIDE_INTENT, desired, req_epoch,
+					req_seq);
 				break;
+			}
 
 			/* Sleeping gate: a valid current-epoch request while sleeping
 			 * must NOT be silently dropped. Publish unchanged
@@ -24432,6 +26650,13 @@ process_recovery_window_close:
 			   || s->player.rz.recovering) {
 				struct entity* cart_s
 					= server_local_actor_entity_ref(s, &s->player, target_id);
+				server_local_ride_refused(s, &s->player, false,
+					s->player.sleeping ? RRF_ACTOR_SLEEPING
+					: s->player.health <= 0 ? RRF_ACTOR_DEAD
+					: server_local_host_respawn_active(s) ? RRF_ACTOR_RESPAWNING
+					: RRF_ACTOR_RECOVERING,
+					cart_s && cart_s->type == ENTITY_MINECART ? cart_s : NULL,
+					target_id, RRV_RIDE_INTENT, desired, req_epoch, req_seq);
 				if(cart_s && cart_s->type == ENTITY_MINECART) {
 					server_publish_minecart_occupancy_correlated(
 						cart_s, req_epoch, req_seq);
@@ -24458,6 +26683,9 @@ process_recovery_window_close:
 			/* Destroyed target: correlated empty result retires the
 			 * centralized intent even when the client entity is gone. */
 			if(!cart || cart->type != ENTITY_MINECART) {
+				server_local_ride_refused(s, &s->player, false,
+					RRF_TARGET_MISSING, NULL, target_id, RRV_RIDE_INTENT,
+					desired, req_epoch, req_seq);
 				/* R02 F4: stamped with the host's world (payloads ON). */
 				server_local_send_host_scoped(s, (struct client_rpc) {
 					.type = CRPC_MINECART_OCCUPANCY,
@@ -24482,6 +26710,9 @@ process_recovery_window_close:
 			 * path here (occupied stays false, matching the type's fixed
 			 * Open/Use rightClickText, never Ride/Dismount). */
 			if(cart->data.minecart.minecart_type != 0) {
+				server_local_ride_refused(s, &s->player, false,
+					RRF_NOT_RIDEABLE, cart, target_id, RRV_RIDE_INTENT,
+					desired, req_epoch, req_seq);
 				server_publish_minecart_occupancy_correlated(
 					cart, req_epoch, req_seq);
 				break;
@@ -24494,16 +26725,29 @@ process_recovery_window_close:
 				 * republish unchanged authority with the request's
 				 * correlation. */
 				if(s->player.active_inventory != &s->player.inventory) {
+					server_local_ride_refused(s, &s->player, false,
+						RRF_INVENTORY_OPEN, cart, target_id, RRV_RIDE_INTENT,
+						desired, req_epoch, req_seq);
 					server_publish_minecart_occupancy_correlated(
 						cart, req_epoch, req_seq);
 					break;
 				}
 				if(!server_local_entity_interaction_allowed(s, &s->player, cart)) {
+					server_local_ride_refused(s, &s->player, false,
+						server_local_rr_gate(s, &s->player, cart), cart,
+						target_id, RRV_RIDE_INTENT, desired, req_epoch,
+						req_seq);
 					server_publish_minecart_occupancy_correlated(
 						cart, req_epoch, req_seq);
 					break;
 				}
 				if(cart->data.minecart.occupied) {
+					server_local_ride_refused(s, &s->player, false,
+						actor_ident_is_host(cart->data.minecart.rider_actor)
+							? RRF_ALREADY_RIDING
+							: RRF_OCCUPIED_BY_OTHER,
+						cart, target_id, RRV_RIDE_INTENT, desired, req_epoch,
+						req_seq);
 					/* Idempotent if already us, reject if another occupant.
 					 * Either way: emit unchanged authority with correlation. */
 					server_publish_minecart_occupancy_correlated(
@@ -24532,8 +26776,16 @@ process_recovery_window_close:
 					  == SERVER_LOCAL_PLAYER_ENTITY_ID) {
 					server_set_minecart_occupancy_impl(
 						s, cart, false, req_epoch, req_seq);
+					/* DISMOUNT-POS: EntityMinecart.interact toggle-off. */
+					server_local_dismount_place(s, &s->player, cart);
 				} else {
 					/* Not our cart: return unchanged authority. */
+					server_local_ride_refused(s, &s->player, false,
+						cart->data.minecart.occupied
+							? RRF_DISMOUNT_OTHER_RIDER
+							: RRF_DISMOUNT_NOT_OCCUPIED,
+						cart, target_id, RRV_RIDE_INTENT, desired, req_epoch,
+						req_seq);
 					server_publish_minecart_occupancy_correlated(
 						cart, req_epoch, req_seq);
 				}
@@ -24871,8 +27123,16 @@ static void server_local_process_owned(struct server_rpc_source source,
 	 * land (C2inv row #5, "weaker"); LOADING was already closed by
 	 * finished_loading. */
 	if(s->guest_respawn_phase != GUEST_RESPAWN_IDLE
-	   && server_rpc_blocked_while_host_respawning(call->type))
+	   && server_rpc_blocked_while_host_respawning(call->type)) {
+		/* VEHICLE-CART-REFUSE r3 (Sol R66b): one row, same caps. */
+		if(call->type == SRPC_ENTITY_USE
+		   || call->type == SRPC_MINECART_RIDE_INTENT)
+			server_local_rr_barrier(s, s->guest_actor, true, call,
+				RRF_ACTOR_RESPAWNING,
+				s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE
+					&& !s->death_world_evict);
 		return;
+	}
 	if(call->type == SRPC_WINDOW_CLICK || call->type == SRPC_WINDOW_DROP
 	   || call->type == SRPC_WINDOW_CLOSE || call->type == SRPC_WINDOW_TRANSACTION
 	   || call->type == SRPC_WINDOW_SORT_ADMIT || call->type == SRPC_SIGN_SET)
@@ -24882,6 +27142,30 @@ static void server_local_process_owned(struct server_rpc_source source,
 	 * cannot move anything: the flag is false, so this is inert. */
 	else if(call->type == SRPC_PLAYER_POS)
 		server_local_guest_position(s, call);
+	/* MINECART-P2: the guest's ride intent and throttle. Each handler
+	 * re-validates the body and answers (intent) or consumes (control). */
+	else if(call->type == SRPC_MINECART_RIDE_INTENT) {
+		const bool vsp_on_g = vsp_armed() && s->guest_actor;
+		struct vsp_use_pre vsp_pre_g;
+		bool vsp_g = vsp_on_g && vsp_srv_use_pre(s, s->guest_actor,
+			call->payload.minecart_ride_intent.entity_id,
+			call->payload.minecart_ride_intent.request_seq, &vsp_pre_g);
+		server_local_guest_minecart_ride_intent(s, call);
+		if(vsp_g)
+			vsp_srv_use_post(s, s->guest_actor, &vsp_pre_g,
+				VSP_RPC_MINECART_RIDE_INTENT);
+	} else if(call->type == SRPC_MINECART_CONTROL) {
+		/* host_vehicle_smoke_8m: the guest tuple's authority result, the
+		 * same pre/post witness the intent takes. Dormant unless armed. */
+		struct vsp_use_pre vsp_pre_c;
+		bool vsp_c = vsp_armed() && s->guest_actor
+			&& vsp_srv_use_pre(s, s->guest_actor,
+				call->payload.minecart_control.entity_id, 0, &vsp_pre_c);
+		server_local_guest_minecart_control(s, call);
+		if(vsp_c)
+			vsp_srv_use_post(s, s->guest_actor, &vsp_pre_c,
+				VSP_RPC_MINECART_CONTROL);
+	}
 	/* S1-a1: the seven per-actor gameplay verbs. The generation / actor /
 	 * ticket gate above has already run; this adds the body admission and the
 	 * actor barriers the host path applies to the very same verbs. A request
@@ -24900,8 +27184,14 @@ static void server_local_process_owned(struct server_rpc_source source,
 			 * writes the acting body's on_ground/sneaking, and the host applies
 			 * exactly the same barriers to its own state RPC. */
 			|| call->type == SRPC_PLAYER_STATE) {
-		if(!server_local_guest_action_allowed(s, s->guest_actor, call->type))
+		if(!server_local_guest_action_allowed(s, s->guest_actor, call->type)) {
+			if(call->type == SRPC_ENTITY_USE)
+				server_local_rr_barrier(s, s->guest_actor, true, call,
+					server_local_rr_guest_reason(s, s->guest_actor),
+					s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE
+						&& !s->death_world_evict);
 			return;
+		}
 		switch(call->type) {
 			case SRPC_PLAYER_STATE:
 				server_local_process_player_state_for(s, s->guest_actor, call);
@@ -26981,6 +29271,11 @@ static bool spawner_fire(struct server_local* s, struct server_world* w,
 	};
 	int emitted = spawner_burst(&s->rand_src, sx, sy, sz, sky_subtract,
 								sl_spawner_get, w, &ops, &e);
+	if(emitted > 0) {
+		struct client_rpc rpc;
+		server_spawner_visual_rpc(w, sx, sy, sz, emitted, &rpc);
+		(void)server_local_try_send_w(w, rpc);
+	}
 	return emitted > 0 || e.crowd_exit;
 }
 
@@ -27171,6 +29466,212 @@ static void server_local_perf_stress_tick(struct server_local* s) {
 // render budget, so it is the headline number for the tick-side optimization phases.
 // Distinct from the client-side "tck" (particles+entities) on the cpu-ms line.
 static float s_tick_last_ms = 0;
+/* MAPFILL S2: the executing update's start (stamped in server_local_update
+ * itself, for the server thread and the test seam alike) and the ticks the
+ * pacer still owes BEYOND the executing one (g_srv_ticks_pend is pending + 1
+ * inside a tick). Both feed the held-map generation admission at the tail. */
+extern uint32_t g_srv_ticks_pend;
+static ptime_t s_update_t0;
+static uint32_t server_local_ticks_owed(void) {
+	uint32_t pend = __atomic_load_n(&g_srv_ticks_pend, __ATOMIC_RELAXED);
+	return pend ? pend - 1u : 0u;
+}
+static bool server_local_map_gen_blocked(const struct server_local* s, bool loading) {
+	return loading || s->paused || s->stream_lean
+		|| s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE
+		|| s->chunk_save_retry_delay != 0 || s->portal_job != NULL
+		|| s->save_migrate_stage != SAVE_MIGRATE_STAGE_IDLE
+		|| s->pending_near_unload_count != 0 || s->load_failure_terminal
+		|| server_local_light_stopped(s);
+}
+/* MAPFILL S2 config (main.c, debug.mapgen_*); the deadline is the update
+ * budget the map step must stay inside: 100 ms (maintainer gate 11-07:
+ * TPS >= 19 and no single map update step > 100 ms; replaces the 50 ms /
+ * +3 misses rule). */
+static int s_mapgen_deadline_ms = 100;
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+int server_local_test_view_radius_override; /* 0 = platform default */
+#endif
+/* HOLDMAP (debug.autopilot_hold_map / _hold_map_dim / _hold_map_slot): the
+ * Wii rig cannot make a player hold a map, so this debug-only setting puts a
+ * NEW empty map into the chosen hotbar slot of every present player once that
+ * player is loaded and in the chosen dimension, and keeps that slot selected.
+ * Beta behaviour for the item: ItemMap.onCreated -> a fresh map id, centred
+ * where the creating player stands (item_map_on_created). Off by default;
+ * the created map's data/id counter are written to the save only when it is
+ * on. Per world: the host and an admitted split guest, each once per
+ * dimension (a map created in the Overworld shows nothing in the Nether,
+ * ItemMap.func_28011_a's dimension test), so the Nether run holds its own. */
+static int s_hold_map_mode, s_hold_map_dim, s_hold_map_slot;
+static uint32_t s_hold_map_created, s_hold_map_kept;
+void server_local_hold_map_set_config(int mode, int dimension, int slot) {
+	s_hold_map_mode = mode;
+	s_hold_map_dim = dimension;
+	s_hold_map_slot = slot < 0 ? 0 : slot >= INVENTORY_SIZE_HOTBAR ? INVENTORY_SIZE_HOTBAR - 1 : slot;
+}
+void server_local_hold_map_stats(uint32_t* created, uint32_t* kept) {
+	if(created) *created = s_hold_map_created;
+	if(kept) *kept = s_hold_map_kept;
+}
+static void server_local_hold_map_apply(struct server_local* s, struct server_world* w,
+										struct server_player* actor) {
+	if(!s_hold_map_mode || !actor || !actor->finished_loading || actor->health <= 0
+	   || actor->inventory.capacity == 0 || (int)w->dimension != s_hold_map_dim)
+		return;
+	const size_t slot = INVENTORY_SLOT_HOTBAR + (size_t)s_hold_map_slot;
+	struct item_data held;
+	bool have = inventory_get_slot(&actor->inventory, slot, &held) && held.id == ITEM_MAP;
+	if(!have) {
+		/* a fresh empty map, exactly as crafting one creates it */
+		struct item_data stack = {.id = ITEM_MAP, .count = 1, .durability = 0};
+		struct item* def = item_get(&stack);
+		if(!def || !def->onCreated || !def->onCreated(s, actor, &stack))
+			return; /* the id allocation is durable; refused = retry next tick */
+		inventory_set_slot(&actor->inventory, slot, stack);
+		s_hold_map_created++;
+	}
+	if(inventory_get_hotbar(&actor->inventory) != (size_t)s_hold_map_slot) {
+		inventory_set_hotbar(&actor->inventory, s_hold_map_slot);
+		s_hold_map_kept++;
+	}
+}
+void server_local_map_gen_set_config(unsigned interval, unsigned pin_max,
+									 unsigned deadline_ms) {
+	if(deadline_ms) s_mapgen_deadline_ms = (int)deadline_ms;
+	map_fill_gen_configure(interval, pin_max, deadline_ms);
+}
+/* ONE held-map insertion (or owed population) per server update, near the
+ * END of the update body -- after walking's loads, the far ring, the
+ * evictors and the saves; the invalidated-window close, entity-section
+ * collection, the network phase and the motion flush still follow it,
+ * unbudgeted -- for the first live world whose queue admits one
+ * (Overworld first, like the world tick order). The admission sees the
+ * update's elapsed time so far, so the map only ever takes what the frozen
+ * deadline still leaves; walking's generation always went first. Pool
+ * headroom = column-pool slots to the cap (growth included; a carve refusal
+ * since the last call counts as none); the transfer column budget
+ * (occupied vs cap) lets the map keep walking's reserve free. */
+/* WII2: the part of an update the map admission cannot see -- the span
+ * from the thread's t0 to s_update_t0 and the epilogue after the map step
+ * returns (window close, entity sections, network phase, motion flush,
+ * carve boundary, timing). Measured per update by the production loop and
+ * the test driver, kept as the max over two 64-update windows, and charged
+ * to the admission as its reserve. */
+static ptime_t s_thread_t0, s_tail_end;
+static bool s_tail_end_set;
+static uint32_t s_outside_cur_us, s_outside_prev_us, s_outside_n;
+static void server_local_note_outside(ptime_t t0, ptime_t t1) {
+	uint64_t us = time_diff_us(t0, s_update_t0);
+	if(s_tail_end_set)
+		us += time_diff_us(s_tail_end, t1);
+	if(us > s_outside_cur_us)
+		s_outside_cur_us = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+	if(++s_outside_n >= 64u) {
+		s_outside_n = 0;
+		s_outside_prev_us = s_outside_cur_us;
+		s_outside_cur_us = 0;
+	}
+}
+static uint32_t server_local_map_gen_reserve_us(void) {
+	return s_outside_cur_us > s_outside_prev_us ? s_outside_cur_us : s_outside_prev_us;
+}
+uint32_t server_local_test_map_gen_reserve_us(void) { return server_local_map_gen_reserve_us(); }
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+static unsigned s_test_epilogue_delay_ms;
+void server_local_test_set_epilogue_delay_ms(unsigned ms) { s_test_epilogue_delay_ms = ms; }
+#endif
+static void server_local_map_gen_tail(struct server_local* s, bool loading, bool unthrottled) {
+	static uint32_t carve_fail_seen;
+	static bool attempted_prev;
+	/* the previous update carried a map step (succeeded or refused) and
+	 * still missed the deadline (WII2: the float update time, not its
+	 * truncated millisecond -- 100.9 ms is over a 100 ms deadline) */
+	if(attempted_prev && s_tick_last_ms > (float)s_mapgen_deadline_ms)
+		map_fill_gen_note_overbudget((uint32_t)(s_tick_last_ms * 1000.0f));
+	map_fill_mapob_emit();
+	map_fill_mapob_context(s->near_send_seq, s->world_time);
+	const ptime_t adm_now = time_get();
+	struct map_fill_gen_admission adm = {
+		.ticks_owed = server_local_ticks_owed(),
+		.elapsed_ms = time_diff_ms(s_update_t0, adm_now),
+		.elapsed_us = (uint32_t)time_diff_us(s_update_t0, adm_now),
+		.reserve_us = server_local_map_gen_reserve_us(),
+		.prev_update_ms = (int32_t)s_tick_last_ms,
+		.deadline_ms = s_mapgen_deadline_ms,
+		.pool_free = UINT32_MAX,
+		.blocked = server_local_map_gen_blocked(s, loading)
+			|| s->transfer_budget_phase == SERVER_TRANSFER_BUDGET_DRAINING,
+		.unthrottled = unthrottled,
+	};
+	struct mem2_pool_stat pool;
+	mem2_pool_column_stats(&pool);
+	if(pool.slots) {
+		adm.pool_free = pool.slots > pool.used ? pool.slots - pool.used : 0u;
+		if(pool.carve_fail != carve_fail_seen) {
+			carve_fail_seen = pool.carve_fail;
+			adm.pool_free = 0;
+		}
+	}
+	if(s->transfer_budget_phase == SERVER_TRANSFER_BUDGET_ENFORCED) {
+		uint32_t live = 0, shared = 0;
+		column_backing_get_stats(&live, &shared);
+		adm.budget_occupied = live + s->transfer_column_reservation_n;
+		adm.budget_cap = SERVER_TRANSFER_RESIDENT_COLUMN_CAP;
+	}
+	/* One attempt per update across the worlds (Sol r2 N2): a refused or
+	 * rolled-back attempt spent budget too, so the loop stops after ANY
+	 * attempt, and the elapsed time is re-read before each world (a pin
+	 * scan or an owed-FIFO pass of the previous world is inside it). */
+	bool attempted = false;
+	for(uint8_t i = 0; i < SERVER_LOCAL_WORLD_SLOTS && !attempted; i++) {
+		struct server_world* w = &s->worlds[i];
+		if(!w->generation || (i && !server_local_world_live(w)))
+			continue;
+		const ptime_t now = time_get();
+		adm.elapsed_ms = time_diff_ms(s_update_t0, now);
+		adm.elapsed_us = (uint32_t)time_diff_us(s_update_t0, now);
+		/* HELD-MAP: this thread's own tick boost (lock-free owner read, as
+		 * the MAPOB snapshot takes it); boost OFF / capped / not the owner
+		 * leaves all three 0 and the admission unchanged. */
+		struct g9_tick_boost_instant boost;
+		thread_g9_tick_boost_instant(&boost);
+		adm.boost_on = boost.enabled && boost.owner && boost.boosted;
+		adm.boost_elapsed_us = adm.boost_on ? boost.now_us - boost.start_us : 0u;
+		adm.boost_cap_us = adm.boost_on ? boost.cap_us : 0u;
+		(void)map_fill_gen_service(w, &adm, &attempted);
+	}
+	/* TAIL: the map step ends here; what follows in this update (the
+	 * stats publish below, the window close, entity sections, the network
+	 * phase, the motion flush, carve boundary, timing) is the epilogue
+	 * server_local_note_outside charges to the next admissions' reserve. */
+	s_tail_end = time_get();
+	s_tail_end_set = true;
+	attempted_prev = attempted;
+	/* chunk_cost "mapgen" words, once a second (the emitter is 1 Hz). */
+	static uint32_t publish_tick;
+	if(++publish_tick % 20u == 0 || attempted) {
+		struct map_fill_gen_stats g;
+		map_fill_gen_get_stats(&g);
+		const uint32_t words[HW_CC_MAPGEN_WORDS] = {g.units, g.saved, g.owed_done,
+			g.failed, g.pin_force_drops, g.overbudget, g.queue_peak, g.pins_peak,
+			g.unit_max_us, g.fill_ticks_last, g.idle[MFG_IDLE_SLACK],
+			g.idle[MFG_IDLE_OWED] + g.idle[MFG_IDLE_PREV], g.hol_waits,
+			g.order_holds, g.owed_hold_max, g.io_waits, g.io_wait_max_us,
+			g.unit_max_fresh_us, g.unit_max_saved_us, g.unit_max_owed_us,
+			/* WII2 words 21-26 */
+			g.ob_elapsed_us, g.ob_pred_us, g.ob_actual_us, g.ob_update_us,
+			server_local_map_gen_reserve_us(), s_hold_map_kept,
+			/* HELD-MAP words 27-29 */
+			g.idle[MFG_IDLE_CAP], g.cap_streak_max, g.cap_fallbacks};
+		hw_chunk_cost_note_mapgen(words, HW_CC_MAPGEN_WORDS);
+	}
+}
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+void server_local_test_map_gen_service(struct server_local* s, bool unthrottled) {
+	s_update_t0 = time_get();
+	server_local_map_gen_tail(s, false, unthrottled);
+}
+#endif
 static float s_tick_max_ms = 0;
 void server_local_tick_stats(float* last_ms, float* max_ms) {
 	if(last_ms)
@@ -27260,8 +29761,12 @@ static void server_local_tick_spawners_w(struct server_local* s,
 		if(server_world_light_halted(w))
 			break; /* G9 R3: a light stop ends the loop at once */
 		active++;
-		if(--sp->delay > 0)
+		if(--sp->delay > 0) {
+			struct client_rpc rpc;
+			server_spawner_visual_rpc(w, sp->x, sp->y, sp->z, 0, &rpc);
+			(void)server_local_try_send_w(w, rpc);
 			continue;
+		}
 		// ci-1101/43 item 2: re-roll the delay ONLY when Beta's updateDelay
 		// would (a member success or the >=6 crowd exit). An all-refused burst
 		// leaves `delay` spent (<= 0) so the spawner RETRIES on the next pass
@@ -27275,6 +29780,9 @@ static void server_local_tick_spawners_w(struct server_local* s,
 				+ rand_gen_int(&s->rand_src, SPAWNER_RAND_UNITS);
 		else
 			sp->delay = 0;
+		struct client_rpc rpc;
+		server_spawner_visual_rpc(w, sp->x, sp->y, sp->z, 0, &rpc);
+		(void)server_local_try_send_w(w, rpc);
 	}
 
 	s_spawner_active = active;
@@ -27965,6 +30473,8 @@ static bool server_local_tick_entities_w_body(struct server_local* s,
 						.type = CRPC_ENTITY_DESTROY,
 						.payload.entity_destroy.entity_id = key,
 					});
+					if(e->type == ENTITY_MINECART)
+						server_local_invalidate_cart_windows(s, key);
 					free(e);
 					dict_entity_erase(s->entities, key);
 				}
@@ -28161,6 +30671,17 @@ static void server_local_retry_pending_explosions(struct server_local* s) {
  * position and must never be applied to the fresh EntityPlayer at spawn. */
 static bool server_local_apply_actor_fire_entity_update(struct server_local* s,
 	struct server_player* player, bool body_in_water, bool in_lava) {
+	/* EntityPlayer.java:80 -> EntityLiving:107 -> Entity:168-198.
+	 * Both host/guest (including corpses) own this base-update edge; the
+	 * movement authority already applies the water flow impulse separately. */
+	if(body_in_water && !player->was_in_water) {
+		vec3 at = {(float)player->x, (float)(player->y - PLAYER_EYE_HEIGHT),
+			(float)player->z};
+		server_local_water_entry(s, server_local_world_of(s, player),
+			server_local_player_rand(s, player), at, 0.6F,
+			player->vel_x, player->vel_y, player->vel_z);
+	}
+	player->was_in_water = body_in_water;
 	if(player->health <= 0)
 		return true;
 	if(body_in_water) {
@@ -28320,10 +30841,10 @@ static struct server_local_fire_contact server_local_sense_fire_contact(
 static bool server_local_apply_actor_fire_hazards_split(struct server_local* s) {
 	struct server_player* guest = s->guest_actor;
 	struct server_local_fire_contact gc = server_local_sense_fire_contact(
-		s, guest, server_local_guest_hazards_live(s));
+		s, guest, s->guest_gameplay && guest && guest->has_pos
+			&& guest->finished_loading && !server_transfer_actor_inert(s, guest));
 	struct server_local_fire_contact hc = server_local_sense_fire_contact(
-		s, &s->player, s->player.health > 0
-			&& !server_transfer_actor_inert(s, &s->player));
+		s, &s->player, !server_transfer_actor_inert(s, &s->player));
 
 	if(gc.live)
 		gc.live = server_local_apply_actor_fire_entity_update(
@@ -28407,8 +30928,9 @@ static void server_local_apply_guest_cactus_and_air_hazards(
  * differs from the last one sent OR the key moved. The key holds every
  * server-side edge after which the client copy may no longer equal the last
  * published value:
- *   host  -- guest route generation (a new partner; N2: the client clears the
- *            host copy at admission), input_epoch_counter and whether its ACK
+ *   host  -- guest route generation while a guest is admitted, else 0
+ *            (FIRE-OVERLAY: solo publishes too; admission and release are
+ *            both key edges), input_epoch_counter and whether its ACK
  *            is still pending (login / world switch / dimension / death
  *            handoff: clin_reset_input_handoff WRITES players[0].on_fire and
  *            CRPC_WORLD_RESET replaces the body; the publisher does not run
@@ -28419,17 +30941,21 @@ static void server_local_apply_guest_cactus_and_air_hazards(
  *   guest -- guest route generation (a new body, installed with on_fire
  *            false), guest_respawn_epoch, guest_entity_id, the guest's
  *            dimension.
- * A body that is not publishable (not finished_loading, or no guest
- * admitted at all) invalidates its entry, so it resends as soon as it is
- * publishable again. Steady play therefore adds ZERO messages per tick to the
+ * A body that is not publishable (not finished_loading; for the guest also
+ * no guest admitted) invalidates its entry, so it resends as soon as it is
+ * publishable again. The client never clears the host copy on its own (r2:
+ * the old clear at OFFER bind hid a burning host for a whole join and, on a
+ * cancelled join, for the rest of the burn), so the host copy always equals
+ * the last value published here. Steady play therefore adds ZERO messages per tick to the
  * 16-token clin backpressure pool (Fable R4 N1: the per-tick form was +40/s
  * of BLOCKING sends from the server thread, the documented Finding-1 class).
  *
  * File-scope rather than a struct server_local field (brief-owned paths):
- * only the single local server thread calls the publisher, and every key
+ * only the single local server thread calls the publisher. A split key
  * carries the guest route generation, which is process-lifetime unique
- * (server_guest_generation never reuses a value), so an entry can never be
- * mistaken for one belonging to a later server instance or binding. */
+ * (server_guest_generation never reuses a value); the solo host key
+ * (generation 0) is not, so server_local_init invalidates both entries and
+ * no entry can be mistaken for one of a later server instance or binding. */
 struct split_fire_key {
 	uint64_t generation, a, b, c;
 };
@@ -28455,20 +30981,26 @@ static void split_fire_record(struct split_fire_sent* sent,
 
 /* lava-aabb-0924/B3+B4: publish each local body's authoritative burning state
  * (the handoff's own predicate, `fire > 0` == Beta Entity.isBurning) to its
- * client copy, which is the entity the OTHER split viewport draws -- ON
- * CHANGE, with forced resends on the edges listed above. Split-only: nothing
- * is emitted unless a guest body is admitted, so the single-player RPC stream
- * is unchanged. Separate local-only CRPC: CRPC_PLAYER_POS, SRPC_PLAYER_POS
- * and every remote-MP packet layout/send path are untouched. Read-only on
- * simulation state. */
+ * client copy -- ON CHANGE, with forced resends on the edges listed above.
+ * Separate local-only CRPC: CRPC_PLAYER_POS, SRPC_PLAYER_POS and every
+ * remote-MP packet layout/send path are untouched. Read-only on simulation
+ * state.
+ *
+ * FIRE-OVERLAY (B48 bug 2): the HOST entry is published in single player too.
+ * Beta writes the flag the first-person overlay reads every tick
+ * (Entity.onEntityUpdate:227 sets flag 0 from "fire counter > 0";
+ * ItemRenderer.java:281 draws it while the player is burning); the old
+ * split-only form left the solo copy with one writer (the input handoff), so a
+ * burn at a portal stuck on even in water and a normal burn showed no flames.
+ * Without an admitted guest the host key's generation is 0 (never a real route
+ * generation), so admission and release are both key edges that force a
+ * resend; the guest entry stays split-only. Still on change only: steady play
+ * adds zero messages. */
 static void server_local_publish_split_fire(struct server_local* s) {
-	if(!s->guest_gameplay || !s->guest_actor || !s->guest_generation) {
-		server_split_fire_sent[0].valid = server_split_fire_sent[1].valid
-			= false;
-		return;
-	}
+	const bool guest_live
+		= s->guest_gameplay && s->guest_actor && s->guest_generation;
 	const struct split_fire_key host_key = {
-		.generation = s->guest_generation,
+		.generation = guest_live ? s->guest_generation : 0,
 		.a = s->input_epoch_counter,
 		.b = s->input_ack_pending != 0,
 		.c = s->host_respawn_epoch,
@@ -28481,6 +31013,10 @@ static void server_local_publish_split_fire(struct server_local* s) {
 		clin_rpc_send(&(struct client_rpc) {.type = CRPC_LOCAL_PLAYER_FIRE,
 			.payload.local_player_fire = {.owner = 0, .on_fire = host_fire}});
 		split_fire_record(&server_split_fire_sent[0], &host_key, host_fire);
+	}
+	if(!guest_live) {
+		server_split_fire_sent[1].valid = false;
+		return;
 	}
 	const struct split_fire_key guest_key = {
 		.generation = s->guest_generation,
@@ -28577,6 +31113,10 @@ bool server_local_test_apply_actor_fire_hazards(struct server_local* s,
 	struct server_player* player, bool in_water, bool in_lava, bool in_fire) {
 	return server_local_apply_actor_fire_hazards(
 		s, player, in_water, in_lava, in_fire);
+}
+
+bool server_local_test_apply_actor_fire_hazards_split(struct server_local* s) {
+	return server_local_apply_actor_fire_hazards_split(s);
 }
 
 bool server_local_test_apply_player_hazards(
@@ -28717,6 +31257,7 @@ static void server_local_tick_item_updates_for(struct server_local* s,
 }
 static void server_local_tick_item_updates_w(struct server_local* s,
 	struct server_world* w) {
+	map_fill_tick(w);
 	/* Beta InventoryPlayer.decrementAnimations: host then admitted guest,
 	 * each once in its committed world, with an explicit inventory owner. */
 	struct server_player* actors[SERVER_LOCAL_MAX_PRESENT_ACTORS];
@@ -28725,6 +31266,7 @@ static void server_local_tick_item_updates_w(struct server_local* s,
 	for(size_t i = 0; i < count && !server_world_light_halted(w); i++) {
 		if(actors[i] == s->guest_actor && !s->guest_gameplay)
 			continue; // attached inventory/window only; no live Beta player body
+		server_local_hold_map_apply(s, w, actors[i]); /* HOLDMAP (debug, off by default) */
 		server_local_tick_item_updates_for(s, w, actors[i]);
 	}
 }
@@ -29100,7 +31642,7 @@ static bool near_send_budget_expired(ptime_t start, int sent) {
 static bool server_local_residency_sync(struct server_local* s) {
 	bool wanted = s->anchor_sep || s->split_enabled || s->guest_gameplay;
 	if(wanted && !s->residency) {
-		s->residency = mem2_tag(mem2_alloc(sizeof(*s->residency)), sizeof(*s->residency), CARVE_RESIDENCY);
+		s->residency = mem2_tag(mem2_alloc_tagged(sizeof(*s->residency), CARVE_RESIDENCY), sizeof(*s->residency), CARVE_RESIDENCY);
 		if(!s->residency)
 			return false;
 		memset(s->residency, 0, sizeof(*s->residency));
@@ -29674,6 +32216,17 @@ bool server_local_residency_pick(struct server_local* s, bool far,
  * Whichever hit runs first can own the fresh hurt window and sound. */
 static bool server_local_actor_inside_opaque_block(struct server_local* s,
 	const struct server_player* p) {
+	/* C25 BEDDOOR (players 11-10, PR-BED-SUFFOCATE): EntityPlayer overrides
+	 * the test -- isEntityInsideOpaqueBlock:590-592 [McBetaCpp srcorigjava]
+	 * returns false while sleeping, else the inherited test. A sleeper
+	 * never suffocates. Without this, the in-bed pose (eye at bedY + .9375,
+	 * pillow .4 toward the headboard, sleepInBedAt:616-643) put the samples
+	 * at bedY+1 and up to .17 past the head cell, so a wall behind the bed
+	 * or a block over it hurt (and, via the hit's wake, threw out) the
+	 * sleeper. Beta's 0.2x0.2 sleeping setSize needs no mirror here: with
+	 * the override no sample is taken while asleep. */
+	if(p->sleeping)
+		return false;
 	/* Beta Entity.isEntityInsideOpaqueBlock probes this.worldObj, not the
 	 * session's routed world. A2-W commits each actor to its own world. */
 	struct server_world* w = server_local_world_of(s, p);
@@ -29766,6 +32319,45 @@ bool server_local_light_stopped(const struct server_local* s) {
 		if(s->worlds[i].simulation_stopped || s->worlds[i].light_fault)
 			return true;
 	return false;
+}
+
+/* LIGHT-QUEUE-CARVE-STOP. A short light page floor NEVER stops the world and
+ * never saves: the world keeps simulating with what it holds. Right after w's
+ * prescribed drain (the queue empty, MinecraftServer.java:331
+ * `while(func_6156_d())` before updateEntities) the floor is checked without
+ * allocating; while it is short, EPISODE POINTS come every
+ * LIGHT_FLOOR_RETRY_TICKS boundaries (the first short boundary is one), and
+ * only there are w's held frontier pages given back and the floor
+ * re-acquired (one honest refusal per episode point, no per-tick allocation
+ * attempt or log line). A restore happens at the next episode point after
+ * memory returns (worst case 600 ticks = 30 s later). The only stop is the
+ * existing mid-tick refusal of a grow that is really needed (the parent's
+ * behaviour in that corner: nothing saved), now reached far less often. */
+#define LIGHT_FLOOR_RETRY_TICKS 600u /* 30 s between retries of a short floor */
+static unsigned s_light_floor_retry_every = LIGHT_FLOOR_RETRY_TICKS;
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+void server_local_test_light_floor_retry_every(unsigned ticks) {
+	s_light_floor_retry_every = ticks ? ticks : LIGHT_FLOOR_RETRY_TICKS;
+}
+unsigned server_local_test_light_floor_retry_period(void) {
+	return s_light_floor_retry_every;
+}
+#endif
+static void server_local_light_floor_boundary(struct server_local* s,
+	struct server_world* w, bool drained) {
+	(void)s;
+	if(!drained || server_world_light_halted(w))
+		return;
+	const bool episode_point = w->light_floor_short_ticks % s_light_floor_retry_every == 0;
+	if(server_world_light_boundary(w, episode_point)) {
+		w->light_floor_short_ticks = 0; /* whole (again): the episode re-arms */
+		return;
+	}
+	if(episode_point)
+		fprintf(stderr, "[light] world %u: light page floor short; simulation "
+			"continues, retried every %u ticks\n", (unsigned)w->world_index,
+			s_light_floor_retry_every);
+	w->light_floor_short_ticks++;
 }
 
 static bool server_local_light_stop_if_faulted(struct server_local* s) {
@@ -30059,6 +32651,7 @@ static void server_local_tick_secondary_worlds(struct server_local* s) {
 		const bool drained = server_world_light_drain(w);
 		if(thread_g9_handoff_enabled()) thread_g9_lease_checkpoint(); /* Cleanup returned locks. */
 		server_world_light_note_boundary(w); /* G9 R6: debt */
+		server_local_light_floor_boundary(s, w, drained);
 		if(!drained || server_local_light_stopped(s))
 			return; /* G9: stopped drain -- no consumer of w runs */
 		if(w->dimension != WORLD_DIM_NETHER)
@@ -30202,6 +32795,199 @@ static void server_local_autosave_redirty_te_chunks(struct server_local* s,
 	}
 }
 
+/* C83 AUTOSAVE-TRAVEL-DUP (save safety, no world rule). An A2-T travel's
+ * commit (and C84's destination step) is a journaled live-world checkpoint
+ * (server_local_checkpoint_guest_travel): the undo journal takes the card AS
+ * IT IS as its restore point. Any autosave write while that travel can still
+ * reach such a checkpoint makes the restore point incoherent:
+ *  - the interval's level.dat (both players' live inventories) before the
+ *    pickup's chunk is written: a cut inside the commit restores ground +
+ *    inventory = the stack twice (Sol R97 P1 #2);
+ *  - a running sweep's chunk write after the partner's pickup, level.dat
+ *    still without it: the same cut restores neither = LOSS (Sol R117 P1 b).
+ * So while such a travel is open (any open transaction not yet RESTORING:
+ * a rolled-back one never checkpoints again) the interval is DEFERRED (the
+ * timer keeps counting; it fires on the first tick no such travel is open)
+ * and a running sweep is PAUSED (it resumes on that tick).
+ * Bounded without bypassing that (Sol R117 P1 a): PREPARE is capped at 2400
+ * ticks and each client round trip at 600, but REQUESTED / SOURCE_DRAINING
+ * have no tick cap of their own. When the interval has been held
+ * SERVER_LOCAL_AUTOSAVE_TRAVEL_HOLD_MAX_TICKS past due, the open travel is
+ * ROLLED BACK through the transfer's own rollback path FIRST (logged; the
+ * actor stays in its source world, "Travel cancelled"), so no travel
+ * checkpoint can follow; only then does the autosave run. 6000 > the 4200
+ * ticks the capped states can take, so a healthy travel is never cut. */
+#define SERVER_LOCAL_AUTOSAVE_TRAVEL_HOLD_MAX_TICKS 6000u
+static bool server_local_autosave_travel_open(const struct server_local* s) {
+	for(size_t i = 0; i < 2; i++)
+		if(s->transfer[i].open
+		   && s->transfer[i].state != SERVER_TRANSFER_RESTORING)
+			return true;
+	return false;
+}
+/* ROLLBACK-RESTORE-STUCK: Tier B's read-side wait. The sweep is one chunk per
+ * tick over the resident set; while paused by another open travel it resumes
+ * once that travel closes (rolled back at the latest by the hold cap above). */
+bool server_local_autosave_sweep_armed(const struct server_local* s) {
+	return s && s->autosave_sweep;
+}
+/* Called with the interval due. true = keep holding (interval and sweep). */
+static bool server_local_autosave_travel_hold(struct server_local* s) {
+	if(!server_local_autosave_travel_open(s))
+		return false;
+	if(s->autosave_timer - s->autosave_ticks
+	   < SERVER_LOCAL_AUTOSAVE_TRAVEL_HOLD_MAX_TICKS)
+		return true;
+	unsigned aborted = server_transfer_abort_open(s);
+	fprintf(stderr,
+			"[autosave] travel_hold expired after %u ticks: %u open travel(s) "
+			"rolled back before the autosave\n",
+			(unsigned)SERVER_LOCAL_AUTOSAVE_TRAVEL_HOLD_MAX_TICKS, aborted);
+	return server_local_autosave_travel_open(s);
+}
+
+/* pickup_reload_3m (PICKUP-WII-ROW): the real-Wii row for PICKUP-CHUNK. Test
+ * profile code only (CW_TEST_PROFILES=0, the shipping .dol: not in the build;
+ * game/test_profiles.h makes arm() a no-op). Armed by main for that profile.
+ *   - A FRESH world (world time < 500; a reloaded one is past its first
+ *     autosave, >= 600) gets ONE stack of PICKUP_ROW_N x PICKUP_ROW_ID at the
+ *     standing player through the production block-drop spawn (scatter
+ *     velocity zeroed so it stays in the player's chunk): no block edit, no
+ *     inventory write.
+ *   - Test-only hold: the stack's Beta pickup delay is re-armed until the
+ *     player's chunk has been saved with the stack on the ground AND that
+ *     record is durably published (clean, no save pending, saved since the
+ *     spawn). The pickup itself is the production one.
+ *   - Every 32 ticks one "pickup_row": the raw counts; the collector
+ *     (tools/pickup_reload_evidence.py) decides everything, cuts the power
+ *     and grades the reload. Nothing here saves, dirties or checkpoints.
+ * Size first (the TEST .dol sits at its __bss_end ceiling): ONE out-of-line
+ * -Os function for both seams (each extra function costs ~100 B of unwind
+ * table), one static, the row as an array. */
+#if CW_TEST_PROFILES
+static struct {
+	uint32_t sp; /* spawn world time + 1; 0 = nothing spawned this session */
+	uint32_t ew; /* entity-only (no block change) sweep writes */
+	uint32_t pw; /* those of the player's chunk */
+	uint32_t us; /* slowest such write (cumulative max), microseconds */
+	uint32_t ticks;
+	bool armed;
+} s_pickup_row;
+
+void server_local_pickup_row_arm(bool on) {
+	s_pickup_row.armed = on;
+}
+
+/* w != NULL: the autosave sweep's chunk save (same call, same result),
+ * counted when it was an entity-only write of an armed run.
+ * w == NULL: the per-tick half (spawn once, hold, row); returns at once
+ * unless armed and the host is in the world. */
+DEATH_COLD static bool server_local_pickup_row(struct server_local* s,
+											   struct server_world* w,
+											   int64_t cid, bool entity_due) {
+	const int32_t px = s->player.chunk_coord_x, pz = s->player.chunk_coord_z;
+	if(w) {
+		const ptime_t t0 = time_get();
+		const bool ok = server_world_save_chunk(w, false, S_CHUNK_X(cid),
+												S_CHUNK_Z(cid));
+		if(ok && entity_due) { /* counted armed or not: only rows read it */
+			const uint32_t us = (uint32_t)time_diff_us(t0, time_get());
+			if(us > s_pickup_row.us)
+				s_pickup_row.us = us;
+			s_pickup_row.ew++;
+			if(S_CHUNK_X(cid) == px && S_CHUNK_Z(cid) == pz)
+				s_pickup_row.pw++;
+		}
+		return ok;
+	}
+	if(!s_pickup_row.armed || !s->player.finished_loading
+	   || !s->player.has_pos)
+		return false;
+	const struct server_chunk* pc
+		= dict_server_chunks_get(s->worlds[0].chunks, S_CHUNK_ID(px, pz));
+	if(!pc)
+		return false;
+	const uint32_t wt = (uint32_t)s->world_time;
+	const uint32_t lst = (uint32_t)server_chunk_last_save_time(pc);
+	/* 0 only when the chunk is clean AND its last write is published: bit 0
+	 * = modified (a block change, or a publication that failed and was
+	 * re-dirtied), bit 1 = save_pending (written, the on-disk index does not
+	 * name the record yet; server_world_reconcile_pending_saves clears it
+	 * once the region job is durable). */
+	const unsigned mod = pc->modified | pc->save_pending << 1;
+	if(!s_pickup_row.sp && wt < 500u) {
+		/* The production block-drop spawn, then straight down: the stack
+		 * must stay at the player, in the player's chunk (the scatter can
+		 * carry it over a chunk border). Not server_local_window_drop_spawn:
+		 * a second caller un-inlines it (+572 B in the TEST .dol). */
+		struct item_data it = {.id = PICKUP_ROW_ID, .count = PICKUP_ROW_N};
+		struct entity* e = server_local_spawn_item(
+			(vec3) {s->player.x, s->player.y, s->player.z}, &it, false, s);
+		if(e) {
+			e->vel[0] = e->vel[1] = e->vel[2] = 0.0f;
+			s_pickup_row.sp = wt + 1u;
+		}
+	}
+	uint32_t gnd = 0, inv = 0;
+	dict_entity_it_t eit;
+	dict_entity_it(eit, s->entities);
+	while(!dict_entity_end_p(eit)) {
+		struct entity* e = dict_entity_ref(eit)->value;
+		if(e && e->type == ENTITY_ITEM
+		   && e->data.item.item.id == PICKUP_ROW_ID) {
+			gnd += e->data.item.item.count;
+			/* the hold: until the record that holds this stack is
+			 * durably published (not merely serialised) */
+			if(mod || lst < s_pickup_row.sp)
+				e->data.item.pickup_delay = 100;
+		}
+		dict_entity_next(eit);
+	}
+	if(s_pickup_row.ticks++ & 31u)
+		return false;
+	for(int k = 0; k < INVENTORY_SIZE; k++)
+		if(s->player.inventory.items[k].id == PICKUP_ROW_ID)
+			inv += s->player.inventory.items[k].count;
+	/* v = wt, sp, inv, gnd, he, mod, lst, ew, pw, us (the contract's order) */
+	char line[256];
+	snprintf(line, sizeof line,
+			 "{\"event\":\"pickup_row\",\"v\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u],"
+			 "\"lvl\":\"%.96s\"}",
+			 (unsigned)wt, (unsigned)s_pickup_row.sp, (unsigned)inv,
+			 (unsigned)gnd, (unsigned)pc->has_entities, mod,
+			 (unsigned)lst, (unsigned)s_pickup_row.ew,
+			 (unsigned)s_pickup_row.pw, (unsigned)s_pickup_row.us,
+			 string_get_cstr(s->level_name));
+	(void)hw_telemetry_emit_observer(line);
+	return false;
+}
+#endif /* CW_TEST_PROFILES */
+
+/* PICKUP-CHUNK: Beta's Chunk.addEntity sets the sticky hasEntities
+ * (Chunk.java:353) for every chunk an entity enters; that entry mark lives in
+ * server_local_refresh_entity_membership (r2). This once-per-interval pass is
+ * the backstop for a position changed outside that seam (a teleport not yet
+ * refreshed): it marks every resident chunk holding a live entity of a
+ * persisted kind (the same predicate the save's gather uses). */
+static void server_local_autosave_mark_entity_chunks(struct server_local* s) {
+	dict_entity_it_t it;
+	dict_entity_it(it, s->entities);
+	while(!dict_entity_end_p(it)) {
+		const struct entity* e = dict_entity_ref(it)->value;
+		struct server_world* w = e && server_entity_archive_kind(e)
+			? server_local_entity_world(s, e) : NULL;
+		if(w) {
+			struct server_chunk* mc = dict_server_chunks_get(
+				w->chunks,
+				S_CHUNK_ID((w_coord_t)floorf(e->pos[0] / CHUNK_SIZE),
+						   (w_coord_t)floorf(e->pos[2] / CHUNK_SIZE)));
+			if(mc)
+				mc->has_entities = true;
+		}
+		dict_entity_next(it);
+	}
+}
+
 /* H3 (Fable A2T-SERVER-REVIEW): ONE autosave sweep step for world `w` -- the
  * body that used to be inlined for slot 0 in server_local_update, run once
  * per LIVE world per sweep tick with that world's own "saved this epoch" set
@@ -30228,15 +33014,30 @@ static bool server_local_autosave_sweep_world(struct server_local* s,
 	while(!dict_server_chunks_end_p(cit)) {
 		struct server_chunk* mc = &dict_server_chunks_ref(cit)->value;
 		int64_t cid = dict_server_chunks_ref(cit)->key;
+		/* PICKUP-CHUNK: Beta's saveChunks(false) also writes a chunk with
+		 * no block change when needsSaving(false) holds: hasEntities and
+		 * worldTime >= lastSaveTime + 600 (Chunk.java:540). Removing an
+		 * entity never dirties the chunk (Chunk.java:381-390), so without
+		 * this a picked-up ground stack stayed in the saved chunk while
+		 * the autosaved level.dat held it in the inventory. */
+		const bool entity_due = !mc->modified
+			&& server_chunk_entity_save_due(mc, s->world_time);
 		/* G9: a light-pinned column is not coherent; it is skipped (left
 		 * dirty, retried by a later pass) rather than counted as failing. */
-		if(mc->modified
+		if((mc->modified || entity_due)
 		   && !dict_autosave_saved_get(
 				  saved, cid)
 		   && !server_world_light_pinned(w, S_CHUNK_X(cid), S_CHUNK_Z(cid))) {
 			watchdog_phase_srv(WDS_SAVE);
-			server_world_save_chunk(w, false, S_CHUNK_X(cid),
-									S_CHUNK_Z(cid));
+#if CW_TEST_PROFILES
+			/* pickup_reload_3m: the same save through its out-of-line
+			 * counter of entity-only (no block change) writes. */
+			const bool saved_ok
+				= server_local_pickup_row(s, w, cid, entity_due);
+#else
+			const bool saved_ok = server_world_save_chunk(
+				w, false, S_CHUNK_X(cid), S_CHUNK_Z(cid));
+#endif
 			watchdog_phase_srv(WDS_SAVE_SELECT);
 			// WEDGE GUARD keyed off the LIVE save outcome, not the coord
 			// a tick later: save_chunk_obj clears modified on success
@@ -30248,7 +33049,9 @@ static bool server_local_autosave_sweep_world(struct server_local* s,
 			// tick runs between sweep ticks and can re-dirty a
 			// just-saved chunk (fluids/crops/fire) -- the 2026-06-12
 			// review of the first cut of this guard.
-			if(mc->modified) {
+			// PICKUP-CHUNK: an entity-only save starts clean, so its
+			// failure is the return value (the dirty bit says nothing).
+			if(mc->modified || (entity_due && !saved_ok)) {
 				static bool warned = false;
 				if(!warned) {
 					puts("autosave: chunk save failing, sweep disarmed "
@@ -30330,6 +33133,9 @@ static void vsp_sl_add(int x, int y, int z, uint8_t type, uint8_t meta) {
 		= (struct vsp_sl_cell) {x, y, z, type, meta};
 }
 
+#if VSP_CART_OPEN_END
+/* The v1.2/v1.3 layout, kept whole for the named open-end reproducer only
+ * (-DVSP_CART_OPEN_END=1); the smoke never builds it. */
 /* CONTRACT-v1 fixture, anchored at A=(floor(host.x),0,floor(host.z)) with Y
  * the top solid block. Compact on purpose: every PAIR of vehicles must stay
  * inside the client's 4.5-block entity ray from the other's seat (all six
@@ -30353,8 +33159,21 @@ static void vsp_sl_plan(int ax, int Y, int az) {
 	/* Pen: a 2x2 interior (x ax+2..ax+3, z az..az+1) so the unfrozen pig
 	 * actually wanders while ridden (the 1x2 pen held it to 0.11 m on the
 	 * PC run, below RIDE's 0.25 m). */
+	/* C52 r3 (lead, maintainer ruling 2026-11-12: P2 may ride the empty
+	 * saddled pig): Beta's pig dismount leaves P2 on the pig's spot INSIDE
+	 * the pen, so the north wall's west cell (ax+2, az-1) is an OPEN wooden
+	 * door instead of a fence: the open panel stands on the cell's west edge
+	 * (CaveWii/Beta door state 0, x 0..0.1875, metadata 7 lower / 15 upper),
+	 * leaving a 0.8125 m opening. P2's body (0.6 m wide) walks out; the pig
+	 * (EntityPig setSize 0.9) is physically too wide for it, so the door
+	 * keeps the pig in exactly as the fence did. Beta's dismount position is
+	 * unchanged. */
 	for(int x = ax + 1; x <= ax + 4; x++) {
-		vsp_sl_add(x, Y + 1, az - 1, BLOCK_FENCE, 0);
+		if(x == ax + 2) {
+			vsp_sl_add(x, Y + 1, az - 1, BLOCK_DOOR_WOOD, 7);
+			vsp_sl_add(x, Y + 2, az - 1, BLOCK_DOOR_WOOD, 15);
+		} else
+			vsp_sl_add(x, Y + 1, az - 1, BLOCK_FENCE, 0);
 		vsp_sl_add(x, Y + 1, az + 2, BLOCK_FENCE, 0);
 	}
 	for(int z = az; z <= az + 1; z++) {
@@ -30393,6 +33212,75 @@ static void vsp_sl_plan(int ax, int Y, int az) {
 	qsort(s_vsp_fx.cells, s_vsp_fx.n_cells, sizeof(s_vsp_fx.cells[0]),
 		  vsp_sl_cell_cmp);
 }
+#else
+/* CONTRACT-v1 fixture, RE-LAID for the product's real pick (VEHICLE robot
+ * r10, lead decision 2026-11-13). hw_run fixture only: reached behind
+ * vsp_armed() and the armed script's one-shot build command, no shipped
+ * gameplay path, no world rule and no worldgen changes.
+ *
+ * Why: every mounted switch (vs_phase_p1 steps 8/10/12, Beta mountEntity while
+ * riding) presses USE on the next vehicle from the seat of the current one,
+ * and since C56 the camera reaches an entity only 3.0 m to its 0.1-grown box
+ * (attack_assist.h ATTACK_ENTITY_REACH; b1.7.3 EntityRenderer.getMouseOver).
+ * The old layout was built for a 4.5 m ray: measured pig -> boat 3.24 m in the
+ * best pose and 4.10-4.77 m otherwise (FV7/FV9), and any line INTO the fenced
+ * pen from a boat/cart eye (5.5-5.62) had to pass the fence's ray cube, whose
+ * top is level with the pig's grown top. Now every seat is within 2.8 m of
+ * every other vehicle's grown box in its worst pose, with no fence cube on
+ * the line (tests/test_vehicle_guest_reach.c proves each hop through the real
+ * attack_pick).
+ *
+ * Anchored at A=(floor(host.x),0,floor(host.z)), Y the top solid block.
+ * Layout (x east, z south):
+ *   - a 2x2 still-water basin at Y over support Y-1, x A-2..A-1, z A-1..A,
+ *     with a fully solid rim (boat centre x [A-1.25, A-0.75], z [A-0.25,
+ *     A+0.25]);
+ *   - a north-south BLOCK_RAIL line at Y+1 on the basin's east rim column:
+ *     (A, A) and (A, A+1), stopped at -Z by stone (A, A-1) and at +Z by the
+ *     pen's own east fence (A, A+2): cart centre x A+0.5, z [A+0.49, A+1.51].
+ *     (A, A) is the host's own cell: a rail is not solid, the host stands on
+ *     it until its first mount; nothing solid is placed in the host's column;
+ *   - a 2x1 pen south of the basin, interior x A-2..A-1, z A+2 (pig centre
+ *     x [A-1.55, A-0.45], z A+2.5: it wanders 1.1 m along x and cannot leave
+ *     the reach of the basin or the track). Its north wall (z A+1, standing
+ *     on the basin's south rim) is one OPEN wooden door (A-2) and one fence
+ *     (A-1). The open door's panel is the 0.1875 m slab on the cell's west
+ *     edge (block_door.c state 0: metadata 7 lower / 15 upper), so the 0.9 m
+ *     pig cannot pass the 0.8125 m opening (as the r3 door) while a pick ray
+ *     and the server's canEntityBeSeen pass it; the fence's ray cube is one
+ *     block high, so a seat's line (eye 5.5 and up) passes over it onto the
+ *     pig's back right behind it. A second door in that wall would put its
+ *     2 m panel in the middle of the opening, in the way of the pig rider's
+ *     line to the cart. Fences close the west (A-3) and east (A) ends. The
+ *     south wall (z A+3, away from every hop line) is two more open doors:
+ *     P2's way out at either end of the pen (Beta leaves a dismounted P2 on
+ *     the pig's spot; the north door opens only onto the basin).
+ * The guest's cell is east of the host (A+1.6, A+0.5; vehicle_smoke_script.c).
+ * The geometry is still a gate, never an assumption: rig_ready reports what
+ * reads back and what the real interaction gate answers. */
+static void vsp_sl_plan(int ax, int Y, int az) {
+	s_vsp_fx.n_cells = 0;
+	for(int x = ax - 2; x <= ax - 1; x++)
+		for(int z = az - 1; z <= az; z++)
+			vsp_sl_add(x, Y, z, BLOCK_WATER_STILL, 0);
+	vsp_sl_add(ax - 2, Y + 1, az + 1, BLOCK_DOOR_WOOD, 7);
+	vsp_sl_add(ax - 2, Y + 2, az + 1, BLOCK_DOOR_WOOD, 15);
+	vsp_sl_add(ax - 1, Y + 1, az + 1, BLOCK_FENCE, 0);
+	vsp_sl_add(ax - 3, Y + 1, az + 2, BLOCK_FENCE, 0);
+	vsp_sl_add(ax, Y + 1, az + 2, BLOCK_FENCE, 0);
+	vsp_sl_add(ax - 3, Y + 1, az + 3, BLOCK_FENCE, 0);
+	for(int x = ax - 2; x <= ax - 1; x++) {
+		vsp_sl_add(x, Y + 1, az + 3, BLOCK_DOOR_WOOD, 7);
+		vsp_sl_add(x, Y + 2, az + 3, BLOCK_DOOR_WOOD, 15);
+	}
+	vsp_sl_add(ax, Y + 1, az + 3, BLOCK_FENCE, 0);
+	vsp_sl_add(ax, Y + 1, az - 1, BLOCK_STONE, 0);
+	vsp_sl_add(ax, Y + 1, az, BLOCK_RAIL, 0);
+	vsp_sl_add(ax, Y + 1, az + 1, BLOCK_RAIL, 0);
+	qsort(s_vsp_fx.cells, s_vsp_fx.n_cells, sizeof(s_vsp_fx.cells[0]),
+		  vsp_sl_cell_cmp);
+}
+#endif
 
 /* FNV-1a over the sorted fixture cells as they ACTUALLY read back: x/y/z
  * LE32, id LE16, metadata U8 (CONTRACT-v1 fixture_hash). */
@@ -30447,7 +33335,7 @@ static const struct vsp_sl_cell* vsp_sl_cell_at(int x, int y, int z) {
 
 static bool vsp_sl_envelope_ok(struct server_local* s, int ax, int Y, int az) {
 	for(int x = ax - 11; x <= ax + 13; x++)
-		for(int z = az - 13; z <= az + 12; z++)
+		for(int z = az - 14; z <= az + 13; z++)
 			for(int y = Y - 1; y <= Y + 4; y++) {
 				struct block_data b;
 				if(!server_world_get_block(&s->worlds[0], x, y, z, &b))
@@ -30534,9 +33422,14 @@ static void vsp_sl_build_fixture(struct server_local* s, uint32_t op) {
 	}
 	/* The basin is bounded: its whole one-cell rim at Y is solid, so the
 	 * boat cannot float out of it. */
+#if VSP_CART_OPEN_END
+	const int bz0 = az - 1, bz1 = az + 2;
+#else
+	const int bz0 = az - 2, bz1 = az + 1; /* r10: the basin is z az-1..az */
+#endif
 	for(int x = ax - 3; x <= ax; x++)
-		for(int z = az - 1; z <= az + 2; z++)
-			if((x == ax - 3 || x == ax || z == az - 1 || z == az + 2)
+		for(int z = bz0; z <= bz1; z++)
+			if((x == ax - 3 || x == ax || z == bz0 || z == bz1)
 			   && !vsp_sl_solid(s, x, Y, z))
 				water = false;
 	/* Deliberately OFF the cell grid: an entity whose position lies exactly
@@ -30547,16 +33440,24 @@ static void vsp_sl_build_fixture(struct server_local* s, uint32_t op) {
 		vsp_srv_fixture_failed("fixture_envelope_precondition");
 		return;
 	}
+#if VSP_CART_OPEN_END
 	struct entity* boat
 		= server_local_spawn_boat((vec3) {ax - 0.9F, (float)Y + 1.0F, az + 0.9F}, s);
 	struct entity* pig = server_local_spawn_monster(
 		(vec3) {ax + 3.0F, (float)Y + 1.0F, az + 1.0F}, MONSTER_PIG, s);
 	/* item_minecart_spawn_position: rail centre, railY + .5 + yOffset(.35). */
 	struct entity* cart = server_local_spawn_minecart(
-#if VSP_CART_OPEN_END
 		(vec3) {ax + 0.5F, (float)(Y + 1) + 0.85F, az + 2.5F}, s);
 #else
-		(vec3) {ax - 0.5F, (float)(Y + 1) + 0.85F, az + 2.5F}, s);
+	/* r10 layout: the basin centre (off the cell grid, as before), the pen's
+	 * middle, the track's south cell (1 m from the host's own cell). */
+	struct entity* boat
+		= server_local_spawn_boat((vec3) {ax - 0.9F, (float)Y + 1.0F, az - 0.1F}, s);
+	struct entity* pig = server_local_spawn_monster(
+		(vec3) {ax - 1.1F, (float)Y + 1.0F, az + 2.5F}, MONSTER_PIG, s);
+	/* item_minecart_spawn_position: rail centre, railY + .5 + yOffset(.35). */
+	struct entity* cart = server_local_spawn_minecart(
+		(vec3) {ax + 0.5F, (float)(Y + 1) + 0.85F, az + 1.5F}, s);
 #endif
 	if(!boat || !pig || !cart) {
 		vsp_srv_fixture_failed(!boat ? "fixture_boat_alloc"
@@ -30764,6 +33665,534 @@ static void server_local_vehicle_smoke_tick(struct server_local* s) {
 	}
 }
 
+/* split_nether_death_3m (NETHER-DEATH-PROFILE): the same disclosed one-shot
+ * lethal call as host_vehicle_smoke_8m's above, for a host ON FOOT in the
+ * requested dimension (the Nether first, then the Overworld spawn) instead of
+ * a mounted host in the vehicle rig's region. Armed ONLY by main.c for an
+ * armed split_nether_death_3m run; unarmed (every other profile and normal
+ * play) a request is refused at the door and the server never calls the
+ * tick below (one relaxed load per update, like vsp_armed). The lethal is the
+ * production health writer; nothing here touches drops, respawn, checkpoint,
+ * journal or the death world switch.
+ * CW_TEST_PROFILES=0 (game/test_profiles.h): not in this build; the header
+ * makes armed() a constant false and arm() a no-op. */
+#if CW_TEST_PROFILES
+static uint32_t s_snd_armed; /* 0 = off, 1 = kit pending, 2 = kit granted */
+static uint32_t s_snd_req_op;  /* 0 = no request */
+static int32_t s_snd_req_dim;
+static uint32_t s_snd_result;  /* enum snd_lethal_result of s_snd_result_op */
+static uint32_t s_snd_result_op;
+
+void server_local_nether_death_arm(bool on) {
+	__atomic_store_n(&s_snd_req_op, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_snd_result, (uint32_t)SND_LETHAL_NONE, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_snd_result_op, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_snd_armed, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+bool server_local_nether_death_armed(void) {
+	return __atomic_load_n(&s_snd_armed, __ATOMIC_ACQUIRE) != 0;
+}
+
+bool server_local_nether_death_request(uint32_t op, int dimension) {
+	if(!op || !server_local_nether_death_armed()
+	   || __atomic_load_n(&s_snd_req_op, __ATOMIC_ACQUIRE))
+		return false;
+	__atomic_store_n(&s_snd_req_dim, (int32_t)dimension, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_snd_req_op, op, __ATOMIC_RELEASE);
+	return true;
+}
+
+enum snd_lethal_result server_local_nether_death_result(uint32_t* op) {
+	uint32_t r = __atomic_load_n(&s_snd_result, __ATOMIC_ACQUIRE);
+	if(op)
+		*op = __atomic_load_n(&s_snd_result_op, __ATOMIC_RELAXED);
+	return (enum snd_lethal_result)r;
+}
+
+/* Keep this profile-only hook out of the large update body (Wii size gate). */
+static __attribute__((noinline, optimize("Os", "no-unroll-loops")))
+void server_local_nether_death_tick(struct server_local* s) {
+	/* One profile-only stack, after admission, through the ordinary guest
+	 * inventory + owner-stamped slot echo. snd_refill accepts netherrack in
+	 * either dimension; never replenish it during the death windows. */
+	if(__atomic_load_n(&s_snd_armed, __ATOMIC_RELAXED) == 1u
+	   && s->guest_gameplay && s->guest_actor) {
+		vsp_sl_seed(s->guest_actor, INVENTORY_SLOT_HOTBAR,
+			(struct item_data) {.id = BLOCK_NETHERRACK, .count = 64});
+		__atomic_store_n(&s_snd_armed, 2u, __ATOMIC_RELAXED);
+	}
+	uint32_t op = __atomic_exchange_n(&s_snd_req_op, 0u, __ATOMIC_ACQ_REL);
+	if(!op)
+		return;
+	const int32_t dim = __atomic_load_n(&s_snd_req_dim, __ATOMIC_RELAXED);
+	enum snd_lethal_result r;
+	if((int32_t)s->player.dimension != dim)
+		r = SND_LETHAL_REFUSED_DIM;
+	else if(!s->player.has_pos || !s->player.finished_loading
+			|| s->player.health <= 0)
+		r = SND_LETHAL_REFUSED_STATE;
+	else if(s->player.riding_minecart || s->player.riding_boat)
+		r = SND_LETHAL_REFUSED_MOUNTED;
+	else {
+		(void)server_local_set_player_health(s, 0);
+		r = SND_LETHAL_APPLIED;
+	}
+	__atomic_store_n(&s_snd_result_op, op, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_snd_result, (uint32_t)r, __ATOMIC_RELEASE);
+}
+#endif /* CW_TEST_PROFILES */
+#if CW_TEST_PROFILES
+/* split_guest_respawn_3m (GUEST-RESPAWN-PROFILE): the same disclosed
+ * one-shot lethal call for the GUEST body, on foot in the Overworld, through
+ * the production health writer every guest damage source uses
+ * (server_local_set_player_health_for); plus a read-only snapshot of the
+ * server's guest respawn state for the driver's rows. Armed ONLY by main.c
+ * for an armed split_guest_respawn_3m run; unarmed a request is refused at
+ * the door and the update never calls the tick (one relaxed load). Nothing
+ * here touches the death drop, respawn, LOADING, leave, join, checkpoint or
+ * journal code. CW_TEST_PROFILES=0: not in this build.
+ *
+ * SGR-FAR-PRESS2 (maintainer ruling 2026-11-27 "B"): a request whose op has
+ * SGR_OP_FAR arms a ONE-SHOT far respawn target instead of the lethal: the
+ * guest's next no-bed respawn plan starts SGR_FAR_DX blocks along +X
+ * (server_local_guest_death_far_take, called by
+ * server_local_prepare_guest_respawn under CW_TEST_PROFILES). Only static
+ * words here change: no spawn field, bed field or world spawn is written,
+ * and the target is cleared (USED) by the one plan that takes it. The far
+ * column must be fresh: not loaded and not in the region store. */
+static uint32_t s_sgr_armed;
+static uint32_t s_sgr_req_op;
+/* the last consumed request, ONE word: result << 24 | op (op is 24 bits),
+ * so the pair is always one request's (Astra r1: two words could be read
+ * as the old result with the new op) */
+static uint32_t s_sgr_result;
+/* actor, health, phase, ready, loading_ticks, col_sent */
+static int32_t s_sgr_snap[6];
+static uint32_t s_sgr_snap_cap, s_sgr_exits_dead, s_sgr_timeouts;
+static int32_t s_sgr_prev_phase; /* server thread only */
+static uint32_t s_sgr_prev_ticks;
+static int32_t s_sgr_far_state; /* SGR_FAR_STATE_*; server thread writes */
+static int32_t s_sgr_far_x, s_sgr_far_z;
+
+void server_local_guest_death_arm(bool on) {
+	__atomic_store_n(&s_sgr_far_state, SGR_FAR_STATE_NONE, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_far_x, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_far_z, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_req_op, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_result, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_exits_dead, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_timeouts, 0u, __ATOMIC_RELAXED);
+	for(unsigned k = 0; k < 6; k++)
+		__atomic_store_n(&s_sgr_snap[k], k == 5 ? -1 : 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_snap_cap, 0u, __ATOMIC_RELAXED);
+	s_sgr_prev_phase = 0;
+	s_sgr_prev_ticks = 0;
+	__atomic_store_n(&s_sgr_armed, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+bool server_local_guest_death_armed(void) {
+	return __atomic_load_n(&s_sgr_armed, __ATOMIC_ACQUIRE) != 0;
+}
+
+bool server_local_guest_death_request(uint32_t op) {
+	if(!op || op > SGR_OP_MAX || !server_local_guest_death_armed()
+	   || __atomic_load_n(&s_sgr_req_op, __ATOMIC_ACQUIRE))
+		return false;
+	__atomic_store_n(&s_sgr_req_op, op, __ATOMIC_RELEASE);
+	return true;
+}
+
+enum sgr_lethal_result server_local_guest_death_result(uint32_t* op) {
+	const uint32_t w = __atomic_load_n(&s_sgr_result, __ATOMIC_ACQUIRE);
+	if(op)
+		*op = w & SGR_OP_MAX;
+	return (enum sgr_lethal_result)(w >> 24);
+}
+
+void server_local_guest_death_publish(uint32_t op, enum sgr_lethal_result r) {
+	__atomic_store_n(&s_sgr_result, ((uint32_t)r << 24) | (op & SGR_OP_MAX),
+					 __ATOMIC_RELEASE);
+}
+
+void server_local_guest_death_snapshot(struct sgr_srv_snapshot* out) {
+	if(!out)
+		return;
+	out->actor = __atomic_load_n(&s_sgr_snap[0], __ATOMIC_RELAXED);
+	out->health = __atomic_load_n(&s_sgr_snap[1], __ATOMIC_RELAXED);
+	out->phase = __atomic_load_n(&s_sgr_snap[2], __ATOMIC_RELAXED);
+	out->ready = __atomic_load_n(&s_sgr_snap[3], __ATOMIC_RELAXED);
+	out->loading_ticks = __atomic_load_n(&s_sgr_snap[4], __ATOMIC_RELAXED);
+	out->col_sent = __atomic_load_n(&s_sgr_snap[5], __ATOMIC_RELAXED);
+	out->cap = __atomic_load_n(&s_sgr_snap_cap, __ATOMIC_RELAXED);
+	out->loading_exits_dead = __atomic_load_n(&s_sgr_exits_dead,
+											  __ATOMIC_RELAXED);
+	out->loading_timeouts = __atomic_load_n(&s_sgr_timeouts, __ATOMIC_RELAXED);
+	out->far_state = __atomic_load_n(&s_sgr_far_state, __ATOMIC_ACQUIRE);
+	out->far_x = __atomic_load_n(&s_sgr_far_x, __ATOMIC_RELAXED);
+	out->far_z = __atomic_load_n(&s_sgr_far_z, __ATOMIC_RELAXED);
+}
+
+/* SGR-FAR-PRESS2: the guest respawn plan's one-shot far start column (the
+ * server thread, from server_local_prepare_guest_respawn). */
+__attribute__((noinline, optimize("Os", "no-unroll-loops")))
+bool server_local_guest_death_far_take(double* plan_x, double* plan_z) {
+	if(!plan_x || !plan_z
+	   || __atomic_load_n(&s_sgr_far_state, __ATOMIC_RELAXED)
+			!= SGR_FAR_STATE_PENDING
+	   || !server_local_guest_death_armed())
+		return false;
+	*plan_x += (double)SGR_FAR_DX;
+	__atomic_store_n(&s_sgr_far_x, (int32_t)floor(*plan_x), __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_far_z, (int32_t)floor(*plan_z), __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_far_state, SGR_FAR_STATE_USED, __ATOMIC_RELEASE);
+	fprintf(stderr, "[guest_respawn] far respawn target USED: plan starts at "
+					"column (%d,%d) (one-shot, cleared)\n",
+			(int)floor(*plan_x), (int)floor(*plan_z));
+	return true;
+}
+
+/* SGR-FAR-PRESS2: answer an SGR_OP_FAR request (the server thread). */
+static __attribute__((noinline, optimize("Os", "no-unroll-loops")))
+enum sgr_lethal_result server_local_guest_death_far_arm(
+	struct server_local* s) {
+	const struct server_player* g = s->guest_actor;
+	if(!g || !s->guest_gameplay || !g->has_pos || !g->finished_loading
+	   || g->health <= 0 || s->guest_respawn_phase != GUEST_RESPAWN_IDLE
+	   || __atomic_load_n(&s_sgr_far_state, __ATOMIC_RELAXED)
+			== SGR_FAR_STATE_PENDING)
+		return SGR_FAR_REFUSED_STATE;
+	struct server_world* ow = server_local_respawn_overworld(s);
+	if(g->dimension != WORLD_DIM_OVERWORLD || !ow)
+		return SGR_FAR_REFUSED_DIM;
+	if(g->has_bed_spawn)
+		return SGR_FAR_REFUSED_BED;
+	/* the column server_local_prepare_guest_respawn's no-bed plan will
+	 * start at once far_take moved it: floor(spawn + 0.5 + SGR_FAR_DX) */
+	const w_coord_t fx = (w_coord_t)g->spawn_x + SGR_FAR_DX;
+	const w_coord_t fz = (w_coord_t)g->spawn_z;
+	if(server_world_is_chunk_loaded(ow, WCOORD_CHUNK_OFFSET(fx),
+									WCOORD_CHUNK_OFFSET(fz)))
+		return SGR_FAR_REFUSED_LOADED;
+	/* fresh means never generated: an evicted column, or one a re-used /
+	 * autoloaded world generated in an earlier session, is in the region
+	 * store although it is not resident (Astra r1).
+	 * Fail closed (Astra r2): server_world_disk_has_chunk also answers
+	 * false when the region cannot be admitted / opened, so the checked
+	 * lookup is used -- only a PROVEN absence (no region file, or a
+	 * readable region without this chunk) is fresh. */
+	struct region_archive* ra = NULL;
+	const enum server_world_region_result rr
+		= server_world_chunk_region_checked(ow, WCOORD_CHUNK_OFFSET(fx),
+											WCOORD_CHUNK_OFFSET(fz), &ra);
+	if(rr != SERVER_WORLD_REGION_ABSENT) {
+		bool on_disk = false;
+		if(rr != SERVER_WORLD_REGION_OK || !ra
+		   || !region_archive_contains(ra, WCOORD_CHUNK_OFFSET(fx),
+									   WCOORD_CHUNK_OFFSET(fz), &on_disk))
+			return SGR_FAR_REFUSED_UNKNOWN;
+		if(on_disk)
+			return SGR_FAR_REFUSED_ON_DISK;
+	}
+	__atomic_store_n(&s_sgr_far_x, (int32_t)fx, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_far_z, (int32_t)fz, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_far_state, SGR_FAR_STATE_PENDING,
+					 __ATOMIC_RELEASE);
+	return SGR_FAR_ARMED;
+}
+
+/* Keep this profile-only hook out of the large update body (Wii size gate). */
+static __attribute__((noinline, optimize("Os", "no-unroll-loops")))
+void server_local_guest_death_tick(struct server_local* s) {
+	struct server_player* g = s->guest_actor;
+	/* snapshot: read-only, the server thread's own state */
+	const int32_t phase = (int32_t)s->guest_respawn_phase;
+	const uint32_t ticks = s->guest_respawn_cap.loading_ticks;
+	int32_t col = -1;
+	struct server_world* target = server_local_guest_respawn_target(s);
+	if(target) {
+		const struct server_chunk* c = dict_server_chunks_get(target->chunks,
+			S_CHUNK_ID(WCOORD_CHUNK_OFFSET((w_coord_t)floor(s->guest_respawn_x)),
+					   WCOORD_CHUNK_OFFSET((w_coord_t)floor(s->guest_respawn_z))));
+		col = c ? (c->sent ? 1 : 0) : -1;
+	}
+	if(s_sgr_prev_phase == (int32_t)GUEST_RESPAWN_LOADING
+	   && phase != (int32_t)GUEST_RESPAWN_LOADING && (!g || g->health <= 0)) {
+		__atomic_add_fetch(&s_sgr_exits_dead, 1u, __ATOMIC_RELAXED);
+		/* guest_respawn_loading_timeout fires on ++loading_ticks > bound */
+		if(s_sgr_prev_ticks >= SERVER_TRANSFER_CLIENT_WAIT_TICKS)
+			__atomic_add_fetch(&s_sgr_timeouts, 1u, __ATOMIC_RELAXED);
+	}
+	s_sgr_prev_phase = phase;
+	s_sgr_prev_ticks = ticks;
+	const uint32_t cap = (s->guest_respawn_cap.pending ? SGR_CAP_PENDING : 0u)
+		| (s->guest_respawn_cap.reserved ? SGR_CAP_RESERVED : 0u)
+		| (s->guest_respawn_cap.landing_armed ? SGR_CAP_LANDING_ARMED : 0u)
+		| (s->guest_respawn_cap.landing_ready ? SGR_CAP_LANDING_READY : 0u)
+		| (s->guest_respawn_cap.committed ? SGR_CAP_COMMITTED : 0u)
+		| (s->guest_respawn_cap.cleanup_cancel ? SGR_CAP_CLEANUP_CANCEL : 0u)
+		| (s->guest_respawn_publish.pending ? SGR_CAP_PUBLISH_PENDING : 0u);
+	__atomic_store_n(&s_sgr_snap[0], g ? 1 : 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_snap[1], g ? (int32_t)g->health : 0,
+					 __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_snap[2], phase, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_snap[3], s->guest_respawn_ready ? 1 : 0,
+					 __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_snap[4], (int32_t)ticks, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_snap[5], col, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_sgr_snap_cap, cap, __ATOMIC_RELAXED);
+	/* the one-shot lethal */
+	uint32_t op = __atomic_exchange_n(&s_sgr_req_op, 0u, __ATOMIC_ACQ_REL);
+	if(!op)
+		return;
+	enum sgr_lethal_result r;
+	if(op & SGR_OP_FAR)
+		r = server_local_guest_death_far_arm(s);
+	else if(!g || !s->guest_gameplay || !g->has_pos || !g->finished_loading
+	   || g->health <= 0 || s->guest_respawn_phase != GUEST_RESPAWN_IDLE)
+		r = SGR_LETHAL_REFUSED_STATE;
+	else if(g->dimension != WORLD_DIM_OVERWORLD)
+		r = SGR_LETHAL_REFUSED_DIM;
+	else if(g->riding_minecart || g->riding_boat)
+		r = SGR_LETHAL_REFUSED_MOUNTED;
+	else if(server_local_set_player_health_for(s, g, 0, false,
+											   PLAYER_DAMAGE_UNKNOWN))
+		r = SGR_LETHAL_APPLIED;
+	else
+		r = SGR_LETHAL_REFUSED_STATE;
+	server_local_guest_death_publish(op, r);
+}
+#else /* the shipping build keeps the parent's line numbers (__LINE__) */
+#line 33432
+#endif /* CW_TEST_PROFILES */
+
+/* ROBOT-R12KIT (2026-11-22): the split_recovery robot's GUEST kit -- the
+ * approved r20 split-inventory picture's items (SPLIT_RECOVERY_R12_KIT), so
+ * the robot's c1 frame can show that picture on a console. debug.give fills
+ * only the HOST (server_local_give_test_kit above), and c1 is the guest pane.
+ * Armed ONLY by main.c for an armed split_recovery run with
+ * debug.sr_r12_kit=1; unarmed -- every other run and normal play -- the
+ * server update pays one relaxed load and nothing else.
+ * r2 (Astra): the window is opened by the robot's DRIVER only once the rig
+ * world it created is loaded, and closed again when the kit is seen and on
+ * every robot failure / reset -- never armed at boot. Independently, delivery
+ * is bound to the WORLD: an armed update whose loaded world is not the
+ * disposable rig world (directory SPLIT_RECOVERY_RIG_WORLD) cancels the
+ * pending kit on the spot, guest or no guest, so no real world can receive it.
+ * ONE-SHOT: the first stable update with an admitted guest consumes the arm.
+ * The kit goes in through the ordinary guest inventory and the owner-stamped
+ * per-slot echo (vsp_sl_seed, the nether-death kit's path), and only into a
+ * COMPLETELY EMPTY guest inventory: the robot's rejoin (P2) and its in-process
+ * reload (P4) restore the saved inventory and must never be re-kitted, and a
+ * guest that already holds anything is left exactly as it is. */
+static uint32_t s_sr_r12_kit; /* 0 = off, 1 = kit pending, 2 = consumed */
+
+/* The loaded world IS the robot's disposable rig world: the last component of
+ * its save path is exactly SPLIT_RECOVERY_RIG_WORLD. */
+static bool sr_r12_kit_rig_world(const struct server_local* s) {
+	const char* path = string_get_cstr(s->level_name);
+	size_t len = strlen(path);
+	while(len && (path[len - 1] == '/' || path[len - 1] == '\\'))
+		len--;
+	size_t start = len;
+	while(start && path[start - 1] != '/' && path[start - 1] != '\\')
+		start--;
+	return len - start == sizeof(SPLIT_RECOVERY_RIG_WORLD) - 1
+		&& !memcmp(path + start, SPLIT_RECOVERY_RIG_WORLD, len - start);
+}
+
+void server_local_sr_r12_kit_arm(bool on) {
+	__atomic_store_n(&s_sr_r12_kit, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+/* Keep this harness-only hook out of the large update body (Wii size gate). */
+static __attribute__((noinline, optimize("Os", "no-unroll-loops")))
+void server_local_sr_r12_kit_tick(struct server_local* s) {
+	if(!sr_r12_kit_rig_world(s)) {
+		/* Any other world: cancelled for good, before any guest is looked at. */
+		__atomic_store_n(&s_sr_r12_kit, 0u, __ATOMIC_RELAXED);
+		printf("[sr_r12_kit] not the rig world: pending kit cancelled\n");
+		return;
+	}
+	struct server_player* p = s->guest_actor;
+	if(!s->guest_gameplay || !p || !p->finished_loading)
+		return; /* still pending: no guest body to hand it to yet */
+	__atomic_store_n(&s_sr_r12_kit, 2u, __ATOMIC_RELAXED);
+	if(p->inventory.picked_item.count) {
+		printf("[sr_r12_kit] guest holds a picked stack: kit not given\n");
+		return;
+	}
+	for(size_t slot = 0; slot < INVENTORY_SIZE; slot++)
+		if(p->inventory.items[slot].count) {
+			printf("[sr_r12_kit] guest slot %u is not empty: kit not given\n",
+				   (unsigned)slot);
+			return;
+		}
+#define SR_R12_KIT_SEED(slot_, id_, count_) \
+	vsp_sl_seed(p, (slot_), (struct item_data) {.id = (id_), .count = (count_)});
+	SPLIT_RECOVERY_R12_KIT(SR_R12_KIT_SEED)
+#undef SR_R12_KIT_SEED
+	printf("[sr_r12_kit] guest kit given (r12 split-inventory picture)\n");
+}
+
+/* SR-KIT-PICKUP (2026-11-24, diagnostic only; merge/SR-KIT-PICKUP-DIAG.md):
+ * the split_recovery robot's pickup diagnostic needs the HOST's SERVER
+ * inventory, and the main thread may not read server_local unsynchronised
+ * (Astra ruling item 5). So while main.c has armed it (an armed
+ * split_recovery run only) the server thread itself summarises s->player's
+ * inventory once per update -- used slots, total count, the same FNV-1a slot
+ * hash the driver's baselines use, hotbar 0 as id << 8 | count -- and
+ * copies it into split_recovery_script.c's mutex-guarded snapshot box (r2,
+ * Astra r1: no hand-rolled seqlock). Read-only: no game state is touched.
+ * Unarmed: one relaxed load per update. */
+static uint32_t s_sr_host_inv_on;
+
+void server_local_sr_host_inv_arm(bool on) {
+	__atomic_store_n(&s_sr_host_inv_on, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+static __attribute__((noinline, optimize("Os", "no-unroll-loops")))
+void server_local_sr_host_inv_publish(const struct server_local* s) {
+	uint32_t used = 0, total = 0, hash = 2166136261u, hot0 = 0;
+	for(size_t slot = 0; slot < INVENTORY_SIZE; slot++) {
+		struct item_data item = s->player.inventory.items[slot];
+		if(!item.id || !item.count)
+			item = (struct item_data) {0};
+		else {
+			used++;
+			total += item.count;
+		}
+		uint8_t bytes[5] = {(uint8_t)(item.id & 0xFF), (uint8_t)(item.id >> 8),
+							item.count, (uint8_t)(item.durability & 0xFF),
+							(uint8_t)(item.durability >> 8)};
+		for(size_t k = 0; k < sizeof(bytes); k++) {
+			hash ^= bytes[k];
+			hash *= 16777619u;
+		}
+		if(slot == INVENTORY_SLOT_HOTBAR && item.count)
+			hot0 = (uint32_t)item.id << 8 | item.count;
+	}
+	const uint32_t w[SPLIT_RECOVERY_INV_WORDS] = {used, total, hash, hot0};
+	split_recovery_inv_box_publish(w);
+}
+
+#if CW_TEST_PROFILES
+/* SPLITMENU-PERF: split_menus_perf_5m's disclosed fixture (test-profile
+ * builds only; source/game/split_menus_perf_script.h). Armed by main.c for
+ * that hw_run profile only, with the robot's folder name (SMP_RIG_FOLDER),
+ * and bound to the WORLD: an armed update whose loaded world is not one the
+ * robot made (that folder, or the "-" suffixed copies the create dialog's
+ * dedupe gives it) cancels the arm for good, so no real world can receive
+ * it. Unarmed, the server update pays one relaxed load. (No #include is
+ * added for it: this file's line numbers are compiled into the shipping
+ * object.)
+ *   host, ~5 s after its load completed: the menus_dwell container row (a
+ *     furnace, a chest, a double chest and a dispenser, 3 blocks ahead of the
+ *     host: server_local_menu_dwell_container_demo), every chest slot, the
+ *     furnace's ore and fuel (the normal furnace tick then lights it) and the
+ *     dispenser's nine slots filled, and the host's bag filled;
+ *   guest, once admitted: its bag filled.
+ * A measured menu therefore draws its item icons, counts and a durability
+ * bar, not empty slots. Hotbar slot 0 stays empty: the robot's right-click
+ * on a container is an empty hand. Only EMPTY bag slots are written (a
+ * reloaded bag is left as it is). Nothing here changes a game rule. */
+static uint32_t s_smp_fixture; /* 0 = off, 1 = armed */
+static const char* s_smp_rig_folder; /* written before the arm, by main */
+
+void server_local_split_menus_perf_arm(const char* rig_folder) {
+	s_smp_rig_folder = rig_folder;
+	__atomic_store_n(&s_smp_fixture, rig_folder && rig_folder[0] ? 1u : 0u,
+					 __ATOMIC_RELEASE);
+}
+
+static struct item_data smp_fix_item(size_t k) {
+	static const uint16_t ids[] = {
+		BLOCK_COBBLESTONE, ITEM_DIAMOND, BLOCK_PLANKS, ITEM_COAL, BLOCK_SAND,
+		ITEM_ARROW, BLOCK_GLASS, ITEM_REDSTONE, BLOCK_DIRT, ITEM_IRON_PICKAXE};
+	uint16_t id = ids[k % (sizeof ids / sizeof *ids)];
+	bool tool = id == ITEM_IRON_PICKAXE;
+	return (struct item_data) {.id = id, .count = tool ? 1 : 64,
+		.durability = tool ? 37 : 0};
+}
+
+static void smp_fix_bag(struct server_player* p) {
+	for(size_t k = 0; k < INVENTORY_SIZE_MAIN; k++)
+		if(!p->inventory.items[INVENTORY_SLOT_MAIN + k].count)
+			vsp_sl_seed(p, INVENTORY_SLOT_MAIN + k, smp_fix_item(k));
+	for(size_t k = 1; k < INVENTORY_SIZE_HOTBAR; k++)
+		if(!p->inventory.items[INVENTORY_SLOT_HOTBAR + k].count)
+			vsp_sl_seed(p, INVENTORY_SLOT_HOTBAR + k, smp_fix_item(k + 3));
+}
+
+/* Keep this harness-only hook out of the large update body (Wii size gate). */
+static __attribute__((noinline, optimize("Os", "no-unroll-loops")))
+void server_local_split_menus_perf_tick(struct server_local* s) {
+	static uint8_t host_done, guest_done;
+	static uint16_t defer;
+	const char* path = string_get_cstr(s->level_name);
+	size_t len = strlen(path);
+	while(len && (path[len - 1] == '/' || path[len - 1] == '\\'))
+		len--;
+	size_t start = len;
+	while(start && path[start - 1] != '/' && path[start - 1] != '\\')
+		start--;
+	size_t rig = strlen(s_smp_rig_folder);
+	if(len - start < rig || memcmp(path + start, s_smp_rig_folder, rig)) {
+		__atomic_store_n(&s_smp_fixture, 0u, __ATOMIC_RELAXED);
+		printf("[split_menus_perf] not the rig world: fixture cancelled\n");
+		return;
+	}
+	struct server_player* h = &s->player;
+	if(!host_done) {
+		if(!h->finished_loading || !h->has_pos || ++defer < 100)
+			return;
+		host_done = 1;
+		server_local_menu_dwell_container_demo(s);
+		int px = (int)h->x, y = (int)h->y - 1,
+			z = (int)h->z + MENU_DWELL_DEMO_DZ;
+		struct server_world* w = &s->worlds[0];
+		struct te_store st = server_world_tile_store(w);
+		const int chest_dx[3] = {MENU_DWELL_DEMO_CHEST_DX,
+			MENU_DWELL_DEMO_LARGE_DX, MENU_DWELL_DEMO_LARGE_DX + 1};
+		int rows = 0;
+		for(int c = 0; c < 3; c++) {
+			bool existed = false;
+			int row = te_store_claim(&st, TE_KIND_CHEST, px + chest_dx[c], y,
+									 z, &existed);
+			if(row < 0)
+				continue;
+			rows++;
+			for(size_t k = 0; k < 27; k++)
+				s->chest_items[row][k] = smp_fix_item(k + (size_t)c);
+		}
+		(void)furnace_te_register_w(w, px + MENU_DWELL_DEMO_FURNACE_DX, y, z);
+		struct furnace_te* fu
+			= furnace_te_lookup_w(w, px + MENU_DWELL_DEMO_FURNACE_DX, y, z);
+		if(fu) {
+			fu->items[0] = (struct item_data) {.id = BLOCK_IRON_ORE, .count = 64};
+			fu->items[1] = (struct item_data) {.id = ITEM_COAL, .count = 64};
+		}
+		(void)dispenser_te_register_w(w, px + MENU_DWELL_DEMO_DISPENSER_DX, y, z);
+		struct dispenser_te* di
+			= dispenser_te_lookup_w(w, px + MENU_DWELL_DEMO_DISPENSER_DX, y, z);
+		if(di)
+			for(size_t k = 0; k < DISPENSER_TE_SLOTS; k++)
+				di->items[k] = smp_fix_item(k + 5);
+		smp_fix_bag(h);
+		printf("[split_menus_perf] fixture at y=%d z=%d around x=%d: chest "
+			   "rows %d, furnace %d, dispenser %d, host bag filled\n",
+			   y, z, px, rows, fu != NULL, di != NULL);
+		return;
+	}
+	struct server_player* g = s->guest_actor;
+	if(!guest_done && s->guest_gameplay && g && g->finished_loading) {
+		guest_done = 1;
+		smp_fix_bag(g);
+		printf("[split_menus_perf] guest bag filled\n");
+	}
+}
+#endif /* CW_TEST_PROFILES */
+
 static bool server_local_update_body(struct server_local* s);
 
 /* G8-BLAST-VELOCITY (ASTRA-V-REVIEW (a)): Beta MinecraftServer.java:328-341
@@ -30776,10 +34205,20 @@ static bool server_local_update_body(struct server_local* s);
  * runs only when the simulation phase ran and no body was replaced; the
  * flush is lifetime-guarded on its own. */
 static void server_local_update(struct server_local* s) {
+	/* MAPFILL S2 admission: this update's start, stamped HERE so every
+	 * caller of the production update (the server thread and
+	 * server_local_test_update_once alike) measures the same span. */
+	s_update_t0 = time_get();
+	/* TAIL: the tail stamp is per update. An update whose body returns
+	 * before the map step (pause-held, loading, portal step, ...) has no
+	 * epilogue sample and charges only its prologue, never the span since an
+	 * EARLIER update's step (inter-tick sleep, a fixture change). */
+	s_tail_end_set = false;
 	server_local_convert_service(s);
 	server_local_spawn_search_service(s);
 	uint64_t history = G9B_BEGIN(&s->worlds[0], "update", 0, 0);
 	const bool paused_hold = server_local_update_body(s);
+	server_local_entity_sections_collect(s);
 	G9B_NOTE(&s->worlds[0], "body-return", "end", s->load_failure_terminal ? "failed" : paused_hold ? "paused" : "ok", 0, 0, NULL);
 	/* V6 F2a: the network phase runs after EVERY return of the body --
 	 * world passes complete (or were skipped by a pause / loading /
@@ -30804,6 +34243,116 @@ static void server_local_update(struct server_local* s) {
 		server_local_flush_actor_velocity(s);
 	}
 	G9B_END(&s->worlds[0], "update", history, s->load_failure_terminal ? "failed" : "ok", 0, 0);
+	/* S4 N0 must see the threshold AFTER this update's RPC drain. Sampling
+	 * the live dwell mid-body lets quit destroy the world in that same drain. */
+	hw_telemetry_portal_quit_sample(s->player.time_in_portal,
+		s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE
+		|| s->transfer[ACTOR_SLOT_HOST].open || s->a2w_host_presentation);
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+	/* TAIL: a test-injected slow epilogue (after the map step, inside the
+	 * update): the reserve must measure it. */
+	if(s_test_epilogue_delay_ms)
+		thread_msleep(s_test_epilogue_delay_ms);
+#endif
+}
+
+/* RIGTOOLS: server-owned disposable fixture, inert without the NPJ mailbox. */
+static void npj_fixture_refuse(const char* reason) {
+	npj_dupe_failure = reason;
+	__atomic_store_n(&npj_dupe_status, 2, __ATOMIC_RELEASE);
+}
+
+static unsigned npj_paintings(struct server_local* s) {
+	unsigned n = 0;
+	dict_entity_it_t it;
+	dict_entity_it(it, s->entities);
+	while(!dict_entity_end_p(it)) {
+		struct entity* e = dict_entity_ref(it)->value;
+		if(e->type == ENTITY_PAINTING && server_local_entity_world(s, e) == &s->worlds[0]) n++;
+		dict_entity_next(it);
+	}
+	return n;
+}
+static unsigned npj_fixture_results(struct server_local* s, unsigned kind, int x, int y, int z) {
+	if(kind == NPJ_DUPE_PAINTING) return npj_paintings(s);
+	unsigned n = 0;
+	for(int i = -2; i <= 2; i += 4) {
+		int32_t* record = jukebox_te_lookup(s, x+i, y, z);
+		if(record && *record == ITEM_RECORD_13) n++;
+	}
+	return n;
+}
+static void npj_fixture_tick(struct server_local* s) {
+	unsigned kind = __atomic_load_n(&npj_dupe_request, __ATOMIC_ACQUIRE);
+	if(!kind || __atomic_load_n(&npj_dupe_status, __ATOMIC_RELAXED)) return;
+	static unsigned ticks;
+	static int x, y, z;
+	static bool first_ok;
+	struct server_player* p = &s->player;
+	if(!p->has_pos || !p->finished_loading) return;
+	if(s->creative_mode || p->active_inventory != &p->inventory
+		|| server_local_world_of(s, p) != &s->worlds[0]) {
+		npj_fixture_refuse("dupe_requires_survival_host_inventory_overworld"); return;
+	}
+	if(!ticks) {
+		x = (int)floor(p->x); y = (int)floor(p->y); z = (int)floor(p->z) + 2;
+		if(y < 2 || y + 3 >= WORLD_HEIGHT || (kind == NPJ_DUPE_PAINTING && npj_paintings(s))) {
+			npj_fixture_refuse("dupe_fixture_height_or_existing_paintings"); return;
+		}
+		/* Confirm residency BEFORE any write. Two isolated one-cell backing
+		 * walls admit only 16px art, four blocks apart; empty second jukebox. */
+		struct block_data b;
+		for(int dx = -3; dx <= 3; dx++) for(int dy = -1; dy <= 2; dy++)
+			for(int dz = -1; dz <= 1; dz++)
+				if(!server_world_get_block(&s->worlds[0], x+dx, y+dy, z+dz, &b)) return;
+		for(int dx = -3; dx <= 3; dx++) for(int dy = -1; dy <= 2; dy++)
+			for(int dz = -1; dz <= 1; dz++)
+				demo_set(s, x+dx, y+dy, z+dz, BLOCK_AIR, 0);
+		for(int i = -2; i <= 2; i += 4) {
+			demo_set(s, x+i, y, z, kind == NPJ_DUPE_RECORD ? BLOCK_JUKEBOX : BLOCK_STONE, 0);
+			if(kind == NPJ_DUPE_RECORD && jukebox_te_register(s, x+i, y, z) < 0) {
+				npj_fixture_refuse("dupe_fixture_jukebox_register"); return;
+			}
+			if(!server_world_get_block(&s->worlds[0], x+i, y, z, &b)
+				|| b.type != (kind == NPJ_DUPE_RECORD ? BLOCK_JUKEBOX : BLOCK_STONE)
+				|| b.metadata || (kind == NPJ_DUPE_RECORD && *jukebox_te_lookup(s,x+i,y,z))) {
+				npj_fixture_refuse("dupe_fixture_target_readback"); return;
+			}
+		}
+		/* Exactly ONE. Never replenish between the two real dispatches.
+		 * [Beta server ItemPainting.onItemUse:33, ItemRecord.onItemUse:21,
+		 * NetServerHandler.handlePlace:342-343: consume then clear at zero.] */
+		size_t slot = INVENTORY_SLOT_HOTBAR + inventory_get_hotbar(&p->inventory);
+		inventory_set_slot(&p->inventory, slot, (struct item_data) {
+			.id = kind == NPJ_DUPE_RECORD ? ITEM_RECORD_13 : ITEM_PAINTING, .count = 1});
+		server_local_actor_slot_reply(p, &(struct client_rpc) {.type = CRPC_INVENTORY_SLOT,
+			.payload.inventory_slot = {.window = WINDOWC_INVENTORY, .slot = slot,
+				.item = p->inventory.items[slot]}});
+	}
+	ticks++;
+	if(ticks == 20 || ticks == 40) {
+		struct server_rpc call = {.type = SRPC_BLOCK_PLACE,
+			.payload.block_place = {.x = x + (ticks == 20 ? -2 : 2), .y = y,
+				.z = z, .side = SIDE_FRONT}};
+		server_local_process(&call, s);
+		npj_dupe_uses++;
+		struct item_data held = {0};
+		inventory_get_hotbar_item(&p->inventory, &held);
+		npj_dupe_id = held.id; npj_dupe_count = held.count;
+		npj_dupe_results = npj_fixture_results(s, kind, x, y, z);
+		printf("[npj] dupe=%u use=%u id=%u count=%u results=%u survival=1\n",
+			kind, npj_dupe_uses, npj_dupe_id, npj_dupe_count, npj_dupe_results);
+		if(ticks == 20)
+			first_ok = !held.id && !held.count && npj_dupe_results == 1;
+	}
+	if(ticks == 60) {
+		struct item_data held = {0};
+		inventory_get_hotbar_item(&p->inventory, &held);
+		npj_dupe_id = held.id; npj_dupe_count = held.count;
+		npj_dupe_results = npj_fixture_results(s, kind, x, y, z);
+		if(!first_ok) npj_fixture_refuse("dupe_first_use_not_one_consumed_result");
+		else __atomic_store_n(&npj_dupe_status, 1, __ATOMIC_RELEASE);
+	}
 }
 
 static bool server_local_update_body(struct server_local* s) {
@@ -30812,6 +34361,10 @@ static bool server_local_update_body(struct server_local* s) {
 	/* G9 R21: a block-update pack never spans server ticks */
 	clin_rpc_pack_seal();
 	assert(s);
+	/* Inspect last update's destination refusal before split transactions can
+	 * time out or publish a marker; ordinary archive retries still run below. */
+	if(server_local_stop_for_terminal_load_failure(s, true, false))
+		return false;
 	if(vsp_armed())
 		vsp_srv_update_begin(s);
 	/* W1F: Minecraft.java:1129 copies the difficulty option into the world at
@@ -31129,11 +34682,67 @@ static bool server_local_update_body(struct server_local* s) {
 	 * stable unpaused update (dormant: one relaxed load). */
 	if(!loading && vsp_armed())
 		server_local_vehicle_smoke_tick(s);
+	/* split_nether_death_3m: the same one-shot lethal, host on foot. */
+#if CW_TEST_PROFILES
+	if(!loading && server_local_nether_death_armed())
+		server_local_nether_death_tick(s);
+#endif
+#if CW_TEST_PROFILES
+	/* split_guest_respawn_3m: the guest's one-shot lethal + snapshot. */
+	if(!loading && server_local_guest_death_armed())
+		server_local_guest_death_tick(s);
+#else /* the shipping build keeps the parent's line numbers (__LINE__) */
+#line 34154
+#endif
+	/* ROBOT-R12KIT: the split_recovery robot's one-shot guest kit (dormant:
+	 * one relaxed load unless main armed it with debug.sr_r12_kit=1). */
+	if(!loading && __atomic_load_n(&s_sr_r12_kit, __ATOMIC_RELAXED) == 1u)
+		server_local_sr_r12_kit_tick(s);
+	/* SR-KIT-PICKUP: the host inventory summary (dormant: one relaxed load
+	 * unless main armed it for an armed split_recovery run). */
+	if(!loading && __atomic_load_n(&s_sr_host_inv_on, __ATOMIC_RELAXED))
+		server_local_sr_host_inv_publish(s);
+#if CW_TEST_PROFILES
+	/* SPLITMENU-PERF: split_menus_perf_5m's fixture (dormant: one relaxed
+	 * load unless main armed it for that profile). */
+	if(!loading && __atomic_load_n(&s_smp_fixture, __ATOMIC_RELAXED) == 1u)
+		server_local_split_menus_perf_tick(s);
+#endif
 	if(!loading && sop_probe_armed())
 		server_local_split_offer_piston_tick(s);
+	if(!loading) npj_fixture_tick(s);
 	server_diag_set(SERVER_DIAG_TRANSFER);
+#if CW_TEST_PROFILES
+#line 33915
+	if(!loading && (!awaiting_input || guest_continuity)) {
+		uint32_t previous_phase = watchdog_phase_srv_current();
+		watchdog_phase_srv(WDS_TRAVEL);
+#else
+#line 33849
 	if(!loading && (!awaiting_input || guest_continuity))
+#endif
+#if CW_TEST_PROFILES
+#line 33915
+#else
+#line 33849
+#endif
 		(void)server_transfer_step(s);
+#if CW_TEST_PROFILES
+#line 33919
+		watchdog_phase_srv((enum wd_phase_srv)previous_phase);
+	}
+#else
+#line 33851
+#endif
+#if CW_TEST_PROFILES
+#line 33918
+#else
+#line 33850
+#endif
+	/* R138 P1: a terminal the step published (ROLLBACK-RESTORE-STUCK Tier B)
+	 * ends this update before any later simulation, stream or autosave. */
+	if(s->load_failure_terminal)
+		return false;
 	server_diag_set(SERVER_DIAG_RESEND);
 	server_local_retry_world_resends(s);
 	/* A2-W: per-world streaming for slots >= 1 and the host's marker gate --
@@ -31208,9 +34817,10 @@ static bool server_local_update_body(struct server_local* s) {
 		/* A stopped drain (frontier OOM / ceiling) or a fault earlier in
 		 * this World.tick: no entity, tile entity, save or publication. */
 		G9B_NOTE(&s->worlds[0], "tick", "end", "ok", 0, 0, NULL);
-		(void)server_world_light_drain(&s->worlds[0]);
+		const bool drained0 = server_world_light_drain(&s->worlds[0]);
 		if(thread_g9_handoff_enabled()) thread_g9_lease_checkpoint(); /* No new lease scope. */
 		server_world_light_note_boundary(&s->worlds[0]); /* G9 R6: debt */
+		server_local_light_floor_boundary(s, &s->worlds[0], drained0);
 		if(server_local_light_stop_if_faulted(s))
 			return false;
 		/* updateEntities: weatherEffects first (the bolt sweep). */
@@ -31224,6 +34834,8 @@ static bool server_local_update_body(struct server_local* s) {
 		for(size_t i = 0; i < SERVER_LOCAL_WORLD_SLOTS; i++) {
 			(void)server_world_light_drain(&s->worlds[i]);
 			server_world_light_note_boundary(&s->worlds[i]);
+			/* LIGHT-QUEUE-CARVE-STOP: no tick boundary while loading */
+			server_world_light_release_held(&s->worlds[i]);
 		}
 		if(server_local_light_stop_if_faulted(s)) {
 			G9B_NOTE(&s->worlds[0], "loading", "end", "failed", 0, 0, NULL);
@@ -31454,6 +35066,7 @@ static bool server_local_update_body(struct server_local* s) {
 		 * after the Overworld (design sec. 1: worlds tick Overworld -> Nether;
 		 * actors and session services ran once above). */
 		server_local_tick_secondary_worlds(s);
+		server_local_recovery_notice(s);
 		if(server_local_light_stop_if_faulted(s))
 			return false; /* G9: no publication or save past a stopped world */
 		/* Publish after every same-tick world/entity mutation, especially piston
@@ -31481,6 +35094,7 @@ static bool server_local_update_body(struct server_local* s) {
 	}
 
 	server_work_mark(SERVER_WORK_SAVE);
+	unsigned uw_save = hw_update_span_enter(HW_US_SAVE_LOOP);
 	/* SAVE BATCH (2026-09-07, far_walk pace regression). The autosave sweep
 	 * below and the near-eviction batch that follows it are the tick's ONLY
 	 * chunk-save producers, and they routinely write several chunks of the same
@@ -31503,7 +35117,11 @@ static bool server_local_update_body(struct server_local* s) {
 	// 1-chunk-per-tick sweep so a dirty-chunk burst (an explosion) never turns
 	// the checkpoint into a single-tick I/O hitch.
 	if(!loading && s->autosave_ticks && s->player.has_pos) {
-		if(++s->autosave_timer >= s->autosave_ticks) {
+		/* C83: deferred while a travel that can still checkpoint is open
+		 * (bounded; see server_local_autosave_travel_hold). The helper reads
+		 * the timer only once it is due, so the difference cannot wrap. */
+		if(++s->autosave_timer >= s->autosave_ticks
+		   && !server_local_autosave_travel_hold(s)) {
 			s->autosave_timer = 0;
 			// Safe-rotation write; on failure the archive stays modified and
 			// simply retries at the next interval (old level.dat untouched).
@@ -31514,7 +35132,7 @@ static bool server_local_update_body(struct server_local* s) {
 			 * checkpoint fact follows the accepted (queued or written) save. */
 			if(server_local_write_level_state(s)
 			   && level_archive_save_background(&s->level))
-				server_local_achievement_fact(s, GE_SESSION_CHECKPOINT);
+				server_local_achievement_fact_sub(s, GE_SESSION_CHECKPOINT, GE_CHECKPOINT_AUTOSAVE);
 			// Map part 2a: maps are NOT chunk-bound (unlike chests/signs/
 			// furnaces below), so there is no "mark the owning chunk dirty
 			// and let the sweep pick it up" trick available -- flush the
@@ -31533,6 +35151,7 @@ static bool server_local_update_body(struct server_local* s) {
 				if(s->world_slot_state[k] == SERVER_WORLD_SLOT_LIVE
 				   && server_local_world_live(&s->worlds[k]))
 					server_local_autosave_redirty_te_chunks(s, &s->worlds[k]);
+			server_local_autosave_mark_entity_chunks(s); /* PICKUP-CHUNK */
 			s->autosave_sweep = true;
 			// FIX #3(b): snapshot point for this interval's "already saved"
 			// set -- see the field doc on autosave_saved_this_epoch. Reset
@@ -31543,7 +35162,8 @@ static bool server_local_update_body(struct server_local* s) {
 				dict_autosave_saved_reset(s->autosave_saved_this_epoch_w[k]);
 		}
 
-		if(s->autosave_sweep) {
+		/* C83 round 2: a running sweep pauses while such a travel is open. */
+		if(s->autosave_sweep && !server_local_autosave_travel_open(s)) {
 			/* Own phase: the sweep re-walks the chunk dict per saved column and
 			 * serialises; it was charged to WORLD_TICK (Astra debate, C). */
 			watchdog_phase_srv(WDS_SAVE_SELECT); /* the walk; WDS_SAVE = the save */
@@ -31774,6 +35394,8 @@ static bool server_local_update_body(struct server_local* s) {
 				s->chunk_save_retry_delay = 20;
 		}
 	}
+
+	hw_update_span_leave(uw_save);
 
 	/* WORLD-RETIRE-SRV: vacated non-routed worlds drain to zero resident
 	 * columns and release their client slot (they stay LIVE). */
@@ -32128,6 +35750,16 @@ static bool server_local_update_body(struct server_local* s) {
 			clin_rpc_send(&sign_rpc);
 		}
 
+		for(int k = 0; k < sent_view.max_spawner; k++) {
+			const struct te_pos* p = &sent_view.spawner_pos[k];
+			if(!te_store_row_owned(&sent_view, TE_KIND_SPAWNER, k)
+			   || WCOORD_CHUNK_OFFSET(p->x) != c_nearest_x
+			   || WCOORD_CHUNK_OFFSET(p->z) != c_nearest_z)
+				continue;
+			struct client_rpc rpc;
+			server_spawner_visual_rpc(&s->worlds[0], p->x, p->y, p->z, 0, &rpc);
+			clin_rpc_send(&rpc);
+		}
 		sc->sent = true;
 		sc->pub_debt = false; /* G9X-6: the snapshot above holds every store */
 		sc->pub_digest = pub_digest;
@@ -32230,7 +35862,7 @@ static bool server_local_update_body(struct server_local* s) {
 		bool recovery_center = server_world_is_chunk_sent(recovery_world,
 			WCOORD_CHUNK_OFFSET((w_coord_t)floor(s->player.x)),
 			WCOORD_CHUNK_OFFSET((w_coord_t)floor(s->player.z)));
-		(void)server_local_stop_for_terminal_load_failure(s, recovery_center);
+		(void)server_local_stop_for_terminal_load_failure(s, recovery_center, false);
 		return false;
 	}
 
@@ -32245,7 +35877,7 @@ static bool server_local_update_body(struct server_local* s) {
 	 * at its corpse simulation coordinates until the matching client ACK and
 	 * collision-clear target meet here. */
 	server_local_host_respawn_poll(s);
-	if(server_local_stop_for_terminal_load_failure(s, center_ready))
+	if(server_local_stop_for_terminal_load_failure(s, center_ready, false))
 		return false;
 	/* A same-world death retry remains center-first even after the client NACKs a
 	 * missing section. The client has already freed every old voxel section, so
@@ -32450,6 +36082,10 @@ static bool server_local_update_body(struct server_local* s) {
 		server_local_light_queue_stress_demo(s);
 
 	save_reload_probe_tick(s); /* save_reload_3m fixture; inert unless armed */
+#if CW_TEST_PROFILES
+	/* pickup_reload_3m: returns at once unless main armed it for that profile. */
+	(void)server_local_pickup_row(s, NULL, 0, false);
+#endif
 	if(s->menu_dwell_sign_defer > 0 && s->player.finished_loading
 	   && --s->menu_dwell_sign_defer == 0) {
 		server_local_menu_dwell_sign_demo(s);
@@ -32852,26 +36488,7 @@ static bool server_local_update_body(struct server_local* s) {
 	bool head_in_water
 		= have_eye && (blk.type == BLOCK_WATER_STILL || blk.type == BLOCK_WATER_FLOW);
 	bool body_in_water = server_local_player_body_in_water(s);
-	// S2 water-entry splash on the false->true latch edge (Beta Entity.
-	// onEntityUpdate: handleWaterMovement() && !inWater && !isFirstUpdate ->
-	// splash; the latch is initialized TRUE at create/load/respawn as the
-	// isFirstUpdate stand-in). Motion: vel_y is the client's per-tick motionY
-	// (SRPC_PLAYER_POS); horizontally the server tracks only its own knockback
-	// vel_x/vel_z (normal walk motion is client-owned and not mirrored), so a
-	// pure horizontal wade-in splashes near-silent -- which is ALSO Beta's
-	// audible result (the spec formula gives ~0 volume for walking in; only
-	// the vertical term matters for the audible falls). Documented in
-	// docs/deviations.md. [740c583: Entity.onEntityUpdate:205-232]
-	if(host_terrain_live
-	   && body_in_water && !s->player.was_in_water)
-		server_local_emit_splash((vec3) {(float)s->player.x,
-										 (float)(s->player.y
-												 - PLAYER_EYE_HEIGHT),
-										 (float)s->player.z},
-								 s->player.vel_x, s->player.vel_y,
-								 s->player.vel_z);
-	if(host_terrain_live)
-		s->player.was_in_water = body_in_water;
+	/* Host/guest entry RNG and latch run together in the base hazard phase. */
 	// Beta isOnLadder: the feet block is a ladder.
 	bool on_ladder = have_feet && feet.type == BLOCK_LADDER;
 	// Cactus is a BODY-BOX contact in Beta, not a point sample: Entity.
@@ -33027,6 +36644,22 @@ static bool server_local_update_body(struct server_local* s) {
 	if(s->water_demo && s->player.health < MAX_PLAYER_HEALTH)
 		server_local_set_player_health(s, MAX_PLAYER_HEALTH);
 
+	/* Beta EntityPlayer.onUpdate:81-84 closes an unusable container even
+	 * without clicks. A rolling cart's canInteractWith uses distanceSq <= 64. */
+	struct server_player* viewers[] = {&s->player, s->guest_actor};
+	for(size_t k = 0; k < sizeof(viewers) / sizeof(*viewers); k++) {
+		struct inventory* inv = viewers[k] ? viewers[k]->active_inventory : NULL;
+		if(inv && inv->logic == &inventory_logic_minecart_chest)
+			(void)inv->logic->pre_action(inv, viewers[k], 0, false, NULL);
+	}
+
+	/* MAPFILL S2 tail (Opus r1 B1): after the near/far streaming, both
+	 * evictors and the saves, so the admission measures the whole update
+	 * that already happened. What still follows it is unbudgeted: the
+	 * invalidated-window close below, entity-section collection, the
+	 * network phase and the motion flush (server_local_update). */
+	server_local_map_gen_tail(s, loading, false);
+
 	// Block removal can invalidate an open chest/furnace during explosion
 	// iteration. Keep teardown out of that iteration (cursor/player drops have
 	// their own RNG and allocations), then close at this stable boundary. Until
@@ -33074,7 +36707,21 @@ void server_local_test_replay_actor_motion(struct server_local* s) {
 void server_local_test_update_once(struct server_local* s) {
 	if(server_tps_boundary) server_tps_boundary(s, true);
 	if(server_tps_boundary) server_work_mark(SERVER_WORK_PREP);
+	/* MAPFILL S2 r3b: the whole-update witness (s_tick_last_ms, the map
+	 * admission's prev_update and overbudget source) is written here too,
+	 * so a test-driven update is judged like the server thread's. */
+	ptime_t t0 = time_get();
+	s_thread_t0 = t0;
 	server_local_update(s);
+	const ptime_t t1 = time_get();
+	float ms = time_diff_s(t0, t1) * 1000.0f;
+	s_tick_last_ms = ms;
+	if(ms > s_tick_max_ms)
+		s_tick_max_ms = ms;
+	server_local_note_outside(t0, t1); /* WII2 reserve */
+#if CW_MAPSTAGE_DIAG
+	map_fill_stages_update_end(t0, t1); /* HELD-MAP-3 map_stages (diagnostic) */
+#endif
 	server_diag_set(SERVER_DIAG_OUTSIDE);
 	/* Same world-lifecycle gate as the production tick loop below. */
 	if(server_carve_boundary && server_world_chunks_ready(&s->world))
@@ -33105,6 +36752,17 @@ enum { TCLK_SAMPLES, TCLK_ELAPSED_MS, TCLK_CREDITED, TCLK_CAPPED_OFF,
 	   TCLK_LIMIT_MS, /* catch-up limiter sleep (SERVER_TICK_CATCHUP_LIMIT) */
 	   TCLK_N };
 uint32_t g_srv_tclk[TCLK_N];
+/* PERF-STALL (diagnostic): monotonic loop-outcome counts, written only by
+ * server_local_thread, diffed per heartbeat by main.c (hw_telemetry.h
+ * srv_why): tick, not_due, limited, paused, not_loaded, ack_wait. */
+enum { SRV_WHY_TICK, SRV_WHY_NOT_DUE, SRV_WHY_LIMITED, SRV_WHY_PAUSED,
+	   SRV_WHY_NOT_LOADED, SRV_WHY_ACK_WAIT, SRV_WHY_N };
+uint32_t g_srv_why[SRV_WHY_N];
+uint32_t g_srv_why_now; /* bit0 input_ack_pending != 0, bit1 finished_loading */
+static void srv_why_bump(unsigned k) {
+	__atomic_store_n(&g_srv_why[k],
+		__atomic_load_n(&g_srv_why[k], __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+}
 /* Seqlock over g_srv_tclk (Astra round 8, 4): odd = the server is publishing a
  * window; the reader (main.c heartbeat) retries on a change so a heartbeat
  * never mixes two windows, and TCLK_WINDOW lets an offline sum drop repeats. */
@@ -33140,6 +36798,8 @@ static void* server_local_thread(void* user) {
 	 * ACQUIRE pairs with the shutdown writer's RELEASE store below. */
 	while(!__atomic_load_n(&s->thread_stop, __ATOMIC_ACQUIRE)) {
 		bool gameplay_tick = false; /* G9 tick boost scope: admitted ticks only */
+		__atomic_store_n(&g_srv_why_now, (s->input_ack_pending != 0 ? 1u : 0u)
+			| (s->player.finished_loading ? 2u : 0u), __ATOMIC_RELAXED);
 		if(!s->paused
 		   && ((s->player.finished_loading && s->input_ack_pending == 0)
 			   || server_transfer_guest_continuity(s))) {
@@ -33184,6 +36844,7 @@ static void* server_local_thread(void* user) {
 								 (int)(pacer.clock.partial_ticks * 1000.0f),
 								 __ATOMIC_RELAXED);
 				if(!run_tick) {
+					srv_why_bump(SRV_WHY_NOT_DUE);
 					size_t wait_ms = server_tick_clock_wait_ms(&pacer.clock);
 					__atomic_store_n(&g_srv_sleep_ms, (int)wait_ms,
 									 __ATOMIC_RELAXED);
@@ -33204,6 +36865,9 @@ static void* server_local_thread(void* user) {
 			{
 				int64_t now_ms = (int64_t)time_diff_ms(loop_epoch, time_get());
 				unsigned lim_wait = server_tick_limiter_wait_ms(&limiter, now_ms);
+				/* one outcome per iteration: a tick that waited here counts
+				 * as "limited", any other admitted tick as "tick" */
+				srv_why_bump(lim_wait ? SRV_WHY_LIMITED : SRV_WHY_TICK);
 				if(lim_wait) {
 					(void)clin_rpc_flush_pending(); /* order 2 */
 					watchdog_phase_srv(WDS_IDLE_SLEEP);
@@ -33233,6 +36897,8 @@ static void* server_local_thread(void* user) {
 					s_lean_window_it++;
 			}
 		} else {
+			srv_why_bump(s->paused ? SRV_WHY_PAUSED
+				: !s->player.finished_loading ? SRV_WHY_NOT_LOADED : SRV_WHY_ACK_WAIT);
 			clock_active = false;
 			s->stream_lean = false;
 			s->world.gen_budget_ms = 0;
@@ -33303,12 +36969,18 @@ static void* server_local_thread(void* user) {
 		 * tick's real end below, or to the hard cap. Scheduling only. */
 		if(gameplay_tick) thread_g9_tick_boost_begin();
 		ptime_t t0 = time_get();
+		s_thread_t0 = t0;
+		const struct server_world* uw_host_start = server_local_world_of(s, &s->player);
+		hw_update_begin_at((uint32_t)time_diff_us((ptime_t){0}, t0),
+			uw_host_start && uw_host_start->dimension == WORLD_DIM_NETHER ? 1u : 0u,
+			watchdog_phase_srv_current(), SERVER_TICK_PERIOD_MS * 1000u);
 		SERVICE_OBSERVER(service_observer_tick(true));
 		g9_capture_tick_begin();
 		g9_worst_tick_begin(); /* debug.g9_worst_tick_int: no-op when off */
 		if(server_tps_boundary) server_tps_boundary(s, true);
 		server_work_mark(SERVER_WORK_PREP);
 		server_local_update(user);
+		(void)hw_update_span_enter(HW_US_EPILOGUE);
 		server_diag_set(SERVER_DIAG_OUTSIDE);
 		/* lava-aabb-0924/H1: the epilogue below (carve-observer walk of
 		 * s->world.chunks, TPS boundary, timing) used to run under the tick's
@@ -33327,6 +36999,10 @@ static void* server_local_thread(void* user) {
 		if(server_tps_boundary) server_tps_boundary(s, false);
 		SERVICE_OBSERVER(service_observer_tick(false));
 		ptime_t t1 = time_get();
+		const struct server_world* uw_host_end = server_local_world_of(s, &s->player);
+		hw_update_end_at((uint32_t)time_diff_us((ptime_t){0}, t1),
+			uw_host_end && uw_host_end->dimension == WORLD_DIM_NETHER ? 1u : 0u,
+			watchdog_phase_srv_current());
 		g9_capture_tick_end();
 		g9_worst_tick_end();
 		thread_g9_tick_boost_end(); /* after update + epilogue; no-op if capped/OFF */
@@ -33334,6 +37010,20 @@ static void* server_local_thread(void* user) {
 		s_tick_last_ms = ms;
 		if(ms > s_tick_max_ms)
 			s_tick_max_ms = ms;
+		server_local_note_outside(t0, t1); /* WII2 reserve */
+#if CW_MAPSTAGE_DIAG
+		map_fill_stages_update_end(t0, t1); /* HELD-MAP-3 map_stages (diagnostic) */
+#endif
+		/* MAPFILL S0: the whole update (tick + streaming + epilogue), the
+		 * span the random-tick s_dbg_rt_us above never covers. The update
+		 * ticks every world; it is tagged by the world the host is actually
+		 * in (the one whose chunk work this update served), not by slot 0. */
+		{
+			const struct server_world* host_w = server_local_world_of(s, &s->player);
+			hw_chunk_cost_note(HW_CC_UPDATE,
+				host_w && host_w->dimension == WORLD_DIM_NETHER ? 1u : 0u,
+				(uint32_t)time_diff_us(t0, t1));
+		}
 		size_t sleep_ms;
 		if(!s->paused
 		   && ((s->player.finished_loading && s->input_ack_pending == 0)
@@ -33419,6 +37109,12 @@ void server_local_init(struct server_local* s, bool give_test_kit,
 	s->guest_snapshot_sent = s->guest_confirmed = false;
 	s->guest_actor = NULL;
 	s->guest_generation = 0;
+	/* FIRE-OVERLAY: the solo host key (generation 0) is not process-unique, so
+	 * a new server instance must not inherit the previous world's last send. */
+	server_split_fire_sent[0].valid = server_split_fire_sent[1].valid = false;
+	/* main supplies uninitialized storage. The periodic index collector also
+	 * runs before the first world, so only lazy-initialized maps are readable. */
+	memset(s->entity_sections_ready, 0, sizeof s->entity_sections_ready);
 	/* residency-1005/2 (ASTRA-RESIDENCY-REVIEW-2): main.c supplies
 	 * uninitialized storage -- the host body residency record, the loader
 	 * round-robin cursor and the PUBLISHED heartbeat counters (a static that
@@ -33445,6 +37141,7 @@ void server_local_init(struct server_local* s, bool give_test_kit,
 	/* main.c supplies uninitialized storage. These counters/cleanup tickets
 	 * survive guest generations, but begin empty for each server session. */
 	memset(&s->guest_join_cap, 0, sizeof s->guest_join_cap);
+	s->guest_live_ticket = 0; /* JOIN-BOUND */
 	memset(&s->guest_join_wait, 0, sizeof s->guest_join_wait);
 	memset(&s->guest_respawn_cap, 0, sizeof s->guest_respawn_cap);
 	s->guest_respawn_phase = GUEST_RESPAWN_IDLE;
@@ -33473,10 +37170,17 @@ void server_local_init(struct server_local* s, bool give_test_kit,
 	 * rollback base before the first world or client mesh exists, and keep it across
 	 * every live dimension switch. The load path retries/fails cleanly on true OOM. */
 	s->world_populate_scratch = server_local_create_populate_scratch();
+	/* SAVE-ON-CARVE-EMPTY: the chunk save's own memory (zlib state, dump and
+	 * record buffers), taken here for the same reason as the populate scratch:
+	 * before any world or display list can fill or fragment the carve. Held
+	 * for the server's lifetime, across world loads and dimension switches;
+	 * the load path retries it and refuses the world visibly on true OOM. */
+	(void)nbt_save_reserve_open(REGION_SAVE_RESERVE_BYTES);
 	/* A1a: slot identity is fixed for the server's lifetime. Slot 0 is the
 	 * one live world (created by the load path); every other slot stays
 	 * not-live (no chunks, generation 0) until A2 activates it. */
 	region_pool_init(&s->region_pool); /* A2-S: one pool per session */
+	region_archive_recovery_session_begin();
 	for(uint8_t i = 0; i < SERVER_LOCAL_WORLD_SLOTS; i++) {
 		s->worlds[i].world_index = i;
 		s->worlds[i].session = s; /* fixed: the slot IS this session's */
@@ -33645,6 +37349,11 @@ void server_local_init(struct server_local* s, bool give_test_kit,
 	s->death_drop_prepared_durable = false;
 	s->death_drop_recover_from_disk = false;
 	s->death_drop_transfer_index = 0;
+	s->death_drop_slot = 0; /* NETHER-DEATH-CKPT: no slot death transaction */
+	s->death_drop_generation = 0;
+	s->death_slot_attempts = 0;
+	s->death_slot_resume = false;
+	s->death_slot_preparing = false;
 	s->superflat = superflat;
 	s->perf_stress = perf_stress;
 	// Safe default: cheap terrain-only skin with approximate trunk stubs disabled.
@@ -33684,6 +37393,9 @@ void server_local_init(struct server_local* s, bool give_test_kit,
 	s->player.correction_seq = 0;
 	s->input_epoch_counter = 0;
 	s->input_ack_pending = 0;
+	s->world_entry_pending = false;
+	s->world_entry_reset_queued = false;
+	s->chunk_load_notices = NULL;
 	s->a2w_host_presentation = false;
 	s->a2w_guest_presentation = false;
 	s->stream_recovery_epoch = 0;
@@ -33979,6 +37691,7 @@ void server_local_shutdown(struct server_local* s) {
 		}
 	}
 	thread_join(&s->thread);
+	map_fill_shutdown(); /* Joined owner; no worker can outlive the map cache. */
 	/* Sole producer has exited: ownership is now ours, including any
 	 * terminal queued behind a full inbox. Drain before resetting a provider. */
 	while(!clin_rpc_flush_pending())

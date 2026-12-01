@@ -226,8 +226,9 @@ int main(void) {
 	/* T1b: InventoryPlayer.readFromNBT (InventoryPlayer.java:228-233) places
 	 * a stack iff getItem() != null. id 0 has no Item -> slot empty, record
 	 * dropped (CaveWii used to show a pinned STONE). A real item with Count 0
-	 * IS placed and written back -> it keeps its own id in its slot (pinned,
-	 * byte-preserved), never a stone. */
+	 * IS placed and written back -> it keeps its own id in its slot, never a
+	 * stone. PR-SAVE-B: it is an ORDINARY (movable, unpinned) stack, as in
+	 * Beta (Container.java:143-149 moves it like any stack). */
 	{
 		struct level_archive lz;
 		assert(level_archive_create_new(&lz, dir, 779,
@@ -246,7 +247,7 @@ int main(void) {
 			   && !item_data_pinned(&got[INVENTORY_SLOT_HOTBAR + 0]));
 		assert(got[INVENTORY_SLOT_HOTBAR + 1].id == ITEM_APPLE
 			   && got[INVENTORY_SLOT_HOTBAR + 1].count == 0
-			   && item_data_pinned(&got[INVENTORY_SLOT_HOTBAR + 1]));
+			   && !item_data_pinned(&got[INVENTORY_SLOT_HOTBAR + 1]));
 		assert(got[INVENTORY_SLOT_HOTBAR + 2].id == ITEM_BREAD
 			   && got[INVENTORY_SLOT_HOTBAR + 2].count == 3);
 		/* The freed slots are usable. */

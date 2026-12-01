@@ -27,6 +27,7 @@
 // cannot drift between the code and the test that pins them. Every constant
 // cites its Beta 1.7.3 source.
 
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>            // uint32_t for arrow_should_hit (owner/target ids)
@@ -160,12 +161,23 @@ static inline float mob_speed_cap_wii(float faithful_move_speed) {
 // applied here -- the old code billed a FULL heart per point (2x) AND truncated a
 // pre-floored integer distance (under-billing fractional falls). Zero on a ladder
 // (Beta zeroes fallDistance every ladder tick, EntityLiving.moveEntityWithHeading).
+// C40 r2: a level.dat Player may carry any finite FallDistance. Beta's points
+// i = (int)Math.ceil(f - 3F) then pass EntityPlayer.damageEntity's armor
+// (25 - armor >= 5, so >= i/5 reaches health, and every armor piece takes i/4,
+// above any Beta armor's 384 max damage, for i >= 1540) -- lethal from 20
+// health for every i >= 100 until Java's own int math wraps (i*j > 2^31,
+// i > ~85.9M). The engine bills at most PLAYER_FALL_POINTS_CAP points: the
+// same outcome, no int overflow (the old 8 * pts overflowed), and the hp value
+// fits the short health/last_damage fields and the int16 replay field.
+#define PLAYER_FALL_POINTS_CAP 4095
 static inline int player_fall_damage_hp(float fall_distance, bool on_ladder) {
 	if(on_ladder)
 		return 0;
-	int pts = (int)ceilf(fall_distance - 3.0f);
-	if(pts <= 0)
+	float d = fall_distance - 3.0f;
+	if(!(d > 0.0f)) // <= 3 blocks, and NaN ((int)NaN is 0 in Java)
 		return 0;
+	int pts = d >= (float)PLAYER_FALL_POINTS_CAP ? PLAYER_FALL_POINTS_CAP
+												 : (int)ceilf(d);
 	return (COMBAT_HEALTH_PER_HEART / 2) * pts;
 }
 
@@ -678,9 +690,16 @@ static inline bool mob_immune_fire_flag(int fire_time) {
 
 // ceil(fall_distance - 3) clamped to >= 0, in MOB-scale half-heart points. Pure so
 // tests/test_mob_hazards.c can pin the exact Beta CEIL + threshold.
+// C40 r2: Java's (int) cast saturates and maps NaN to 0, so an imported
+// FallDistance up to the archive limit (and beyond) gives Beta's exact int
+// damage here, never an undefined C conversion.
 static inline int mob_fall_damage(float fall_distance) {
-	int i = (int)ceilf(fall_distance - MOB_FALL_SAFE_BLOCKS);
-	return i > 0 ? i : 0;
+	float d = fall_distance - MOB_FALL_SAFE_BLOCKS;
+	if(!(d > 0.0f))
+		return 0;
+	if(d >= 2147483648.0f)
+		return INT_MAX;
+	return (int)ceilf(d); /* the largest float below 2^31 is 2147483520 */
 }
 
 // DROWNING. Entity.air starts at MOB_AIR_MAX (300) and drains 1/tick while the mob's
@@ -1126,8 +1145,8 @@ static inline float mob_turn_toward(float current, float target,
 
 // Beta EntitySkeleton.attackEntity arrow LAUNCH GEOMETRY (parity fix 2026-06-19; target
 // corrected 2026-06-19; launch height corrected to the decompile 2026-11-01). The arrow spawns
-// at the skeleton's feet + eye height 1.53 - 0.1 (EntityArrow ctor) + 1.4 (`var7.posY +=
-// (double)1.4F` [EntitySkeleton.java:40], NOT a 1.0 lift) = feet + 2.83, and aims at the
+// at the skeleton's feet + eye height 1.53 - 0.1 (EntityArrow ctor) + 1.4 (the arrow's posY
+// is raised by 1.4F [EntitySkeleton.java:40], NOT a 1.0 lift) = feet + 2.83, and aims at the
 // target's posY + eye height - 0.2 = player.posY + 0.12 - 0.2 = player.posY - 0.08. The player's
 // posY IS the eye/camera (EntityPlayer.yOffset 1.62), which is exactly CaveWii's
 // s->player.y -- so the target is s->player.y - SKELETON_ARROW_TARGET_DY (the head), NOT
@@ -1157,7 +1176,7 @@ static inline void arrow_apply_spread(float dir[3], float g0, float g1,
 #define ARROW_GRAVITY 0.03f              // per-tick downward accel (NOT the 0.05 bow path)
 #define ARROW_AIR_DRAG 0.99f             // per-tick velocity multiplier
 // Beta EntityArrow.onUpdate:200-218 selects a 0.8 per-tick multiplier while the
-// arrow is in water (`var20 = 0.8F`), keeping the same 0.03 gravity.
+// arrow is in water, keeping the same 0.03 gravity.
 #define ARROW_WATER_DRAG 0.8f            // per-tick velocity multiplier in water
 #define ARROW_DAMAGE (4 * (COMBAT_HEALTH_PER_HEART / 2)) // 32 = 2 hearts (PLAYER scale)
 // AUDIT #18 ITEM 6 (faithfulness DOC fix): this is a NON-BETA, Wii-FEEL value, NOT a

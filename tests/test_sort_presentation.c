@@ -23,7 +23,7 @@ static size_t used;
 static bool recording,texture_enabled=true;
 static unsigned viewport_shades;
 static struct tex_gfx* bound_texture;
-static unsigned fire_idle,arrow_idle,flame_live,arrow_live;
+static unsigned furnace_art,arrow_stub,flame_live,arrow_live;
 static bool region(size_t n,const int16_t* v,const uint16_t* uv,int sx,int sy,int sw,int sh,int dw,int dh){
  if(n!=4)return false;
  int x0=v[0],x1=v[0],y0=v[1],y1=v[1],u0=uv[0],u1=uv[0],v0=uv[1],v1=uv[1];
@@ -50,7 +50,9 @@ void __wrap_gfx_bind_texture(struct tex_gfx* t) {
     bound_texture=t;
     const char* name=t==&texture_gui_crafting?"crafting":t==&texture_gui_furnace?"furnace":t==&texture_gui_chest?"chest":t==&texture_gui_widgets?"widgets":
         t==&texture_icons?"icons":t==&texture_controls?"controls":t==&texture_font?"font":t==&texture_pointer?"pointer":
-        t==&texture_mob_char?"player":NULL; /* T13: the one split page draws the portrait */
+        t==&texture_mob_char?"player":
+        t==&texture_terrain?"terrain":t==&texture_items?"items":NULL; /* T13: the one split page draws the portrait;
+        UI card 15: the split furnace's 28 px cells draw sized items */
     assert(name); record("bind %s\n",name);
 }
 void __wrap_gfx_texture(bool enabled) { texture_enabled=enabled;record("texture %d\n",enabled); }
@@ -64,10 +66,20 @@ void __wrap_gfx_cull_func(enum cull_func func) { (void)func; }
 void __wrap_gfx_draw_quads(size_t n,const int16_t* v,const uint8_t* c,const uint16_t* uv) {
     if(!texture_enabled&&n==4&&v[0]==0&&v[1]==0&&v[3]==640&&v[7]==240&&c[3]==180)viewport_shades++;
     if(bound_texture==&texture_gui_furnace){
-     if(region(n,v,uv,56,36,14,14,20,20))fire_idle++;
-     if(region(n,v,uv,79,34,22,15,44,30))arrow_idle++;
-     if(region(n,v,uv,176,6,14,8,20,11))flame_live++;
-     if(region(n,v,uv,176,14,13,16,22,30))arrow_live++;
+     /* Split furnace, r20-fable-furnace-split (DZ-CONTAINERS 1, 118e600e4,
+      * maintainer 2026-11-22): ONE quad of Beta's art furnace.png (40,16)
+      * 110x56 at 2x -- the empty flame and the empty arrow are the art's
+      * own -- then GuiFurnace's two sprites at 2x, as on the full screen:
+      * flame (x+56, y+36+12-l, 176, 12-l, 14, l+2) only while burning, arrow
+      * (x+79, y+34, 176, 14, l+1, 16) always, so 1 source column at cook 0
+      * (GuiFurnace.drawGuiContainerBackgroundLayer). The fixture's live state
+      * is burn 100/200 -> l = 6, cook 100/200 -> l = 12. Until PRE-RED-3 this
+      * looked for the pre-118e600e4 split quads (separate idle flame 20x20,
+      * idle arrow 44x30, live flame 20x11, live arrow 22x30). */
+     if(region(n,v,uv,40,16,110,56,220,112))furnace_art++;
+     if(region(n,v,uv,176,14,1,16,2,32))arrow_stub++;
+     if(region(n,v,uv,176,6,14,8,28,16))flame_live++;
+     if(region(n,v,uv,176,14,13,16,26,32))arrow_live++;
     }
     record("quads %zu",n);
     for(size_t i=0;i<n;i++) record(" | %d,%d,%d %u,%u,%u,%u %u,%u",
@@ -76,6 +88,12 @@ void __wrap_gfx_draw_quads(size_t n,const int16_t* v,const uint8_t* c,const uint
 }
 void __wrap_gutil_draw_item(struct item_data* item,int x,int y,int layer) {
     record("item %u %u %u %d %d %d\n",item->id,item->count,item->durability,x,y,layer);
+}
+/* UI card 15 r2 (R-UI15a): the split boxes' 28 px cells draw sized items;
+ * record them with the same identity fields (+ the size) so every golden
+ * keeps an item line per drawn stack. */
+void __wrap_gutil_draw_item_sized(struct item_data* item,int x,int y,int size,int layer) {
+    record("item %u %u %u %d %d %d s%d\n",item->id,item->count,item->durability,x,y,layer,size);
 }
 int __wrap_gfx_width(void) { return 640; }
 int __wrap_gfx_height(void) { return 480; }
@@ -97,7 +115,10 @@ static bool send_fail(void* user,struct server_rpc* rpc) { return false; }
  * Each device's real glyph is drawn at the declared 24px header size. */
 static void check_header_rects(const struct input_player_frame* frame) {
     const char* titles[] = {"Chest", "Large chest", "Chest", "Chest 1", "Chest 2", "Inventory"};
-    const int widths[] = {56, 126, 56, 78, 78, 100};
+    /* PARITY-TEXT: a space advances 4 Beta px (FontRenderer.java:55-59),
+     * 8 at the 2x title size (was 10): "Large chest" 126 -> 124,
+     * "Chest 1"/"Chest 2" 78 -> 76. */
+    const int widths[] = {56, 124, 56, 76, 76, 100};
     for(int k=0;k<6;k++) for(int offset=0;offset<=240;offset+=240) {
         int x=k<2?146:32, y=(k==0?24:k==1?12:8)+offset, w=k<2?348:576;
         struct gutil_button_bounds r[4];
@@ -114,6 +135,92 @@ static void check_header_rects(const struct input_player_frame* frame) {
         }
         assert(gutil_prompt_glyph(r[0].x,r[0].y,24,frame->glyphs[IB_GUI_PREVIOUS])==r[0].width);
         assert(gutil_prompt_glyph(r[2].x,r[2].y,24,frame->glyphs[IB_GUI_PAGE])==r[2].width);
+    }
+}
+/* UI card 15 r2 (R-UI15a): a golden may change WHERE and in WHAT ORDER a
+ * stack is drawn, never WHAT a slot holds. Every recorded item line is
+ * (a) a box slot's own stack at that slot's cell, equal (id, count,
+ * durability) to the window's slot, or (b) the held stack, once, at the
+ * highlight; nothing else (the live hotbar shows the open window's hotbar,
+ * empty in this fixture). The slots shown are then compared with what the
+ * pre-card-15 goldens (6a05282b3) showed for the same fixture:
+ *   OLD full header/menu: slot 0 = 1x32, bag slot 0 = 4x12, plus window 0's
+ *     stale hotbar copy 4x7 (not a slot of the open window: dropped).
+ *   OLD single blocked: bag slot 0 = 4x12; the held 1x1 sat on chest slot 0
+ *     (the old focus), hiding its 1x32.
+ *   OLD large blocked: slot 0 = 1x32, bag slot 0 = 4x12; held 1x1 on an
+ *     empty chest cell (160,262). Plus window 0's 4x7 in both (dropped).
+ *   OLD split header/menu: slot 0 = 1x32 (page 1 = chest only).
+ *   OLD split blocked: no slot stack; the held 1x1 sat on chest slot 0.
+ * NEW may only ADD slots the old view did not show (split: the bag box now
+ * shares the one view; blocked: the focus is no longer on chest slot 0, so
+ * the held stack does not cover it), each listed below. */
+struct drawn_item { unsigned id,count,durability; int x,y,layer,size; };
+static size_t parse_items(struct drawn_item* out,size_t cap) {
+    size_t n=0;
+    for(const char* p=calls;(p=strstr(p,"item "))!=NULL;p++) {
+        if(p!=calls && p[-1]!='\n') continue;
+        struct drawn_item d={0};d.size=-1;
+        int got=sscanf(p,"item %u %u %u %d %d %d s%d",&d.id,&d.count,&d.durability,&d.x,&d.y,&d.layer,&d.size);
+        assert(got==6||got==7);
+        assert(n<cap); out[n++]=d;
+    }
+    return n;
+}
+static void check_slot_contents(struct window_container* wc,const struct container_compact* v,int mode,int state) {
+    assert(v->active);
+    struct inventory* inv=windowc_get_latest(wc);
+    struct drawn_item d[128];size_t n=parse_items(d,128);
+    bool used_line[128]={false};
+    bool held=state==2;
+    bool on_pointer=v->menu.pointer_available&&v->menu.pointer_on_slot;
+    size_t main_base=wc->slot_count-36;
+    /* the fixture's slot contents (what the old goldens recorded) */
+    assert(inv->items[0].id==1&&inv->items[0].count==32&&inv->items[0].durability==0);
+    assert(inv->items[main_base].id==4&&inv->items[main_base].count==12&&inv->items[main_base].durability==0);
+    /* the slots this view shows with a stack, by window slot id */
+    size_t shown[64];size_t shown_count=0;
+    for(size_t k=0;k<v->count;k++) {
+        struct item_data item;
+        bool has=inventory_get_slot(inv,v->slots[k].slot,&item);
+        if(container_menu_live_index(&v->menu,k)>=0) { assert(!has); continue; } /* open window's hotbar: empty */
+        if(!has || (k==v->menu.selected&&held&&!on_pointer)) continue;
+        int e=container_slot_extent(&v->menu,&v->slots[k]);
+        int ex=e>=36?v->slots[k].x+(e-32)/2:v->slots[k].x+2;
+        int ey=e>=36?v->slots[k].y+(e-32)/2:v->slots[k].y+2;
+        int es=e>=36?-1:e-4;
+        size_t hit=n;
+        for(size_t i=0;i<n;i++)
+            if(!used_line[i]&&d[i].layer==1&&d[i].x==ex&&d[i].y==ey&&d[i].size==es) { hit=i;break; }
+        assert(hit<n);
+        assert(d[hit].id==item.id&&d[hit].count==item.count&&d[hit].durability==item.durability);
+        used_line[hit]=true;
+        assert(shown_count<64);shown[shown_count++]=v->slots[k].slot;
+    }
+    size_t held_lines=0;
+    for(size_t i=0;i<n;i++) if(!used_line[i]) {
+        /* the only other stack drawn is the held one, once, at the highlight */
+        assert(held&&d[i].layer==0&&d[i].id==1&&d[i].count==1&&d[i].durability==0);
+        const struct container_slot* sel=&v->slots[v->menu.selected];
+        int e=container_slot_extent(&v->menu,sel);
+        if(e>=36) assert(d[i].x==sel->x+(e-32)/2&&d[i].y==sel->y+(e-32)/2&&d[i].size==-1);
+        else assert(d[i].x==sel->x+2&&d[i].y==sel->y+2&&d[i].size==e-4);
+        held_lines++;
+    }
+    assert(held_lines==(held?1u:0u));
+    /* per slot, against the pre-card-15 goldens (table above) */
+    size_t old_slots[2],added[2];size_t old_count=0,added_count=0;
+    if(mode!=2&&state!=2) { old_slots[old_count++]=0;old_slots[old_count++]=main_base; }
+    if(mode==0&&state==2) { old_slots[old_count++]=main_base;added[added_count++]=0; }
+    if(mode==1&&state==2) { old_slots[old_count++]=0;old_slots[old_count++]=main_base; }
+    if(mode==2&&state!=2) { old_slots[old_count++]=0;added[added_count++]=main_base; }
+    if(mode==2&&state==2) { added[added_count++]=0;added[added_count++]=main_base; }
+    assert(shown_count==old_count+added_count);
+    for(size_t a=0;a<old_count+added_count;a++) {
+        size_t want=a<old_count?old_slots[a]:added[a-old_count];
+        bool found=false;
+        for(size_t b=0;b<shown_count;b++) found|=shown[b]==want;
+        assert(found);
     }
 }
 static void check_draw(struct window_container* wc,int mode,int controller,int state) {
@@ -176,9 +283,17 @@ static void check_draw(struct window_container* wc,int mode,int controller,int s
     }
     /* No Sort panel can cover the container: slots/items/footer always draw. */
     assert(strstr(calls,"item ")!=NULL);
-    /* Q7: the large chest is the single chest's 3-row panel, paged. */
+    check_slot_contents(wc,mode==2?&compact:&gstate.players[0].container,mode,state);
+    /* UI card 15 (one hotbar): every chest view draws the live hotbar, and
+     * it shows the OPEN window's hotbar -- never window 0's own copy (the
+     * 4 x7 fixture). Hearts (the only "bind icons" of a chest draw list):
+     * full screen keeps them; a SPLIT container draws none (maintainer
+     * 2026-11-20 20:16, "split menus hide pane hearts+hints"; SPLITMENU-HUD-2
+     * a032d0c2f; the same rule test_ui_lock_slot_navigation pins as
+     * heart_quads == 0 for !full). Until PRE-RED-3 this line still asked
+     * for hearts in the split view and was red from a032d0c2f on. */
     assert((strstr(calls,"bind icons\n")!=NULL)==(mode!=2));
-    assert((strstr(calls,"item 4 7 0 ")!=NULL)==(mode!=2));
+    assert(strstr(calls,"item 4 7 0 ")==NULL);
     /* No Sort control is drawn or focusable: the former "open Sort" input
      * sequence (state 1) leaves a draw list identical to the plain header. */
     static char header_calls[sizeof(calls)]; static size_t header_used;
@@ -203,17 +318,33 @@ static void check_machine_draw(void){
   }
   if(!type){
    struct container_compact* v=&gstate.players[0].container;v->menu.selected=0;
-   fire_idle=arrow_idle=flame_live=arrow_live=0;
+   furnace_art=arrow_stub=flame_live=arrow_live=0;
    recording=true;used=0;calls[0]=0;container_compact_render(v,&machine,0,0,&glyph);recording=false;
-   assert(fire_idle==1&&arrow_idle==1&&!flame_live&&!arrow_live);
+   assert(furnace_art==1&&arrow_stub==1&&!flame_live&&!arrow_live);
    machine.furnace_current_item_burn=200;machine.furnace_burn_time=100;machine.furnace_cook_time=100;
+   furnace_art=arrow_stub=flame_live=arrow_live=0;
    recording=true;used=0;calls[0]=0;container_compact_render(v,&machine,0,0,&glyph);recording=false;
-   assert(flame_live==1&&arrow_live==1);
-   struct inventory* inv=windowc_get_latest(&machine);inv->items[v->slots[0].slot]=(struct item_data){.id=1,.count=3};
+   assert(furnace_art==1&&!arrow_stub&&flame_live==1&&arrow_live==1);
+   /* The stack sits on hotbar slot 0 (wire 30). A split pane shows no HUD
+    * hotbar (maintainer 2026-11-20 20:16: "SPLIT hides HUD hotbar + hearts",
+    * "menus get their own hotbar row"), so the split furnace draws it in its
+    * OWN hotbar row cell (r20-fable-furnace-split, DZ-CONTAINERS 1
+    * 118e600e4): slot x+2, y+2, sized extent-4, layer 1 -- the rule
+    * check_slot_contents applies to every cell under 36 px. Until PRE-RED-3
+    * this asked for the pre-ruling HUD gameplay cell (144,157, layer 0). */
+   struct inventory* inv=windowc_get_latest(&machine);inv->items[FURNACE_SLOT_HOTBAR]=(struct item_data){.id=1,.count=3};
    inv->picked_item=(struct item_data){.id=4,.count=7};v->menu.pointer_available=v->menu.pointer_on_slot=true;
    v->menu.pointer_x=400;v->menu.pointer_y=100;
    recording=true;used=0;calls[0]=0;container_compact_render(v,&machine,0,0,&glyph);recording=false;
-   assert(strstr(calls,"item 1 3 0 76 57 1\n")&&strstr(calls,"item 4 7 0 384 84 0\n"));
+   /* the held stack is still drawn at the pointer */
+   size_t hb=v->count;
+   for(size_t k=0;k<v->count;k++) if(v->slots[k].slot==FURNACE_SLOT_HOTBAR) hb=k;
+   assert(hb<v->count);
+   int he=container_slot_extent(&v->menu,&v->slots[hb]);
+   assert(he<36);
+   char want[64];snprintf(want,sizeof(want),"item 1 3 0 %d %d 1 s%d\n",v->slots[hb].x+2,v->slots[hb].y+2,he-4);
+   assert(strstr(calls,want)&&strstr(calls,"item 4 7 0 384 84 0\n"));
+   assert(!strstr(calls,"item 1 3 0 144 157 0\n")); /* no HUD hotbar cell in a split pane */
   }
   windowc_destroy(&machine);
  }

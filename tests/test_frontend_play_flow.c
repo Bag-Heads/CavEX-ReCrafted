@@ -242,43 +242,30 @@ static void pf_point_at(float cx, float cy, float cw, float ch) {
 	pf_pointer(pf_cx(cx + cw / 2.0F), pf_cy(cy + ch / 2.0F));
 }
 
-/* THE APPROVED CREATE SCREEN (ui-build-1026 T05: design-round-1026c/opus/
- * opus-B-create, make_spec.py "B-create"). Beta's field order -- name, the
- * folder line, seed (+ New seed), then Game mode -- and Create world | Cancel,
- * with the separately approved Details between them. No tab strip: Cancel /
- * Back return to the Load tab, whose strip still reaches Join. */
-#define PF_NAME_X 104
-#define PF_NAME_Y 82
-#define PF_NAME_W 432
-#define PF_NAME_H 44
-#define PF_SEED_X 104
-#define PF_SEED_Y 178
-#define PF_SEED_W 300
-#define PF_SEED_H 44
-#define PF_NEWSEED_X 412
-#define PF_NEWSEED_W 124
-#define PF_MODE_SURVIVAL_X 104
-#define PF_MODE_CREATIVE_X 324
-#define PF_MODE_Y 276
-#define PF_MODE_W 212
-#define PF_MODE_H 44
-#define PF_CREATE_X 100
+/* THE LOCKED CREATE TAB (UI card 04, bAB2-astra-create.png): the play tabs
+ * on top, then World name / Seed (optional) / Game mode as full-width rows
+ * and Create world | Back. A on Game mode switches the mode; "+" / "-" are
+ * the tab keys. */
+#define PF_NAME_X 56
+#define PF_NAME_Y 138
+#define PF_NAME_W 528
+#define PF_NAME_H 42
+#define PF_SEED_X 56
+#define PF_SEED_Y 190
+#define PF_SEED_W 528
+#define PF_SEED_H 42
+#define PF_MODE_X 56
+#define PF_MODE_Y 242
+#define PF_MODE_W 528
+#define PF_MODE_H 42
+#define PF_CREATE_X 56
 #define PF_CREATE_Y 366
-#define PF_CREATE_W 212
-#define PF_CREATE_H 48
-#define PF_DETAILS_X 320
-#define PF_DETAILS_Y 366
-#define PF_DETAILS_W 104
-#define PF_DETAILS_H 48
-#define PF_CANCEL_X 432
+#define PF_CREATE_W 256
+#define PF_CREATE_H 40
+#define PF_CANCEL_X 328
 #define PF_CANCEL_Y 366
-#define PF_CANCEL_W 108
-#define PF_CANCEL_H 48
-/* The Details card's own Back control. */
-#define PF_DETAILS_BACK_X 216
-#define PF_DETAILS_BACK_Y 354
-#define PF_DETAILS_BACK_W 208
-#define PF_DETAILS_BACK_H 48
+#define PF_CANCEL_W 256
+#define PF_CANCEL_H 40
 
 /* The mirror plans physical d-pad input only. Assertions observe the real
  * screen's committed state, never the mirror's text. */
@@ -295,9 +282,12 @@ static void pf_nav_begin(int page,const char* text,size_t cap,int max) {
     snprintf(pf_nav_buf,sizeof(pf_nav_buf),"%s",text?text:"");
     osk_frontend_reset(&pf_nav,pf_nav_buf,cap,max,
         page==OSK_PAGE_NUM?1:page==OSK_PAGE_SYMBOLS?2:0,false);
-    /* T05a: the Create editor's keyboard profile (mirror the real screen). */
-    osk_frontend_set_profile(&pf_nav,page==OSK_PAGE_NUM
-        ?OSK_FRONT_PROFILE_CREATE_SEED:OSK_FRONT_PROFILE_CREATE_NAME);
+    /* UI card 04: the Create editors are card 03's shared keyboard
+     * (OSK_FRONT_PROFILE_DEFAULT), exactly as the real screen binds it.
+     * DESIGN-BUILD 11-22 (lane 2): the NAME editor (the 32-character field)
+     * is the r21 world-name keyboard, OSK_FRONT_PROFILE_NAME20. */
+    if(max==CWORLD_NAME_MAX)
+        osk_frontend_set_profile(&pf_nav,OSK_FRONT_PROFILE_NAME20);
     pf_nav_neutral();
 }
 static enum osk_event pf_nav_tap(int code) {
@@ -345,6 +335,14 @@ static void pf_nav_type(const struct fe_roles* r,int page,char ch) {
     int target=-1;
     for(int i=0;i<30;i++) if(osk_frontend_char(&pf_nav,i)==ch)
         target=OSK_FRONT_CHAR_FIRST+i;
+    if(target<0&&osk_frontend_enabled(&pf_nav,OSK_FRONT_CASE,true)) {
+        /* r21 world name: an EMPTY name shows capitals for the first letter;
+         * a player who wants a small one presses the case key first. */
+        pf_nav_goto(r,OSK_FRONT_CASE);
+        (void)pf_nav_tap(r->click);
+        for(int i=0;i<30;i++) if(osk_frontend_char(&pf_nav,i)==ch)
+            target=OSK_FRONT_CHAR_FIRST+i;
+    }
     assert(target>=0&&"requested character absent from current keyboard page");
     pf_nav_goto(r,target);
     assert(pf_nav_tap(r->click)==OSK_EV_CHANGED);
@@ -424,11 +422,11 @@ static void pf_enter_create(const struct fe_roles* r) {
 }
 
 /* THE SCREEN ROWS, by d-pad -- the route all three families have. The
- * approved screen walks DOWN in Beta's visual order: NAME -> SEED -> MODE ->
- * CREATE (or Details while Create is disabled) and wraps. The model's CANCEL
- * row is the action row's Details / Cancel pair: it is reached by RIGHT from
- * Create world (landing on Details). The row this lands on is not assumed:
- * every case that uses this ends by asserting the committed `focus`. */
+ * locked screen walks DOWN in Beta's visual order: NAME -> SEED -> MODE ->
+ * CREATE (or Back while Create is disabled) -> the tab strip, and wraps. The
+ * model's CANCEL row is the Back button: RIGHT from Create world. The row
+ * this lands on is not assumed: every case that uses this ends by asserting
+ * the committed `focus`. */
 static void pf_focus_row_from_reset(const struct fe_roles* r, int row) {
 	struct cworld_form current = screen_cworld_test_snapshot(NULL);
 	int walk_to = row == CWORLD_ROW_CANCEL ? CWORLD_ROW_CREATE : row;
@@ -438,7 +436,7 @@ static void pf_focus_row_from_reset(const struct fe_roles* r, int row) {
 		current = screen_cworld_test_snapshot(NULL);
 	}
 	if(row == CWORLD_ROW_CANCEL && current.focus == CWORLD_ROW_CREATE) {
-		pf_tap(r->right); /* Create world -> Details */
+		pf_tap(r->right); /* Create world -> Back */
 		current = screen_cworld_test_snapshot(NULL);
 	}
 	assert(current.focus == row);
@@ -481,21 +479,15 @@ static void case_create_geometry_pointer(const struct fe_roles* r) {
 		const char* what;
 	} rects[] = {
 		{PF_NAME_X, PF_NAME_Y, PF_NAME_W, PF_NAME_H, CWORLD_ROW_NAME,
-		 "Name 104,82 432x44"},
+		 "World name 56,138 528x42"},
 		{PF_SEED_X, PF_SEED_Y, PF_SEED_W, PF_SEED_H, CWORLD_ROW_SEED,
-		 "Seed 104,178 300x44"},
-		{PF_NEWSEED_X, PF_SEED_Y, PF_NEWSEED_W, PF_SEED_H, CWORLD_ROW_SEED,
-		 "New seed 412,178 124x44"},
-		{PF_MODE_SURVIVAL_X, PF_MODE_Y, PF_MODE_W, PF_MODE_H, CWORLD_ROW_MODE,
-		 "Survival 104,276 212x44"},
-		{PF_MODE_CREATIVE_X, PF_MODE_Y, PF_MODE_W, PF_MODE_H, CWORLD_ROW_MODE,
-		 "Creative 324,276 212x44"},
+		 "Seed 56,190 528x42"},
+		{PF_MODE_X, PF_MODE_Y, PF_MODE_W, PF_MODE_H, CWORLD_ROW_MODE,
+		 "Game mode 56,242 528x42"},
 		{PF_CREATE_X, PF_CREATE_Y, PF_CREATE_W, PF_CREATE_H, CWORLD_ROW_CREATE,
-		 "Create 100,366 212x48"},
-		{PF_DETAILS_X, PF_DETAILS_Y, PF_DETAILS_W, PF_DETAILS_H,
-		 CWORLD_ROW_CANCEL, "Details 320,366 104x48"},
+		 "Create world 56,366 256x40"},
 		{PF_CANCEL_X, PF_CANCEL_Y, PF_CANCEL_W, PF_CANCEL_H, CWORLD_ROW_CANCEL,
-		 "Cancel 432,366 108x48"},
+		 "Back 328,366 256x40"},
 	};
 	for(size_t k = 0; k < sizeof(rects) / sizeof(rects[0]); k++) {
 		pf_saves(3);
@@ -542,9 +534,10 @@ static void case_create_draft_survives_tab_round_trip(const struct fe_roles* r) 
 	pf_nav_done(r);
 	assert(fe_screen_sets == 0);
 
-	/* MODE: exactly ONE toggle off the Survival default. */
+	/* MODE: exactly ONE toggle off the Survival default (UI card 04: A on the
+	 * Game mode row switches it). */
 	pf_tap(r->down); /* SEED -> MODE */
-	pf_tap(r->right);
+	pf_tap(r->click);
 
 	struct cworld_form first;
 	assert(pf_leave_create_and_restore(r, &first)
@@ -554,7 +547,7 @@ static void case_create_draft_survives_tab_round_trip(const struct fe_roles* r) 
 	assert(strcmp(first.seed, "7") == 0
 		   && "the typed seed text was not committed verbatim");
 	assert(first.mode == CWORLD_MODE_CREATIVE
-		   && "one RIGHT off Survival did not land on Creative");
+		   && "one A off Survival did not land on Creative");
 
 	/* Back into Create through the REAL tab header. Its reset() re-runs, and it
 	 * must re-seat from the session instead of wiping the draft. */
@@ -645,72 +638,7 @@ static void case_tab_press_while_modal_does_not_escape(
 	}
 }
 
-/* 7. DETAILS: opens IN PLACE, takes the frame while it is up, its Back returns,
- *    and the draft survives the round trip.
- *
- *    The first draft of this case passed if BOTH clicks were no-ops -- "no
- *    transition" is not evidence that anything opened. So the middle of the
- *    round trip now PROBES: with Details up, an activate aimed at the Create
- *    button underneath must NOT reach it (fe_world_create_attempts unchanged),
- *    and after Back the tab must still be leavable and the draft intact.
- *    Remote-only, because Details and its Back are pointer rects; the
- *    equivalent d-pad route does not exist in the approved design yet (see the
- *    gap note at the bottom of this file). */
-static void case_details_round_trip_keeps_draft(const struct fe_roles* r) {
-	pf_saves(3);
-	pf_enter_create(r);
-	pf_pointer_off();
-
-	pf_focus_row_from_reset(r, CWORLD_ROW_SEED);
-	pf_tap(r->click);
-	pf_nav_begin(OSK_PAGE_NUM, "", CWORLD_SEED_CAP, 0);
-	pf_nav_type(r, OSK_PAGE_NUM, '3');
-	pf_nav_done(r);
-
-	unsigned creates_before = fe_world_create_attempts;
-	pf_focus_row_from_reset(r, CWORLD_ROW_CANCEL);
-	pf_tap(r->click);
-	bool details = false;
-	(void)screen_cworld_test_snapshot(&details);
-	assert(details && "Details did not open");
-	assert(fe_screen_sets == 0
-		   && "Details left the Create tab instead of opening in place");
-
-	/* THE PROBE: Details is up, so the Create button behind it is unreachable.
-	 * On a screen where Details never opened, this press lands on Create and
-	 * the counter moves -- which is exactly the both-clicks-no-op hole. */
-	if(fe_family == FE_REMOTE) {
-		pf_pointer(2,2);
-		pf_step();
-		pf_point_at(PF_DETAILS_BACK_X,PF_DETAILS_BACK_Y,
-			PF_DETAILS_BACK_W,PF_DETAILS_BACK_H);
-		pf_step();
-		pf_point_at(PF_CREATE_X, PF_CREATE_Y, PF_CREATE_W, PF_CREATE_H);
-		pf_step();
-		pf_tap(r->click);
-	}
-	pf_tap2(r->down, r->click);
-	(void)screen_cworld_test_snapshot(&details);
-	assert(details && "navigate plus activate dismissed Details");
-	assert(fe_world_create_attempts == creates_before
-		   && "an activate reached the Create button while Details was open");
-
-	/* The Remote still has valid IR over the covered Create button. Once a
-	 * direction owns focus, Back must activate despite that inert hover. */
-	pf_step();
-	pf_tap(r->click);
-	struct cworld_form closed = screen_cworld_test_snapshot(&details);
-	assert(!details && closed.focus == CWORLD_ROW_CANCEL);
-	assert(fe_screen_sets == 0
-		   && "the Details Back control left the Create tab");
-	pf_pointer_off();
-
-	struct cworld_form f;
-	assert(pf_leave_create_and_restore(r, &f)
-		   && "the tab could not be left after the Details round trip");
-	assert(strcmp(f.seed, "3") == 0
-		   && "the Details round trip dropped the typed seed");
-}
+/* 7. (retired by UI card 04: the locked Create tab has no Details card.) */
 
 /* 8. A FRESH title entry resets the session -- the retained draft is gone --
  *    while a tab switch never does. */
@@ -744,8 +672,8 @@ static void case_same_frame_and_held_edges(const struct fe_roles* r) {
 
 	/* DOWN + activate on the same poll: the press the rule consumed must not
 	 * also open an editor on the row the move landed on. */
-	pf_tap(r->up); /* Name -> Create world (the rows wrap) */
-	pf_tap2(r->down, r->click); /* Create -> Name would open the name editor */
+	pf_tap(r->up); /* Name -> the Create tab (the ring wraps) */
+	pf_tap2(r->down, r->click); /* tab -> Name would open the name editor */
 	assert(!screen_cworld_test_snapshot(NULL).editing);
 	struct cworld_form f;
 	assert(pf_leave_create_and_restore(r, &f)
@@ -779,14 +707,12 @@ static void case_create_pointer_controls(const struct fe_roles* r) {
 	unsigned creates_before = fe_world_create_attempts;
 	pf_saves(3);
 	pf_enter_create(r);
-	pf_point_at(PF_MODE_CREATIVE_X, PF_MODE_Y, PF_MODE_W, PF_MODE_H);
+	/* UI card 04: ONE Game mode row; the pointer resting on it + A switches
+	 * the mode, each fresh A once (the pointer rule). */
+	pf_point_at(PF_MODE_X, PF_MODE_Y, PF_MODE_W, PF_MODE_H);
 	pf_step();
-	pf_tap(r->click);
 	pf_tap(r->click);
 	assert(screen_cworld_test_snapshot(NULL).mode == CWORLD_MODE_CREATIVE);
-	pf_point_at(PF_MODE_SURVIVAL_X, PF_MODE_Y, PF_MODE_W, PF_MODE_H);
-	pf_step();
-	pf_tap(r->click);
 	pf_tap(r->click);
 	assert(screen_cworld_test_snapshot(NULL).mode == CWORLD_MODE_SURVIVAL);
 
@@ -797,11 +723,15 @@ static void case_create_pointer_controls(const struct fe_roles* r) {
 	fe_ir_x += 1.0F;
 	pf_step();
 	assert(screen_cworld_test_snapshot(NULL).focus == CWORLD_ROW_SEED);
+	/* UI card 04 r2 (R-UI04a P2-2, pointer rule case 4): the frame the
+	 * pointer is LOST ends the highlight on Back; an unmoved reacquire does
+	 * not steal it back (validity alone never steals). */
 	pf_pointer_off();
 	pf_step();
+	assert(screen_cworld_test_snapshot(NULL).focus == CWORLD_ROW_CANCEL);
 	fe_ir_armed = true;
 	pf_step();
-	assert(screen_cworld_test_snapshot(NULL).focus == CWORLD_ROW_SEED);
+	assert(screen_cworld_test_snapshot(NULL).focus == CWORLD_ROW_CANCEL);
 	pf_pointer_off();
 
 	pf_focus_row_from_reset(r, CWORLD_ROW_NAME);
@@ -809,18 +739,21 @@ static void case_create_pointer_controls(const struct fe_roles* r) {
 	pf_nav_begin(OSK_PAGE_LOWER, "New World", CWORLD_NAME_CAP, 32);
 	pf_nav_clear_field(r);
 	pf_nav_done(r);
-	pf_focus_row_from_reset(r, CWORLD_ROW_SEED);
-	pf_point_at(PF_CREATE_X, PF_CREATE_Y, PF_CREATE_W, PF_CREATE_H);
-	pf_step();
-	pf_tap(r->click);
+	/* DESIGN-BUILD 11-22 (lane 2, r21 "worldname-empty"): Done on an EMPTY
+	 * name commits Beta's default name "New World" -- the grey name the
+	 * empty field shows -- so the keyboard never leaves the form nameless
+	 * (and Create disabled). The model's own rule (an empty name disables
+	 * Create) is unchanged and pinned by the form-model tests. */
 	assert(!screen_cworld_test_snapshot(NULL).editing);
+	assert(strcmp(screen_cworld_test_snapshot(NULL).name, "New World") == 0);
 	assert(fe_world_create_attempts == creates_before);
 	pf_pointer_off();
 }
 
-/* The approved Create screen has NO tab strip (opus-B-create): Join is
- * reached from the Load tab. UP from Name wraps to the action row instead of
- * climbing to a header, and nothing on the form hands off to Join. */
+/* UI card 04 (re-pinned, SOLCHECK 04): the locked Create tab HAS the play
+ * tabs (bAB2-astra-create.png). UP from Name reaches the strip on the active
+ * Create tab, RIGHT walks to Join and A hands off to Join with the draft kept;
+ * "+" is the same tab key. Nothing creates a world on the way. */
 static void case_create_join_route(const struct fe_roles* r) {
 	struct screen destination = {0};
 	struct screen* previous = screen_multiplayer_setup;
@@ -828,34 +761,40 @@ static void case_create_join_route(const struct fe_roles* r) {
 	pf_saves(3);
 	pf_enter_create(r);
 	pf_pointer_off();
+	unsigned creates = fe_world_create_attempts;
 	pf_tap(r->up);
-	assert(screen_cworld_test_snapshot(NULL).focus == CWORLD_ROW_CREATE
-		   && "UP from Name did not wrap to Create world");
+	assert(screen_cworld_focus_target() == SCREEN_CWORLD_FOCUS_TAB_CREATE
+		   && "UP from Name did not reach the Create tab");
 	pf_tap(r->right);
-	pf_tap(r->click); /* Details, in place */
-	bool details = false;
-	(void)screen_cworld_test_snapshot(&details);
-	assert(details && fe_screen_sets == 0 && play_session_tab() != PLAY_TAB_JOIN
-		   && "the Create screen handed off toward Join");
-	pf_tap(r->close); /* closes Details only */
-	assert(fe_screen_sets == 0);
-	pf_tap(r->close); /* back to the Load tab, whose strip reaches Join */
-	assert(fe_screen_last == &screen_select_world && fe_screen_sets == 1
-		   && play_session_tab() == PLAY_TAB_LOAD);
-	pf_follow();
+	assert(screen_cworld_focus_target() == SCREEN_CWORLD_FOCUS_TAB_JOIN);
+	pf_tap(r->click);
+	assert(fe_screen_last == &destination && fe_screen_sets == 1
+		   && play_session_tab() == PLAY_TAB_JOIN
+		   && "A on the Join tab did not hand off to Join");
+	struct cworld_form kept;
+	assert(play_session_restore_draft(&kept) && "the Join hand-off dropped the draft");
+	/* "+" from the form is the same tab key. */
+	pf_saves(3);
+	pf_enter_create(r);
+	pf_pointer_off();
+	pf_tap(r->page);
+	assert(fe_screen_last == &destination && play_session_tab() == PLAY_TAB_JOIN
+		   && "+ on the Create tab did not open Join");
+	assert(fe_world_create_attempts == creates && "a tab route created a world");
 	screen_multiplayer_setup = previous;
 }
 
 /* ---- run ---------------------------------------------------------------- */
 
-/* Cancel (Beta's id 1) returns to the parent without creating; and Astra
- * ruling 5 D2 ("last input wins") on the approved Cancel button: a sprite that
- * REAPPEARS over Cancel without moving does not own focus, so A answers the
- * ring the D-pad put on Create; MOVING it onto Cancel hands focus over. */
+/* Back (Beta's Cancel id 1) returns to the parent without creating; and
+ * (UI card 04) THE POINTER RULE on the locked Back button: with the sprite
+ * on screen, A answers ONLY what the sprite has rested on -- never the ring
+ * the D-pad put on Create -- and a sprite that only just came back answers
+ * nothing on its return frame. */
 static void case_create_footer_back(const struct fe_roles* r) {
     pf_saves(3); pf_enter_create(r); pf_pointer_off();
     pf_focus_row_from_reset(r,CWORLD_ROW_CANCEL);
-    pf_tap(r->right); /* Details -> Cancel */
+    pf_tap(r->right); /* Back stays Back (no wrap) */
     unsigned attempts=fe_world_create_attempts;
     pf_tap(r->click);
     assert(fe_screen_last==&screen_select_world&&fe_world_create_attempts==attempts
@@ -864,17 +803,14 @@ static void case_create_footer_back(const struct fe_roles* r) {
     pf_enter_create(r); pf_pointer_off();
     pf_focus_row_from_reset(r,CWORLD_ROW_CREATE);
     float cx=pf_cx(PF_CANCEL_X+PF_CANCEL_W/2.0F), cy=pf_cy(PF_CANCEL_Y+PF_CANCEL_H/2.0F);
-    pf_pointer(cx,cy);pf_step();
+    pf_pointer(cx,cy);
     attempts=fe_world_create_attempts;
-    pf_tap(r->click);
-    assert(fe_screen_sets==0&&fe_world_create_attempts==attempts+1
-        &&"a stationary reacquired sprite on Cancel overrode the ring's Create (ruling 5 D2)");
-    attempts=fe_world_create_attempts;
-    pf_pointer(cx+(float)(3*GUTIL_MENU_POINTER_JITTER)/2.0F,cy);pf_step();
-    assert(fe_screen_sets==0&&fe_world_create_attempts==attempts);
-    pf_tap(r->click);
+    pf_tap(r->click); /* the sprite's RETURN frame: nothing */
+    assert(fe_screen_sets==0&&fe_world_create_attempts==attempts
+        &&"A on the pointer's return frame acted");
+    pf_tap(r->click); /* rested on Back: Back, never the ring's Create */
     assert(fe_screen_last==&screen_select_world&&fe_world_create_attempts==attempts
-        &&"the Cancel button activated Create instead of returning");
+        &&"the rested sprite on Back did not answer Back (or Create fired)");
     pf_pointer_off();
 }
 
@@ -890,7 +826,6 @@ static void run_family(enum fe_family family, bool remapped) {
 	case_modal_done_commits_without_creating(&r);
 	case_modal_cancel_reverts(&r);
 	case_tab_press_while_modal_does_not_escape(&r);
-	case_details_round_trip_keeps_draft(&r);
 	case_fresh_title_entry_drops_draft(&r);
 	case_same_frame_and_held_edges(&r);
 	case_create_pointer_controls(&r);

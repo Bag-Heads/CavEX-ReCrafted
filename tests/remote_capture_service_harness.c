@@ -18,6 +18,7 @@
  *   never synthesized. Actual credit byte offsets and retry counts are recorded.
  * - stdio adapters count calls and remap ONLY the three fixed SD paths to real
  *   host files. Token-open/read failures are injected at those adapter calls.
+ * - stat("sd:/") is a counted, memory-only mounted/absent/non-directory fixture.
  * - GX is a counted fixture writer, not a renderer: B01 writes its original pixel;
  *   B02 copies fixture.rgba to the counted capture path on the actual main frame.
  * - B02 file adapters track active streams and reject capture read/write overlap.
@@ -37,6 +38,7 @@
  * Each executable invocation is a fresh service lifetime (no static reset seam).
  */
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -45,11 +47,17 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include "support/remote_capture_host.h"
 
 #ifdef NDEBUG
 #error "The service harness must compile with assertions enabled"
 #endif
+
+/* Host scheduling guards only; injected production deadline offsets below
+ * deliberately retain their exact values and assertions. */
+#define HOST_WAIT_MS 10000
+#define HOST_SESSION_MS (3 * HOST_WAIT_MS)
 
 #define GFX_H
 #define THREAD_H
@@ -78,6 +86,8 @@ static struct {
 } calls;
 static FILE* token_file;
 static bool fail_open, fail_read;
+static bool sd_mounted=true, sd_directory=true;
+static unsigned sd_stats;
 static uint64_t virtual_ms;
 static const char sentinel[]="previous diagnostic: preserve byte-for-byte\n";
 static bool paired;
@@ -109,14 +119,23 @@ static int slot(capture_socket_t native) {
     assert(!"socket slot exhaustion"); return -1;
 }
 
+static int io_stat(const char* path,struct stat* info) {
+    assert(!strcmp(path,"sd:/"));
+    sd_stats++;
+    if(!sd_mounted) { errno=ENOENT; return -1; }
+    memset(info,0,sizeof(*info));
+    info->st_mode=sd_directory ? S_IFDIR : S_IFREG;
+    return 0;
+}
+
 static FILE* io_open(const char* path,const char* mode) {
     COUNT(opens);
     const char* local;
-    if(!strcmp(path,"sd:/apps/CavEX/remote_capture_status.txt")) {
+    if(!strcmp(path,"sd:/apps/cavex-recrafted/remote_capture_status.txt")) {
         COUNT(status_opens);
         if(strchr(mode,'w')) COUNT(truncates);
         local="status.txt";
-    } else if(!strcmp(path,"sd:/apps/CavEX/stage_token.txt")) {
+    } else if(!strcmp(path,"sd:/apps/cavex-recrafted/stage_token.txt")) {
         COUNT(token_opens);
         assert(!strcmp(mode,"rb"));
         if(fail_open) { errno=EACCES; return NULL; }
@@ -124,7 +143,7 @@ static FILE* io_open(const char* path,const char* mode) {
         if(token_file && paired) __atomic_fetch_add(&active_files,1,__ATOMIC_RELAXED);
         return token_file;
     } else {
-        assert(!strcmp(path,"sd:/apps/CavEX/remote_capture.rgba"));
+        assert(!strcmp(path,"sd:/apps/cavex-recrafted/remote_capture.rgba"));
         local="capture.rgba";
     }
     if(paired && !strcmp(local,"capture.rgba")) {
@@ -223,11 +242,11 @@ static void thread_dispose(struct thread* t,bool completed) {
     assert(t->created && completed);
     if(paired) {
 #ifdef _WIN32
-        assert(WaitForSingleObject(t->native,1000)==WAIT_OBJECT_0);
+        assert(WaitForSingleObject(t->native,HOST_WAIT_MS)==WAIT_OBJECT_0);
         assert(CloseHandle(t->native));
 #else
         uint64_t start=capture_clock_ms();
-        while(!ATOM(t->completed) && capture_clock_ms()-start<1000) capture_sleep_ms(1);
+        while(!ATOM(t->completed) && capture_clock_ms()-start<HOST_WAIT_MS) capture_sleep_ms(1);
         assert(ATOM(t->completed));
         assert(!pthread_join(t->native,NULL));
 #endif
@@ -392,6 +411,7 @@ static bool gfx_write_framebuffer_raw(const char* path) {
     return io_close(fp)==0 && ok;
 }
 
+#define stat(path,info) io_stat(path,info)
 #define fopen io_open
 #define fread io_read
 #define fwrite io_write
@@ -404,6 +424,7 @@ static bool gfx_write_framebuffer_raw(const char* path) {
 #else
 #include "../source/platform/remote_capture.c"
 #endif
+#undef stat
 #undef fopen
 #undef fread
 #undef fwrite
@@ -423,7 +444,9 @@ static void claimed_shutdown(void) {
 static int b01_main(int argc,char** argv) {
     assert(argc==2);
     const char* name=argv[1];
-    bool unarmed=!strcmp(name,"unarmed");
+    bool unarmed=!strcmp(name,"unarmed") || !strcmp(name,"unarmed-absent-sd");
+    sd_mounted=strcmp(name,"absent-sd") && strcmp(name,"unarmed-absent-sd");
+    sd_directory=strcmp(name,"sd-not-directory")!=0;
     bool valid=!strcmp(name,"valid") || !strcmp(name,"max128")
         || !strcmp(name,"crlf") || !strcmp(name,"max128-crlf");
     fail_open=!strcmp(name,"open-failure");
@@ -449,14 +472,16 @@ static int b01_main(int argc,char** argv) {
     bool unchanged=n==sizeof(sentinel)-1 && !memcmp(diagnostic,sentinel,n);
     printf("WITNESS %s: armed=%d secret_length=%zu status_opens=%u truncates=%u "
            "opens=%u reads=%u writes=%u prints=%u net=%u requests=%u "
-           "threads=%u spawns=%u gx=%u sentinel_unchanged=%d\n",
+           "threads=%u spawns=%u gx=%u sentinel_unchanged=%d sd_stats=%u\n",
            name,armed,secret_length,calls.status_opens,calls.truncates,
            calls.opens,calls.reads,calls.writes,calls.prints,calls.net,
-           calls.requests,calls.threads,calls.spawns,calls.gx,unchanged);
+           calls.requests,calls.threads,calls.spawns,calls.gx,unchanged,sd_stats);
     fflush(stdout);
-    if(unarmed) {
+    assert(sd_stats==(unarmed ? 0u : 1u));
+    if(unarmed || !sd_mounted || !sd_directory) {
         assert(calls.status_opens==0 && calls.truncates==0);
         assert(calls.opens==0 && calls.reads==0 && calls.writes==0);
+        assert(calls.token_opens==0 && secret_length==0);
         assert(calls.prints==0 && calls.closes==0 && calls.errors==0 && calls.eof_checks==0);
         assert(unchanged);
         assert(!armed && calls.net==0 && calls.threads==0 && calls.gx==0 && calls.clock==0);
@@ -482,11 +507,12 @@ static int protocol_main(const char* name) {
     for(unsigned i=0;i<16;i++) sockets[i].native=CAPTURE_INVALID_SOCKET;
     unsigned wanted=!strcmp(name,"recreate-mixed") ? 8 : !strcmp(name,"recreate-six") ? 6 : !strcmp(name,"replay") ? 2 : 1;
     remote_capture_init(true,"B02-test");
+    assert(sd_stats==1);
     assert(enabled && calls.requests==1);
     remote_capture_frame(); /* Real worker starts the loopback-bound listener. */
     uint64_t start_ms=capture_clock_ms();
     bool shutdown_called=false;
-    while(ATOM(connections)<wanted && capture_clock_ms()-start_ms<5000) {
+    while(ATOM(connections)<wanted && capture_clock_ms()-start_ms<HOST_SESSION_MS) {
         if(!strcmp(name,"cancel-unclaimed") && LOAD(phase)==SHOT_REQUEST) {
             if(!ATOM(deadline_injected)) {
                 __atomic_fetch_add(&virtual_ms,15001,__ATOMIC_RELAXED);

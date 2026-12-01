@@ -33,8 +33,8 @@
 param(
     [string]$WiiHost = "",
     [int]$Port = 39019,
-    [ValidateSet('saves','saves_app','archive')]
-    [string]$Root = 'saves',
+    [ValidateSet('recrafted','saves','saves_app','archive')]
+    [string]$Root = 'recrafted',
     [string]$ArchiveBatch = "",
     [ValidateRange(1,256)]
     [int]$PageSize = 128,

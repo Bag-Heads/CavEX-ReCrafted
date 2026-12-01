@@ -20,6 +20,7 @@
 /* "Loading sounds..." feedback. Design, authorship and the reason there is
    no progress indicator: loading_notice.h. */
 
+#include "../../util.h"
 #include "screen_load_world.h"
 #include "loading_notice.h"
 
@@ -36,12 +37,13 @@
 #include "../../platform/time.h"
 #include "../../platform/watchdog.h"
 #include "screen.h"
+#include "../game_state.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../lodepng/lodepng.h"
+#include "../../platform/png_write.h" /* checked encoder (LODEPNG-ENCODER-SWEEP) */
 
 static char s_capture_prefix[192]; /* "" = off */
 
@@ -63,7 +65,8 @@ void loading_notice_capture(const char* tag) {
 	gfx_copy_framebuffer(image, &width, &height);
 	char name[256];
 	snprintf(name, sizeof(name), "%s%s.png", s_capture_prefix, tag);
-	lodepng_encode32_file(name, image, (unsigned)width, (unsigned)height);
+	if(!png_write_rgba8_file(name, image, (unsigned)width, (unsigned)height, NULL))
+		fprintf(stderr, "loading_notice: capture %s not written\n", name);
 	free(image);
 }
 
@@ -221,8 +224,9 @@ void loading_notice_cache_write_note(const char* publish_reason, char* out,
 	unsigned size) {
 	if(!out || !size)
 		return;
-	const char* r = publish_reason && publish_reason[0] ? publish_reason
-		: "the SD card refused it";
+	const char* r = publish_reason && publish_reason[0] ?
+		publish_reason :
+		storage_message("the SD card refused it", "the USB drive refused it");
 	size_t n = strlen(r);
 	while(n && (r[n - 1] == '.' || r[n - 1] == ' '))
 		n--;
@@ -234,6 +238,16 @@ enum loading_notice_boot_choice loading_notice_boot_error_choice(bool a_edge,
 	if(a_edge && retry_allowed) return LOADING_NOTICE_BOOT_RETRY;
 	if(b_edge) return LOADING_NOTICE_BOOT_EXIT;
 	return LOADING_NOTICE_BOOT_NONE;
+}
+
+bool loading_notice_boot_world_screen(const struct screen* cur) {
+	return cur == &screen_load_world || cur == &screen_ingame
+		|| cur == &screen_death || cur == &screen_sound_gate;
+}
+
+bool loading_notice_boot_owns_input(bool gate_active, bool a_blocked,
+	const struct screen* cur) {
+	return (gate_active || a_blocked) && !loading_notice_boot_world_screen(cur);
 }
 
 static void loading_notice_paint_custom(void (*paint)(void*), void* user) {
@@ -310,6 +324,9 @@ void loading_notice_gate_test_input(int back, int retry) {
    to the loading screen. False = svin refused (the caller's failure branch,
    or the gate's own return to `back`). */
 static bool gate_send_load(const char* world_path) {
+	/* UI card 11: a new world = a new play session for player 1's "First
+	 * minutes" hints. Before the send on purpose: it must always advance. */
+	gstate.play_session_serial++;
 	lworld_set_world_path(world_path); /* UI thread, before server owns the archive */
 	struct server_rpc rpc;
 	rpc.type = SRPC_LOAD_WORLD;

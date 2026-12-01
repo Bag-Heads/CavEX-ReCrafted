@@ -78,14 +78,18 @@ static void geometry_and_coverage(void) {
 	struct osk_frontend o; char b[16]=""; reset(&o,b,sizeof(b),0);
 	struct gutil_button_bounds r;
 	assert(osk_frontend_key_bounds(&o,640,480,OSK_FRONT_CHAR_FIRST,&r));
-	assert(r.x==32&&r.y==208&&r.width==54&&r.height==44);
+	/* UI card 03: the shared keyboard (widget_osk.h osk_kb_*) -- 10 columns
+	 * at 56 + 4c + floor(492c/10), 28-px rows from y156; Done | Back under
+	 * it on columns 0..4 / 5..9; the hint row is card 01's locked row. */
+	assert(r.x==56&&r.y==188&&r.width==49&&r.height==28);
 	assert(osk_frontend_key_bounds(&o,802,480,OSK_FRONT_DONE,&r));
-	/* Cancel / Done are 120 wide (10-31) so the hint row fits between. */
-	assert(r.x==569&&r.y==408&&r.width==120&&r.height==44);
+	assert(r.x==81+56&&r.y==340&&r.width==262&&r.height==40);
 	assert(osk_frontend_key_bounds(&o,1280,960,OSK_FRONT_CANCEL,&r));
-	assert(r.x==64&&r.y==816&&r.width==240&&r.height==88);
+	assert(r.x==644&&r.y==680&&r.width==524&&r.height==80);
 	assert(osk_frontend_key_bounds(&o,640,480,OSK_FRONT_LEFT,&r));
-	assert(r.x==280&&r.y==356&&r.width==44&&r.height==44);
+	assert(r.x==268&&r.y==284&&r.width==50&&r.height==28);
+	assert(!osk_frontend_key_bounds(&o,640,480,OSK_FRONT_PREV,&r));
+	assert(!osk_frontend_key_bounds(&o,640,480,OSK_FRONT_NEXT,&r));
 	bool reachable[127]={0}; reachable[' ']=true;
 	for(int layout=0;layout<3;layout++) for(int upper=0;upper<2;upper++) {
 		o.layout=layout; o.upper=upper;
@@ -93,7 +97,7 @@ static void geometry_and_coverage(void) {
 			char ch=osk_frontend_char(&o,i); if(!ch)continue;
 			reachable[(unsigned char)ch]=true;
 			assert(osk_frontend_key_bounds(&o,640,480,OSK_FRONT_CHAR_FIRST+i,&r));
-			assert(r.x>=32&&r.x+r.width<=608&&r.y>=208&&r.y+r.height<=348);
+			assert(r.x>=56&&r.x+r.width<=584&&r.y>=188&&r.y+r.height<=280);
 			assert(gutil_button_hit(&r,r.x,r.y));
 			assert(!gutil_button_hit(&r,r.x+r.width,r.y));
 			assert(!gutil_button_hit(&r,r.x,r.y+r.height));
@@ -105,7 +109,7 @@ static void geometry_and_coverage(void) {
 	assert(!osk_frontend_enabled(&o,OSK_FRONT_SPACE,true));
 	assert(!osk_frontend_enabled(&o,OSK_FRONT_CASE,true));
 	assert(osk_frontend_key_bounds(&o,640,480,OSK_FRONT_CHAR_FIRST,&r));
-	assert(r.x==130&&r.y==208&&r.width==92&&r.height==44);
+	assert(r.x==56&&r.y==188&&r.width==49&&r.height==28);
 }
 static void owner_and_events(void) {
 	char b[32]=""; struct osk_frontend o; reset(&o,b,sizeof(b),31);
@@ -154,13 +158,19 @@ static void owner_and_events(void) {
 	/* Release with IR still valid, then MOVE it. Reacquiring a lost pointer
 	 * deliberately does not steal focus in the canonical arbitration helper. */
 	step(&o,-1,true,630,470,false,true);
-	step(&o,-1,true,90,220,false,true);
+	step(&o,-1,true,130,200,false,true); /* "w" on the shared keyboard (UI card 03) */
 	assert(o.target==OSK_FRONT_CHAR_FIRST+1);
-	assert(step(&o,IB_GUI_CLICK,true,90,220,false,true)==OSK_EV_CHANGED);
+	assert(step(&o,IB_GUI_CLICK,true,130,200,false,true)==OSK_EV_CHANGED);
 	assert(!strcmp(b,"qqw"));
 	neutral(&o);
 	o.target=OSK_FRONT_DONE; o.origin=GUTIL_MENU_ORIGIN_DIRECTIONAL;
-	assert(step(&o,IB_GUI_CLICK,true,320,50,false,true)==OSK_EV_DONE);
+	/* UI card 03 r2 (the maintainer's pointer rule, Sol R-UI03a P1-1): with
+	 * the pointer ON screen over no key, A never fires the D-pad's Done; with
+	 * the pointer off screen for a full frame, D-pad + A does. */
+	step(&o,-1,true,320,50,false,true);
+	assert(step(&o,IB_GUI_CLICK,true,320,50,false,true)==OSK_EV_NONE);
+	neutral(&o);
+	assert(step(&o,IB_GUI_CLICK,false,0,0,false,true)==OSK_EV_DONE);
 	assert(!strcmp(b,"qqw"));
 	o.origin=GUTIL_MENU_ORIGIN_POINTER;
 	neutral(&o);
@@ -224,7 +234,13 @@ static void directional_activation_with_background_pointer(void) {
 	step(&o,IB_GUI_RIGHT,true,630,470,false,true);
 	step(&o,-1,true,630,470,false,true);
 	assert(o.target==OSK_FRONT_CHAR_FIRST+1);
-	assert(step(&o,IB_GUI_CLICK,true,630,470,false,true)==OSK_EV_CHANGED);
+	/* UI card 03 r2 (the maintainer's pointer rule, Sol R-UI03a P1-1): the
+	 * pointer is ON screen (over the background), so A types nothing -- not
+	 * the D-pad's key; with the pointer off screen D-pad + A types it. */
+	assert(step(&o,IB_GUI_CLICK,true,630,470,false,true)==OSK_EV_NONE);
+	assert(!strcmp(b,""));
+	neutral(&o);
+	assert(step(&o,IB_GUI_CLICK,false,0,0,false,true)==OSK_EV_CHANGED);
 	assert(!strcmp(b,"w"));
 }
 static void unbound_pc_keyboard(void) {
@@ -252,7 +268,109 @@ static void unbound_pc_keyboard(void) {
 		true,true)==OSK_EV_NONE && head==tail);
 	input_player_unbind(0);
 }
+/* DESIGN-BUILD 11-22 wave 2 (bA-astra-join-name.png, "untypable keys
+ * darkened"): the key mask. A player name takes letters, digits and '_'. */
+static void key_mask(void) {
+	static const char name_chars[] =
+		"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+	struct osk_key_mask m = {{0}};
+	osk_key_mask_allow_only(&m, name_chars);
+	assert(!osk_key_mask_refuses(&m, 'q') && !osk_key_mask_refuses(&m, '_')
+		&& osk_key_mask_refuses(&m, ' ') && osk_key_mask_refuses(&m, '-')
+		&& !osk_key_mask_refuses(&m, '') && !osk_key_mask_refuses(NULL, ' ')
+		&& "the key mask refuses the wrong characters");
+	for(int profile = 0; profile < 2; profile++) {
+		char b[20] = ""; struct osk_frontend o;
+		reset(&o, b, sizeof(b), 16);
+		if(profile) osk_frontend_set_profile(&o, OSK_FRONT_PROFILE_NAME20);
+		/* no mask: every key of the page is live */
+		assert(osk_frontend_enabled(&o, OSK_FRONT_CHAR_FIRST + 19, true)
+			&& osk_frontend_enabled(&o, OSK_FRONT_SPACE, true)
+			&& osk_frontend_enabled(&o, OSK_FRONT_BACK, true));
+		osk_frontend_set_key_mask(&o, &m);
+		/* Letters: - . , / (cells 19, 27, 28, 29), Space and (empty text)
+		 * Backspace are dark; the letters are live -- the picture's state. */
+		for(int n = 0; n < 30; n++) {
+			char ch = osk_frontend_char(&o, n);
+			bool want = strchr(name_chars, ch) != NULL;
+			assert(osk_frontend_enabled(&o, OSK_FRONT_CHAR_FIRST + n, true) == want
+				&& "mask: a letter-page key has the wrong state");
+		}
+		assert(!osk_frontend_enabled(&o, OSK_FRONT_CHAR_FIRST + 19, true)
+			&& !osk_frontend_enabled(&o, OSK_FRONT_CHAR_FIRST + 27, true)
+			&& !osk_frontend_enabled(&o, OSK_FRONT_SPACE, true)
+			&& !osk_frontend_enabled(&o, OSK_FRONT_BACK, true)
+			&& "mask: an untypable key is not dark");
+		/* the mutator refuses it too: a PC keystroke cannot differ */
+		assert(osk_frontend_feed_char(&o, '-') == OSK_EV_NONE
+			&& osk_frontend_feed_char(&o, ' ') == OSK_EV_NONE && !b[0]);
+		push(" .a"); typing = true;
+		assert(step(&o, -1, false, 0, 0, true, true) == OSK_EV_CHANGED);
+		typing = false;
+		assert(!strcmp(b, "a") && "mask: a refused keystroke typed");
+		assert(osk_frontend_enabled(&o, OSK_FRONT_BACK, true)
+			&& "mask: Backspace stays dark with text to delete");
+		/* the D-pad steps over the dark keys: from l (cell 18) Right stays
+		 * (the row's last live key), and no walk ever rests on a dark key */
+		neutral(&o);
+		o.target = OSK_FRONT_CHAR_FIRST + 18;
+		step(&o, IB_GUI_RIGHT, false, 0, 0, false, true); neutral(&o);
+		assert(o.target == OSK_FRONT_CHAR_FIRST + 18
+			&& "mask: the D-pad landed on a dark key");
+		static const int walk[] = {IB_GUI_DOWN, IB_GUI_RIGHT, IB_GUI_DOWN,
+			IB_GUI_RIGHT, IB_GUI_RIGHT, IB_GUI_UP, IB_GUI_LEFT, IB_GUI_DOWN,
+			IB_GUI_DOWN, IB_GUI_LEFT, IB_GUI_LEFT, IB_GUI_LEFT, IB_GUI_UP};
+		for(size_t k = 0; k < sizeof(walk) / sizeof(walk[0]); k++) {
+			step(&o, walk[k], false, 0, 0, false, true); neutral(&o);
+			assert(osk_frontend_enabled(&o, o.target, true)
+				&& "mask: the highlight rests on a dark key");
+		}
+		/* the pointer resting on a dark key types nothing and lights nothing */
+		struct gutil_button_bounds r;
+		assert(osk_frontend_key_bounds(&o, 640, 480, OSK_FRONT_CHAR_FIRST + 19, &r));
+		float px = (float)r.x + (float)r.width / 2, py = (float)r.y + (float)r.height / 2;
+		int before = o.target;
+		step(&o, -1, true, px, py, false, true);
+		step(&o, -1, true, px, py, false, true);
+		assert(step(&o, IB_GUI_CLICK, true, px, py, false, true) == OSK_EV_NONE
+			&& !strcmp(b, "a") && o.target == before
+			&& "mask: the pointer typed or lit a dark key");
+		neutral(&o);
+		/* Symbols: only '_' is live, and the highlight goes to it */
+		o.target = OSK_FRONT_CHAR_FIRST;
+		step(&o, IB_GUI_PAGE, false, 0, 0, false, true); neutral(&o);
+		step(&o, IB_GUI_PAGE, false, 0, 0, false, true); neutral(&o);
+		assert(o.layout == 2);
+		int live = 0, at = -1;
+		for(int n = 0; n < 30; n++)
+			if(osk_frontend_enabled(&o, OSK_FRONT_CHAR_FIRST + n, true)) {
+				live++; at = n;
+			}
+		assert(live == 1 && osk_frontend_char(&o, at) == '_'
+			&& o.target == OSK_FRONT_CHAR_FIRST + at
+			&& "mask: Symbols does not open on its one live key");
+		/* B back to empty: Backspace goes dark and loses the highlight */
+		step(&o, IB_GUI_PREVIOUS, false, 0, 0, false, true); neutral(&o);
+		step(&o, IB_GUI_PREVIOUS, false, 0, 0, false, true); neutral(&o);
+		o.target = OSK_FRONT_BACK;
+		assert(step(&o, IB_GUI_CLICK, false, 0, 0, false, true) == OSK_EV_CHANGED
+			&& !b[0] && !osk_frontend_enabled(&o, OSK_FRONT_BACK, true)
+			&& o.target != OSK_FRONT_BACK
+			&& osk_frontend_enabled(&o, o.target, true)
+			&& "mask: an empty field keeps the highlight on Backspace");
+		/* NULL removes the mask; reset() does too */
+		osk_frontend_set_key_mask(&o, NULL);
+		assert(osk_frontend_enabled(&o, OSK_FRONT_SPACE, true)
+			&& osk_frontend_enabled(&o, OSK_FRONT_BACK, true)
+			&& osk_frontend_feed_char(&o, '-') == OSK_EV_CHANGED);
+		osk_frontend_set_key_mask(&o, &m);
+		reset(&o, b, sizeof(b), 16);
+		assert(!o.masked && osk_frontend_enabled(&o, OSK_FRONT_SPACE, true)
+			&& "reset() kept a caller's key mask");
+	}
+}
 int main(void) {
+	key_mask();
 	mutation(); geometry_and_coverage(); owner_and_events(); disconnected_keyboard_events(); keyboard_and_reveal();
 	directional_activation_with_background_pointer();
 	unbound_pc_keyboard();

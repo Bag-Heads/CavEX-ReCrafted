@@ -1,0 +1,65 @@
+[run-staged] run_id=b4_s2_s42 profile=split_anchor_6m
+[run-staged] requirement: launch 'DOL Stage Server' on the Wii first
+[run-staged] experimental CWRUN1 launch requested; this path is hardware-unconfirmed.
+[stage-mailbox] collecting stage manifest before staging new run
+[hello] {"status":"PASS","reason":"hello","protocol":"CWSTAGE4","capabilities":["put","fetch","manifest","runprep","run-experimental","auth","saves-list","saves-hash","saves-meta","saves-archive","spaced-paths","delete","usb-files"],"saves_protocol":1,"port":39019,"token_provisioned":true,"token_locked":false}
+[stage-auth] {"status":"PASS","reason":"auth_ok","bytes":0}
+[MANIFEST] C:\tmp\cavex-jobs\fix012-1104\wii\b4_s2\stage_mailbox\stage_manifest_before_run.json files=31 existing=10 missing=21 protocol=CWSTAGE4
+[hello] {"status":"PASS","reason":"hello","protocol":"CWSTAGE4","capabilities":["put","fetch","manifest","runprep","run-experimental","auth","saves-list","saves-hash","saves-meta","saves-archive","spaced-paths","delete","usb-files"],"saves_protocol":1,"port":39019,"token_provisioned":true,"token_locked":false}
+[stage-auth] {"status":"PASS","reason":"auth_ok","bytes":0}
+[fetch] {"status":"PASS","reason":"fetch","bytes":4592,"sha256":"371d5152e512ca1adb1c71d27279c17e466608ec233ce1bdaa9ab1ef2c9eaf52"}
+[FETCHED] sd:/apps/cavex-recrafted/cw_boot_trace.txt -> C:\tmp\cavex-jobs\fix012-1104\wii\b4_s2\stage_mailbox\previous_cw_boot_trace.txt bytes=4592 sha256=371d5152e512ca1adb1c71d27279c17e466608ec233ce1bdaa9ab1ef2c9eaf52 protocol=CWSTAGE4
+[hello] {"status":"PASS","reason":"hello","protocol":"CWSTAGE4","capabilities":["put","fetch","manifest","runprep","run-experimental","auth","saves-list","saves-hash","saves-meta","saves-archive","spaced-paths","delete","usb-files"],"saves_protocol":1,"port":39019,"token_provisioned":true,"token_locked":false}
+[stage-auth] {"status":"PASS","reason":"auth_ok","bytes":0}
+[fetch] {"status":"PASS","reason":"fetch","bytes":231,"sha256":"620436ad5f73cb3b34cb569b79dfed45bfc2e91b474e8d4d7a013748b6852397"}
+[FETCHED] sd:/apps/cavex-recrafted/cw_tel_trace.txt -> C:\tmp\cavex-jobs\fix012-1104\wii\b4_s2\stage_mailbox\previous_cw_tel_trace.txt bytes=231 sha256=620436ad5f73cb3b34cb569b79dfed45bfc2e91b474e8d4d7a013748b6852397 protocol=CWSTAGE4
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/fbguard_report.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/fault_report.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/fault_report.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/fbguard_report.txt
+[stage-mailbox] no previous sd:/lighting_bench.txt
+[hello] {"status":"PASS","reason":"hello","protocol":"CWSTAGE4","capabilities":["put","fetch","manifest","runprep","run-experimental","auth","saves-list","saves-hash","saves-meta","saves-archive","spaced-paths","delete","usb-files"],"saves_protocol":1,"port":39019,"token_provisioned":true,"token_locked":false}
+[stage-auth] {"status":"PASS","reason":"auth_ok","bytes":0}
+[fetch] {"status":"PASS","reason":"fetch","bytes":462,"sha256":"c0601fa3fea0dae8b8264e6b2896fc849564722034ef6c3f72565139b65fb8c7"}
+[FETCHED] sd:/previous_cw_stage_boot.txt -> C:\tmp\cavex-jobs\fix012-1104\wii\b4_s2\stage_mailbox\sd_previous_cw_stage_boot.txt bytes=462 sha256=c0601fa3fea0dae8b8264e6b2896fc849564722034ef6c3f72565139b65fb8c7 protocol=CWSTAGE4
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_2.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_2.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_3.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_3.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_4.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_4.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_5.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_5.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_6.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_6.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_7.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_7.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_8.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_8.txt
+[stage-mailbox] manifest=C:\tmp\cavex-jobs\fix012-1104\wii\b4_s2\stage_mailbox\stage_manifest_before_run.json fetched=3
+[run-staged] staging DOL and cw_run_args.txt via 192.0.2.2:39019
+WARNING: AllowDirty set: staged DOL may not be source-clean.
+[net] local 192.0.2.1/22 -> Wii netmask 255.255.252.0
+local launch-plan verifier failed: {"status":"FAIL","reason":"args_too_many_tokens"}
+At C:\tmp\cavex-jobs\fix012-1104\wii\b4clone\tools\stage_wii_dol.ps1:621 char:9
++         throw "local launch-plan verifier failed: $line"
++         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : OperationStopped: (local launch-pl...o_many_tokens"}:String) [], RuntimeException
+    + FullyQualifiedErrorId : local launch-plan verifier failed: {"status":"FAIL","reason":"args_too_many_tokens"}
+ 
+WARNING: [run-staged] run did not reach normal completion -- neutralizing sd:/apps/cavex-recrafted/cw_run_args.txt via 
+the stage server so no stale profile arms the next boot
+[local] C:\FixtureUser\AppData\Local\Temp\tmpB899.tmp bytes=2 sha256=32c4858e22cc2c967b42150fa550562a2c839c2cebcaab91cabdf6f4da020022
+[stage-auth] {"status":"PASS","reason":"auth_ok","bytes":0}
+[put-result] {"status":"PASS","reason":"staged","bytes":2,"sha256":"32c4858e22cc2c967b42150fa550562a2c839c2cebcaab91cabdf6f4da020022"}
+[PUT] C:\FixtureUser\AppData\Local\Temp\tmpB899.tmp -> sd:/apps/cavex-recrafted/cw_run_args.txt bytes=2 sha256=32c4858e22cc2c967b42150fa550562a2c839c2cebcaab91cabdf6f4da020022 protocol=CWSTAGE4
+[run-staged] cw_run_args.txt neutralized (comment-only; hw_run_parse_file treats it as disabled)
+stage_wii_dol.ps1 failed with exit code 1
+At C:\tmp\cavex-jobs\fix012-1104\wii\b4clone\tools\run_staged_wii_hardware.ps1:689 char:5
++     throw "stage_wii_dol.ps1 failed with exit code $LASTEXITCODE"
++     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : OperationStopped: (stage_wii_dol.p...ith exit code 1:String) [], RuntimeException
+    + FullyQualifiedErrorId : stage_wii_dol.ps1 failed with exit code 1
+ 

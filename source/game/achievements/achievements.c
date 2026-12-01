@@ -57,6 +57,7 @@
 #include "../../platform/thread.h"
 #include "../../platform/time.h"
 #include "achievements.h"
+#include "../stats/stats_beta.h" /* STATS-PARITY r2: rider fall cm */
 
 /* ---------------------------------------------------------------- 1. state */
 
@@ -213,6 +214,7 @@ static struct {
 	bool managed;
 	bool incomplete;
 	bool blocked, retry;
+	bool checkpoint_forced; /* STATS-HITCH: a non-autosave checkpoint is pending */
 	uint8_t mode;
 } s_route[CW_ACH_SLOT_COUNT];
 static char s_profiles[CW_ACH_SLOT_COUNT][CW_PROFILE_ID_MAX + 1];
@@ -222,11 +224,65 @@ static bool s_save_requested[CW_ACH_SLOT_COUNT], s_save_error_ack[CW_ACH_SLOT_CO
 static uint32_t s_save_serial[CW_ACH_SLOT_COUNT];
 static uint32_t s_coalescer_rebuilds;
 static bool s_in_tick, s_tick_save_attempted[CW_ACH_SLOT_COUNT];
+/* STATS-HITCH (maintainer 2026-11-30, "Full Beta-like fix (Recommended)").
+ * The PERIODIC world autosave checkpoint (sub GE_CHECKPOINT_AUTOSAVE, emitted
+ * only by server_local's 30 s autosave) writes the profile only when an
+ * achievement unlock or the progress-incomplete flag is unsaved, or the last
+ * write failed (the existing automatic retry). Plain counters (jumps, mined,
+ * crafted, damage, kills, time, distance, ...) wait. Every other checkpoint
+ * (portal / guest travel / world change: any other sub) writes exactly as
+ * before. Independently of any checkpoint, achievements_tick starts a write
+ * once the oldest unsaved change is s_background_save_ms (5 min) old, so a
+ * power cut loses at most 5 min of counters plus the few frames the
+ * cooperative write takes, while the game loop runs. Before this every
+ * autosave paid the cooperative write's SD fopen/fsync/rename steps on the
+ * main thread (~0.2 s frame on b17 far_walk_6m), because STATS-PARITY makes
+ * play time and distance dirty every frame. Beta 1.7.3 never ties the stats
+ * write to the world save: StatFileWriter.func_27178_d:194-199 (every tick,
+ * Minecraft.runTick:937) hands a dirty map to a background
+ * ThreadStatSyncherSend at most every 100 ticks (StatsSyncher:130,164-165),
+ * and writes synchronously only on a screen change (Minecraft:408), world
+ * change (:1256-1257) and shutdown (:447-448). Session end, unbind, Save &
+ * Quit / shutdown (achievements_flush_all), Retry and the stats-save screen
+ * are NOT gated.
+ * s_urgent_seq counts unsaved achievement-state changes; s_saved_seq is its
+ * value in the last written snapshot, s_inflight_seq in the cooperative
+ * job's. Ages use persist_now_ms(), a uint32 millisecond clock that wraps
+ * modulo 2^32 (never clamps), compared only as uint32 differences; the
+ * oldest unsaved change is s_dirty_since_ms when s_dirty_aged is set, and
+ * s_inflight_ms is when the job's snapshot was taken. */
+static uint32_t s_urgent_seq[CW_ACH_SLOT_COUNT], s_saved_seq[CW_ACH_SLOT_COUNT];
+static uint32_t s_inflight_seq[CW_ACH_SLOT_COUNT], s_inflight_ms[CW_ACH_SLOT_COUNT];
+static uint32_t s_dirty_since_ms[CW_ACH_SLOT_COUNT];
+static bool s_dirty_aged[CW_ACH_SLOT_COUNT];
+static uint32_t s_background_save_ms = ACH_BACKGROUND_SAVE_MS;
+static uint32_t (*s_persist_clock)(void);
+void achievements_debug_set_persist_clock(uint32_t (*fn)(void)) { s_persist_clock = fn; }
+void achievements_debug_set_background_save_ms(uint32_t ms) { s_background_save_ms = ms; }
 uint32_t achievements_debug_coalescer_rebuilds(void) { return s_coalescer_rebuilds; }
 static uint64_t s_next_epoch;
 
 static bool lifecycle_event(const struct game_event* ev) {
 	return ev->kind >= GE_SESSION_BEGIN;
+}
+
+/* Caller holds s_lock. An unsaved change the next checkpoint must write
+ * (STATS-HITCH): a first unlock or the progress-incomplete flag. */
+static void mark_dirty(struct ach_slot* s) {
+	s->status.dirty = true;
+	s_urgent_seq[s - s_slot]++;
+}
+
+/* Caller holds s_lock; now_ms (persist_now_ms) was read outside it. */
+static void note_unsaved_age_locked(unsigned i, uint32_t now_ms) {
+	if(!s_slot[i].status.dirty) s_dirty_aged[i] = false;
+	else if(!s_dirty_aged[i]) { s_dirty_aged[i] = true; s_dirty_since_ms[i] = now_ms; }
+}
+
+/* Caller holds s_lock. Wrap-safe: uint32 modulo difference, valid for ages
+ * below 2^32 ms (49.7 days); the deadline write keeps real ages near 5 min. */
+static bool unsaved_age_due_locked(unsigned i, uint32_t now_ms) {
+	return s_dirty_aged[i] && (uint32_t)(now_ms - s_dirty_since_ms[i]) >= s_background_save_ms;
 }
 
 /* Caller holds s_lock. An admitted epoch may still be in stats_profile_load
@@ -236,7 +292,7 @@ static void mark_incomplete(struct ach_slot* s, unsigned slot) {
 	if(s_route[slot].managed) s_route[slot].incomplete = true;
 	else {
 		s->profile.progress_incomplete = 1;
-		s->status.dirty = true;
+		mark_dirty(s);
 	}
 }
 
@@ -286,10 +342,18 @@ bool achievements_lifecycle_pending(void) {
  * full window means the backdated info hint can always be expressed without
  * clamping at 0, including on the very first frame after init. */
 static uint32_t module_now_ms(void) {
-	int32_t d = time_diff_ms(time_get(), s_epoch);
+	int32_t d = time_diff_ms(s_epoch, time_get());
 	if(d < 0)
 		d = 0;
 	return ACH_NOTICE_WINDOW_MS + (uint32_t)d;
+}
+
+/* STATS-HITCH: the persistence-age clock. Milliseconds since init, reduced
+ * modulo 2^32 (never clamped, unlike module_now_ms above, whose int32
+ * difference freezes after ~24.8 days); never read under the lock. */
+static uint32_t persist_now_ms(void) {
+	if(s_persist_clock) return s_persist_clock();
+	return (uint32_t)(time_diff_us(s_epoch, time_get()) / 1000u);
 }
 
 /* ------------------------------------------------------- 2. table helpers */
@@ -778,6 +842,8 @@ void game_event_emit(const struct game_event* ev) {
 			return;
 		}
 		if(ev->kind != GE_SESSION_END) s_route[ev->who.slot].retry = true;
+		if(ev->kind == GE_SESSION_CHECKPOINT && ev->sub != GE_CHECKPOINT_AUTOSAVE)
+			s_route[ev->who.slot].checkpoint_forced = true;
 		/* Saves are barriers, not counted gameplay facts. An outstanding
 		 * checkpoint already covers this epoch's next main-thread drain. */
 		if(ev->kind == GE_SESSION_CHECKPOINT
@@ -995,7 +1061,8 @@ static bool ach_award(struct ach_slot* s, int i, uint64_t increment,
 												: STATS_FIRST_LOCAL);
 	if(i == 0)
 		hint_refresh(s); /* openInventory just unlocked: the hint is done */
-	s->status.dirty = true;
+	if(!was_unlocked) mark_dirty(s); /* an unlock: the next checkpoint writes */
+	else s->status.dirty = true;    /* a repeat is a plain counter */
 	return true;
 }
 
@@ -1006,8 +1073,16 @@ static void ride_origin_reset(struct ach_slot* s) {
 
 /* EntityPlayer.addMountedMovementStat's rail rule [design 1.1 row 11, 5.1]:
  * the origin is set on the first mounted move after a reset and NOT checked
- * on that same event (Beta's `else if`); every later one compares the SQUARED
- * integer block distance against 1000. */
+ * on that same event (Beta's `else if`); every later one tests
+ * `origin.getSqDistanceTo(floor(pos)) >= 1000D` [EntityPlayer.java:878-885].
+ * Despite its name, Beta's getSqDistanceTo RETURNS THE ROOT:
+ * `Math.sqrt(l * l + i1 * i1 + j1 * j1)` on Java ints
+ * [ChunkCoordinates.java:64-70; RetroMCP src_original ChunkCoordinates.java:
+ * 40-45], so On A Rail needs 1000 BLOCKS, as its description says
+ * (PR-ACH-MONSTER: the old `sum >= 1000` awarded it at ~31.6 blocks). For a
+ * non-negative int, sqrt(sum) >= 1000 exactly when sum >= 1000000; the sum is
+ * formed with Java's wrapping int arithmetic, and a wrapped negative sum is
+ * NaN under Math.sqrt, which never passes. */
 static void rail_rule(struct ach_slot* s, const struct ach_fold* f,
 					  enum stats_column column, uint32_t now_ms) {
 	/* GE_RIDE{minecart} is ORDERED, so this only ever sees ONE ride tick at a
@@ -1021,10 +1096,11 @@ static void rail_rule(struct ach_slot* s, const struct ach_fold* f,
 		s->ride_z = f->ride_z;
 		return;
 	}
-	int64_t dx = (int64_t)s->ride_x - (int64_t)f->ride_x;
-	int64_t dy = (int64_t)s->ride_y - (int64_t)f->ride_y;
-	int64_t dz = (int64_t)s->ride_z - (int64_t)f->ride_z;
-	if(dx * dx + dy * dy + dz * dz >= 1000)
+	uint32_t dx = (uint32_t)s->ride_x - (uint32_t)f->ride_x;
+	uint32_t dy = (uint32_t)s->ride_y - (uint32_t)f->ride_y;
+	uint32_t dz = (uint32_t)s->ride_z - (uint32_t)f->ride_z;
+	int32_t sum = (int32_t)(dx * dx + dy * dy + dz * dz); /* Java int wrap */
+	if(sum >= 1000000)
 		ach_award(s, 11, f->count, column, now_ms);
 }
 
@@ -1259,9 +1335,23 @@ static void apply_fold(struct ach_slot* s, const struct ach_fold* f,
 			 * is ORDERED, so this is always ONE fall with its own distance:
 			 * Beta's one addStat per qualifying fall falls straight out. */
 			assert(f->count == 1u);
-			if(!pig_fall_qualifies(f->fall)
-			   || !ach_award(s, 15, f->count, column, now_ms))
-				return;
+			{
+				/* STATS-PARITY r2: the same landing also reaches the rider's
+				 * fallOneCm -- EntityPig.fall:71-72 -> EntityLiving.fall:
+				 * 440-441 -> Entity.fall:528-530 (riddenByEntity.fall(f)) ->
+				 * EntityPlayer.fall:783-785: `f >= 2.0F` then
+				 * (int)Math.round((double)f * 100D). Counted for the rider
+				 * this event names, before the achievement test, in Beta's
+				 * order (the rider's fall runs inside super.fall). */
+				int32_t cm = stats_beta_fall_cm(f->fall);
+				bool counted = cm > 0;
+				if(counted)
+					add_general(s, 2002u, column, (uint64_t)cm);
+				bool awarded = pig_fall_qualifies(f->fall)
+					&& ach_award(s, 15, f->count, column, now_ms);
+				if(!counted && !awarded)
+					return;
+			}
 			break;
 
 		/* -- client-decided facts ------------------------------------- */
@@ -1287,7 +1377,12 @@ static void apply_fold(struct ach_slot* s, const struct ach_fold* f,
 		case GE_RIDE:
 			if(f->sub < GE_MOUNT_KIND_COUNT)
 				add_general(s, s_mount_stat[f->sub], column, f->amount);
-			if(f->sub == GE_MOUNT_MINECART)
+			/* STATS-PARITY r2: minecartOneCm is client-owned and counts
+			 * online too (StatList.java:28), but onARail is an Achievement,
+			 * which an online client's EntityClientPlayerMP.addStat:148-155
+			 * drops -- the server decides it. So the rail rule runs for the
+			 * local column only. */
+			if(f->sub == GE_MOUNT_MINECART && column == STATS_COLUMN_LOCAL)
 				rail_rule(s, f, column, now_ms);
 			break;
 		case GE_RIDE_END: ride_origin_reset(s); break;
@@ -1446,7 +1541,7 @@ static void drain_coalescers_locked(uint32_t now_ms) {
 			 * so whoever sets it marks the slot dirty (R2 MED 7). */
 			s->profile.progress_incomplete = 1;
 			s->status.progress_incomplete = true;
-			s->status.dirty = true;
+			mark_dirty(s);
 		}
 		if(!s->co.used) { s->co.overflow = false; continue; }
 		for(uint16_t e = 0; e < s->co.used; e++) {
@@ -1620,7 +1715,7 @@ bool achievements_init(const char* data_root) {
 		/* The module's whole mutable state, in ONE MEM2 block -- never MEM1
 		 * .bss. See struct ach_block. */
 		s_blk = s_alloc ? s_alloc(sizeof(struct ach_block))
-						: mem2_alloc(sizeof(struct ach_block));
+						: mem2_alloc_tagged(sizeof(struct ach_block), MEM2_T_UI);
 		if(s_blk)
 			memset(s_blk, 0, sizeof(*s_blk));
 	}
@@ -1739,6 +1834,8 @@ enum ach_bind_status achievements_bind(uint8_t slot, uint64_t generation,
 
 	thread_mutex_lock(&s_lock);
 	memset(&s->status, 0, sizeof(s->status));
+	s_saved_seq[slot] = s_urgent_seq[slot]; /* the loaded profile is the written one */
+	s_dirty_aged[slot] = false;
 	s->status.bound = true;
 	s->status.mode = (uint8_t)mode;
 	s->status.generation = generation;
@@ -1783,12 +1880,16 @@ void achievements_debug_notice_hook(void (*fn)(uint8_t slot, int16_t ach_id)) {
  * return a snapshot with the counter bumped and the reason not yet stored. */
 
 static void save_result(struct ach_slot* s, enum stats_save_status st,
-	const struct stats_profile* snapshot) {
+	const struct stats_profile* snapshot, uint32_t seq) {
 	thread_mutex_lock(&s_lock);
 	unsigned i = s - s_slot;
 	if(st == STATS_SAVE_OK) {
 		s_save_serial[i]++;
+		s_saved_seq[i] = seq;
 		s->status.dirty = snapshot && memcmp(snapshot, &s->profile, sizeof(*snapshot)) != 0;
+		/* Changes left after a cooperative snapshot are no older than it. */
+		s_dirty_aged[i] = s->status.dirty;
+		s_dirty_since_ms[i] = s_inflight_ms[i];
 		s->profile.main_was_corrupt = 0;
 		s->status.last_save_error = STATS_SAVE_OK;
 		s_route[i].blocked = false;
@@ -1809,7 +1910,7 @@ static void save_step(unsigned i) {
 		fprintf(stderr, "[achievements] background survivor profile=%s result=%u\n", save->snapshot.profile_id, save->job.result);
 		return; /* A survivor never certifies the canonical profile as durable. */
 	}
-	save_result(&s_slot[i], save->job.result, &save->snapshot);
+	save_result(&s_slot[i], save->job.result, &save->snapshot, s_inflight_seq[i]);
 }
 
 static void flush_slot(struct ach_slot* s) {
@@ -1823,16 +1924,20 @@ static void flush_slot(struct ach_slot* s) {
 		/* Success may leave later applied facts dirty. Explicit off-frame flush
 			* commits those too; a failed attempt is never silently retried. */
 	}
+	uint32_t now_ms = persist_now_ms(); /* the clock is never read under the lock */
 	thread_mutex_lock(&s_lock);
 	bool go = s->status.dirty;
+	uint32_t seq = s_urgent_seq[i];
 	if(go && s_in_tick) s_tick_save_attempted[i] = true;
 	if(go && s_cooperative_saves) {
+		s_inflight_seq[i] = seq;
+		s_inflight_ms[i] = now_ms; /* snapshot time */
 		save->snapshot = s->profile;
 		stats_save_begin(&save->job, s_stats_dir, &save->snapshot);
 		save->active = true;
 	}
 	thread_mutex_unlock(&s_lock);
-	if(go && !s_cooperative_saves) save_result(s, stats_profile_save(s_stats_dir, &s->profile), NULL);
+	if(go && !s_cooperative_saves) save_result(s, stats_profile_save(s_stats_dir, &s->profile), NULL, seq);
 }
 
 void achievements_set_cooperative_saves(bool enabled) { s_cooperative_saves = enabled; }
@@ -1912,6 +2017,18 @@ static bool begin_owner(const struct game_event* ev) {
 	return retained || achievements_bind(i, ev->who.generation, s_profiles[i], ev->sub) == ACH_BIND_OK;
 }
 
+/* STATS-HITCH: does this periodic autosave checkpoint have to write? Yes
+ * when an unlock or the incomplete flag is not yet in the written (or
+ * in-flight) snapshot, or the last write failed (the automatic retry). */
+static bool autosave_write_due(unsigned i) {
+	thread_mutex_lock(&s_lock);
+	const struct ach_save* save = &s_blk->save[i];
+	uint32_t written = save->active && !save->job.rescue ? s_inflight_seq[i] : s_saved_seq[i];
+	bool due = s_route[i].blocked || s_urgent_seq[i] != written;
+	thread_mutex_unlock(&s_lock);
+	return due;
+}
+
 static void drain_lifecycle_ring(bool overflow, uint32_t now_ms) {
 	thread_mutex_lock(&s_lock);
 	unsigned count = overflow ? s_ovf_count : s_ring_count;
@@ -1923,6 +2040,14 @@ static void drain_lifecycle_ring(bool overflow, uint32_t now_ms) {
 		unsigned i = ev.who.slot;
 		struct ach_slot* s = &s_slot[i];
 		bool match = s->status.bound && s->status.generation == ev.who.generation;
+		/* A forced checkpoint folded into this pending one (emit dedup) makes
+		 * it forced: a world change is never deferred (STATS-HITCH). */
+		bool deferrable = ev.kind == GE_SESSION_CHECKPOINT && ev.sub == GE_CHECKPOINT_AUTOSAVE;
+		if(ev.kind == GE_SESSION_CHECKPOINT && s_route[i].checkpoint == ev.who.generation) {
+			if(s_route[i].checkpoint_forced) deferrable = false;
+			s_route[i].checkpoint_forced = false;
+			s_route[i].checkpoint = 0; /* consumed at the pop: a later emit queues its own event */
+		}
 		if(overflow) { s_ovf_head = (s_ovf_head + 1) % CW_ACH_OVERFLOW_CAPACITY; s_ovf_count--; }
 		else { s_ring_head = (s_ring_head + 1) % CW_ACH_RING_CAPACITY; s_ring_count--; }
 		if(!lifecycle_event(&ev)) {
@@ -1939,6 +2064,9 @@ static void drain_lifecycle_ring(bool overflow, uint32_t now_ms) {
 				s_control_overflow |= 1u << i;
 				thread_mutex_unlock(&s_lock);
 			}
+		} else if(match && deferrable && !autosave_write_due(i)) {
+			/* Periodic autosave, only plain counters unsaved: they wait for
+			 * the 5-min deadline in achievements_tick (STATS-HITCH). */
 		} else if(match) {
 			bool already_saving = s_blk->save[i].active;
 			flush_slot(s);
@@ -1951,10 +2079,6 @@ static void drain_lifecycle_ring(bool overflow, uint32_t now_ms) {
 			}
 			thread_mutex_unlock(&s_lock);
 		}
-		thread_mutex_lock(&s_lock);
-		if(ev.kind == GE_SESSION_CHECKPOINT && s_route[i].checkpoint == ev.who.generation)
-			s_route[i].checkpoint = 0;
-		thread_mutex_unlock(&s_lock);
 	}
 }
 
@@ -1963,6 +2087,7 @@ void achievements_tick(void) {
 	s_in_tick = true;
 	memset(s_tick_save_attempted, 0, sizeof(s_tick_save_attempted));
 	uint32_t now_ms = module_now_ms();
+	uint32_t persist_ms = persist_now_ms();
 	for(unsigned i = 0; i < CW_ACH_SLOT_COUNT; i++) {
 		thread_mutex_lock(&s_lock);
 		bool retry = s_route[i].retry && !s_route[i].checkpoint;
@@ -1997,7 +2122,7 @@ void achievements_tick(void) {
 				thread_mutex_lock(&s_lock);
 				if(stats_profile_id_valid(s_slot[i].status.profile_id)) {
 					s_slot[i].profile.progress_incomplete = 1;
-					s_slot[i].status.progress_incomplete = s_slot[i].status.dirty = true;
+					s_slot[i].status.progress_incomplete = true; mark_dirty(&s_slot[i]);
 				}
 				drain_coalescers_locked(now_ms);
 				s_control_overflow &= ~(1u << i);
@@ -2009,6 +2134,15 @@ void achievements_tick(void) {
 			s_save_requested[i] = false; flush_slot(&s_slot[i]);
 		}
 		save_step(i);
+		/* STATS-HITCH deadline: the oldest unsaved change is 5 min old. Not
+		 * while a job runs (its result re-ages what it left) or after a
+		 * failed write (the existing retry paths own that). */
+		thread_mutex_lock(&s_lock);
+		note_unsaved_age_locked(i, persist_ms);
+		bool deadline = s_slot[i].status.bound && !s_blk->save[i].active && !s_route[i].blocked
+			&& unsaved_age_due_locked(i, persist_ms);
+		thread_mutex_unlock(&s_lock);
+		if(deadline) { flush_slot(&s_slot[i]); save_step(i); }
 	}
 	s_in_tick = false;
 }

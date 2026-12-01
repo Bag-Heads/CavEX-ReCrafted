@@ -28,6 +28,7 @@
 #endif
 
 #include "support/test_fixture_dir.h"
+#include "game/achievements/game_event.h"
 
 #include "block/blocks.h"
 #include "block/blocks_data.h"
@@ -48,6 +49,7 @@
 #include "particle.h"
 #include "platform/thread.h"
 #include "platform/input_owner.h" /* O07 D1-2: input_player_bind */
+#include "game/autopilot.h" /* FLYFIX: the real far_walk walker (autopilot_tick) */
 
 #define CAVEWII_F1_DISPATCH_ONLY
 #include "../source/main.c"
@@ -1180,6 +1182,165 @@ static void d1_phase_offset(uint32_t id, int phase) {
 	d1_end(name, cart, 1);
 }
 
+/* ===================================================================== */
+/* Test 14 (C61 GUEST-JUMP-LATCH): the split guest's JUMP cart get-off   */
+/* is latched per input frame (main.c's once-per-frame hook) and taken   */
+/* ONCE by the next guest owned-walk tick. RED on 029a11b62: the guest   */
+/* tick read its one-frame edge, so a press on a frame that ran no tick  */
+/* was lost (FV5 finding 2: P2 still seated 12 s after the press).       */
+/* ===================================================================== */
+static int c61_failures;
+#define C61_CHECK(cond, what) do { \
+	if(!(cond)) { \
+		fprintf(stderr, "    C61 FAIL: %s (%s:%d)\n", what, __func__, __LINE__); \
+		c61_failures++; \
+	} \
+} while(0)
+
+static struct entity* c61_guest;
+
+/* One 60 Hz frame in main.c order for the guest: the per-frame hook sees the
+ * guest's owned frame, then `ticks` guest ticks walk with that same frame. */
+static void c61_frame(bool jump, int ticks) {
+	struct input_player_frame f;
+	memset(&f, 0, sizeof f);
+	f.connected = true;
+	f.down[IB_JUMP] = jump;
+	f.pressed[IB_JUMP] = jump;
+	c61_guest->data.local_player.capture_input = true;
+	entity_local_player_guest_ride_action_frame(&f, true);
+	for(int t = 0; t < ticks; t++)
+		(void)entity_local_player_walk_owned(c61_guest, &gstate.players[1], &f);
+}
+
+static struct entity* c61_ride(uint32_t id) {
+	minecart_ride_client_state_reset(&gstate.players[1].ride, NULL, false);
+	struct entity* cart = spawn_client_minecart(id, 8.5F, 101.0F, 4.5F);
+	publish_occupancy(id, true, c61_guest->id, 90, 0, 0);
+	assert(cart->data.minecart.occupied
+		   && cart->data.minecart.occupant_id == c61_guest->id);
+	c61_guest->pos[0] = cart->pos[0];
+	c61_guest->pos[1] = cart->pos[1] + 1.0F;
+	c61_guest->pos[2] = cart->pos[2];
+	c61_frame(false, 1); /* one settled ridden tick, no input */
+	return cart;
+}
+
+static void c61_end(const char* name, struct entity* cart, bool want_off) {
+	char what[160];
+	const struct minecart_ride_client_state* r = &gstate.players[1].ride;
+	if(want_off) {
+		snprintf(what, sizeof what, "%s: guest cart predicted detached", name);
+		C61_CHECK(!cart->data.minecart.occupied, what);
+		snprintf(what, sizeof what, "%s: guest ride intent is ONE leave", name);
+		C61_CHECK(r->pending && !r->desired_occupied
+				  && r->target_id == cart->id && r->next_request_seq == 1, what);
+	} else {
+		snprintf(what, sizeof what, "%s: guest still riding", name);
+		C61_CHECK(cart->data.minecart.occupied
+				  && cart->data.minecart.occupant_id == c61_guest->id
+				  && !r->pending, what);
+	}
+	snprintf(what, sizeof what, "%s: no pending guest latch left", name);
+	C61_CHECK(!r->action_latched, what);
+	snprintf(what, sizeof what, "%s: host ride untouched", name);
+	C61_CHECK(!gstate.players[0].ride.pending
+			  && !gstate.players[0].ride.action_latched, what);
+	destroy_client_entity(cart->id);
+	c61_frame(false, 1);
+}
+
+static void test_c61_guest_jump_latch(void) {
+	printf("  test_c61_guest_jump_latch\n");
+	reset_ride_state();
+	clear_transport();
+	struct entity* saved = gstate.players[1].local_player;
+	c61_guest = calloc(1, sizeof(*c61_guest));
+	assert(c61_guest);
+	entity_local_player(4343, c61_guest, &gstate.world);
+	gstate.players[1].local_player = c61_guest;
+	struct entity* cart;
+
+	/* (1) THE finding: a short tap on a frame with no tick, released before
+	 * the next frame's tick -> the guest gets off, exactly once. */
+	cart = c61_ride(1400);
+	c61_frame(true, 0);
+	c61_frame(false, 0);
+	c61_frame(false, 1);
+	c61_frame(false, 1);
+	c61_end("zero-tick tap", cart, true);
+
+	/* (2) All three 60 Hz / 20 TPS phases of a one-frame tap. */
+	for(int phase = 0; phase < 3; phase++) {
+		cart = c61_ride(1401 + (uint32_t)phase);
+		for(int f = 0; f < 9; f++)
+			c61_frame(f == 1, ((f + phase) % 3 == 0) ? 1 : 0);
+		char name[32];
+		snprintf(name, sizeof name, "phase %d", phase);
+		c61_end(name, cart, true);
+	}
+
+	/* (3) A press inside a 3-tick catch-up frame acts once. */
+	cart = c61_ride(1404);
+	c61_frame(true, 3);
+	c61_frame(false, 1);
+	c61_end("press inside catch-up", cart, true);
+
+	/* (4) Ineligible frame (menu/controller loss) after a zero-tick tap
+	 * clears it: never acted on later. */
+	cart = c61_ride(1405);
+	c61_frame(true, 0);
+	{
+		struct input_player_frame lost;
+		memset(&lost, 0, sizeof lost);
+		entity_local_player_guest_ride_action_frame(&lost, true);
+	}
+	c61_frame(false, 1);
+	c61_frame(false, 1);
+	c61_end("controller lost before tick", cart, false);
+
+	/* (4b) R58 (Sol): the global pause / Wii Power quit-save dialog. The
+	 * split input update skips paused frames, so the guest's capture_input
+	 * stays true there. A tap DURING the dialog, then cancel + resume, must
+	 * never dismount P2; the per-frame hook runs (and is called here) on
+	 * every paused frame. */
+	cart = c61_ride(1406);
+	gstate.paused = true;
+	c61_frame(true, 0);  /* tap while the dialog is up, capture_input true */
+	c61_frame(false, 0);
+	gstate.paused = false; /* cancel the save, resume */
+	c61_frame(false, 1);
+	c61_frame(false, 1);
+	c61_end("tap during pause dialog", cart, false);
+
+	/* (4c) A zero-tick tap latched BEFORE the dialog opens is cleared by
+	 * the first paused frame, not fired after resume. */
+	cart = c61_ride(1407);
+	c61_frame(true, 0);
+	gstate.paused = true;
+	c61_frame(false, 0);
+	C61_CHECK(!gstate.players[1].ride.action_latched,
+			  "pause opened: the guest latch is cleared");
+	gstate.paused = false;
+	c61_frame(false, 1);
+	c61_frame(false, 1);
+	c61_end("tap before pause dialog", cart, false);
+
+	/* (5) No ride: a JUMP press latches nothing (plain jumps stay held-key
+	 * physics, frame.down). */
+	minecart_ride_client_state_reset(&gstate.players[1].ride, NULL, false);
+	c61_frame(true, 0);
+	C61_CHECK(!gstate.players[1].ride.action_latched,
+			  "not riding: no latch taken");
+
+	gstate.players[1].local_player = saved;
+	minecart_ride_client_state_reset(&gstate.players[1].ride, NULL, false);
+	free(c61_guest);
+	c61_guest = NULL;
+	printf("    C61 failures: %d\n", c61_failures);
+	assert(c61_failures == 0);
+}
+
 static void test_d1_ride_action_handoff(void) {
 	printf("  test_d1_ride_action_handoff\n");
 	struct entity* cart;
@@ -1424,6 +1585,464 @@ static void test_d1_ride_action_handoff(void) {
 /* ===================================================================== */
 /* main                                                                   */
 /* ===================================================================== */
+/* ===================================================================== */
+/* Interp goldens (fix012 item 3, choppy vehicle motion): Beta's per-tick  */
+/* positions for the rider seat and for remote cart/boat approach.         */
+/* ===================================================================== */
+static void send_entity_move(uint32_t id, float x, float y, float z,
+							 uint8_t approach_ticks) {
+	struct client_rpc rpc = {
+		.type = CRPC_ENTITY_MOVE,
+		.payload.entity_move = {
+			.entity_id = id,
+			.pos = {x, y, z},
+			.approach_ticks = approach_ticks,
+		},
+	};
+	clin_process(&rpc);
+}
+
+static void send_entity_velocity(uint32_t id, float vx, float vy, float vz) {
+	struct client_rpc rpc = {
+		.type = CRPC_ENTITY_VELOCITY,
+		.payload.entity_velocity = {
+			.entity_id = id,
+			.vel = {vx, vy, vz},
+		},
+	};
+	clin_process(&rpc);
+}
+
+static struct entity* spawn_client_boat(uint32_t id, float x, float y, float z) {
+	struct client_rpc rpc = {
+		.type = CRPC_SPAWN_BOAT,
+		.payload.spawn_boat = {
+			.entity_id = id,
+			.pos = {x, y, z},
+			.vel = {0, 0, 0},
+			.yaw = 0.0F,
+			.shake_dir = 1,
+		},
+	};
+	clin_process(&rpc);
+	struct entity** pp = dict_entity_get(gstate.entities, id);
+	assert(pp && *pp && (*pp)->type == ENTITY_BOAT);
+	return *pp;
+}
+
+/* R24 (Sol review of PR-ACH-MONSTER): the PRODUCTION On A Rail emission.
+ * Beta EntityPlayer.addMountedMovementStat [EntityPlayer.java:868-893]:
+ *   i = Math.round(MathHelper.sqrt_double(d*d+d1*d1+d2*d2) * 100F)  -- float;
+ *   origin/threshold read floor(rider posX/posY/posZ), the rider's posY being
+ *   cart.posY - 0.30000001192092896 + (1.62F - 0.5F) ~ cartY + 0.82
+ *   [Entity.java:1018-1020, EntityMinecart.java:72-74, EntityPlayer.java:528-530].
+ * RED on 43c28d495: the double chain gives 0 cm for the 0.005 step (no event),
+ * and the camera seat (cartY + 1.0) floors 72.1 to 73 instead of 72. */
+static unsigned s_ride_events;
+static struct game_event s_ride_event[8];
+void __real_game_event_emit(const struct game_event* ev);
+void __wrap_game_event_emit(const struct game_event* ev) {
+	if(ev->kind == GE_RIDE && s_ride_events < 8)
+		s_ride_event[s_ride_events++] = *ev;
+	__real_game_event_emit(ev);
+}
+
+static void rail_step(struct entity* cart, float x, float y, float z) {
+	glm_vec3_copy(cart->pos, cart->pos_old);
+	cart->pos[0] = x;
+	cart->pos[1] = y;
+	cart->pos[2] = z;
+	s_ride_events = 0;
+	tick_local_player();
+}
+
+static void test_rail_stat_emission(uint32_t id) {
+	printf("  test_rail_stat_emission: cart=%u\n", id);
+	reset_ride_state();
+	struct entity* lp = gstate.players[0].local_player;
+	const uint64_t saved_epoch = gstate.players[0].achievement_epoch;
+	gstate.players[0].achievement_epoch = 77;
+	struct entity* cart = spawn_client_minecart(id, 0.5F, 64.5F, 0.5F);
+	publish_occupancy(id, true, lp->id, 43, 0, 0);
+	assert(cart->data.minecart.occupied);
+	lp->pos[0] = 3.0F;
+	lp->pos[1] = 66.0F;
+	lp->pos[2] = 3.0F;
+	/* Mount tick (walking pose -> seat): Sol's origin (0.5, 64.5, 0.5). */
+	rail_step(cart, 0.5F, 64.5F, 0.5F);
+	assert(s_ride_events == 1);
+	assert(s_ride_event[0].authority == GE_AUTH_CLIENT
+		&& s_ride_event[0].sub == GE_MOUNT_MINECART
+		&& s_ride_event[0].who.slot == 0 && s_ride_event[0].who.generation == 77);
+	assert(s_ride_event[0].u.ride.x == 0 && s_ride_event[0].u.ride.y == 65
+		&& s_ride_event[0].u.ride.z == 0); /* 64.5 + 0.82 = 65.32 */
+	/* Sol case 2 (in this fixture's resident column): cart y 72.1 puts the
+	 * Beta rider at 72.92 -> floor 72; the camera seat 73.1 would say 73. */
+	rail_step(cart, 8.5F, 72.1F, 4.5F);
+	printf("    y=%d cm=%d\n", s_ride_event[0].u.ride.y, s_ride_event[0].u.ride.cm);
+	assert(s_ride_events == 1 && s_ride_event[0].u.ride.x == 8
+		&& s_ride_event[0].u.ride.y == 72 && s_ride_event[0].u.ride.z == 4);
+	/* Sol case 1, the float chain: a 0.005F-sized step counts 1 cm in Beta
+	 * (float sqrt -> 0.005F, * 100F -> 0.5F, Math.round -> 1); the double
+	 * chain rounded 0.49999998 to 0 and emitted nothing. */
+	rail_step(cart, 0.005F, 70.0F, 0.5F);
+	rail_step(cart, 0.01F, 70.0F, 0.5F);
+	printf("    small step events=%u cm=%d\n", s_ride_events,
+		   s_ride_events ? s_ride_event[0].u.ride.cm : -1);
+	assert(s_ride_events == 1 && s_ride_event[0].u.ride.cm == 1);
+	/* A stationary seat emits nothing (Beta `if(i > 0)`). */
+	rail_step(cart, 0.01F, 70.0F, 0.5F);
+	assert(s_ride_events == 0);
+	publish_occupancy(id, false, 0, 0, 0, 0);
+	destroy_client_entity(id);
+	tick_local_player();
+	gstate.players[0].achievement_epoch = saved_epoch;
+	reset_ride_state();
+}
+
+/* R26b (Sol): a split guest that LEFT (unbound) with a ride intent still
+ * pending -- e.g. a dismount queued under backpressure behind its leave --
+ * must not keep correlating occupancy replies. RED on 2a0f86eb8: the orphaned
+ * pending intent on the same cart marked P1's own mount confirmation stale,
+ * so P1 stayed predicted aboard with control_ready=false. */
+static void test_left_guest_intent_cannot_strand_p1(uint32_t id) {
+	printf("  test_left_guest_intent_cannot_strand_p1: cart=%u\n", id);
+	reset_ride_state();
+	struct entity* lp = gstate.players[0].local_player;
+	struct entity* cart = spawn_client_minecart(id, 4.5F, 101.0F, 4.5F);
+	struct client_session* g = &gstate.players[1];
+	const bool saved_bound = g->local_bound;
+	g->local_bound = false; /* the guest has left */
+	g->ride.pending = true;
+	g->ride.target_id = id;
+	g->ride.desired_occupied = false;
+	g->ride.input_epoch = 0x80000005u;
+	g->ride.pending_request_seq = 3;
+	/* P1's own correlated mount confirmation for the now-empty cart. */
+	gstate.players[0].ride.pending = true;
+	gstate.players[0].ride.target_id = id;
+	gstate.players[0].ride.desired_occupied = true;
+	gstate.players[0].ride.input_epoch = 1;
+	gstate.players[0].ride.pending_request_seq = 9;
+	publish_occupancy(id, true, lp->id, 73, 1, 9);
+	printf("    epoch=%u ready=%d occupant=%u\n", cart->data.minecart.ride_epoch,
+		   cart->data.minecart.control_ready, cart->data.minecart.occupant_id);
+	assert(!gstate.players[0].ride.pending);
+	assert(cart->data.minecart.occupied
+		   && cart->data.minecart.occupant_id == lp->id
+		   && cart->data.minecart.ride_epoch == 73
+		   && cart->data.minecart.control_ready);
+	minecart_ride_client_state_reset(&g->ride, NULL, false);
+	g->local_bound = saved_bound;
+	destroy_client_entity(id);
+	reset_ride_state();
+}
+
+/* R26 (Sol) 1: P1's fresh-body (death/respawn) handoff abandons only the
+ * HOST's cart input session. A cart the split guest rides keeps its ride:
+ * occupancy, ride epoch, control_ready and the guest's cumulative tuple. RED
+ * on e48079c4c: control_ready was cleared on every cart, so P2 could not
+ * throttle again until it remounted (snapshots never restore it). */
+static void test_p1_respawn_keeps_p2_cart(uint32_t host_id, uint32_t guest_id) {
+	printf("  test_p1_respawn_keeps_p2_cart\n");
+	reset_ride_state();
+	struct entity* lp = gstate.players[0].local_player;
+	struct entity* guest_body = calloc(1, sizeof(*guest_body));
+	assert(guest_body);
+	guest_body->id = 4242;
+	struct entity* saved_guest = gstate.players[1].local_player;
+	gstate.players[1].local_player = guest_body;
+	struct entity* hcart = spawn_client_minecart(host_id, 4.5F, 101.0F, 4.5F);
+	struct entity* gcart = spawn_client_minecart(guest_id, 8.5F, 101.0F, 4.5F);
+	publish_occupancy(host_id, true, lp->id, 61, 0, 0);
+	publish_occupancy(guest_id, true, guest_body->id, 62, 0, 0);
+	assert(hcart->data.minecart.control_ready && gcart->data.minecart.control_ready);
+	gcart->data.minecart.control_seq = 3;
+	gcart->data.minecart.control_positive_steps = 3;
+	gcart->data.minecart.control_acked_seq = 2;
+	gcart->data.minecart.control_acked_positive_steps = 2;
+	gcart->data.minecart.control_dirty = true;
+	/* Own epoch window: the handoff guard is reset around this case so the
+	 * neighbouring tests keep their fixed epochs. */
+	clin_test_reset_input_epoch_guard();
+	struct client_rpc fresh = {
+		.type = CRPC_PLAYER_POS,
+		.payload.player_pos = {
+			.position = {4.5F, 102.0F, 4.5F},
+			.input_epoch = 7,
+			.oxygen = MAX_OXYGEN,
+			.selected_hotbar = 0,
+			.fresh_body = true,
+		},
+	};
+	clin_process(&fresh);
+	screen_load_world.update(&screen_load_world, 30.0f);
+	clin_update_input_readiness();
+	clear_transport();
+	/* the host's dead-body claim and input session are abandoned ... */
+	assert(!hcart->data.minecart.occupied && !hcart->data.minecart.control_ready);
+	/* ... the guest's ride is not the host's to abandon. */
+	printf("    guest cart occupied=%d ready=%d seq=%u pos=%u dirty=%d\n",
+		   gcart->data.minecart.occupied, gcart->data.minecart.control_ready,
+		   gcart->data.minecart.control_seq,
+		   gcart->data.minecart.control_positive_steps,
+		   gcart->data.minecart.control_dirty);
+	assert(gcart->data.minecart.occupied
+		   && gcart->data.minecart.occupant_id == guest_body->id
+		   && gcart->data.minecart.ride_epoch == 62);
+	assert(gcart->data.minecart.control_ready);
+	assert(gcart->data.minecart.control_seq == 3
+		   && gcart->data.minecart.control_positive_steps == 3
+		   && gcart->data.minecart.control_dirty);
+	destroy_client_entity(host_id);
+	destroy_client_entity(guest_id);
+	gstate.players[1].local_player = saved_guest;
+	free(guest_body);
+	clin_update();
+	clear_transport();
+	reset_ride_state();
+	/* Restore the harness's live epoch 1 (the setup handoff) for the tests
+	 * that follow. */
+	clin_test_reset_input_epoch_guard();
+	struct client_rpc restore = {
+		.type = CRPC_PLAYER_POS,
+		.payload.player_pos = {
+			.position = {4.5F, 103.0F, 4.5F},
+			.input_epoch = 1,
+			.oxygen = MAX_OXYGEN,
+			.selected_hotbar = 0,
+		},
+	};
+	clin_process(&restore);
+	screen_load_world.update(&screen_load_world, 30.0f);
+	clin_update_input_readiness();
+	clear_transport();
+	clin_update();
+	clear_transport();
+}
+
+/* Rider seat: Beta sets lastTickPos/prevPos = pos BEFORE updateRidden seats
+ * the rider on the vehicle [World.updateEntity:1288-1296, Entity.onEntityUpdate
+ * :163, Entity.updateRiderPosition:929-930], so the camera lerps from the
+ * previous seat to the new one across the tick. The old code snapped
+ * pos_old = pos after seating (20 Hz camera steps while the cart body itself
+ * was lerped). */
+static void test_rider_seat_interpolates(uint32_t id) {
+	printf("  test_rider_seat_interpolates: cart=%u\n", id);
+	reset_ride_state();
+	struct entity* lp = gstate.players[0].local_player;
+	/* Inside the fixture's only resident column chunk (0,0): the local
+	 * player's blockExists gate holds the body still anywhere else. */
+	struct entity* cart = spawn_client_minecart(id, 6.5F, 101.0F, 6.5F);
+	publish_occupancy(id, true, lp->id, 41, 0, 0);
+	assert(cart->data.minecart.occupied);
+	lp->pos[0] = 1.0F;
+	lp->pos[1] = 120.0F;
+	lp->pos[2] = 1.0F;
+	tick_local_player();
+	assert(nearly_equal(lp->pos[0], 6.5F) && nearly_equal(lp->pos[1], 102.0F));
+	/* The cart advanced half a block this tick (its own tick already ran). */
+	cart->pos_old[0] = cart->pos[0];
+	cart->pos[0] = 7.0F;
+	tick_local_player();
+	assert(nearly_equal(lp->pos[0], 7.0F));
+	assert(nearly_equal(lp->pos_old[0], 6.5F)); /* previous seat, not a snap */
+	assert(nearly_equal(lp->pos_old[1], 102.0F));
+	/* Seat displacement never bobs: setPosition does not touch
+	 * distanceWalkedModified (only moveEntity:438 does). */
+	assert(nearly_equal(lp->pos[0] - lp->pos_old[0], 0.5F));
+	assert(lp->data.local_player.mounted);
+	/* Ride over (cart gone): the seat level clears on the next tick. */
+	destroy_client_entity(id);
+	tick_local_player();
+	assert(!lp->data.local_player.mounted);
+	reset_ride_state();
+}
+
+/* Remote cart: EntityMinecart.setPositionAndRotation2 arms increments+2 (= 5)
+ * and onUpdate approaches by (target-pos)/k per tick while k > 0, then runs
+ * normal physics [EntityMinecart.java:793-803, :174-194]. A local-server move
+ * (approach 0) still snaps (server_local never eases). */
+static void test_remote_cart_approach(uint32_t id) {
+	printf("  test_remote_cart_approach: cart=%u\n", id);
+	struct entity* cart = spawn_client_minecart(id, 4.5F, 110.0F, 4.5F);
+	gstate.remote_session = true;
+	send_entity_velocity(id, 0.25F, 0.0F, 0.0F);
+	assert(nearly_equal(cart->vel[0], 0.25F));
+	cart->vel[0] = 0.0F; /* physics would have decayed it; the MOVE reinstalls */
+	send_entity_move(id, 9.5F, 110.0F, 4.5F, 3);
+	assert(cart->network_increments == 5);
+	assert(nearly_equal(cart->pos[0], 4.5F)); /* no snap */
+	assert(nearly_equal(cart->vel[0], 0.25F)); /* motionX = last setVelocity */
+	cart->vel[0] = 0.0F; /* keep the k==0 physics tick below at rest */
+	for(int k = 1; k <= 5; k++) {
+		cart->tick_client(cart);
+		assert(nearly_equal(cart->pos_old[0], 4.5F + (float)(k - 1)));
+		assert(nearly_equal(cart->pos[0], 4.5F + (float)k));
+		assert(nearly_equal(cart->pos[1], 110.0F)); /* no gravity while easing */
+	}
+	assert(cart->network_increments == 0);
+	/* Re-arm mid-approach: 5 fresh steps from the CURRENT position. (A zero
+	 * Packet28 first, so the k == 0 physics tick below starts at rest.) */
+	send_entity_velocity(id, 0.0F, 0.0F, 0.0F);
+	send_entity_move(id, 19.5F, 110.0F, 4.5F, 3);
+	cart->tick_client(cart);
+	cart->tick_client(cart);
+	assert(nearly_equal(cart->pos[0], 13.5F));
+	assert(cart->network_increments == 3);
+	send_entity_move(id, 18.5F, 110.0F, 4.5F, 3);
+	assert(cart->network_increments == 5);
+	for(int k = 1; k <= 5; k++) {
+		cart->tick_client(cart);
+		assert(nearly_equal(cart->pos[0], 13.5F + (float)k));
+	}
+	/* k == 0: ordinary physics again (gravity resumes, x holds at rest). */
+	cart->tick_client(cart);
+	assert(nearly_equal(cart->pos[0], 18.5F));
+	assert(cart->pos[1] < 110.0F);
+	gstate.remote_session = false;
+	send_entity_move(id, 30.5F, 110.0F, 4.5F, 0);
+	assert(nearly_equal(cart->pos[0], 30.5F)); /* local model: snap */
+	assert(cart->network_increments == 0);
+	destroy_client_entity(id);
+}
+
+/* Remote boat: increments+4 (= 7) [EntityBoat.java:102-112, :149-166]; once
+ * k == 0 a remote boat drifts by its motion (no buoyancy/physics)
+ * [EntityBoat.java:167-180]. */
+static void test_remote_boat_approach(uint32_t id) {
+	printf("  test_remote_boat_approach: boat=%u\n", id);
+	struct entity* boat = spawn_client_boat(id, 4.5F, 110.0F, 4.5F);
+	gstate.remote_session = true;
+	send_entity_move(id, 11.5F, 110.0F, 4.5F, 3);
+	assert(boat->network_increments == 7);
+	assert(nearly_equal(boat->pos[0], 4.5F));
+	for(int k = 1; k <= 7; k++) {
+		boat->tick_client(boat);
+		assert(nearly_equal(boat->pos_old[0], 4.5F + (float)(k - 1)));
+		assert(nearly_equal(boat->pos[0], 4.5F + (float)k));
+		assert(nearly_equal(boat->pos[1], 110.0F));
+	}
+	assert(boat->network_increments == 0);
+	boat->vel[0] = 1.0F;
+	boat->tick_client(boat);
+	assert(nearly_equal(boat->pos[0], 12.5F)); /* pos += motion */
+	assert(nearly_equal(boat->vel[0], 0.99F)); /* *0.99F, no buoyancy term */
+	assert(nearly_equal(boat->vel[1], 0.0F));
+	gstate.remote_session = false;
+	destroy_client_entity(id);
+}
+
+/* FLYFIX (Wii b2_fly76): the fly-soak hold must fly ONE straight heading even
+ * while the far_walk_6m autopilot walker is live. Mode 0 publishes its own
+ * yaw (t * 0.005 drift, autopilot.c:859) into orient[0] every tick before
+ * the walk, so the hold's "forward" curved into circles near spawn. This is
+ * the REAL tick loop in main.c's order (autopilot_tick while active, then
+ * main_client_host_tick_dispatch), with the walker armed exactly as main
+ * arms debug.autopilot=on, and re-armed half way to prove the hold still
+ * owns the heading. */
+static void test_fly_soak_straight_with_walker(void) {
+	printf("  test_fly_soak_straight_with_walker\n");
+	reset_ride_state();
+	struct entity* lp = gstate.players[0].local_player;
+	/* Loaded air for the flight: columns [-32,128) x [-32,224), y 100..130
+	 * (phases B+C fly ~110 blocks along a ~0.2 rad heading). */
+	for(int x = -32; x < 128; x++)
+		for(int z = -32; z < 224; z++)
+			for(int y = 100; y < 131; y++)
+				world_set_block(&gstate.world, x, y, z,
+								(struct block_data) {.type = BLOCK_AIR}, false);
+	gstate.config_creative = true;
+	JSON_Value* saved_root = gstate.config_user.root;
+	gstate.config_user.root = json_value_init_object();
+	assert(config_set_int(&gstate.config_user, "creative.fly_speed_v_tenths", 200));
+	/* The far_walk_6m walker exactly as main.c arms it (debug.autopilot=on). */
+	gstate.autopilot.active = true;
+	gstate.autopilot.mode = 0;
+	gstate.autopilot.tick = 0;
+	gstate.autopilot.yaw = 0.0F;
+	gstate.autopilot.pitch = GLM_PI * 0.5F + 0.45F;
+	gstate.autopilot.terrain_safe = true;
+	lp->pos[0] = 31.5F; lp->pos[1] = 105.0F; lp->pos[2] = 31.5F;
+	glm_vec3_copy(lp->pos, lp->pos_old);
+	lp->orient[0] = 0.7F; lp->orient[1] = GLM_PI_2f;
+	glm_vec2_copy(lp->orient, lp->orient_old);
+	/* The CONTROLLERLESS rig host (wpad -1): no controller frame at all.
+	 * capture_input comes from main.c's own driven rule every tick, never
+	 * by hand: the walker being armed is what drives the host. */
+	assert(!main_local_input_driven(0, NULL, false) || gstate.autopilot.active);
+	gstate.autopilot.active = false;
+	assert(!main_local_input_driven(0, NULL, false)); /* no controller, no walker: not driven */
+	gstate.autopilot.active = true;
+	assert(main_local_input_driven(0, NULL, false));
+	const unsigned slots[] = {0};
+#define FLY_TEST_DRIVE() (lp->data.local_player.capture_input = main_local_input_driven(0, NULL, false))
+	/* A: the walker is LIVE in this loop: its yaw drifts and the body's
+	 * heading follows it (this is what flew circles on the Wii). */
+	float ap_yaw_a0 = gstate.autopilot.yaw;
+	for(unsigned t = 0; t < 40; t++) {
+		clear_transport();
+		clin_update();
+		FLY_TEST_DRIVE();
+		if(gstate.autopilot.active)
+			autopilot_tick();
+		main_client_host_tick_dispatch(slots, 1, true, false, -1);
+	}
+	assert(gstate.autopilot.active && !entity_local_player_fly_soak_active());
+	assert(gstate.autopilot.yaw - ap_yaw_a0 > 0.15F); /* 40 ticks x 0.005 */
+	assert(lp->orient[0] == gstate.autopilot.yaw);   /* heading = walker */
+	/* B: arm the hold. It takes the heading at arm, keeps the walker ARMED
+	 * (it is the rig's input driver) but its publishers yield, and flies
+	 * that heading straight. */
+	assert(config_set_int(&gstate.config_user, "debug.fly_soak_minutes", 5));
+	/* The key is read at the flight BIND (on the Wii it is on the card before
+	 * the first bind); phase A already bound, so force a rebind the way a
+	 * body/world generation change does. */
+	gstate.players[0].local_generation++;
+	float yaw0 = 0.0F, start[3] = {0, 0, 0};
+	int ap_tick_b0 = 0; float ap_yaw_b0 = 0.0F;
+	unsigned moved_ticks = 0;
+	for(unsigned t = 0; t < 300; t++) {
+		clear_transport();
+		clin_update();
+		FLY_TEST_DRIVE();
+		assert(lp->data.local_player.capture_input); /* driven by the armed walker */
+		if(gstate.autopilot.active)
+			autopilot_tick(); /* live walker, every tick */
+		float before[3]; glm_vec3_copy(lp->pos, before);
+		main_client_host_tick_dispatch(slots, 1, true, false, -1);
+		if(t == 0) {
+			assert(entity_local_player_fly_soak_active());
+			assert(gstate.autopilot.active); /* NOT disarmed: it drives the host */
+			yaw0 = lp->orient[0];
+			glm_vec3_copy(lp->pos, start);
+			ap_tick_b0 = gstate.autopilot.tick; ap_yaw_b0 = gstate.autopilot.yaw;
+		} else {
+			assert(lp->orient[0] == yaw0 && lp->orient[1] == GLM_PI_2f);
+			assert(gstate.players[0].camera.rx == yaw0);
+		}
+		if(lp->pos[0] != before[0] || lp->pos[2] != before[2])
+			moved_ticks++;
+	}
+	assert(moved_ticks > 200); /* the host walk ran on most ticks */
+	/* The walker yielded for the whole hold: counter and yaw frozen. */
+	assert(gstate.autopilot.tick == ap_tick_b0 && gstate.autopilot.yaw == ap_yaw_b0);
+	float dx = lp->pos[0] - start[0], dz = lp->pos[2] - start[2];
+	float along = dx * sinf(yaw0) + dz * cosf(yaw0);
+	float cross = dx * cosf(yaw0) - dz * sinf(yaw0);
+	fprintf(stderr, "    along=%.1f cross=%.3f y=%.2f yaw=%.3f moved=%u\n",
+			along, cross, lp->pos[1], yaw0, moved_ticks);
+	assert(along > 90.0F && fabsf(cross) < 0.5F); /* 300 ticks: straight, ~105 blocks */
+	assert(lp->pos[1] >= 112.0F && lp->pos[1] < 113.5F); /* climbed, then level */
+	assert(entity_local_player_fly_soak_active());
+#undef FLY_TEST_DRIVE
+	gstate.autopilot.active = false;
+	json_value_free(gstate.config_user.root);
+	gstate.config_user.root = saved_root;
+	gstate.config_creative = false;
+	clear_transport();
+}
+
 int main(void) {
 	static char env[] = "CAVEWII_AGENT=1";
 	putenv(env);
@@ -1521,11 +2140,26 @@ int main(void) {
 	printf("== Test 9: Ridden-cart chunk reload ==\n");
 	test_ridden_cart_chunk_reload(1000);
 
+	printf("== Test 12: Beta interpolation goldens (rider seat, remote cart/boat) ==\n");
+	test_rider_seat_interpolates(1200);
+	test_rail_stat_emission(1290);
+	test_p1_respawn_keeps_p2_cart(1291, 1292); /* R26: P1 respawn keeps P2 cart */
+	test_left_guest_intent_cannot_strand_p1(1293); /* R26b */
+	test_remote_cart_approach(1201);
+	test_remote_boat_approach(1202);
+
+	printf("== Test 13 (FLYFIX): fly-soak hold flies straight with the walker live ==\n");
+	test_fly_soak_straight_with_walker();
+
 	printf("== Test 11 (D1): host ride-action frame-to-tick handoff ==\n");
 	test_d1_ride_action_handoff();
 
+	printf("== Test 14 (C61): guest JUMP get-off frame-to-tick latch ==\n");
+	test_c61_guest_jump_latch();
+
 	printf("== Test 10: Ride lifecycle resets ==\n");
 	test_ride_lifecycle_resets(1100);
+
 
 	g_drain_run = 0;
 	thread_join(&drain);

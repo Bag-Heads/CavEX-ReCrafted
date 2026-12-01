@@ -162,6 +162,11 @@ void chunk_mesher_build_breakdown(float* vl, float* em, float* bfs,
 bool chunk_mesher_init(void);
 void chunk_mesher_receive(void);
 /* R19 MAIN service: complete results only; never cut installation in half. */
+/* Main's post-GPU-handoff transaction: receive keeps its existing lease
+ * policy, then dispatch resolves fresh payloads and can reuse freed tokens.
+ * Shared with the real-pool regression so reversing the order goes RED. */
+void chunk_mesher_frame(void (*receive)(void*), void (*dispatch)(void*), void*);
+
 bool chunk_mesher_receive_budget(uint32_t budget_us);
 /* One fixed-size result; caller has completed the GPU/render-token handoff.
  * False retains further results in the existing queue for the next seam. */

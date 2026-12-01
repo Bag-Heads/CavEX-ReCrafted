@@ -160,7 +160,7 @@ static void check_baked_strips_match_the_ports(const struct atlas* a,
 	// Portal is precomputed (fixed seed 100); the strip samples the 32-frame cycle
 	// evenly -- idx = f*32/28 -- so the 28-frame scroll loops seamlessly.
 	static unsigned char portal_all[PORTAL_FX_FRAMES * PORTAL_FX_BYTES];
-	portal_fx_generate(portal_all);
+	assert(portal_fx_generate(portal_all));
 	for(int f = 0; f < FRAMES; f++) {
 		int idx = f * PORTAL_FX_FRAMES / FRAMES;
 		memcpy(portal[f], portal_all + (size_t)idx * PORTAL_FX_BYTES,

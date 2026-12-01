@@ -91,13 +91,22 @@ static void chat_hud_draw(const struct chat_ring_state* ring, int x, int base_y,
 			bracket = true;
 		}
 		int y = base_y - (int)i * 9 * s;
-		/* drawRect(2, y - 1, 322, y + 8, alpha / 2 << 24): a 320 x 9
-		 * logical black strip under the text. */
+		const char* text = ring->lines[idx];
+		int band_w = strip_w, text_x = x;
+		if(strip_w < 0) {
+			/* The closed feed (bD-fable-chat-feed.png): the band is as wide
+			 * as this line, the text starts inside it. */
+			band_w = gutil_font_width(text, 8 * s) + CHAT_FEED_BAND_PAD;
+			if(band_w < CHAT_FEED_BAND_MIN)
+				band_w = CHAT_FEED_BAND_MIN;
+			text_x = x + CHAT_FEED_TEXT_DX;
+		}
+		/* drawRect(2, y - 1, 322, y + 8, alpha / 2 << 24): a 9-unit tall
+		 * black strip under the text (Beta: 320 logical wide). */
 		gfx_texture(false);
-		gutil_texquad_col(x, y - 1 * s, 0, 0, 0, 0, strip_w, 9 * s, 0, 0, 0,
+		gutil_texquad_col(x, y - 1 * s, 0, 0, 0, 0, band_w, 9 * s, 0, 0, 0,
 						  (uint8_t)(alpha / 2));
 		gfx_texture(true);
-		const char* text = ring->lines[idx];
 		if(clip_w > 0 && gutil_font_width(text, 8 * s) > clip_w) {
 			/* Drop whole trailing characters until the line fits the band; the
 			 * stored ring line is never rewrapped or modified, and a Beta
@@ -105,10 +114,10 @@ static void chat_hud_draw(const struct chat_ring_state* ring, int x, int base_y,
 			char cut[CHAT_LINE_BYTES];
 			s_clip_scale = 8 * s;
 			chat_clip_display(text, cut, sizeof cut, clip_w, chat_hud_clip_width);
-			gutil_text_rgba(x, y, cut, 8 * s, true, 0xFF, 0xFF, 0xFF,
+			gutil_text_rgba(text_x, y, cut, 8 * s, true, 0xFF, 0xFF, 0xFF,
 							(uint8_t)alpha);
 		} else {
-			gutil_text_rgba(x, y, text, 8 * s, true, 0xFF, 0xFF, 0xFF,
+			gutil_text_rgba(text_x, y, text, 8 * s, true, 0xFF, 0xFF, 0xFF,
 							(uint8_t)alpha);
 		}
 	}
@@ -131,7 +140,30 @@ static void chat_hud_draw(const struct chat_ring_state* ring, int x, int base_y,
 
 void chat_hud_render(const struct chat_ring_state* ring, int x, int base_y,
 					 bool open, int max_lines) {
-	chat_hud_draw(ring, x, base_y, open, max_lines, 320 * GFX_GUI_SCALE, 0);
+	/* open: Beta's fixed strip (the composer's history). Closed: the feed's
+	 * per-line band (strip_w < 0). */
+	chat_hud_draw(ring, x, base_y, open, max_lines,
+				  open ? 320 * GFX_GUI_SCALE : -1, 0);
+}
+
+int chat_hud_feed_x(const struct chat_ring_state* ring, int width,
+					int max_lines) {
+	int x = (width - 640) / 2 + CHAT_FEED_X, widest = 0;
+	if(x < CHAT_FEED_X)
+		x = CHAT_FEED_X;
+	for(size_t i = 0; ring && i < ring->count && (int)i < max_lines; i++) {
+		size_t idx = (ring->head + ring->count - 1 - i) % CHAT_RING_CAPACITY;
+		if(chat_line_alpha(ring->age[idx], false) <= 0)
+			continue;
+		int w = gutil_font_width(ring->lines[idx], 8 * GFX_GUI_SCALE);
+		if(w > widest)
+			widest = w;
+	}
+	/* The longest visible line must end on screen: move the block left as
+	 * far as that needs, never past the screen's left edge. */
+	if(x + CHAT_FEED_TEXT_DX + widest > width)
+		x = width - widest - CHAT_FEED_TEXT_DX;
+	return x < 0 ? 0 : x;
 }
 
 void chat_hud_render_open(const struct chat_ring_state* ring, int x, int base_y,

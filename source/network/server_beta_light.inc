@@ -625,9 +625,8 @@ static bool server_beta_light_schedule(struct server_world* w, int channel,
 	return server_beta_light_schedule_ex(w, channel, x1, y1, z1, x2, y2, z2, false);
 }
 
-#ifdef CAVEWII_SERVER_LOCAL_TEST
-/* The reference relax's residency test (the shipping relax answers the same
- * question through sbl_hood_near below). */
+/* Shared with the runtime flood. The shipping region relax answers the same
+ * Beta radius-one residency question through sbl_hood_near below. */
 static bool server_beta_light_near(struct server_world* w, int x, int z) {
 	for(int cx = WCOORD_CHUNK_OFFSET(x - 1); cx <= WCOORD_CHUNK_OFFSET(x + 1); cx++)
 		for(int cz = WCOORD_CHUNK_OFFSET(z - 1); cz <= WCOORD_CHUNK_OFFSET(z + 1); cz++)
@@ -635,6 +634,7 @@ static bool server_beta_light_near(struct server_world* w, int x, int z) {
 	return true;
 }
 
+#ifdef CAVEWII_SERVER_LOCAL_TEST
 /* G9X-7: the frozen pre-T1 relax (the body shipped through 7de203bb5,
  * unchanged but for the SBL_WORK census), kept test-only as the reference test_light_queue_equiv
  * g9x_drain_t1_equiv pairs the shipping relax against, plus a work census:

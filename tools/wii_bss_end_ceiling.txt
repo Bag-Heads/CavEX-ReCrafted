@@ -1,0 +1,11 @@
+# MEM1-HEADROOM item C: the ONE place the Wii release __bss_end ceilings live.
+# Read by tools/check_bss_end_ceiling.sh from the Makefile's .dol rule (release
+# LTO + sidecar libogc builds only). Columns:
+#   variant  ceiling  measured  allowance  source
+# variant = the Makefile's CW_TEST_PROFILES variant (legacy = unset, ship = 0,
+# testprof = 1). The gate reads only the ceiling; ceiling = measured + allowance.
+# Raising a ceiling needs the lead's sign-off: every byte is Arena1 that
+# split-screen Nether admission never gets back.
+legacy   0x80b8646c 0x80b8546c 4096 batch 17 19ef75ac9 legacy measured (maintainer 2026-11-28 "A": TEST-build ceiling +12 KB; ship row unchanged; was 0x80b8356c)
+ship     0x80b4c22c 0x80b4b22c 4096 MEM1-HEADROOM build 549990b+57651874 CW_TEST_PROFILES=0 (items A+B)
+testprof 0x80b8646c 0x80b8546c 4096 batch 17 19ef75ac9, set equal to legacy (maintainer 2026-11-28 "A"; ship row unchanged; was 0x80b8356c)

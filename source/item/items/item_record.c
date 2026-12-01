@@ -41,6 +41,11 @@ bool item_record_onUseOnBlock(struct server_local* s, struct server_player* acto
 		return false;
 
 	server_local_jukebox_insert(s, on->x, on->y, on->z, it->id);
-	it->count--;
+	/* [740c583: ItemRecord.onItemUse] consume one; Beta server
+	 * NetServerHandler.handlePlace:342-343 clears the slot at stackSize 0. */
+	if(it->count > 0 && --it->count == 0) {
+		it->id = 0;
+		it->durability = 0;
+	}
 	return true;
 }

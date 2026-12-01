@@ -3,7 +3,7 @@
   "path": "gui/title-logo.png",
   "source": "tmp/jobs/menu-art-1006/team-sol-tile3/M1-art.png",
   "source_sha256": "4d79f81dad50797533290bc98c7d791c0093d332fccfe78e1cbe21d222b084d9",
-  "sha256": "62e29c600bf49d485e214ad3288b34719eb08f96d3c076be4e3ee617e7d53269",
+  "sha256": "5309eddae1abedaa94dd71a6c1cdf93382e72f08883a389418036e233007ef20",
   "source_dimensions": [
     640,
     480
@@ -22,9 +22,9 @@
     0,
     0,
     320,
-    124
+    131
   ],
-  "transparent_bottom_rows": 24,
+  "transparent_bottom_rows": 17,
   "face_centre_x": 160,
   "original_art": true,
   "mojang_logo_pixels": false,
@@ -75,11 +75,95 @@
     ],
     "slab_top": 114
   },
+  "plate_revision": {
+    "name": "TITLE-Q RECRAFTED plate",
+    "date": "2026-11-21",
+    "by": "maintainer (r24b option Q)",
+    "text": "RECRAFTED",
+    "column_parts": [
+      [
+        34,
+        76
+      ],
+      [
+        84,
+        180
+      ],
+      [
+        272,
+        286
+      ]
+    ],
+    "plate_size": [
+      185,
+      37
+    ],
+    "plate_origin": [
+      68,
+      94
+    ],
+    "grow": {
+      "name": "r24d option 1, smart 1.25x",
+      "from": [
+        148,
+        30
+      ],
+      "repeat_columns": [
+        3,
+        5,
+        7,
+        7,
+        9,
+        13,
+        17,
+        22,
+        28,
+        33,
+        35,
+        43,
+        49,
+        51,
+        55,
+        57,
+        64,
+        70,
+        73,
+        79,
+        84,
+        89,
+        91,
+        99,
+        102,
+        105,
+        114,
+        117,
+        120,
+        125,
+        129,
+        133,
+        139,
+        141,
+        143,
+        143,
+        145
+      ],
+      "repeat_rows": [
+        3,
+        8,
+        12,
+        16,
+        18,
+        23,
+        25
+      ]
+    },
+    "colours": "original (not the RGB5A3-snapped d2 banner copy)"
+  },
   "authors": [
     "Opus B2",
     "Sol M1",
     "Opus R2"
   ],
-  "method": "Whole-row slab cut of the approved 2x art, then crop; no resampling.",
+  "method": "Whole-row slab cut of the approved 2x art, then crop; plate rows replaced by a whole-column splice of the same plate, centred; no resampling.",
   "palette_note": "Source has 9 RGBA colours total: 8 opaque plus transparent."
 }

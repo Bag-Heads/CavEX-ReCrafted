@@ -173,7 +173,10 @@ int main(int argc, char** argv) {
 		for(int i = 0; i < PORTAL_FX_FRAMES * PORTAL_FX_TEXELS; i++)
 			fx_color(FX_PORTAL, intensity[i], ramps[FX_PORTAL], portal_all + i * 4);
 	} else {
-		portal_fx_generate(portal_all);
+		if(!portal_fx_generate(portal_all)) {
+			fprintf(stderr, "fx_gen: cannot allocate portal scratch\n");
+			goto cleanup;
+		}
 	}
 	pf = fopen("portal_frames.bin", "wb");
 	if(!pf) {

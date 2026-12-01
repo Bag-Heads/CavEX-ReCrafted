@@ -19,7 +19,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $defaultStageRoot = Join-Path $repoRoot "build\dolphin-app\CaveWii_v2"
 $defaultSdSyncRoot = ""
 if($DolphinUserRoot) {
-    $defaultSdSyncRoot = Join-Path $DolphinUserRoot "Load\WiiSDSync\apps\CavEX"
+    $defaultSdSyncRoot = Join-Path $DolphinUserRoot "Load\WiiSDSync\apps\cavex-recrafted"
 }
 
 if([string]::IsNullOrWhiteSpace($ProjectRoot)) {

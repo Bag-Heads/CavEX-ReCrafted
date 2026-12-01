@@ -156,6 +156,78 @@ static void test_remote_menu_dwell_outlasts_server_timeout(void) {
 		(struct block_data){.type = BLOCK_AIR}, false);
 	puts("PASS test_remote_menu_dwell_outlasts_server_timeout");
 }
+bool screen_confirm_test_answer(bool yes); /* LEAVE-CONFIRM */
+/* LEAVE-CONFIRM round 3 (Opus nb1 + nb3): "Leave game?" is up. (a) The
+ * world keeps ticking and one position goes out per tick for longer than the
+ * server's read timeout, exactly as behind the Pause menu (REL-15): the box
+ * does not starve the keep-alive. (b) A kick replaces the box: the observer
+ * the robots read answers NONE at once and stays NONE when ANOTHER opener's
+ * confirm screen comes up afterwards; nothing was sent by the box. */
+static void leave_box_other_answer(bool yes) { (void)yes; }
+static void test_leave_box_dwell_and_kick(void) {
+	gstate.remote_session = true; gstate.paused = false;
+	place_airborne();
+	world_set_block(&gstate.world, 8, 70, 8,
+		(struct block_data){.type = BLOCK_STONE}, false);
+	assert(screen_ingame_test_try_pause()); drain();
+	for(int i = 0; i < 40 && !body()->on_ground; i++) game_tick();
+	assert(body()->on_ground);
+	unsigned before_unloads = unloads;
+	screen_pause_test_activate_row(screen_pause_test_button_count(true) - 2); /* the exit row (Statistics is last) */
+	drain();
+	assert(gstate.players[0].current_screen == &screen_confirm
+		   && screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_SAFE);
+	positions = 0; toggles = 0;
+	const unsigned ticks = 1260; /* 63 s > the server's 60 s read timeout */
+	for(unsigned i = 0; i < ticks; i++) game_tick();
+	assert(positions == ticks && last_wire_y == body()->pos[1]
+		   && "the box starved the per-tick position (the keep-alive)");
+	assert(body()->on_ground && toggles == 0 && !gstate.paused
+		   && unloads == before_unloads && gstate.remote_session);
+	assert(gstate.players[0].current_screen == &screen_confirm
+		   && screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_SAFE);
+	/* the kick: main.c's ungraceful-end path replaces whatever is on screen */
+	screen_set(&screen_title);
+	assert(screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_NONE);
+	/* another opener's confirm box, still (or again) on a remote session */
+	screen_confirm_setup("a", "b", "Yes", "No", SCREEN_CONFIRM_ANSWER_NO,
+						 leave_box_other_answer);
+	screen_set(&screen_confirm);
+	assert(screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_NONE
+		   && "another dialog was reported as the Leave game? box");
+	assert(screen_confirm_test_answer(false));
+	assert(unloads == before_unloads && toggles == 0);
+	/* the Pause opened afresh also forgets a box it no longer shows */
+	assert(screen_ingame_test_try_pause() || gstate.players[0].current_screen == &screen_pause
+		   || (screen_set(&screen_pause), true));
+	drain();
+	screen_pause_test_activate_row(screen_pause_test_button_count(true) - 2); /* the exit row (Statistics is last) */
+	drain();
+	assert(screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_SAFE);
+	screen_set(&screen_pause); /* e.g. a stream recovery restoring the Pause */
+	screen_confirm_setup("a", "b", "Yes", "No", SCREEN_CONFIRM_ANSWER_NO,
+						 leave_box_other_answer);
+	screen_set(&screen_confirm);
+	assert(screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_NONE);
+	assert(screen_confirm_test_answer(false));
+	/* the box replaced DIRECTLY by another opener's confirm box, with no
+	 * frame and no observer call in between (a late dialog) */
+	screen_set(&screen_pause);
+	screen_pause_test_activate_row(screen_pause_test_button_count(true) - 2); /* the exit row (Statistics is last) */
+	drain();
+	assert(gstate.players[0].current_screen == &screen_confirm);
+	screen_confirm_setup("a", "b", "Yes", "No", SCREEN_CONFIRM_ANSWER_NO,
+						 leave_box_other_answer);
+	screen_set(&screen_confirm);
+	assert(screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_NONE
+		   && "a box that replaced Leave game? directly was reported as it");
+	assert(screen_confirm_test_answer(false));
+	assert(unloads == before_unloads && toggles == 0);
+	screen_set(&screen_ingame);
+	world_set_block(&gstate.world, 8, 70, 8,
+		(struct block_data){.type = BLOCK_AIR}, false);
+	puts("PASS test_leave_box_dwell_and_kick");
+}
 static void test_pause_screen_round_trip(void) {
 	/* Fill the ordinary-action reserve as in test_portal_travel. HOME must
 	 * leave the local game on screen when its toggle cannot enter the queue. */
@@ -188,7 +260,14 @@ static void test_pause_screen_round_trip(void) {
 	assert(toggles == 0 && !gstate.paused);
 	screen_set(&screen_pause);
 	unsigned before_unloads = unloads;
-	screen_pause_test_activate_row(screen_pause_test_button_count(true) - 1);
+	screen_pause_test_activate_row(screen_pause_test_button_count(true) - 2); /* the exit row (Statistics is last) */
+	drain();
+	/* LEAVE-CONFIRM (ruling 2026-11-23): the row asks first and sends nothing */
+	assert(gstate.players[0].current_screen == &screen_confirm);
+	assert(gstate.world_loaded && unloads == before_unloads && toggles == 0
+		   && gstate.remote_session
+		   && screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_SAFE);
+	assert(screen_confirm_test_answer(true));
 	drain(); /* Remote Leave: reset, reliable unload, then title. */
 	assert(gstate.players[0].current_screen == &screen_title);
 	assert(!gstate.world_loaded);
@@ -229,7 +308,7 @@ static void test_remote_exit_settled_does_not_pause(void) {
 	gstate.remote_session = false; gstate.paused = true;
 	place_airborne();
 	screen_set(&screen_pause);
-	screen_pause_test_activate_row(screen_pause_test_button_count(true) - 1);
+	screen_pause_test_activate_row(screen_pause_test_button_count(true) - 2); /* the exit row (Statistics is last) */
 	drain();
 	assert(screen_pause_exit_pending() && !gstate.paused);
 	gstate.remote_session = true;
@@ -367,6 +446,7 @@ int main(void) {
 	test_sp_home_pause_freezes_ticks();
 	test_remote_home_menu_keeps_body_ticking();
 	test_remote_menu_dwell_outlasts_server_timeout();
+	test_leave_box_dwell_and_kick();
 	test_pause_screen_round_trip();
 	test_remote_stream_recovery_restores_pause_screen();
 	test_remote_exit_settled_does_not_pause();

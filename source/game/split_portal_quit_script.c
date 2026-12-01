@@ -288,6 +288,7 @@ void split_portal_quit_frame(const struct split_portal_quit_ctx* c,
 		break;
 	case 10:
 		if(s.switch_seen && c->world_loaded && !c->world_switch_pending
+		   && !c->host_transfer_pending
 		   && c->host->local_player && !s.post_switch_position_set) {
 			s.post_switch_position_set = true;
 			s.post_switch_x = c->host->camera.x;
@@ -302,11 +303,15 @@ void split_portal_quit_frame(const struct split_portal_quit_ctx* c,
 				fail(c, "title_before_save_settled"); return;
 			}
 			(void)advance(c, "save_settled", "\"world_unloaded\":true");
-		} else if(s.switch_seen && pause->exit_failed && !pause->exit_pending) {
+		} else if(s.switch_seen && s.post_switch_position_set
+			&& !c->host_transfer_pending && pause->exit_failed && !pause->exit_pending) {
 			if(s.deadline_elapsed) {
 				fail(c, "unload_replied_late"); return;
 			}
-			if(strstr(c->host->hud_message, "Save failed") == NULL) {
+			/* local_pause_render draws its own failure + retry line. The
+			 * RPC may have no HUD toast, or it may expire during travel. */
+			if(!pause->open || !pause->host || pause->page != LOCAL_PAUSE_MENU
+			   || pause->selected != 3) {
 				fail(c, "save_refusal_not_visible"); return;
 			}
 			if(advance(c, "save_refused", "\"retry_visible\":true"))

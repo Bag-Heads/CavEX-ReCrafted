@@ -75,4 +75,13 @@ void entity_minecart_roll_volume(float speed, float* vol_out,
 bool entity_minecart_wants_inside_sound(bool occupied, uint32_t occupant_id,
 										 uint32_t local_player_id);
 
+/* MINECART-P2: author the ride intent (mount/dismount request plus the
+ * optimistic prediction) for one local session -- &gstate.players[0] (the
+ * host's right-click hook) or &gstate.players[1] (the split guest). Returns
+ * false for a chest/furnace cart, a missing local player, or a cart another
+ * entity rides. Local sessions only; online carts use one Packet7. */
+struct client_session;
+bool entity_minecart_ride_intent_for(struct entity* e,
+	struct client_session* session);
+
 #endif

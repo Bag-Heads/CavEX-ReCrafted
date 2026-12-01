@@ -1,6 +1,6 @@
 param(
     [string]$SdRoot = "E:\",
-    [string]$AppName = "CaveWii_v2",
+    [ValidateSet("cavex-recrafted")][string]$AppName = "cavex-recrafted",
     [string]$StageAppName = "CaveWiiStage",
     [int]$StagePort = 39019,
     [string]$StageNetmask = "",
@@ -184,7 +184,7 @@ if(-not $cfg.paths.PSObject.Properties["worlds"]) {
 
 Write-Host "[provision] texturepack selected: $packChoice"
 
-foreach($root in @($SdRoot, $AppRoot)) {
+foreach($root in @($AppRoot)) {
     Write-JsonNoBom -Path (Join-Path $root "config.json") -Object $cfg
     Copy-Item $baseConfigPath (Join-Path $root "config_wii.json") -Force
     Copy-TreeClean -Source (Join-Path $RepoRoot "assets") -Dest (Join-Path $root "assets")
@@ -219,7 +219,7 @@ if(-not $SkipDol) {
 
 # Stage-server auth (CWSTAGE4, 2026-09; docs/stage_server_auth_2026-09-02.md):
 # copy the shared secret onto the card at the exact path the Wii server reads
-# (sd:/apps/CavEX/stage_token.txt -- the game's app dir, not the stage
+# (sd:/apps/cavex-recrafted/stage_token.txt -- the game's app dir, not the stage
 # server's own $StageAppName dir; the token is per-game-instance, alongside
 # cw_run_args.txt). tools\.stage_token is gitignored and OPTIONAL: while it
 # does not exist locally, this is a no-op and the card stays in the
@@ -289,7 +289,7 @@ uploads can black-screen the Wii and require a hard power hold; direct wiiload
 runners require an explicit -AllowHbcUpload opt-in.
 
 Stage-server auth (CWSTAGE4, docs/stage_server_auth_2026-09-02.md): only peers
-on this console's own subnet are accepted. sd:/apps/CavEX/stage_token.txt
+on this console's own subnet are accepted. sd:/apps/cavex-recrafted/stage_token.txt
 gates every other request behind CWAUTH1 once it exists on the card (create
 tools\.stage_token locally and re-run this script to provision one); while it
 is absent, auth is a soft-launch no-op and the PC tools print what to do.

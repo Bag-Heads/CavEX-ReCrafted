@@ -33,6 +33,14 @@ tps_callback mem2_tps_observe;
 #include "mem2.h"
 carve_callback mem2_carve_observe;
 
+static struct mem2_first_failure s_first_failure;
+static uint32_t s_first_failure_ready;
+bool mem2_first_failure_snapshot(struct mem2_first_failure* out) {
+	if(!__atomic_load_n(&s_first_failure_ready, __ATOMIC_ACQUIRE)) return false;
+	*out = s_first_failure;
+	return true;
+}
+
 // Session diagnostics (both platforms): cumulative alloc/free/realloc call counts +
 // total bytes requested via mem2_alloc. Cheap counters (no per-pointer bookkeeping). Used
 // by the test_mem1_budget regression guard to prove the ~80KB/chunk server arrays route
@@ -80,6 +88,66 @@ size_t mem2_stat_alloc_calls(void) { return s_mem2_alloc_calls; }
 size_t mem2_stat_free_calls(void) { return s_mem2_free_calls; }
 size_t mem2_stat_realloc_calls(void) { return s_mem2_realloc_calls; }
 size_t mem2_stat_alloc_bytes(void) { return s_mem2_alloc_bytes; }
+static uint32_t s_mem1_owner_bytes[MEM1_OWNERS];
+static uint32_t s_mem1_churn_diag;
+void mem1_churn_diag_enable(bool active) {
+	__atomic_store_n(&s_mem1_churn_diag, active, __ATOMIC_RELAXED);
+}
+static bool mem1_owner_pointer(const void* ptr) {
+#ifdef PLATFORM_WII
+	uintptr_t p = (uintptr_t)ptr;
+	return p >= UINT32_C(0x80000000) && p < UINT32_C(0x81800000);
+#else
+	return ptr != NULL;
+#endif
+}
+static struct mem1_churn s_mem1_churn[MEM1_CHURN_SITES];
+void mem1_churn_acquire(unsigned site, const void* ptr, size_t bytes) {
+	if(site >= MEM1_CHURN_SITES || !mem1_owner_pointer(ptr)) return;
+	__atomic_fetch_add(&s_mem1_churn[site].allocs, 1u, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&s_mem1_churn[site].requested, (uint32_t)bytes, __ATOMIC_RELAXED);
+}
+void mem1_churn_release(unsigned site, const void* ptr) {
+	if(site >= MEM1_CHURN_SITES || !mem1_owner_pointer(ptr)) return;
+	__atomic_fetch_add(&s_mem1_churn[site].frees, 1u, __ATOMIC_RELAXED);
+}
+void mem1_churn_diag_acquire(unsigned site, const void* ptr, size_t bytes) {
+    if(!__atomic_load_n(&s_mem1_churn_diag, __ATOMIC_RELAXED)) return;
+    mem1_churn_acquire(site, ptr, bytes);
+}
+void mem1_churn_diag_release(unsigned site, const void* ptr) {
+    if(!__atomic_load_n(&s_mem1_churn_diag, __ATOMIC_RELAXED)) return;
+    mem1_churn_release(site, ptr);
+}
+void mem1_churn_snapshot(struct mem1_churn out[MEM1_CHURN_SITES]) {
+	for(unsigned i = 0; i < MEM1_CHURN_SITES; i++) {
+		out[i].allocs = __atomic_load_n(&s_mem1_churn[i].allocs, __ATOMIC_RELAXED);
+		out[i].frees = __atomic_load_n(&s_mem1_churn[i].frees, __ATOMIC_RELAXED);
+		out[i].requested = __atomic_load_n(&s_mem1_churn[i].requested, __ATOMIC_RELAXED);
+	}
+}
+void mem1_owner_acquire(enum mem1_owner owner, const void* ptr, size_t bytes) {
+	mem1_churn_acquire(owner, ptr, bytes);
+	if(mem1_owner_pointer(ptr))
+		__atomic_fetch_add(&s_mem1_owner_bytes[owner], (uint32_t)bytes, __ATOMIC_RELAXED);
+}
+void mem1_owner_release(enum mem1_owner owner, const void* ptr, size_t bytes) {
+	mem1_churn_release(owner, ptr);
+	if(mem1_owner_pointer(ptr))
+		__atomic_fetch_sub(&s_mem1_owner_bytes[owner], (uint32_t)bytes, __ATOMIC_RELAXED);
+}
+void mem1_owner_hold(enum mem1_owner owner, const void* ptr, size_t bytes) {
+	if(mem1_owner_pointer(ptr))
+		__atomic_fetch_add(&s_mem1_owner_bytes[owner], (uint32_t)bytes, __ATOMIC_RELAXED);
+}
+void mem1_owner_unhold(enum mem1_owner owner, const void* ptr, size_t bytes) {
+	if(mem1_owner_pointer(ptr))
+		__atomic_fetch_sub(&s_mem1_owner_bytes[owner], (uint32_t)bytes, __ATOMIC_RELAXED);
+}
+void mem1_owner_snapshot(uint32_t bytes[MEM1_OWNERS]) {
+	for(unsigned i = 0; i < MEM1_OWNERS; i++)
+		bytes[i] = __atomic_load_n(&s_mem1_owner_bytes[i], __ATOMIC_RELAXED);
+}
 size_t mem2_stat_carve_spill(void) { return s_mem2_carve_spill; }
 size_t mem2_stat_oom(void) { return s_mem2_oom; }
 uint32_t mem2_stat_last_spill_bytes(void) {
@@ -324,11 +392,20 @@ static bool mem2_diag_validate_locked(void) {
 	mem2_diag_end();
 	return ok;
 }
+static void mem2_first_failure_locked(size_t bytes, uint32_t op,
+									 uint32_t requester);
+static uint32_t s_memdiag_active;
+static void mem2_memdiag_failure_locked(size_t bytes, uint32_t op);
 static void* mem2_diag_allocate_locked(size_t bytes, uint32_t op) {
 	if(mem2_diag_bad()) return NULL;
 	mem2_diag_begin(op);
 	void* p = __lwp_heap_allocate(&mem2_heap, bytes);
 	mem2_diag_end();
+	if(!p && !s_first_failure_ready)
+		mem2_first_failure_locked(bytes, op,
+			(uint32_t)(uintptr_t)__builtin_return_address(0));
+	if(!p && __atomic_load_n(&s_memdiag_active, __ATOMIC_RELAXED))
+		mem2_memdiag_failure_locked(bytes, op);
 	return p;
 }
 static void mem2_diag_free_locked(void* p, uint32_t op) {
@@ -529,6 +606,7 @@ static void mem2_pool_stat_fill(struct mem2_pool_stat* out,
 	out->peak = p->peak;
 	out->overflow = p->overflow;
 	out->slabs = mem2_pool_slabs(p);
+	out->segments = mem2_pool_carved_segments(p);
 	out->slabs_max = mem2_pool_slabs_max(p);
 	out->carve_fail = p->carve_fail;
 	out->bytes = mem2_pool_bytes(p);
@@ -644,6 +722,52 @@ static void* mem2_pool_heap_carve(size_t bytes, void* ctx) {
 	return mem2_ready ? mem2_diag_allocate_locked(bytes, MEM2_DIAG_POOL) : NULL;
 }
 
+/* libogc free has only pre-mutation refusal checks (lwp_heap.c:98).
+ * Validate the heap and all physical identities before returning any segment;
+ * the allocator lock prevents another allocation/free between this preflight
+ * and the batch. Ordinary preflight refusal keeps the slab usable; corruption
+ * instead latches degraded mode, retaining pool metadata without further use. */
+static bool mem2_pool_heap_return(void* const* blocks, unsigned count, void* ctx) {
+	(void)ctx;
+	if(!mem2_ready || !mem2_diag_validate_locked()) return false;
+	heap_block* target[MEM2_POOL_COLUMN_SEGMENTS];
+	if(!count || count > MEM2_POOL_COLUMN_SEGMENTS) return false;
+	for(unsigned k = 0; k < count; k++) {
+		uintptr_t q = (uintptr_t)blocks[k], start = (uintptr_t)mem2_heap.start;
+		if(q < start + HEAP_BLOCK_USED_OVERHEAD + sizeof(u32)
+		   || q >= (uintptr_t)mem2_heap.final || (q & 31u)) return false;
+		u32 offset = ((u32*)blocks[k])[-1];
+		if(offset > q - start - HEAP_BLOCK_USED_OVERHEAD) return false;
+		target[k] = (heap_block*)(q - offset - HEAP_BLOCK_USED_OVERHEAD);
+		/* lwp_heap_allocate rounds startuser STRICTLY to the next page.
+		 * Physical membership alone also accepts a forged interior offset. */
+		uintptr_t user = (uintptr_t)target[k] + HEAP_BLOCK_USED_OVERHEAD;
+		if(q != user + 32u - (user & 31u)) return false;
+		for(unsigned j = 0; j < k; j++) if(target[j] == target[k]) return false;
+	}
+	unsigned found = 0;
+	for(heap_block* b = mem2_heap.start; b != mem2_heap.final;
+		b = (heap_block*)((uint8_t*)b + (b->front_flag & ~HEAP_BLOCK_USED))) {
+		for(unsigned k = 0; k < count; k++)
+			if(b == target[k] && (b->front_flag & HEAP_BLOCK_USED)) found |= 1u << k;
+	}
+	if(found != (1u << count) - 1u) return false;
+	for(unsigned k = 0; k < count; k++) {
+		if(!mem2_diag_free_checked_locked(blocks[k], MEM2_DIAG_POOL)) {
+			/* Reuse the existing degraded heap path. Even if the tags still
+			 * validate, this locked preflight/free disagreement is unsafe.
+			 * Retain pool metadata; the bad latch prevents any further use. */
+			if(mem2_diag_validate_locked()) {
+				__atomic_store_n(&s_diag_bad_addr, (uint32_t)(uintptr_t)blocks[k],
+					__ATOMIC_RELAXED);
+				__atomic_store_n(&s_diag_bad, MEM2_HEAP_CONTROL, __ATOMIC_RELEASE);
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
 static void mem2_pool_note_slab(const struct mem2_pool* p, const void* block);
 
 static void mem2_pools_publish(void) {
@@ -652,11 +776,11 @@ static void mem2_pools_publish(void) {
 	mem2_pool_init(&s_pool_view, MEM2_POOL_LEAD, MEM2_POOL_VIEW_OBJECT,
 		MEM2_POOL_VIEW_STRIDE, MEM2_POOL_VIEW_SLABS, mem2_pool_heap_carve,
 		NULL);
-	mem2_pool_init(&s_pool_column, MEM2_POOL_LEAD, MEM2_POOL_COLUMN_OBJECT,
+	mem2_pool_init_column(&s_pool_column, MEM2_POOL_LEAD, MEM2_POOL_COLUMN_OBJECT,
 		MEM2_POOL_COLUMN_STRIDE, MEM2_POOL_COLUMN_SLABS, mem2_pool_heap_carve,
-		NULL);
+		mem2_pool_heap_return, NULL);
 	/* Eager boot slabs (see mem2.h MEM2_POOL_COLUMN_BOOT_SLABS): the heap is
-	 * virgin here, so the contiguous 2.6 MB per slab is guaranteed; a slab
+	 * virgin here, so the four physical segments per slab are available; a slab
 	 * requested late from a fragmented heap is exactly what a demand-grown
 	 * pool cannot promise (Astra debate 2026-09-11, E). */
 	for(unsigned k = 0; k < MEM2_POOL_COLUMN_BOOT_SLABS; k++) {
@@ -705,11 +829,26 @@ unsigned mem2_pool_column_occupancy(struct mem2_pool_stat* out,
 static void mem2_pool_note_slab(const struct mem2_pool* p, const void* block) {
 	if(!block)
 		return;
-	size_t bytes = mem2_pool_slab_bytes(p);
+	unsigned slab = 0;
+	while(slab < p->slabs && mem2_pool_slab_block(p, slab) != block) slab++;
+	if(slab == p->slabs) return;
+	for(unsigned k = 0; k < mem2_pool_segments(p); k++) {
+		const void* physical = mem2_pool_segment_block(p, slab, k);
+		if(!physical) continue;
+		size_t bytes = mem2_pool_segment_bytes(p);
+		carve_note(mem2_carve_observe, CARVE_ALLOC, (uintptr_t)physical, 0, bytes,
+			CARVE_MEM2 | CARVE_IN_HEAP);
+		carve_note(mem2_carve_observe, CARVE_TAG, (uintptr_t)physical, 0, bytes, CARVE_SLOTS);
+	}
+}
+
+/* Demand growth already names the one new physical reservation. */
+static void mem2_pool_note_segment(const struct mem2_pool* p, const void* block) {
+	if(!block) return;
+	size_t bytes = mem2_pool_segment_bytes(p);
 	carve_note(mem2_carve_observe, CARVE_ALLOC, (uintptr_t)block, 0, bytes,
 		CARVE_MEM2 | CARVE_IN_HEAP);
-	carve_note(mem2_carve_observe, CARVE_TAG, (uintptr_t)block, 0, bytes,
-		CARVE_SLOTS);
+	carve_note(mem2_carve_observe, CARVE_TAG, (uintptr_t)block, 0, bytes, CARVE_SLOTS);
 }
 
 /* Replay every slab carved so far into a freshly armed observer. Called from
@@ -724,8 +863,10 @@ static void mem2_pool_note_all(const struct mem2_pool* p) {
 	if(!n)
 		return; /* empty pool: nothing carved yet, nothing to attribute */
 	carve_note(mem2_carve_observe, CARVE_BEGIN, 0, 0, 0, 0);
+	/* Segment zero may be returned while higher segments remain live. */
 	for(unsigned i = 0; i < n; i++)
-		mem2_pool_note_slab(p, mem2_pool_slab_block(p, i));
+		for(unsigned k = 0; k < mem2_pool_segments(p); k++)
+			mem2_pool_note_segment(p, mem2_pool_segment_block(p, i, k));
 	carve_note(mem2_carve_observe, CARVE_END, 0, 0, 0, 0);
 }
 
@@ -768,7 +909,18 @@ size_t mem2_stat_audio_region_size(void) { return mem2_audio_reserved; }
 // getinfo that failed, both of which must read as UNKNOWN rather than as
 // zero free bytes: a caller gating an allocation on this would otherwise
 // refuse everything on a console whose heap it simply could not sample.
-size_t mem2_carve_free_bytes(void) {
+static void mem2_memdiag_pool_locked(struct mem2_pool_diag_stats* out) {
+	mem2_pool_stat_fill(&out->column, &s_pool_column);
+	mem2_pool_stat_fill(&out->far_stat, &s_pool_far);
+	mem2_pool_stat_fill(&out->view_stat, &s_pool_view);
+	out->event_seq = s_column_evq.seq;
+	out->events_lost = s_column_evq.lost;
+	out->events_pending = s_column_evq.head - s_column_evq.tail;
+	unsigned n = mem2_pool_slabs(&s_pool_column);
+	for(unsigned i = 0; i < n && i < MEM2_POOL_MAX_SLABS; i++)
+		out->occupancy[i] = (uint8_t)mem2_pool_slab_used(&s_pool_column, i);
+}
+static size_t mem2_carve_free_bytes_with_pool(struct mem2_pool_diag_stats* diag) {
 	if(!mem2_ready)
 		return SIZE_MAX;
 	heap_iblock info;
@@ -780,9 +932,18 @@ size_t mem2_carve_free_bytes(void) {
 		ok = __lwp_heap_getinfo(&mem2_heap, &info) == 0;
 		mem2_diag_end();
 	}
+	if(diag) mem2_memdiag_pool_locked(diag);
 	mem2_unlock();
 	if(!valid) mem2_diag_emit_bad();
 	return ok ? (size_t)info.free_size : SIZE_MAX;
+}
+size_t mem2_carve_free_bytes(void) {
+	return mem2_carve_free_bytes_with_pool(NULL);
+}
+int mem2_stat_carve_free_kb_diag(struct mem2_pool_diag_stats* out) {
+	memset(out, 0, sizeof *out);
+	size_t bytes = mem2_carve_free_bytes_with_pool(out);
+	return bytes == SIZE_MAX ? -1 : (int)(bytes / 1024u);
 }
 
 // colcap-1006 (ASTRA-CC-R2 item 5): ONE bounded physical boundary-tag walk
@@ -814,10 +975,139 @@ static size_t mem2_carve_allocatable_of(size_t block) {
 	return mem2_lwp_allocatable_from_block(block, mem2_heap.pg_size,
 										   HEAP_BLOCK_USED_OVERHEAD);
 }
+
+/* Two retained records: failure pressure cannot overwrite the first low-water
+ * capture. All state and scratch storage are guarded by the existing lock. */
+static struct memdiag_rate s_memdiag_rate;
+static struct memdiag_carve s_memdiag_snap[2], s_memdiag_copy;
+static bool s_memdiag_pending[2];
+static uint32_t s_memdiag_emit_us_max;
+/* C44 MEM2OWNER: the tenant of every live tagged carve heap block, and the
+ * tenant of the request in flight (read by a failure capture). Both only
+ * under mem2_lock; fixed static storage, no allocation, no header bytes. */
+static struct memdiag_owner_map s_owner_map;
+static unsigned s_req_tenant = MEM2_T_UNTAGGED;
+static void mem2_owner_request_locked(unsigned tenant) { s_req_tenant = tenant; }
+/* Record p's tenant when p is a carve heap BLOCK (never a pool slot: callers
+ * pass NULL for those). A refused insert is counted in s_owner_map.full. */
+static void mem2_owner_note_locked(const void* p, unsigned tenant) {
+	s_req_tenant = MEM2_T_UNTAGGED;
+	if(!p || tenant >= MEM2_T_COUNT || !mem2_ready || (const uint8_t*)p < mem2_base
+	   || (const uint8_t*)p >= mem2_base + mem2_carve_size) return;
+	if(!memdiag_map_insert(&s_owner_map, (uintptr_t)p, tenant))
+		return; /* refused: counted in s_owner_map.full, reads as untagged */
+}
+static void mem2_owner_forget_locked(const void* p) {
+	if(p) (void)memdiag_map_remove(&s_owner_map, (uintptr_t)p);
+}
+static uint32_t mem2_memdiag_owner(uintptr_t physical);
+/* Walk callback: the owner slot of the used block at `physical`. */
+static uint32_t mem2_memdiag_tenant(uintptr_t physical) {
+	uintptr_t user = physical + HEAP_BLOCK_USED_OVERHEAD;
+	user += mem2_heap.pg_size - user % mem2_heap.pg_size;
+	unsigned t = memdiag_map_lookup(&s_owner_map, user);
+	if(t != MEMDIAG_SLOT_UNTAGGED) return t;
+	switch(mem2_memdiag_owner(physical)) {
+	case MEMDIAG_COLUMN: return MEMDIAG_SLOT_POOL_COLUMN;
+	case MEMDIAG_FAR: return MEMDIAG_SLOT_POOL_FAR;
+	case MEMDIAG_VIEW: return MEMDIAG_SLOT_POOL_VIEW;
+	default: return MEMDIAG_SLOT_UNTAGGED;
+	}
+}
+static uint32_t mem2_memdiag_owner(uintptr_t physical) {
+	const struct mem2_pool* pools[] = {&s_pool_column, &s_pool_far, &s_pool_view};
+	const uint32_t tags[] = {MEMDIAG_COLUMN, MEMDIAG_FAR, MEMDIAG_VIEW};
+	uintptr_t user = physical + HEAP_BLOCK_USED_OVERHEAD;
+	user += mem2_heap.pg_size - user % mem2_heap.pg_size;
+	for(unsigned p = 0; p < 3; p++)
+		for(unsigned i = 0; i < mem2_pool_slabs(pools[p]); i++)
+			for(unsigned k = 0; k < mem2_pool_segments(pools[p]); k++)
+				if(user == (uintptr_t)mem2_pool_segment_block(pools[p], i, k))
+					return tags[p];
+	return MEMDIAG_OTHER;
+}
+static void mem2_memdiag_capture_locked(unsigned slot, uint64_t now,
+	size_t requested, uint32_t tag) {
+	struct memdiag_carve* out = &s_memdiag_snap[slot];
+	memset(out, 0, sizeof *out);
+	out->up_ms = now; out->trigger = slot;
+	out->requested_bytes = requested > UINT32_MAX ? UINT32_MAX : (uint32_t)requested;
+	out->tag = tag;
+	uint64_t began = gettime();
+	out->valid = mem2_ready && memdiag_walk_tenants((uintptr_t)mem2_heap.start,
+			(uintptr_t)mem2_heap.final, (uintptr_t)mem2_base, out, mem2_memdiag_owner,
+			mem2_memdiag_tenant);
+	out->req_tenant = slot ? MEMDIAG_SLOTS
+		: s_req_tenant < MEM2_T_COUNT ? s_req_tenant : MEMDIAG_SLOT_UNTAGGED;
+	out->map_live = s_owner_map.live;
+	out->map_peak = s_owner_map.peak;
+	out->map_full = s_owner_map.full;
+	if(out->valid) out->largest_bytes = (uint32_t)mem2_carve_allocatable_of(out->largest_bytes);
+	out->walk_us = (uint32_t)ticks_to_microsecs(gettime() - began);
+	s_memdiag_pending[slot] = true;
+}
+static void mem2_memdiag_failure_locked(size_t bytes, uint32_t op) {
+	uint64_t now = ticks_to_millisecs(gettime());
+	if(memdiag_due(&s_memdiag_rate, true, now, true, 0, s_memdiag_pending[0]))
+		mem2_memdiag_capture_locked(0, now, bytes, op);
+}
+void mem2_memdiag_poll(bool active) {
+	if(!active) {
+		__atomic_store_n(&s_memdiag_active, 0, __ATOMIC_RELAXED);
+		return;
+	}
+	/* Called by main alone. Format/publish outside the allocator lock. */
+	static char line[MEMDIAG_LINE_SIZE];
+	mem2_lock();
+	if(!__atomic_load_n(&s_memdiag_active, __ATOMIC_RELAXED)) {
+		memset(&s_memdiag_rate, 0, sizeof s_memdiag_rate);
+		memset(s_memdiag_pending, 0, sizeof s_memdiag_pending);
+		s_memdiag_emit_us_max = 0;
+		__atomic_store_n(&s_memdiag_active, 1, __ATOMIC_RELAXED);
+	}
+	if(!s_memdiag_rate.started) {
+		s_memdiag_rate.started = s_memdiag_rate.armed = true;
+		s_memdiag_rate.started_ms = ticks_to_millisecs(gettime());
+	}
+	mem2_unlock();
+	for(unsigned i = 0; i < 2; i++) {
+		if(hw_telemetry_diag_pending(HW_DIAG_CARVE)) break;
+		mem2_lock();
+		bool pending = s_memdiag_pending[i];
+		if(pending) {
+			s_memdiag_copy = s_memdiag_snap[i];
+			s_memdiag_copy.skipped = s_memdiag_rate.skipped;
+			s_memdiag_copy.prior_emit_us_max = s_memdiag_emit_us_max;
+		}
+		mem2_unlock();
+		if(!pending) continue;
+		uint64_t began = gettime();
+		size_t n = hw_telemetry_format_carve_extents(line, sizeof line, &s_memdiag_copy);
+		if(n < sizeof line && hw_telemetry_diag_stage(HW_DIAG_CARVE, line)) {
+			mem2_lock(); s_memdiag_pending[i] = false; mem2_unlock();
+		}
+		uint32_t us = (uint32_t)ticks_to_microsecs(gettime() - began);
+		if(us > s_memdiag_emit_us_max) s_memdiag_emit_us_max = us;
+	}
+}
+static void mem2_first_failure_locked(size_t bytes, uint32_t op,
+									 uint32_t requester) {
+	size_t free_bytes = 0, largest = 0;
+	s_first_failure.valid = mem2_carve_walk_free_locked(&free_bytes, &largest);
+	s_first_failure.tag = op;
+	s_first_failure.requester = requester;
+	s_first_failure.thread = (uint32_t)LWP_GetSelf();
+	s_first_failure.requested_bytes = bytes > UINT32_MAX ? UINT32_MAX : (uint32_t)bytes;
+	s_first_failure.free_bytes = (uint32_t)free_bytes;
+	s_first_failure.largest_bytes = s_first_failure.valid
+		? (uint32_t)mem2_carve_allocatable_of(largest) : 0;
+	__atomic_store_n(&s_first_failure_ready, 1, __ATOMIC_RELEASE);
+}
 bool mem2_carve_largest_allocatable_bytes(size_t* out_bytes) {
 	size_t free_total = 0, largest = 0;
 	mem2_lock();
 	bool ok = mem2_carve_walk_free_locked(&free_total, &largest);
+
 	mem2_unlock();
 	if(!ok)
 		mem2_diag_emit_bad(); /* no-op unless the validator flagged the heap */
@@ -827,9 +1117,20 @@ bool mem2_carve_largest_allocatable_bytes(size_t* out_bytes) {
 }
 // hw_telemetry's heartbeat probe signature (hw_telemetry_set_carve_largest_probe).
 static bool mem2_carve_largest_probe(uint32_t* bytes) {
-	size_t v = 0;
-	bool ok = mem2_carve_largest_allocatable_bytes(&v);
-	*bytes = ok ? (v > UINT32_MAX ? UINT32_MAX : (uint32_t)v) : 0;
+	/* Main's once-per-heartbeat probe only. Server checkpoints call the
+	 * public pure measurement above and cannot capture or re-arm. */
+	size_t free_total = 0, largest = 0;
+	mem2_lock();
+	bool ok = mem2_carve_walk_free_locked(&free_total, &largest);
+	if(ok && __atomic_load_n(&s_memdiag_active, __ATOMIC_RELAXED)) {
+		uint64_t now = ticks_to_millisecs(gettime());
+		if(memdiag_due(&s_memdiag_rate, true, now, false,
+			(uint32_t)mem2_carve_allocatable_of(largest), s_memdiag_pending[1]))
+			mem2_memdiag_capture_locked(1, now, 0, 0);
+	}
+	mem2_unlock();
+	if(!ok) mem2_diag_emit_bad();
+	*bytes = ok ? (uint32_t)mem2_carve_allocatable_of(largest) : 0;
 	return ok;
 }
 
@@ -845,7 +1146,7 @@ int mem2_stat_carve_free_kb(void) {
 // sequence number is assigned when the event is queued under this lock and
 // the queue is drained oldest-first outside it, so the wire order is the
 // sequence order whichever thread changed the pool.
-static unsigned s_column_grow_fail_slabs = UINT_MAX;
+static unsigned s_column_grow_fail_segments = UINT_MAX;
 
 static void mem2_lock_cb(void) { mem2_lock(); }
 static void mem2_unlock_cb(void) { mem2_unlock(); }
@@ -860,6 +1161,12 @@ static bool mem2_column_event_emit(const struct mem2_pool_ev* ev, void* user) {
  * up to MEM2_POOL_EVQ_FLUSH_BUDGET events; pool changes are a handful per
  * session, the 16-slot queue absorbs a burst, and an overflow is counted. */
 #define MEM2_POOL_EVQ_FLUSH_BUDGET 8u
+uint32_t mem2_pool_column_events_pending(void) {
+	mem2_lock();
+	uint32_t n = s_column_evq.head - s_column_evq.tail;
+	mem2_unlock();
+	return n;
+}
 void mem2_pool_column_events_flush(void) {
 	/* No live telemetry: leave the queue alone (it fills, `lost` counts the
 	 * overflow) instead of formatting a line nobody can receive. */
@@ -874,8 +1181,7 @@ void mem2_pool_column_events_flush(void) {
 static void mem2_pool_selftest_note_take_locked(const struct mem2_pool* p,
 												const void* ptr) {
 	int slab = mem2_pool_slab_of(p, ptr);
-	uint32_t slot = slab < 0 ? 0xffu : (uint32_t)(((const uint8_t*)ptr
-		- p->base[slab]) / p->stride);
+	uint32_t slot = slab < 0 ? 0xffu : (uint32_t)mem2_pool_slot_of(p, (unsigned)slab, ptr);
 	uint32_t key = ((uint32_t)(slab & 0xff) << 8) | (slot & 0xffu);
 	for(unsigned k = 0; k < 2; k++) {
 		s_st_digest ^= (key >> (8 * k)) & 0xffu;
@@ -912,8 +1218,7 @@ bool mem2_pool_column_locate(const void* ptr, int* slab, int* slot) {
 	int s = mem2_pool_slab_of(&s_pool_column, ptr);
 	bool live = false;
 	if(s >= 0) {
-		unsigned bit = (unsigned)(((const uint8_t*)ptr - s_pool_column.base[s])
-								  / s_pool_column.stride);
+		unsigned bit = (unsigned)mem2_pool_slot_of(&s_pool_column, (unsigned)s, ptr);
 		live = (s_pool_column.bits[s] >> bit) & 1u;
 		if(slab) *slab = s;
 		if(slot) *slot = (int)bit;
@@ -941,7 +1246,7 @@ static bool s_column_restore_pending;
 /* Re-carve the column pool up to its boot slab count. Caller holds mem2_lock
  * inside an open CARVE_BEGIN window. Each attempt is captured exactly like a
  * demand carve below (free/largest walk before, success after), so telemetry
- * shows whether the heap could still spare each slab; the first refusal stops
+ * shows whether the heap could still spare each segment; the first refusal stops
  * the loop and the ordinary demand growth takes over. One attempt per
  * request: the pending flag is cleared whatever the outcome. */
 static unsigned mem2_pool_column_restore_locked(void) {
@@ -949,8 +1254,10 @@ static unsigned mem2_pool_column_restore_locked(void) {
 	if(s_st_armed)
 		return 0;
 	unsigned carved = 0;
-	while(mem2_pool_slabs(&s_pool_column) < MEM2_POOL_COLUMN_BOOT_SLABS) {
+	while(mem2_pool_carved_segments(&s_pool_column)
+		  < MEM2_POOL_COLUMN_BOOT_SLABS * MEM2_POOL_COLUMN_SEGMENTS) {
 		const unsigned slabs_before = mem2_pool_slabs(&s_pool_column);
+		const unsigned segments_before = mem2_pool_carved_segments(&s_pool_column);
 		struct mem2_pool_ev ev = {.kind = MEM2_POOL_EV_GROW};
 		struct hw_column_pool_grow* g = &ev.grow;
 		size_t free_before = 0, largest_before = 0;
@@ -959,28 +1266,29 @@ static unsigned mem2_pool_column_restore_locked(void) {
 		g->free_bytes_before = g->before_valid ? (uint32_t)free_before : 0u;
 		g->largest_allocatable_bytes_before = g->before_valid
 			? (uint32_t)mem2_carve_allocatable_of(largest_before) : 0u;
-		g->requested_bytes = (uint32_t)(s_pool_column.lead
-			+ mem2_pool_slab_bytes(&s_pool_column));
+		g->requested_bytes = (uint32_t)mem2_pool_request_bytes(&s_pool_column);
 		g->slabs_before = slabs_before;
-		const void* slab = mem2_pool_grow(&s_pool_column);
+		const void* slab = mem2_pool_grow_segment(&s_pool_column);
 		g->success = slab != NULL;
 		g->slabs_after = mem2_pool_slabs(&s_pool_column);
-		if(slab != NULL || slabs_before != s_column_grow_fail_slabs)
+		g->segments_after = mem2_pool_carved_segments(&s_pool_column);
+		if(slab != NULL || segments_before != s_column_grow_fail_segments)
 			(void)mem2_pool_evq_push_locked(&s_column_evq, &ev);
-		s_column_grow_fail_slabs = slab ? UINT_MAX : slabs_before;
+		s_column_grow_fail_segments = slab ? UINT_MAX : segments_before;
 		if(!slab)
 			break;
-		mem2_pool_note_slab(&s_pool_column, slab);
+		mem2_pool_note_segment(&s_pool_column, slab);
 		carved++;
 	}
 	return carved;
 }
 
 static void* mem2_allocate_pooled(size_t size, bool fallback,
-								  enum mem2_pool_id pool_id) {
+								  enum mem2_pool_id pool_id, unsigned tenant) {
 	const uint64_t cost0 = pool_id == MEM2_POOL_COLUMN ? gettime() : 0;
 	mem2_lock();
 	if(mem2_diag_bad()) { mem2_unlock(); return NULL; }
+	mem2_owner_request_locked(tenant); /* C44: a refusal below names it */
 	carve_note(mem2_carve_observe, CARVE_BEGIN, 0, 0, 0, 0);
 	s_mem2_alloc_calls++;
 	s_mem2_alloc_bytes += size;
@@ -1019,6 +1327,7 @@ static void* mem2_allocate_pooled(size_t size, bool fallback,
 		p = take(pool);
 		if(!p) {
 			const unsigned slabs_before = mem2_pool_slabs(pool);
+			const unsigned segments_before = mem2_pool_carved_segments(pool);
 			/* Sol review #2: every carve attempt below the slab cap is
 			 * captured, so a SUCCESS is always published (also a retry after
 			 * an earlier failure at the same slab count); only a repeated
@@ -1027,7 +1336,7 @@ static void* mem2_allocate_pooled(size_t size, bool fallback,
 			 * which already pays a failed first-fit walk (mem2_pool_grow);
 			 * an ordinary pooled take never walks. */
 			const bool grow_watch = pool == &s_pool_column && mem2_ready
-				&& slabs_before < mem2_pool_slabs_max(pool);
+				&& mem2_pool_slots(pool) < mem2_pool_slots_max(pool);
 			struct hw_column_pool_grow* g = &grow_ev.grow;
 			if(grow_watch) {
 				size_t free_before = 0, largest_before = 0;
@@ -1038,27 +1347,30 @@ static void* mem2_allocate_pooled(size_t size, bool fallback,
 				g->largest_allocatable_bytes_before = g->before_valid
 					? (uint32_t)mem2_carve_allocatable_of(largest_before) : 0u;
 				g->requested_bytes
-					= (uint32_t)(pool->lead + mem2_pool_slab_bytes(pool));
+					= (uint32_t)mem2_pool_request_bytes(pool);
 				g->slabs_before = slabs_before;
 			}
-			const void* slab = mem2_pool_grow(pool);
+			const void* slab = pool == &s_pool_column
+				? mem2_pool_grow_segment(pool) : mem2_pool_grow(pool);
 			if(grow_watch) {
 				g->success = slab != NULL;
 				g->slabs_after = mem2_pool_slabs(pool);
+				g->segments_after = mem2_pool_carved_segments(pool);
 				/* Queued (and numbered) only when it is news: every success,
 				 * and the first failure at a slab count. A repeat failure
 				 * takes no seq, so a delivered-seq gap always means loss. */
-				if(slab != NULL || slabs_before != s_column_grow_fail_slabs)
+				if(slab != NULL || segments_before != s_column_grow_fail_segments)
 					(void)mem2_pool_evq_push_locked(&s_column_evq, &grow_ev);
-				s_column_grow_fail_slabs = slab ? UINT_MAX : slabs_before;
+				s_column_grow_fail_segments = slab ? UINT_MAX : segments_before;
 			}
 			if(slab) {
-				mem2_pool_note_slab(pool, slab);
+				if(pool == &s_pool_column) mem2_pool_note_segment(pool, slab);
+				else mem2_pool_note_slab(pool, slab);
 				p = take(pool);
 			}
 			if(!p)
 				mem2_pool_note_overflow(pool,
-					mem2_pool_slabs(pool) < mem2_pool_slabs_max(pool));
+					mem2_pool_slots(pool) < mem2_pool_slots_max(pool));
 		}
 		if(p && s_st_armed && pool == &s_pool_column)
 			mem2_pool_selftest_note_take_locked(pool, p);
@@ -1067,6 +1379,7 @@ static void* mem2_allocate_pooled(size_t size, bool fallback,
 	if(!p && mem2_ready)
 		p = mem2_diag_allocate_locked(guarded, MEM2_DIAG_ALLOC);
 	bool in_carve = p != NULL;
+	mem2_owner_note_locked(in_carve && !pooled ? p : NULL, tenant);
 	// Fallback: the normal 32-byte-aligned heap (MEM1 first on Wii) when the MEM2 heap
 	// is exhausted or not yet carved. Worst case the buffer lives where it did before.
 	if(!p && fallback) {
@@ -1077,6 +1390,7 @@ static void* mem2_allocate_pooled(size_t size, bool fallback,
 				__ATOMIC_RELAXED);
 		}
 		p = memalign(32, guarded);
+		mem1_churn_diag_acquire(MEM1_CHURN_MEM2_LIBC, p, guarded);
 		if(!p)
 			s_mem2_oom++; // even the MEM1 fallback failed: a true NULL (mesh truncates)
 	} else if(!p)
@@ -1108,12 +1422,17 @@ void mem2_cost_take(uint32_t out[MEM2_COST_FIELDS]) {
 }
 
 static void* mem2_allocate(size_t size, bool fallback) {
-	return mem2_allocate_pooled(size, fallback, MEM2_POOL_NONE);
+	return mem2_allocate_pooled(size, fallback, MEM2_POOL_NONE, MEM2_T_UNTAGGED);
 }
 void* mem2_alloc(size_t size) { return mem2_allocate(size, true); }
 void* mem2_alloc_strict(size_t size) { return mem2_allocate(size, false); }
 void* mem2_alloc_pooled(size_t size, enum mem2_pool_id pool) {
-	return mem2_allocate_pooled(size, true, pool);
+	return mem2_allocate_pooled(size, true, pool, MEM2_T_UNTAGGED);
+}
+/* C44: the same call with the caller's tenant (mem2.h mem2_alloc_tagged). */
+void* mem2_alloc_as(size_t size, bool fallback, enum mem2_pool_id pool,
+					unsigned tenant) {
+	return mem2_allocate_pooled(size, fallback, pool, tenant);
 }
 bool mem2_column_pool_emulated(void) { return false; }
 
@@ -1133,18 +1452,21 @@ void mem2_free_sized(void* ptr, size_t size) {
 	mem2_free(ptr);
 }
 
-/* colcap-1006 (ASTRA-CC-R3 item 4, option A, T1): after a column slot is
- * released, hand a WHOLLY EMPTY non-boot column slab back to the carve (see
- * mem2_pool.h SHRINK). Called with mem2_lock held, inside the caller's
- * CARVE_BEGIN window. The heap free comes FIRST and the pool detaches the
- * slab only once libogc accepted it -- a refused free (corrupt tags; the
- * validator would flag it) leaves the slab in the pool, still usable, and is
- * counted, so the fallback is "keep the slab", never a half-returned one.
- * Checked on EVERY column release, not only the one that empties a slab: a
- * slab that emptied while the pool lacked headroom goes back as soon as
- * demand falls far enough. At most ONE slab per call (bounded work under the
- * lock); the next column release returns the next. Cost: a scan of <= 9
- * bitmap words per column release, plus one __lwp_heap_free per hand-back. */
+/* COLSEG: return one fully free segment, highest slab first, above the boot
+ * floor with the existing headroom policy. Called under mem2_lock inside
+ * CARVE_BEGIN. Heap free precedes publication; refusal preserves the complete
+ * pool. Checked on every column release, so a segment held for headroom can
+ * return when demand falls. At most one physical free per ordinary release. */
+static bool mem2_pool_column_return_locked(unsigned slab, unsigned keep) {
+	if(slab < keep) return false;
+	const int k = mem2_pool_empty_segment(&s_pool_column, slab);
+	if(k < 0) return false;
+	const void* block = mem2_pool_segment_block(&s_pool_column, slab, (unsigned)k);
+	if(!mem2_pool_return_segment(&s_pool_column, slab, (unsigned)k)) return false;
+	carve_note(mem2_carve_observe, CARVE_FREE, block, 0, 0, 0);
+	return true;
+}
+
 static void mem2_pool_column_try_shrink_locked(void) {
 	if(!mem2_ready)
 		return;
@@ -1152,7 +1474,6 @@ static void mem2_pool_column_try_shrink_locked(void) {
 		MEM2_POOL_COLUMN_BOOT_SLABS, MEM2_POOL_COLUMN_SHRINK_HEADROOM);
 	if(s < 0)
 		return;
-	void* block = (void*)mem2_pool_slab_block(&s_pool_column, (unsigned)s);
 	/* R5 item 2: a self-test-forced refusal takes EXACTLY the branch a heap
 	 * that rejected the free takes (counted, slab kept, nothing detached). */
 	if(s_st_refuse) {
@@ -1160,32 +1481,26 @@ static void mem2_pool_column_try_shrink_locked(void) {
 		s_column_shrink_fail++;
 		return;
 	}
-	if(!block || !mem2_diag_free_checked_locked(block, MEM2_DIAG_POOL)) {
+	const unsigned before = mem2_pool_slabs(&s_pool_column);
+	if(!mem2_pool_column_return_locked((unsigned)s, MEM2_POOL_COLUMN_BOOT_SLABS)) {
 		s_column_shrink_fail++;
 		return;
 	}
-	const unsigned before = mem2_pool_slabs(&s_pool_column);
-	/* Cannot refuse: mem2_pool_shrink's only refusals (below `keep`, not
-	 * carved, a live slot) are exactly what the candidate scan just ruled
-	 * out under this same lock, and nothing ran in between. */
-	(void)mem2_pool_shrink(&s_pool_column, (unsigned)s,
-		MEM2_POOL_COLUMN_BOOT_SLABS);
-	carve_note(mem2_carve_observe, CARVE_FREE, block, 0, 0, 0);
 	struct mem2_pool_ev ev = {.kind = MEM2_POOL_EV_SHRINK};
 	ev.shrink.slab = (uint32_t)s;
 	ev.shrink.released_bytes
-		= (uint32_t)(s_pool_column.lead + mem2_pool_slab_bytes(&s_pool_column));
+		= (uint32_t)mem2_pool_request_bytes(&s_pool_column);
 	ev.shrink.slabs_before = before;
 	ev.shrink.slabs_after = mem2_pool_slabs(&s_pool_column);
 	(void)mem2_pool_evq_push_locked(&s_column_evq, &ev);
-	/* The slab count changed: a later carve failure at any count is news. */
-	s_column_grow_fail_slabs = UINT_MAX;
+	/* The segment count changed: a later carve failure at any count is news. */
+	s_column_grow_fail_segments = UINT_MAX;
 }
 
-/* ci-1101/59 (mem2.h REMOTE-SESSION HAND-BACK). Same per-slab steps as
+/* ci-1101/59 (mem2.h REMOTE-SESSION HAND-BACK). Same per-segment steps as
  * mem2_pool_column_try_shrink_locked -- heap free first, detach only once
  * libogc accepted it, CARVE_FREE note, shrink event -- with keep = 0 and no
- * headroom, repeated until no wholly empty slab is left. */
+ * headroom, repeated until no fully free carved segment remains. */
 unsigned mem2_pool_column_release_idle(void) {
 	if(!mem2_ready)
 		return 0;
@@ -1201,25 +1516,23 @@ unsigned mem2_pool_column_release_idle(void) {
 		const int s = mem2_pool_shrink_candidate(&s_pool_column, 0u, 0u);
 		if(s < 0)
 			break;
-		void* block = (void*)mem2_pool_slab_block(&s_pool_column, (unsigned)s);
-		if(!block || !mem2_diag_free_checked_locked(block, MEM2_DIAG_POOL)) {
+		const unsigned before = mem2_pool_slabs(&s_pool_column);
+		if(!mem2_pool_column_return_locked((unsigned)s, 0u)) {
 			s_column_shrink_fail++;
 			break;
 		}
-		const unsigned before = mem2_pool_slabs(&s_pool_column);
-		(void)mem2_pool_shrink(&s_pool_column, (unsigned)s, 0u);
-		carve_note(mem2_carve_observe, CARVE_FREE, block, 0, 0, 0);
 		struct mem2_pool_ev ev = {.kind = MEM2_POOL_EV_SHRINK};
 		ev.shrink.slab = (uint32_t)s;
 		ev.shrink.released_bytes
-			= (uint32_t)(s_pool_column.lead + mem2_pool_slab_bytes(&s_pool_column));
+			= (uint32_t)mem2_pool_request_bytes(&s_pool_column);
 		ev.shrink.slabs_before = before;
 		ev.shrink.slabs_after = mem2_pool_slabs(&s_pool_column);
+		ev.shrink.remote_handoff = true;
 		(void)mem2_pool_evq_push_locked(&s_column_evq, &ev);
-		released++;
+		released += before - mem2_pool_slabs(&s_pool_column);
+		/* An interior return changes reservations even without detaching. */
+		s_column_grow_fail_segments = UINT_MAX;
 	}
-	if(released)
-		s_column_grow_fail_slabs = UINT_MAX;
 	carve_note(mem2_carve_observe, CARVE_END, 0, 0, 0, 0);
 	mem2_unlock();
 	return released;
@@ -1227,7 +1540,7 @@ unsigned mem2_pool_column_release_idle(void) {
 
 /* ci-1101/59 review fix: no carve here. At session teardown the remote client
  * world (voxels + display lists awaiting GPU retirement) is still resident, so
- * a 2.6 MB slab carved now would land in a fragmented heap and pin it. Mark
+ * a logical slab reserved now would pin four extents in a fragmented heap. Mark
  * the restore pending; mem2_allocate_pooled re-carves the boot slabs at the
  * FIRST column take afterwards (the next local world's first column), before
  * that take is served. */
@@ -1235,7 +1548,8 @@ void mem2_pool_column_restore_boot(void) {
 	if(!mem2_ready)
 		return;
 	mem2_lock();
-	if(mem2_pool_slabs(&s_pool_column) < MEM2_POOL_COLUMN_BOOT_SLABS)
+	if(mem2_pool_carved_segments(&s_pool_column)
+	   < MEM2_POOL_COLUMN_BOOT_SLABS * MEM2_POOL_COLUMN_SEGMENTS)
 		s_column_restore_pending = true;
 	mem2_unlock();
 }
@@ -1263,14 +1577,18 @@ void mem2_free(void* ptr) {
 	// first: handing a slot to __lwp_heap_free would splice boundary tags
 	// through a block the heap does not own.
 	struct mem2_pool* pool = mem2_pool_holding(ptr);
+	if(!pool) mem2_owner_forget_locked(ptr); /* C44 */
 	if(pool) {
 		if(mem2_pool_release(pool, ptr) && pool == &s_pool_column)
 			mem2_pool_column_try_shrink_locked();
 	} else if(mem2_ready && (uint8_t*)ptr >= mem2_base
 	   && (uint8_t*)ptr < mem2_base + mem2_carve_size)
 		mem2_diag_free_locked(ptr, MEM2_DIAG_FREE);
-	else
+	else {
+		/* This API also accepts ordinary malloc pointers: frees are a superset. */
+		mem1_churn_diag_release(MEM1_CHURN_MEM2_LIBC, ptr);
 		free(ptr);
+	}
 	carve_note(mem2_carve_observe, CARVE_END, 0, 0, 0, 0);
 	if(pool == &s_pool_column)
 		mem2_cost_note_locked(1, gettime() - cost0);
@@ -1313,11 +1631,14 @@ void* mem2_shrink(void* ptr, size_t old_size, size_t new_size) {
 	return ok ? ptr : NULL;
 }
 
-void* mem2_realloc(void* ptr, size_t old_size, size_t new_size) {
+#define MEM2_T_INHERIT 32u /* C44 realloc: keep the old block's tenant */
+static void* mem2_realloc_tenant(void* ptr, size_t old_size, size_t new_size,
+								 unsigned tenant) {
 	if(mem2_diag_bad()) return NULL;
 	s_mem2_realloc_calls++;
 	if(!ptr)
-		return mem2_alloc(new_size); // locks itself
+		return tenant == MEM2_T_INHERIT ? mem2_alloc(new_size) // locks itself
+			: mem2_alloc_as(new_size, true, MEM2_POOL_NONE, tenant);
 	// The lwp_heap has no in-place grow: allocate fresh, copy the kept bytes, free the old
 	// buffer. The inner mem2_alloc/mem2_free EACH take the lock, so every HEAP splice is still
 	// atomic. We deliberately do NOT hold the lock across the memcpy: `np` is freshly allocated
@@ -1328,7 +1649,8 @@ void* mem2_realloc(void* ptr, size_t old_size, size_t new_size) {
 	// prio-64 main/server threads for the whole copy: a priority inversion (libogc LWP mutexes
 	// do not inherit priority) that regressed frame pacing (~5min -> ~3min on hardware). Dropping
 	// the outer hold removes the inversion with zero loss of heap safety.
-	void* np = mem2_alloc(new_size); // locks itself
+	void* np = tenant == MEM2_T_INHERIT ? mem2_alloc(new_size) // locks itself
+		: mem2_alloc_as(new_size, true, MEM2_POOL_NONE, tenant);
 	carve_note(mem2_carve_observe, CARVE_BEGIN, 0, 0, 0, 0);
 	carve_note(mem2_carve_observe, CARVE_TRANSFER, ptr, np, new_size, old_size);
 	carve_note(mem2_carve_observe, CARVE_END, 0, 0, 0, 0);
@@ -1337,12 +1659,20 @@ void* mem2_realloc(void* ptr, size_t old_size, size_t new_size) {
 		// the display-list grow churn, the hottest alloc surface in the engine.
 		mem2_lock();
 		mem2_canary_verify(ptr, old_size);
+		if(tenant == MEM2_T_INHERIT) /* C44: same lock hold, no extra lock */
+			mem2_owner_note_locked(np, memdiag_map_lookup(&s_owner_map, (uintptr_t)ptr));
 		mem2_unlock();
 		memcpy(np, ptr, old_size < new_size ? old_size : new_size); // np private, ptr owned
 		mem2_free(ptr); // locks itself
 	}
 	// np == NULL: caller asserts; matches realloc's NULL-on-failure contract (old kept).
 	return np;
+}
+void* mem2_realloc(void* ptr, size_t old_size, size_t new_size) {
+	return mem2_realloc_tenant(ptr, old_size, new_size, MEM2_T_INHERIT);
+}
+void* mem2_realloc_as(void* ptr, size_t old_size, size_t new_size, unsigned tenant) {
+	return mem2_realloc_tenant(ptr, old_size, new_size, tenant);
 }
 
 /* --- MP backing reservation: the Wii region shim (mem2.h) ---------------
@@ -1364,8 +1694,10 @@ static void mp_backing_unlock(void) { mem2_unlock(); }
 static void* mp_backing_region_acquire(size_t bytes) {
 	if(!mem2_ready || mem2_diag_bad())
 		return NULL;
+	mem2_owner_request_locked(CARVE_MP_BACKING); /* C44 */
 	uint8_t* block = mem2_diag_allocate_locked(bytes + MP_BACKING_LEAD,
 		MEM2_DIAG_MP);
+	mem2_owner_note_locked(block, CARVE_MP_BACKING);
 	if(!block)
 		return NULL;
 	carve_note(mem2_carve_observe, CARVE_BEGIN, 0, 0, 0, 0);
@@ -1383,6 +1715,7 @@ static void mp_backing_region_release(void* region, size_t bytes) {
 	carve_note(mem2_carve_observe, CARVE_BEGIN, 0, 0, 0, 0);
 	carve_note(mem2_carve_observe, CARVE_FREE, block, 0, 0, 0);
 	carve_note(mem2_carve_observe, CARVE_END, 0, 0, 0, 0);
+	mem2_owner_forget_locked(block); /* C44 */
 	if(mem2_ready)
 		mem2_diag_free_locked(block, MEM2_DIAG_MP);
 }
@@ -1443,8 +1776,14 @@ void mem2_pool_stats(struct mem2_pool_stat* far_out,
 	if(far_out) memset(far_out, 0, sizeof(*far_out));
 	if(view_out) memset(view_out, 0, sizeof(*view_out));
 }
+static void mem2_pool_stat_fill_emul(struct mem2_pool_stat* out);
 void mem2_pool_column_stats(struct mem2_pool_stat* out) {
-	if(out) memset(out, 0, sizeof(*out));
+	if(!out) return;
+	memset(out, 0, sizeof(*out));
+	/* MAPFILL S2: under CW_TEST_COLUMN_POOL the emulated Wii pool reports
+	 * its cap/used like the console does, so the held-map admission's pool
+	 * gate can be exercised on PC. A normal PC run still reports zeros. */
+	mem2_pool_stat_fill_emul(out);
 }
 unsigned mem2_pool_column_occupancy(struct mem2_pool_stat* out,
 									uint8_t* per_slab, unsigned cap,
@@ -1457,8 +1796,13 @@ unsigned mem2_pool_column_occupancy(struct mem2_pool_stat* out,
 	return 0;
 }
 void mem2_pool_column_events_flush(void) {}
+uint32_t mem2_pool_column_events_pending(void) { return 0; }
+void mem2_memdiag_poll(bool active) { (void)active; }
 void mem2_pool_note_reservations(void) {}
 size_t mem2_stat_audio_region_size(void) { return s_audio_region_size; }
+int mem2_stat_carve_free_kb_diag(struct mem2_pool_diag_stats* out) {
+	memset(out, 0, sizeof *out); return -1;
+}
 int mem2_stat_carve_free_kb(void) { return -1; } // no carve on PC
 uint32_t mem2_diag_op(void) { return 0; }
 uint32_t mem2_diag_thread(void) { return 0; }
@@ -1524,6 +1868,11 @@ static void* emul_carve(size_t bytes, void* ctx) {
 	((void**)block)[-1] = raw;
 	return block;
 }
+static bool emul_return(void* const* blocks, unsigned count, void* ctx) {
+	(void)ctx;
+	for(unsigned k = 0; k < count; k++) free(((void**)blocks[k])[-1]);
+	return true;
+}
 static void emul_report(void) {
 	fprintf(stderr, "[mem2-column-emul] policy=%s takes=%u grows=%u "
 		"shrinks=%u overflow=%u slabs_end=%u peak=%u fewest_after_shrink=%u\n",
@@ -1545,9 +1894,9 @@ static int emul_policy(void) {
 		int want = !e ? 0 : !strcmp(e, "lowest") ? 2 : !strcmp(e, "rotating") ? 1 : 0;
 		if(want) {
 			/* 256 = the Wii MEM2_GUARD lead/stride guard */
-			mem2_pool_init(&s_emul_pool, 256u, MEM2_POOL_COLUMN_OBJECT,
+			mem2_pool_init_column(&s_emul_pool, 256u, MEM2_POOL_COLUMN_OBJECT,
 				MEM2_POOL_COLUMN_OBJECT + 256u, MEM2_POOL_COLUMN_SLABS,
-				emul_carve, NULL);
+				emul_carve, emul_return, NULL);
 			for(unsigned k = 0; k < MEM2_POOL_COLUMN_BOOT_SLABS; k++)
 				(void)mem2_pool_grow(&s_emul_pool);
 			s_emul_shrink_hw_low = UINT32_MAX;
@@ -1557,6 +1906,20 @@ static int emul_policy(void) {
 	}
 	emul_unlock();
 	return s_emul_policy;
+}
+static void mem2_pool_stat_fill_emul(struct mem2_pool_stat* out) {
+	if(emul_policy() <= 0) return;
+	emul_lock();
+	out->slots = mem2_pool_slots_max(&s_emul_pool);
+	out->used = s_emul_pool.used;
+	out->peak = s_emul_pool.peak;
+	out->overflow = s_emul_pool.overflow;
+	out->slabs = mem2_pool_slabs(&s_emul_pool);
+	out->segments = mem2_pool_carved_segments(&s_emul_pool);
+	out->slabs_max = mem2_pool_slabs_max(&s_emul_pool);
+	out->carve_fail = s_emul_pool.carve_fail;
+	out->bytes = mem2_pool_bytes(&s_emul_pool);
+	emul_unlock();
 }
 
 bool mem2_column_pool_emulated(void) { return emul_policy() > 0; }
@@ -1603,8 +1966,7 @@ bool mem2_pool_column_locate(const void* ptr, int* slab, int* slot) {
 	int s = mem2_pool_slab_of(&s_emul_pool, ptr);
 	bool live = false;
 	if(s >= 0) {
-		unsigned bit = (unsigned)(((const uint8_t*)ptr - s_emul_pool.base[s])
-								  / s_emul_pool.stride);
+		unsigned bit = (unsigned)mem2_pool_slot_of(&s_emul_pool, (unsigned)s, ptr);
 		live = (s_emul_pool.bits[s] >> bit) & 1u;
 		if(slab) *slab = s;
 		if(slot) *slot = (int)bit;
@@ -1630,6 +1992,7 @@ unsigned mem2_pool_selftest_stats(struct mem2_pool_stat* out,
 	out->peak = s_emul_pool.peak;
 	out->overflow = s_emul_pool.overflow;
 	out->slabs = mem2_pool_slabs(&s_emul_pool);
+	out->segments = mem2_pool_carved_segments(&s_emul_pool);
 	out->slabs_max = mem2_pool_slabs_max(&s_emul_pool);
 	out->carve_fail = s_emul_pool.carve_fail;
 	out->bytes = mem2_pool_bytes(&s_emul_pool);
@@ -1657,12 +2020,11 @@ unsigned mem2_pool_column_release_idle(void) {
 		const int s = mem2_pool_shrink_candidate(&s_emul_pool, 0u, 0u);
 		if(s < 0)
 			break;
-		void* block = mem2_pool_shrink(&s_emul_pool, (unsigned)s, 0u);
-		if(!block)
-			break;
-		free(((void**)block)[-1]);
+		const unsigned before = mem2_pool_slabs(&s_emul_pool);
+		const int k = mem2_pool_empty_segment(&s_emul_pool, (unsigned)s);
+		if(k < 0 || !mem2_pool_return_segment(&s_emul_pool, (unsigned)s, (unsigned)k)) break;
 		s_emul_shrinks++;
-		released++;
+		released += before - mem2_pool_slabs(&s_emul_pool);
 	}
 	if(mem2_pool_slabs(&s_emul_pool) < s_emul_shrink_hw_low)
 		s_emul_shrink_hw_low = mem2_pool_slabs(&s_emul_pool);
@@ -1673,7 +2035,8 @@ void mem2_pool_column_restore_boot(void) {
 	if(emul_policy() <= 0)
 		return;
 	emul_lock();
-	if(mem2_pool_slabs(&s_emul_pool) < MEM2_POOL_COLUMN_BOOT_SLABS)
+	if(mem2_pool_carved_segments(&s_emul_pool)
+	   < MEM2_POOL_COLUMN_BOOT_SLABS * MEM2_POOL_COLUMN_SEGMENTS)
 		s_emul_restore_pending = true;
 	emul_unlock();
 }
@@ -1690,8 +2053,9 @@ static void emul_restore_locked(void) {
 	s_emul_restore_pending = false;
 	if(s_emul_st_armed)
 		return;
-	while(mem2_pool_slabs(&s_emul_pool) < MEM2_POOL_COLUMN_BOOT_SLABS
-		  && mem2_pool_grow(&s_emul_pool))
+	while(mem2_pool_carved_segments(&s_emul_pool)
+		  < MEM2_POOL_COLUMN_BOOT_SLABS * MEM2_POOL_COLUMN_SEGMENTS
+		  && mem2_pool_grow_segment(&s_emul_pool))
 		s_emul_grows++;
 }
 void mem2_test_column_carve_refuse(unsigned count) {
@@ -1713,7 +2077,7 @@ void* mem2_alloc_pooled(size_t size, enum mem2_pool_id pool) {
 	if(s_emul_restore_pending)
 		emul_restore_locked();
 	void* p = take(&s_emul_pool);
-	if(!p && mem2_pool_grow(&s_emul_pool)) {
+	if(!p && mem2_pool_grow_segment(&s_emul_pool)) {
 		s_emul_grows++;
 		p = take(&s_emul_pool);
 	}
@@ -1721,8 +2085,7 @@ void* mem2_alloc_pooled(size_t size, enum mem2_pool_id pool) {
 		s_emul_takes++;
 	if(p && s_emul_st_armed) {
 		int slab = mem2_pool_slab_of(&s_emul_pool, p);
-		uint32_t slot = (uint32_t)(((uint8_t*)p - s_emul_pool.base[slab])
-								   / s_emul_pool.stride);
+		uint32_t slot = (uint32_t)mem2_pool_slot_of(&s_emul_pool, (unsigned)slab, p);
 		uint32_t key = ((uint32_t)(slab & 0xff) << 8) | (slot & 0xffu);
 		for(unsigned k = 0; k < 2; k++) {
 			s_emul_st_digest ^= (key >> (8 * k)) & 0xffu;
@@ -1759,9 +2122,8 @@ void mem2_free(void* ptr) {
 				s_emul_st_refuse--; /* forced refusal: slab kept (mem2.h) */
 				s_emul_shrink_fail++;
 			} else if(s >= 0) {
-				void* block = mem2_pool_shrink(&s_emul_pool, (unsigned)s,
-					MEM2_POOL_COLUMN_BOOT_SLABS);
-				if(block) free(((void**)block)[-1]);
+				const int k = mem2_pool_empty_segment(&s_emul_pool, (unsigned)s);
+				if(k >= 0) (void)mem2_pool_return_segment(&s_emul_pool, (unsigned)s, (unsigned)k);
 				s_emul_shrinks++;
 				if(mem2_pool_slabs(&s_emul_pool) < s_emul_shrink_hw_low)
 					s_emul_shrink_hw_low = mem2_pool_slabs(&s_emul_pool);

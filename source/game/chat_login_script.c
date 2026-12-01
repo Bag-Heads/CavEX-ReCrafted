@@ -80,8 +80,12 @@ static const enum input_button cl_button[CL_BTN_COUNT] = {
  * run recorded before this, whose P1 refusal leg was the Up+Left D-pad CHORD.
  * Contract 2 renames that leg p1.hold_refused, because what it now refuses is
  * an opener held past its tap window: Astra ruling 2 D2, "an 800 ms refusal
- * must never be presented as hardware chord proof". */
-#define CHAT_LOGIN_MARKER_CONTRACT 2u
+ * must never be presented as hardware chord proof".
+ * Contract 3 (UI card 16) is contract 2 on the composer whose last row is
+ * ABC | Space | Backspace | Send | Cancel: the route below is 54 presses, not
+ * 53, so the collector counts 54 p4.key markers for a run that names 3 and
+ * still counts 53 for recordings made under 1 and 2. */
+#define CHAT_LOGIN_MARKER_CONTRACT 3u
 
 /* ---- mp_chat_chord_1m (b1-chat-opener-0919, Astra ruling 2 D2) ----------
  * The SEPARATE chord leg. Its own profile, its own event name and its own
@@ -168,8 +172,8 @@ static const enum input_button cl_button[CL_BTN_COUNT] = {
  * character the focused cell carries (0 where the cell produces none); for a
  * CLICK it is therefore also the byte the draft must gain. EVERY entry -- the
  * GUI_PAGE tab press included -- publishes its own p4.key: the contract counts
- * one per REQUESTED press, 37 directional + 1 page + 15 clicks = 53 (section 9
- * ruling 1). */
+ * one per REQUESTED press, 38 directional + 1 page + 15 clicks = 54 (section 9
+ * ruling 1; 53 before UI card 16 put Send | Cancel into the last row). */
 struct cl_route_step {
 	unsigned char btn;
 	unsigned char row, col;
@@ -211,13 +215,17 @@ static const struct cl_route_step cl_route[] = {
 	{CL_BTN_LEFT, 3, 6, L, 'm'},
 	{CL_BTN_LEFT, 3, 5, L, 'n'},
 	{CL_BTN_CLICK, 3, 5, L, 'n'},
-	/* 7: space (3,5) -> (4,1); 5*3/10 = 1 = Space */
-	{CL_BTN_DOWN, 4, 1, L, ' '},
+	/* UI card 16: the composer's last row is ABC | Space | Backspace | Send |
+	 * Cancel (five cells, card 03's inline row), so the proportional column
+	 * of a vertical move changed: n * 5 / 10 down, n * 10 / 5 up.
+	 * 7: space (3,5) -> (4,2) -> (4,1); 5*5/10 = 2 = Backspace, then Left */
+	{CL_BTN_DOWN, 4, 2, L, 0},
+	{CL_BTN_LEFT, 4, 1, L, ' '},
 	{CL_BTN_CLICK, 4, 1, L, ' '},
-	/* 8: 'h' (4,1) -> (2,5); 1*10/3 = 3 */
-	{CL_BTN_UP, 3, 3, L, 'c'},
-	{CL_BTN_UP, 2, 3, L, 'f'},
-	{CL_BTN_RIGHT, 2, 4, L, 'g'},
+	/* 8: 'h' (4,1) -> (4,2) -> (2,5); from Backspace 2*10/5 = 4 */
+	{CL_BTN_RIGHT, 4, 2, L, 0},
+	{CL_BTN_UP, 3, 4, L, 'b'},
+	{CL_BTN_UP, 2, 4, L, 'g'},
 	{CL_BTN_RIGHT, 2, 5, L, 'h'},
 	{CL_BTN_CLICK, 2, 5, L, 'h'},
 	/* 9: 'u' (2,5) -> (1,6) */
@@ -1758,7 +1766,7 @@ static void cl_phase_p4(const struct chat_login_ctx* ctx,
 		bool hit = obs->row == (int)want->row && obs->col == (int)want->col
 			&& obs->page == (int)want->page;
 		/* Contract section 9 ruling 1: ONE p4.key per REQUESTED press --
-		 * 37 directional + 1 GUI_PAGE + 15 clicks = 53. The tab press is a
+		 * 38 directional + 1 GUI_PAGE + 15 clicks = 54. The tab press is a
 		 * press, so it carries its own marker like every other one. */
 		char key[32];
 		snprintf(key, sizeof(key), "p4.key%u", s.key_index);

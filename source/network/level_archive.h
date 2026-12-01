@@ -320,7 +320,16 @@ bool level_archive_save_batch_end(struct level_archive* la);
  * so that stage's version is durable before the next stage starts (the crash
  * barrier the per-stage saves gave). No-op stamps stay batched. */
 bool level_archive_save_batch_flush(struct level_archive* la);
+/* CKPT-ORDER (ckpt_undo.h): while an undo journal exists in the world's
+ * folder, level.dat is the journal's key and may be replaced only by the
+ * checkpoint that owns the journal, which brackets its own save with
+ * bypass(true)/(false). Every other writer is refused (the save fails, the
+ * tree stays modified) until the interrupted save has been undone. */
+void level_archive_undo_guard_bypass(bool on);
 #ifdef CAVEWII_SERVER_LOCAL_TEST
+/* One-shot level.dat writer faults. 1: level.dat_new cannot be written.
+ * 2: the rotation's second rename fails (the writer puts the old file back). */
+void level_archive_test_flush_fault(int kind);
 /* Simulated power cut: forget the batch without saving. */
 void level_archive_save_batch_abandon(struct level_archive* la);
 #endif
@@ -433,6 +442,16 @@ bool level_archive_read_player_health_strict(struct level_archive* la,
  * tree. */
 bool level_archive_normalize_player_health(struct level_archive* la,
 										   bool* converted);
+/* Beta Entity.writeToNBT/readFromNBT: exact TAG_Double persistence APIs.
+ * Float APIs below remain for callers with float live/presentation state. */
+bool level_archive_write_player_exact(struct level_archive* la,
+	const double position[3], vec2 rotation, const double velocity[3],
+	enum world_dim dimension);
+bool level_archive_read_player_exact(struct level_archive* la,
+	double position[3], vec2 rotation, double velocity[3],
+	enum world_dim* dimension);
+void level_archive_read_player_motion(struct level_archive* la,
+	double motion[3], bool* on_ground);
 bool level_archive_write_player(struct level_archive* la, vec3 position,
 								vec2 rotation, vec3 velocity,
 								enum world_dim dimension);
@@ -468,6 +487,9 @@ bool level_archive_read_player(struct level_archive* la, vec3 position,
 // tearing the archive down. Returns false if the write failed (old file
 // left intact).
 bool level_archive_save(struct level_archive* la);
+/* SAVE-ON-CARVE-EMPTY r3: level.dat commits that kept no no-op baseline
+ * because the image copy out of the save reserve was refused (process total). */
+uint32_t level_archive_snapshot_dropped_count(void);
 
 void level_archive_destroy(struct level_archive* la);
 // Free an open archive without flushing its modified in-memory tree. Portal

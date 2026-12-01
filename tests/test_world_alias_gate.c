@@ -228,6 +228,9 @@ static const struct {
 		"structvsp_p_reload*p", false},
 	{"source/network/vehicle_smoke_probe.c", "found[k].world",
 		"structvsp_rfound[3]", false},
+	/* VEHICLE r11b: the reload pig is assigned after the walk, by its kind index */
+	{"source/network/vehicle_smoke_probe.c", "found[VSP_PIG].world",
+		"structvsp_rfound[3]", false},
 	{"source/network/vehicle_smoke_probe.c", "q.world", "structvsp_qq", false},
 	{"source/network/vehicle_smoke_probe.c", "q->world", "structvsp_q*q", false},
 	{"source/network/vehicle_smoke_probe.c", "r->world", "structvsp_r*r", false},

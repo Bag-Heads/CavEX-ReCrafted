@@ -63,7 +63,11 @@ def death_cases(wire, executable):
     source = (Path(__file__).resolve().parents[1] / "source/main.c").read_text(encoding="utf-8")
     completion = source.split("if(drain_checkpoints) {", 1)[1].split("hw_telemetry_emit_profile_done(checkpoint_ok", 1)[0]
     assert completion.index("server_local_shutdown(&server)") < completion.index("s_completion_heartbeat_server = &server")
-    assert completion.index("s_completion_heartbeat_server = &server") < completion.index("emit_hw_heartbeat(")
+    # HB-ENDSKIP: the completion heartbeat goes through emit_final_hw_heartbeat,
+    # whose body is the one emit_hw_heartbeat call (pinned below).
+    assert completion.index("s_completion_heartbeat_server = &server") < completion.index("emit_final_hw_heartbeat(&hw_tick")
+    final_hb = source.split("static void emit_final_hw_heartbeat(", 1)[1].split("\n}\n", 1)[0]
+    assert final_hb.count("emit_hw_heartbeat(") == 1, final_hb
     assert "server_local_completion_heartbeat(s_completion_heartbeat_server, &hb)" in source
     for run_id, info, lines in fixtures():
         for mutation, expected in (("verbatim", "death_telemetry_unavailable"),

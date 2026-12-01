@@ -59,6 +59,15 @@ struct world_copy_result {
 	char destination[WORLD_COPY_PATH_MAX];
 	char temporary[WORLD_COPY_PATH_MAX]; /* Deprecated compatibility field; always empty. */
 	char error_path[WORLD_COPY_PATH_MAX];
+	/* CONVERT-BACKUP-GONE r3: identity of the published backup -- the byte
+	 * size and SHA-256 of the final level.dat bytes this copy wrote and
+	 * synced (the edited metadata, " (backup)" LevelName included). Set only
+	 * once that write closed cleanly; valid with state DONE. */
+	bool level_fingerprinted;
+	struct world_copy_fingerprint {
+		uint64_t size;
+		uint8_t sha256[32];
+	} level_fingerprint;
 };
 
 struct world_copy;
@@ -94,6 +103,13 @@ enum world_copy_state world_copy_step(struct world_copy* copy,
 	size_t work_budget);
 const struct world_copy_result* world_copy_get_result(const struct world_copy* copy);
 const char* world_copy_error_name(enum world_copy_error error);
+/* CONVERT-BACKUP-GONE r3: the same fingerprint, re-read from a file on disk
+ * (bounded: a file over the copy's NBT limit, a non-regular file or a read
+ * error returns false). Read-only; one fopen/fread pass. */
+bool world_copy_fingerprint_file(const char* path,
+	struct world_copy_fingerprint* out);
+bool world_copy_fingerprint_equal(const struct world_copy_fingerprint* a,
+	const struct world_copy_fingerprint* b);
 /* Start only at READY, after obtaining free bytes on the target volume.
  * mkdir refuses occupied names, including empty directories. LevelName gains
  * " (backup)". No filesystem work is performed by start itself. */
@@ -113,9 +129,13 @@ size_t world_copy_test_open_handles(void);
 #endif
 
 /* Dormant per-object fault seam: fail the selected operation after N successes.
- * CLOSE closes the real handle before reporting its injected failure. */
+ * CLOSE closes the real handle before reporting its injected failure.
+ * REMOVE fails one removal of a cleanup (a copied file, a directory, the root
+ * marker, the journal) WITHOUT touching the disk, as a card that refuses the
+ * delete does: the cleanup ends FAILED / WORLD_COPY_CLEANUP_ERROR and what is
+ * left stays authorised for the next survey's recovery. */
 enum world_copy_fault { WORLD_COPY_FAULT_NONE, WORLD_COPY_FAULT_WRITE,
-	WORLD_COPY_FAULT_FLUSH, WORLD_COPY_FAULT_CLOSE };
+	WORLD_COPY_FAULT_FLUSH, WORLD_COPY_FAULT_CLOSE, WORLD_COPY_FAULT_REMOVE };
 void world_copy_test_fail_after(struct world_copy* copy,
 	enum world_copy_fault fault, size_t successes);
 

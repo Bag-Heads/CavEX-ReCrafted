@@ -42,7 +42,7 @@ static uint8_t* load_colormap(const char* file, size_t* w, size_t* h) {
 	if(!tmp)
 		return NULL;
 	size_t bytes = (*w) * (*h) * 4;
-	uint8_t* m2 = mem2_tag(mem2_alloc(bytes), bytes, CARVE_TEXTURE);
+	uint8_t* m2 = mem2_tag(mem2_alloc_tagged(bytes, CARVE_TEXTURE), bytes, CARVE_TEXTURE);
 	if(!m2)
 		return tmp;
 	memcpy(m2, tmp, bytes);

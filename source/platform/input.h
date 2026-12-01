@@ -22,16 +22,75 @@
 
 #include <stdbool.h>
 
-/* Approved Player 1 camera preferences. Level 3/non-inverted preserves the
- * native response exactly. These never affect menu pointers or Player 2. */
+/* UI card 06: PERSONAL control preferences, one set per local player.
+ *
+ * They follow the player's SAVED PROFILE, not the seat (maintainer ruling
+ * 2026-11-19): slot p uses the profile id in profile.player<p+1> (default
+ * "player1" / "player2", the achievement file key). A guest who comes back
+ * under the same profile gets their own values back; a different profile on
+ * the same pad does not inherit them.
+ *
+ * Where a profile's values live in the user config:
+ *   - ONE profile, the one named by controls.profile, owns the keys every
+ *     release has used: controls.look_sensitivity / controls.invert_look /
+ *     controls.attack_assist, plus controls.button_hints. A file without
+ *     controls.profile (0.1.1 and older) is bound once, on load, to the first
+ *     player's profile of that moment, so an old file loads with the same
+ *     Player 1 values, and the flat keys stay current for an older build;
+ *   - any other id: controls.players.<id>.{look_sensitivity, invert_look,
+ *     attack_assist, button_hints}.
+ * Nobody borrows another profile's values: a profile with no saved entry
+ * starts from the defaults below, in either seat. One exception, kept from
+ * every earlier release: a player past the first who has not chosen an
+ * attack-assist level yet follows the first player's (it is Off only when
+ * the first player's is Off), and writes no assist key until they choose.
+ *
+ * Level 3 / not inverted is the native response, bit for bit. None of this
+ * touches a menu pointer. Cost: one 4-field struct and one 17-byte id per
+ * slot, read from the config tree only by input_owner_prefs_reload. */
+enum input_button_hints {
+	INPUT_HINTS_ALWAYS = 0, /* default (DESIGN-LOCK) */
+	INPUT_HINTS_FIRST_MINUTES,
+	INPUT_HINTS_OFF,
+	INPUT_HINTS_COUNT
+};
+struct input_owner_prefs {
+	int look_sensitivity; /* 1..5, default 3 */
+	bool invert_look;     /* default false */
+	int attack_assist;    /* 0 Off (default), 1 Low, 2 Normal */
+	int button_hints;     /* enum input_button_hints */
+};
+struct input_owner_prefs input_owner_prefs_default(void);
+bool input_owner_prefs_valid(const struct input_owner_prefs* prefs);
+/* The values in force for `player` right now (defaults for a bad slot). */
+struct input_owner_prefs input_owner_prefs(unsigned player);
+/* Put `prefs` in force for `player` at once. False (nothing changed) for a
+ * bad slot or an out-of-range value. Never touches the config. */
+bool input_owner_prefs_set(unsigned player,
+						   const struct input_owner_prefs* prefs);
+/* Write ONLY `player`'s keys into the in-memory user config (no file write;
+ * the caller owns config_save). False when a key could not be set. */
+bool input_owner_prefs_store(unsigned player,
+							 const struct input_owner_prefs* prefs);
+/* Re-read both slots' profile ids and values from the user config. */
+void input_owner_prefs_reload(void);
+/* The saved-profile id slot `player` is bound to ("" for a bad slot). */
+const char* input_owner_profile(unsigned player);
+/* `player`'s look speed and invert applied to one completed look delta. */
+void input_owner_look_apply(unsigned player, float* x, float* y);
+/* Convenience readers for the per-pane pick call and the HUD (card 11). */
+int input_owner_attack_assist(unsigned player);
+int input_owner_button_hints(unsigned player);
+
+/* Player 1 views of the above, kept for their existing callers. */
 int input_primary_look_sensitivity(void);
 bool input_primary_look_inverted(void);
 bool input_primary_look_set(int sensitivity, bool inverted);
 void input_primary_look_reload(void);
 void input_primary_look_apply(float* x, float* y);
-/* Soft-snap melee assist level (controls.attack_assist: 0 Off, 1 Low,
- * 2 Normal; docs/deviations.md "Soft-snap melee assist"). Off by default;
- * reloaded with the look preferences above and applied to every local pane. */
+/* Soft-snap melee assist level (0 Off, 1 Low, 2 Normal; docs/deviations.md
+ * "Soft-snap melee assist"). Off by default. These two are PLAYER 1's value;
+ * each pane's pick call reads its own owner's (input_owner_attack_assist). */
 int input_attack_assist_level(void);
 bool input_attack_assist_set(int level);
 
@@ -100,6 +159,17 @@ enum input_category {
  * presents on player 1's prompts (Nunchuk default; GameCube / Classic via
  * debug.autopilot_device, set by menu_autopilot_arm). Presentation only. */
 void input_walker_family_set(enum input_category family);
+/* ROBOT-SPLITMENU follow-up (lead 2026-11-22): a controllerless ROBOT frame
+ * (the split_recovery driver's owned guest / host frames) presented as
+ * `family`: frame->category and every frame->glyphs[] from the configured
+ * bindings, exactly as the menus_dwell walker's player 1 is presented
+ * (input_read_bindings + input_glyph_binding: the table input_poll reads,
+ * its Wii fallbacks included -- nothing duplicated). Presentation only:
+ * connected, levels and edges are untouched; no owner, notice or real
+ * controller frame is affected (only the caller's frame is written). */
+struct input_player_frame;
+void input_prompt_frame_present(struct input_player_frame* frame,
+	enum input_category family);
 
 void input_init(void);
 void input_poll(void);
@@ -152,6 +222,22 @@ struct input_ir_look_state {
 };
 void input_ir_look(struct input_ir_look_state* s, bool valid, bool recenter,
 	float x, float y, float dt, float* dx, float* dy);
+/* SPLITHUD-S (HAND-CROSSHAIR F4, controller feel only): the IR pointer
+ * (px, py in 0..1 of the whole screen) as input_ir_look's (x, y). x is
+ * always 2px-1. With no split pane (pane_height <= 0 or >= screen_height)
+ * y is 1-2py, exactly as before. In a split pane the up/down axis is
+ * measured inside THAT player's own half: y = clamp((pane centre row -
+ * pointer row) / (pane_height / 2), -1, 1), so the neutral band sits on the
+ * player's own crosshair (P1 rows 96..144, P2 336..384 of 480). A pointer
+ * off the screen (py outside 0..1, or not finite) keeps the old value, so
+ * input_ir_look still treats it as lost tracking. */
+void input_ir_look_axes(float px, float py, int pane_y, int pane_height,
+	int screen_height, float* x, float* y);
+/* The look pane of a local player (main.c, once per frame, from the split
+ * layout). A change resets that player's IR look smoothing and recentre
+ * offset, so an old centre never shifts the new neutral band. */
+void input_set_look_pane(unsigned player, int pane_y, int pane_height,
+	int screen_height);
 
 bool input_pressed(enum input_button b);
 bool input_released(enum input_button b);
@@ -305,8 +391,9 @@ void input_sneak_toggle_release(unsigned player);
 bool input_joystick(float dt, float* x, float* y);
 /* Per-player LOOK delta for THIS frame. Player 0 is exactly input_joystick
  * (byte-identical legacy path); any other player resolves its look from its
- * OWN latched owner frame and never reads another player's device. Zero when
- * that player owns nothing. Experimental local split-screen uses this for the
+ * OWN latched owner frame and never reads another player's device, then gets
+ * its OWN look speed / invert (input_owner_look_apply). Zero when that player
+ * owns nothing. Experimental local split-screen uses this for the
  * guest camera; nothing else calls it. */
 void input_player_look(unsigned player, float dt, float* dx, float* dy);
 /* Experimental local split-screen: arm the SECOND intentional controller

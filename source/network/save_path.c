@@ -1,3 +1,6 @@
+#ifdef PLATFORM_WII
+#include "../util.h"
+#endif
 #include "save_path.h"
 #include "../platform/thread.h"
 #include <errno.h>
@@ -11,6 +14,12 @@ static char* (*s_getcwd)(char*, size_t);
 static char s_world[SAVE_PATH_MAX], s_active[SAVE_PATH_MAX];
 static char s_original[SAVE_PATH_MAX];
 static unsigned s_selects, s_hits, s_fallbacks, s_generation;
+
+bool save_path_device_known(const char* path,
+                            bool (*device_exists)(const char* name, size_t len)) {
+	const char* colon = strchr(path, ':');
+	return !colon || device_exists(path,(size_t)(colon-path));
+}
 
 bool save_path_init(int (*native_chdir)(const char*),
                     char* (*logical_getcwd)(char*, size_t)) {
@@ -200,8 +209,47 @@ void save_path_stats(unsigned out[3]) {
 #ifdef PLATFORM_WII
 #include <fat.h>
 #include <dirent.h>
+#include <stdint.h>
 #include <sys/iosupport.h>
 #include <unistd.h>
+
+static bool s_device_refused;
+static char s_device_refusal[192];
+
+/* Called under the path gate; only the first caller emits after unlocking. */
+static bool device_refusal_record(const char* path,const void* caller) {
+	if(s_device_refused) return false;
+	s_device_refused = true;
+	char clean[97];
+	size_t n = 0;
+	while(n < sizeof clean-1 && path[n]) {
+		unsigned char c = (unsigned char)path[n];
+		clean[n++] = c < 32 || c == 127 || c == '"' || c == 0x5c ? '?' : c;
+	}
+	clean[n] = 0;
+	snprintf(s_device_refusal,sizeof s_device_refusal,
+	         "save_path_refused caller=0x%08x path=\"%s\" truncated=%u\n",
+	         (unsigned)(uintptr_t)caller,clean,path[n] ? 1u : 0u);
+	return true;
+}
+
+/* fopen re-enters the path gate, so this must follow save_path_end(). */
+static void device_refusal_emit(void) {
+	int saved = errno;
+	FILE* f = fopen(storage_file(STORAGE_BOOT_TRACE), "a");
+	if(f) {
+		fputs(s_device_refusal,f);
+		fflush(f);
+		fclose(f);
+	}
+	fputs(s_device_refusal,stderr);
+	errno = saved;
+}
+
+static bool device_exists(const char* path,size_t len) {
+	(void)len;
+	return GetDeviceOpTab(path) != NULL;
+}
 
 static int native_chdir(const char* path) {
 	const devoptab_t* d = GetDeviceOpTab(path);
@@ -217,11 +265,26 @@ static int native_chdir(const char* path) {
 bool __real_fatInitDefault(void);
 bool __wrap_fatInitDefault(void) {
 	bool ok = __real_fatInitDefault();
-	if(ok) (void)save_path_init(native_chdir,getcwd);
+	/* The initial probe may fail before a later device-specific mount succeeds.
+	 * This only creates the gate and stores callbacks; it does no file I/O. */
+	(void)save_path_init(native_chdir,getcwd);
 	return ok;
 }
 
 int __real__open_r(struct _reent*, const char*, int, int);
+static bool emergency_absolute(const char* path) {
+	const char* colon = strchr(path, ':');
+	if(colon && colon != path && (colon[1] == '/' || colon[1] == '\\'))
+		return true;
+	errno = EINVAL;
+	return false;
+}
+
+int save_path_emergency_open(const char* path, int flags, int mode) {
+	if(!emergency_absolute(path)) return -1;
+	return __real__open_r(__getreent(),path,flags,mode);
+}
+
 int __wrap__open_r(struct _reent* r, const char* path, int flags, int mode) {
 	save_path_begin();
 	char buf[SAVE_PATH_MAX];
@@ -237,6 +300,11 @@ int __wrap__stat_r(struct _reent* r,const char* path,struct stat* st) {
 	save_path_end(); return rc;
 }
 int __real__unlink_r(struct _reent*,const char*);
+int save_path_emergency_remove(const char* path) {
+	if(!emergency_absolute(path)) return -1;
+	return __real__unlink_r(__getreent(),path);
+}
+
 int __wrap__unlink_r(struct _reent* r,const char* path) {
 	save_path_begin(); char buf[SAVE_PATH_MAX];
 	const char* p = save_path_prepare(path,buf);
@@ -264,15 +332,36 @@ int __wrap__rename_r(struct _reent* r,const char* from,const char* to) {
 	save_path_begin(); char a[SAVE_PATH_MAX],b[SAVE_PATH_MAX];
 	const char *p = NULL, *q = NULL;
 	bool prepared = save_path_prepare_pair(from,to,a,b,&p,&q);
+	bool emit = false;
+	const char* refused = NULL;
+	if(prepared) {
+		if(!save_path_device_known(p,device_exists)) refused = p;
+		else if(!save_path_device_known(q,device_exists)) refused = q;
+	}
+	if(refused) {
+		emit = device_refusal_record(refused,__builtin_return_address(0));
+		errno = ENODEV; r->_errno = ENODEV;
+		prepared = false;
+	}
 	int rc = prepared ? __real__rename_r(r,p,q) : -1;
-	save_path_end(); return rc;
+	save_path_end();
+	if(emit) device_refusal_emit();
+	return rc;
 }
 int __real_mkdir(const char*,int);
 int __wrap_mkdir(const char* path,int mode) {
 	save_path_begin(); char buf[SAVE_PATH_MAX];
 	const char* p = save_path_prepare(path,buf);
+	bool emit = false;
+	if(p && !save_path_device_known(p,device_exists)) {
+		emit = device_refusal_record(p,__builtin_return_address(0));
+		errno = ENODEV;
+		p = NULL;
+	}
 	int rc = p ? __real_mkdir(p,mode) : -1;
-	save_path_end(); return rc;
+	save_path_end();
+	if(emit) device_refusal_emit();
+	return rc;
 }
 DIR* __real_opendir(const char*);
 DIR* __wrap_opendir(const char* path) {

@@ -78,7 +78,12 @@
  * complete stream (tests/oracle/integ1011_lineage/pr03.py, residual 0).
  * Every tick/entity/phase envelope: pr03_ledger.py; eight full normal runs. */
 /* G9X-6 re-record (REGRESS-1015, maintainer re-record ruling 2026-10-14): old pin 0xa3f5e04e93e909dc (GOLDEN_STATE unchanged). With the G9X-6 post-drain refresh disabled the old pin reproduces exactly; with it the fold stream differs ONLY by 44 (22 per run) inserted CRPC_CHUNK republishes of already-sent columns, each carrying a stored Sky/Block light change (Beta publishes every light store, CFR World.java:512-517). tmp/jobs/loop/REGRESS-1015/RERECORD.md. */
-#define GOLDEN_RPC UINT64_C(0x31d96e09aba797fc)
+/* T4-DESIGN A explicitly enlarges HUD payloads 48 -> 128. Actual old-width
+ * control reproduces 31d96e09aba797fc; complete attribution streams differ
+ * only at RPC 2015 of each run: the same bed notice plus 80 NUL bytes.
+ * All 5964 RPC envelopes/order and every non-notice field are identical.
+ * Evidence: C:/tmp/cavex-jobs/fix012-1104/T4-r3-RPC-DIFF.txt. */
+#define GOLDEN_RPC UINT64_C(0xb38122b3ff87003c)
 
 #define FNV_BASIS UINT64_C(14695981039346656037)
 #define FNV_PRIME UINT64_C(1099511628211)
@@ -155,6 +160,10 @@ static uint64_t hash_item(uint64_t h, const struct item_data* it) {
 }
 
 static void observe_send(const struct client_rpc* call, void* user) {
+	/* FIRE-OVERLAY (B48 bug 2): the solo host's presentation-only burning
+	 * flag (CRPC_LOCAL_PLAYER_FIRE, on change) is new to this stream; it stays
+	 * out of the digest so the pin still proves every other RPC unchanged. */
+	if(call->type == CRPC_LOCAL_PLAYER_FIRE) return;
 	lineage_rpc_emit(call, user);
 	(void)user;
 	s_rpc_count++;
@@ -226,6 +235,10 @@ static void observe_send(const struct client_rpc* call, void* user) {
 		HASH_FIELD(s_rpc_hash, call->payload.sign_text_removed.z);
 		break;
 	case CRPC_HUD_MESSAGE:
+		assert(!strcmp(call->payload.hud_message, "You can only sleep at night"));
+		for(size_t k = strlen(call->payload.hud_message);
+			k < sizeof call->payload.hud_message; k++)
+			assert(call->payload.hud_message[k] == '\0');
 		s_rpc_hash = hash_bytes(s_rpc_hash, call->payload.hud_message,
 								sizeof(call->payload.hud_message));
 		break;
@@ -663,6 +676,7 @@ int main(void) {
 	 * reproducible in the SAME process. If this fails, the hash is noise and
 	 * no cross-tree comparison means anything. */
 	struct result b = run();
+	assert(a.steps == 35 && b.steps == 35 && a.rpcs == 2982 && b.rpcs == 2982);
 	if(a.state != b.state || a.rpc != b.rpc) {
 		fprintf(stderr,
 			"test_block_hooks_actor_golden: NON-DETERMINISTIC "

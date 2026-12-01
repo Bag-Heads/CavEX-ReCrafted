@@ -35,4 +35,12 @@ uint8_t* tex_png_decode32_bounded(const char* filename, size_t max_width,
 								  size_t* height,
 								  enum tex_png_decode_status* status);
 
+/* The same checks and decode on PNG bytes already in memory (the file form
+ * above reads the file and calls this). `encoded` stays the caller's. */
+uint8_t* tex_png_decode32_bounded_mem(const uint8_t* encoded,
+									  size_t encoded_size, size_t max_width,
+									  size_t max_height, size_t* width,
+									  size_t* height,
+									  enum tex_png_decode_status* status);
+
 #endif

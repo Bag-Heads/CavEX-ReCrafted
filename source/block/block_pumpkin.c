@@ -166,7 +166,7 @@ struct block block_pumpkin = {
 };
 
 struct block block_pumpkin_lit = {
-	.name = "Jack o'Lantern",
+	.name = "Jack 'o' Lantern",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,

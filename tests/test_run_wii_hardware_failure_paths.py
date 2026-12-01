@@ -42,7 +42,7 @@ def write_text(path: Path, text: str, newline: str = "\n") -> None:
 def make_scratch_repo(real_repo: Path, root: Path) -> None:
     tools = root / "tools"
     tools.mkdir(parents=True)
-    for name in ("run_wii_hardware.ps1", "invoke_wii_power_cycle.ps1"):
+    for name in ("run_wii_hardware.ps1", "invoke_wii_power_cycle.ps1", "soak_options.ps1"):
         shutil.copyfile(real_repo / "tools" / name, tools / name)
     # The runner's build-stamp derivation calls .Trim() on `git rev-parse HEAD`,
     # so the scratch root must be a git repo with one commit -- otherwise every

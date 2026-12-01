@@ -157,6 +157,46 @@ void __wrap_gutil_button_draw(int x, int y, int w, const char* s, bool enabled, 
 	last_button_bottom = y + 40;
 	(void)s; (void)hovered; assert(enabled);
 }
+/* UI card 10: the approved card (bC-astra-save-failed.png). The card, its
+ * title strip, its text and its ONE row of buttons stay inside the pane and
+ * end above the owner's hearts (365 full screen, pane row 133 in split). */
+static unsigned card_draws, strip_draws, row_draws, row_focused;
+static struct gutil_button_bounds last_card;
+static char last_strip[32];
+void __wrap_gutil_light_card(const struct gutil_button_bounds* r) {
+	assert(r->x >= 32 && r->y >= 24 && r->x + r->width <= draw_width - 32);
+	assert(r->y + r->height <= (draw_height < 480 ? 131 : 363));
+	last_card = *r; card_draws++;
+}
+/* DESIGN-BUILD 11-22: the r20 saving box draws its strip as a well and the
+ * title as text inside it (r20_strip), so a strip may come without a title
+ * and take the first text drawn inside it. */
+static struct gutil_button_bounds last_strip_rect;
+void __wrap_gutil_title_strip(const struct gutil_button_bounds* r, const char* title) {
+	assert(r->x > last_card.x && r->y > last_card.y
+		   && r->x + r->width < last_card.x + last_card.width);
+	snprintf(last_strip, sizeof last_strip, "%s", title ? title : "");
+	last_strip_rect = *r; strip_draws++;
+}
+void __wrap_gutil_text_rgb(int x, int y, const char* s, int size, bool shadow,
+	uint8_t r, uint8_t g, uint8_t b) {
+	text_draws++; (void)shadow; (void)r; (void)g; (void)b;
+	if(!last_strip[0] && x >= last_strip_rect.x && y >= last_strip_rect.y
+	   && y + size <= last_strip_rect.y + last_strip_rect.height)
+		snprintf(last_strip, sizeof last_strip, "%s", s);
+	/* 20 px: the r20 saving box's "Saving your world..." line */
+	assert(size >= 12 && size <= 20 && x > last_card.x && y > last_card.y);
+	assert(x + (int)strlen(s) * size / 2 < last_card.x + last_card.width);
+	assert(y + size <= last_card.y + last_card.height);
+}
+void __wrap_gutil_menu_row_draw(const struct gutil_button_bounds* r, const char* label,
+	bool enabled, bool focused) {
+	assert(enabled && r->width % 4 == 0 && r->width <= 400);
+	assert(r->x > last_card.x && r->x + r->width < last_card.x + last_card.width);
+	assert(r->y > last_card.y && r->y + r->height < last_card.y + last_card.height);
+	assert((int)strlen(label) * 8 <= r->width);
+	last_button_bottom = r->y + r->height; row_draws++; row_focused += focused;
+}
 int __wrap_gutil_prompt_glyph(int x, int y, int size, int glyph) { (void)x; (void)y; (void)glyph; return size; }
 /* 10-31: the failure dialog's centred hint row (A1); its cells stay on screen.
  * (gui_util's own strip quads are intra-object calls the texquad wrap misses.) */
@@ -383,10 +423,70 @@ static void test_dialog_layout(void) {
  for(unsigned w = 0; w < 2; w++) for(unsigned h = 0; h < 2; h++) {
   draw_width = widths[w]; draw_height = heights[h];
   unsigned before = hint_rows;
+  card_draws = strip_draws = row_draws = row_focused = 0;
   stats_exit_render(&d, &frame, draw_width, draw_height);
   assert(hint_rows == before + 1);
+  /* UI card 10: one card, "Save failed", three answers in ONE row with one
+   * highlight on Back; draw rectangles == pointer rectangles. */
+  assert(card_draws == 1 && strip_draws == 1 && !strcmp(last_strip, "Save failed"));
+  assert(row_draws == 3 && row_focused == 1 && d.selected == 0);
+  struct stats_exit_layout sl; stats_exit_layout(draw_width, draw_height, &sl);
+  assert(!memcmp(&sl.panel, &last_card, sizeof last_card));
+  assert(sl.buttons[0].y == sl.buttons[1].y && sl.buttons[1].y == sl.buttons[2].y);
+  assert(sl.buttons[0].x + sl.buttons[0].width < sl.buttons[1].x
+   && sl.buttons[1].x + sl.buttons[1].width < sl.buttons[2].x);
+  for(unsigned b = 0; b < 3; b++) {
+   struct stats_exit_dialog aimed = {.active = true, .failed = true, .mask = 0u,
+    .armed = true, .category_seen = true, .category = frame.category};
+   struct input_player_frame aim = frame;
+   memset(aim.pressed, 0, sizeof aim.pressed); memset(aim.down, 0, sizeof aim.down);
+   aim.connected = aim.pointer_valid = true;
+   aim.pointer_x = sl.buttons[b].x + sl.buttons[b].width / 2;
+   aim.pointer_y = 240 + sl.buttons[b].y + sl.buttons[b].height / 2;
+   (void)stats_exit_update(&aimed, &aim, 0, 240, draw_width, draw_height);
+   aim.pointer_x += 2; /* purposeful motion: the sprite owns the highlight */
+   (void)stats_exit_update(&aimed, &aim, 0, 240, draw_width, draw_height);
+   assert(aimed.active && aimed.selected == b && "drawn button != pointer button");
+  }
+  /* Left/Right walk the row; Up/Down keep their old meaning. */
+  {
+   struct stats_exit_dialog nav = {.active = true, .failed = true, .mask = 0u,
+    .armed = true, .category_seen = true, .category = frame.category};
+   struct input_player_frame key = frame;
+   memset(key.pressed, 0, sizeof key.pressed); memset(key.down, 0, sizeof key.down);
+   key.connected = true; key.pointer_valid = false;
+   key.pressed[IB_GUI_RIGHT] = true;
+   (void)stats_exit_update(&nav, &key, 0, 0, draw_width, draw_height); assert(nav.selected == 1);
+   (void)stats_exit_update(&nav, &key, 0, 0, draw_width, draw_height); assert(nav.selected == 2);
+   key.pressed[IB_GUI_RIGHT] = false; key.pressed[IB_GUI_LEFT] = true;
+   (void)stats_exit_update(&nav, &key, 0, 0, draw_width, draw_height); assert(nav.selected == 1);
+   key.pressed[IB_GUI_LEFT] = false; key.pressed[IB_GUI_DOWN] = true;
+   (void)stats_exit_update(&nav, &key, 0, 0, draw_width, draw_height); assert(nav.selected == 2);
+   key.pressed[IB_GUI_DOWN] = false; key.pressed[IB_GUI_UP] = true;
+   (void)stats_exit_update(&nav, &key, 0, 0, draw_width, draw_height); assert(nav.selected == 1);
+  }
+  /* pending: "Saving". A split pane keeps its card with one Back row;
+   * full screen it is the r20 saving box (420x150 at y 132): no button. */
+  {
+   struct stats_exit_dialog pending = {.active = true, .mask = 3u};
+   card_draws = strip_draws = row_draws = 0;
+   stats_exit_render(&pending, &frame, draw_width, draw_height);
+   assert(card_draws == 1 && !strcmp(last_strip, "Saving"));
+   assert(row_draws == (draw_height < 480 ? 1u : 0u));
+   if(draw_height >= 480)
+    assert(last_card.width == 420 && last_card.height == 150 && last_card.y == 132
+     && 2 * last_card.x + last_card.width == draw_width);
+   /* back to the failed card: the footer cells below are its hint row */
+   stats_exit_render(&d, &frame, draw_width, draw_height);
+  }
   assert(abs(2 * last_hints.strip.x + last_hints.strip.width - draw_width) <= 1);
-  for(int item = 0; item < 2; item++) {
+  /* Wave 2 (bC-astra-save-failed.png): the row is Move / Select / Back.
+   * Back's cell (item 2) is the Back answer; the Select cell answers
+   * nothing (Retry is a button on the card, no longer a hint). */
+  assert(last_hints.count == 3 && !strcmp(last_hints.cells[0].label, "Move")
+   && !strcmp(last_hints.cells[1].label, "Select")
+   && !strcmp(last_hints.cells[2].label, "Back"));
+  for(int item = 1; item < 3; item++) {
    const struct gutil_hint_cell* cell = NULL;
    for(int k = 0; k < last_hints.count; k++)
     if(last_hints.cells[k].item == item) cell = &last_hints.cells[k];
@@ -399,15 +499,23 @@ static void test_dialog_layout(void) {
    pointer.connected = pointer.pointer_valid = true;
    pointer.pointer_x = cell->rect.x + 1;
    pointer.pointer_y = 240 + cell->rect.y + 1;
+   /* UI card 10 r3 (settled-pointer rule): the pointer rests on the
+    * cell for a full frame with Select up; the arrival frame never
+    * answers, the fresh press after it does. */
+   pointer.pressed[IB_GUI_CLICK] = pointer.down[IB_GUI_CLICK] = true;
+   assert(stats_exit_update(&clicked, &pointer, 0, 240, draw_width, draw_height)
+    == STATS_EXIT_NONE && clicked.active && clicked.failed);
+   pointer.pressed[IB_GUI_CLICK] = pointer.down[IB_GUI_CLICK] = false;
+   (void)stats_exit_update(&clicked, &pointer, 0, 240, draw_width, draw_height);
    pointer.pressed[IB_GUI_CLICK] = pointer.down[IB_GUI_CLICK] = true;
    enum stats_exit_result result = stats_exit_update(&clicked, &pointer,
     0, 240, draw_width, draw_height);
-   if(item == 0) assert(result == STATS_EXIT_BACK && !clicked.active);
-   else assert(result == STATS_EXIT_NONE && clicked.active && !clicked.failed);
+   if(item == 2) assert(result == STATS_EXIT_BACK && !clicked.active);
+   else assert(result == STATS_EXIT_NONE && clicked.active && clicked.failed);
   }
  }
  draw_width = 640; draw_height = 480;
- puts("PASS failure text, three buttons and bottom hints fit full/split at 640/802; footer Back/Retry pointer hits use pane offsets");
+ puts("PASS failure text, three buttons and bottom hints fit full/split at 640/802; the footer's Back cell uses pane offsets, Select answers nothing");
 }
 static void test_background_rescue(void) {
  setup("rescueone", "rescuetwo", true);

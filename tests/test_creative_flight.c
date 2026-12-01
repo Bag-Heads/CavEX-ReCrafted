@@ -12,12 +12,15 @@
 #define entity_local_player_block_collide flight_test_block_collide
 #define entity_local_player_flight_input flight_test_flight_input
 #define entity_local_player_flying flight_test_flying
+#define entity_local_player_fly_soak_active flight_test_fly_soak_active
 #define entity_local_player_ride_action_eligible flight_test_ride_action_eligible
 #define entity_local_player_ride_action_frame flight_test_ride_action_frame
 #define entity_local_player_ride_action_frame_end flight_test_ride_action_frame_end
+#define entity_local_player_guest_ride_action_frame flight_test_guest_ride_action_frame
 #define entity_local_player_walk_owned flight_test_walk_owned
 #define local_player_column_present flight_test_column_present
 #define local_player_online_dismount flight_test_online_dismount
+#define entity_local_player_vehicle_moved flight_test_vehicle_moved /* STATS-PARITY r3 */
 
 #include "block/blocks.h"
 #include "entity/entity.h"
@@ -27,6 +30,7 @@
 #include "platform/input_owner.h"
 #include "platform/time.h"
 #include "platform/input_sneak_toggle.h"
+#include "game/hw_run.h" /* the rig's real --cw-set parse path */
 
 /* PC input deliberately has no toggle. Compile the real flight consumer
  * against the pure controller toggle at its query/release boundary. */
@@ -43,6 +47,9 @@ static void flight_test_sneak_release(unsigned slot) {
 #include "../source/entity/entity_local_player.c"
 #undef input_sneak_toggle_latched
 #undef input_sneak_toggle_release
+
+/* Vertical fly speed per tick at the shipped default (3 b/s). */
+#define FLY_V (FLY_SPEED_V_BPS_DEFAULT / 20.0F)
 
 static struct entity bodies[2];
 
@@ -152,7 +159,7 @@ static void check_toggle(void) {
 	for(unsigned t = 0; t < 3; t++) {
 		tick(0, true, false, false);
 		assert(entity_local_player_flying(0));
-		assert(bits(bodies[0].vel[1]) == bits(0.05F));
+		assert(bits(bodies[0].vel[1]) == bits(FLY_V));
 	}
 	press(0, 1400);
 	press(0, 1650); /* Inclusive 250 ms boundary. */
@@ -203,11 +210,11 @@ static void check_motion(void) {
 	assert(bits(bodies[0].pos[1]) == bits(y));
 	assert(bits(bodies[0].vel[1]) == bits(0.0F));
 	tick(0, true, false, false);
-	assert(bits(bodies[0].pos[1]) == bits(y + 0.05F));
+	assert(bits(bodies[0].pos[1]) == bits(y + FLY_V));
 	y = bodies[0].pos[1];
 	tick(0, false, true, false);
-	assert(bits(bodies[0].pos[1]) == bits(y - 0.05F));
-	assert(bits(bodies[0].vel[1]) == bits(-0.05F));
+	assert(bits(bodies[0].pos[1]) == bits(y - FLY_V));
+	assert(bits(bodies[0].vel[1]) == bits(-FLY_V));
 	y = bodies[0].pos[1];
 	tick(0, true, true, false);
 	assert(bits(bodies[0].pos[1]) == bits(y));
@@ -226,9 +233,9 @@ static void check_motion(void) {
 		assert(bits(bodies[0].pos[1]) == bits(y));
 		assert(bits(bodies[0].vel[1]) == bits(0.0F));
 		tick(0, true, false, false);
-		assert(bits(bodies[0].vel[1]) == bits(0.05F));
+		assert(bits(bodies[0].vel[1]) == bits(FLY_V));
 		tick(0, false, true, false);
-		assert(bits(bodies[0].vel[1]) == bits(-0.05F));
+		assert(bits(bodies[0].vel[1]) == bits(-FLY_V));
 	}
 	for(int x = 7; x <= 9; x++)
 		for(int z = 7; z <= 9; z++)
@@ -298,7 +305,7 @@ static void check_split(void) {
 	gstate.world_loaded = false;
 	assert(entity_local_player_flying(1));
 	tick(1, false, true, false);
-	assert(bits(bodies[1].vel[1]) == bits(-0.05F));
+	assert(bits(bodies[1].vel[1]) == bits(-FLY_V));
 	gstate.world_switch_pending = false;
 	gstate.world_loaded = true;
 	gstate.players[1].local_generation++;
@@ -321,7 +328,7 @@ static void check_flight_sneak_release(void) {
 		sneak_tap(slot);
 		float y = bodies[slot].pos[1];
 		tick(slot, false, flight_test_sneak_latched(slot), false);
-		assert(bits(bodies[slot].pos[1]) == bits(y - 0.05F));
+		assert(bits(bodies[slot].pos[1]) == bits(y - FLY_V));
 		assert(flight_test_sneak_latched(slot)); /* Keep descending. */
 		bodies[slot].pos[1] = 65.63F;
 		tick(slot, false, flight_test_sneak_latched(slot), false);
@@ -400,15 +407,277 @@ static void survival_trace(bool remote, bool creative) {
 		remote, creative);
 }
 
+/* Steady horizontal displacement per tick for an accel a on the airborne
+ * chain: 0.98*a*(1 + 0.91/0.09). Measured over the last tick of a long hold. */
+static float fly_steady_step(float accel) {
+	return accel * FLY_STEADY_TICKS_PER_ACCEL;
+}
+
+/* Displacement on the n-th held tick from rest on the airborne chain
+ * (d_n = v_{n-1} + 0.98a, v_n = 0.91 d_n): steady * (1 - 0.91^n). */
+static float fly_step_after(float accel, unsigned n) {
+	return fly_steady_step(accel) * (1.0F - powf(0.91F, (float)n));
+}
+
+static void expect_step(float step, float want, const char* what) {
+	if(fabsf(step - want) >= 1e-3F)
+		fprintf(stderr, "FAIL %s: measured %f, expected %f\n", what, step, want);
+	assert(fabsf(step - want) < 1e-3F);
+}
+
+static float hold_forward_and_measure(unsigned slot, unsigned ticks) {
+	float last = 0.0F;
+	for(unsigned t = 0; t < ticks; t++) {
+		float x0 = bodies[slot].pos[0], z0 = bodies[slot].pos[2];
+		tick(slot, false, false, true);
+		float dx = bodies[slot].pos[0] - x0, dz = bodies[slot].pos[2] - z0;
+		last = sqrtf(dx * dx + dz * dz);
+	}
+	return last;
+}
+
+static void check_speed(void) {
+	/* Default: 7.6 b/s -> 0.38 blocks per tick steady; tick 60 of a hold
+	 * from rest is steady * (1 - 0.91^60) on Beta's airborne chain. */
+	gstate.config_creative = true;
+	arm(0);
+	float accel = fly_accel_from_bps(FLY_SPEED_H_BPS_DEFAULT);
+	float step = hold_forward_and_measure(0, 60);
+	expect_step(step, fly_step_after(accel, 60), "default 7.6 b/s, tick 60");
+	assert(fabsf(fly_steady_step(accel) - 0.38F) < 0.002F);
+	assert(bits(bodies[0].vel[1]) == bits(0.0F)); /* level */
+
+	/* END TO END through the rig's own path: stage_wii_dol.ps1 forwards
+	 * `-Set creative.fly_speed_h_tenths=109` as `--cw-set key=109`
+	 * (integer regex), hw_run_parse_args stores the int, main.c applies it
+	 * with config_set_int (its hw_run_config_set_int wrapper = config_set_int
+	 * + config_mark_ephemeral), and the flight bind reads it back with
+	 * config_read_int. 109 -> 10.9 b/s (MC 1.0), 60 -> 6 b/s vertical. */
+	struct hw_run_config cfg;
+	hw_run_config_init(&cfg);
+	char err[256] = {0};
+	char* argv[] = {"CaveWii_v2", "--cw-set", "creative.fly_speed_h_tenths=109",
+					"--cw-set", "creative.fly_speed_v_tenths=60"};
+	assert(hw_run_parse_args(&cfg, 5, argv, err, sizeof err));
+	assert(cfg.cw_set_n == 2 && cfg.cw_set_malformed == 0);
+	assert(strcmp(cfg.cw_set[0].key, FLY_SPEED_H_KEY) == 0 && cfg.cw_set[0].value == 109);
+	assert(strcmp(cfg.cw_set[1].key, FLY_SPEED_V_KEY) == 0 && cfg.cw_set[1].value == 60);
+	gstate.config_user.root = json_value_init_object();
+	for(int i = 0; i < cfg.cw_set_n; i++)
+		assert(config_set_int(&gstate.config_user, cfg.cw_set[i].key, cfg.cw_set[i].value));
+	assert(config_read_int(&gstate.config_user, FLY_SPEED_H_KEY, -1) == 109);
+	arm(0); /* reset_player rebinds the flight -> re-reads the keys */
+	accel = fly_accel_from_bps(10.9F);
+	step = hold_forward_and_measure(0, 60);
+	expect_step(step, fly_step_after(accel, 60), "10.9 b/s key, tick 60");
+	assert(fabsf(fly_steady_step(accel) - 0.545F) < 0.002F);
+	tick(0, true, false, false);
+	assert(bits(bodies[0].vel[1]) == bits(6.0F / 20.0F));
+
+	/* The rig's regex refuses "7.6" and "7.6abc" before launch; a JSON
+	 * string that somehow lands in config is not a number -> default. */
+	assert(config_set_string(&gstate.config_user, FLY_SPEED_H_KEY, "7.6abc"));
+	arm(0);
+	step = hold_forward_and_measure(0, 60);
+	expect_step(step, fly_step_after(fly_accel_from_bps(FLY_SPEED_H_BPS_DEFAULT), 60),
+				"string key falls back to 7.6 b/s, tick 60");
+	/* Out of range (300 tenths = 30 b/s > 20 cap; 0; negative) -> default. */
+	const int bad[] = {300, 0, -5, 9};
+	for(unsigned k = 0; k < 4; k++) {
+		assert(config_set_int(&gstate.config_user, FLY_SPEED_H_KEY, bad[k]));
+		arm(0);
+		step = hold_forward_and_measure(0, 60);
+		expect_step(step, fly_step_after(fly_accel_from_bps(FLY_SPEED_H_BPS_DEFAULT), 60),
+					"out-of-range key falls back to 7.6 b/s, tick 60");
+	}
+	/* In-range edges are honoured: 10 (1.0 b/s) and 200 (20 b/s). */
+	assert(config_set_int(&gstate.config_user, FLY_SPEED_H_KEY, 200));
+	arm(0);
+	step = hold_forward_and_measure(0, 60);
+	expect_step(step, fly_step_after(fly_accel_from_bps(20.0F), 60), "200 tenths, tick 60");
+	/* Online never reads the tunables: no flight at all. */
+	gstate.remote_session = true;
+	reset_player(0);
+	press(0, 1000); press(0, 1200);
+	assert(!entity_local_player_flying(0));
+	gstate.remote_session = false;
+	json_value_free(gstate.config_user.root);
+	gstate.config_user.root = NULL;
+	puts("PASS speed: 76 tenths default, --cw-set 109/60 end to end, junk/range fallback, no online");
+}
+
+/* Fake wall clock for the soak (the hold's duration, reports and chunk_wait
+ * are wall time; tests must not sleep). */
+static ptime_t s_fake_now;
+static ptime_t fake_clock(void) { return s_fake_now; }
+static void fake_advance_ms(unsigned ms) { s_fake_now = time_add_ms(s_fake_now, ms); }
+/* One host tick that goes through entity_tick (the column gate) with the
+ * clock advanced one 50 ms frame. */
+static void host_tick_50ms(void) {
+	fake_advance_ms(50);
+	assert(!entity_tick(&bodies[0]));
+}
+
+static void check_fly_soak(void) {
+	/* debug.fly_soak_minutes=1 arms flight on the host without a double tap,
+	 * climbs to y >= 112, holds FORWARD level for one WALL minute, reports
+	 * every 10 s, counts chunk waits, names a FAIL after a >5 s wait, and
+	 * never arms twice in one process. */
+	s_fly_clock = fake_clock;
+	s_fake_now = time_add_ms((ptime_t){0}, 1000);
+	gstate.config_creative = true;
+	gstate.config_user.root = json_value_init_object();
+	assert(config_set_int(&gstate.config_user, FLY_SOAK_KEY, 1));
+	/* Vertical 20 b/s (1 b/tick) so the 42-block climb fits the fixture. */
+	assert(config_set_int(&gstate.config_user, FLY_SPEED_V_KEY, 200));
+	/* Nether: refused by name, consumed, no flight. */
+	s_fly_soak_consumed = false;
+	gstate.world.dimension = WORLD_DIM_NETHER;
+	reset_player(0);
+	tick(0, false, false, false);
+	assert(!entity_local_player_flying(0) && s_fly_soak_consumed);
+	assert(!s_flight[0].soak_active);
+	gstate.world.dimension = WORLD_DIM_OVERWORLD;
+	/* Overworld: arms, climbs, levels, moves, no stall. */
+	s_fly_soak_consumed = false;
+	reset_player(0);
+	bodies[0].pos[0] = bodies[0].pos[2] = 96.5F; /* centre of the fixture */
+	float x0 = bodies[0].pos[0], z0 = bodies[0].pos[2];
+	fake_advance_ms(50);
+	tick(0, false, false, false);
+	assert(entity_local_player_flying(0) && s_flight[0].soak_active);
+	assert(bits(bodies[0].vel[1]) == bits(1.0F)); /* climbing */
+	unsigned t = 1;
+	for(; t < 100 && bodies[0].pos[1] < FLY_SOAK_ALTITUDE; t++) {
+		fake_advance_ms(50);
+		tick(0, false, false, false);
+	}
+	assert(t >= 40 && t < 50);
+	assert(bodies[0].pos[1] >= FLY_SOAK_ALTITUDE);
+	fake_advance_ms(50);
+	tick(0, false, false, false); t++;
+	assert(bits(bodies[0].vel[1]) == bits(0.0F)); /* level from here on */
+	float dx = bodies[0].pos[0] - x0, dz = bodies[0].pos[2] - z0;
+	assert(sqrtf(dx * dx + dz * dz) > 8.0F); /* flew straight meanwhile (ramping) */
+	assert(s_flight[0].soak_stalled_ticks == 0 && s_flight[0].soak_stalls == 0);
+	for(unsigned k = 0; k < 60; k++, t++) {
+		fake_advance_ms(50);
+		tick(0, false, false, false);
+	}
+	assert(s_flight[0].soak_stalls == 0 && s_flight[0].wait_count == 0);
+	assert(s_flight[0].soak_active && entity_local_player_flying(0));
+	/* 10 s report: elapsed crosses 10 s on the next tick. */
+	assert(s_flight[0].soak_reports == 0);
+	fake_advance_ms(10000);
+	tick(0, false, false, false);
+	assert(s_flight[0].soak_reports == 1);
+	float keep_x = bodies[0].pos[0], keep_z = bodies[0].pos[2];
+	/* Displacement check (from 20 s wall time on): the expectation is built
+	 * from SIMULATED level hold ticks (chunk waits and slow ticks do not
+	 * count): ~104 hold ticks so far, ~42 of them climbing, minus the 20-tick
+	 * ramp -> 0.8 x 0.38 x ~42 = ~13 blocks. A body that IS at least that far
+	 * out passes; one back near the arm point (a circle) FAILs. The body is
+	 * placed for both cases. */
+	assert(s_flight[0].soak_displacement_fails == 0); /* only early reports so far */
+	{
+		float yaw = s_flight[0].soak_yaw;
+		/* Engine forward for yaw rx is (sin rx, cos rx) in (x, z) (Beta's
+		 * (-sin yaw, cos yaw) with yaw = -rx). */
+		bodies[0].pos[0] = s_flight[0].soak_start_x + sinf(yaw) * 140.0F;
+		bodies[0].pos[2] = s_flight[0].soak_start_z + cosf(yaw) * 140.0F;
+		unsigned reports = s_flight[0].soak_reports;
+		fake_advance_ms(10000); /* next report */
+		tick(0, false, false, false);
+		assert(s_flight[0].soak_reports == reports + 1);
+		assert(s_flight[0].soak_displacement_fails == 0); /* 140 >= expected */
+		/* Back at the arm point (what the Wii circle looked like): FAIL. */
+		bodies[0].pos[0] = s_flight[0].soak_start_x + 3.0F;
+		bodies[0].pos[2] = s_flight[0].soak_start_z;
+		fake_advance_ms(10000);
+		tick(0, false, false, false);
+		assert(s_flight[0].soak_reports == reports + 2);
+		assert(s_flight[0].soak_displacement_fails == 1);
+		bodies[0].pos[0] = keep_x; bodies[0].pos[2] = keep_z;
+	}
+	/* FORCED UNLOADED COLUMN: park the body outside the fixture (x = -100,
+	 * no chunk) and run the real entity_tick: the column gate holds it,
+	 * chunk_wait starts, and after >5 s of wall time a FAIL is named. */
+	bodies[0].pos[0] = -100.5F;
+	host_tick_50ms();
+	assert(s_flight[0].wait_active && !s_flight[0].wait_fail_reported);
+	for(unsigned k = 0; k < 100; k++) /* 5.0 s of gated frames */
+		host_tick_50ms();
+	assert(s_flight[0].wait_active && !s_flight[0].wait_fail_reported);
+	host_tick_50ms(); /* > 5 s */
+	assert(s_flight[0].wait_fail_reported);
+	for(unsigned k = 0; k < 20; k++)
+		host_tick_50ms(); /* 6.1 s total: still one wait, reported once */
+	assert(s_flight[0].wait_count == 0 && s_flight[0].soak_active);
+	assert(bits(bodies[0].pos[0]) == bits(-100.5F)); /* the walk never ran */
+	/* Chunks arrive: the body is back on loaded terrain, the walk runs and
+	 * closes the wait with its wall duration. */
+	bodies[0].pos[0] = keep_x; bodies[0].pos[2] = keep_z;
+	fake_advance_ms(50);
+	tick(0, false, false, false);
+	assert(!s_flight[0].wait_active);
+	assert(s_flight[0].wait_count == 1);
+	assert(s_flight[0].wait_total_ms >= 6100 && s_flight[0].wait_total_ms <= 6200);
+	assert(s_flight[0].wait_longest_ms == s_flight[0].wait_total_ms);
+	/* A short second wait (1 s) counts but never FAILs. */
+	bodies[0].pos[0] = -100.5F;
+	for(unsigned k = 0; k < 20; k++)
+		host_tick_50ms();
+	assert(s_flight[0].wait_active && !s_flight[0].wait_fail_reported);
+	bodies[0].pos[0] = keep_x;
+	fake_advance_ms(50);
+	tick(0, false, false, false);
+	assert(s_flight[0].wait_count == 2 && s_flight[0].wait_longest_ms < s_flight[0].wait_total_ms);
+	/* The minute ends on the wall clock, with the final report (which also
+	 * FAILs displacement: the body is back near the arm point). */
+	fake_advance_ms(60000);
+	tick(0, false, false, false);
+	assert(!s_flight[0].soak_active);
+	/* Only the placed "circle" report failed: the chunk waits added no
+	 * simulated level ticks, so the body's ~30 real blocks stayed above the
+	 * ~13 expected on every later report, incl. the final one. */
+	assert(s_flight[0].soak_displacement_fails == 1);
+	assert(entity_local_player_flying(0)); /* flight itself stays on */
+	tick(0, false, false, false);
+	assert(bits(bodies[0].vel[1]) == bits(0.0F)); /* no held input any more */
+	/* Consumed: no second arm. */
+	reset_player(0);
+	tick(0, false, false, false);
+	assert(!entity_local_player_flying(0));
+	json_value_free(gstate.config_user.root);
+	gstate.config_user.root = NULL;
+	s_fly_clock = time_get;
+	/* Stall detector: fires exactly once after 100 near-zero steps (5 s),
+	 * resets on any real step, and never fires on a moving flight. */
+	uint32_t stalled = 0;
+	for(unsigned k = 0; k < 99; k++)
+		assert(!fly_soak_observe_step(&stalled, 0.01F));
+	assert(fly_soak_observe_step(&stalled, 0.01F));
+	for(unsigned k = 0; k < 50; k++)
+		assert(!fly_soak_observe_step(&stalled, 0.0F)); /* reported once */
+	assert(!fly_soak_observe_step(&stalled, 0.38F) && stalled == 0);
+	for(unsigned k = 0; k < 500; k++)
+		assert(!fly_soak_observe_step(&stalled, 0.3F));
+	puts("PASS fly soak: Nether refused, climbs to y>=112, wall-clock minute, 10 s report, "
+		 "chunk_wait counted + FAIL >5 s, stall detector");
+}
+
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	blocks_init();
 	items_init();
 	world_create(&gstate.world);
 	dict_entity_init(gstate.entities);
-	for(int x = 0; x < 16; x++)
-		for(int z = 0; z < 32; z++)
-			for(int y = 63; y < 80; y++)
+	/* 192 x 192 columns: the speed checks hold FORWARD for 60 ticks (~23
+	 * blocks) from (8.5, 8.5), and the fly-soak check climbs for ~280 ticks
+	 * (~100 blocks) from the centre; both must stay inside loaded terrain. */
+	for(int x = 0; x < 192; x++)
+		for(int z = 0; z < 192; z++)
+			for(int y = 63; y < 124; y++) /* air to 123: the soak climbs to 112 */
 				world_set_block(&gstate.world, x, y, z,
 					(struct block_data){.type = y == 63 ? BLOCK_STONE : BLOCK_AIR}, false);
 	gstate.world_loaded = true;
@@ -418,6 +687,8 @@ int main(void) {
 	gstate.remote_session = false;
 	check_toggle();
 	check_motion();
+	check_speed();
+	check_fly_soak();
 	check_lifecycle();
 	check_split();
 	check_flight_sneak_release();

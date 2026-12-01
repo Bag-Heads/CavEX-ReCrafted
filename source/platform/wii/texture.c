@@ -72,7 +72,7 @@ void tex_gfx_clear(struct tex_gfx* tex) {
 static void* tex_conv(enum tex_format type, uint8_t* image, size_t width,
 					  size_t height, size_t* bytes_out) {
 	size_t bytes = tex_gx_bytes(type, width, height);
-	uint8_t* output = mem2_tag(mem2_alloc(bytes), bytes, CARVE_TEXTURE);
+	uint8_t* output = mem2_tag(mem2_alloc_tagged(bytes, CARVE_TEXTURE), bytes, CARVE_TEXTURE);
 	if(!output)
 		return NULL;
 	if(!tex_gx_encode(type, image, width, height, output)) {
@@ -96,7 +96,7 @@ static void* tex_build_mip_chain_rgba16(uint8_t* image, size_t width,
 	size_t total = tex_gx_atlas_bytes(width, height);
 	if(!total)
 		return NULL;
-	uint8_t* combined = mem2_tag(mem2_alloc(total), total, CARVE_TEXTURE); // persistent GX mip buffer -> MEM2
+	uint8_t* combined = mem2_tag(mem2_alloc_tagged(total, CARVE_TEXTURE), total, CARVE_TEXTURE); // persistent GX mip buffer -> MEM2
 	if(!combined)
 		return NULL;
 	if(!tex_gx_encode_atlas(image, width, height, grid, combined)) {
@@ -194,6 +194,7 @@ static uint8_t tex_gx_format(enum tex_format type) {
 		case TEX_FMT_RGBA16: return GX_TF_RGB5A3;
 		case TEX_FMT_RGB16: return GX_TF_RGB565;
 		case TEX_FMT_I8: return GX_TF_I8;
+		case TEX_FMT_I8_PLANE: return GX_TF_I8;
 		case TEX_FMT_IA4: return GX_TF_IA4;
 		default: return 0xFF;
 	}
@@ -203,7 +204,7 @@ static uint8_t tex_gx_format(enum tex_format type) {
    them (MEM2, CARVE_TEXTURE) so a restored texture is indistinguishable from
    a converted one, and tex_gfx_clear frees it the same way. */
 void* tex_cache_texel_alloc(size_t bytes) {
-	return mem2_tag(mem2_alloc(bytes), bytes, CARVE_TEXTURE);
+	return mem2_tag(mem2_alloc_tagged(bytes, CARVE_TEXTURE), bytes, CARVE_TEXTURE);
 }
 
 void tex_cache_texel_free(void* p) {
@@ -310,8 +311,20 @@ bool tex_gfx_load(struct tex_gfx* tex, void* img, size_t width, size_t height,
 void tex_gfx_subimage(struct tex_gfx* tex, int x, int y, int w, int h,
 					  const uint8_t* rgba) {
 	assert(tex && rgba && w > 0 && h > 0);
-	if(!tex->data || tex->fmt != TEX_FMT_RGBA16)
+	if(!tex->data)
 		return;
+	if(tex->fmt == TEX_FMT_RGBA32) {
+		if(!tex_gx_subimage_rgba32(tex->data, tex->width, tex->height,
+			   x, y, w, h, rgba)) return;
+		/* Flush whole AR/GB tiles, including unaligned rectangle edges. */
+		size_t first = ((size_t)y / 4 * (tex->width / 4) + (size_t)x / 4) * 64;
+		size_t last = ((size_t)(y + h - 1) / 4 * (tex->width / 4)
+			+ (size_t)(x + w - 1) / 4 + 1) * 64;
+		DCStoreRange(tex->data + first, last - first);
+		GX_InvalidateTexAll();
+		return;
+	}
+	if(tex->fmt != TEX_FMT_RGBA16) return;
 	int aw = (int)tex->width, ah = (int)tex->height;
 	if(x < 0 || y < 0 || x + w > aw || y + h > ah)
 		return; // never write outside LOD0
@@ -367,6 +380,7 @@ void tex_gfx_lookup(struct tex_gfx* tex, int x, int y, uint8_t* color) {
 			color[0] = color[1] = color[2] = conv_color(pixel & 0x0F, 4);
 			color[3] = conv_color((pixel & 0xF0) >> 4, 4);
 		} break;
+		case TEX_FMT_I8_PLANE:
 		case TEX_FMT_I8: {
 			uint8_t* blk
 				= tex->data + ((x / 8) + (y / 4) * (tex->width / 8)) * 32;

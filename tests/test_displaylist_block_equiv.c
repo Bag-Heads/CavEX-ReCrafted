@@ -11,10 +11,11 @@
 	     block mode are BYTE-IDENTICAL to the legacy carve path, and call_len
 	     (the GX_CallDispList length) is identical.
 	  2. Block mode performs ZERO carve allocations during emission (the lists
-	     grow inside the scratch arena) and exactly ONE carve allocation per
-	     generation of exactly sum(call_len) bytes; the legacy path performs
-	     one carve allocation per list plus a realloc per grow.
-	  3. destroy on a block-owned list frees nothing; the block is freed once.
+	     grow inside the scratch arena) and exactly one carve allocation per
+	     block, the blocks (PACKCAP: <= DISPLAYLIST_BLOCK_CAP_BYTES each unless
+	     a lone list) totalling exactly sum(call_len) bytes; the legacy path
+	     performs one carve allocation per list plus a realloc per grow.
+	  3. destroy on a block-owned list frees nothing; each block is freed once.
 	  4. Pack failure (carve OOM) leaves every list destroyable with no carve
 	     frees and no double free; the next build reuses the scratch.
 	  5. Scratch overflow falls back to the carve for that list only and the
@@ -152,6 +153,34 @@ static size_t call_len_of(const struct displaylist* l) {
 	return (l->index + CLL - 1) / CLL * CLL;
 }
 
+/* PACKCAP: the generation's blocks are chained from the owner pair. Counts
+ * them, sums their stream bytes, and checks each is within the cap unless it
+ * holds exactly one list (a lone oversized list). */
+static unsigned chain_blocks(void* blk, size_t blk_bytes, size_t* stream_sum) {
+	unsigned blocks = 0;
+	*stream_sum = 0;
+	const struct displaylist_backing* b = blk ? (const struct displaylist_backing*)
+		((uint8_t*)blk + dl_backing_offset(blk_bytes)) : NULL;
+	for(; b; b = b->next) {
+		assert(b->bytes <= DISPLAYLIST_BLOCK_CAP_BYTES || b->refs == 1);
+		*stream_sum += b->bytes;
+		blocks++;
+	}
+	return blocks;
+}
+/* Expected block count: consecutive lists, greedy, cap per block. */
+static unsigned greedy_blocks(const struct displaylist* lists, const bool* has, size_t n) {
+	unsigned blocks = 0;
+	size_t cur = 0;
+	for(size_t k = 0; k < n; k++) {
+		if(!has[k]) continue;
+		size_t cl = call_len_of(&lists[k]);
+		if(!cur || cur + cl > DISPLAYLIST_BLOCK_CAP_BYTES) { blocks++; cur = 0; }
+		cur += cl;
+	}
+	return blocks;
+}
+
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	/* ---- 1 + 2: byte identity and allocation shape ---- */
@@ -180,14 +209,20 @@ int main(void) {
 		assert(blockl[k].length == cl && "block-owned length is the exact call_len");
 		assert(!memcmp(legacy[k].data, blockl[k].data, cl)
 			   && "GX stream bytes must be identical in block mode");
-		assert((uint8_t*)blockl[k].data >= (uint8_t*)blk
-			   && (uint8_t*)blockl[k].data + cl <= (uint8_t*)blk + blk_bytes);
+		assert(blockl[k].backing
+			   && (uint8_t*)blockl[k].data >= (uint8_t*)blockl[k].backing->data
+			   && (uint8_t*)blockl[k].data + cl
+					  <= (uint8_t*)blockl[k].backing->data + blockl[k].backing->bytes);
 		assert(((uintptr_t)blockl[k].data % CLL) == 0);
 		sum_call_len += cl;
 	}
-	assert(blk && blk_bytes == sum_call_len && "one block of exactly sum(call_len)");
-	assert(block_allocs == 1 && block_reallocs == 0
-		   && "block mode: exactly one carve allocation per generation, no reallocs");
+	size_t chain_stream = 0;
+	unsigned nblocks = chain_blocks(blk, blk_bytes, &chain_stream);
+	assert(blk && chain_stream == sum_call_len
+		   && nblocks == greedy_blocks(legacy, has_l, NLISTS)
+		   && "capped blocks of exactly sum(call_len) in total");
+	assert(block_allocs == nblocks && block_reallocs == 0
+		   && "block mode: exactly one carve allocation per block, no reallocs");
 	{
 		uint32_t ov;
 		displaylist_block_counters(NULL, &ov, NULL);
@@ -195,8 +230,8 @@ int main(void) {
 	}
 	assert(legacy_allocs >= NLISTS - 2 && legacy_reallocs > 0
 		   && "legacy: one carve allocation per list plus grows");
-	printf("PASS 1/2: %u lists byte-identical; block mode 1 carve alloc (%zu B) vs legacy %u allocs + %u reallocs\n",
-		   NLISTS, blk_bytes, legacy_allocs, legacy_reallocs);
+	printf("PASS 1/2: %u lists byte-identical; block mode %u carve allocs (%zu B) vs legacy %u allocs + %u reallocs\n",
+		   NLISTS, nblocks, chain_stream, legacy_allocs, legacy_reallocs);
 
 	/* ---- 3: destroy frees nothing for block-owned lists; block freed once ---- */
 	unsigned frees_before = s_frees;
@@ -204,7 +239,7 @@ int main(void) {
 		if(has_b[k]) displaylist_destroy(&blockl[k]);
 	assert(s_frees == frees_before && "destroy of block-owned lists frees nothing");
 	displaylist_block_free(blk, blk_bytes);
-	assert(s_frees == frees_before + 1);
+	assert(s_frees == frees_before + nblocks);
 	for(unsigned k = 0; k < NLISTS; k++)
 		if(has_l[k]) displaylist_destroy(&legacy[k]);
 	assert(s_live_bytes == 0 && "everything the model handed out came back");

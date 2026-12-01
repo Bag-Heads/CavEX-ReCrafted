@@ -23,6 +23,7 @@
 #ifndef CAVEWII_RETIRE_GFX_TEST
 #include <ogc/lwp_watchdog.h>
 #include "../frame_wait_timing.h"
+#include "../../game/gui/portal_notice.h"
 #include "../guard_scan.h"
 #include <malloc.h>
 #include <math.h>
@@ -80,6 +81,15 @@ uint32_t gfx_fifo_size(void) { return FIFO_SIZE; }
 
 static GXRModeObj* screenMode; // TODO: rename
 static void* frameBuffer[3];
+static uint32_t s_notice_tag, s_notice_xfb[3];
+void gfx_frame_notice(uint32_t token) { s_notice_tag = token; }
+
+static void gfx_notice_submit(void* buffer) {
+	for(unsigned i = 0; i < 3; i++)
+		if(frameBuffer[i] == buffer)
+			__atomic_store_n(&s_notice_xfb[i], s_notice_tag, __ATOMIC_RELEASE);
+	s_notice_tag = 0;
+}
 static void* frame = NULL;
 static void* fifoBuffer = NULL;
 static uint8_t* fifoAlloc = NULL; // guard | fifoBuffer | guard (uncached K1)
@@ -197,12 +207,33 @@ static uint8_t colors[256 * 3] ATTRIBUTE_ALIGN(32);
 static bool gfx_matrix_texture_prev = false;
 static bool gfx_fog_prev = false;
 static bool gfx_tint_prev = false;
+// SEASONAL leaf lights: the tint mask texture (gfx_tint_mask), NULL = none,
+// and the atlas it belongs to. The mask is bound to GX_TEXMAP2 by
+// gfx_tint_mask (a persistent binding like the fog texture on GX_TEXMAP1; no
+// other draw uses TEXMAP2). It takes part in a tinted draw only while its
+// atlas is the texture on GX_TEXMAP0 (gfx_bound_tex).
+static struct tex_gfx* gfx_tint_mask_tex = NULL;
+static struct tex_gfx* gfx_tint_mask_atlas = NULL;
+static struct tex_gfx* gfx_bound_tex = NULL;
+// gfx_bind_texture (above the definition) rebuilds the stage layout when a
+// texture bind changes whether the mask's atlas is bound while the tint is on.
+static void gfx_apply_tev(void);
 // audit #17f: tracks whether the emissive entity-tint 2nd TEV stage is CURRENTLY
 // applied, so gfx_entity_tint() can early-out and touch ZERO GX registers on the
 // common untinted path (amount==0 when nothing was applied) -- the same _prev
 // dirty-guard pattern gfx_fog/gfx_tint use. Without this, every untinted mob paid
 // ~5 redundant GP register writes per frame on the mandatory reset call.
 static bool gfx_entity_tint_active = false;
+// PUMPKIN-HEAD-PARITY: cached last gfx_entity_tint arguments (amount
+// clamped); read by gfx_entity_tint_current, no GX access.
+static float gfx_entity_tint_cur[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+void gfx_entity_tint_current(float* r, float* g, float* b, float* amount) {
+	*r = gfx_entity_tint_cur[0];
+	*g = gfx_entity_tint_cur[1];
+	*b = gfx_entity_tint_cur[2];
+	*amount = gfx_entity_tint_cur[3];
+}
 
 static uint32_t gfx_depth_last = GX_TRUE;
 static uint32_t gfx_depth_test_last = GX_TRUE;
@@ -366,7 +397,24 @@ static void* gfx_alloc_fb_guarded(int idx) {
 
 static void service_observer_vi(u32 count) {
 	(void)count;
-	SERVICE_OBSERVER(service_observer_display((uintptr_t)VIDEO_GetCurrentFramebuffer()));
+	void* live = VIDEO_GetCurrentFramebuffer();
+	/* Post-retrace, not SetNextFramebuffer/Flush: VI has latched this XFB.
+	 * Tags were set before ring publication; MAIN cannot reuse a live XFB. */
+	for(unsigned i = 0; i < 3; i++)
+		if(frameBuffer[i] == live)
+			portal_notice_displayed(__atomic_load_n(&s_notice_xfb[i], __ATOMIC_ACQUIRE));
+#if CW_TEST_PROFILES
+	/* TRAVEL-FIX diagnostic: MAIN never reuses the live XFB, so a new frame
+	 * is always a different buffer; the same buffer again is a repeat. */
+	static void* notice_live;
+	uint32_t fresh = 0;
+	for(unsigned i = 0; i < 3; i++)
+		if(frameBuffer[i] == live && live != notice_live)
+			fresh = __atomic_load_n(&s_notice_xfb[i], __ATOMIC_ACQUIRE);
+	notice_live = live;
+	portal_notice_retrace(fresh);
+#endif
+	SERVICE_OBSERVER(service_observer_display((uintptr_t)live));
 }
 
 bool gfx_setup() {
@@ -452,7 +500,7 @@ bool gfx_setup() {
 	VIDEO_SetNextFramebuffer(frameBuffer[0]);
 	VIDEO_SetPreRetraceCallback(copy_buffers);
 	SERVICE_OBSERVER(for(unsigned so_fb = 0; so_fb < 3; so_fb++) service_observer_submit((uintptr_t)frameBuffer[so_fb]));
-	SERVICE_OBSERVER(VIDEO_SetPostRetraceCallback(service_observer_vi));
+	VIDEO_SetPostRetraceCallback(service_observer_vi);
 	VIDEO_SetBlack(false);
 	VIDEO_Flush();
 	// VI SETTLE FRAMES (Batch E item 4, 2026-08-23 HBC-direct RCA fix
@@ -640,6 +688,7 @@ void gfx_finish(bool vsync) {
 	 * return with the display hook. See service_observer_submit's fence. */
 	SERVICE_OBSERVER(service_observer_submit_safe((uintptr_t)frame, (uintptr_t)current_frame));
 	GX_CopyDisp(frame, GX_TRUE);
+	gfx_notice_submit(frame);
 	GX_SetDrawDone();
 	s_frame_token = displaylist_gpu_seal(); // same allocator as DL retirement
 
@@ -729,7 +778,13 @@ void gfx_flip_buffers(float* gpu_wait, float* vsync_wait) {
 	s_wait_timing = (struct gfx_wait_timing){0};
 	ptime_t gpu_wait_start = time_get();
 	watchdog_phase_main(WDM_GFX_DRAWDONE); // hang here = GP wedged (now bounded)
+	uint32_t resets_before = g_gp_reset_count;
 	gfx_wait_drawdone_bounded();
+	if(g_gp_reset_count != resets_before) {
+		/* A dropped/aborted EFB copy is not a notice-frame receipt. */
+		s_notice_tag = 0;
+		gfx_notice_submit(frame);
+	}
 	ptime_t gpu_wait_end = time_get();
 
 	watchdog_phase_main(WDM_GFX_FBPUSH); // non-blocking; a hang here is impossible by design
@@ -755,6 +810,20 @@ void gfx_flip_buffers(float* gpu_wait, float* vsync_wait) {
 void gfx_bind_texture(struct tex_gfx* tex) {
 	assert(tex);
 	tex_gfx_bind(tex, GX_TEXMAP0);
+	// SEASONAL leaf lights: the mask stage follows its atlas. Texture binds
+	// happen with the tint off (chunk_render brackets each tinted group after
+	// the pass has bound its texture); if one ever arrives while the tint is
+	// on, the stage layout is rebuilt so the mask never pairs with a texture
+	// it does not belong to.
+	// tex_gfx_bind keeps the previous texture when `tex` never loaded; the
+	// tracker must then keep naming the texture GX really has.
+	if(!tex->data)
+		return;
+	const bool was = gfx_bound_tex == gfx_tint_mask_atlas;
+	gfx_bound_tex = tex;
+	if(gfx_tint_prev && gfx_tint_mask_tex
+	   && was != (gfx_bound_tex == gfx_tint_mask_atlas))
+		gfx_apply_tev();
 }
 
 void gfx_copy_framebuffer(uint8_t* dest, size_t* width, size_t* height) {
@@ -834,22 +903,34 @@ void gfx_copy_framebuffer(uint8_t* dest, size_t* width, size_t* height) {
  * and the first such run (menus_dwell, 142 PNGs) died at 145 s mid-write.
  * File format: "CWFB", u32 width, u32 height (big-endian), then
  * width*height RGBA8 pixels top-down; tools/wii_rgba_to_png.py converts.
- * Same PE fence + bounded wait per band as the full copy above. */
+ * Same PE fence + bounded wait per band as the full copy above.
+ * Returns true ONLY when every byte was written AND the file closed without
+ * error (ROBOT-SPLITMENU r2): FAT flushes the last cluster and the directory
+ * entry at fclose, so a close that fails leaves a short or unlisted file. */
+static uint8_t* s_fbraw_tile_buf;
+static size_t s_fbraw_tile_len;
+static uint8_t* s_fbraw_line_buf; /* 4 linear rows */
+
+void gfx_write_framebuffer_raw_release(void) {
+	free(s_fbraw_tile_buf);
+	free(s_fbraw_line_buf);
+	s_fbraw_tile_buf = NULL;
+	s_fbraw_line_buf = NULL;
+	s_fbraw_tile_len = 0;
+}
+
 bool gfx_write_framebuffer_raw(const char* path) {
 	enum { BAND_ROWS = 32 };
 	size_t w = screenMode->fbWidth, h = screenMode->efbHeight;
-	static uint8_t* tile_buf;
-	static size_t tile_len;
-	static uint8_t* line_buf; /* 4 linear rows */
-	if(!tile_buf) {
-		tile_len = GX_GetTexBufferSize(w, BAND_ROWS, GX_TF_RGBA8, GX_FALSE, 0);
-		tile_buf = memalign(32, tile_len);
-		line_buf = malloc(w * 4 * 4);
-		if(!tile_buf || !line_buf) {
-			free(tile_buf);
-			free(line_buf);
-			tile_buf = NULL;
-			line_buf = NULL;
+	if(!s_fbraw_tile_buf) {
+		s_fbraw_tile_len = GX_GetTexBufferSize(w, BAND_ROWS, GX_TF_RGBA8, GX_FALSE, 0);
+		s_fbraw_tile_buf = memalign(32, s_fbraw_tile_len);
+		s_fbraw_line_buf = malloc(w * 4 * 4);
+		if(!s_fbraw_tile_buf || !s_fbraw_line_buf) {
+			free(s_fbraw_tile_buf);
+			free(s_fbraw_line_buf);
+			s_fbraw_tile_buf = NULL;
+			s_fbraw_line_buf = NULL;
 			return false;
 		}
 	}
@@ -863,13 +944,13 @@ bool gfx_write_framebuffer_raw(const char* path) {
 		size_t rows = h - y0 < BAND_ROWS ? h - y0 : BAND_ROWS;
 		GX_SetTexCopySrc(0, y0, w, rows);
 		GX_SetTexCopyDst(w, rows, GX_TF_RGBA8, GX_FALSE);
-		GX_CopyTex(tile_buf, GX_FALSE);
+		GX_CopyTex(s_fbraw_tile_buf, GX_FALSE);
 		GX_PixModeSync();
 		GX_SetDrawDone();
 		s_frame_token = displaylist_gpu_seal();
-		DCInvalidateRange(tile_buf, tile_len);
+		DCInvalidateRange(s_fbraw_tile_buf, s_fbraw_tile_len);
 		gfx_wait_drawdone_bounded();
-		const uint8_t* src = tile_buf;
+		const uint8_t* src = s_fbraw_tile_buf;
 		for(size_t ty = 0; ok && ty < rows; ty += 4) {
 			/* one 4-row tile strip -> 4 linear rows (AR pairs, then GB) */
 			for(size_t x = 0; x < w; x += 4) {
@@ -877,7 +958,7 @@ bool gfx_write_framebuffer_raw(const char* path) {
 					for(size_t bx = 0; bx < 4; bx++) {
 						uint8_t a = *(src++), r = *(src++);
 						if(x + bx < w) {
-							uint8_t* col = line_buf + (x + bx + by * w) * 4;
+							uint8_t* col = s_fbraw_line_buf + (x + bx + by * w) * 4;
 							col[0] = r;
 							col[3] = a;
 						}
@@ -886,17 +967,19 @@ bool gfx_write_framebuffer_raw(const char* path) {
 					for(size_t bx = 0; bx < 4; bx++) {
 						uint8_t g = *(src++), b = *(src++);
 						if(x + bx < w) {
-							uint8_t* col = line_buf + (x + bx + by * w) * 4;
+							uint8_t* col = s_fbraw_line_buf + (x + bx + by * w) * 4;
 							col[1] = g;
 							col[2] = b;
 						}
 					}
 			}
 			size_t lines = rows - ty < 4 ? rows - ty : 4;
-			ok = fwrite(line_buf, 1, w * 4 * lines, fp) == w * 4 * lines;
+			ok = fwrite(s_fbraw_line_buf, 1, w * 4 * lines, fp) == w * 4 * lines;
 		}
 	}
-	fclose(fp);
+	/* Always close; a failed close fails the capture. */
+	if(fclose(fp) != 0)
+		ok = false;
 	return ok;
 }
 
@@ -1051,11 +1134,47 @@ void gfx_fog_pos(float dx, float dz, float distance) {
 // LAST stage so it blends the finished colour, which means it shifts to stage 2
 // while tinting. Stage 0 (tex*light, set by gfx_texture) is always present.
 static void gfx_apply_tev(void) {
-	int base = gfx_tint_prev ? 2 : 1; // stages before the optional fog stage
+	// SEASONAL leaf lights (gfx_tint_mask): the tinted draw takes one more
+	// stage. Only while a mask is set; otherwise every register write below is
+	// the one made before the mask existed.
+	const bool masked = gfx_tint_prev && gfx_tint_mask_tex
+		&& gfx_bound_tex == gfx_tint_mask_atlas;
+	int base = gfx_tint_prev ? (masked ? 3 : 2) : 1; // stages before the optional fog stage
 	GX_SetNumTexGens(gfx_fog_prev ? 2 : 1);
 	GX_SetNumTevStages(base + (gfx_fog_prev ? 1 : 0));
 
-	if(gfx_tint_prev) {
+	if(masked) {
+		// Stage 1: the per-fragment tint factor into TEVREG2 (free: REG0 is
+		// the fog colour, REG1 the entity tint). TEV compare mode:
+		//   out = d + ((a.r > b.r) ? c : 0), clamped to [0,255]
+		// a = mask texel (I8: non-zero at a light), b = 0, c = 1, d = CLR1
+		// (the biome tint). Light texel: tint + 255 clamps to 255 (factor
+		// one); any other texel: the tint itself. The mask is sampled with
+		// TEXCOORD0, the coordinates of the terrain atlas it mirrors.
+		GX_SetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD0, GX_TEXMAP2, GX_COLOR1A1);
+		GX_SetTevColorIn(GX_TEVSTAGE1, GX_CC_TEXC, GX_CC_ZERO, GX_CC_ONE,
+						 GX_CC_RASC);
+		GX_SetTevColorOp(GX_TEVSTAGE1, GX_TEV_COMP_R8_GT, GX_TB_ZERO,
+						 GX_CS_SCALE_1, GX_TRUE, GX_TEVREG2);
+		GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO,
+						 GX_CA_APREV);
+		GX_SetTevAlphaOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1,
+						 GX_TRUE, GX_TEVPREV);
+		// Stage 2: prev (tex*light) * that factor -- the same multiply, with
+		// the same operands and rounding, as the unmasked tint stage below
+		// (b = CPREV, c = the factor), so an unmasked texel is bit-identical
+		// to it and a masked one is prev * 255 = prev.
+		GX_SetTevOrder(GX_TEVSTAGE2, GX_TEXCOORDNULL, GX_TEXMAP_NULL,
+					   GX_COLOR1A1);
+		GX_SetTevColorIn(GX_TEVSTAGE2, GX_CC_ZERO, GX_CC_CPREV, GX_CC_C2,
+						 GX_CC_ZERO);
+		GX_SetTevColorOp(GX_TEVSTAGE2, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1,
+						 GX_TRUE, GX_TEVPREV);
+		GX_SetTevAlphaIn(GX_TEVSTAGE2, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO,
+						 GX_CA_APREV);
+		GX_SetTevAlphaOp(GX_TEVSTAGE2, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1,
+						 GX_TRUE, GX_TEVPREV);
+	} else if(gfx_tint_prev) {
 		// prev (tex*light) * CLR1 (per-vertex biome tint); alpha passes through.
 		GX_SetTevOrder(GX_TEVSTAGE1, GX_TEXCOORDNULL, GX_TEXMAP_NULL,
 					   GX_COLOR1A1);
@@ -1070,7 +1189,8 @@ static void gfx_apply_tev(void) {
 	}
 
 	if(gfx_fog_prev) {
-		u8 fog_stage = gfx_tint_prev ? GX_TEVSTAGE2 : GX_TEVSTAGE1;
+		u8 fog_stage = masked ? GX_TEVSTAGE3
+			: gfx_tint_prev ? GX_TEVSTAGE2 : GX_TEVSTAGE1;
 		GX_SetTevOp(fog_stage, GX_DECAL);
 		GX_SetTevOrder(fog_stage, GX_TEXCOORD1, GX_TEXMAP1, GX_COLOR0A0);
 		GX_SetTevColorIn(fog_stage, GX_CC_CPREV, GX_CC_C0, GX_CC_TEXA,
@@ -1105,6 +1225,19 @@ void gfx_tint(bool enable) {
 	}
 
 	gfx_apply_tev();
+}
+
+void gfx_tint_mask(struct tex_gfx* mask, struct tex_gfx* atlas) {
+	if(mask && (!mask->data || !atlas || !atlas->data))
+		mask = NULL; // never loaded: no mask (a zeroed GXTexObj must not be bound)
+	gfx_tint_mask_tex = mask;
+	gfx_tint_mask_atlas = mask ? atlas : NULL;
+	if(mask)
+		tex_gfx_bind(mask, GX_TEXMAP2);
+	// The stage layout depends on it only while the tint is on; chunk_render
+	// brackets every tinted group, so the tint is normally off here.
+	if(gfx_tint_prev)
+		gfx_apply_tev();
 }
 
 // audit #17f: emissive colour-tint overlay for textured ENTITY draws (creeper white
@@ -1143,6 +1276,10 @@ void gfx_entity_tint(float r, float g, float b, float amount) {
 		amount = 0.0f;
 	if(amount > 1.0f)
 		amount = 1.0f;
+	gfx_entity_tint_cur[0] = r;
+	gfx_entity_tint_cur[1] = g;
+	gfx_entity_tint_cur[2] = b;
+	gfx_entity_tint_cur[3] = amount;
 
 	if(amount <= 0.0f) {
 		// GRACEFUL-DEGRADE / RESTORE PATH. Return the TEV pipeline to the single-stage
@@ -1398,9 +1535,32 @@ void gfx_scissor(bool enable, uint32_t x, uint32_t y, uint32_t width,
 	}
 }
 
+/* SPLITMENU-PERF (split_menus_perf_5m, test-profile builds only): the
+ * immediate draws of one frame -- calls into gfx_draw_lines / gfx_draw_quads /
+ * gfx_draw_quads_flt, and the quads in them -- counted on the main thread
+ * and read once per frame by main.c. A CW_TEST_PROFILES=0 build compiles
+ * none of it: the shipping object is unchanged. */
+#ifndef CW_TEST_PROFILES
+#define CW_TEST_PROFILES 1
+#endif
+#if CW_TEST_PROFILES
+static uint32_t s_imm_calls, s_imm_quads;
+void gfx_imm_counters_take(uint32_t* calls, uint32_t* quads) {
+	if(calls) *calls = s_imm_calls;
+	if(quads) *quads = s_imm_quads;
+	s_imm_calls = s_imm_quads = 0;
+}
+#define GFX_IMM_COUNT(vertices_) (s_imm_calls++, s_imm_quads += (uint32_t)((vertices_) / 4))
+#define GFX_IMM_COUNT_CALL() (s_imm_calls++)
+#else
+#define GFX_IMM_COUNT(vertices_) ((void)0)
+#define GFX_IMM_COUNT_CALL() ((void)0)
+#endif
+
 void gfx_draw_lines(size_t vertex_count, const int16_t* vertices,
 					const uint8_t* colors) {
 	assert(vertices && colors);
+	GFX_IMM_COUNT_CALL();
 
 	GX_Begin(GX_LINES, GX_VTXFMT3, vertex_count);
 
@@ -1418,6 +1578,7 @@ void gfx_draw_lines(size_t vertex_count, const int16_t* vertices,
 void gfx_draw_quads(size_t vertex_count, const int16_t* vertices,
 					const uint8_t* colors, const uint16_t* texcoords) {
 	assert(vertices && colors && texcoords);
+	GFX_IMM_COUNT(vertex_count);
 
 	GX_Begin(GX_QUADS, GX_VTXFMT2, vertex_count);
 
@@ -1435,6 +1596,7 @@ void gfx_draw_quads(size_t vertex_count, const int16_t* vertices,
 void gfx_draw_quads_flt(size_t vertex_count, const float* vertices,
 						const uint8_t* colors, const float* texcoords) {
 	assert(vertices && colors && texcoords);
+	GFX_IMM_COUNT(vertex_count);
 
 	GX_Begin(GX_QUADS, GX_VTXFMT1, vertex_count);
 

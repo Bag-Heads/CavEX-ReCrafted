@@ -131,18 +131,12 @@ static const char* audio_music_select_pack(void) {
 			 config_read_path(&gstate.config_user, "paths.audiopack", legacy));
 	if(audio_music_root_exists(s_audio_pack))
 		return s_audio_pack;
-	fprintf(stderr,
-			"[music] selected audio pack \"%s\" is gone; falling back to the "
-			"texture pack\n",
-			s_audio_pack);
-
-	snprintf(s_audio_pack, sizeof(s_audio_pack), "%s",
-			 config_read_path(&gstate.config_user, "paths.texturepack",
-							  AUDIO_MUSIC_DEFAULT_PACK));
-	if(audio_music_root_exists(s_audio_pack))
-		return s_audio_pack;
-	fprintf(stderr, "[music] texture pack \"%s\" is gone too; using the bundled "
-					"default\n",
+	/* SNDSTICK (maintainer 2026-11-18): the explicit choice is gone or
+	   unreachable -> the BUILT-IN sounds for this session, never another
+	   pack's (the texture pack may carry its own). The choice itself is
+	   not touched, so the pack plays again once it is back. One line. */
+	fprintf(stderr, "[music] selected audio pack \"%s\" is missing; using "
+					"built-in sounds this session (choice kept)\n",
 			s_audio_pack);
 	snprintf(s_audio_pack, sizeof(s_audio_pack), "%s", AUDIO_MUSIC_DEFAULT_PACK);
 	return s_audio_pack;
@@ -603,9 +597,30 @@ static void music_scan_creative_key(enum audio_music_creative_key key,
 					&s_creative_catalog_count, found);
 }
 
+/* RELOADBEAT r2: the scan of a pack RELOAD (audio_music_registry_reload,
+ * main thread, under the pack Apply's WDM_PACK_RELOAD) runs ~2.5 s on the
+ * Wii with no loader service point. main.c registers its loaders' service
+ * here (the same one audio_registry/tex use; extern-declared there) and the
+ * reload scan pumps it between keys; the service keeps its own 66 ms present
+ * and 1 s heartbeat cadence. The boot scan (audio_music_init) never pumps.
+ * Nothing scanned, found or ordered changes. */
+void audio_music_set_scan_service(void (*fn)(void*), void* ctx);
+static void (*s_scan_service)(void*);
+static void* s_scan_service_ctx;
+static bool s_scan_pump; /* only inside audio_music_registry_reload */
+void audio_music_set_scan_service(void (*fn)(void*), void* ctx) {
+	s_scan_service = fn;
+	s_scan_service_ctx = ctx;
+}
+static void music_scan_pump(void) {
+	if(s_scan_pump && s_scan_service)
+		s_scan_service(s_scan_service_ctx);
+}
+
 static void audio_music_registry_scan(const char* pack) {
 	s_catalog_count = 0;
 	for(int key = 0; key < AUDIO_MUSIC_KEY_COUNT; key++) {
+		music_scan_pump();
 		int found = 0;
 		music_scan_key((enum audio_music_key)key, pack, &found);
 		if(found == 0 && strcmp(pack, AUDIO_MUSIC_DEFAULT_PACK) != 0)
@@ -621,6 +636,7 @@ static void audio_music_registry_scan(const char* pack) {
 	   into the SEPARATE catalog -- never merged with s_catalog above. */
 	s_creative_catalog_count = 0;
 	for(int key = 0; key < AUDIO_MUSIC_CREATIVE_KEY_COUNT; key++) {
+		music_scan_pump();
 		int found = 0;
 		music_scan_creative_key((enum audio_music_creative_key)key, pack,
 								&found);
@@ -931,8 +947,8 @@ void audio_music_init(int volume0_100) {
 		   ring from .bss -- the exact pre-2026-09-26 behaviour -- and say
 		   so, never a silent downgrade. */
 		if(!s_ring_full)
-			s_ring_full = (int16_t(*)[MUSIC_CHUNK_SAMPLES])mem2_alloc(
-				(size_t)MUSIC_RING_HALVES * sizeof(s_ring_fallback[0]));
+			s_ring_full = (int16_t(*)[MUSIC_CHUNK_SAMPLES])mem2_alloc_tagged(
+				(size_t)MUSIC_RING_HALVES * sizeof(s_ring_fallback[0]), MEM2_T_AUDIO);
 		if(s_ring_full) {
 			s_ring.buf = s_ring_full;
 			s_ring.halves = MUSIC_RING_HALVES;
@@ -1203,14 +1219,20 @@ static int music_tel_record_count(void) {
 
 void audio_music_registry_reload(void) {
 	if(!s_worker_started) {
+		s_scan_pump = true;
 		audio_music_init(0); /* first touch: a plain load, mirrors
 								 audio_registry_reload's own fallback */
+		music_scan_pump(); /* after the last key */
+		s_scan_pump = false;
 		return;
 	}
 	bool tel = music_tel_armed();
 	ptime_t t_start = time_get();
 	audio_music_stop(); /* the currently-open path may not survive the pack swap */
+	s_scan_pump = true;
 	audio_music_registry_scan(audio_music_select_pack());
+	music_scan_pump(); /* after the last key */
+	s_scan_pump = false;
 	if(!tel)
 		return;
 	char line[512];

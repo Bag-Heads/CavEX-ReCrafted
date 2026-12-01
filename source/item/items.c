@@ -232,8 +232,13 @@ uint16_t item_wear_on_hit_entity(const struct item* definition) {
 bool item_stack_damage(struct item_data* stack, uint16_t amount) {
 	assert(stack);
 	struct item* definition = item_get(stack);
+	/* N1STONE r2: a pinned stack never wears. Its slot must not change (the
+	 * level.dat / region writer refuses a changed pin, so every later save
+	 * failed); this one gate covers every wear path: tools on blocks and
+	 * mobs, swords, shears, hoe, flint and steel, the fishing reel and
+	 * equipped armor (armor_damage_items). */
 	if(!definition || !definition->has_damage || definition->max_damage == 0
-	   || stack->count == 0 || amount == 0)
+	   || stack->count == 0 || amount == 0 || item_data_pinned(stack))
 		return false;
 
 	uint32_t damaged = (uint32_t)stack->durability + amount;
@@ -253,3 +258,56 @@ bool item_stack_damage(struct item_data* stack, uint16_t amount) {
 }
 
 
+
+/* [ItemDye.java:4 dyeColors] -> en_US.lang item.dyePowder.<colour>.name */
+static const char* const dye_names[16] = {
+	"Ink Sac", "Rose Red", "Cactus Green", "Cocoa Beans", "Lapis Lazuli",
+	"Purple Dye", "Cyan Dye", "Light Gray Dye", "Gray Dye", "Pink Dye",
+	"Lime Dye", "Dandelion Yellow", "Light Blue Dye", "Magenta Dye",
+	"Orange Dye", "Bone Meal"};
+/* the same dyeColors order -> en_US.lang tile.cloth.<colour>.name (white is
+ * plain "Wool") */
+static const char* const wool_names[16] = {
+	"Black Wool", "Red Wool", "Green Wool", "Brown Wool", "Blue Wool",
+	"Purple Wool", "Cyan Wool", "Light Gray Wool", "Gray Wool", "Pink Wool",
+	"Lime Wool", "Yellow Wool", "Light Blue Wool", "Magenta Wool",
+	"Orange Wool", "Wool"};
+/* [BlockStep.java:6 field_22037_a] stone, sand, wood, cobble ->
+ * tile.stoneSlab.<kind>.name */
+static const char* const slab_names[4] = {"Stone Slab", "Sandstone Slab",
+										  "Wooden Slab", "Stone Slab"};
+
+const char* item_display_name(const struct item_data* item) {
+	assert(item);
+	struct item* def = item->id < ITEMS_MAX ? items[item->id] : NULL;
+	if(!def)
+		return NULL;
+	switch(item->id) {
+		/* tile.tallgrass, tile.deadbush, tile.stoneSlab (double slab),
+		 * tile.diode and the unnamed piston head/moving piston have no
+		 * ".name" line in en_US.lang: Beta's tooltip text is ""
+		 * [StringTranslate.java:33-35, GuiContainer.java:67-68]. The
+		 * registry name stays for the F3 block readout. */
+		case BLOCK_TALL_GRASS:
+		case BLOCK_DEADBUSH:
+		case BLOCK_PISTON_HEAD:
+		case BLOCK_PISTON_MOVING:
+		case BLOCK_DOUBLE_SLAB:
+		case BLOCK_REDSTONE_REPEATER:
+		case BLOCK_REDSTONE_REPEATER_LIT: return "";
+		/* [ItemCloth.java:18-20] ~meta & 15 indexes dyeColors */
+		case BLOCK_WOOL: return wool_names[~item->durability & 15];
+		/* [ItemSlab.java:18-20]; Beta throws past 3, CaveWii keeps the
+		 * registry name */
+		case BLOCK_SLAB:
+			return item->durability < 4 ? slab_names[item->durability]
+										: def->name;
+		/* [ItemCoal.java:10-12] damage 1 is item.charcoal */
+		case ITEM_COAL: return item->durability == 1 ? "Charcoal" : def->name;
+		/* [ItemDye.java:17-19]; Beta throws past 15 */
+		case ITEM_DYE:
+			return item->durability < 16 ? dye_names[item->durability]
+										 : def->name;
+		default: return def->name;
+	}
+}

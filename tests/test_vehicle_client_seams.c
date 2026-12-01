@@ -161,6 +161,7 @@ static void case_follow(unsigned kind) {
 	frame.down[IB_FORWARD] = frame.down[IB_RIGHT] = true;
 	body->data.local_player.capture_input = true;
 	counters_reset();
+	float pre[3] = {body->pos[0], body->pos[1], body->pos[2]};
 	/* EXACT preimage main.c P2 entry, with that session's actual input frame. */
 	check(!entity_local_player_walk_owned(body, g, &frame), "client: owned tick keeps the body alive");
 	float x = kind == 0 ? (float)((double)c->pos[0]
@@ -169,8 +170,11 @@ static void case_follow(unsigned kind) {
 		: kind == 1 ? c->pos[1] + PIG_MOUNTED_Y_OFFSET + PLAYER_EYE_HEIGHT : c->pos[1] + 1.0F;
 	float z = kind == 0 ? (float)((double)c->pos[2]
 		+ sin((double)c->orient[0]) * BOAT_RIDER_MOUNT_HORIZONTAL_OFFSET) : c->pos[2];
-	check(near3(body->pos, x, y, z) && near3(body->pos_old, x, y, z),
-		"client: P2 current/previous body samples follow the real vehicle seat");
+	/* Beta order: lastTickPos/prevPos = pos BEFORE the seat write, so the
+	 * previous sample is the pre-tick body and the camera lerps onto the seat
+	 * [740c583 World.updateEntity:1288-1296, Entity.updateRiderPosition]. */
+	check(near3(body->pos, x, y, z) && near3(body->pos_old, pre[0], pre[1], pre[2]),
+		"client: P2 body sits on the real vehicle seat, previous sample is the pre-tick body");
 	check(body->data.local_player.walk_dist == walked && !sound_msgs,
 		"client: riding suppresses walking and positional footsteps");
 	if(kind == 0)
@@ -217,6 +221,17 @@ static void case_follow(unsigned kind) {
 	check(same_body(gstate.players[0].local_player, &host_before)
 		&& same_owner(&gstate.players[0], &owner_before),
 		"client: guest input/follow/pose/camera leave P0 semantic state byte-identical");
+	/* Seat level: set while seated, and CLEARED by the owned (P2) entry once
+	 * the ride ends -- P2 never runs entity_tick, so walk_owned must clear it
+	 * itself or the guest's view bob would stay off after its first ride. */
+	check(body->data.local_player.mounted, "client: P2 seat level set while riding");
+	if(kind == 0) c->data.boat.occupied = false;
+	else if(kind == 1) c->data.monster.pig_ridden = false;
+	else c->data.minecart.occupied = false;
+	body->vel[1] = 0.0F;
+	(void)entity_local_player_walk_owned(body, g, &frame);
+	check(!body->data.local_player.mounted,
+		"client: P2 seat level clears on the first owned walking tick after dismount");
 	teardown(s);
 }
 
@@ -534,6 +549,7 @@ static void case_world_follow(unsigned kind) {
 	/* Deliberately retain the primary world selection. The owned follow entry
 	 * must still select view 1's payload rather than finding the foreign ID. */
 	assert(world_view_entities() != payload.entities);
+	float pre[3] = {g->local_player->pos[0], g->local_player->pos[1], g->local_player->pos[2]};
 	assert(!entity_local_player_walk_owned(g->local_player, g, &frame));
 	attach_camera(g);
 	float x = kind == 0 ? (float)((double)own->pos[0]
@@ -542,7 +558,10 @@ static void case_world_follow(unsigned kind) {
 		: own->pos[1] + PIG_MOUNTED_Y_OFFSET + PLAYER_EYE_HEIGHT;
 	float z = kind == 0 ? (float)((double)own->pos[2]
 		+ sin((double)own->orient[0]) * BOAT_RIDER_MOUNT_HORIZONTAL_OFFSET) : own->pos[2];
-	check(near3(g->local_player->pos, x, y, z) && near3(g->local_player->pos_old, x, y, z)
+	/* History is the pre-tick body (Beta: prevPos = pos BEFORE the seat write
+	 * [740c583 World.updateEntity:1288-1296]); the camera at tick_delta 1
+	 * sits on the seat. */
+	check(near3(g->local_player->pos, x, y, z) && near3(g->local_player->pos_old, pre[0], pre[1], pre[2])
 		&& fabs(g->camera.x - x) < 1e-4 && fabs(g->camera.y - y) < 1e-4 && fabs(g->camera.z - z) < 1e-4,
 		"world follow: P2 body/history/camera choose only its viewed world's same-ID seat");
 	check(SAME_FIELD(foreign, &foreign_before, pos) && SAME_FIELD(foreign, &foreign_before, vel)

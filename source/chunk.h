@@ -148,6 +148,12 @@ struct chunk {
 	 * only by the display-list owner census (world_dl_census); no render,
 	 * mesh or simulation path reads it. */
 	uint32_t mesh_installed_ms;
+	/* MAIN-only installed-mesh registry; independent of section/GPU lists so
+	 * a detached owner remains diagnosable until its final unref. */
+	struct chunk* mesh_diag_next;
+	struct chunk** mesh_diag_prev;
+	uint32_t mesh_installed_generation;
+	bool mesh_diag_world_gone;
 	bool rebuild_displist;
 	uint32_t dirty_generation;
 	// B2 first-mesh gate. A freshly-streamed chunk meshed before its 4 horizontal
@@ -255,6 +261,23 @@ ILIST_DEF(ilist_chunks2, struct chunk, M_POD_OPLIST)
 // plain malloc under-aligns it -> vmovdqa fault under -O3 -march=native). See chunk.c.
 // Also lays a MEM1 red zone after the struct -- see the guard block in chunk.c.
 struct chunk* chunk_alloc(void);
+// MEM1HOLES: requested bytes of one chunk shell malloc (owner size table).
+size_t chunk_shell_request_bytes(void);
+// MEM1FIX: chunk shells come from fixed-size MEM1 slabs (chunk.c); fallback_live counts shells
+// that had to use plain malloc because no slab was available.
+struct chunk_shell_pool_stats {
+	uint32_t slabs, live, free_slots, fallback_live;
+	uint32_t slab_bytes; // MEM1 bytes held by slabs (counted once each in mem1_owner MEM1_CHUNK)
+	uint32_t slot_stride; // bytes per pool slot (ADMITREUSE: what one free slot serves)
+};
+void chunk_shell_pool_stats(struct chunk_shell_pool_stats* out);
+#ifdef CAVEWII_CHUNK_SHELL_POOL_TEST
+void chunk_shell_pool_set_enabled(bool enabled); // false = the pre-pool malloc path (RED test)
+void chunk_shell_pool_fail_slabs(bool fail);     // simulate a slab malloc refusal
+void chunk_shell_pool_reset(void);               // free all slabs; asserts nothing is live
+size_t chunk_shell_pool_stride(void);
+size_t chunk_shell_pool_slab_request(void);
+#endif
 /* The caller holds a lease already. Attach before publishing a fresh shell. */
 void chunk_retain_backing(struct chunk* c, struct column_backing* backing);
 
@@ -313,6 +336,27 @@ void chunk_init_far_skin(struct chunk* c, struct world* world, w_coord_t x,
 						 const uint8_t* top_id, uint8_t floor_y);
 void chunk_ref(struct chunk* c);
 void chunk_unref(struct chunk* c);
+
+/* Installed means published to the chunk, not an unreceived worker result.
+ * old = installed generation != dirty_generation; normal while rebuilding,
+ * NOT by itself proof that duplicate generations survived a replacement.
+ * Orphan = the owner shell is absent/replaced in its client world's section.
+ * Incremental MAIN-only sample, <=32 owners/500us per call, no allocation.
+ * Removing the cursor owner advances it before freeing the shell. Samples
+ * span frames: scan_ms/scanned identify that observation window. */
+struct chunk_dl_diag {
+	uint32_t orphan_lists, orphan_bytes, old_lists, old_bytes;
+	uint32_t scanned, scan_ms, max_step_us;
+};
+void chunk_mesh_note_installed(struct chunk* c, uint32_t generation);
+/* Has a mesh generation ever been installed for this chunk (it has something
+ * current or stale to draw)? MAIN thread. */
+bool chunk_mesh_installed(const struct chunk* c);
+/* The chunk's display lists were destroyed outside chunk_mesh_release (the
+ * mesher's repeated-OOM recovery): it has no mesh installed any more. */
+void chunk_mesh_note_removed(struct chunk* c);
+bool chunk_dl_diag_step(struct chunk_dl_diag* out);
+void chunk_dl_diag_world_gone(const struct world* w);
 struct block_data chunk_get_block(struct chunk* c, c_coord_t x, c_coord_t y,
 								  c_coord_t z);
 // Branch-free packed-buffer read, skipping chunk_get_block's far_skin check --

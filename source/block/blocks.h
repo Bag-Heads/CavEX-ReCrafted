@@ -236,6 +236,12 @@ extern struct block* blocks[256];
 
 void blocks_init(void);
 bool block_has_day_night_callback(uint8_t type);
+// S7: true when any registered block has onDay/onNight (none does; Beta has no
+// such hook). Recomputed by blocks_init and blocks_rebuild_callback_tables.
+bool block_any_day_night_callback(void);
+// Recompute the day/night callback tables after a block's onDay/onNight changes
+// (blocks_init calls this; tests use it to force the phase scan on).
+void blocks_rebuild_callback_tables(void);
 // Beta World.isBlockNormalCube: a full opaque solid cube (shared by the redstone
 // power model and the redstone-wire renderer; see blocks.c).
 bool block_is_normal_cube(uint8_t type);

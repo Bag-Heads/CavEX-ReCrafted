@@ -1,3 +1,7 @@
+#ifndef CW_TEST_PROFILES
+#include "../game/test_profiles.h"
+#endif
+#line 1
 /* Copyright (c) 2026 CaveWii_v2 contributors
  * A2-T / A2-W: the actor transfer transaction and the two-world lifecycle.
  * See server_transfer.h for the contract. The guest's commit record is lane
@@ -7,14 +11,17 @@
  * (server_local_guest_on_travel_transaction), which APPLIES it to the guest
  * body and its client route (lane C a2t-guest-0927). */
 #include "server_transfer.h"
+#include "server_spawner.h"
 #include "vehicle_smoke_probe.h" /* host_vehicle_smoke_8m producer sites */
 
 #include "../block/blocks.h"
+#include "../game/gui/screen_load_world.h"
 #include "../item/window_container.h" /* WINDOWC_INVENTORY */
 #include "../util.h" /* CLOCK_SEED_TIME */
 #include "../entity/combat.h" /* MAX_PLAYER_HEALTH */
 #include "../platform/mem2.h"
 #include "../platform/time.h"
+#include "../platform/hw_telemetry.h"
 #include "client_admission.h" /* enum clin_capacity_op / clin_capacity_result */
 #include "client_interface.h" /* CRPC_INVENTORY_SLOT, the admission CRPCs */
 #include "client_world_payload.h" /* clin_world_payloads_enabled */
@@ -28,6 +35,7 @@
 #include "../worldgen/worldgen.h" /* worldgen_climate */
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -92,7 +100,22 @@ static bool take_fault(enum server_transfer_fault f) {
 	s_fault = SERVER_TRANSFER_FAULT_NONE;
 	return true;
 }
+static unsigned s_test_restore_fail[2];
+void server_transfer_test_fail_restore(enum server_transfer_restore_fail kind,
+									   unsigned count) {
+	if((unsigned)kind < 2)
+		s_test_restore_fail[kind] = count;
+}
+static bool take_restore_fail(enum server_transfer_restore_fail kind) {
+	if(!s_test_restore_fail[kind])
+		return false;
+	if(s_test_restore_fail[kind] != UINT_MAX)
+		s_test_restore_fail[kind]--;
+	return true;
+}
+#define RESTORE_FAIL(kind) take_restore_fail(SERVER_TRANSFER_RESTORE_FAIL_##kind)
 #else
+#define RESTORE_FAIL(kind) false
 static bool take_fault(int f) {
 	(void)f;
 	return false;
@@ -124,6 +147,7 @@ void server_transfer_init(struct server_local* s) {
 	memset(s->a2w_reset_generation, 0, sizeof(s->a2w_reset_generation));
 	s->a2w_host_marker_pending = false;
 	s->a2w_host_marker_wait = 0;
+	s->a2w_host_marker_fresh_body = false;
 	memset(s->a2w_sent, 0, sizeof(s->a2w_sent));
 	memset(s->a2w_evicted, 0, sizeof(s->a2w_evicted));
 	s->transfer_budget_phase = SERVER_TRANSFER_BUDGET_OFF;
@@ -495,6 +519,24 @@ void server_local_worlds_discard_secondary(struct server_local* s) {
 	server_transfer_on_world_vacated(s, 0); /* M2(d): the session ends */
 }
 
+/* C83 round 2 (Sol R117 P1 a): the autosave's travel hold expired. Roll back
+ * (the session-release reason; the log line names the cause) instead of
+ * letting the autosave write under a travel that may still checkpoint. */
+unsigned server_transfer_abort_open(struct server_local* s) {
+	unsigned n = 0;
+	if(!s)
+		return 0;
+	for(size_t i = 0; i < 2; i++) {
+		struct server_transfer_txn* t = &s->transfer[i];
+		if(t->open && t->state != SERVER_TRANSFER_RESTORING) {
+			rollback(s, t, SERVER_TRANSFER_ROLLBACK_SESSION,
+				"autosave travel hold expired");
+			n++;
+		}
+	}
+	return n;
+}
+
 void server_local_world_service_stats(const struct server_local* s, uint8_t slot,
 									  struct server_world_service_stats* out) {
 	if(!out)
@@ -627,6 +669,16 @@ enum server_transfer_rc server_transfer_request(struct server_local* s,
 		*request_id = t->id; /* duplicate requests return the existing outcome */
 		return SERVER_TRANSFER_DUPLICATE;
 	}
+	/* C84 round 2 (Sol R102 P1): with the deferred save worker on
+	 * (experimental.g9_save_io_int=1, default 0) the live-world checkpoint
+	 * takes no undo journal (server_local.c server_local_ckpt_undo_begin), so
+	 * the destination step's checkpoint could make a picked-up stack's
+	 * removal durable before level.dat holds the inventory: a cut between
+	 * them loses it. In that mode either actor's travel is refused here,
+	 * before a world is admitted or anything is saved or moved, with the
+	 * existing BUSY answer ("cannot open" on the HUD). Mode 0 is unchanged. */
+	if(region_archive_deferred_io_enabled())
+		return SERVER_TRANSFER_REFUSED_BUSY;
 	if((actor == &s->player && s->a2w_host_presentation)
 	   || (actor == s->guest_actor && s->a2w_guest_presentation))
 		return SERVER_TRANSFER_REFUSED_BUSY;
@@ -728,10 +780,12 @@ static bool send_capacity(struct server_local* s, struct server_transfer_txn* t,
 	int r = clin_world_payloads_enabled() ? server_local_view_radius(s)
 		: (s->split_view_radius > 0 ? s->split_view_radius : 1);
 	uint32_t columns = (uint32_t)(2 * r + 1) * (uint32_t)(2 * r + 1);
-	uint32_t mem1 = columns * SERVER_TRANSFER_MEM1_PER_COLUMN;
-	if(clin_world_payloads_enabled()
-	   && !world_local_shared_capacity_mem1_need(columns, &mem1))
-		return false;
+	uint32_t mem1 = columns * SERVER_TRANSFER_MEM1_PER_COLUMN, shells = 0;
+	if(clin_world_payloads_enabled()) {
+		if(!world_local_shared_capacity_mem1_need(columns, &mem1))
+			return false;
+		shells = world_local_shared_capacity_shells(columns); /* ADMITREUSE */
+	}
 	struct client_rpc rpc = {.type = CRPC_CAPACITY_REQUEST};
 	rpc.payload.capacity_request.request_id = t->id;
 	rpc.payload.capacity_request.op = op;
@@ -739,6 +793,11 @@ static bool send_capacity(struct server_local* s, struct server_transfer_txn* t,
 	rpc.payload.capacity_request.mem1_bytes = mem1;
 	rpc.payload.capacity_request.mem2_bytes = columns * SERVER_TRANSFER_MEM2_PER_COLUMN;
 	rpc.payload.capacity_request.ticket = t->capacity_ticket;
+	rpc.payload.capacity_request.mem1_shells = shells;
+	if(op == CLIN_CAP_OP_RESERVE) /* C42 admit_diag: diagnostics only */
+		clin_admit_diag_note_request(t->id,
+			t->actor_slot == ACTOR_SLOT_HOST ? HW_ADMIT_ACTOR_HOST : HW_ADMIT_ACTOR_GUEST,
+			(int8_t)s->worlds[t->src_slot].dimension, (int8_t)dst->dimension);
 #ifdef CAVEWII_SERVER_LOCAL_TEST
 	if(s_test_refuse_cap_sends) {
 		s_test_refuse_cap_sends--;
@@ -1142,6 +1201,7 @@ void server_transfer_stream_enable(struct server_local* s, uint8_t slot) {
 			sc->sent = false;
 			sc->a2w_pub_stage = 0;
 			sc->a2w_sign_cursor = 0;
+			sc->a2w_spawner_cursor = 0;
 			sc->a2w_entity_after_id = 0;
 		}
 		dict_entity_it_t entities;
@@ -1297,6 +1357,20 @@ static bool a2w_send_column(struct server_local* s, struct server_world* w,
 			}
 			sc->a2w_sign_cursor = k + 1;
 		}
+		/* Separate row index: sign capacity may change while refused. */
+		for(unsigned k = sc->a2w_spawner_cursor;
+			k < (unsigned)signs.max_spawner; k++) {
+			const struct te_pos* p = &signs.spawner_pos[k];
+			if(te_store_row_owned(&signs, TE_KIND_SPAWNER, k)
+			   && WCOORD_CHUNK_OFFSET(p->x) == cx
+			   && WCOORD_CHUNK_OFFSET(p->z) == cz) {
+				struct client_rpc rpc;
+				server_spawner_visual_rpc(w, p->x, p->y, p->z, 0, &rpc);
+				if(!server_local_try_send_w(w, rpc))
+					return false;
+			}
+			sc->a2w_spawner_cursor = k + 1;
+		}
 		sc->a2w_pub_stage = 2;
 	}
 	if(sc->a2w_pub_stage == 2) {
@@ -1326,6 +1400,14 @@ static bool a2w_send_column(struct server_local* s, struct server_world* w,
 	sc->sent = true;
 	return true;
 }
+
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+/* Drives the actual resumable publisher; no duplicated publication logic. */
+bool server_transfer_test_spawner_column(struct server_local* s,
+		struct server_world* w, struct server_chunk* sc, int cx, int cz) {
+	return a2w_send_column(s, w, sc, cx, cz);
+}
+#endif
 
 /* colcap-1006: `sent` keeps ONE meaning everywhere -- the column's TERRAIN is
  * published (server_world_is_chunk_sent readers: guest admission/respawn
@@ -1409,6 +1491,7 @@ static void a2w_publication_clear(struct server_chunk* sc) {
 	sc->sent = false;
 	sc->a2w_pub_stage = 0;
 	sc->a2w_sign_cursor = 0;
+	sc->a2w_spawner_cursor = 0;
 	sc->a2w_entity_after_id = 0;
 }
 
@@ -1487,7 +1570,9 @@ static void a2w_evict(struct server_local* s, struct server_world* w,
 		w_coord_t cx = S_CHUNK_X(id), cz = S_CHUNK_Z(id);
 		/* residency-1005/2 S3: never a body's accepted footprint column */
 		if(!a2w_wanted(s, actors, n, cx, cz, r) && !a2w_pinned(s, w, cx, cz)
-		   && !server_local_rz_evict_veto(s, w, cx, cz))
+		   && !server_local_rz_evict_veto(s, w, cx, cz)
+		   /* MAPFILL S2: a held map's unsettled insertion (map_fill.c) */
+		   && !(server_world_evict_hold && server_world_evict_hold(w, cx, cz)))
 			victims[nv++] = id;
 	}
 	if(!nv)
@@ -1790,6 +1875,8 @@ static void rollback(struct server_local* s, struct server_transfer_txn* t,
 			(unsigned)t->id, why);
 		t->state = SERVER_TRANSFER_RESTORING;
 		t->restore_radius = (uint8_t)server_local_view_radius(s);
+		t->restore_stall_ticks = 0;
+		t->restore_stall_cause = SERVER_TRANSFER_STALL_NONE;
 		if(t->job) {
 			portal_teleporter_destroy(t->job);
 			t->job = NULL;
@@ -1855,11 +1942,15 @@ static void commit(struct server_local* s, struct server_transfer_txn* t,
 	if(vsp_armed())
 		vsp_srv_transfer_committed(s, actor, t->id, t->src_slot, t->dst_slot,
 								   t->outcome.transition_epoch);
+	if(actor == &s->player)
+		server_local_portal_quit_trace(s, "host_transfer_commit", 0);
 	fprintf(stderr, "[transfer] request %u COMMIT: actor %u now in slot %u (dim %d) at "
 					"%.1f %.1f %.1f epoch %u\n",
 			t->id, t->actor_slot, t->dst_slot, (int)dst->dimension, actor->x,
 			actor->y, actor->z, t->outcome.transition_epoch);
 	close_txn(s, t, SERVER_TRANSFER_COMMITTED);
+	if(actor == &s->player)
+		server_local_portal_quit_trace(s, "host_transfer_close", 0);
 	if(t->actor_slot == ACTOR_SLOT_GUEST)
 		s_guest_commits++;
 	budget_publish(s);
@@ -1939,8 +2030,31 @@ static bool source_drain_step(struct server_local* s,
 	return false;
 }
 
-static bool source_restore_step(struct server_local* s,
-								  struct server_transfer_txn* t) {
+/* ROLLBACK-RESTORE-STUCK: one RESTORING step either finished the ring
+ * (DONE), restored one SOURCE column (PROGRESS), only reclaimed destination
+ * columns (TRIMMED), or could not (STALLED: the cause is in
+ * t->restore_stall_cause, the source column in stall_cx, stall_cz).
+ * R138 P1: a partner walking in the destination sheds columns at any rate, so
+ * a trim is not restore progress: only PROGRESS resets the count. */
+enum restore_step { RESTORE_DONE, RESTORE_PROGRESS, RESTORE_TRIMMED,
+					RESTORE_STALLED };
+/* The restore path's one UNLOAD publication (inbox only; false = full). */
+SERVER_TRANSFER_COLD static bool restore_send_unload(struct server_world* w,
+													 w_coord_t cx, w_coord_t cz) {
+	return server_local_try_send_w(w, (struct client_rpc) {
+		.type = CRPC_UNLOAD_CHUNK,
+		.payload.unload_chunk.x = cx,
+		.payload.unload_chunk.z = cz,
+	});
+}
+static enum restore_step restore_stall(struct server_transfer_txn* t,
+									   uint8_t cause) {
+	t->restore_stall_cause = cause;
+	return RESTORE_STALLED;
+}
+SERVER_TRANSFER_COLD static enum restore_step source_restore_step(
+	struct server_local* s, struct server_transfer_txn* t, w_coord_t* stall_cx,
+	w_coord_t* stall_cz) {
 	struct server_world* dst = &s->worlds[t->dst_slot];
 	struct server_world* src = &s->worlds[t->src_slot];
 	struct server_player* actor = txn_actor(s, t);
@@ -1966,26 +2080,21 @@ static bool source_restore_step(struct server_local* s,
 			continue;
 		}
 		struct server_chunk* sc = dict_server_chunks_get(dst->chunks, id);
-		if(a2w_client_claimed(sc)
-		   && !server_local_try_send_w(dst, (struct client_rpc) {
-				.type = CRPC_UNLOAD_CHUNK,
-				.payload.unload_chunk.x = cx,
-				.payload.unload_chunk.z = cz,
-			}))
-			return false;
+		if(a2w_client_claimed(sc) && !restore_send_unload(dst, cx, cz))
+			return restore_stall(t, SERVER_TRANSFER_STALL_DST_UNLOAD);
 		a2w_publication_clear(sc);
-		if(!server_world_save_chunk(dst, true, cx, cz))
-			return false;
+		if(RESTORE_FAIL(DST_SAVE) || !server_world_save_chunk(dst, true, cx, cz))
+			return restore_stall(t, SERVER_TRANSFER_STALL_DST_SAVE);
 		trimmed++;
 		/* Erase invalidates the iterator; restart from the dictionary head. */
 		dict_server_chunks_it(it, dst->chunks);
 	}
 	if(trimmed) {
 		budget_publish(s);
-		return false;
+		return RESTORE_TRIMMED;
 	}
 	if(!server_local_world_live(src))
-		return true; /* retired source has no dictionary or client route */
+		return RESTORE_DONE; /* retired source has no dictionary or client route */
 	if(!actor) {
 		/* A departed owner has no collision ring to restore, but a CHUNK
 		 * already accepted before LEFT still has one publisher: its staged
@@ -2020,19 +2129,15 @@ static bool source_restore_step(struct server_local* s,
 			   && a2w_cheb(cx, cz, partner_cx, partner_cz)
 				  <= server_local_view_radius(s)) {
 				if(!a2w_send_column(s, src, sc, cx, cz))
-					return false;
+					return restore_stall(t, SERVER_TRANSFER_STALL_DEPARTED);
 			} else {
-				if(routed && !server_local_try_send_w(src, (struct client_rpc) {
-						.type = CRPC_UNLOAD_CHUNK,
-						.payload.unload_chunk.x = cx,
-						.payload.unload_chunk.z = cz,
-					}))
-					return false;
+				if(routed && !restore_send_unload(src, cx, cz))
+					return restore_stall(t, SERVER_TRANSFER_STALL_DEPARTED);
 				a2w_publication_clear(sc);
 			}
-			return false; /* one accepted completion/cancellation per step */
+			return RESTORE_PROGRESS; /* one accepted completion/cancellation per step */
 		}
-		return true;
+		return RESTORE_DONE;
 	}
 	int r = t->restore_radius;
 	for(int dz = -r; dz <= r; dz++)
@@ -2040,15 +2145,102 @@ static bool source_restore_step(struct server_local* s,
 			w_coord_t cx = t->source_cx + dx, cz = t->source_cz + dz;
 			if(server_world_is_chunk_sent(src, cx, cz))
 				continue;
+			const uint8_t core = dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1
+				? SERVER_TRANSFER_STALL_CORE : 0;
+			*stall_cx = cx;
+			*stall_cz = cz;
 			struct server_chunk* sc = NULL;
-			if(!server_world_ensure_populated(src, s, cx, cz, &sc) || !sc)
-				return false;
+			if(RESTORE_FAIL(SOURCE_LOAD)
+			   || !server_world_ensure_populated(src, s, cx, cz, &sc) || !sc)
+				return restore_stall(t, SERVER_TRANSFER_STALL_SRC_LOAD | core);
 			if(!a2w_send_column(s, src, sc, cx, cz))
-				return false;
+				return restore_stall(t, SERVER_TRANSFER_STALL_SRC_SEND | core);
 			budget_publish(s);
-			return false; /* one restored client column per tick */
+			return RESTORE_PROGRESS; /* one restored client column per tick */
+		}
+	return RESTORE_DONE;
+}
+
+SERVER_TRANSFER_COLD static const char* restore_stall_name(uint8_t cause) {
+	switch(cause & (uint8_t)~SERVER_TRANSFER_STALL_CORE) {
+		case SERVER_TRANSFER_STALL_DST_UNLOAD: return "destination unload refused";
+		case SERVER_TRANSFER_STALL_DST_SAVE: return "destination save failed";
+		case SERVER_TRANSFER_STALL_SRC_LOAD: return "source load failed";
+		case SERVER_TRANSFER_STALL_SRC_SEND: return "source send refused";
+		case SERVER_TRANSFER_STALL_DEPARTED: return "departed owner send refused";
+		default: return "unknown";
+	}
+}
+
+/* R138 P2: before Tier A shrinks the ring, every column outside the core
+ * whose CHUNK the client already accepted with an unfinished sign/entity
+ * cursor is released (UNLOAD + publication cleared): the ordinary near pass
+ * never continues a partial cursor (server_transfer_source_stream_allowed),
+ * so it may only start such a column again from its CHUNK. false = the inbox
+ * refused an UNLOAD; Tier A waits for the next stalled step. */
+SERVER_TRANSFER_COLD static bool restore_release_outer_partials(struct server_local* s,
+										   struct server_transfer_txn* t) {
+	struct server_world* src = &s->worlds[t->src_slot];
+	const int r = t->restore_radius;
+	for(int dz = -r; dz <= r; dz++)
+		for(int dx = -r; dx <= r; dx++) {
+			if(dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1)
+				continue;
+			w_coord_t cx = t->source_cx + dx, cz = t->source_cz + dz;
+			struct server_chunk* sc = dict_server_chunks_get(src->chunks,
+															 S_CHUNK_ID(cx, cz));
+			if(!sc || sc->sent || sc->a2w_pub_stage == 0)
+				continue;
+			if(!restore_send_unload(src, cx, cz))
+				return false;
+			a2w_publication_clear(sc);
 		}
 	return true;
+}
+
+/* The uint16 stall count saturates far above the Tier B bound. */
+typedef char restore_stall_count_fits[(SERVER_TRANSFER_RESTORE_DEGRADE_TICKS
+	+ SERVER_TRANSFER_RESTORE_TERMINAL_TICKS < UINT16_MAX) ? 1 : -1];
+
+/* ROLLBACK-RESTORE-STUCK: the bounded answer to a RESTORING step that did not
+ * restore a source column (a stall, or destination trims only). Source
+ * progress resets the count (server_transfer_step). */
+SERVER_TRANSFER_COLD static void restore_stalled(struct server_local* s, struct server_transfer_txn* t,
+							w_coord_t cx, w_coord_t cz, bool source_stall) {
+	if(t->restore_stall_ticks < UINT16_MAX)
+		t->restore_stall_ticks++;
+	const unsigned n = t->restore_stall_ticks;
+	const uint8_t cause = t->restore_stall_cause;
+	/* Tier A: only an OUTER source column is missing. The actor's 3x3 core is
+	 * never drained (source_drain_step), so its collision is intact; the
+	 * rollback finishes at radius 1 and the ordinary near pass retries the
+	 * rest (in-play policy: retry + the loader's damaged-chunk notice). */
+	if(source_stall && n >= SERVER_TRANSFER_RESTORE_DEGRADE_TICKS
+	   && t->restore_radius > 1
+	   && (cause == SERVER_TRANSFER_STALL_SRC_LOAD
+		   || cause == SERVER_TRANSFER_STALL_SRC_SEND)) {
+		/* R139 P1: a refused UNLOAD only defers Tier A; Tier B below still
+		 * applies (an inbox that never drains must not hold RESTORING). */
+		if(restore_release_outer_partials(s, t)) {
+			fprintf(stderr, "[transfer] request %u restore degraded: (%d,%d) %s\n",
+					(unsigned)t->id, (int)cx, (int)cz, restore_stall_name(cause));
+			t->restore_radius = 1;
+			return;
+		}
+	}
+	if(n < SERVER_TRANSFER_RESTORE_DEGRADE_TICKS
+		   + SERVER_TRANSFER_RESTORE_TERMINAL_TICKS)
+		return;
+	/* Tier B. A read-side stall lets an armed autosave sweep finish first, so
+	 * the terminal never leaves the interval's level.dat ahead of its chunks.
+	 * A write-side stall (the card refuses a save) stops at once. */
+	if(cause != SERVER_TRANSFER_STALL_DST_SAVE
+	   && server_local_autosave_sweep_armed(s))
+		return;
+	fprintf(stderr, "[transfer] request %u restore stuck %u ticks: %s%s; "
+			"session stopped\n", (unsigned)t->id, n, restore_stall_name(cause),
+			(cause & SERVER_TRANSFER_STALL_CORE) ? " (core)" : "");
+	server_local_transfer_terminal(s, SERVER_TRANSFER_RESTORE_TERMINAL_REASON);
 }
 
 bool server_transfer_step(struct server_local* s) {
@@ -2111,8 +2303,21 @@ bool server_transfer_step(struct server_local* s) {
 	struct server_world* dst = &s->worlds[t->dst_slot];
 	if(t->state == SERVER_TRANSFER_RESTORING) {
 		server_diag_set(SERVER_DIAG_TRANSFER_RESTORE);
-		if(source_restore_step(s, t))
-			finish_rollback(s, t, "source ring restored");
+		w_coord_t stall_cx = 0, stall_cz = 0;
+		switch(source_restore_step(s, t, &stall_cx, &stall_cz)) {
+			case RESTORE_DONE:
+				finish_rollback(s, t, "source ring restored");
+				break;
+			case RESTORE_PROGRESS:
+				t->restore_stall_ticks = 0;
+				break;
+			case RESTORE_TRIMMED:
+				restore_stalled(s, t, stall_cx, stall_cz, false);
+				break;
+			case RESTORE_STALLED:
+				restore_stalled(s, t, stall_cx, stall_cz, true);
+				break;
+		}
 		return !server_transfer_active(s);
 	}
 	if(!actor) {
@@ -2219,12 +2424,46 @@ bool server_transfer_step(struct server_local* s) {
 	/* Chunks first: the destination (a built portal) is durable before any
 	 * record can point at it -- the legacy portal path's contract. */
 	server_local_portal_diag_publish(s);
-	if(!server_transfer_flush_owned_batch(s, dst)
-	   || !server_world_checkpoint_chunks(dst) || !server_world_sync_regions(dst)) {
+	/* Beta Minecraft.changeWorld:1259-1263 presents before saving. The
+	 * checkpoint subtitle is the maintainer's 2026-11-06 UI ruling. */
+	hw_update_reason(1); /* portal destination checkpoint */
+	uint32_t notice = portal_notice_begin(dst->dimension == WORLD_DIM_NETHER);
+	/* C84 GUEST-TRAVEL-DST-LOSS (save safety, no world rule): when a player
+	 * already stands in the destination (the split-screen partner), its
+	 * chunks may hold the other half of that player's unsaved inventory
+	 * change -- a stack picked up there is gone from the chunk and only in
+	 * the live inventory. Writing those chunks without level.dat lost the
+	 * stack on a power cut before the travel commit (ground 0, inventory 0).
+	 * That case now runs the journaled all-or-nothing live-world checkpoint
+	 * (every held world's chunks inside the undo journal, level.dat LAST;
+	 * server_local_checkpoint_live_world, as CKPT-ORDER and C80), with every
+	 * record at its live pose: the traveller is still in the source world.
+	 * A destination nobody stands in keeps the chunk-only write: no
+	 * inventory can have changed against its chunks. */
+	bool dst_saved = server_transfer_flush_owned_batch(s, dst);
+	if(dst_saved && slot_has_member(s, t->dst_slot))
+		dst_saved = server_local_checkpoint_guest_travel(s);
+	else if(dst_saved)
+#if CW_TEST_PROFILES
+#line 2443
+		dst_saved = server_local_checkpoint_travel_destination(dst);
+#else
+#line 2443
+		dst_saved = server_world_checkpoint_chunks(dst)
+			&& server_world_sync_regions(dst);
+#endif
+#if CW_TEST_PROFILES
+#line 2441
+#else
+#line 2444
+#endif
+	if(!dst_saved) {
 		rollback(s, t, SERVER_TRANSFER_ROLLBACK_CHECKPOINT,
 			"destination chunk checkpoint failed");
+		portal_notice_end(notice);
 		return !server_transfer_active(s);
 	}
+	portal_notice_end(notice);
 	/* Astra a2t-0927: reserve the client/GPU capacity for the landing BEFORE
 	 * membership; publish membership only once the client's landing is
 	 * ready. Both are bounded round trips (lane B's client_admission.h). */
@@ -2312,8 +2551,8 @@ static bool step_commit(struct server_local* s, struct server_transfer_txn* t,
 	/* The record. Host: level.dat's Player record names the
 	 * destination (Beta EntityPlayer.writeEntityToNBT:329 Dimension). Guest:
 	 * its own record (.Data.CaveWiiGuest) at the staged destination, through
-	 * lane C's server_local_guest_commit_record, then level.dat (level-last;
-	 * no journal, so no durable-marker guarantee -- Astra a2t-0927). */
+	 * lane C's server_local_guest_commit_record: C80, the journaled live-world
+	 * checkpoint (all held worlds' chunks, then level.dat last). */
 	bool marker;
 	if(take_fault(SERVER_TRANSFER_FAULT_COMMIT_MARKER))
 		marker = false;
@@ -2475,8 +2714,13 @@ void server_transfer_on_landing_ready(struct server_local* s, uint32_t token,
 /* ===== death / respawn from a non-routed world (host) ==================== */
 bool server_transfer_respawn_host(struct server_local* s) {
 	struct server_world* aw = server_local_world_of(s, &s->player);
-	struct server_world* ow = &s->worlds[0];
-	if(!aw || aw == ow || !server_local_world_live(ow))
+	/* SDF r2: the destination is the world that HOLDS the Overworld, not
+	 * slot 0 by position: after a split-screen Nether death the routed slot
+	 * stays the Nether and the Overworld is a secondary slot -- possibly the
+	 * very world this body died in (a same-world respawn, no world change). */
+	struct server_world* ow
+		= server_local_world_for_dimension(s, WORLD_DIM_OVERWORLD);
+	if(!aw || aw == &s->worlds[0] || !ow || !server_local_world_live(ow))
 		return false;
 	if(server_transfer_active(s))
 		return false;
@@ -2500,7 +2744,8 @@ bool server_transfer_respawn_host(struct server_local* s) {
 		const int i = server_local_death_drop_order[k];
 		struct item_data item;
 		inventory_get_slot(&s->player.inventory, i, &item);
-		if(item.id == 0)
+		/* N1STONE: a Count-0 placeholder holds no items; it stays. */
+		if(item.id == 0 || item_data_placeholder(&item))
 			continue;
 		struct entity* drop = server_local_spawn_death_item_w(aw,
 			&s->player, s->player.x, s->player.y, s->player.z, &item);
@@ -2531,7 +2776,7 @@ bool server_transfer_respawn_host(struct server_local* s) {
 	server_local_respawn_fresh_body(s, &plan);
 	/* COMMIT of the respawn transaction: membership switches to the Overworld
 	 * in the same step; no world is torn down, both stay live. */
-	s->player.world_slot = 0;
+	s->player.world_slot = ow->world_index;
 	s->player.dimension = WORLD_DIM_OVERWORLD;
 	s->player.added_to_chunk = false;
 	server_local_refresh_player_membership(s);

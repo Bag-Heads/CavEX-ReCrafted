@@ -141,6 +141,16 @@ size_t render_block_full_tex(struct displaylist* d, struct block_info* this,
 							 enum side side, uint8_t* vertex_light,
 							 uint8_t tex, bool count_only);
 
+// C41 FALLTEX: face `side` of the cuboid min..max (x, y, z in 1/16 block,
+// 0..16) at the origin, texels oriented and cropped like Beta's face
+// renderers (the bottom's v runs along +z, unlike the world cube's; the other
+// five full-bound faces equal render_block_full_tex's quad). Returns
+// the quad count (1, or 0 for an invalid side).
+size_t render_block_bounded_tex(struct displaylist* d, enum side side,
+								const uint8_t min[3], const uint8_t max[3],
+								uint8_t tex, uint8_t luminance,
+								uint8_t* vertex_light, bool count_only);
+
 size_t render_block_furnace(struct displaylist* d, struct block_info* this,
 						 enum side side, struct block_info* it,
 						 uint8_t* vertex_light, bool count_only);

@@ -1,3 +1,7 @@
+#ifndef CW_TEST_PROFILES
+#include "../game/test_profiles.h"
+#endif
+#line 1
 /* Copyright (c) 2026 CaveWii_v2 contributors. GPL-3.0-or-later. */
 #define SERVICE_OBSERVER_IMPLEMENTATION
 #include "service_observer.h"
@@ -399,7 +403,20 @@ void service_observer_phase(unsigned phase, uint64_t at) {
 		return;
 	}
 	if(phase >= SO_PHASES) { add(&s.lost[1], 1); return; }
+#if CW_TEST_PROFILES
+#line 402
+	/* Append TRAVEL without renumbering the existing wait/cap wire metrics. */
+	if(s.active_tick) measure(s.phase == 23 ? SO_TRAVEL_US : SO_PHASE_BASE + s.phase,
+		span(s.phase_at, at), at, 0, 0, 0, s.phase);
+#else
+#line 402
 	if(s.active_tick) measure(SO_PHASE_BASE + s.phase, span(s.phase_at, at), at, 0, 0, 0, s.phase);
+#endif
+#if CW_TEST_PROFILES
+#line 402
+#else
+#line 402
+#endif
 	s.phase = phase; s.phase_at = at;
 }
 void service_observer_wait(unsigned kind, uint64_t begin, uint64_t end) {

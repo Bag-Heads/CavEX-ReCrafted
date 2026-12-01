@@ -1,11 +1,10 @@
-/* Frozen pre-owned renderer. Only name and clock parameter differ. */
-static void clouds_reference(mat4 view_matrix, float brightness, ptime_t now) {
+/* Frozen pre-owned geometry/state. T20 replaces only its time input with
+ * Beta RenderGlobal's independent session counter/partial formula. */
+static unsigned cloud_reference_ticks;
+static void clouds_reference(mat4 view_matrix, float brightness, float partial) {
 	assert(view_matrix);
 
-	float cloud_pos = (gstate.world_time
-					   + time_diff_s(gstate.world_time_start, now)
-						   * 1000.0F / DAY_TICK_MS)
-		* 12.0F / 400.0F;
+	float cloud_pos = ((float)(int32_t)cloud_reference_ticks + partial) * 0.03F;
 
 	vec3 shift = {roundf(gstate.players[0].camera.x / 12.0F) * 12.0F
 					  - (cloud_pos - roundf(cloud_pos / 12.0F) * 12.0F),

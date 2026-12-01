@@ -70,6 +70,7 @@ static void presentation(struct entity* boat, unsigned slot) {
 	struct input_player_frame frame = {.connected = true};
 	frame.down[IB_FORWARD] = frame.down[IB_RIGHT] = true;
 	counters_reset();
+	float pre[3] = {body->pos[0], body->pos[1], body->pos[2]};
 	check(!entity_local_player_walk_owned(body, owner, &frame),
 		"admission/presentation: real owned client tick survives");
 	float x = (float)((double)mirror->pos[0]
@@ -77,8 +78,10 @@ static void presentation(struct entity* boat, unsigned slot) {
 	float y = mirror->pos[1] + BOAT_MOUNTED_Y_OFFSET + body->y_offset + PLAYER_EYE_HEIGHT;
 	float z = (float)((double)mirror->pos[2]
 		+ sin((double)mirror->orient[0]) * BOAT_RIDER_MOUNT_HORIZONTAL_OFFSET);
-	check(near3(body->pos, x, y, z) && near3(body->pos_old, x, y, z),
-		"admission/presentation: body and history occupy the boat seat");
+	/* Beta order: prevPos = pos BEFORE the seat write [740c583
+	 * World.updateEntity:1288-1296], so history is the pre-tick body. */
+	check(near3(body->pos, x, y, z) && near3(body->pos_old, pre[0], pre[1], pre[2]),
+		"admission/presentation: body occupies the boat seat, history is the pre-tick body");
 	check(body->data.local_player.walk_dist == walked && !sound_msgs
 		&& body->vel[0] == .125F && body->vel[1] == -.375F && body->vel[2] == -.25F,
 		"admission/presentation: mounted tick suppresses walking, gravity and footsteps");

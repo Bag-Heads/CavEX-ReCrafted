@@ -21,11 +21,15 @@
 #define SCREEN_H
 
 #include <stdbool.h>
+#include "menu_header.h" /* UI-HANDSON 3: struct menu_rect, enum menu_pane */
 #include <stddef.h>
 #include <stdint.h>
 
 #include "../../cglm/cglm.h"
+#include "../../platform/power_quit.h"
 
+struct client_session;
+struct screen_confirm_spec;
 struct screen {
 	void (*reset)(struct screen* s, int width, int height);
 	void (*update)(struct screen* s, float dt);
@@ -34,6 +38,29 @@ struct screen {
 	bool render_world;
 	/* Installed by screen_set; shared notice overlay follows native content. */
 	void (*render2D_content)(struct screen* s, int width, int height);
+	/* UI card 10 r2. `menu_hud`: set ONLY on screen_ingame -- the owner's
+	 * hearts and hotbar at their gameplay places (hud_menu_draw_owned). The
+	 * shared screen code (screen.c) reaches the HUD through this pointer, so
+	 * a narrow test target that links screen.c with its own zeroed
+	 * screen_ingame carries no link dependency on screen_ingame.c and simply
+	 * draws no HUD. `world_hud`: this screen is an in-game dialog over the
+	 * paused world; screen.c dims the world and draws the owner's HUD before
+	 * its content (the screen then paints no backdrop of its own). */
+	void (*menu_hud)(const struct client_session* owner, int width, int height);
+	bool world_hud;
+	/* `setup_typed`: set ONLY on screen_confirm -- card 01's typed opener
+	 * (screen_confirm_setup_subject). An in-game opener that is also compiled
+	 * into narrow targets without screen_confirm.c (screen_pause.c) calls it
+	 * through this pointer, the same no-hard-link pattern as menu_hud. */
+	void (*setup_typed)(const struct screen_confirm_spec* spec);
+	/* LEAVE-CONFIRM: set ONLY on screen_confirm -- screen_confirm_focus_is_safe,
+	 * reached the same no-hard-link way (screen_pause.c reports it to the
+	 * online robots). NULL: not observable. */
+	bool (*focus_is_safe)(void);
+	/* Round 3: counts screen_confirm's openings (its reset), so the opener of
+	 * one box can tell a later box is not its own. Only screen_confirm's
+	 * moves. */
+	unsigned open_serial;
 };
 
 /* True consumes this frame's screen update, including successful Resume. */
@@ -46,6 +73,9 @@ void screen_pause_recovery_quit(void);
  * unless an exit is pending. */
 bool screen_pause_exit_pending(void);
 void screen_pause_exit_settled(bool unloaded);
+enum power_quit_outcome screen_pause_quit_outcome(void);
+void screen_pause_quit_report(enum power_quit_outcome outcome);
+void screen_pause_power_quit(void);
 /* IMP-QUIT-UNSAVABLE: the pending Save and quit was refused ONLY because
  * `count` chunk(s) could not be saved (first: chunk_x, chunk_z). Settles the
  * exit as failed, then opens screen_confirm "Couldn't save part of the
@@ -68,6 +98,17 @@ void screen_pause_exit_unsavable(int32_t chunk_x, int32_t chunk_z,
  *     crafting / the craft output, when the pointer owns focus, or when this
  *     screen is not the one up. */
 bool screen_pause_focus_is_leave(void);
+/* LEAVE-CONFIRM (maintainer ruling 2026-11-23): leaving a REMOTE session asks
+ * first ("Leave game?", bA-astra-confirm-leave.png). READ-ONLY OBSERVATION for
+ * the online robots: is that box up, and is its focus on the confirming
+ * answer? Only the box THIS screen opened counts (another opener's
+ * screen_confirm answers NONE). */
+enum screen_pause_leave_confirm {
+	SCREEN_PAUSE_LEAVE_CONFIRM_NONE = 0,
+	SCREEN_PAUSE_LEAVE_CONFIRM_SAFE,  /* up, focus on "Back" */
+	SCREEN_PAUSE_LEAVE_CONFIRM_LEAVE, /* up, focus on "Leave game" */
+};
+enum screen_pause_leave_confirm screen_pause_leave_confirm(void);
 /* menus_dwell walker (menus-dwell-walker-1026): the pause row the selection
  * is on, as WHAT IT DOES rather than where it is (the row order changed when
  * Achievements returned, 91bd8295c, and Texture packs exists only in the full
@@ -80,6 +121,8 @@ enum screen_pause_focus {
 	SCREEN_PAUSE_FOCUS_OPTIONS,
 	SCREEN_PAUSE_FOCUS_TEXPACKS,
 	SCREEN_PAUSE_FOCUS_EXIT, /* host "Save and quit" / guest "Leave game" */
+	/* STATS-SCREEN: last, so the older values (and their mirrors) keep theirs */
+	SCREEN_PAUSE_FOCUS_STATISTICS,
 };
 int screen_pause_focused_action(void);
 int screen_inventory_focus_player_slot(void);
@@ -183,7 +226,37 @@ extern struct screen screen_sign;
 extern struct screen screen_chat;
 extern struct screen screen_pause;
 extern struct screen screen_achievements;
+extern struct screen screen_statistics;
 extern struct screen screen_options;
+/* SKINS (0.1.2): the client-side skin picker; returns to the given screen.
+ * The full-screen page keeps the Player 1 / Player 2 switch (maintainer
+ * 2026-11-19); in split each player picks their own skin in their own pane
+ * (UI card 07): screen_skins_owner_* below, routed by local_pause. */
+extern struct screen screen_skins;
+void screen_skins_set_return(struct screen* s);
+struct input_player_frame;
+/* False while a remote (online) session runs: the picker reads skins/ files,
+ * and an online client reads no new file (card 07 online gate). */
+bool screen_skins_available(void);
+enum skins_owner_result { SKINS_OWNER_STAY, SKINS_OWNER_DONE };
+/* One picker per owner (0/1), its own list, focus, preview and face sheet.
+ * Open lists the folder (header checks only); faces and the preview decode
+ * later, at most one file per frame across both pickers. Close frees every
+ * resource and is safe to call on a closed picker (forced close). */
+bool screen_skins_owner_open(unsigned owner);
+void screen_skins_owner_close(unsigned owner);
+bool screen_skins_owner_active(unsigned owner);
+/* World teardown (r2): the owner's pane picker is freed at once; the solo
+ * page's picker (owner 0) too once that page is no longer on screen. */
+void screen_skins_owner_teardown(unsigned owner);
+/* x, y, width, height: the owner's pane in screen pixels (pointer mapping);
+ * the page is laid out pane-local, exactly as it is drawn. Owner input only. */
+enum skins_owner_result
+screen_skins_owner_update(unsigned owner, const struct input_player_frame* f,
+						  int x, int y, int width, int height);
+void screen_skins_owner_render(unsigned owner,
+							   const struct input_player_frame* f, int x,
+							   int y, int width, int height);
 extern struct screen screen_video_settings;
 extern struct screen screen_controller_settings;
 extern struct screen screen_creative_picker;
@@ -212,7 +285,14 @@ extern struct screen* screen_multiplayer_connect;
  * PLATFORM_PC half): route a mid-play kick/drop to this screen's ERROR
  * state showing `reason`, instead of a silent fall to the title. Callers
  * live inside PC-only MP seams (main.c teardown). */
-void screen_multiplayer_connect_show_disconnected(const char* reason);
+/* UI05-ERRWORDS r2: `kind` is the session's server_remote_status::mp_end
+ * (1 = the server's Packet255 kick text; any other code = this client's own
+ * transport text, shown as a plain mapped line) or MPC_DISCONNECT_LOCAL (a
+ * plain line this client wrote for the player). The screen picks the words
+ * by kind; the raw text stays in the log. */
+#define MPC_DISCONNECT_LOCAL 0x100u
+void screen_multiplayer_connect_show_disconnected(const char* reason,
+												  uint32_t kind);
 
 // NEW multiplayer setup screen (carve-out #2, maintainer-requested
 // 2026-08-31): Beta 1.7.3's GuiMultiplayer is just one address field with
@@ -301,6 +381,44 @@ void screen_confirm_setup(const char* msg1, const char* msg2,
 						  enum screen_confirm_answer safe_answer,
 						  void (*cb)(bool yes));
 
+/* UI card 01 (bA-astra-confirm-*.png): the TYPED opener. Every field is its
+ * own string -- the subject is the raw world/server name, never parsed out of
+ * a display line -- and the dialog draws the approved light card: title strip,
+ * subject (fitted with "..."), one plain consequence line, then the
+ * confirming answer left and the safe answer right, opening on the safe one.
+ * Same answer/callback/safety rules as screen_confirm_setup, which stays and
+ * keeps the Beta two-line layout for its remaining callers. Strings copied. */
+struct screen_confirm_spec {
+	const char* title;		 /* "Delete world?" */
+	const char* subject;	 /* "Lake House" */
+	const char* consequence; /* "You can't get this world back." */
+	const char* yes_label;	 /* the confirming answer, "Delete world" */
+	const char* no_label;	 /* "Back" */
+	enum screen_confirm_answer safe_answer;
+	void (*cb)(bool yes);
+	/* Maintainer ruling 2026-11-19: true when the non-safe answer DESTROYS
+	 * something (delete world). While the pointer is on screen such an answer
+	 * fires only with the sprite resting on it -- settled there for a full
+	 * frame, Select released and pressed fresh; with the pointer off screen
+	 * the D-pad + A still confirms. False = the ordinary Select rule. */
+	bool destructive;
+	/* UI card 10 r2: true when the dialog is opened from the game over a
+	 * paused world (quit-unsavable). The world and the owner's hearts and
+	 * hotbar stay visible behind the card (screen_confirm.render_world and
+	 * .world_hud are set for this opener only). False -- every front-end
+	 * opener -- keeps card 01's screen exactly: backdrop, no world. */
+	bool in_game;
+	/* UI card 12 r2 (Sol R-UI12a P1-2): true = the shared settled-pointer
+	 * rule (gutil_settled_activate, menu_focus.h; card 10) answers this
+	 * dialog: with the pointer on screen only the answer the pointer has
+	 * rested on for a full frame, on a fresh A; A over blank space, the card
+	 * or the hint row does nothing, not even the safe answer; the loss frame
+	 * ends on the safe answer. Pointer off screen: D-pad + A. False keeps
+	 * card 01's rule. (Card 10's in_game dialog uses the same block.) */
+	bool settled_pointer;
+};
+void screen_confirm_setup_subject(const struct screen_confirm_spec* spec);
+
 /* ui-build-1026/T09: "Back up this world?" before a Minecraft Beta world is
  * loaded and converted (screen_convert_backup.c). setup() copies the world
  * path and display name and stores `proceed`, the opener's unchanged world
@@ -365,6 +483,117 @@ void screen_texturepacks_set_ingame(bool on);
 // opener declares its parent so Done returns without losing pause ownership.
 void screen_options_set_return(struct screen* s);
 bool screen_options_from_pause(void);
+
+/* ---- UI card 06: Options and Controls for each player ---------------------
+ * A player's own options inside that player's pane (the split Game menu opens
+ * them; screen_controller_settings.c). `owner` is the local player slot.
+ *   My options   - that player's look speed, invert, button hints, Controls
+ *   Game options - the shared settings: shown to both, changed by Player 1
+ *   Controls     - names the pad and the player
+ * A change is written to that owner's keys only and saved like Beta saves its
+ * options (round 2): a switch is saved when it changes and is in force only
+ * once the file has it [GameSettings.setOptionValue -> saveOptions]; a volume
+ * slider is live at once and saved when the page is left [GuiOptions Done].
+ * A failed write puts the old value back (live == file) and the page says so.
+ * Pointer rule: with the pointer on screen A changes only the cell the
+ * pointer has rested on; with it off screen the D-pad and A do. */
+struct input_player_frame;
+enum owner_options_page {
+	OWNER_OPTIONS_MINE,
+	OWNER_OPTIONS_GAME,
+	OWNER_OPTIONS_CONTROLS
+};
+enum owner_options_result {
+	OWNER_OPTIONS_STAY,
+	OWNER_OPTIONS_DONE, /* the player left the options */
+	OWNER_OPTIONS_SPLIT, /* Player 1 chose the Split-screen row */
+	OWNER_OPTIONS_SKINS, /* UI card 07: the Skins row (owner's own picker) */
+	OWNER_OPTIONS_PACKS  /* UI-HANDSON 3: Player 1 chose "Texture packs..." */
+};
+/* UI-HANDSON 3 (maintainer ruling 2026-11-23, idea 1): the texture pack list
+ * in Player 1's pane, opened from Game options; Player 2 keeps playing. A on
+ * a pack that is not in use switches the whole game: both panes show the
+ * "Loading textures..." box (screen_packs_pane_switching) for the two frames
+ * before the reload and while it runs. Defined in screen_texturepacks.c. */
+#define SCREEN_PACKS_PANE_API 1
+#define SCREEN_PACKS_PANE_ROWS 3
+#define SCREEN_PACKS_PANE_LINE "Loading textures..."
+#define SCREEN_PACKS_PANE_NOTE "Both players wait a few seconds."
+struct packs_pane_layout {
+	struct menu_rect box, strip, rows[SCREEN_PACKS_PANE_ROWS], safe;
+};
+enum packs_pane_result { PACKS_PANE_STAY, PACKS_PANE_BACK };
+void screen_packs_pane_layout(struct packs_pane_layout* l, enum menu_pane pane,
+							  int x, int y, int width, int height);
+bool screen_packs_pane_open(void);
+void screen_packs_pane_close(void);
+bool screen_packs_pane_active(void);
+/* x, y, width, height: Player 1's pane in screen pixels (pointer mapping);
+ * the list is laid out pane-local, exactly as it is drawn. */
+enum packs_pane_result
+screen_packs_pane_update(const struct input_player_frame* f, int x, int y,
+						 int width, int height);
+void screen_packs_pane_render(const struct input_player_frame* f, int x, int y,
+							  int width, int height);
+/* The box over both panes: true while it must be drawn; main draws it in
+ * EVERY pane (viewport 0 top, 1 bottom; pane-local, the pane's scissor keeps
+ * its half of the box, which stands in screen rows 160..309). */
+bool screen_packs_pane_switching(void);
+void screen_packs_pane_switch_render(unsigned viewport, int width, int height);
+struct menu_rect screen_packs_pane_switch_box(unsigned viewport, int width);
+/* Back from the list: focus on Game options' "Texture packs..." cell. */
+void screen_owner_options_resume_packs(unsigned owner);
+/* UI card 07: back from the owner's skin picker, focus on the Skins row. */
+void screen_owner_options_resume_skins(unsigned owner);
+void screen_owner_options_open(unsigned owner);
+void screen_owner_options_close(unsigned owner);
+enum owner_options_page screen_owner_options_page(unsigned owner);
+/* x, y, width, height: the owner's pane in screen pixels (pointer mapping).
+ * The page is laid out pane-local, exactly as it is drawn. */
+enum owner_options_result
+screen_owner_options_update(unsigned owner, const struct input_player_frame* f,
+							int x, int y, int width, int height);
+void screen_owner_options_render(unsigned owner,
+								 const struct input_player_frame* f, int x,
+								 int y, int width, int height);
+/* The shared settings behind "Game options". Only owner 0 (Player 1) may
+ * change one: any other owner is refused and nothing moves. The split switch
+ * and the texture packs are shown here; the switch keeps its own confirmed
+ * flow, and "Texture packs..." opens Player 1's pane list (UI-HANDSON 3,
+ * ruling 2026-11-23; it was never enabled in a pane before). */
+enum options_shared {
+	OPTIONS_SHARED_MUSIC,
+	OPTIONS_SHARED_SOUND,
+	OPTIONS_SHARED_DIFFICULTY,
+	OPTIONS_SHARED_BOBBING,
+	OPTIONS_SHARED_SPLIT,
+	OPTIONS_SHARED_PACKS
+};
+enum options_shared_result {
+	OPTIONS_SHARED_REFUSED = 0, /* not this owner's, or not changeable */
+	OPTIONS_SHARED_CHANGED,     /* in force and in the file */
+	OPTIONS_SHARED_SAVE_FAILED  /* the write failed: nothing changed */
+};
+void screen_options_shared_refresh(void);
+bool screen_options_shared_enabled(enum options_shared which);
+void screen_options_shared_label(enum options_shared which, char* out,
+								 size_t out_size);
+/* Difficulty / View bobbing: one step, saved at once. */
+enum options_shared_result
+screen_options_shared_change(unsigned owner, enum options_shared which);
+/* Music / Sound: 0..100, kept on the 5% steps, clamped, never wrapped. Live
+ * at once and in the in-memory config; the file follows at
+ * screen_options_shared_commit. True when the value moved. */
+int screen_options_shared_percent(enum options_shared which);
+bool screen_options_shared_volume(unsigned owner, enum options_shared which,
+								  int percent);
+/* Save the volumes a pane changed (the page is being left). False: the write
+ * failed and both volumes are back at the file's values, live and in memory.
+ * Nothing to save = true, no write. */
+bool screen_options_shared_commit(void);
+/* A whole-object config_save just succeeded elsewhere: the volumes in memory
+ * are the file's now. */
+void screen_options_shared_saved(void);
 
 /* ---- Live "Local split-screen" row (Astra option A, S-A2) ----------------
  * The row applies the experimental split switch WITHOUT a restart: toggling it
@@ -576,9 +805,8 @@ bool screen_video_settings_test_control(size_t idx, int* id, const char** name,
 										bool* enabled);
 void screen_video_settings_test_format_label(int id, bool value, char* out,
 											 size_t out_size);
-/* Approved Player 1 Controller settings. Target ids are Invert, sensitivity
- * minus, sensitivity plus, Back (0..3), then Attack assist (4, the third row
- * above Back), matching the production focus graph. */
+/* The full-screen Controls page (Player 1, UI card 06). Target ids are
+ * Invert look 0, Look speed 1, Attack assist 2, Done 3, top to bottom. */
 bool screen_controller_settings_test_target_rect(
 	int target, struct gutil_button_bounds* out);
 int screen_controller_settings_test_focus(void);
@@ -587,6 +815,16 @@ int screen_controller_settings_test_sensitivity(void);
 bool screen_controller_settings_test_inverted(void);
 int screen_controller_settings_test_assist(void);
 bool screen_controller_settings_test_save_failed(void);
+/* The pane pages: pane-local layout, focus and enabled cells. */
+struct gutil_button_bounds;
+bool screen_owner_options_test_layout(enum owner_options_page page, int x,
+									  int y, int w, int h,
+									  struct gutil_button_bounds* card,
+									  struct gutil_button_bounds* cells7,
+									  int* count);
+int screen_owner_options_test_focus(unsigned owner);
+bool screen_owner_options_test_save_failed(unsigned owner);
+bool screen_owner_options_test_enabled(unsigned owner, int cell);
 // World-list incremental resolve, driven without a GL context. Deliberately excludes
 // input_pressed / audio_play_ui / getenv so a test drives pure enumeration + resolve.
 void screen_sworld_test_reset(int width, int height);
@@ -763,6 +1001,13 @@ int screen_title_focused_row(void);
  * new callers use screen_title_focus_is_play. */
 bool screen_title_focus_is_multiplayer(void);
 bool screen_mps_focus_is_join(void);
+/* UI card 05 r2: the status icon of the join the connect card is showing,
+ * drawn at canvas (x, y), 32x32, with the Join list's own existing art
+ * (bA-fable-connecting.png / -connect-error.png). `failed` = the "no answer"
+ * mark; otherwise the bars the list last measured for that server, or the
+ * "checking" frames (animated by `anim_time` seconds) when it holds none.
+ * Defined in screen_multiplayer_setup.c (CAVEWII_MP_CLIENT only). */
+void screen_mps_draw_join_status(int x, int y, bool failed, float anim_time);
 /* THE LOAD TAB (design-wiring/load-green): "would a fresh activate press THIS
  * frame open the JOIN tab" -- false when another screen or the World options
  * modal is live, false while the activate button is still held, otherwise the
@@ -773,6 +1018,23 @@ bool screen_mps_focus_is_join(void);
  * server row + Join inside the Join tab) belongs to the Join slice and is NOT
  * defined yet. */
 bool screen_load_focus_is_join_tab(void);
+
+/* UI card 04: the play-session tab strip (Load / Create / Join, in that
+ * order) of the locked Load and Create tabs, offered to the Join tab (card 05)
+ * so the three draw ONE strip: card 02's frozen menu_tab_strip_layout +
+ * gutil_tab_strip_draw, widths 76 / 96 / 72 canvas px, gap 6, from canvas
+ * 54,60, 30 high (scaled by height/480, centred). `active` 0 Load, 1 Create,
+ * 2 Join; `focus` the tab the ring is on or -1. Draw and hit read the same
+ * layout. screen_world_form_row is the Create form's row, painted like a
+ * Load row: the kit's well in the active pack's menu material; focused = the
+ * blue highlight inside it, the caller draws its text in 0xFFFFA0
+ * (UI-HANDSON 2026-11-23). Defined in screen_select_world.c. */
+struct menu_tab_strip;
+void screen_play_tabs_layout(int width, int height, int active,
+							 struct menu_tab_strip* out);
+void screen_play_tabs_draw(const struct menu_tab_strip* strip, int focus);
+void screen_world_form_row(int x, int y, int w, int h, bool focused);
+
 
 /* WHERE DIRECTIONAL FOCUS RESTS on the two list screens, named by MEANING
  * (push-0921 A8 add-on; consumer: lane B's menu walker, which has to know
@@ -815,7 +1077,12 @@ int screen_sworld_focus_target(void);
 
 enum screen_mps_focus {
 	SCREEN_MPS_FOCUS_NONE = 0,
-	SCREEN_MPS_FOCUS_LIST, /* a row press selects and focuses explicit Join */
+	SCREEN_MPS_FOCUS_LIST, /* a saved server row; A on the highlighted row
+							* JOINS it (UI card 05). Never reported any more:
+							* QUICK, JOIN, EDIT, DELETE, REFRESH, PREV, NEXT
+							* (no such control takes the highlight); OPTIONS
+							* is "Edit server...", which opens the Edit
+							* server form directly */
 	SCREEN_MPS_FOCUS_NAME, /* the player-name field */
 	SCREEN_MPS_FOCUS_QUICK,
 	SCREEN_MPS_FOCUS_JOIN,
@@ -859,11 +1126,14 @@ int screen_sworld_row_count(void);
  * route. settled: every row's level.dat has been resolved. selected_row: the
  * selected row index, -1 none. row_of_directory: the row whose DIRECTORY is
  * exactly `directory`, -1 absent. row_needs_convert: that resolved row carries
- * "Must be converted". partial_copy_visible: an UNREADABLE row named
+ * "Needs converting". partial_copy_visible: an UNREADABLE row named
  * "... (backup...)" (a world_copy reservation/partial) is listed. */
 bool screen_sworld_settled(void);
+bool screen_sworld_list_failed(void);
 int screen_sworld_selected_row(void);
 int screen_sworld_row_of_directory(const char* directory);
+/* Armed journey's explicit allow_tutorial=1 exception; NULL restores hiding. */
+void screen_sworld_set_journey_tutorial_directory(const char* directory);
 bool screen_sworld_row_needs_convert(int row);
 bool screen_sworld_partial_copy_visible(void);
 
@@ -895,6 +1165,71 @@ bool screen_texpacks_apply_focused(void);
 bool screen_texpacks_apply_enabled(void);
 bool screen_texpacks_pending_selected(void);
 bool screen_texpacks_busy(void);
+/* WALKER-REAL (2026-11-22): the proof that a press really LANDED on a pack
+ * row. row_presses counts every activation the screen's one decision path
+ * routed to a list row (pointer or D-pad; never a hover, never a strip
+ * button), since boot; pressed_row is the row of the last one (-1 before
+ * any). A press on the pack in use changes nothing else the walker can see
+ * (already selected, already "pending selected"), so without this a click
+ * the console dropped looked the same as one that landed. */
+unsigned screen_texpacks_row_presses(void);
+int screen_texpacks_pressed_row(void);
+/* WALKER-REAL r2: the row of the pack this tab USES now (the green tick's
+ * row), -1 when none of the listed rows is it. Only a finished switch moves
+ * it: a refused or failed one leaves it where it was. */
+int screen_texpacks_active_row(void);
+/* WALKER-REAL r2, THE SIGN EDITOR (player 1's; screen_sign.c). Reads only.
+ *   text_signature  a hash of the 4 x 15 cells as the editor shows them now
+ *                   (never 0 while the editor is open; 0 when it is not);
+ *   text_cells      how many cells hold a character other than a space
+ *                   (-1 when no editor is open);
+ *   prompt_open     the keep / discard prompt is up;
+ *   saves           since boot: Done exits that CLOSED the editor on text
+ *                   that differs from what it opened with, counted on the
+ *                   frame the window close is sent -- which the editor only
+ *                   does once the server has accepted every write (a
+ *                   rejection cancels the exit instead);
+ *   saved_signature text_signature of the last such save (0 before any). */
+uint32_t screen_sign_text_signature(void);
+int screen_sign_text_cells(void);
+bool screen_sign_prompt_open(void);
+unsigned screen_sign_saves(void);
+uint32_t screen_sign_saved_signature(void);
+/* WALKER-SIGN-B: the editor's own focus model, for the menus_dwell walker.
+ * The walker used to leave the editor by a fixed press list written for an
+ * older layout; on the r20 full-screen keyboard that list ended on "Next
+ * line" (real Wii, 4466e16e2). It now reads where the ONE highlight is and
+ * where the Done key is, from the same layout and key rectangles the editor
+ * draws and hit-tests (sign_layout + osk_sign_key_bounds_for), in the view
+ * the editor was last updated in (full screen, or the owner's split pane).
+ * Player 1's editor, reads only. False (and *out zeroed) when no editor is
+ * open or it has not had its first update yet.
+ *   focus_kind  SCREEN_SIGN_FOCUS_*: NONE while the keep / discard prompt is
+ *               up or an exit is pending; CHAR = a character key (A types
+ *               it); DONE = the Done key (A saves); KEY = any other key;
+ *               LINE = Prev line / Next line; BOARD = a board line.
+ *   focus_*     the highlight's rectangle (zero for NONE).
+ *   done_*      the Done key's rectangle, found by its WORD among the keys
+ *               the keyboard has now (done_w == 0: this keyboard has none). */
+enum screen_sign_focus_kind {
+	SCREEN_SIGN_FOCUS_NONE,
+	SCREEN_SIGN_FOCUS_CHAR,
+	SCREEN_SIGN_FOCUS_DONE,
+	SCREEN_SIGN_FOCUS_KEY,
+	SCREEN_SIGN_FOCUS_LINE,
+	SCREEN_SIGN_FOCUS_BOARD,
+};
+struct screen_sign_walk_view {
+	int focus_kind;
+	int focus_x, focus_y, focus_w, focus_h;
+	int done_x, done_y, done_w, done_h;
+};
+bool screen_sign_walk_view(struct screen_sign_walk_view* out);
+/* Read-only rig witnesses: the same rows/results the screen renders. */
+int screen_texpacks_import_row(void);
+/* Set only by the real instruction draw; reset on entry and each render. */
+bool screen_texpacks_no_jar_message_drawn(void);
+bool screen_texpacks_import_applied(void);
 bool screen_texpacks_row_center(int row, int width, int height, float* cx,
 								float* cy);
 /* CREATE WORLD. The focus target BY MEANING (values pinned to the screen's
@@ -915,6 +1250,13 @@ enum screen_cworld_focus {
 	SCREEN_CWORLD_FOCUS_DETAILS,
 	SCREEN_CWORLD_FOCUS_CANCEL,
 	SCREEN_CWORLD_FOCUS_DETAILS_BACK,
+	/* UI card 04 (the locked Create tab): NEW_SEED, DETAILS and DETAILS_BACK
+	 * are never reported any more; the ONE Game mode row reports
+	 * MODE_SURVIVAL / MODE_CREATIVE by the mode it shows; CANCEL is the drawn
+	 * Back button; the tab strip above the form: */
+	SCREEN_CWORLD_FOCUS_TAB_LOAD,
+	SCREEN_CWORLD_FOCUS_TAB_CREATE,
+	SCREEN_CWORLD_FOCUS_TAB_JOIN,
 };
 int screen_cworld_focus_target(void);
 bool screen_cworld_details_open(void);

@@ -16,8 +16,38 @@
 
 /* The one include-predicate (see the header): registered AND renderable.
  * Every path below -- featured emit, sweep emit, count -- goes through it. */
+/* B48-SMALLBUGS 3: technical blocks are never offered -- only what a Beta
+ * 1.7.3 player can hold. Beta registers an ItemBlock for every block id
+ * (Block.java:571-573), but for these ids survival only ever hands out the
+ * ITEM form (all offered by the sweep): Item.java:47 seeds (crops 59),
+ * :75 sign (63/68), :76/:82 doors (64/71), :78/:79 water/lava buckets
+ * (8-11), :83 redstone (wire 55), :90 reed (83), :106 cake (92), :107 bed
+ * (26), :108 redstoneRepeater (93/94). The rest are drop-substituted or
+ * dropless world states: BlockStep.java:48-53 (double slab 43 -> slabs),
+ * BlockFarmland.java:90 (60 -> dirt), BlockFurnace.java:16 (lit 62 -> 61),
+ * BlockRedstoneOre.java:51 (glowing 74; 73 stays), BlockRedstoneTorch.java:123
+ * (unlit 75 -> lit 76), BlockPistonExtension.java:66 / BlockPistonMoving.java:57
+ * (34/36: no drop; a hand-placed moving piston has no tile entity), fire 51,
+ * portal 90, locked chest 95 (self-despawning). */
+static bool picker_technical(int id) {
+	switch(id) {
+		case BLOCK_WATER_FLOW: case BLOCK_WATER_STILL: case BLOCK_LAVA_FLOW:
+		case BLOCK_LAVA_STILL: case BLOCK_BED: case BLOCK_PISTON_HEAD:
+		case BLOCK_PISTON_MOVING: case BLOCK_DOUBLE_SLAB: case BLOCK_FIRE:
+		case BLOCK_REDSTONE_WIRE: case BLOCK_CROPS: case BLOCK_FARMLAND:
+		case BLOCK_FURNACE_LIT: case BLOCK_SIGN_POST: case BLOCK_SIGN:
+		case BLOCK_DOOR_WOOD: case BLOCK_DOOR_IRON:
+		case 74: /* Beta Block.oreRedstoneGlowing (no enum name here) */
+		case BLOCK_REDSTONE_TORCH: case BLOCK_REED: case BLOCK_PORTAL:
+		case BLOCK_CAKE: case BLOCK_REDSTONE_REPEATER:
+		case BLOCK_REDSTONE_REPEATER_LIT: case BLOCK_LOCKED_CHEST:
+			return true;
+		default: return false;
+	}
+}
+
 static bool picker_includes(int id) {
-	if(id <= 0 || id >= ITEMS_MAX)
+	if(id <= 0 || id >= ITEMS_MAX || picker_technical(id))
 		return false;
 	return items[id] && items[id]->renderItem;
 }
@@ -140,4 +170,105 @@ bool creative_picker_entry(size_t index, struct item_data* out) {
 	struct picker_finder f = {.want = index, .out = out};
 	picker_visit(picker_find_emit, &f);
 	return f.found;
+}
+
+/* ---- UI card 14: the six groups (a partition of the list above) ---------- */
+enum creative_group creative_picker_group(const struct item_data* it) {
+	int id = it ? it->id : 0;
+	switch(id) {
+		case BLOCK_SAPLING: case BLOCK_LEAVES: case BLOCK_TALL_GRASS:
+		case BLOCK_DEADBUSH: case BLOCK_FLOWER: case BLOCK_ROSE:
+		case BLOCK_BROWM_MUSHROOM: case BLOCK_RED_MUSHROOM: case BLOCK_CACTUS:
+		case BLOCK_REED: case BLOCK_CROPS: case BLOCK_PUMPKIN:
+		case ITEM_SEED: case ITEM_WHEAT: case ITEM_REED:
+			return CREATIVE_GROUP_PLANTS;
+		case BLOCK_DISPENSER: case BLOCK_NOTEBLOCK: case BLOCK_POWERED_RAIL:
+		case BLOCK_DETECTOR_RAIL: case BLOCK_PISTON_STICKY:
+		case BLOCK_PISTON_BASE: case BLOCK_REDSTONE_WIRE: case BLOCK_DOOR_WOOD:
+		case BLOCK_RAIL: case BLOCK_LEVER: case BLOCK_STONE_PRESSURE_PLATE:
+		case BLOCK_DOOR_IRON: case BLOCK_WOOD_PRESSURE_PLATE:
+		case BLOCK_REDSTONE_TORCH: case BLOCK_REDSTONE_TORCH_LIT:
+		case BLOCK_STONE_BUTTON: case BLOCK_REDSTONE_REPEATER:
+		case BLOCK_REDSTONE_REPEATER_LIT: case BLOCK_TRAP_DOOR:
+		case ITEM_REDSTONE: case ITEM_REDSTONE_REPEATER: case ITEM_DOOR_WOOD:
+		case ITEM_DOOR_IRON: case ITEM_MINECART: case ITEM_MINECART_CHEST:
+		case ITEM_MINECART_FURNACE:
+			return CREATIVE_GROUP_REDSTONE;
+		case ITEM_APPLE: case ITEM_MUSHROOM_STEW: case ITEM_BREAD:
+		case ITEM_PORKCHOP: case ITEM_PORKCHOP_COOKED: case ITEM_APPLE_GOLDEN:
+		case ITEM_MILK_BUCKET: case ITEM_FISH: case ITEM_FISH_COOKED:
+		case ITEM_SUGAR: case ITEM_CAKE: case ITEM_COOKIE: case ITEM_EGG:
+			return CREATIVE_GROUP_FOOD;
+		case ITEM_FLINT_STEEL: case ITEM_BOW: case ITEM_ARROW:
+		case ITEM_BUCKET: case ITEM_BUCKET_WATER: case ITEM_BUCKET_LAVA:
+		case ITEM_SADDLE: case ITEM_BOAT: case ITEM_COMPASS:
+		case ITEM_FISHING_ROD: case ITEM_CLOCK: case ITEM_MAP:
+		case ITEM_SHEARS:
+			return CREATIVE_GROUP_TOOLS;
+		default: break;
+	}
+	if(id > 0 && id < 256)
+		return CREATIVE_GROUP_BLOCKS;
+	/* Beta's tool, sword, hoe and armour id runs (item_types.h). */
+	if((id >= ITEM_IRON_SHOVEL && id <= ITEM_IRON_AXE)
+	   || (id >= ITEM_IRON_SWORD && id <= ITEM_DIAMOND_AXE)
+	   || (id >= ITEM_GOLD_SWORD && id <= ITEM_GOLD_AXE)
+	   || (id >= ITEM_WOOD_HOE && id <= ITEM_GOLD_HOE)
+	   || (id >= ITEM_LEATHER_HELMET && id <= ITEM_GOLD_BOOTS))
+		return CREATIVE_GROUP_TOOLS;
+	return CREATIVE_GROUP_MISC;
+}
+
+const char* creative_picker_group_name(enum creative_group group) {
+	static const char* const names[CREATIVE_GROUP_COUNT]
+		= {"Blocks", "Plants", "Redstone", "Tools", "Food", "Other"};
+	return (unsigned)group < CREATIVE_GROUP_COUNT ? names[group] : "";
+}
+
+struct item_data creative_picker_group_icon(enum creative_group group) {
+	static const uint16_t icons[CREATIVE_GROUP_COUNT]
+		= {BLOCK_GRASS, BLOCK_ROSE, ITEM_REDSTONE, ITEM_IRON_PICKAXE,
+		   ITEM_APPLE, ITEM_BUCKET};
+	return (struct item_data) {
+		.id = (unsigned)group < CREATIVE_GROUP_COUNT ? icons[group] : 0,
+		.count = 1};
+}
+
+struct picker_group_walk {
+	enum creative_group group;
+	size_t first, cap, seen, list_index, written;
+	struct item_data* out;
+	uint16_t* index;
+};
+
+static bool picker_group_emit(void* user, const struct item_data* it) {
+	struct picker_group_walk* w = user;
+	size_t at = w->list_index++;
+	if(creative_picker_group(it) != w->group)
+		return true;
+	size_t k = w->seen++;
+	if(!w->out)
+		return true; /* counting */
+	if(k < w->first)
+		return true;
+	w->out[w->written] = *it;
+	if(w->index)
+		w->index[w->written] = (uint16_t)at;
+	return ++w->written < w->cap;
+}
+
+size_t creative_picker_group_count(enum creative_group group) {
+	struct picker_group_walk w = {.group = group};
+	picker_visit(picker_group_emit, &w);
+	return w.seen;
+}
+
+size_t creative_picker_group_page(enum creative_group group, size_t first,
+	struct item_data* out, uint16_t* index, size_t cap) {
+	if(!out || !cap)
+		return 0;
+	struct picker_group_walk w = {.group = group, .first = first, .cap = cap,
+		.out = out, .index = index};
+	picker_visit(picker_group_emit, &w);
+	return w.written;
 }

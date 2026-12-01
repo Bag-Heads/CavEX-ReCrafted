@@ -52,6 +52,9 @@ bool gfx_setup(void);
 void gfx_update_light(float daytime, float rain_strength, float thunder_strength,
 					  const float* light_lookup);
 float gfx_lookup_light(uint8_t light);
+/* Main only: tag the next finished frame; zero denotes ordinary pixels.
+ * A tag is acknowledged only after its exact XFB is live (Wii) or swap (PC). */
+void gfx_frame_notice(uint32_t token);
 void gfx_finish(bool vsync);
 void gfx_flip_buffers(float* gpu_wait, float* vsync_wait);
 /* Fence all submitted commands, including an unfinished frame, without
@@ -80,6 +83,10 @@ int gfx_height(void);
 void gfx_copy_framebuffer(uint8_t* dest, size_t* width, size_t* height);
 /* Wii only: banded raw RGBA dump of the EFB (debug capture, see wii/gfx.c). */
 bool gfx_write_framebuffer_raw(const char* path);
+/* Wii only: free that writer's lazily allocated scratch (~90 KB of MEM1). The
+ * next gfx_write_framebuffer_raw allocates it again. Main thread only, like
+ * the writer itself. */
+void gfx_write_framebuffer_raw_release(void);
 /* BG-BAKE-1028: read back the colour buffer of the frame currently being
  * drawn (before any present) as RGBA8, top-down, in bands of rows handed to
  * `sink(user, rgba, y0, rows, width, height)`; the sink returns false to
@@ -109,6 +116,19 @@ void gfx_fog(bool enable);
 // on PC it is a no-op (the shader/displaylist handle the tint per list). Bracket
 // the world chunk render with gfx_tint(true)/gfx_tint(false).
 void gfx_tint(bool enable);
+// SEASONAL leaf lights, one quad per face (SEASONAL-PERF-FIX): `mask` is a
+// texture the size of `atlas` (the terrain atlas), non-zero at every texel
+// the biome tint must NOT touch (the light texels of the raw oak leaf cells),
+// or NULL for none (every load outside December: then nothing differs from
+// before by one register or one byte). While set, a tinted draw made WHILE
+// `atlas` IS THE BOUND TEXTURE (gfx_bind_texture) multiplies a fragment by its
+// biome colour only where the mask is zero; a masked texel keeps tex x light,
+// exactly what the former second, untinted quad drew there. Any draw with
+// another texture bound is untouched. Persistent until the next call; both
+// textures must stay loaded while it is set. Sampled with the draw's own
+// texture coordinates, nearest, so it is exact only with an unfiltered atlas
+// (the loader gives no mask when the atlas is filtered).
+void gfx_tint_mask(struct tex_gfx* mask, struct tex_gfx* atlas);
 // Emissive colour-tint overlay for textured ENTITY draws (audit #17f): lerp the
 // drawn pixels toward (r,g,b) by `amount` in [0,1]. amount==0 renders the model
 // EXACTLY as today (graceful degrade -- no extra GX TEV stage / no GL mix), so a
@@ -118,6 +138,11 @@ void gfx_tint(bool enable);
 // change (avoiding the CLR0-desync FIFO-hang class) and fully restores GX state when
 // amount==0. On PC it sets the fragment-shader tint uniforms. r,g,b are 0..1.
 void gfx_entity_tint(float r, float g, float b, float amount);
+// PUMPKIN-HEAD-PARITY: the tint most recently set through gfx_entity_tint
+// (amount clamped to [0,1]; 0 = untinted). Lets a draw that Beta keeps OUT of
+// the hurt/death overlay (RenderPlayer.renderSpecials' worn block) suspend the
+// tint and restore it exactly. Reads cached values only; touches no GPU state.
+void gfx_entity_tint_current(float* r, float* g, float* b, float* amount);
 // Per-channel MULTIPLY overlay for entity draws (Beta fleece-colour tint = wool*colour per
 // channel). Byte-exact for ALL colours where gfx_entity_tint's scalar lerp only matches the
 // neutral (R==G==B) subset. (1,1,1) is the identity/reset; FIFO-safe (a register-colour TEV
@@ -161,5 +186,9 @@ void gfx_draw_quads(size_t vertex_count, const int16_t* vertices,
 					const uint8_t* colors, const uint16_t* texcoords);
 void gfx_draw_quads_flt(size_t vertex_count, const float* vertices,
 						const uint8_t* colors, const float* texcoords);
+/* SPLITMENU-PERF, test-profile builds only (CW_TEST_PROFILES=1; not defined
+ * in a shipping build): the immediate draw calls and quads issued since the
+ * last take, then zeroed. Main thread only. */
+void gfx_imm_counters_take(uint32_t* calls, uint32_t* quads);
 
 #endif

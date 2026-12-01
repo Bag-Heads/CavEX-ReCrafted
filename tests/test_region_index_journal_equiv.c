@@ -2534,8 +2534,7 @@ static void check_contains_does_not_wait_for_another_region(
 	assert(!exists);
 	/* (2) the residency probe that HITS its own handle, and the load itself. */
 	assert(region_archive_contains(&a, 3, 4, &exists) && exists);
-	struct server_chunk out;
-	alloc_chunk(&out);
+	struct server_chunk out = {0};
 	assert(region_archive_get_blocks(&a, 3, 4, &out, NULL));
 	free_chunk(&out);
 	region_archive_journal_stats(rj1);

@@ -12,7 +12,9 @@
 #include "entity_archive.h"
 #include "../item/item_nbt.h"
 
+#include <assert.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -54,18 +56,22 @@ static size_t entity_node_count(enum archived_entity_kind kind) {
 	 * header 2 (the list node + its element-type sentinel node) + 27 * (1
 	 * compound node + 4 leaf nodes [Slot/id/Count/Damage]) = 2 + 135 = 137.
 	 * Total: 28 + 4 + 137 = 169. */
-	case ARCHIVED_ENTITY_MINECART: return 170; /* +1: CaveWiiBlastDamage */
-	case ARCHIVED_ENTITY_ARROW: return 36;
+	case ARCHIVED_ENTITY_MINECART: return 171; /* +1: CaveWiiBlastDamage; +1: Air (SAVE-C) */
+	case ARCHIVED_ENTITY_ARROW: return 37; /* +1: Air (SAVE-C) */
 	/* Egg = the common Entity block + 2 plain tags (owner, age) -- the same
 	 * shape as PrimedTnt's Fuse + ExplosionPending pair. The snowball is the
 	 * same record with a different id string. */
-	case ARCHIVED_ENTITY_EGG: return 24;
-	case ARCHIVED_ENTITY_SNOWBALL: return 24;
-	case ARCHIVED_ENTITY_FIREBALL: return 24;
-	case ARCHIVED_ENTITY_PRIMED_TNT: return 24;
+	/* SAVE-C: +1 each below for the common Air every non-mob kind now writes
+	 * (Entity.java:838). */
+	case ARCHIVED_ENTITY_EGG: return 25;
+	/* C35: +6 plain tags, EntitySnowball.writeEntityToNBT's xTile/yTile/
+	 * zTile/inTile/shake/inGround (EntitySnowball.java:236-244). */
+	case ARCHIVED_ENTITY_SNOWBALL: return 31;
+	case ARCHIVED_ENTITY_FIREBALL: return 25;
+	case ARCHIVED_ENTITY_PRIMED_TNT: return 25;
 	/* Common block ONLY -- see ARCHIVED_ENTITY_BOAT's comment for why a
 	 * boat has zero kind-specific tags (unlike every other kind above). */
-	case ARCHIVED_ENTITY_BOAT: return 23; /* +1: CaveWiiBlastDamage */
+	case ARCHIVED_ENTITY_BOAT: return 24; /* +1: CaveWiiBlastDamage; +1: Air (SAVE-C) */
 	/* Painting-slice budget, hand-counted against build_entity's actual calls
 	 * (re-derived, never run through the builder -- CODESTYLE.md S4.2): the
 	 * common Entity block is 22 nodes (re-verified against TWO existing
@@ -76,13 +82,13 @@ static size_t entity_node_count(enum archived_entity_kind kind) {
 	 * exactly 22 nodes, independent of the egg/arrow cross-check) + 5 plain
 	 * painting tags (Dir/Motive/TileX/TileY/TileZ, 1 node each). Total:
 	 * 22 + 5 = 27. */
-	case ARCHIVED_ENTITY_PAINTING: return 27;
+	case ARCHIVED_ENTITY_PAINTING: return 28; /* +1: Air (SAVE-C) */
 	/* Batch I: re-derived against TWO existing rows before trusting the
 	 * method (the same discipline PAINTING's own comment above documents):
 	 * EGG's declared 24 = 22 + its own 2 plain tags, and BOAT's declared 22
 	 * = 22 + 0, both confirm the common Entity block is exactly 22 nodes.
 	 * FallingSand writes exactly ONE plain tag ("Tile"). Total: 22 + 1 = 23. */
-	case ARCHIVED_ENTITY_FALLING_SAND: return 23;
+	case ARCHIVED_ENTITY_FALLING_SAND: return 24; /* +1: Air (SAVE-C) */
 	default: return 0;
 	}
 }
@@ -96,25 +102,26 @@ static size_t entity_wrap_count(enum archived_entity_kind kind) {
 	 * (sentinel wrap + the link wrapping the list into its parent) + 27 * (2
 	 * compound wraps [its own kids-sentinel + its link into the Items
 	 * sentinel] + 4 leaf wraps) = 2 + 27*6 = 164. Total: 29 + 4 + 164 = 197. */
-	case ARCHIVED_ENTITY_MINECART: return 198; /* +1 wrap: CaveWiiBlastDamage */
-	case ARCHIVED_ENTITY_ARROW: return 37;
-	case ARCHIVED_ENTITY_EGG: return 25;
-	case ARCHIVED_ENTITY_SNOWBALL: return 25;
-	case ARCHIVED_ENTITY_FIREBALL: return 25;
-	case ARCHIVED_ENTITY_PRIMED_TNT: return 25;
+	case ARCHIVED_ENTITY_MINECART: return 199; /* +1 wrap: CaveWiiBlastDamage; +1: Air (SAVE-C) */
+	/* SAVE-C: +1 wrap each for the common Air (Entity.java:838). */
+	case ARCHIVED_ENTITY_ARROW: return 38;
+	case ARCHIVED_ENTITY_EGG: return 26;
+	case ARCHIVED_ENTITY_SNOWBALL: return 32; /* C35: +6 plain tags */
+	case ARCHIVED_ENTITY_FIREBALL: return 26;
+	case ARCHIVED_ENTITY_PRIMED_TNT: return 26;
 	/* Common block ONLY -- matches entity_node_count's 22 above (23 = the
 	 * compound's extra wrap; see build_entity's common-prefix recount in
 	 * the node-count comment). */
-	case ARCHIVED_ENTITY_BOAT: return 24; /* +1 wrap: CaveWiiBlastDamage */
+	case ARCHIVED_ENTITY_BOAT: return 25; /* +1 wrap: CaveWiiBlastDamage; +1: Air */
 	/* Mirrors entity_node_count's derivation: common Entity block is 23
 	 * wraps (EGG's declared 25 = 23 + 2; ARROW's declared 37 = 23 + 14;
 	 * BOAT's own declared 23 with zero kind-specific tags directly confirms
 	 * it) + 5 plain painting tags (1 wrap each). Total: 23 + 5 = 28. */
-	case ARCHIVED_ENTITY_PAINTING: return 28;
+	case ARCHIVED_ENTITY_PAINTING: return 29;
 	/* Mirrors entity_node_count's derivation: common Entity block is 23 wraps
 	 * (EGG's declared 25 = 23 + 2; BOAT's declared 23 = 23 + 0) + 1 plain tag.
 	 * Total: 23 + 1 = 24. */
-	case ARCHIVED_ENTITY_FALLING_SAND: return 24;
+	case ARCHIVED_ENTITY_FALLING_SAND: return 25;
 	default: return 0;
 	}
 }
@@ -453,6 +460,13 @@ static bool build_entity(struct entity_nbt_arena* a, struct nbt_list* list,
 	   /* FH-18: [740c583 Entity.writeToNBT]: var1.setShort("Fire",
 	    * (short)this.fire) -- the real signed counter, not a derived bool. */
 	   || !add_num(a, kids, TAG_SHORT, "Fire", e->fire)
+	   /* SAVE-C: Entity.writeToNBT writes Air for EVERY entity
+	    * (Entity.java:837-838). Items and mobs write it below in their own
+	    * historical position; every other kind now writes it here. Records
+	    * saved before this without Air stay deletion-provable (the strip_air
+	    * variant in entity_native_deletion_safe). */
+	   || (e->kind != ARCHIVED_ENTITY_ITEM && e->kind != ARCHIVED_ENTITY_MONSTER
+		   && !add_num(a, kids, TAG_SHORT, "Air", e->air))
 	   || !add_num(a, kids, TAG_SHORT, "Health", e->health))
 		return false;
 
@@ -657,7 +671,21 @@ static bool build_entity(struct entity_nbt_arena* a, struct nbt_list* list,
 		 * The snowball is the identical record under id "Snowball". */
 		return add_u32(a, kids, "CaveWiiOwnerId",
 					   e->data.egg.owner_source_id)
-			&& add_num(a, kids, TAG_INT, "CaveWiiAge", e->data.egg.age);
+			&& add_num(a, kids, TAG_INT, "CaveWiiAge", e->data.egg.age)
+			/* C35: Beta's own snowball tags (EntitySnowball.java:236-244),
+			 * carried by the runtime since r2 (a loaded Beta record may be
+			 * stuck or shaking, :124-150). Egg and Fireball keep
+			 * their record: Beta's EntityList never names them
+			 * (EntityList.java:130-153), so Beta neither writes nor loads
+			 * one and there is no Beta shape to follow. */
+			&& (e->kind != ARCHIVED_ENTITY_SNOWBALL
+				|| (add_num(a, kids, TAG_SHORT, "xTile", e->data.egg.x_tile)
+					&& add_num(a, kids, TAG_SHORT, "yTile", e->data.egg.y_tile)
+					&& add_num(a, kids, TAG_SHORT, "zTile", e->data.egg.z_tile)
+					&& add_num(a, kids, TAG_BYTE, "inTile", e->data.egg.in_tile)
+					&& add_num(a, kids, TAG_BYTE, "shake", e->data.egg.shake)
+					&& add_num(a, kids, TAG_BYTE, "inGround",
+							   e->data.egg.in_ground ? 1 : 0)));
 	case ARCHIVED_ENTITY_PRIMED_TNT:
 		/* Fuse is Beta's field. The CaveWii bit distinguishes the normal live
 		 * fuse-zero interval from a final step already rejected by the Wii cap;
@@ -872,6 +900,18 @@ static bool read_float(const nbt_node* comp, const char* name, float* out) {
 	return true;
 }
 
+/* C40 (BetaFat): Beta reads FallDistance as any float (Entity.java:868
+ * getFloat, no range) and writes it back (:836). A boat bobbing on water or a
+ * pig zombie floating in a lava sea never lands, so Entity.updateFallState
+ * (:534-547) keeps adding to it: a real 1.7.3 server world holds 15,870 on a
+ * Boat and 220,377 on a PigZombie. The old 4096 cap left such rows opaque.
+ * The cap is now the largest float below 2^31: the runtime carries the float
+ * unchanged and its landing damage (int)ceilf(f - 3) (combat.h
+ * mob_fall_damage / player_fall_damage_hp) is defined C only below 2^31,
+ * where it equals Java's (int)Math.ceil (EntityLiving.java:436); above it Java
+ * saturates and C does not, so such a row stays opaque (kept verbatim). */
+#define ARCHIVED_FALL_DISTANCE_MAX 2147483520.0f
+
 static bool read_float_range(const nbt_node* comp, const char* name,
 							 float min_value, float max_value, float* out) {
 	float value;
@@ -1000,7 +1040,45 @@ static enum archived_entity_kind kind_from_compound(const nbt_node* comp,
 	return *monster_id >= 0 ? ARCHIVED_ENTITY_MONSTER : 0;
 }
 
-static bool parse_item(const nbt_node* comp, struct item_data* out) {
+/* SAVE-C r2 (R25): the Item compound shapes the import owner can reconcile
+ * (beta_item_payload_owned): id a short and Count a byte, each present once;
+ * Damage once as a short or an Int, or absent; other keys free. Only such an
+ * item may lose its pin -- an unpinned (collectible) stack whose row the owner
+ * then refuses would be written to level.dat on pickup while its verbatim
+ * entity row stayed in the region: a duplicate. */
+static bool beta_item_scalars_reconcilable(const nbt_node* item) {
+	if(!item || item->type != TAG_COMPOUND || !item->payload.tag_compound)
+		return false;
+	unsigned mask = 0;
+	struct list_head* p;
+	list_for_each(p, &item->payload.tag_compound->entry) {
+		const nbt_node* n = list_entry(p, struct nbt_list, entry)->data;
+		if(!n || !n->name)
+			return false;
+		unsigned bit = 0;
+		bool ok_type;
+		if(!strcmp(n->name, "id")) {
+			bit = 1u << 0;
+			ok_type = n->type == TAG_SHORT;
+		} else if(!strcmp(n->name, "Count")) {
+			bit = 1u << 1;
+			ok_type = n->type == TAG_BYTE;
+		} else if(!strcmp(n->name, "Damage")) {
+			bit = 1u << 2;
+			ok_type = n->type == TAG_SHORT || n->type == TAG_INT;
+		} else
+			continue;
+		if(!ok_type || (mask & bit))
+			return false;
+		mask |= bit;
+	}
+	return (mask & 0x3u) == 0x3u;
+}
+
+/* DUPCLASS r3 (R29b #1): *oom is set (never cleared) when the record could
+ * not be read for lack of memory; the stack is then pinned for that reason,
+ * not for its shape, and an admission decision must not be made from it. */
+static bool parse_item(const nbt_node* comp, struct item_data* out, bool* oom) {
 	uint16_t id, damage = 0;
 	uint8_t count;
 	if(!comp || comp->type != TAG_COMPOUND || !read_u16(comp, "id", &id)
@@ -1014,7 +1092,19 @@ static bool parse_item(const nbt_node* comp, struct item_data* out) {
 		.count = count,
 		.durability = damage,
 	};
-	item_nbt_capture(comp,out);
+	item_nbt_capture_checked(comp,out,oom);
+	/* SAVE-C: an EntityItem is not a saved inventory scope. A record the
+	 * template table cannot hold (wrong-type Damage, > 256 B, table full) is
+	 * pinned (255) there; a live entity with a pin cannot be written
+	 * (item_nbt_emit length -1, region_save stage=compress) or picked up
+	 * into a scope. Keep Beta's ItemStack instead -- id/Count/Damage are all
+	 * Beta reads and writes (ItemStack.java:95-108, EntityItem.java:119-132).
+	 * An unchanged row still keeps its original bytes (retain plan).
+	 * SAVE-C r2: only for a shape the owner reconciles; anything else (a
+	 * duplicate id/Count/Damage, a wrong-type id/Count) stays pinned, so it
+	 * cannot be picked up and its row stays verbatim. */
+	if(item_data_pinned(out) && beta_item_scalars_reconcilable(comp))
+		out->nbt_record = 0;
 	return true;
 }
 
@@ -1074,8 +1164,40 @@ static bool beta_arrow_record_exact(const nbt_node* comp) {
 		&& shake <= ARROW_SHAKE_TICKS;
 }
 
+/* C35 r2: Beta 1.7.3 block ids (Block.java:759-854) whose class does NOT
+ * override canPlaceBlockAt/canPlaceBlockOnSide, i.e. a falling block of this
+ * id lands exactly like sand. Overriding classes (excluded): BlockSapling 6,
+ * BlockTallGrass 31, BlockDeadBush 32, BlockFlower 37/38, BlockMushroom
+ * 39/40, BlockCrops 59 (all BlockFlower), BlockRail 27/28/66,
+ * BlockPistonExtension 34, BlockPistonMoving 36, BlockTorch 50/75/76,
+ * BlockFire 51, BlockStairs 53/67, BlockChest 54, BlockRedstoneWire 55,
+ * BlockDoor 64/71, BlockLadder 65, BlockLever 69, BlockPressurePlate 70/72,
+ * BlockButton 77, BlockSnow 78, BlockCactus 81, BlockReed 83, BlockFence 85,
+ * BlockPumpkin 86/91, BlockCake 92, BlockRedstoneRepeater 93/94,
+ * BlockLockedChest 95, BlockTrapDoor 96.
+ * C41 FALLTEX: all 57 are live again. C35 r4/r5 had hidden 18 of them
+ * (2, 8-11, 17, 18, 23, 26, 29, 33, 44, 60-63, 68, 90) while the falling
+ * render was a metadata-0 full cube; render_item_falling_block now draws
+ * Beta's renderBlockFallingSand (RenderBlocks.java:1793-1845: per-side
+ * getBlockTextureFromSide, no tint, the block's static bounds) for every id
+ * here (render_item_falling_shape, tests/test_falling_block_render.c). */
+static bool beta_default_place_block(uint8_t id) {
+	static const uint8_t ids[] = {
+		1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13,
+		14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+		26, 29, 30, 33, 35, 41, 42, 43, 44, 45, 46, 47,
+		48, 49, 52, 56, 57, 58, 60, 61, 62, 63, 68, 73,
+		74, 79, 80, 82, 84, 87, 88, 89, 90,
+	};
+	for(size_t i = 0; i < sizeof(ids); i++)
+		if(ids[i] == id)
+			return true;
+	return false;
+}
+
 static bool parse_entity(const nbt_node* comp, w_coord_t chunk_x,
-						 w_coord_t chunk_z, struct archived_entity* out) {
+						 w_coord_t chunk_z, struct archived_entity* out,
+						 bool* oom) {
 	memset(out, 0, sizeof(*out));
 	if(!comp || comp->type != TAG_COMPOUND || !comp->payload.tag_compound)
 		return false;
@@ -1170,7 +1292,7 @@ static bool parse_entity(const nbt_node* comp, w_coord_t chunk_x,
 	 * CaveWii non-living records; malformed/out-of-range input sanitizes to the
 	 * constructor default of zero. A legacy monster's existing tag is the same
 	 * Beta field and therefore migrates through this common read. */
-	read_float_range(comp, "FallDistance", 0.0f, 4096.0f,
+	read_float_range(comp, "FallDistance", 0.0f, ARCHIVED_FALL_DISTANCE_MAX,
 				 &out->fall_distance);
 	bool have_health = read_int(comp, "Health", &v);
 	if(have_health)
@@ -1180,7 +1302,7 @@ static bool parse_entity(const nbt_node* comp, w_coord_t chunk_x,
 	switch(out->kind) {
 	case ARCHIVED_ENTITY_ITEM: {
 		const nbt_node* item = find_child(comp, "Item");
-		if(!parse_item(item, &out->data.item.item))
+		if(!parse_item(item, &out->data.item.item, oom))
 			return false;
 		if(read_int_range(comp, "Age", 0, ARCHIVED_ITEM_AGE_MAX, &v))
 			out->data.item.age = v;
@@ -1341,8 +1463,8 @@ static bool parse_entity(const nbt_node* comp, w_coord_t chunk_x,
 		if(read_int_range(comp, "CaveWiiBlastDamage", 0, INT16_MAX, &v))
 			out->data.minecart.blast_damage = (int16_t)v;
 		const nbt_node* items_list = find_child(comp, "Items");
-		if(!item_nbt_read_list(items_list,out->data.minecart.inventory,
-			sizeof(out->data.minecart.inventory)/sizeof(out->data.minecart.inventory[0]),false))
+		if(!item_nbt_read_list_checked(items_list,out->data.minecart.inventory,
+			sizeof(out->data.minecart.inventory)/sizeof(out->data.minecart.inventory[0]),false,oom))
 			return false;
 		return true;
 	}
@@ -1404,15 +1526,41 @@ static bool parse_entity(const nbt_node* comp, w_coord_t chunk_x,
 	case ARCHIVED_ENTITY_EGG:
 	case ARCHIVED_ENTITY_SNOWBALL:
 	case ARCHIVED_ENTITY_FIREBALL:
+		/* C35: a record with no CaveWii owner is a Beta one, whose thrower
+		 * is not persisted (EntitySnowball.java:236-254): a null thrower,
+		 * never the host's reserved id 0 (the arrow's precedent above). */
+		out->data.egg.owner_source_id = UINT32_MAX;
 		read_u32(comp, "CaveWiiOwnerId", &out->data.egg.owner_source_id);
+		/* C35 r2: EntitySnowball.readEntityFromNBT (:246-254): getShort
+		 * tiles, getByte & 0xff for inTile/shake, inGround == 1; absent
+		 * tags keep the constructor values (:18-27). */
+		out->data.egg.x_tile = out->data.egg.y_tile = out->data.egg.z_tile = -1;
+		if(read_int_range(comp, "xTile", INT16_MIN, INT16_MAX, &v))
+			out->data.egg.x_tile = (int16_t)v;
+		if(read_int_range(comp, "yTile", INT16_MIN, INT16_MAX, &v))
+			out->data.egg.y_tile = (int16_t)v;
+		if(read_int_range(comp, "zTile", INT16_MIN, INT16_MAX, &v))
+			out->data.egg.z_tile = (int16_t)v;
+		if(read_int(comp, "inTile", &v))
+			out->data.egg.in_tile = (uint8_t)(v & 0xff);
+		if(read_int(comp, "shake", &v))
+			out->data.egg.shake = (uint8_t)(v & 0xff);
+		if(read_int(comp, "inGround", &v))
+			out->data.egg.in_ground = v == 1;
 		read_int_range(comp, "CaveWiiAge", 0, INT32_MAX,
 					   &out->data.egg.age);
 		return true;
 	case ARCHIVED_ENTITY_PRIMED_TNT: {
 		struct archived_primed_tnt_state* t = &out->data.primed_tnt;
-		if(!read_int(comp, "Fuse", &v) || v < 0 || v > TNT_FUSE_DEFAULT)
+		/* C35: Beta reads the signed byte as is (EntityTNTPrimed.java:96)
+		 * and `fuse-- <= 0` (:67) explodes on the first tick for 0 and for
+		 * every negative value alike, so a negative Fuse loads as 0 (the
+		 * same behaviour; an unticked row still keeps its own bytes through
+		 * the retain plan). r2: any positive byte, 1..127, counts down
+		 * (server_entity_archive_kind archives Beta's byte range). */
+		if(!read_int(comp, "Fuse", &v) || v < INT8_MIN || v > INT8_MAX)
 			return false;
-		t->fuse = (uint16_t)v;
+		t->fuse = (uint16_t)(v < 0 ? 0 : v);
 		if(read_int(comp, "CaveWiiExplosionPending", &v))
 			t->explosion_pending = v != 0;
 		if(t->explosion_pending
@@ -1434,10 +1582,18 @@ static bool parse_entity(const nbt_node* comp, w_coord_t chunk_x,
 		 * malformed or hostile save carrying any other id is rejected here
 		 * rather than reviving an entity no live code path can otherwise
 		 * construct. [740c583 EntityFallingSand.readEntityFromNBT] */
-		uint8_t tile;
-		if(!read_u8(comp, "Tile", &tile))
+		/* C35 r2: `blockID = getByte("Tile") & 0xff` (EntityFallingSand.
+		 * java:101). Tile 0 dies on its first update (:55-59). Any block
+		 * whose class keeps Block's default placement rule
+		 * (beta_default_place_block) falls, lands and places or drops it
+		 * exactly as sand does (:76-90), so it is admitted; a block with
+		 * its own canPlaceBlockAt/canPlaceBlockOnSide, or an id naming no
+		 * block (Beta NPEs: RenderFallingSand.java:28-31 / World.canBlockBePlacedAt),
+		 * stays rejected and opaque. */
+		if(!read_int(comp, "Tile", &v))
 			return false;
-		if(tile != BLOCK_SAND && tile != BLOCK_GRAVEL)
+		uint8_t tile = (uint8_t)(v & 0xff);
+		if(tile != 0 && !beta_default_place_block(tile))
 			return false;
 		out->data.falling_sand.block_id = tile;
 		return true;
@@ -1468,6 +1624,310 @@ bool chunk_entities_nbt_list_nonempty(const nbt_node* entities_list) {
 	return entities_list && entities_list->type == TAG_LIST
 		&& entities_list->payload.tag_list
 		&& !list_empty(&entities_list->payload.tag_list->entry);
+}
+
+static bool entity_beta_import_owned(const nbt_node* comp, w_coord_t x,
+									 w_coord_t z,
+									 struct archived_entity* decoded,
+									 bool* oom);
+static bool entity_has_legacy_provenance(
+	const nbt_node* comp, const struct archived_entity* decoded);
+
+/* DUPCLASS (FABLE-DUPCLASS-1111) -- THE ADMISSION INVARIANT:
+ *   A pure-foreign entity row (no CaveWii* key) is live iff
+ *   entity_beta_import_owned() accepts it; a row carrying a CaveWii* key is
+ *   live iff it carries CaveWii's own writer pair (entity_has_cavewii_pair:
+ *   CaveWiiType + CaveWiiRuntimeId, build_entity), so a lone foreign
+ *   CaveWiiFoo key (R25b #2) proves nothing. A row that is not live is never
+ *   regenerated and never refuses: like a parse-rejected row it is kept
+ *   verbatim by chunk_entities_preserve. Therefore no live object can diverge
+ *   from a verbatim row, and nothing taken from a live object (a pickup, a
+ *   kill's drops, a cart's cargo) can come back after a refused save.
+ * Before this, an admitted-but-unowned row made its chunk refuse every save
+ * (CEP_IMPORT_COHORT / CEP_IMPORTED_UNMATCHED) while its items could still be
+ * taken: "Quit anyway" + reload duplicated them (R25b #2/#3). A record Beta
+ * itself cannot load (wrong-type scalar, no Pos) is not shown but never lost.
+ */
+enum entity_row_admission { ROW_REJECTED, ROW_LIVE, ROW_OPAQUE, ROW_OOM };
+static bool beta_art_title(const char* title);
+static bool s_deletion_proof_oom;
+static bool entity_native_deletion_safe_oom(const nbt_node* old,
+	struct archived_entity* decoded, bool* oom);
+
+/* DUPCLASS 2/2: Beta's own reading of an entity record, applied before the
+ * ownership test (McBetaCpp/srcorigjava):
+ *  - a repeated compound key: the LAST one wins. NBTTagCompound.
+ *    readTagContents puts every tag into a HashMap in stream order
+ *    (NBTTagCompound.java:35-41; setTag/put :53-56), so a later key replaces
+ *    an earlier one. Applied to the entity, its EntityItem "Item" and each
+ *    chest-cart "Items" element.
+ *  - chest-cart cargo: Slot = getByte("Slot") & 0xff, kept only when
+ *    0 <= Slot < 27, and a later element for the same slot replaces the
+ *    earlier one (EntityMinecart.java:691-700).
+ *  - painting: a Motive string that names no EnumArt title, or no Motive at
+ *    all (getString -> ""), loads as Kebab (EntityPainting.java:255-270).
+ * A wrong-type tag is NOT normalised: Beta's cast throws, the row stays
+ * opaque. Returns true when the record differs from Beta's reading; with
+ * `apply` the given (scratch) record is rewritten into that reading. */
+static char* entity_strdup(const char* text) {
+	size_t len = strlen(text) + 1;
+	char* copy = malloc(len);
+	if(copy)
+		memcpy(copy, text, len);
+	return copy;
+}
+static bool nbt_compound_last_wins(nbt_node* comp, bool apply) {
+	if(!comp || comp->type != TAG_COMPOUND || !comp->payload.tag_compound)
+		return false;
+	bool changed = false;
+	struct list_head *p, *next;
+	list_for_each_safe(p, next, &comp->payload.tag_compound->entry) {
+		struct nbt_list* w = list_entry(p, struct nbt_list, entry);
+		if(!w->data || !w->data->name)
+			continue;
+		bool later = false;
+		for(struct list_head* q = p->flink;
+			q != &comp->payload.tag_compound->entry; q = q->flink) {
+			const nbt_node* o = list_entry(q, struct nbt_list, entry)->data;
+			if(o && o->name && !strcmp(o->name, w->data->name)) {
+				later = true;
+				break;
+			}
+		}
+		if(!later)
+			continue;
+		changed = true;
+		if(!apply)
+			return true;
+		list_del(p);
+		nbt_free(w->data);
+		free(w);
+	}
+	/* DUPCLASS r2 (R29 #3): nbt_parse keeps an item-shaped compound's
+	 * original bytes as its sentinel image (nbt_parsing.c), and
+	 * item_nbt_capture / payload() read THAT image. After a key was dropped
+	 * the image still holds the repeated key, which pinned the stack and hid
+	 * the cart; drop it so the record is read from the deduplicated tree. */
+	nbt_node* image = comp->payload.tag_compound->data;
+	if(changed && image && image->type == TAG_BYTE_ARRAY) {
+		comp->payload.tag_compound->data = NULL;
+		nbt_free_scope_sentinel(image);
+	}
+	return changed;
+}
+static bool entity_beta_normalise(nbt_node* comp, bool apply, bool* oom) {
+	bool changed = nbt_compound_last_wins(comp, apply);
+	if(changed && !apply)
+		return true;
+	if(oom)
+		*oom = false;
+	const nbt_node* idn = find_child(comp, "id");
+	const char* id = idn && idn->type == TAG_STRING ? idn->payload.tag_string : NULL;
+	if(!id)
+		return changed;
+	if(!strcmp(id, "Item")) {
+		nbt_node* item = (nbt_node*)find_child(comp, "Item");
+		if(nbt_compound_last_wins(item, apply))
+			changed = true;
+		return changed;
+	}
+	if(!strcmp(id, "Painting")) {
+		nbt_node* motive = (nbt_node*)find_child(comp, "Motive");
+		if(motive && (motive->type != TAG_STRING || !motive->payload.tag_string))
+			return changed; /* getString on another type throws */
+		if(motive && beta_art_title(motive->payload.tag_string))
+			return changed;
+		if(!apply)
+			return true;
+		char* kebab = entity_strdup("Kebab");
+		if(!kebab) {
+			*oom = true; /* scratch OOM: the caller fails closed */
+			return changed;
+		}
+		if(motive) {
+			free(motive->payload.tag_string);
+			motive->payload.tag_string = kebab;
+			return true;
+		}
+		nbt_node* n = calloc(1, sizeof(*n));
+		struct nbt_list* w = calloc(1, sizeof(*w));
+		char* name = entity_strdup("Motive");
+		if(!n || !w || !name) {
+			free(n); free(w); free(name); free(kebab);
+			*oom = true;
+			return changed;
+		}
+		n->type = TAG_STRING;
+		n->name = name;
+		n->payload.tag_string = kebab;
+		w->data = n;
+		list_add_tail(&w->entry, &comp->payload.tag_compound->entry);
+		return true;
+	}
+	if(strcmp(id, "Minecart"))
+		return changed;
+	nbt_node* items = (nbt_node*)find_child(comp, "Items");
+	if(!items || items->type != TAG_LIST || !items->payload.tag_list)
+		return changed;
+	struct list_head *p, *next;
+	list_for_each(p, &items->payload.tag_list->entry) {
+		nbt_node* el = list_entry(p, struct nbt_list, entry)->data;
+		if(nbt_compound_last_wins(el, apply)) {
+			changed = true;
+			if(!apply)
+				return true;
+		}
+	}
+	list_for_each_safe(p, next, &items->payload.tag_list->entry) {
+		struct nbt_list* w = list_entry(p, struct nbt_list, entry);
+		const nbt_node* el = w->data;
+		if(!el || el->type != TAG_COMPOUND)
+			continue;
+		const nbt_node* slot = find_child(el, "Slot");
+		if(!slot || slot->type != TAG_BYTE)
+			continue; /* absent/wrong type: not this rule (stays as read) */
+		int j = slot->payload.tag_byte & 0xff;
+		bool drop = j >= 27;
+		for(struct list_head* q = p->flink;
+			!drop && q != &items->payload.tag_list->entry; q = q->flink) {
+			const nbt_node* o = list_entry(q, struct nbt_list, entry)->data;
+			const nbt_node* os = o && o->type == TAG_COMPOUND
+				? find_child(o, "Slot") : NULL;
+			if(os && os->type == TAG_BYTE && (os->payload.tag_byte & 0xff) == j)
+				drop = true;
+		}
+		if(!drop)
+			continue;
+		changed = true;
+		if(!apply)
+			return true;
+		list_del(p);
+		nbt_free(w->data);
+		free(w);
+	}
+	return changed;
+}
+/* A Beta-normalised scratch copy of a pure-foreign record in *out, or NULL
+ * there when the record already is Beta's reading. Returns false when the copy
+ * could not be made (DUPCLASS r2, R29 #1): the caller then fails closed --
+ * load refuses the chunk, save refuses with CEP_ALLOC -- so whether a row is
+ * live never depends on an allocation succeeding. */
+#ifdef CAVEWII_PRESERVE_TEST
+static int s_test_fail_normalise;
+void chunk_entities_test_fail_normalise(int n) { s_test_fail_normalise = n; }
+#endif
+static bool entity_row_beta_normalised(const nbt_node* comp, nbt_node** out) {
+	*out = NULL;
+	if(!entity_beta_normalise((nbt_node*)comp, false, NULL))
+		return true;
+#ifdef CAVEWII_PRESERVE_TEST
+	if(s_test_fail_normalise > 0) {
+		s_test_fail_normalise--;
+		return false;
+	}
+#endif
+	nbt_node* copy = nbt_clone((nbt_node*)comp);
+	if(!copy)
+		return false;
+	bool oom = false;
+	entity_beta_normalise(copy, true, &oom);
+	if(oom) {
+		nbt_free(copy);
+		return false;
+	}
+	*out = copy;
+	return true;
+}
+static bool entity_row_has_cavewii_key(const nbt_node* comp) {
+	struct list_head* p;
+	list_for_each(p, &comp->payload.tag_compound->entry) {
+		const nbt_node* n = list_entry(p, struct nbt_list, entry)->data;
+		if(n && n->name && !strncmp(n->name, "CaveWii", 7))
+			return true;
+	}
+	return false;
+}
+/* The pair build_entity writes on EVERY record it emits (CaveWiiType = the
+ * kind, CaveWiiRuntimeId = source_id), each once. Unlike
+ * entity_has_legacy_provenance this admits runtime id 0: CaveWii writes it
+ * for a record that has no runtime identity yet (a death-journal drop, an
+ * imported entity regenerated before it got one). */
+static bool entity_has_cavewii_pair(const nbt_node* comp,
+									const struct archived_entity* decoded) {
+	const nbt_node *type = NULL, *runtime_id = NULL;
+	struct list_head* p;
+	list_for_each(p, &comp->payload.tag_compound->entry) {
+		const nbt_node* n = list_entry(p, struct nbt_list, entry)->data;
+		if(!n || !n->name)
+			continue;
+		if(!strcmp(n->name, "CaveWiiType")) {
+			if(type)
+				return false;
+			type = n;
+		} else if(!strcmp(n->name, "CaveWiiRuntimeId")) {
+			if(runtime_id)
+				return false;
+			runtime_id = n;
+		}
+	}
+	uint32_t value;
+	return type && type->type == TAG_INT
+		&& type->payload.tag_int == (int32_t)decoded->kind && runtime_id
+		&& read_u32(comp, "CaveWiiRuntimeId", &value)
+		&& value == decoded->source_id;
+}
+static enum entity_row_admission entity_row_admit_exact(const nbt_node* comp,
+	w_coord_t x, w_coord_t z, struct archived_entity* out) {
+	/* DUPCLASS r3 (R29b #1): every allocation this probe makes -- the item
+	 * record reads of an EntityItem's Item and a cart's cargo (twice for a
+	 * pure-foreign row: decode, then the owned certificate), the deletion
+	 * proof of a runtime-id-0 row, the Beta-normalisation copy in
+	 * entity_row_admit -- surfaces as ROW_OOM: the load fails, the save fails
+	 * with CEP_ALLOC. A failed read pins the stack, and a pin decided
+	 * live/opaque before: skip-then-delete (or keep-and-append) on a guess. */
+	bool oom = false;
+	bool parsed = parse_entity(comp, x, z, out, &oom);
+	if(oom)
+		return ROW_OOM;
+	if(!parsed)
+		return ROW_REJECTED;
+	if(entity_row_has_cavewii_key(comp)) {
+		if(!entity_has_cavewii_pair(comp, out))
+			return ROW_OPAQUE;
+		if(out->source_id)
+			return ROW_LIVE; /* paired legacy provenance: runtime-id owner */
+		/* DUPCLASS r2 (R29 #2): runtime id 0 (a death-journal drop,
+		 * death_drop_recovery.c) has no runtime identity for the save to
+		 * match, so it is live only when the codec re-derives it byte for
+		 * byte -- exactly the set-path ownership chunk_entities_preserve
+		 * applies to it. Otherwise it stays opaque and verbatim. */
+		if(out->kind == ARCHIVED_ENTITY_PRIMED_TNT
+		   && out->data.primed_tnt.legacy_block_backed)
+			return ROW_LIVE; /* released legacy schema: owned by its block
+			                  * triple, unchanged by DUPCLASS (residual) */
+		bool safe = entity_native_deletion_safe_oom(comp, out, &oom);
+		return oom ? ROW_OOM : safe ? ROW_LIVE : ROW_OPAQUE;
+	}
+	struct archived_entity probe;
+	bool owned = entity_beta_import_owned(comp, x, z, &probe, &oom);
+	return oom ? ROW_OOM : owned ? ROW_LIVE : ROW_OPAQUE;
+}
+/* Same bytes in, same answer out: the loader and the save-side preserve both
+ * judge a pure-foreign row by its Beta reading (entity_row_beta_normalised). */
+static enum entity_row_admission entity_row_admit(const nbt_node* comp,
+	w_coord_t x, w_coord_t z, struct archived_entity* out) {
+	if(comp && comp->type == TAG_COMPOUND && comp->payload.tag_compound
+	   && !entity_row_has_cavewii_key(comp)) {
+		nbt_node* norm;
+		if(!entity_row_beta_normalised(comp, &norm))
+			return ROW_OOM;
+		if(norm) {
+			enum entity_row_admission a = entity_row_admit_exact(norm, x, z, out);
+			nbt_free(norm);
+			return a;
+		}
+	}
+	return entity_row_admit_exact(comp, x, z, out);
 }
 
 bool chunk_entities_parse(const nbt_node* entities_list, w_coord_t chunk_x,
@@ -1504,14 +1964,36 @@ bool chunk_entities_parse(const nbt_node* entities_list, w_coord_t chunk_x,
 	if(!out->entities)
 		return false;
 
+	size_t opaque = 0;
+	const char* opaque_id = NULL;
 	list_for_each(pos, &entities_list->payload.tag_list->entry) {
 		const nbt_node* comp = list_entry(pos, struct nbt_list, entry)->data;
 		/* Mirror the counting skip so allocated slots always cover successes. */
 		if(!comp || comp->type != TAG_COMPOUND)
 			continue;
-		if(parse_entity(comp, chunk_x, chunk_z, &out->entities[out->count]))
+		/* DUPCLASS: admitted live iff CaveWii can write it back (see
+		 * entity_row_admit); an unwritable row stays opaque and verbatim. */
+		enum entity_row_admission a = entity_row_admit(comp, chunk_x, chunk_z,
+			&out->entities[out->count]);
+		if(a == ROW_OOM) { /* R29 #1: never admit or skip on a guess */
+			free(out->entities);
+			out->entities = NULL;
+			out->count = 0;
+			return false;
+		}
+		if(a == ROW_LIVE) {
 			out->count++;
+		} else if(a == ROW_OPAQUE) {
+			if(!opaque++) {
+				const nbt_node* id = find_child(comp, "id");
+				opaque_id = id && id->type == TAG_STRING ? id->payload.tag_string : NULL;
+			}
+			memset(&out->entities[out->count], 0, sizeof(out->entities[0]));
+		}
 	}
+	if(opaque) /* one line per chunk, counted */
+		fprintf(stderr, "[entity_import] skipped unwritable rows=%zu id=%s chunk=(%d,%d)\n",
+				opaque, opaque_id ? opaque_id : "?", (int)chunk_x, (int)chunk_z);
 	if(out->count == 0) {
 		free(out->entities);
 		out->entities = NULL;
@@ -1652,43 +2134,19 @@ static bool beta_vector_shape(const nbt_node* n, nbt_type element_type,
 	return seen == count;
 }
 
+/* SAVE-C: an EntityItem's stack is owned whenever Beta's ItemStack reads it:
+ * id (short) and Count (byte) present, Damage a short or absent (getShort ->
+ * 0, ItemStack.java:103-108, NBTTagCompound.java:124-133). Extra keys (a
+ * later version's "tag"/"ench", a Bukkit key) do not block it: Beta drops
+ * them, CaveWii keeps them as an import template (item_nbt_capture) while the
+ * stack fits one, and an unchanged row keeps its bytes. Damage stored as an
+ * Int is a deliberate, signed-off difference: Beta's getShort cast throws
+ * (ClassCastException) and the whole chunk fails to load; CaveWii reads the
+ * Int's value and writes it back as Beta's Short (least loss, no crash). */
 static bool beta_item_payload_owned(const nbt_node* item,
-								struct item_data* decoded) {
-	if(!item || item->type != TAG_COMPOUND || !item->payload.tag_compound)
-		return false;
-	unsigned mask = 0;
-	struct list_head* p;
-	list_for_each(p, &item->payload.tag_compound->entry) {
-		const nbt_node* n = list_entry(p, struct nbt_list, entry)->data;
-		unsigned bit = 0;
-		nbt_type type = TAG_INVALID;
-		if(n && n->name && !strcmp(n->name, "id")) {
-			bit = 1u << 0;
-			type = TAG_SHORT;
-		} else if(n && n->name && !strcmp(n->name, "Count")) {
-			bit = 1u << 1;
-			type = TAG_BYTE;
-		} else if(n && n->name && !strcmp(n->name, "Damage")) {
-			bit = 1u << 2;
-			type = TAG_SHORT;
-		} else
-			return false;
-		if(n->type != type || (mask & bit))
-			return false;
-		mask |= bit;
-	}
-	if(mask != 0x7u || !parse_item(item, decoded)
-	   || item_data_pinned(decoded))
-		return false;
-	nbt_node* emitted = calloc(1, sizeof(*emitted));
-	if(!emitted)
-		return false;
-	bool ok = item_nbt_emit(emitted, decoded, -1);
-	nbt_node unnamed = *item;
-	unnamed.name = NULL;
-	ok = ok && item_nbt_equal(&unnamed, emitted);
-	nbt_free(emitted);
-	return ok;
+								struct item_data* decoded, bool* oom) {
+	return beta_item_scalars_reconcilable(item) && parse_item(item, decoded, oom)
+		&& !item_data_pinned(decoded);
 }
 
 /* IMP-ENTITY-PRESERVE: Beta EnumArt titles [740c583 EnumArt.java], kept
@@ -1816,20 +2274,51 @@ static bool beta_nonliving_owned(const nbt_node* comp, const char* id,
 }
 
 /* Strict ownership for the exact pure-Beta records admitted from the recovered
- * world. Every admitted scalar is represented by archived_entity; unknown,
- * duplicate or wrong-type tags remain outside this destructive set path. */
+ * world. Every admitted scalar is represented by archived_entity; duplicate or
+ * wrong-type Beta tags remain outside this destructive set path.
+ * SAVE-C: a tag Beta does not know (CraftBukkit's WorldUUIDMost/Least and
+ * UUIDMost/Least, Bukkit.*, Dimension, MCEdit keys) does not block ownership.
+ * Beta's Entity.readFromNBT reads only its own keys (Entity.java:843-874) and
+ * ChunkLoader writes every entity as a fresh compound from writeToNBT
+ * (ChunkLoader.java:150-165, Entity.java:829-841), so Beta drops them at the
+ * first save. CaveWii keeps an unchanged row byte-for-byte (the retain plan)
+ * and regenerates a changed one, as Beta does. CaveWii* keys are never
+ * unknown: they are provenance and keep the legacy paths. */
 static bool entity_beta_import_owned(const nbt_node* comp, w_coord_t x,
 									 w_coord_t z,
-									 struct archived_entity* decoded) {
-	if(!parse_entity(comp, x, z, decoded) || decoded->source_id != 0)
+									 struct archived_entity* decoded,
+									 bool* oom) {
+	if(!parse_entity(comp, x, z, decoded, oom) || decoded->source_id != 0)
 		return false;
 	const char* id = NULL;
 	unsigned common = 0, specific = 0;
+	/* DUPCLASS: EntityPigZombie's "Anger" (setShort, EntityPigZombie.java:
+	 * 43-53) and EntitySlime's "Size" (setInteger, EntitySlime.java:48-58)
+	 * are Beta keys only for those two classes; for any other id Beta
+	 * ignores them like any unknown key. */
+	const nbt_node* id_node = find_child(comp, "id");
+	const char* pre_id = id_node && id_node->type == TAG_STRING
+		? id_node->payload.tag_string : NULL;
+	bool pig_zombie = pre_id && !strcmp(pre_id, "PigZombie");
+	bool slime = pre_id && !strcmp(pre_id, "Slime");
+	/* C35: EntityTNTPrimed's "Fuse" (setByte, EntityTNTPrimed.java:89-92)
+	 * and EntityFallingSand's "Tile" (setByte, EntityFallingSand.java:94-97)
+	 * are Beta keys only for those two classes. */
+	bool tnt = pre_id && !strcmp(pre_id, "PrimedTnt");
+	bool sand = pre_id && !strcmp(pre_id, "FallingSand");
+	bool class_tag = false;
 	struct list_head* p;
 	list_for_each(p, &comp->payload.tag_compound->entry) {
 		const nbt_node* n = list_entry(p, struct nbt_list, entry)->data;
 		if(!n || !n->name)
 			return false;
+		if((tnt && !strcmp(n->name, "Fuse"))
+		   || (sand && !strcmp(n->name, "Tile"))) {
+			if(n->type != TAG_BYTE || class_tag)
+				return false;
+			class_tag = true;
+			continue;
+		}
 		unsigned bit = 0;
 		nbt_type type = TAG_INVALID;
 		if(!strcmp(n->name, "id")) { bit = 1u << 0; type = TAG_STRING; }
@@ -1887,7 +2376,10 @@ static bool entity_beta_import_owned(const nbt_node* comp, w_coord_t x,
 		else if(!strcmp(n->name, "shake")) { bit = 1u << 28; type = TAG_BYTE; }
 		else if(!strcmp(n->name, "inGround")) { bit = 1u << 29; type = TAG_BYTE; }
 		else if(!strcmp(n->name, "player")) { bit = 1u << 30; type = TAG_BYTE; }
-		else return false;
+		else if(pig_zombie && !strcmp(n->name, "Anger")) { bit = 1u << 31; type = TAG_SHORT; }
+		else if(slime && !strcmp(n->name, "Size")) { bit = 1u << 31; type = TAG_INT; }
+		else if(!strncmp(n->name, "CaveWii", 7)) return false;
+		else continue; /* SAVE-C: a key Beta ignores (see above) */
 		if(n->type != type || (specific & bit))
 			return false;
 		specific |= bit;
@@ -1901,7 +2393,7 @@ static bool entity_beta_import_owned(const nbt_node* comp, w_coord_t x,
 		return false;
 	const nbt_node* fall = find_child(comp, "FallDistance");
 	if(!isfinite(fall->payload.tag_float) || fall->payload.tag_float < 0.0f
-	   || fall->payload.tag_float > 4096.0f
+	   || fall->payload.tag_float > ARCHIVED_FALL_DISTANCE_MAX
 	   || fall->payload.tag_float != decoded->fall_distance)
 		return false;
 
@@ -1917,7 +2409,7 @@ static bool entity_beta_import_owned(const nbt_node* comp, w_coord_t x,
 		   || age->payload.tag_short != decoded->data.item.age)
 			return false;
 		struct item_data exact;
-		return beta_item_payload_owned(find_child(comp, "Item"), &exact);
+		return beta_item_payload_owned(find_child(comp, "Item"), &exact, oom);
 	}
 	if(decoded->kind == ARCHIVED_ENTITY_PAINTING
 	   || decoded->kind == ARCHIVED_ENTITY_MINECART
@@ -1929,12 +2421,70 @@ static bool entity_beta_import_owned(const nbt_node* comp, w_coord_t x,
 	if(decoded->kind == ARCHIVED_ENTITY_ARROW)
 		return !strcmp(id, "Arrow") && specific == 0x7f800000u
 			&& beta_arrow_record_exact(comp);
+	/* C35 IMPPROJ: exact pure-Beta PrimedTnt / FallingSand / Snowball. The
+	 * common Fire/Air travel through the runtime unchanged (SAVE-C, the
+	 * carts' and arrows' rule). Entity.readFromNBT zeroes a Motion
+	 * component above 10 (Entity.java:851-862) where the runtime would keep
+	 * it, so such a row is not owned (kept verbatim). */
+	if(decoded->kind == ARCHIVED_ENTITY_PRIMED_TNT
+	   || decoded->kind == ARCHIVED_ENTITY_FALLING_SAND
+	   || decoded->kind == ARCHIVED_ENTITY_SNOWBALL) {
+		const nbt_node* motion = find_child(comp, "Motion");
+		struct list_head* q;
+		list_for_each(q, &motion->payload.tag_list->entry) {
+			double m = list_entry(q, struct nbt_list, entry)->data
+				->payload.tag_double;
+			if(!(fabs(m) <= 10.0))
+				return false;
+		}
+	}
+	if(decoded->kind == ARCHIVED_ENTITY_PRIMED_TNT) {
+		/* Fuse -128..80 (parse_entity); a negative byte is its Beta
+		 * reading 0 (EntityTNTPrimed.java:67,96). */
+		const struct archived_primed_tnt_state* t = &decoded->data.primed_tnt;
+		int8_t fuse = find_child(comp, "Fuse")->payload.tag_byte;
+		return tnt && specific == 0 && class_tag && !t->explosion_pending
+			&& !t->legacy_block_backed && (fuse < 0 ? 0 : fuse) == t->fuse;
+	}
+	if(decoded->kind == ARCHIVED_ENTITY_FALLING_SAND)
+		/* parse_entity admits Tile 0 (dies on its first update,
+		 * EntityFallingSand.java:55-59) and the default-placement blocks
+		 * (beta_default_place_block); the byte reads & 0xff (:101). */
+		return sand && specific == 0 && class_tag
+			&& (uint8_t)find_child(comp, "Tile")->payload.tag_byte
+				== decoded->data.falling_sand.block_id;
+	if(decoded->kind == ARCHIVED_ENTITY_SNOWBALL) {
+		/* xTile/yTile/zTile/inTile/shake/inGround (bits 23-26, 28, 29),
+		 * EntitySnowball.java:236-244; since r2 any stuck (inGround 1) or
+		 * shaking state is carried by the runtime (:124-150).
+		 */
+		if(strcmp(id, "Snowball") || specific != 0x37800000u
+		   || decoded->data.egg.owner_source_id != UINT32_MAX
+		   || decoded->data.egg.age != 0)
+			return false;
+		/* r2: any values, carried by the runtime; an inGround byte other
+		 * than 0/1 (Beta reads `== 1`) would be rewritten, so it is not
+		 * owned. */
+		const struct archived_egg_state* g = &decoded->data.egg;
+		int8_t ground = find_child(comp, "inGround")->payload.tag_byte;
+		return find_child(comp, "xTile")->payload.tag_short == g->x_tile
+			&& find_child(comp, "yTile")->payload.tag_short == g->y_tile
+			&& find_child(comp, "zTile")->payload.tag_short == g->z_tile
+			&& (uint8_t)find_child(comp, "inTile")->payload.tag_byte == g->in_tile
+			&& (uint8_t)find_child(comp, "shake")->payload.tag_byte == g->shake
+			&& (ground == 0 || ground == 1) && (ground == 1) == g->in_ground;
+	}
 	if(decoded->kind != ARCHIVED_ENTITY_MONSTER
 	   || (strcmp(id, "Creeper") && strcmp(id, "Zombie")
 		   && strcmp(id, "Skeleton") && strcmp(id, "Chicken")
 		   && strcmp(id, "Spider") && strcmp(id, "Cow")
 		   && strcmp(id, "Squid") && strcmp(id, "Pig")
-		   && strcmp(id, "Sheep") && strcmp(id, "Wolf")))
+		   && strcmp(id, "Sheep") && strcmp(id, "Wolf")
+		   /* DUPCLASS: the rest of Beta's living mobs; Ghast and Giant write
+		    * only EntityLiving's tags (EntityGhast.java, EntityGiantZombie.java
+		    * have no writeEntityToNBT). */
+		   && strcmp(id, "PigZombie") && strcmp(id, "Slime")
+		   && strcmp(id, "Ghast") && strcmp(id, "Giant")))
 		return false;
 	unsigned required = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 5);
 	bool creeper = !strcmp(id, "Creeper");
@@ -1945,6 +2495,8 @@ static bool entity_beta_import_owned(const nbt_node* comp, w_coord_t x,
 		expected |= (1u << 8) | (1u << 9);
 	else if(!strcmp(id, "Wolf"))
 		expected |= (1u << 10) | (1u << 11) | (1u << 12);
+	else if(!strcmp(id, "PigZombie") || !strcmp(id, "Slime"))
+		expected |= 1u << 31;
 	if((creeper && specific != expected
 		&& specific != (expected | (1u << 6)))
 	   || (!creeper && specific != expected))
@@ -2002,6 +2554,18 @@ static bool entity_beta_import_owned(const nbt_node* comp, w_coord_t x,
 			&& !strcmp(decoded->data.monster.wolf_owner,
 				owner->payload.tag_string);
 	}
+	if(!strcmp(id, "PigZombie"))
+		return find_child(comp, "Anger")->payload.tag_short
+			== decoded->data.monster.anger;
+	if(!strcmp(id, "Slime")) {
+		/* parse_entity maps Size 0/1/3 to the three CaveWii slime ids;
+		 * any other size has no exact runtime form. */
+		int32_t size = find_child(comp, "Size")->payload.tag_int;
+		int32_t mid = decoded->data.monster.monster_id;
+		return (size == 0 && mid == MONSTER_SLIME_SMALL)
+			|| (size == 1 && mid == MONSTER_SLIME_MEDIUM)
+			|| (size == 3 && mid == MONSTER_SLIME_BIG);
+	}
 	return specific == required;
 }
 
@@ -2035,31 +2599,6 @@ static bool entity_has_legacy_provenance(
 	uint32_t value;
 	return read_u32(comp, "CaveWiiRuntimeId", &value)
 		&& value != 0 && value == decoded->source_id;
-}
-
-/* A malformed record from the supported pure-Beta recovery cohort must never
- * fall through to the Pos-based preserving rewrite: that would normalize an
- * invalid/unknown Beta field while retaining the same apparent owner. Proven
- * legacy CaveWii records keep the legacy preserving path. Paintings, minecarts
- * and boats are owned (IMP-ENTITY-PRESERVE) but deliberately NOT in this
- * fail-closed cohort: an unowned variant of them (e.g. a server-plugin tag)
- * takes the preserving merge instead of blocking the save; other Beta kinds
- * (arrows, etc.) remain outside this bounded repair. */
-static bool entity_beta_import_cohort(const nbt_node* comp,
-									 const struct archived_entity* decoded) {
-	const nbt_node* id = find_child(comp, "id");
-	if(!id || id->type != TAG_STRING || !id->payload.tag_string)
-		return false;
-	const char* value = id->payload.tag_string;
-	bool supported = !strcmp(value, "Item") || !strcmp(value, "Creeper")
-		|| !strcmp(value, "Zombie") || !strcmp(value, "Skeleton")
-		|| !strcmp(value, "Chicken") || !strcmp(value, "Spider")
-		|| !strcmp(value, "Cow") || !strcmp(value, "Squid")
-		|| !strcmp(value, "Pig") || !strcmp(value, "Sheep")
-		|| !strcmp(value, "Wolf");
-	if(!supported)
-		return false;
-	return !entity_has_legacy_provenance(comp, decoded);
 }
 
 /* Deleting a native record is safe only when the runtime codec accounts for
@@ -2156,14 +2695,15 @@ static bool arrow_rename_tags(nbt_node* rec, bool to_legacy) {
 	return true;
 }
 
-static bool entity_native_deletion_safe(const nbt_node* old,
-	struct archived_entity* decoded) {
+static bool entity_native_deletion_safe_oom(const nbt_node* old,
+	struct archived_entity* decoded, bool* oom) {
 	struct chunk_entities one={.entities=decoded,.count=1};
 	void* arena=NULL;
 	struct nbt_list* list=chunk_entities_build(&one,&arena);
 	nbt_node* exact=item_nbt_clone_lossless(old);
+	if(!list || !exact) *oom = true;
 	bool same=list && exact && !list_empty(&list->entry)
-		&& item_nbt_equal(exact,list_entry(list->entry.flink,struct nbt_list,entry)->data);
+		&& item_nbt_equal_checked(exact,list_entry(list->entry.flink,struct nbt_list,entry)->data, oom);
 	/* save-enc-1030: every build before it wrote the legacy footprint (the
 	 * wolf/pig/pig-zombie/creeper tags on every monster, an empty cart Items
 	 * list typed TAG_COMPOUND). Those records are still byte-proven against
@@ -2176,8 +2716,9 @@ static bool entity_native_deletion_safe(const nbt_node* old,
 		|| decoded->kind == ARCHIVED_ENTITY_MINECART;
 	if(!same && list && footprint_kind) {
 		base=chunk_entities_build_ex(&one,&legacy_arena,true);
+		if(!base) *oom = true;
 		same=base && exact && !list_empty(&base->entry)
-			&& item_nbt_equal(exact,list_entry(base->entry.flink,struct nbt_list,entry)->data);
+			&& item_nbt_equal_checked(exact,list_entry(base->entry.flink,struct nbt_list,entry)->data, oom);
 	}
 	/* Released native schemas that predate the current encoding, each proven
 	 * by rewriting a freshly encoded clone into that exact historical shape; no
@@ -2189,7 +2730,11 @@ static bool entity_native_deletion_safe(const nbt_node* old,
 	 *    The no-Air check is also kept for a short Age (the pre-existing
 	 *    "current encoding minus Air" proof the preserve/storm tests pin). */
 	bool item = decoded->kind == ARCHIVED_ENTITY_ITEM;
-	bool legacy_kind = item || decoded->kind == ARCHIVED_ENTITY_MONSTER;
+	bool monster = decoded->kind == ARCHIVED_ENTITY_MONSTER;
+	/* SAVE-C: every non-mob kind gained the common Air scalar (items before,
+	 * carts/boats/paintings/arrows/throwables with SAVE-C); a record written
+	 * without it is proven by the strip_air variant below. */
+	bool legacy_kind = true;
 	/* The variants run over BOTH encodings: the legacy footprint is the true
 	 * historical base, and the current one keeps every pre-existing proof
 	 * (fixtures that rewrite the current encoding into an old shape). Either
@@ -2201,14 +2746,15 @@ static bool entity_native_deletion_safe(const nbt_node* old,
 		&& !list_empty(&bases[b]->entry) && variant < 3; variant++) {
 		bool int_tags = variant != 1;
 		bool strip_air = variant != 0;
-		if(strip_air && (!item || find_child(old, "Air")))
+		if(strip_air && (monster || find_child(old, "Air")))
 			continue;
+		if(!strip_air && !item && !monster)
+			continue; /* int_tags rewrites only item/mob tags */
 		nbt_node* legacy = item_nbt_clone_lossless(
 			list_entry(bases[b]->entry.flink, struct nbt_list, entry)->data);
-		if(!legacy)
-			break;
+		if(!legacy) { *oom = true; break; }
 		legacy_shape(legacy, decoded->kind, int_tags, strip_air);
-		same = item_nbt_equal(old, legacy);
+		same = item_nbt_equal_checked(old, legacy, oom);
 		nbt_free(legacy);
 	}
 	/* ci-1101/41 item 12: the arrow schema before Beta's player/shake names
@@ -2218,14 +2764,48 @@ static bool entity_native_deletion_safe(const nbt_node* old,
 		nbt_node* legacy = item_nbt_clone_lossless(
 			list_entry(list->entry.flink, struct nbt_list, entry)->data);
 		if(legacy) {
-			if(arrow_rename_tags(legacy, true))
-				same = item_nbt_equal(old, legacy);
+			if(arrow_rename_tags(legacy, true)) {
+				/* SAVE-C: that schema also predates the common Air. */
+				if(!find_child(old, "Air"))
+					legacy_shape(legacy, decoded->kind, false, true);
+				same = item_nbt_equal_checked(old, legacy, oom);
+			} else *oom = true;
 			nbt_free(legacy);
-		}
+		} else *oom = true;
+	}
+	/* C35: the snowball schema before Beta's six tile tags (and, before
+	 * SAVE-C, the common Air), otherwise this exact encoding. */
+	if(!same && list && !list_empty(&list->entry)
+	   && decoded->kind == ARCHIVED_ENTITY_SNOWBALL) {
+		nbt_node* legacy = item_nbt_clone_lossless(
+			list_entry(list->entry.flink, struct nbt_list, entry)->data);
+		if(legacy) {
+			static const char* const beta_tile_tags[] = {
+				"xTile", "yTile", "zTile", "inTile", "shake", "inGround",
+			};
+			struct list_head *p, *next;
+			list_for_each_safe(p, next, &legacy->payload.tag_compound->entry) {
+				struct nbt_list* w = list_entry(p, struct nbt_list, entry);
+				for(size_t k = 0; w->data && w->data->name && k < 6; k++)
+					if(!strcmp(w->data->name, beta_tile_tags[k])) {
+						list_del(p); nbt_free(w->data); free(w);
+						break;
+					}
+			}
+			if(!find_child(old, "Air"))
+				legacy_shape(legacy, decoded->kind, false, true);
+			same = item_nbt_equal_checked(old, legacy, oom);
+			nbt_free(legacy);
+		} else *oom = true;
 	}
 	nbt_free(exact);chunk_entities_build_free(arena);
 	chunk_entities_build_free(legacy_arena);
 	return same;
+}
+
+static bool entity_native_deletion_safe(const nbt_node* old,
+	struct archived_entity* decoded) {
+	return entity_native_deletion_safe_oom(old, decoded, &s_deletion_proof_oom);
 }
 
 /* lava-aabb-0924/H1: last fail-closed exit taken (see the header). Written on
@@ -2526,7 +3106,12 @@ static int u32_cmp(const void* x, const void* y) {
 static bool retain_kind(enum archived_entity_kind kind) {
 	return kind == ARCHIVED_ENTITY_ITEM || kind == ARCHIVED_ENTITY_MONSTER
 		|| kind == ARCHIVED_ENTITY_MINECART || kind == ARCHIVED_ENTITY_BOAT
-		|| kind == ARCHIVED_ENTITY_PAINTING;
+		|| kind == ARCHIVED_ENTITY_PAINTING
+		/* C35: an imported TNT/faller/snowball not yet ticked (and so
+		 * re-encoding identically) keeps its exact Beta bytes too. */
+		|| kind == ARCHIVED_ENTITY_PRIMED_TNT
+		|| kind == ARCHIVED_ENTITY_FALLING_SAND
+		|| kind == ARCHIVED_ENTITY_SNOWBALL;
 }
 /* Canonical bytes of one record with its runtime id zeroed. */
 static struct buffer retain_encode(const struct archived_entity* e) {
@@ -2593,8 +3178,12 @@ static void imported_retain_plan(const nbt_node* rows,
 		const nbt_node* old = list_entry(p, struct nbt_list, entry)->data;
 		struct archived_entity decoded;
 		size_t row = j++;
-		if(!parse_entity(old, x, z, &decoded) || !retain_kind(decoded.kind)
-		   || !entity_beta_import_owned(old, x, z, &decoded))
+		/* A read that failed for lack of memory only skips retention (the
+		 * row is regenerated from its live entity, as when `keep` itself
+		 * could not be allocated); it never decides live/opaque here. */
+		bool oom = false;
+		if(!parse_entity(old, x, z, &decoded, &oom) || !retain_kind(decoded.kind)
+		   || !entity_beta_import_owned(old, x, z, &decoded, &oom) || oom)
 			continue;
 		struct buffer b = retain_encode(&decoded);
 		if(!b.data)
@@ -2633,6 +3222,7 @@ static nbt_node* chunk_entities_preserve_impl(const nbt_node* original,
 	/* Review fix (7): the sub-code describes THIS call (CEP_NONE on success),
 	 * and the no-original clone reports its own OOM. */
 	preserve_note_fail(CEP_NONE);
+	s_deletion_proof_oom = false;
 	if(!original) {
 		nbt_node* fresh = nbt_clone((nbt_node*)generated);
 		if(!fresh) preserve_note_fail(CEP_CLONE);
@@ -2640,6 +3230,14 @@ static nbt_node* chunk_entities_preserve_impl(const nbt_node* original,
 	}
 	if(original->type!=TAG_LIST || generated->type!=TAG_LIST) {
 		preserve_note_fail(CEP_LIST_TYPE); return NULL;
+	}
+	if(current) {
+		size_t count = 0;
+		struct list_head* row;
+		list_for_each(row, &generated->payload.tag_list->entry) count++;
+		if(count != current->count) {
+			preserve_note_fail(CEP_COUNT_MISMATCH); return NULL;
+		}
 	}
 	if(native && current) {
 		/* Native runtime IDs can be remapped at reload, and journal drops can
@@ -2652,7 +3250,9 @@ static nbt_node* chunk_entities_preserve_impl(const nbt_node* original,
 		list_for_each(p,&original->payload.tag_list->entry) {
 			const nbt_node* old=list_entry(p,struct nbt_list,entry)->data;
 			struct archived_entity decoded;
-			if(!parse_entity(old,x,z,&decoded) || !entity_native_deletion_safe(old,&decoded)) {
+			enum entity_row_admission a = entity_row_admit(old,x,z,&decoded);
+			if(a == ROW_OOM) { preserve_note_fail(CEP_ALLOC); return NULL; }
+			if(a != ROW_LIVE || !entity_native_deletion_safe(old,&decoded)) {
 				complete=false;break;
 			}
 		}
@@ -2664,34 +3264,38 @@ static nbt_node* chunk_entities_preserve_impl(const nbt_node* original,
 	}
 	/* Destructive import reconciliation is all-or-nothing for runtime-admitted
 	 * originals. Mixing owned and unowned rows would let an unowned Pos match
-	 * consume an owned row's generated entity. Unsupported parse-rejected rows
-	 * may coexist and remain opaque; parse-admitted supported recovery IDs
-	 * without the exact paired legacy provenance markers fail closed below. */
+	 * consume an owned row's generated entity. Rows that are not live
+	 * (parse-rejected, or DUPCLASS-opaque: unwritable, entity_row_admit) never
+	 * reached the runtime; they coexist and stay verbatim. A live pure-foreign
+	 * row is owned by construction, so the old fail-closed import cohort
+	 * (CEP_IMPORT_COHORT) can no longer arise. */
 	bool imported_set = !native && current;
 	if(imported_set) {
 		struct list_head* p;
 		list_for_each(p, &original->payload.tag_list->entry) {
 			const nbt_node* old = list_entry(p, struct nbt_list, entry)->data;
 			struct archived_entity decoded;
-			bool parsed = parse_entity(old, x, z, &decoded);
-			if(parsed && entity_beta_import_owned(old, x, z, &decoded))
+			enum entity_row_admission a = entity_row_admit(old, x, z, &decoded);
+			if(a == ROW_OOM) { preserve_note_fail(CEP_ALLOC); return NULL; }
+			if(a != ROW_LIVE)
 				continue;
+			if(!entity_row_has_cavewii_key(old))
+				continue; /* DUPCLASS invariant: live + pure foreign == owned
+				           * (of its Beta reading, entity_row_admit) */
 			/* Imported chunks retain their foreign chunk-level marker after the
 			 * first save, but their admitted rows are now canonical CaveWii NBT.
 			 * Admit those rows to the same set only after exact byte proof; this
 			 * gives cold saves convergence without discarding legacy extensions. */
-			if(parsed && entity_has_legacy_provenance(old, &decoded)
+			/* R29 #2: the same pair predicate admission uses (a live id-0
+			 * row is byte-provable by construction, see entity_row_admit). */
+			if(entity_has_cavewii_pair(old, &decoded)
 			   && entity_native_deletion_safe(old, &decoded))
 				continue;
-			if(parsed && entity_beta_import_cohort(old, &decoded)) {
-				preserve_note_fail(CEP_IMPORT_COHORT); return NULL;
-			}
-			if(parsed) {
-				imported_set = false;
-				break;
-			}
+			imported_set = false;
+			break;
 		}
 	}
+	if(s_deletion_proof_oom) { preserve_note_fail(CEP_ALLOC); return NULL; }
 	nbt_node* out=nbt_clone((nbt_node*)original);
 	if(!out) { preserve_note_fail(CEP_CLONE); return NULL; }
 	bool* matched = NULL;
@@ -2735,7 +3339,26 @@ static nbt_node* chunk_entities_preserve_impl(const nbt_node* original,
 		nbt_node* old=owner->data;
 		size_t row = row_index++;
 		struct archived_entity decoded;
-		bool parsed = parse_entity(old, x, z, &decoded);
+		/* DUPCLASS: only a live row can be claimed; an opaque one (never
+		 * admitted) is kept byte-for-byte below like a parse-rejected one. */
+		enum entity_row_admission admitted = entity_row_admit(old, x, z, &decoded);
+		if(admitted == ROW_OOM)
+			PRESERVE_FAIL(CEP_ALLOC);
+		bool parsed = admitted == ROW_LIVE;
+		if(parsed && !native && !entity_row_has_cavewii_key(old)) {
+			/* DUPCLASS 2/2: a live row stored with a shape Beta reads
+			 * differently (repeated key, superseded cargo slot, unknown
+			 * Motive) is its Beta reading from here on; it was never kept by
+			 * the retain plan (not owned as stored), so the set path
+			 * regenerates it like Beta's fresh ChunkLoader compound. */
+			nbt_node* norm;
+			if(!entity_row_beta_normalised(old, &norm))
+				PRESERVE_FAIL(CEP_ALLOC);
+			if(norm) {
+				nbt_free(old);
+				owner->data = old = norm;
+			}
+		}
 		if(imported_set && parsed && keep && keep[row])
 			continue; /* unchanged pure-Beta row: exact bytes, exact doubles */
 		if(imported_set && parsed) {
@@ -2744,10 +3367,31 @@ static nbt_node* chunk_entities_preserve_impl(const nbt_node* original,
 			 * identical-position items all remove the old rows here. */
 			list_del(p); nbt_free(old); free(owner); continue;
 		}
-		/* Unknown/unparseable records were never admitted to runtime. Preserve
-		 * their bytes and never let a coincident position claim them. */
+		/* Unknown/unparseable/unwritable records were never admitted to
+		 * runtime. Preserve their bytes and never let a coincident position
+		 * claim them. */
 		if(!parsed)
 			continue;
+		/* DUPCLASS r3 (R29b #2): a live runtime-id-0 CaveWii row (a
+		 * death-journal drop) was admitted ONLY because the codec re-derives
+		 * it byte for byte (entity_row_admit), so the complete snapshot owns
+		 * it on its own, exactly as the imported set (above) and the native
+		 * path (entity_native_deletion_safe) do: its row is removed and, if
+		 * its entity still exists, the snapshot's record is appended below
+		 * (unmatched). This no longer depends on every OTHER row allowing
+		 * the set: before, a second CaveWii row with a runtime id and an
+		 * extra key turned the set off and a collected drop refused the save
+		 * (CEP_IMPORTED_UNMATCHED), and drops sharing a spot (a death
+		 * scatters several) hit DUP_OWNER: with no runtime id it could only
+		 * be matched by position, which is not identity. Legacy block-backed
+		 * primed TNT is not byte-proven and keeps its owner match (unchanged
+		 * residual). */
+		if(!native && current && decoded.source_id == 0
+		   && entity_row_has_cavewii_key(old)
+		   && !(decoded.kind == ARCHIVED_ENTITY_PRIMED_TNT
+				&& decoded.data.primed_tnt.legacy_block_backed)) {
+			list_del(p); nbt_free(old); free(owner); continue;
+		}
 		/* H2: indexed owner search (see owner_search). The pre-H2 scan failed
 		 * DUP_OWNER at the second owner, or at the FIRST one when there is no
 		 * current snapshot; generated count == current->count was checked
@@ -2764,7 +3408,7 @@ static nbt_node* chunk_entities_preserve_impl(const nbt_node* original,
 		if(!candidate) {
 			if(native && current) {
 				if(!entity_native_deletion_safe(old,&decoded))
-					PRESERVE_FAIL(CEP_NATIVE_UNSAFE);
+					PRESERVE_FAIL(s_deletion_proof_oom ? CEP_ALLOC : CEP_NATIVE_UNSAFE);
 				/* An explicit native snapshot authoritatively removes known
 				 * departed/dead owners. Unknown owners remain byte-preserved. */
 				list_del(p); nbt_free(old); free(owner); continue;
@@ -2829,7 +3473,8 @@ static nbt_node* chunk_entities_preserve_impl(const nbt_node* original,
 				replacement=item_nbt_write_list(saved,runtime->data.minecart.inventory,27,false);
 			else if(!strcmp(n->name,"Item") && runtime->kind==ARCHIVED_ENTITY_ITEM) {
 				struct item_data before;
-				if(!parse_item(saved,&before)) PRESERVE_FAIL(CEP_ITEM_PARSE);
+				bool before_oom = false; /* only id/Count/Damage are read below */
+				if(!parse_item(saved,&before,&before_oom)) PRESERVE_FAIL(CEP_ITEM_PARSE);
 				if(item_data_pinned(&runtime->data.item.item)) {
 					if(before.id!=runtime->data.item.item.id || before.count!=runtime->data.item.item.count
 					   || before.durability!=runtime->data.item.item.durability)
@@ -2909,6 +3554,42 @@ static nbt_node* chunk_entities_preserve_impl(const nbt_node* original,
 	return out;
 fail:
 	free(matched); free(keep); owner_index_free(&idx); nbt_free(out); return NULL;
+}
+
+bool chunk_entities_fresh_valid(const nbt_node* generated,
+	const struct chunk_entities* current, w_coord_t x, w_coord_t z) {
+	if(!current || (current->count && !current->entities)) return false;
+	nbt_node named = *generated;
+	named.name = "Entities";
+	struct buffer bytes = nbt_dump_binary(&named);
+	if(!bytes.data) return false;
+	nbt_node* tree = nbt_parse(bytes.data, bytes.len);
+	buffer_free(&bytes);
+	if(!tree) return false;
+	struct chunk_entities back = {0};
+	bool ok = chunk_entities_parse(tree, x, z, &back) && back.count == current->count;
+	for(size_t i = 0; ok && i < current->count; i++) {
+		const struct archived_entity *a = &current->entities[i], *b = &back.entities[i];
+		ok = a->kind == b->kind && a->source_id == b->source_id
+			&& !memcmp(a->pos, b->pos, sizeof a->pos);
+		if(ok && a->kind == ARCHIVED_ENTITY_ITEM)
+			ok = !item_data_pinned(&a->data.item.item)
+				&& a->data.item.item.id == b->data.item.item.id
+				&& a->data.item.item.count == b->data.item.item.count
+				&& a->data.item.item.durability == b->data.item.item.durability
+				&& a->data.item.item.nbt_record == b->data.item.item.nbt_record;
+		if(ok && a->kind == ARCHIVED_ENTITY_MINECART)
+			for(size_t j = 0; ok && j < 27; j++) {
+				const struct item_data *aa = &a->data.minecart.inventory[j],
+					*bb = &b->data.minecart.inventory[j];
+				ok = !item_data_pinned(aa) && aa->id == bb->id
+					&& aa->count == bb->count && aa->durability == bb->durability
+					&& aa->nbt_record == bb->nbt_record;
+			}
+	}
+	chunk_entities_free(&back);
+	nbt_free(tree);
+	return ok;
 }
 
 nbt_node* chunk_entities_preserve(const nbt_node* original,

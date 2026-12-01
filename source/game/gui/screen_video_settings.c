@@ -253,7 +253,7 @@ static void screen_video_settings_update(struct screen* s, float dt) {
 static void screen_video_settings_render2D(struct screen* s, int width, int height) {
 	(void)s;
 	if(screen_options_from_pause()) fep_fill(fep_rect(0, 0, width, height), 0, 0, 0, 180);
-	else if(!fep_backdrop(width, height, 90)) gutil_bg();
+	else if(!fep_backdrop(width, height, FEP_BACKDROP_WASH_MENU)) gutil_bg();
 	opt_text(32, 22, 28, 576, "Display", false);
 	struct fep_rect panel = opt_rect(32, 100, 576, 188);
 	fep_paper(panel); fep_bevel(panel);

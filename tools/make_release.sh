@@ -653,11 +653,18 @@ STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cavewii-release.XXXXXX")" || {
 	echo "[make-release] FAIL: could not create a staging temp dir" >&2
 	exit 6
 }
-cleanup_stage() { rm -rf "$STAGE_ROOT"; }
+# The file list of one git_show_batch call (outside STAGE_ROOT: never zipped).
+# The trap is set first, so a failed mktemp here still removes STAGE_ROOT.
+BATCH_LIST=""
+cleanup_stage() { rm -rf "$STAGE_ROOT" ${BATCH_LIST:+"$BATCH_LIST"}; }
 trap cleanup_stage EXIT
+BATCH_LIST="$(mktemp "${TMPDIR:-/tmp}/cavewii-release-list.XXXXXX")" || {
+	echo "[make-release] FAIL: could not create a staging list temp file" >&2
+	exit 6
+}
 
-APP_DIR="$STAGE_ROOT/apps/CavEX"
-mkdir -p "$APP_DIR" "$STAGE_ROOT/texturepacks" || exit 6
+APP_DIR="$STAGE_ROOT/apps/cavex-recrafted"
+mkdir -p "$APP_DIR/texturepacks" || exit 6
 
 git_show_file() {
 	# git_show_file <path-at-COMMIT> <dest-file>
@@ -667,6 +674,71 @@ git_show_file() {
 		echo "[make-release] FAIL: could not read $SRC from commit $GIT_SHA_SHORT" >&2
 		return 1
 	}
+}
+
+git_show_batch() {
+	# git_show_batch <dest-root>
+	# Stages every file listed in $BATCH_LIST -- one
+	# "<path-at-COMMIT><TAB><path-under-dest-root>" per line -- with ONE
+	# python3 process and ONE `git cat-file --batch`, instead of git_show_file's
+	# three process starts per file (a $(dirname) subshell, mkdir, git show).
+	# The file loops below stage ~180-325 files: on Windows that was ~1,000
+	# process starts and 32 of the 36 s of a packaging run
+	# (MAKE-RELEASE-TIMEOUT, 2026-11-26). The bytes are the same: `git show
+	# <commit>:<path>` and `cat-file --batch` both write the raw blob, with no
+	# line-ending, textconv or export-attribute conversion (which is why this
+	# is not `git archive`). Same failure rule as git_show_file: a path that
+	# is not a blob at $COMMIT fails the release.
+	# $GIT_SHA (the full hash step 4 resolved from $COMMIT), not the ref
+	# name: an ASCII object name whatever --commit was, and the exact commit.
+	"$PY" - "$REPO" "$GIT_SHA" "$GIT_SHA_SHORT" "$1" "$BATCH_LIST" <<'PYEOF'
+import os
+import subprocess
+import sys
+
+repo, commit, short, root, list_path = sys.argv[1:6]
+with open(list_path, "rb") as f:
+    lines = [ln for ln in f.read().split(b"\n") if ln]
+if not lines:
+    sys.exit(0)
+git = subprocess.Popen(["git", "-C", repo, "cat-file", "--batch"],
+                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+made = set()
+
+
+def fail(src):
+    sys.stderr.write("[make-release] FAIL: could not read %s from commit %s\n"
+                     % (src.decode("utf-8", "replace"), short))
+    git.kill()
+    sys.exit(1)
+
+
+for ln in lines:
+    src, sep, dest_rel = ln.partition(b"\t")
+    if not sep or not src or not dest_rel or b"\t" in dest_rel:
+        fail(ln)
+    # one request, one answer: nothing is buffered on either pipe
+    git.stdin.write(commit.encode("ascii") + b":" + src + b"\n")
+    git.stdin.flush()
+    header = git.stdout.readline().split()
+    if len(header) != 3 or header[1] != b"blob":
+        fail(src)
+    size = int(header[2])
+    data = git.stdout.read(size)
+    if len(data) != size or git.stdout.read(1) != b"\n":
+        fail(src)
+    dest = os.path.join(root, dest_rel.decode("utf-8"))
+    parent = os.path.dirname(dest)
+    if parent not in made:
+        os.makedirs(parent, exist_ok=True)
+        made.add(parent)
+    with open(dest, "wb") as out:
+        out.write(data)
+git.stdin.close()
+if git.wait() != 0:
+    sys.stderr.write("[make-release] FAIL: git cat-file --batch failed at commit %s\n" % short)
+    sys.exit(1)
+PYEOF
 }
 
 # 12a. boot.dol / icon.png / the .dol's own build artifacts.
@@ -681,13 +753,8 @@ git_show_file "icon.png" "$APP_DIR/icon.png" || exit 6
 	exit 6
 }
 
-# 12c. Default config. source/main.c loads "config.json" relative to
-#      whatever CWD a bare .dol boot resolves to, and
-#      docs/platform_perf_notes.md's "Running on Dolphin" section states
-#      plainly that this CWD "can be either" the SD card root or the app's
-#      own subfolder -- "staging both is harmless" -- exactly what
-#      tools/provision_wii_sd.ps1 already does for a physical card. So this
-#      script stages the fallback template at both locations.
+# 12c. Defaults live only inside the canonical app home; startup establishes
+#      this CWD for HBC, bare-DOL and Stage launches on the selected device.
 #
 #      The zip ships ONLY config_wii.json, never a config.json (ci-1101/05):
 #      config.json is the PLAYER'S file -- the game writes the multiplayer
@@ -715,41 +782,41 @@ if ! git -C "$REPO" cat-file -e "$COMMIT:config_wii.json" 2>/dev/null; then
 	exit 6
 fi
 
-for ROOT_DIR in "$STAGE_ROOT" "$APP_DIR"; do
+for ROOT_DIR in "$APP_DIR"; do
 	git_show_file "config_wii.json" "$ROOT_DIR/config_wii.json" || exit 6
 done
 
-# 12d. Shippable assets, staged at both the SD root and the app subfolder
-#      (same "staging both is harmless" reasoning as the config above).
+# 12d. Shippable assets inside the canonical app home only.
 while IFS= read -r REL; do
 	[ -n "$REL" ] || continue
-	git_show_file "$REL" "$STAGE_ROOT/$REL" || exit 6
-	git_show_file "$REL" "$APP_DIR/$REL" || exit 6
-done <<EOF
+	printf '%s\t%s\n' "$REL" "$REL"
+done > "$BATCH_LIST" <<EOF
 $INCLUDED_ASSETS
 EOF
+git_show_batch "$APP_DIR" || exit 6
 
 # 12d2. Optional Isabella II pack (card ISA-1, 2026-10-10): every file TRACKED
 #       under packs/isabella-ii/ at $COMMIT (never the working tree, so an
 #       untracked/dirty file cannot ship) is staged as
-#       texturepacks/isabella-ii/<rel>, where the in-game Texture Packs
+#       apps/cavex-recrafted/texturepacks/isabella-ii/<rel>, where the in-game Texture Packs
 #       screen lists it as 'isabella-ii'. It is a PARTIAL pack (files it
 #       lacks fall back to assets/, the Earth & Ash default since
 #       2026-10-10); the default config still selects assets/.
 #       File names may contain spaces ("About Isabella.txt"), hence the
 #       IFS= read -r loop and quoted paths throughout.
 ISA_PACK_SRC="packs/isabella-ii"
-ISA_PACK_DEST="texturepacks/isabella-ii"
+ISA_PACK_DEST="apps/cavex-recrafted/texturepacks/isabella-ii"
 ISA_PACK_FILES=""
 ISA_PACK_TRACKED="$(git -C "$REPO" ls-tree -r --name-only "$COMMIT" -- "$ISA_PACK_SRC")"
 while IFS= read -r REL; do
 	[ -n "$REL" ] || continue
 	DEST_REL="$ISA_PACK_DEST/${REL#"$ISA_PACK_SRC"/}"
-	git_show_file "$REL" "$STAGE_ROOT/$DEST_REL" || exit 6
+	printf '%s\t%s\n' "$REL" "$DEST_REL"
 	ISA_PACK_FILES="${ISA_PACK_FILES}${DEST_REL}"$'\n'
-done <<EOF
+done > "$BATCH_LIST" <<EOF
 $ISA_PACK_TRACKED
 EOF
+git_show_batch "$STAGE_ROOT" || exit 6
 if [ -n "$ISA_PACK_FILES" ]; then
 	echo "[make-release] optional pack $ISA_PACK_DEST/: $(printf '%s' "$ISA_PACK_FILES" | grep -c .) file(s) staged"
 else
@@ -768,9 +835,8 @@ fi
 #       (deterministic: no randomness, fixed seed). A failing test or build
 #       writes no zip (exit 6); a commit without the builder is refused
 #       (exit 3). The world is staged as saves/<TUTORIAL_WORLD_DIR>/ at the
-#       SD root AND under apps/CavEX/ -- the game opens "paths.worlds"
-#       = "saves" relative to its CWD, which can resolve to either place (the
-#       same "staging both is harmless" rule as config_wii.json and assets/).
+#       app home as a template. Startup copies it once to live saves/ without
+#       replacing existing tutorial progress.
 TUTORIAL_WORLD_DIR="CavEX Tutorial" # build_tutorial.py's DEFAULT_OUT dir name
 TUTORIAL_BUILDER="tools/tutorial_world/build_tutorial.py"
 TUTORIAL_TEST="tests/test_tutorial_build.py"
@@ -784,15 +850,16 @@ TUT_WORK="$(mktemp -d "${TMPDIR:-/tmp}/cavewii-tutorial.XXXXXX")" || {
 	echo "[make-release] FAIL: could not create a tutorial-world temp dir" >&2
 	exit 6
 }
-cleanup_stage() { rm -rf "$STAGE_ROOT" "$TUT_WORK"; }
+cleanup_stage() { rm -rf "$STAGE_ROOT" "$TUT_WORK" ${BATCH_LIST:+"$BATCH_LIST"}; }
 TUT_TRACKED="$(git -C "$REPO" ls-tree -r --name-only "$COMMIT" -- tools/tutorial_world)"
 while IFS= read -r REL; do
 	[ -n "$REL" ] || continue
-	git_show_file "$REL" "$TUT_WORK/src/$REL" || exit 6
-done <<EOF2
+	printf '%s\t%s\n' "$REL" "$REL"
+done > "$BATCH_LIST" <<EOF2
 $TUT_TRACKED
 $TUTORIAL_TEST
 EOF2
+git_show_batch "$TUT_WORK/src" || exit 6
 echo "[make-release] tutorial world: running $TUTORIAL_TEST (builds the whole world, ~1-2 min)"
 if ! "$PY" -B "$TUT_WORK/src/$TUTORIAL_TEST"; then
 	echo "[make-release] FAIL: $TUTORIAL_TEST failed at commit $GIT_SHA_SHORT; no release without a passing tutorial world." >&2
@@ -811,22 +878,22 @@ if [ ! -s "$TUT_OUT/level.dat" ] || [ "$TUT_REGION_OK" != 1 ]; then
 	echo "[make-release] FAIL: $TUTORIAL_BUILDER wrote no level.dat + region/*.mcr under $TUT_OUT" >&2
 	exit 6
 fi
-for ROOT_DIR in "$STAGE_ROOT" "$APP_DIR"; do
-	mkdir -p "$ROOT_DIR/saves" || exit 6
-	cp -R "$TUT_OUT" "$ROOT_DIR/saves/" || exit 6
+for ROOT_DIR in "$APP_DIR"; do
+	mkdir -p "$ROOT_DIR/templates" || exit 6
+	cp -R "$TUT_OUT" "$ROOT_DIR/templates/" || exit 6
 done
-TUTORIAL_FILES="$(cd "$STAGE_ROOT" && find "saves/$TUTORIAL_WORLD_DIR" -type f | LC_ALL=C sort)"
+TUTORIAL_FILES="$(cd "$STAGE_ROOT" && find "apps/cavex-recrafted/templates/$TUTORIAL_WORLD_DIR" -type f | LC_ALL=C sort)"
 echo "[make-release] tutorial world saves/$TUTORIAL_WORLD_DIR/: $(printf '%s\n' "$TUTORIAL_FILES" | grep -c .) file(s) staged (SD root + app folder)"
 
 # 12e. texturepacks/README.txt -- no Beta pack is ever bundled; the player
 #      supplies their own from a copy of Minecraft Beta 1.7.3 they own.
-cat > "$STAGE_ROOT/texturepacks/README.txt" <<'EOF'
-CaveWii_v2 ships NO Minecraft Beta 1.7.3 assets -- only the project's own
+cat > "$APP_DIR/texturepacks/README.txt" <<'EOF'
+CavEX: ReCrafted ships NO Minecraft Beta 1.7.3 assets -- only the project's own
 original/CC0/CC-BY default art and sound under assets/ (see
 assets/README.md for exact licenses and credits). This is a hard legal rule
 (no Mojang bytes ship in this release), not a missing feature.
 
-Default textures: Earth & Ash, original art made for CaveWii_v2 and
+Default textures: Earth & Ash, original art made for CavEX: ReCrafted and
 dedicated under CC0 1.0 (assets/earth-and-ash-manifest.json lists every
 file with its hash; licence text assets/CC0-1.0.txt).
 
@@ -836,7 +903,7 @@ Bonemouse, licensed under the Creative Commons Attribution 3.0 Unported
 License (CC BY 3.0 Unported), http://creativecommons.org/licenses/by/3.0/
 -- forum thread: http://www.minecraftforum.net/topic/242175-Isabella/ .
 Some of the Isabella II textures shipped here have been modified for
-CaveWii_v2. Its README.txt, unedited "About Isabella.txt" and LICENSE.txt
+CavEX: ReCrafted. Its README.txt, unedited "About Isabella.txt" and LICENSE.txt
 are inside that folder; the same About file and licence text also ship in
 LICENSES/Isabella-II/. Pick it on the in-game Texture Packs screen, where it
 is listed as 'isabella-ii'. It is a PARTIAL pack: every file it lacks (mobs,
@@ -853,7 +920,7 @@ the textures from your jar, the sounds and the C418 music from your
 resources folder. Without the resources folder you get textures only.
 
 Route 1 (recommended): the Pack Helper, a small desktop program
-  The Pack Helper (CaveWii Asset Importer) is a separate download. It is
+  The Pack Helper (CavEX: ReCrafted Asset Importer) is a separate download. It is
   NOT inside this SD-card zip, so you only need it on your PC. If you got a
   combined download, it is the "Pack Helper" folder next to the game files.
   It is three steps on one screen:
@@ -862,12 +929,12 @@ Route 1 (recommended): the Pack Helper, a small desktop program
     2. Choose your SD card (its top folder).
     3. Click "Import assets".
   It converts the files for the Wii, checks what it copied, and switches
-  CaveWii_v2 to the new pack (paths.texturepack and paths.audiopack in
+  CavEX: ReCrafted to the new pack (paths.texturepack and paths.audiopack in
   config.json) for your next start. Your originals, the bundled art and
   your saves are never touched. Beta-era Minecraft only: modern Java
   resource packs are not supported. Details: docs/pack_helper.md.
 
-Route 2: the command line (needs Python 3 and the CaveWii_v2 source)
+Route 2: the command line (needs Python 3 and the CavEX: ReCrafted source)
   Run tools/import_owned_beta_assets.py with --jar (your minecraft.jar),
   --resources (your resources folder, optional) and --sd (your SD card).
   It writes texturepacks/beta-1.7.3/ on the card. Add --dry-run first to
@@ -900,7 +967,7 @@ If a file is missing
   game is simply silent there. The importer tells you what it skipped.
   The music streams from the SD card.
 
-CaveWii_v2 never downloads, extracts, or redistributes Minecraft assets on
+CavEX: ReCrafted never downloads, extracts, or redistributes Minecraft assets on
 your behalf -- moving your own legally-owned files onto your own SD card is
 entirely your responsibility. Nothing in this project reads network content
 to obtain them.
@@ -935,7 +1002,7 @@ else
 	}
 	{
 		cat <<'EOF'
-CaveWii_v2 -- third-party component notices
+CavEX: ReCrafted -- third-party component notices
 ============================================
 
 This is a GENERATED skeleton (no repo-root NOTICE file existed at packaging
@@ -958,8 +1025,8 @@ textures are Earth & Ash, original art dedicated under CC0 1.0
   http://creativecommons.org/licenses/by/3.0/
   Forum thread: http://www.minecraftforum.net/topic/242175-Isabella/
   Textures by Bonemouse. Files derived from Isabella II (some of them
-  modified for CaveWii_v2) ship ONLY in the optional pack folder
-  texturepacks/isabella-ii/ (a pick-able, partial pack; files it lacks
+  modified for CavEX: ReCrafted) ship ONLY in the optional pack folder
+  apps/cavex-recrafted/texturepacks/isabella-ii/ (a pick-able, partial pack; files it lacks
   fall back to the Earth & Ash default in assets/): terrain.png,
   particles.png, gui/items.png, terrain/sun.png, terrain/moon.png,
   environment/clouds.png, gui/crafting.png, gui/furnace.png,
@@ -969,13 +1036,32 @@ textures are Earth & Ash, original art dedicated under CC0 1.0
   The pack's own "About Isabella.txt" ships UNEDITED in
   LICENSES/Isabella-II/ and in texturepacks/isabella-ii/.
   License file: LICENSES/Isabella-II/LICENSE.txt (also
-  texturepacks/isabella-ii/LICENSE.txt)
+  apps/cavex-recrafted/texturepacks/isabella-ii/LICENSE.txt)
+
+- Seasonal decorations (assets/seasonal/, packs/isabella-ii/seasonal/)
+  Seasonal art: CavEX ReCrafted contributors. The Christmas, Halloween and
+  Holy Week/Easter decorations shown on those dates (the December tiles,
+  icons, Santa-hat paintings and snowy logo; the Halloween harvest moon and
+  logo; the Holy Week and Easter tiles, icons, mob skins and logos) are
+  original decoration artwork dedicated under CC0 1.0 (assets/CC0-1.0.txt).
+  CC0 covers only our original decorations. It does not cover the
+  underlying Isabella II artwork (the Isabella II seasonal tiles are
+  modified Isabella II tiles, CC BY 3.0, Bonemouse, credited above) or
+  composites derived from the player's own imported Beta textures; their
+  existing attribution and licence notices still apply.
+  INSPIRATION ONLY: WhyJan's Christmas Texture Pack - December decoration ideas.
+    https://www.planetminecraft.com/texture-pack/whyjans-christmas-texture-pack-6713473/
+  INSPIRATION ONLY: Reddit user u/Expert-Profession-36 - red chest idea.
+  INSPIRATION ONLY: Christmas Paintings (CurseForge) - Santa-hat painting idea.
+  No files or pixels were copied from these reference packs. No
+  endorsement by any of them is implied. The boot credit cards end with a
+  "Seasonal art" card that summarises this entry.
 
 EOF
 		lic_line "cglm" "source/cglm/" "source/cglm/LICENSE.cglm" \
 			"MIT License. Copyright (c) 2015 Recep Aslantas. https://github.com/recp/cglm"
 		lic_line "cNBT (vendored subset, chmod222/cNBT)" "source/cNBT/" "" \
-			"Only the NBT archive source files CaveWii uses are vendored (source/cNBT/README.md), commit 3ff982eff62b01f7a67079a365b8fbf8a4b47423. Verified 2026-09-02 by reading the header embedded at the top of the vendored files themselves: \"THE BEER-WARE LICENSE\" (Revision 42), Lukas Niederbremer <webmaster@flippeh.de> and Clark Gaebel <cg.wowus.cg@gmail.com> -- NOT zlib, an earlier guess this note has corrected. Full text: LICENSES/cNBT.txt in a real release."
+			"Only the NBT archive source files CavEX: ReCrafted uses are vendored (source/cNBT/README.md), commit 3ff982eff62b01f7a67079a365b8fbf8a4b47423. Verified 2026-09-02 by reading the header embedded at the top of the vendored files themselves: \"THE BEER-WARE LICENSE\" (Revision 42), Lukas Niederbremer <webmaster@flippeh.de> and Clark Gaebel <cg.wowus.cg@gmail.com> -- NOT zlib, an earlier guess this note has corrected. Full text: LICENSES/cNBT.txt in a real release."
 		lic_line "lodepng" "source/lodepng/" "source/lodepng/LICENSE.lodepng" \
 			"zlib-style license. Copyright (c) 2005-2018 Lode Vandevenne. https://github.com/lvandeve/lodepng"
 		lic_line "parson" "source/parson/" "source/parson/LICENSE.parson" \
@@ -983,13 +1069,13 @@ EOF
 		lic_line "m-lib" "third_party/m-lib/" "third_party/m-lib/LICENSE.mlib" \
 			"BSD 2-Clause License. Copyright (c) 2017-2025, Patrick Pelissier. https://github.com/P-p-H-d/mlib"
 		lic_line "miniaudio" "third_party/miniaudio/" "" \
-			"No separate LICENSE file; dual-licensed text is embedded verbatim at the bottom of the vendored miniaudio.h itself (v0.11.25, https://miniaud.io) -- verified 2026-09-02 by reading it there. CaveWii uses the Public Domain (unlicense.org) alternative; the file also offers MIT No Attribution (Copyright 2026 David Reid). Full text: LICENSES/miniaudio.txt in a real release."
+			"No separate LICENSE file; dual-licensed text is embedded verbatim at the bottom of the vendored miniaudio.h itself (v0.11.25, https://miniaud.io) -- verified 2026-09-02 by reading it there. CavEX: ReCrafted uses the Public Domain (unlicense.org) alternative; the file also offers MIT No Attribution (Copyright 2026 David Reid). Full text: LICENSES/miniaudio.txt in a real release."
 		lic_line "stb (stb_vorbis.c)" "third_party/stb/" "" \
-			"No separate LICENSE file; dual-licensed text is embedded verbatim at the bottom of the vendored stb_vorbis.c itself (v1.22, http://nothings.org/stb_vorbis/) -- verified 2026-09-02 by reading it there. CaveWii uses the Public Domain (unlicense.org) alternative; the file also offers MIT (Copyright (c) 2017 Sean Barrett). Full text: LICENSES/stb-vorbis.txt in a real release."
+			"No separate LICENSE file; dual-licensed text is embedded verbatim at the bottom of the vendored stb_vorbis.c itself (v1.22, http://nothings.org/stb_vorbis/) -- verified 2026-09-02 by reading it there. CavEX: ReCrafted uses the Public Domain (unlicense.org) alternative; the file also offers MIT (Copyright (c) 2017 Sean Barrett). Full text: LICENSES/stb-vorbis.txt in a real release."
 		lic_line "libogc KERNEL_HEAP sidecar patch set" "third_party/libogc-kernel-heap/" "" \
-			"Patches (diffs) against upstream devkitPro/libogc v3.1.0, commit c70bdf2fc36bf6c6c12d946ae3ad70d604366d1b (third_party/libogc-kernel-heap/README.md); libogc itself is NOT vendored into this repo, only the patch files and build recipe. libogc's own license, verified 2026-09-02 against the upstream repo's root LICENSE file: a zlib-style license (Copyright (C) 2004-2025 Michael Wiedenbauer and Dave Murphy) for most of the codebase, BSD-2-Clause for the RTEMS-derived threading code (Copyright OAR / Eric Valette) that patch 0004 touches. Full text: LICENSES/libogc.txt in a real release. CaveWii's own patch text is covered by this project's own LICENSE (GPLv3)."
+			"Patches (diffs) against upstream devkitPro/libogc v3.1.0, commit c70bdf2fc36bf6c6c12d946ae3ad70d604366d1b (third_party/libogc-kernel-heap/README.md); libogc itself is NOT vendored into this repo, only the patch files and build recipe. libogc's own license, verified 2026-09-02 against the upstream repo's root LICENSE file: a zlib-style license (Copyright (C) 2004-2025 Michael Wiedenbauer and Dave Murphy) for most of the codebase, BSD-2-Clause for the RTEMS-derived threading code (Copyright OAR / Eric Valette) that patch 0004 touches. Full text: LICENSES/libogc.txt in a real release. CavEX: ReCrafted's own patch text is covered by this project's own LICENSE (GPLv3)."
 		lic_line "zlib" "(system-provided by devkitPPC's ppc-zlib package; not vendored in-tree)" "" \
-			"CaveWii's Wii build links devkitPPC's ppc-zlib, not a copy of zlib source in this repo. zlib License, Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler -- verified 2026-09-02 against the canonical https://www.zlib.net/zlib_license.html. Full text: LICENSES/zlib.txt in a real release."
+			"CavEX: ReCrafted's Wii build links devkitPPC's ppc-zlib, not a copy of zlib source in this repo. zlib License, Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler -- verified 2026-09-02 against the canonical https://www.zlib.net/zlib_license.html. Full text: LICENSES/zlib.txt in a real release."
 		cat <<'EOF'
 - greatest (test framework, third_party/greatest/)
   License file: third_party/greatest/LICENSE (ISC-style permissive)
@@ -1011,10 +1097,11 @@ echo "[make-release] NOTICE source: $NOTICE_SOURCE"
 if git -C "$REPO" ls-tree -r --name-only "$COMMIT" -- LICENSES | grep -q .; then
 	while IFS= read -r REL; do
 		[ -n "$REL" ] || continue
-		git_show_file "$REL" "$STAGE_ROOT/$REL" || exit 6
-	done <<EOF
+		printf '%s\t%s\n' "$REL" "$REL"
+	done > "$BATCH_LIST" <<EOF
 $(git -C "$REPO" ls-tree -r --name-only "$COMMIT" -- LICENSES)
 EOF
+	git_show_batch "$STAGE_ROOT" || exit 6
 	echo "[make-release] LICENSES/: $(git -C "$REPO" ls-tree -r --name-only "$COMMIT" -- LICENSES | grep -c .) file(s) staged"
 else
 	echo "[make-release] FAIL: no LICENSES/ directory found at commit $GIT_SHA_SHORT." >&2
@@ -1022,55 +1109,51 @@ else
 fi
 
 # 12g. README-RELEASE.txt: what this zip is, how to install it, status.
+# Keep the import screen's help path usable in the extracted release.
+git_show_file "docs/beta_sounds_help.md" "$STAGE_ROOT/docs/beta_sounds_help.md" || exit 6
+git_show_file "docs/pack_helper.md" "$STAGE_ROOT/docs/pack_helper.md" || exit 6
 CERT_LINE="UNCERTIFIED -- no real-Wii PASS.json was supplied for this .dol (--allow-uncertified). Treat this build as a fix candidate, hardware-unconfirmed, per CLAUDE.md's Definition of Done."
 if [ "$CERT_STATUS" = "PERFORMANCE_VERIFIED" ]; then
 	CERT_LINE="PERFORMANCE VERIFIED -- real-Wii run_id=$PASS_RUN_ID profile=$PASS_PROFILE (see provenance.json). This is profile evidence, not complete visual, controller, parity or splitscreen release acceptance."
 fi
 cat > "$STAGE_ROOT/README-RELEASE.txt" <<EOF
-CaveWii_v2 $RELEASE_VERSION (commit $GIT_SHA_SHORT) -- release zip
+CavEX: ReCrafted $RELEASE_VERSION (commit $GIT_SHA_SHORT) -- release zip
 ====================================================================
 
 Status: $CERT_LINE
 
 Installing from this release zip
 ---------------------------------
-1. Unzip this archive directly onto the ROOT of your Wii's SD card (the
-   apps/, assets/, texturepacks/, and config_wii.json entries all land where
-   the Homebrew Channel and the game itself expect them). Updating over an
-   older install keeps your config.json (multiplayer name, server list and
-   settings): the zip carries no config.json, only the config_wii.json
-   defaults the game falls back to when yours is missing.
-2. Launch "CaveWii_v2" from the Homebrew Channel.
-3. New to the game? Choose "Play game", stay on the Load tab, pick the
-   world "Tutorial Island" (folder saves/$TUTORIAL_WORLD_DIR/) and press
-   "Play world". It is a guided island trail of numbered
-   stops with signs and chests that teach the controls, crafting, mining,
-   farming, redstone and more. Unzipping a newer release over an old one
-   replaces that folder, so copy it elsewhere first to keep your progress.
-4. (Optional, recommended) Supply your own legally-owned Minecraft Beta
-   1.7.3 texture pack -- see texturepacks/README.txt. Without one, the
-   game runs with its bundled default art and sound: the Earth & Ash
-   textures (original, CC0) plus the files credited one by one in
-   assets/README.md (full per-file credits and licenses).
+1. Extract to the selected SD or USB device. The game and ALL of its
+   data live in apps/cavex-recrafted/. Upstream CavEX in apps/cavex/
+   remains separate. No config.json or shared-root data is shipped.
+2. Launch "CavEX: ReCrafted" from the Homebrew Channel.
+3. On first launch, positively identified older ReCrafted data is copied,
+   verified and recorded under .migration-v1/ in the new folder. Originals
+   are kept. Ambiguous data and conflicting destinations are left untouched.
+4. Tutorial Island is copied once from templates/ to saves/ inside the app
+   folder. Updates keep your existing tutorial progress.
+5. Supply your own legally owned Beta assets using the Asset Importer;
+   see apps/cavex-recrafted/texturepacks/README.txt.
+6. When updating, check migrated settings, save/reload copied worlds and
+   review conflicts. Back up originals, then delete the old ReCrafted
+   apps/CavEX/ folder yourself to remove its duplicate HBC entry. Keep it
+   if it belongs to a separate upstream CavEX installation.
+7. Sounds from the 0.1.1 Asset Importer need a re-import from your owned
+   Beta resources with the current importer; select the new pack afterward.
 
 What's in this zip
 -------------------
-  apps/CavEX/boot.dol       the game (Homebrew Channel entry point)
-  apps/CavEX/meta.xml       Homebrew Channel metadata
-  apps/CavEX/icon.png       Homebrew Channel icon
-  apps/CavEX/config_wii.json  default settings (Wii controller mapping); the
+  apps/cavex-recrafted/boot.dol       the game (Homebrew Channel entry point)
+  apps/cavex-recrafted/meta.xml       Homebrew Channel metadata
+  apps/cavex-recrafted/icon.png       Homebrew Channel icon
+  apps/cavex-recrafted/config_wii.json  default settings (Wii controller mapping); the
                               game reads it when there is no config.json and
                               writes your own settings to config.json
-  apps/CavEX/assets/        bundled default art+sound (duplicate of below)
-  apps/CavEX/saves/$TUTORIAL_WORLD_DIR/  the tutorial world (duplicate of below)
-  saves/$TUTORIAL_WORLD_DIR/        the tutorial world "Tutorial Island"
-  config_wii.json, assets/        same content at the SD card root
-                                  (the game's CWD on boot can resolve to
-                                  either location; both are staged so it
-                                  works either way -- see
-                                  docs/platform_perf_notes.md)
-  texturepacks/README.txt        how to add your own Beta 1.7.3 pack
-  texturepacks/isabella-ii/      optional Isabella II pack (Bonemouse,
+  apps/cavex-recrafted/assets/        bundled default art and sound
+  apps/cavex-recrafted/templates/$TUTORIAL_WORLD_DIR/  tutorial template
+  apps/cavex-recrafted/texturepacks/README.txt  importing your own assets
+  apps/cavex-recrafted/texturepacks/isabella-ii/      optional Isabella II pack (Bonemouse,
                                   CC BY 3.0 Unported; partial -- missing
                                   files fall back to assets/). Pick it on
                                   the Texture Packs screen; see its
@@ -1085,6 +1168,12 @@ What's in this zip
 
 No Minecraft Beta assets are included
 --------------------------------------
+For your own Beta sounds, copy only versions/b1.7.3/b1.7.3.jar and the
+resources folder (about 50 MB; not the whole .minecraft) into
+apps/cavex-recrafted/beta/.minecraft/ and use Texture Packs on the title
+screen -> Import Beta 1.7.3. Sounds are separate from the jar. PC and phone instructions:
+docs/beta_sounds_help.md (Where are my Beta sounds?).
+
 This release ships ZERO Mojang-derived bytes. assets/ is either original
 art (CC0 -- including controls.png, armor/*.png, and misc/{grasscolor,
 foliagecolor}.png, all replaced 2026-09-02 with from-scratch art after
@@ -1208,10 +1297,10 @@ optional_packs = []
 if optional_pack_files:
     optional_packs.append({
         "name": "isabella-ii",
-        "directory": "texturepacks/isabella-ii",
+        "directory": "apps/cavex-recrafted/texturepacks/isabella-ii",
         "source": "packs/isabella-ii",
         "credit": ("Textures by Bonemouse, 'Isabella II', CC BY 3.0 Unported "
-                   "(http://creativecommons.org/licenses/by/3.0/); modified for CaveWii_v2. "
+                   "(http://creativecommons.org/licenses/by/3.0/); modified for CavEX: ReCrafted. "
                    "Partial pack: files it lacks fall back to the bundled default assets/."),
         "default": False,
         "files": [{"path": rel, "sha256": staged_sha256(rel)} for rel in optional_pack_files],
@@ -1265,10 +1354,10 @@ data = {
     "optional_texturepacks": optional_packs,
     # Card tutorial-1021: built at packaging time from the commit's
     # tools/tutorial_world/ (after tests/test_tutorial_build.py passed);
-    # staged at saves/<dir>/ and apps/CavEX/saves/<dir>/ (same bytes).
+    # staged at saves/<dir>/ and apps/cavex-recrafted/saves/<dir>/ (same bytes).
     "tutorial_world": {
-        "directory": "saves/" + a.tutorial_world_dir,
-        "app_directory": "apps/CavEX/saves/" + a.tutorial_world_dir,
+        "directory": "apps/cavex-recrafted/templates/" + a.tutorial_world_dir,
+        "app_directory": "apps/cavex-recrafted/templates/" + a.tutorial_world_dir,
         "builder": "tools/tutorial_world/build_tutorial.py",
         "acceptance_test": "tests/test_tutorial_build.py",
         # The builder is deterministic in CONTENT (blocks, NBT); the zlib
@@ -1347,15 +1436,15 @@ fi
 
 # Fail closed: the zip itself must carry the tutorial world at the exact path
 # the title Tutorial button opens (saves/<dir>/level.dat + region/*.mcr), at
-# both boot CWDs (SD root and apps/CavEX/).
+# the canonical app home as a copy-once template.
 "$PY" - "$ZIP_PATH" "$TUTORIAL_WORLD_DIR" <<'PYEOF2'
 import sys, zipfile
 zip_path, world = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(zip_path) as zf:
     sizes = {i.filename: i.file_size for i in zf.infolist()}
-bad = []
-for root in ("", "apps/CavEX/"):
-    base = f"{root}saves/{world}/"
+bad = [n for n in sizes if n.startswith(("assets/", "texturepacks/", "saves/")) or n in ("config.json", "config_wii.json")]
+for root in ("apps/cavex-recrafted/",):
+    base = f"{root}templates/{world}/"
     if not sizes.get(base + "level.dat"):
         bad.append(base + "level.dat")
     if not any(n.startswith(base + "region/") and n.endswith(".mcr") and sz

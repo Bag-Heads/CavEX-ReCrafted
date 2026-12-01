@@ -31,6 +31,8 @@
 
 #include "support/test_fixture_dir.h"
 #include "network/region_archive.h"
+#include "network/entity_archive.h"
+#include "network/tile_entities_nbt.h"
 #include "network/server_world.h"
 #include "platform/mem2.h"
 
@@ -202,6 +204,16 @@ static size_t region_file_size(void) {
  * previous record is freed by each write and the next write may reuse it.
  * FAIL-BEFORE: with the floor, the file grows by the record size on every
  * single iteration and this assert fires on the first comparison. */
+/* These raw allocator fixtures deliberately contain zero record placeholders.
+ * T4 recovery requires an explicit complete empty owner snapshot for their
+ * first replacement; subsequent writes exercise the original healthy path. */
+static bool save_complete_empty(struct region_archive* ra,
+	struct server_chunk* sc) {
+	struct chunk_tile_entities te = {.legacy_flat_complete = true};
+	struct chunk_entities e = {0};
+	return region_archive_set_chunk(ra, 0, 0, sc, &te, &e);
+}
+
 static void check_gap_reuse_after_salvage(string_t world,
 										  struct server_chunk* sc) {
 	/* Six complete sectors. Chunk (0,0) is a valid one-sector record at 2;
@@ -215,7 +227,7 @@ static void check_gap_reuse_after_salvage(string_t world,
 	assert(read_index_at(1) == ((4 << 8) | 4));
 
 	sc->ids[0] = 7;
-	assert(region_archive_set_blocks(&ra, 0, 0, sc, NULL));
+	assert(save_complete_empty(&ra, sc));
 	size_t settled = region_file_size();
 
 	for(int k = 0; k < 8; k++) {
@@ -316,7 +328,7 @@ static void check_gap_reuse_honours_degraded_floor(string_t world,
 	assert(open_region(&ra, world));
 
 	sc->ids[0] = 42;
-	assert(region_archive_set_blocks(&ra, 0, 0, sc, NULL));
+	assert(save_complete_empty(&ra, sc));
 
 	/* FAIL-BEFORE: the old gap search saw only the exact-range array, so the
 	 * one-sector gap at [3,4) looked free and the write landed there -- below a
@@ -352,7 +364,7 @@ static void check_gap_reuse_honours_floor_after_flush_failure(
 	assert(open_region(&ra, world));
 
 	sc->ids[0] = 77;
-	assert(region_archive_set_blocks(&ra, 0, 0, sc, NULL));
+	assert(save_complete_empty(&ra, sc));
 
 	assert((read_index_at(0) >> 8) >= 102
 		   && "a failed salvage flush must switch gap reuse off below the floor");
@@ -384,6 +396,19 @@ int main(void) {
 	struct server_chunk sc;
 	alloc_chunk(&sc);
 	bool exists;
+
+	/* T4: open-time suppression must leave raw header/extent evidence. */
+	write_raw_region((2U << 8) | 2U, 0, 3, 0);
+	region_archive_test_recovery_fault(1);
+	assert(!open_region(&ra, world));
+	assert(region_archive_result(&ra) == REGION_RESULT_TRANSIENT);
+	assert(read_first_index() == ((2U << 8) | 2U));
+	assert(open_region(&ra, world));
+	FILE* q = fopen(test_fixture_join(TMP_WORLD,
+		"/quarantine/DIM0/c.0.0.0.bin.meta"), "rb");
+	assert(q && "open salvage must quarantine BEFORE suppressing the slot");
+	assert(fclose(q) == 0);
+	assert(region_archive_destroy(&ra));
 
 	// Distinct starts are not enough: [2,4) and [3,5) overlap. The later-
 	// starting claimant is dropped (absent); the earlier survives.

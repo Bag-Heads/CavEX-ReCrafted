@@ -27,6 +27,7 @@
 #include "test_frontend_no_pointer.c"
 #undef main
 
+
 #include "game/gui/screen_beta_import.h"
 #include "support/fake_beta_import.h"
 #include "texturepacks.h"
@@ -51,7 +52,7 @@ void screen_texpacks_test_seed(size_t extra);
 const char* screen_texpacks_test_pack_name(size_t i);
 
 /* Mount the fake SD root at this test's private working directory. */
-const char* __wrap_path_from_sd_root(const char* path, char* buf, size_t size) {
+const char* __wrap_path_from_root(const char* path, char* buf, size_t size) {
 	(void)buf;
 	(void)size;
 	return !strncmp(path, "sd:/", 4) ? path + 4 : path;
@@ -75,9 +76,31 @@ static bool bi_drew(const char* s) {
 			return true;
 	return false;
 }
+static bool bi_result_says(const char* text) {
+	const char* lines[8];
+	int count = screen_beta_import_test_lines(lines, 8);
+	char joined[8 * 128] = "";
+	for(int i = 0; i < count; i++) {
+		if(i)
+			strcat(joined, " ");
+		strcat(joined, lines[i]);
+	}
+	return strstr(joined, text) != NULL;
+}
 static void bi_render(void) {
 	bi_text_count = 0;
 	fe_render(fe_current);
+	if(fe_current == &screen_beta_import) {
+		const char* lines[8];
+		int count = screen_beta_import_test_lines(lines, 8);
+		assert(count <= 8);
+		struct screen_beta_import_layout layout;
+		screen_beta_import_layout(640, 480, &layout);
+		for(int i=0; i<count; i++) {
+			assert(gutil_font_width(lines[i], 16) <= layout.status.w);
+			assert(layout.status.y + i * 24 + 16 <= 362);
+		}
+	}
 }
 
 /* Texture reloads / sound re-decodes the pack transactions asked for. */
@@ -120,11 +143,20 @@ static void bi_set(bi_state st, int done, int total, const char* msg) {
 			 msg ? msg : "");
 }
 
-/* UP until the ring is on the Import card (row 0). */
+/* r20 (DESIGN-BUILD 11-22): Import is the left BUTTON under the list. DOWN
+ * past the last pack until the highlight is on it. */
 static void bi_to_card(const struct fe_roles* r) {
-	for(int k = 0; k < 8 && screen_texpacks_test_highlight() != BI_ROW_TARGET(0); k++)
-		fe_tap(r->up);
-	assert(screen_texpacks_test_highlight() == BI_ROW_TARGET(0));
+	for(int k = 0; k < 16 && screen_texpacks_test_highlight() != FE_TP_BTN_IMPORT; k++)
+		fe_tap(r->down);
+	assert(screen_texpacks_test_highlight() == FE_TP_BTN_IMPORT);
+}
+/* The Import button's centre (its own rectangle, as drawn and hit). */
+static void bi_import_centre(float* x, float* y) {
+	int bx, by, bw, bh;
+	assert(screen_texpacks_test_button_rect(FE_TP_BTN_IMPORT, 640, 480, &bx, &by,
+											&bw, &bh));
+	*x = (float)bx + (float)bw / 2.0F;
+	*y = (float)by + (float)bh / 2.0F;
 }
 
 static void bi_open_packs(enum fe_family fam, bool jar) {
@@ -145,11 +177,11 @@ static void case_no_jar(void) {
 	assert(screen_texpacks_test_import_row() == -1);
 	assert(screen_texpacks_test_row_count() == screen_texpacks_test_pack_count());
 	bi_render();
-	assert(bi_drew("To import Beta 1.7.3, put your b1.7.3.jar in sd:/beta/"));
-	assert(!bi_drew("From your b1.7.3.jar"));
-	fe_tap(r.right);
-	assert(screen_texpacks_test_highlight() == FE_TP_BTN_CATEGORY
-		   && "without a jar the walk is the old one");
+	assert(bi_drew("Put b1.7.3.jar in sd:/apps/cavex-recrafted/beta/"));
+	for(int k = 0; k < 8; k++)
+		fe_tap(r.down);
+	assert(screen_texpacks_test_highlight() == FE_TP_BTN_DONE
+		   && "without a jar the disabled Import is never a D-pad stop");
 	for(int k = 0; k < 30; k++)
 		fe_step();
 	assert(fake_bi.available_calls == 1 && "the SD card is never probed per frame");
@@ -162,18 +194,25 @@ static void case_no_jar(void) {
 static void case_geometry(void) {
 	bi_open_packs(FE_REMOTE, true);
 	assert(screen_texpacks_test_import_shown());
-	/* The Import card is the FIRST row -- the list's own card rect, pitch and
-	 * fonts (pinned by test_frontend_no_pointer) -- one row more than packs. */
-	assert(screen_texpacks_test_import_row() == 0);
-	assert(screen_texpacks_test_row_count()
-		   == screen_texpacks_test_pack_count() + 1);
+	/* r20: Import is the BUTTON under the list ({56,364,260,40}), not a row:
+	 * the list is the packs alone, and the observers name the button as
+	 * "one past the list". */
+	assert(screen_texpacks_test_import_row()
+		   == (int)screen_texpacks_test_row_count());
+	assert(screen_texpacks_test_row_count() == screen_texpacks_test_pack_count());
+	{
+		int bx, by, bw, bh;
+		assert(screen_texpacks_test_button_rect(FE_TP_BTN_IMPORT, 640, 480, &bx,
+												&by, &bw, &bh));
+		assert(bx == 56 && by == 364 && bw == 260 && bh == 40);
+	}
 	bi_render();
-	assert(bi_drew("From your b1.7.3.jar in sd:/beta/"));
-	assert(!bi_drew("To import Beta 1.7.3") && "no hint when the card is there");
+	assert(!bi_drew("Put b1.7.3.jar") && "no jar line when the jar is there");
 	/* Never a walker target: menus_dwell must not start an import. */
 	float cx, cy;
-	assert(!screen_texpacks_row_center(0, 640, 480, &cx, &cy));
-	assert(screen_texpacks_row_center(1, 640, 480, &cx, &cy));
+	assert(screen_texpacks_row_center(0, 640, 480, &cx, &cy));
+	assert(!screen_texpacks_row_center(screen_texpacks_test_import_row(), 640,
+									   480, &cx, &cy));
 
 	static const int sizes[][2] = {{640, 480}, {854, 480}, {640, 240}};
 	struct screen_beta_import_layout l;
@@ -207,7 +246,7 @@ static void case_geometry(void) {
 		/* 4 status lines at a 24 px pitch end inside the panel. */
 		assert(l.status.y + 3 * (int)(24 * u + 0.5F) + l.status.h <= pb);
 	}
-	puts("PASS geometry: Import card = list row 0 in the approved card rect, "
+	puts("PASS geometry: Import = the r20 button under the list, "
 		 "not a walker target; progress bar/status inside the panel, button "
 		 "and footer below, 4:3, 16:9, split");
 }
@@ -250,17 +289,13 @@ static void case_family(enum fe_family fam) {
 
 	/* --- cancel path --- */
 	bi_open_packs(fam, true);
-	assert(screen_texpacks_test_highlight() == BI_ROW_TARGET(1)
-		   && "entry still rests on the current pack");
-	fe_tap(r.right);
-	assert(screen_texpacks_test_highlight() == FE_TP_BTN_CATEGORY
-		   && "the strip walk is unchanged");
-	fe_tap(r.up);
-	fe_tap(r.up);
 	assert(screen_texpacks_test_highlight() == BI_ROW_TARGET(0)
-		   && "UP reaches the Import card");
+		   && "entry still rests on the current pack");
+	bi_to_card(&r);
+	assert(screen_texpacks_test_highlight() == FE_TP_BTN_IMPORT
+		   && "DOWN past the last pack reaches Import");
 	bi_render();
-	assert(bi_drew("Makes a Beta 1.7.3 pack from your own b1.7.3.jar."));
+	assert(bi_drew("Help: docs/beta_sounds_help.md"));
 	bi_tap(r.click);
 	assert(fe_current == &screen_beta_import && fake_bi.starts == 1);
 	assert(fake_bi.selector && "the selector is registered before start");
@@ -326,12 +361,24 @@ static void case_family(enum fe_family fam) {
 	bi_set(BI_DONE, 0, 0, "");
 	fake_bi.progress.sounds_imported = true;
 	fake_bi.progress.sounds_count = 175;
+	fake_bi.progress.textures_found = true;
+	fake_bi.progress.sounds_skipped_memory = 3;
 	bi_frames(1);
 	assert(fake_bi.selector_called && fake_bi.selector_result);
 	assert(screen_beta_import_test_view() == SCREEN_BETA_IMPORT_DONE);
 	bi_render();
 	assert(bi_drew("Beta 1.7.3 imported"));
-	assert(bi_drew("Beta 1.7.3 textures and 175 sounds are now active."));
+	assert(bi_drew("Textures found: yes | 175 sounds imported"));
+	assert(bi_drew("Beta 1.7.3 textures and sounds are now active."));
+	assert(bi_result_says("3 sounds were skipped: the Wii ran out of memory. Your jar is fine."));
+	assert(!bi_result_says("No sounds fit in memory."));
+	/* gui_util's internal footer draw is not intercepted by --wrap of
+	 * gutil_text_rgb in this rig. Check the real shared-row extent instead;
+	 * the visible pack-screen help text is checked above. */
+	struct screen_beta_import_layout help_layout;
+	screen_beta_import_layout(640, 480, &help_layout);
+	assert(help_layout.footer.w >= gutil_font_width("OK  Help: docs/beta_sounds_help.md", 16));
+	assert(help_layout.footer.x >= 32 && help_layout.footer.x + help_layout.footer.w <= 608);
 	int reloads = bi_reloads, sound_reloads = bi_sound_reloads;
 	bi_tap(r.click);
 	assert(fe_current == &screen_texturepacks);
@@ -365,7 +412,7 @@ static void case_family(enum fe_family fam) {
 		assert(named && "Beta-1.7.3 is listed as Beta 1.7.3");
 	}
 	bi_render();
-	assert(bi_drew("Beta 1.7.3 textures and sounds applied."));
+	assert(bi_drew("Imported. 3 sounds skipped: the Wii ran out of memory."));
 
 	/* --- re-import of the current pack: both reloads forced --- */
 	bi_open_packs(fam, true);
@@ -375,8 +422,12 @@ static void case_family(enum fe_family fam) {
 	bi_frames(1);
 	bi_render();
 	assert(bi_drew("Beta 1.7.3 textures are now active."));
-	assert(bi_drew("No sounds found: put your .minecraft resources folder in "
-				   "sd:/beta/resources to add them."));
+	assert(bi_drew("0 sounds imported"));
+	assert(bi_drew("Sounds aren't inside the jar"));
+	assert(bi_drew("sd:/apps/cavex-recrafted/beta/.minecraft"));
+	assert(bi_result_says("Sounds aren't inside the jar. Copy only .minecraft/resources "
+		"(about 50 MB) to sd:/apps/cavex-recrafted/beta/.minecraft/resources"));
+	assert(!bi_drew("whole .minecraft"));
 	reloads = bi_reloads;
 	sound_reloads = bi_sound_reloads;
 	bi_tap(r.close); /* Close also leaves a result */
@@ -385,20 +436,147 @@ static void case_family(enum fe_family fam) {
 	assert(!screen_texpacks_busy());
 	assert(bi_reloads == reloads + 1 && bi_sound_reloads == sound_reloads + 1
 		   && "same pack name, new files: both reloads are forced");
+	bi_render();
+	assert(!bi_drew("ran out of memory") && "the next import resets the skip count");
 	assert(texturepacks_value_eq(config_read_string(&gstate.config_user,
 													"paths.texturepack", ""),
 								 BI_PACK));
+
+	/* --- jar-only re-import that kept the old pack's sounds (IMPORT-KEEP-SOUNDS):
+	 * says they were kept, never that sounds are already active, no jar advice --- */
+	bi_open_packs(fam, true);
+	bi_to_card(&r);
+	bi_tap(r.click);
+	bi_set(BI_DONE, 0, 0, "");
+	fake_bi.progress.sounds_kept = 177;
+	bi_frames(1);
+	bi_render();
+	assert(bi_result_says("Textures imported. Your existing Beta sounds were kept."));
+	assert(!bi_drew("textures and sounds are now active"));
+	assert(!bi_drew("Sounds aren't inside the jar"));
+	bi_tap(r.close);
+	bi_frames(12);
+	assert(!screen_texpacks_busy());
+
+	/* --- new sounds converted AND old ones kept: still never "active" --- */
+	bi_open_packs(fam, true);
+	bi_to_card(&r);
+	bi_tap(r.click);
+	bi_set(BI_DONE, 0, 0, "");
+	fake_bi.progress.sounds_imported = true;
+	fake_bi.progress.sounds_count = 7;
+	fake_bi.progress.sounds_kept = 170;
+	bi_frames(1);
+	bi_render();
+	assert(bi_drew("Beta 1.7.3 textures are now active."));
+	assert(bi_result_says("New sounds imported. Your other existing Beta sounds were kept."));
+	assert(!bi_drew("textures and sounds are now active"));
+	assert(!bi_drew("Sounds aren't inside the jar"));
+	bi_tap(r.close);
+	bi_frames(12);
+	assert(!screen_texpacks_busy());
+	fake_bi.progress.sounds_imported = false;
+	fake_bi.progress.sounds_count = 0;
+	fake_bi.progress.sounds_kept = 0;
+	/* --- SNDSTICK r2 (Sol P2): a jar-only re-import that only CARRIES the old
+	 * sounds never overrides the player's explicit "Built-in sounds" --- */
+	config_set_string(&gstate.config_user, "paths.audiopack", "assets");
+	sound_reloads = bi_sound_reloads;
+	bi_open_packs(fam, true);
+	bi_to_card(&r);
+	bi_tap(r.click);
+	bi_set(BI_DONE, 0, 0, "");
+	fake_bi.progress.sounds_kept = 177;
+	bi_frames(1);
+	bi_tap(r.close);
+	bi_frames(12);
+	assert(!screen_texpacks_busy());
+	assert(!strcmp(config_read_string(&gstate.config_user, "paths.audiopack", ""),
+				   "assets")
+		   && "a carry-only re-import took the player's Built-in sounds choice");
+	assert(bi_sound_reloads == sound_reloads && "no sound reload for a kept choice");
+	/* ...but with NO explicit choice the carried Beta sounds are selected. */
+	assert(json_object_dotremove(json_object(gstate.config_user.root),
+								 "paths.audiopack") == JSONSuccess);
+	bi_open_packs(fam, true);
+	bi_to_card(&r);
+	bi_tap(r.click);
+	bi_set(BI_DONE, 0, 0, "");
+	fake_bi.progress.sounds_kept = 177;
+	bi_frames(1);
+	bi_tap(r.close);
+	bi_frames(12);
+	assert(!screen_texpacks_busy());
+	assert(texturepacks_value_eq(config_read_string(&gstate.config_user,
+													"paths.audiopack", ""),
+								 BI_PACK)
+		   && "no explicit choice: the carried Beta sounds are selected");
+	/* ...and NEW sounds over an explicit Built-in choice are selected (the
+	 * "done path, with sounds" case above starts from audiopack=assets). */
+	config_set_string(&gstate.config_user, "paths.audiopack", "assets");
+	bi_open_packs(fam, true);
+	bi_to_card(&r);
+	bi_tap(r.click);
+	bi_set(BI_DONE, 0, 0, "");
+	fake_bi.progress.sounds_imported = true;
+	fake_bi.progress.sounds_count = 7;
+	fake_bi.progress.sounds_kept = 170;
+	bi_frames(1);
+	bi_tap(r.close);
+	bi_frames(12);
+	assert(!screen_texpacks_busy());
+	assert(texturepacks_value_eq(config_read_string(&gstate.config_user,
+													"paths.audiopack", ""),
+								 BI_PACK)
+		   && "new sounds: the import selects them over Built-in");
+	fake_bi.progress.sounds_imported = false;
+	fake_bi.progress.sounds_count = 0;
+	fake_bi.progress.sounds_kept = 0;
+
+	/* --- IMPORT-SAFE: the previous pack was kept; the result says where --- */
+	bi_open_packs(fam, true);
+	bi_to_card(&r);
+	bi_tap(r.click);
+	bi_set(BI_DONE, 0, 0, "");
+	fake_bi.progress.sounds_kept = 177;
+	snprintf(fake_bi.progress.archived, sizeof(fake_bi.progress.archived),
+			 "Beta-1.7.3-old-2");
+	bi_frames(1);
+	bi_render();
+	assert(bi_result_says("Textures imported. Your existing Beta sounds were kept."));
+	assert(bi_result_says("Your previous pack was kept as texturepacks/Beta-1.7.3-old-2."));
+	bi_tap(r.close);
+	bi_frames(12);
+	assert(!screen_texpacks_busy());
+	/* install and roll-back both failed: never "was not changed" */
+	bi_open_packs(fam, true);
+	bi_to_card(&r);
+	bi_tap(r.click);
+	bi_set(BI_FAILED, 0, 0, "Can't install the new pack. Your previous pack is "
+							"kept as texturepacks/Beta-1.7.3-old-2.");
+	snprintf(fake_bi.progress.archived, sizeof(fake_bi.progress.archived),
+			 "Beta-1.7.3-old-2");
+	bi_frames(1);
+	bi_render();
+	assert(bi_result_says("kept as texturepacks/Beta-1.7.3-old-2."));
+	assert(!bi_drew("Your texture pack was not changed."));
+	bi_tap(r.close);
+	bi_frames(12);
+	assert(!screen_texpacks_busy());
+	fake_bi.progress.archived[0] = ' ';
+	fake_bi.progress.sounds_kept = 0;
 
 	/* --- failed path, left with HOME --- */
 	bi_open_packs(fam, true);
 	bi_to_card(&r);
 	bi_tap(r.click);
-	bi_set(BI_FAILED, 0, 0, "The jar in sd:/beta/ is damaged.");
+	bi_set(BI_FAILED, 0, 0, "The jar in sd:/apps/cavex-recrafted/beta/ is damaged.");
 	bi_frames(1);
 	assert(screen_beta_import_test_view() == SCREEN_BETA_IMPORT_FAILED);
 	bi_render();
 	assert(bi_drew("The import didn't work"));
-	assert(bi_drew("The jar in sd:/beta/ is damaged."));
+	assert(bi_drew("Textures found: no | 0 sounds imported"));
+	assert(bi_drew("The jar in sd:/apps/cavex-recrafted/beta/ is damaged."));
 	assert(bi_drew("Your texture pack was not changed."));
 	assert(!fake_bi.selector_called);
 	bi_tap(r.home);
@@ -407,7 +585,7 @@ static void case_family(enum fe_family fam) {
 	config_set_string(&gstate.config_user, "paths.texturepack", "assets");
 	config_set_string(&gstate.config_user, "paths.audiopack", "assets");
 	bi_pack_fixture(false);
-	printf("PASS family %d: UP reaches the Import card, one poll per frame, "
+	printf("PASS family %d: DOWN reaches the Import button, one poll per frame, "
 		   "bar = done/total, Close cancels once, OK/Close/HOME leave, done -> "
 		   "Beta 1.7.3 textures+sounds applied (re-import forces both "
 		   "reloads), failed/cancelled change nothing\n",
@@ -417,16 +595,16 @@ static void case_family(enum fe_family fam) {
 /* ---- 4. pointer ------------------------------------------------------------ */
 static void case_pointer(void) {
 	struct fe_roles r = fe_roles_for(FE_REMOTE);
-	const float x = 320.0F,
-				y = (float)(FE_TP_ROW_TOP_PX(0) + FE_TP_ROW_ACTION_PX / 2);
+	float x, y;
 	bi_open_packs(FE_REMOTE, true);
+	bi_import_centre(&x, &y);
 	fe_pointer(320, 470);
 	fe_step();
 	fe_pointer(x, y);
 	fe_step();
 	fe_step();
 	bi_tap(r.click);
-	assert(fe_current == &screen_beta_import && "one click on the Import card");
+	assert(fe_current == &screen_beta_import && "one click on the Import button");
 
 	struct screen_beta_import_layout l;
 	screen_beta_import_layout(640, 480, &l);
@@ -476,7 +654,7 @@ static void case_refused_and_ingame(void) {
 	assert(fe_current == &screen_beta_import);
 	assert(screen_beta_import_test_view() == SCREEN_BETA_IMPORT_FAILED);
 	bi_render();
-	assert(bi_drew("The import couldn't start."));
+	assert(bi_result_says("The import couldn't start. Go back and try again."));
 	bi_tap(r.click);
 	assert(fe_current == &screen_texturepacks);
 
@@ -508,31 +686,37 @@ static void case_pad_new_selection(enum fe_family fam, bool card) {
 	struct fe_roles r = fe_roles_for(fam);
 	bi_open_packs(fam, card);
 	screen_texpacks_test_seed(3); /* pack00..pack02 after the default */
-	int base = card ? 1 : 0;      /* row of the default pack */
-	assert(screen_texpacks_test_highlight() == BI_ROW_TARGET(base));
-	/* Pick pack00 with D-pad + A. */
+	assert(screen_texpacks_test_highlight() == BI_ROW_TARGET(0));
+	/* Pick pack00 with D-pad + A: r20 uses it at once (the switch fails
+	 * here -- no such folder -- and is drained), the highlight stays. */
 	fe_tap(r.down);
-	assert(screen_texpacks_test_highlight() == BI_ROW_TARGET(base + 1));
+	assert(screen_texpacks_test_highlight() == BI_ROW_TARGET(1));
 	fe_tap(r.click);
-	assert(screen_texpacks_test_pending() == 1 && "D-pad + A selects");
-	assert(screen_texpacks_test_highlight() == FE_TP_BTN_APPLY);
+	assert(screen_texpacks_test_pending() == 1 && "D-pad + A chooses");
+	assert(screen_texpacks_test_highlight() == BI_ROW_TARGET(1));
+	bi_frames(5);
 	/* The maintainer's case: a NEW selection after the first one. */
-	fe_tap(r.down); /* the ring leaves Apply for the list ... */
-	fe_tap(r.down); /* ... and walks on */
+	fe_tap(r.down);
+	fe_tap(r.down);
 	fe_tap(r.click);
-	assert(screen_texpacks_test_pending() == 3 && "a second D-pad + A selects again");
+	assert(screen_texpacks_test_pending() == 3 && "a second D-pad + A chooses again");
+	bi_frames(5);
 	fe_tap(r.up);
 	fe_tap(r.click);
 	assert(screen_texpacks_test_pending() == 2);
-	/* All the way up: the Import card (when shown) is reachable, the
-	 * default pack is selectable. */
+	bi_frames(5);
+	/* All the way up: the default pack; all the way down: the button row
+	 * (Import when a jar is there, else Back). */
 	for(int k = 0; k < 6; k++)
 		fe_tap(r.up);
 	assert(screen_texpacks_test_highlight() == BI_ROW_TARGET(0));
-	if(!card) {
-		fe_tap(r.click);
-		assert(screen_texpacks_test_pending() == 0);
-	}
+	fe_tap(r.click);
+	assert(screen_texpacks_test_pending() == 0);
+	bi_frames(5);
+	for(int k = 0; k < 6; k++)
+		fe_tap(r.down);
+	assert(screen_texpacks_test_highlight()
+		   == (card ? FE_TP_BTN_IMPORT : FE_TP_BTN_DONE));
 }
 
 static void case_pointer_visible(void) {
@@ -578,7 +762,10 @@ static void case_drift(bool slow) {
 	fe_tap(r.down);
 	fe_tap(r.click);
 	assert(screen_texpacks_test_pending() == 2 && "D-pad + A chose pack01");
-	assert(screen_texpacks_test_highlight() == FE_TP_BTN_APPLY);
+	assert(screen_texpacks_test_highlight() == BI_ROW_TARGET(2));
+	for(int k = 0; k < 5; k++)
+		fe_step(); /* r20: the switch was armed by that A; drain it (fails) */
+	assert(!screen_texpacks_busy());
 	if(slow) {
 		/* 0.3 px a frame for 2 s: 36 px of hand drift, still over rows. */
 		for(int k = 0; k < 120; k++) {
@@ -586,21 +773,24 @@ static void case_drift(bool slow) {
 			fe_pointer(x, y);
 			fe_step();
 		}
-		assert(screen_texpacks_test_highlight() == FE_TP_BTN_APPLY
-			   && "drift took the ring off Apply");
+		assert(screen_texpacks_test_highlight() == BI_ROW_TARGET(2)
+			   && "drift took the highlight off the D-pad's row");
 		fe_tap(r.click);
-		assert(screen_texpacks_busy() && "A on the ringed Apply applies");
+		assert(screen_texpacks_test_pending() == 2 && screen_texpacks_busy()
+			   && "A after a slow drift used the row under the drifting "
+				  "sprite, not the D-pad's row");
 		for(int k = 0; k < 5; k++)
 			fe_step();
 	} else {
 		/* A real point: 20 px in two frames onto row 1 -- the pointer wins. */
 		fe_pointer(x, y + 10.0F);
 		fe_step();
-		fe_pointer(x, y + 70.0F);
+		fe_pointer(x, y + 48.0F);
 		fe_step();
 		fe_tap(r.click);
-		assert(!screen_texpacks_busy());
-		assert(screen_texpacks_test_pending() == 1 && "a deliberate point still selects");
+		assert(screen_texpacks_test_pending() == 1 && "a deliberate point still chooses");
+		for(int k = 0; k < 5; k++)
+			fe_step();
 	}
 	fe_pointer_off();
 }
@@ -617,7 +807,7 @@ void screen_texpacks_test_notice_rect(int width, int height, int* x, int* y,
 									  int* w, int* h);
 
 static void case_notice_mounts(void) {
-	/* Texture Packs: the note row, between the heading and the panel. */
+	/* Texture Packs (r20): the field right of the tabs, above the box. */
 	bi_open_packs(FE_REMOTE, false);
 	bi_notice_calls = 0;
 	bi_render();
@@ -625,13 +815,13 @@ static void case_notice_mounts(void) {
 	int x, y, w, h;
 	screen_texpacks_test_notice_rect(640, 480, &x, &y, &w, &h);
 	assert(bi_notice_x == x && bi_notice_y == y && bi_notice_w == w);
-	assert(y >= 22 + 28 && "below the 28 px heading at y 22");
-	assert(y + h <= 86 && "above the panel");
-	assert(h >= 28 && w >= 300 && "a whole notice card fits");
+	assert(y >= 54 && y + h <= 88 && "in the tab band, above the box");
+	assert(h >= 28 && w >= 280 && "a whole notice card fits");
 	int cx, cy, cw, ch;
 	assert(screen_texpacks_test_button_rect(FE_TP_BTN_CATEGORY, 640, 480, &cx,
 											&cy, &cw, &ch));
-	assert(y >= cy + ch && "clear of the category toggle");
+	assert(x >= cx + cw && "right of the tabs");
+	assert(x + w <= 598 && "inside the box's width");
 
 	/* Play game: the header field right of the title, above the tabs. */
 	fe_saves(0);
@@ -650,16 +840,49 @@ static void case_notice_mounts(void) {
 
 /* ---- toast-1030: every rig-reachable menu leaves a notice spot ----------- */
 void gutil_test_set_font_widths(const uint8_t widths[256]);
-static const uint8_t bi_font_widths[256] = { /* assets/font/default.png */
+static const uint8_t bi_font_widths[256] = { /* assets/font/default.png; PARITY-TEXT: Beta right-edge scan (';' 2, '@' 8), space 3 */
 	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-	4,3,4,5,5,6,5,2,3,3,3,3,2,3,1,4,5,4,5,5,5,5,5,5,5,5,1,0,3,3,3,5,
-	0,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,7,5,5,5,3,4,3,5,5,
+	3,3,4,5,5,6,5,2,3,3,3,3,2,3,1,4,5,4,5,5,5,5,5,5,5,5,1,2,3,3,3,5,
+	8,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,7,5,5,5,3,4,3,5,5,
 	2,5,5,4,4,4,4,4,4,1,4,4,3,7,4,4,4,4,4,4,3,4,5,7,4,4,4,4,1,4,7,2,
 	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
 	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
 	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
 	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 };
+
+static void case_import_memory_message(void) {
+	struct fe_roles r = fe_roles_for(FE_REMOTE);
+	gutil_test_set_font_widths(bi_font_widths);
+	bi_open_packs(FE_REMOTE, true);
+	bi_to_card(&r);
+	bi_tap(r.click);
+	bi_set(BI_DONE, 0, 0, "");
+	fake_bi.progress.textures_found = true;
+	fake_bi.progress.sounds_skipped_memory = 3;
+	bi_frames(1);
+	bi_render();
+	assert(!bi_drew("Sounds aren't inside the jar")
+		   && "all sounds skipped for memory must not blame missing jar sounds");
+	assert(bi_result_says("3 sounds were skipped: the Wii ran out of memory. Your jar is fine."));
+	assert(bi_result_says("No sounds fit in memory. Your jar is fine. "
+		"Import again, or use the PC Pack Helper."));
+	bi_tap(r.click);
+	bi_frames(12);
+	bi_open_packs(FE_REMOTE, true);
+	bi_to_card(&r);
+	bi_tap(r.click);
+	bi_set(BI_FAILED, 0, 0, "");
+	bi_frames(1);
+	bi_render();
+	assert(bi_result_says("The import stopped before it finished. "
+		"Check the card has free space, then try again."));
+	assert(bi_result_says("Your texture pack was not changed."));
+	bi_tap(r.click);
+	static const uint8_t zero[256];
+	gutil_test_set_font_widths(zero);
+	puts("PASS all sounds skipped for memory: jar is fine, retry/PC help visible; failed fallback gives recovery steps");
+}
 extern struct screen screen_multiplayer_setup_impl;
 extern struct screen screen_multiplayer_connect_impl;
 void screen_confirm_setup(const char*, const char*, const char*, const char*,
@@ -822,14 +1045,14 @@ static void case_pack_names(void) {
 	assert(fe_mkdir("texturepacks/isabella-ii") == 0 || errno == EEXIST);
 	FILE* m = fopen("texturepacks/isabella-ii/.cavewii-pack.json", "wb");
 	assert(m);
-	fputs("{\"name\": \"Isabella II (CavEX Legacy)\"}", m);
+	fputs("{\"name\": \"Isabella II\"}", m);
 	fclose(m);
 
 	bi_open_packs(FE_REMOTE, false);
 	assert(!strcmp(screen_texpacks_test_pack_name(0), "Earth & Ash (default)"));
 	assert(!bi_listed("earth-and-ash") && !bi_listed("Earth & Ash (pack)")
 		   && "a byte-identical copy of the default is hidden");
-	assert(bi_listed("Isabella II (CavEX Legacy)"));
+	assert(bi_listed("Isabella II")); /* maintainer call 8, 2026-11-23: the proper name (was "... (CavEX Legacy)") */
 	assert(screen_texpacks_test_pack_count() == 2);
 
 	bi_write("texturepacks/earth-and-ash/terrain.png", 99); /* now differs */
@@ -837,9 +1060,29 @@ static void case_pack_names(void) {
 	assert(bi_listed("Earth & Ash (pack)") && !bi_listed("earth-and-ash"));
 	assert(screen_texpacks_test_pack_count() == 3);
 
-	remove("texturepacks/isabella-ii/.cavewii-pack.json");
-	fe_rmdir("texturepacks/isabella-ii");
+	/* Maintainer call 8 (2026-11-23, DESIGN-GAPS-2): the list reads Earth &
+	 * Ash (default), Beta 1.7.3, Isabella II -- and the shipped pack's folder
+	 * never shows as lowercase "isabella-ii", name file or not. */
 	bi_ea_tree("texturepacks/earth-and-ash", false);
+	fe_rmdir("texturepacks/earth-and-ash");
+	assert(fe_mkdir("texturepacks/Beta-1.7.3") == 0 || errno == EEXIST);
+	m = fopen("texturepacks/Beta-1.7.3/.cavewii-pack.json", "wb");
+	assert(m);
+	fputs("{\"name\": \"Beta 1.7.3\"}", m);
+	fclose(m);
+	bi_open_packs(FE_REMOTE, false);
+	assert(screen_texpacks_test_pack_count() == 3
+		   && !strcmp(screen_texpacks_test_pack_name(0), "Earth & Ash (default)")
+		   && !strcmp(screen_texpacks_test_pack_name(1), "Beta 1.7.3")
+		   && !strcmp(screen_texpacks_test_pack_name(2), "Isabella II")
+		   && "pack order is not Earth & Ash (default), Beta 1.7.3, Isabella II");
+	remove("texturepacks/isabella-ii/.cavewii-pack.json");
+	bi_open_packs(FE_REMOTE, false);
+	assert(!strcmp(screen_texpacks_test_pack_name(2), "Isabella II") && !bi_listed("isabella-ii")
+		   && "the Isabella folder without its name file shows the lowercase folder name");
+	remove("texturepacks/Beta-1.7.3/.cavewii-pack.json");
+	fe_rmdir("texturepacks/Beta-1.7.3");
+	fe_rmdir("texturepacks/isabella-ii");
 	bi_ea_tree("assets", false);
 	fe_rmdir("texturepacks");
 	puts("PASS pack names: \"Earth & Ash (default)\", an identical earth-and-ash "
@@ -865,6 +1108,7 @@ int main(void) {
 	fe_config_open(false);
 	case_no_jar();
 	case_geometry();
+	case_import_memory_message();
 	case_family(FE_REMOTE);
 	case_family(FE_CLASSIC);
 	case_family(FE_GAMECUBE);

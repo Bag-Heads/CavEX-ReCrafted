@@ -476,6 +476,46 @@ int main(void) {
 		string_clear(world_dir);
 	}
 
+	/* SWEEP C3: RetroMCP minecraft/src_original/net/minecraft/src/
+	 * MapData.java:23-24 reads ANY dimension byte; :61-68 writes it unchanged.
+	 * ItemMap.java:40-41 only gates updates on dimension equality. A foreign
+	 * dimension is valid saved data, not a reason to discard the picture. */
+	{
+		string_t world_dir;
+		string_init_set_str(world_dir, MD_WORLD);
+		uint8_t colors[MAP_DATA_COLORS_SIZE];
+		for(int i = 0; i < MAP_DATA_COLORS_SIZE; i++)
+			colors[i] = (uint8_t)(i * 7 + 3);
+		for(int dim = INT8_MIN; dim <= INT8_MAX; dim++) {
+			write_raw_map_file(test_fixture_join(MD_WORLD, "/data/map_8.dat"),
+				(int8_t)dim, 0, 0, 0, MAP_DATA_DIM, MAP_DATA_DIM,
+				colors, sizeof colors);
+			struct map_data loaded, roundtrip;
+			memset(&loaded, 0xA5, sizeof loaded);
+			assert(map_data_archive_load(world_dir, 8, &loaded));
+			assert(loaded.dimension == dim);
+			assert(map_data_scan_should_update(WORLD_DIM_OVERWORLD, loaded.dimension)
+				== (dim == 0));
+			assert(map_data_scan_should_update(WORLD_DIM_NETHER, loaded.dimension)
+				== (dim == -1));
+			assert(memcmp(loaded.colors, colors, sizeof colors) == 0);
+			assert(map_data_archive_save(world_dir, 8, &loaded));
+			/* Inspect the written NBT independently of our archive reader. */
+			nbt_node* root = nbt_parse_path(test_fixture_join(MD_WORLD, "/data/map_8.dat"));
+			assert(root);
+			nbt_node* dimension = nbt_find_by_path(root, ".data.dimension");
+			assert(dimension && dimension->type == TAG_BYTE);
+			assert(dimension->payload.tag_byte == dim);
+			nbt_free(root);
+			memset(&roundtrip, 0xA5, sizeof roundtrip);
+			assert(map_data_archive_load(world_dir, 8, &roundtrip));
+			assert(roundtrip.dimension == dim);
+			assert(memcmp(roundtrip.colors, colors, sizeof colors) == 0);
+		}
+		string_clear(world_dir);
+		puts("PASS C3: all 256 map dimension bytes load and round-trip unchanged");
+	}
+
 	printf("test_mapdata_golden: OK (nether hash, scale/stripe/center math, "
 		  "dimension guard incl. sign, defaults, on-disk round trip, clamp, "
 		  "fail-closed resize, rename-failure survivor recovery, "

@@ -39,6 +39,8 @@
 #define SCREEN_LOAD_WORLD_H
 
 #include <stdbool.h>
+/* Local checkpoint presentation shares this existing provider/UI seam. */
+#include "portal_notice.h"
 #include <stddef.h>
 #include <stdint.h>
 #include "loading_tips.h"
@@ -62,6 +64,32 @@ void lworld_loading_progress_update(struct lworld_loading_progress* progress,
 /* UI thread, before queuing a local load; resolves LevelName read-only. */
 void lworld_set_world_path(const char* path);
 const char* lworld_world_name(void);
+/* wave 2b: the spawn search's tip card (see the .c); registered by main.c
+ * with spawn_search_wait_set_tip. */
+void lworld_spawn_tip_paint(int width, int height);
+/* review r2 (Astra): the spawn tip's OWN card, from the picture (bK-spawn.png
+ * measured on the 640 grid; bK/astra/render_bK.py tip()): top row 359, 60
+ * high for one line and 20 more per further line, the 32-px item 16 in and
+ * centred, "Tip" 14 px at +60,+12, the words 16 px at +60 from +32, lines 20
+ * apart, filled greedily to 12 px from the right edge. `words` is the tip's
+ * measured word list (loading_tips_layout); false when it needs more than
+ * LWORLD_SPAWN_TIP_LINES lines. */
+#define LWORLD_SPAWN_TIP_LAYOUT 1
+#define LWORLD_SPAWN_TIP_Y 359
+#define LWORLD_SPAWN_TIP_LINES 3
+struct lworld_spawn_tip {
+	int x, y, width, height;
+	int icon_x, icon_y, icon_size;
+	int label_x, label_y, label_size;
+	int text_x, line_y[4];
+	unsigned lines;
+	unsigned char line_of[LOADING_TIPS_WORDS_MAX];
+	int word_x[LOADING_TIPS_WORDS_MAX];
+};
+bool lworld_spawn_tip_layout(const struct loading_tip_layout* words, int frame_width,
+	int space_width, struct lworld_spawn_tip* out);
+/* The CRPC_LOAD_FAILED card's heading. */
+const char* lworld_failed_heading(void);
 /* Main/UI thread only. Bounded near-ring census, same denominator/predicate
  * as local presentation admission; 100 only when that gate can open. */
 uint32_t lworld_local_loading_percent(void);
@@ -261,5 +289,35 @@ void lworld_render_loading_viewport(int width, int height,
  * Geometry is local to the caller's already-clipped viewport. */
 void lworld_render_loading_owner(unsigned owner, int width, int height,
 	uint64_t now_ms, size_t loaded_chunks);
+
+/* Player 2's JOINING pane (DESIGN-BUILD 11-22 lane 3, r20 join-split): the
+ * lower split pane while a join has no body yet -- backdrop, the world-type
+ * emblem, "Joining as Player 2", the world's name, the moving marker +
+ * "Waiting for terrain", a tip (owner 1's, one or two lines) and the pane's
+ * own hint row with "Cancel" (Player 2's Back glyph). Geometry:
+ * loading_indicator.h loading_join_pane_layout, local to the caller's
+ * viewport (width x 240, the pane's origin already set).
+ * lworld_join_pane_begin on the pane's first frame (owner 1's tip episode,
+ * reason SPLIT_START), lworld_join_pane_end when it goes; both are safe to
+ * repeat. elapsed_s is the pane's own clock (the marker), now_ms a monotonic
+ * clock for the tip, frame Player 2's prompt frame (the Cancel glyph; NULL =
+ * no hint row). Reads no admission state and changes none.
+ * lworld_join_pane_hint lays the hint row out (also what the tests pin). */
+#define LWORLD_JOIN_PANE_HEADING "Joining as Player 2"
+#define LWORLD_JOIN_PANE_STAGE "Waiting for terrain"
+/* JOIN-BOUND (2026-11-25): the stage line the pane draws next; NULL restores
+ * LWORLD_JOIN_PANE_STAGE. The caller passes client_session_local_join_stage
+ * ("Waiting for server" / "Waiting to join" / "Waiting for terrain"). Layout,
+ * font, colour and position are unchanged. */
+void lworld_join_pane_set_stage(const char* stage);
+#define LWORLD_JOIN_PANE_CANCEL "Cancel"
+struct gutil_hint_row;
+struct input_player_frame;
+void lworld_join_pane_begin(void);
+void lworld_join_pane_end(void);
+bool lworld_join_pane_hint(const struct input_player_frame* frame, int width,
+	struct gutil_hint_row* row);
+void lworld_render_join_pane(int width, int height, float elapsed_s,
+	uint64_t now_ms, const struct input_player_frame* frame);
 
 #endif

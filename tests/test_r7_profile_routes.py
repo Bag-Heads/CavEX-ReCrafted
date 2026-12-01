@@ -22,20 +22,38 @@ HARNESS = r'''
 #include <math.h>
 typedef uint64_t ptime_t;
 typedef int w_coord_t;
-enum { WORLD_DIM_OVERWORLD=0, WORLD_DIM_NETHER=-1, BLOCK_PORTAL=90 };
+enum { WORLD_DIM_OVERWORLD=0, WORLD_DIM_NETHER=-1, BLOCK_PORTAL=90, BLOCK_AIR=0,
+ BLOCK_WATER_FLOW=8, BLOCK_WATER_STILL=9, BLOCK_LAVA_FLOW=10, BLOCK_LAVA_STILL=11,
+ BLOCK_FIRE=51 };
 struct world { int dimension; } worlds[2];
 struct entity { float pos[3]; int health; struct world *world; } bodies[2];
 struct session { struct entity *local_player; };
-struct { struct session players[2]; struct world world; bool world_switch_pending; } gstate;
+struct {
+ struct session players[2]; struct world world; bool world_switch_pending;
+ struct { bool active, terrain_safe; int mode; float yaw; } autopilot;
+} gstate;
+#define GLM_PI 3.14159265358979323846F
+/* This retained split_dims_6m regression runs without the optional soak. */
+static unsigned hw_run_soak_seconds(void){return 0;}
+static void autopilot_soak_enable(unsigned seconds){assert(seconds==0);}
 struct client_world_context { uint32_t server_generation; } contexts[2]={{1},{2}};
-struct autopilot_portal_return_anchor { struct world *world; int x[2],z[2]; };
-struct autopilot_portal_return_step { bool inside; float target_x,target_z; };
+struct autopilot_portal_return_anchor { struct world *world; int x[2],z[2],feet_y; };
+struct autopilot_portal_return_step { bool inside; float target_x,target_z; int heading_deg; };
 struct clin_world_payload { struct world *terrain; };
 struct block_data { int type; };
 struct hw_split_dims_evidence {
- unsigned host_commits,rel_rx; int dim_v0,dim_v1,wslot_v0,slot1_cols,rel_slot;
+ unsigned host_commits,rel_rx,views_live; int dim_v0,dim_v1,wslot_v0,slot1_cols,rel_slot;
  bool dims_active;
 } evidence;
+/* P2FIRST order 1 (debug.split_dims_order=1) is compiled verbatim with the
+ * driver; this regression runs order 0, which never reads the demo diag. */
+enum { SPD_VALID, SPD_DEMO_SPLIT, SPD_DEMO_DEFER, SPD_DEMO_PENDING, SPD_DEMO_LIT,
+ SPD_DEMO_X, SPD_DEMO_Y, SPD_DEMO_Z, SPD_FIELD_COUNT };
+struct server_portal_diag_snapshot { uint32_t word[SPD_FIELD_COUNT]; };
+static bool server_local_portal_diag_get(struct server_portal_diag_snapshot *s){assert(!"order 0 never reads the demo diag");return false;}
+static bool world_find_chunk(struct world *w,int x,int y,int z){return true;}
+/* The real leg-order helpers: hw_run.h's declarations and hw_run.c's bodies. */
+/* LEGS */
 static int host_slot, patrol=-1;
 static bool walking;
 static struct { bool host_walk_valid,drive_host_walk; } s_split_recovery_act;
@@ -49,6 +67,8 @@ static bool client_session_host_gameplay_active(struct session *s){return true;}
 static bool clin_world_payload_of_view(unsigned v,struct clin_world_payload *p){p->terrain=view_terrain(v);return true;}
 static struct block_data world_get_block(struct world *w,int x,int y,int z){return (struct block_data){z==5 ? BLOCK_PORTAL : 0};}
 static void split_dims_fill(struct hw_split_dims_evidence *d){*d=evidence;}
+/* NETHER-DEATH-PROFILE: split_nether_death_3m's driver, unarmed in split_dims_6m. */
+static bool snd_armed(void){return false;}
 static void autopilot_script_walk(bool on,int heading){walking=on;}
 static void autopilot_script_portal_walk(bool on,const struct autopilot_portal_return_anchor *a){walking=on;patrol=-1;}
 static void autopilot_script_portal_patrol(const struct autopilot_portal_return_anchor *a,unsigned end){walking=true;patrol=(int)end;}
@@ -116,6 +136,15 @@ def run(mutate=False):
     a = driver.index("static void split_dims_host_geometry_log(")
     b = driver.index("/* The profile's return", a)
     driver = driver[:a] + "static void split_dims_host_geometry_log(unsigned ms) {}\n" + driver[b:]
+    # P2FIRST: the leg-order helpers the driver calls, verbatim. The header
+    # itself is not included: it also declares hw_run_soak_seconds, which
+    # this harness doubles as a static.
+    hw_h = (ROOT / "source/game/hw_run.h").read_text(encoding="utf-8")
+    decl = hw_h.index("bool hw_run_split_dims_host_may_return(")
+    legs = hw_h[hw_h.index("enum hw_split_dims_leg {"):hw_h.index(";", decl) + 1]
+    hw_c = (ROOT / "source/game/hw_run.c").read_text(encoding="utf-8")
+    legs += "\n" + hw_c[hw_c.index("int hw_run_split_dims_order("):
+                         hw_c.index("bool hw_run_profile_from_name(")]
     # Exact consuming statement, including its guard when present. Deleting the
     # guard recreates the R7 cross-profile cancellation and must turn this RED.
     end = source.index("autopilot_script_walk(s_split_recovery_act.drive_host_walk, 180);")
@@ -129,7 +158,7 @@ def run(mutate=False):
     cc = shutil.which("gcc") or ("C:/msys64/ucrt64/bin/gcc.exe" if os.name == "nt" else "cc")
     with tempfile.TemporaryDirectory(prefix="r7_routes_") as td:
         c = Path(td)/"routes.c"
-        c.write_text(HARNESS.replace("/* DRIVER */", driver).replace("/* ARBITRATION */", arbitration))
+        c.write_text(HARNESS.replace("/* LEGS */", legs).replace("/* DRIVER */", driver).replace("/* ARBITRATION */", arbitration))
         exe = Path(td)/"routes.exe"
         subprocess.run([cc,"-std=c99","-UNDEBUG",str(c),"-lm","-o",str(exe)], check=True, timeout=60)
         result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)

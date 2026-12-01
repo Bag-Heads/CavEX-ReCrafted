@@ -55,6 +55,10 @@ static bool s_gpu_open, s_gpu_aborting;
 struct displaylist_backing {
 	void* data;
 	size_t bytes, refs;
+	/* PACKCAP: the next block of the same generation (NULL = last). Set
+	 * once at pack, before the generation is published; read by the
+	 * owner's block_free and the chain accessor. */
+	struct displaylist_backing* next;
 	uint32_t last_submit;
 	uint32_t retired_lists, retired_slack, retired_pad, retired_bytes;
 	uint16_t magic;
@@ -73,6 +77,17 @@ static size_t dl_backing_allocation_bytes(size_t bytes) {
 }
 size_t displaylist_block_allocation_bytes(size_t stream_bytes) {
 	return dl_backing_allocation_bytes(stream_bytes);
+}
+size_t displaylist_block_chain_allocation_bytes(const void* block,
+												size_t bytes) {
+	if(!block) return 0;
+	const struct displaylist_backing* b = (const struct displaylist_backing*)
+		((const uint8_t*)block + dl_backing_offset(bytes));
+	assert(b->magic == DL_BACKING_MAGIC && b->data == block && b->bytes == bytes);
+	size_t total = 0;
+	for(; b; b = b->next)
+		total += dl_backing_allocation_bytes(b->bytes);
+	return total;
 }
 uint32_t displaylist_block_bad_free_count(void) {
 	return __atomic_load_n(&s_backing_bad_free, __ATOMIC_RELAXED);
@@ -328,24 +343,40 @@ static void dl_backing_unref(struct displaylist* l) {
 	dl_backing_retire(b);
 	l->backing = NULL;
 }
+/* PACKCAP: the owner pair names the FIRST block of a generation; release
+ * walks its chain. Each block keeps its OWN fence (last_submit/submitted of
+ * its own member lists, set by dl_submit through l->backing): GX reads a
+ * block's bytes only through its members, so a later block's draw never
+ * holds an earlier one, and a block retires exactly as a lone block did
+ * (owner released AND last member unref'd). `next` is read before the
+ * retire, which may free this record's memory at once. */
 static void dl_backing_free(void* block, size_t bytes) {
 	if(!block) return;
-	dl_lock();
 	struct displaylist_backing* b = (struct displaylist_backing*)
 		((uint8_t*)block + dl_backing_offset(bytes));
-	/* This guard is active under NDEBUG too. An invalid owner release must
-	 * never mutate the candidate record (including an already retired slab). */
-	if(b->magic != DL_BACKING_MAGIC || b->data != block
-	   || b->bytes != bytes || b->released) {
-		__atomic_fetch_add(&s_backing_bad_free, 1, __ATOMIC_RELAXED);
+	bool first = true;
+	while(b) {
+		dl_lock();
+		/* This guard is active under NDEBUG too. An invalid owner release must
+		 * never mutate the candidate record (including an already retired
+		 * slab). A chained record must be its own block's record. */
+		if(b->magic != DL_BACKING_MAGIC || b->released
+		   || (first ? (b->data != block || b->bytes != bytes)
+				   : (uint8_t*)b->data + dl_backing_offset(b->bytes)
+					   != (uint8_t*)b)) {
+			__atomic_fetch_add(&s_backing_bad_free, 1, __ATOMIC_RELAXED);
+			dl_unlock();
+			return;
+		}
+		struct displaylist_backing* next = b->next;
+		b->magic = 0;
+		b->released = true;
+		struct displaylist_backing* done = dl_backing_detach(b);
 		dl_unlock();
-		return;
+		dl_backing_retire(done);
+		b = next;
+		first = false;
 	}
-	b->magic = 0;
-	b->released = true;
-	b = dl_backing_detach(b);
-	dl_unlock();
-	dl_backing_retire(b);
 }
 
 static void dl_backing_release_accounting(struct displaylist* l) {
@@ -819,30 +850,58 @@ bool displaylist_pack_block(struct displaylist* lists, const bool* has,
 	*out_block = NULL;
 	*out_bytes = 0;
 	if(!s_pc_test_block_mode) return true;
-	size_t bytes = 0, refs = 0;
+	/* PACKCAP mirror of the Wii plan (displaylist.h): consecutive lists in
+	 * blocks of <= DISPLAYLIST_BLOCK_CAP_BYTES, an oversized list alone, every
+	 * block allocated before any list moves. */
+	struct {
+		uint8_t* block;
+		size_t bytes, refs, used;
+	} piece[DISPLAYLIST_PACK_MAX_LISTS];
+	uint8_t piece_of[DISPLAYLIST_PACK_MAX_LISTS];
+	if(n > DISPLAYLIST_PACK_MAX_LISTS) {
+		assert(!"displaylist_pack_block: n over DISPLAYLIST_PACK_MAX_LISTS");
+		return false;
+	}
+	size_t pieces = 0;
 	for(size_t k = 0; k < n; k++) {
 		if(!has[k] || !lists[k].data) continue;
 		assert(!lists[k].submitted && !lists[k].block_owned);
-		bytes += lists[k].length;
-		refs++;
+		if(!pieces || piece[pieces - 1].bytes + lists[k].length
+						  > DISPLAYLIST_BLOCK_CAP_BYTES) {
+			piece[pieces].block = NULL;
+			piece[pieces].bytes = piece[pieces].refs = piece[pieces].used = 0;
+			pieces++;
+		}
+		piece_of[k] = (uint8_t)(pieces - 1);
+		piece[pieces - 1].bytes += lists[k].length;
+		piece[pieces - 1].refs++;
 	}
-	if(!bytes) return true;
-	uint8_t* block = DISPLAYLIST_MALLOC(dl_backing_allocation_bytes(bytes));
-	if(!block) return false;
-	struct displaylist_backing* backing = dl_backing_new(block, bytes, refs);
-	size_t off = 0;
+	if(!pieces) return true;
+	for(size_t p = 0; p < pieces; p++) {
+		piece[p].block = DISPLAYLIST_MALLOC(dl_backing_allocation_bytes(piece[p].bytes));
+		if(!piece[p].block) {
+			for(size_t q = 0; q < p; q++) free(piece[q].block);
+			return false;
+		}
+	}
+	struct displaylist_backing* backing[DISPLAYLIST_PACK_MAX_LISTS];
+	for(size_t p = 0; p < pieces; p++) {
+		backing[p] = dl_backing_new(piece[p].block, piece[p].bytes, piece[p].refs);
+		if(p) backing[p - 1]->next = backing[p];
+	}
 	for(size_t k = 0; k < n; k++) {
 		struct displaylist* l = &lists[k];
 		if(!has[k] || !l->data) continue;
-		memcpy(block + off, l->data, l->length);
+		size_t p = piece_of[k];
+		memcpy(piece[p].block + piece[p].used, l->data, l->length);
 		free(l->data);
-		l->data = block + off;
+		l->data = piece[p].block + piece[p].used;
 		l->block_owned = true;
-		l->backing = backing;
-		off += l->length;
+		l->backing = backing[p];
+		piece[p].used += l->length;
 	}
-	*out_block = block;
-	*out_bytes = bytes;
+	*out_block = piece[0].block;
+	*out_bytes = piece[0].bytes;
 	return true;
 }
 void displaylist_block_free(void* block, size_t bytes) {

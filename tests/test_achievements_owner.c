@@ -246,10 +246,10 @@ static void test_unbind_drains_flushes_clears(void) {
 	emit_item(GE_FURNACE_TAKEN, GE_AUTH_SERVER, 0, 6u, 265, 1);
 	achievements_tick();
 	assert(ach_unlocked(achievements_debug_profile(0), 5));
-	emit_ride(0, 6u, 40, 40, 40); /* would be >= 1000 from the old origin */
+	emit_ride(0, 6u, 600, 600, 600); /* >= 1000 blocks from the old origin */
 	achievements_tick();
 	assert(!ach_unlocked(achievements_debug_profile(0), 11));
-	emit_ride(0, 6u, 0, 0, 0); /* 40^2*3 = 4800 from the NEW origin */
+	emit_ride(0, 6u, 0, 0, 0); /* ~1039 blocks from the NEW origin */
 	achievements_tick();
 	assert(ach_unlocked(achievements_debug_profile(0), 11));
 	puts("PASS unbind drains, flushes, clears the notice and the ride origin");

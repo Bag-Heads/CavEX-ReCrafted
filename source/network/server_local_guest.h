@@ -1,3 +1,7 @@
+#ifndef CW_TEST_PROFILES
+#include "../game/test_profiles.h"
+#endif
+#line 1
 /* Local provider ownership; server-thread-only entry points. GPL-3.0-or-later. */
 #ifndef SERVER_LOCAL_GUEST_H
 #define SERVER_LOCAL_GUEST_H
@@ -51,6 +55,20 @@ void server_local_guest_position(struct server_local*, const struct server_rpc*)
 void server_local_guest_release_checkpointed(struct server_local*);
 /* Existing complete-world checkpoint, retaining all owners on failure. */
 bool server_local_checkpoint_guests(struct server_local*);
+/* C80: the same journaled checkpoint for the guest's A2-T travel commit
+ * (server_local_guest_commit_record stages the destination record). */
+bool server_local_checkpoint_guest_travel(struct server_local*);
+#if CW_TEST_PROFILES
+#line 57
+bool server_local_checkpoint_travel_destination(struct server_world*);
+#else
+#line 57
+#endif
+#if CW_TEST_PROFILES
+#line 55
+#else
+#line 56
+#endif
 /* R-S1a3 F2: author a fresh correction token and send the guest body back to
  * its server-authored position -- the guest twin of
  * server_local_next_player_correction + CRPC_PLAYER_POS. Called by the
@@ -58,6 +76,12 @@ bool server_local_checkpoint_guests(struct server_local*);
  * reaches the guest client and the samples the client authored before it knew
  * about the hit are refused until it echoes the new token. No-op with no body. */
 void server_local_guest_correct_position(struct server_local*);
+/* DISMOUNT-POS: the guest's toggle-off dismount spot (already written to
+ * the guest body) as a BLOCKING generation-tagged LOCAL_GUEST_CORRECTION
+ * naming the vehicle left. Like the host's dismount correction it only
+ * advances the token (no input barrier). */
+void server_local_guest_dismount_correct(struct server_local* s,
+	uint8_t correction_flags, uint32_t vehicle_id);
 /* Piston sibling: target only the generation captured by its moving-TE pass
  * and preserve the caller's selective PLAYER_CORRECTION_* state. */
 bool server_local_guest_correct_position_for(struct server_local*,
@@ -146,10 +170,10 @@ enum server_actor_transition_result server_local_guest_on_travel_transaction(
 enum server_actor_transition_result server_local_guest_on_respawn_transaction(
 	struct server_local*, const struct server_actor_transition*);
 /* The guest's COMMIT record (A2-T): its record rebuilt AT the staged
- * destination (dimension + pose), installed, and level.dat saved -- the
- * level-last half of chunks-first/level-last, not a durable marker (no
- * journal). false = not written; the prior in-memory record is restored and A2
- * rolls the transaction back. */
+ * destination (dimension + pose) inside the journaled live-world checkpoint
+ * (C80: every held world's chunks with it, level.dat last). false = not
+ * committed; the checkpoint put the card and the in-memory level tree back
+ * and A2 rolls the transaction back. */
 bool server_local_guest_commit_record(struct server_local*, enum world_dim dimension,
 	double x, double y, double z, float rx, float ry);
 /* A2-T: the guest's portal dwell (the host's Beta dwell state machine on the
@@ -169,6 +193,18 @@ void server_local_guest_portal_tick(struct server_local*);
 /* Server-thread producer identity; separate from transport/world generations. */
 uint64_t server_local_achievement_epoch(struct server_local*,
 	const struct server_player*);
+/* PR-ACH-MONSTER: the two server-decided facts whose producers sit outside
+ * the inventory. kill: Beta EntityLiving.attackEntityFrom -> onDeath(attacker)
+ * -> EntityPlayer.addToPlayerScore (mobKills) + onKillEntity (killEnemy for an
+ * EntityMob), called once by the hit that takes a living mob to health <= 0
+ * when the attacker is this player [EntityLiving.java:350-356,396-405,
+ * EntityPlayer.java:259-268,907-913]. pig_fall: EntityPig.fall `f > 5F` with
+ * a player rider [EntityPig.java:109-116]. A NULL actor or an unbound
+ * achievement epoch emits nothing. */
+void server_local_achievement_kill(struct server_local*,
+	const struct server_player* killer, uint8_t victim_mob_id);
+void server_local_achievement_pig_fall(struct server_local*,
+	const struct server_player* rider, float fall_blocks);
 bool server_local_guest_on_capacity_reply(struct server_local*, uint32_t request_id,
 	uint8_t result, uint32_t ticket);
 void server_local_guest_join_capacity_tick(struct server_local*);

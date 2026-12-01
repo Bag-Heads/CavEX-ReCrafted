@@ -186,7 +186,7 @@ $meta = @"
   <version>1.5</version>
   <release_date>$(Get-Date -Format yyyyMMdd)000000</release_date>
   <short_description>LAN DOL staging server</short_description>
-  <long_description>Proof-launcher v1.6: persistent TCP upload/fetch/manifest/run-prep server with CWSTAGE4 SHA-256 verified writes to SD, CWFETCH1 SHA-256 verified reads from SD, CWMANIFEST1 SD proof/crash/benchmark inventory, CWRUNPREP1 DOL/args launch-readiness validation, and experimental CWRUN1 MEM2 DOL launch. Only peers in the console's own subnet are accepted; CWAUTH1 gates every other request against sd:/apps/CavEX/stage_token.txt when that file is provisioned (soft-launch no-op when it is absent -- see docs/stage_server_auth_2026-09-02.md). CWRUN1 is compiled and protocol-tested but still needs real Wii proof; default staging remains manual unless -LaunchAfterStage is explicit.</long_description>
+  <long_description>Proof-launcher v1.6: persistent TCP upload/fetch/manifest/run-prep server with CWSTAGE4 SHA-256 verified writes to SD, CWFETCH1 SHA-256 verified reads from SD, CWMANIFEST1 SD proof/crash/benchmark inventory, CWRUNPREP1 DOL/args launch-readiness validation, and experimental CWRUN1 MEM2 DOL launch. Only peers in the console's own subnet are accepted; CWAUTH1 gates every other request against sd:/apps/cavex-recrafted/stage_token.txt when that file is provisioned (soft-launch no-op when it is absent -- see docs/stage_server_auth_2026-09-02.md). CWRUN1 is compiled and protocol-tested but still needs real Wii proof; default staging remains manual unless -LaunchAfterStage is explicit.</long_description>
   <arguments>
 $argXml
   </arguments>
@@ -206,7 +206,7 @@ Protocol:
   upgrade the PC-side tool instead of retrying.
 - CWFETCH1 verified download, with SD-side SHA-256 returned before bytes.
 - CWMANIFEST1 SD proof inventory, including known crash/provenance/benchmark files
-  such as sd:/hang_report.txt, sd:/fbguard_report.txt, and sd:/lighting_bench.txt.
+  such as sd:/apps/cavex-recrafted/hang_report.txt, sd:/apps/cavex-recrafted/fbguard_report.txt, and sd:/lighting_bench.txt.
 - CWRUNPREP1 DOL header, libogc argv marker, launch-plan address, and cw_run_args.txt validation.
 - CWRUN1 experimental MEM2 DOL launch after repeating the same SD-side readiness validation.
 - CWHELLO1 capability probe (always answered, even to an unauthenticated/
@@ -214,7 +214,7 @@ Protocol:
   token_provisioned so a client can tell whether CWAUTH1 is required.
 - CWAUTH1 <token> auth handshake (docs/stage_server_auth_2026-09-02.md): only
   peers inside the console's own subnet are accepted at all; once
-  sd:/apps/CavEX/stage_token.txt exists on the card, every request other
+  sd:/apps/cavex-recrafted/stage_token.txt exists on the card, every request other
   than CWHELLO1/CWAUTH1 is refused (auth_required) until a matching CWAUTH1 is
   sent. SOFT-LAUNCH: while that file is absent, CWAUTH1 always succeeds and
   replies "no_token_provisioned" -- run tools/provision_wii_sd.ps1 to close
@@ -232,7 +232,7 @@ Use:
 6. Experimental path: add -LaunchAfterStage to send CWRUN1 after CWRUNPREP1. Treat this as hardware-unconfirmed until a real Wii run proves the jump.
 
 Fetch a crash report or manifest after booting this app:
-   powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch_wii_stage_file.ps1 -WiiHost <wii-ip> -RemotePath sd:/hang_report.txt
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch_wii_stage_file.ps1 -WiiHost <wii-ip> -RemotePath sd:/apps/cavex-recrafted/hang_report.txt
 
 Inventory known proof files after booting this app:
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\get_wii_stage_manifest.ps1 -WiiHost <wii-ip>

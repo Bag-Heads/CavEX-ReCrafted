@@ -23,6 +23,7 @@ struct split_portal_quit_ctx {
 	struct client_session* guest;
 	bool world_loaded, world_switch_pending, at_title;
 	bool switch_started;
+	bool host_transfer_pending;
 	bool request_after_switch;
 	float portal_progress;
 	int dimension;

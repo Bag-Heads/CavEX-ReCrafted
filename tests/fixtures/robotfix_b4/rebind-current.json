@@ -1,0 +1,17 @@
+{
+  "status": "PASS",
+  "cause": null,
+  "directory": "C:\\tmp\\cavex-jobs\\fix012-1104\\walkerfix\\rebind-20261106T224857-h8gssq_4",
+  "build_id": "409a46a_11.06",
+  "head": "faaf7df0a655097ce852d632728b0d6408a72596",
+  "source_digest": "e93c581eb177f72b7e26e71542cf3b0690c6464542946c7277c8ba1cfa7a7ef4",
+  "motion_counts": {
+    "s1-42": 3003,
+    "s2-42": 2133,
+    "s3-actor0": 3020,
+    "s3-actor1": 10291,
+    "s3-handoff": 2
+  },
+  "proof_sha256": "4952fb1da2e9f305412cbab0907a7b57cc0ebd74d300df80eed735d9f10795d0",
+  "commands": "C:\\tmp\\cavex-jobs\\fix012-1104\\walkerfix\\rebind-20261106T224857-h8gssq_4\\runner-commands.ps1"
+}

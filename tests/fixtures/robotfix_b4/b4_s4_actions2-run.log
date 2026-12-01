@@ -1,0 +1,527 @@
+[run-staged] run_id=b4_s4_actions2_s12345 profile=split_actions_6m
+[run-staged] requirement: launch 'DOL Stage Server' on the Wii first
+[run-staged] experimental CWRUN1 launch requested; this path is hardware-unconfirmed.
+[stage-mailbox] collecting stage manifest before staging new run
+[hello] {"status":"PASS","reason":"hello","protocol":"CWSTAGE4","capabilities":["put","fetch","manifest","runprep","run-experimental","auth","saves-list","saves-hash","saves-meta","saves-archive","spaced-paths","delete","usb-files"],"saves_protocol":1,"port":39019,"token_provisioned":true,"token_locked":false}
+[stage-auth] {"status":"PASS","reason":"auth_ok","bytes":0}
+[MANIFEST] C:\tmp\cavex-jobs\fix012-1104\wii\b4_s4_actions2\stage_mailbox\stage_manifest_before_run.json files=31 existing=9 missing=22 protocol=CWSTAGE4
+[hello] {"status":"PASS","reason":"hello","protocol":"CWSTAGE4","capabilities":["put","fetch","manifest","runprep","run-experimental","auth","saves-list","saves-hash","saves-meta","saves-archive","spaced-paths","delete","usb-files"],"saves_protocol":1,"port":39019,"token_provisioned":true,"token_locked":false}
+[stage-auth] {"status":"PASS","reason":"auth_ok","bytes":0}
+[fetch] {"status":"PASS","reason":"fetch","bytes":4953,"sha256":"bc3e6edc0c6dc9c28bdc9f8650889418fa957e7d572da173e9035768b374dcaf"}
+[FETCHED] sd:/apps/cavex-recrafted/cw_boot_trace.txt -> C:\tmp\cavex-jobs\fix012-1104\wii\b4_s4_actions2\stage_mailbox\previous_cw_boot_trace.txt bytes=4953 sha256=bc3e6edc0c6dc9c28bdc9f8650889418fa957e7d572da173e9035768b374dcaf protocol=CWSTAGE4
+[hello] {"status":"PASS","reason":"hello","protocol":"CWSTAGE4","capabilities":["put","fetch","manifest","runprep","run-experimental","auth","saves-list","saves-hash","saves-meta","saves-archive","spaced-paths","delete","usb-files"],"saves_protocol":1,"port":39019,"token_provisioned":true,"token_locked":false}
+[stage-auth] {"status":"PASS","reason":"auth_ok","bytes":0}
+[fetch] {"status":"PASS","reason":"fetch","bytes":214,"sha256":"aeb4ea2944c8d8fc66e5255ab4219983e7693f46b4f447e9e73752c7fd4b347c"}
+[FETCHED] sd:/apps/cavex-recrafted/cw_tel_trace.txt -> C:\tmp\cavex-jobs\fix012-1104\wii\b4_s4_actions2\stage_mailbox\previous_cw_tel_trace.txt bytes=214 sha256=aeb4ea2944c8d8fc66e5255ab4219983e7693f46b4f447e9e73752c7fd4b347c protocol=CWSTAGE4
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/fbguard_report.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/fault_report.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/fault_report.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/fbguard_report.txt
+[stage-mailbox] no previous sd:/lighting_bench.txt
+[hello] {"status":"PASS","reason":"hello","protocol":"CWSTAGE4","capabilities":["put","fetch","manifest","runprep","run-experimental","auth","saves-list","saves-hash","saves-meta","saves-archive","spaced-paths","delete","usb-files"],"saves_protocol":1,"port":39019,"token_provisioned":true,"token_locked":false}
+[stage-auth] {"status":"PASS","reason":"auth_ok","bytes":0}
+[fetch] {"status":"PASS","reason":"fetch","bytes":462,"sha256":"c0601fa3fea0dae8b8264e6b2896fc849564722034ef6c3f72565139b65fb8c7"}
+[FETCHED] sd:/previous_cw_stage_boot.txt -> C:\tmp\cavex-jobs\fix012-1104\wii\b4_s4_actions2\stage_mailbox\sd_previous_cw_stage_boot.txt bytes=462 sha256=c0601fa3fea0dae8b8264e6b2896fc849564722034ef6c3f72565139b65fb8c7 protocol=CWSTAGE4
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_2.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_2.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_3.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_3.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_4.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_4.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_5.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_5.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_6.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_6.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_7.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_7.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/hang_report_8.txt
+[stage-mailbox] no previous sd:/apps/cavex-recrafted/diagnostics/hang_report_8.txt
+[stage-mailbox] manifest=C:\tmp\cavex-jobs\fix012-1104\wii\b4_s4_actions2\stage_mailbox\stage_manifest_before_run.json fetched=3
+[run-staged] staging DOL and cw_run_args.txt via 192.0.2.2:39019
+WARNING: AllowDirty set: staged DOL may not be source-clean.
+[net] local 192.0.2.1/22 -> Wii netmask 255.255.252.0
+[local-runprep] entry=0x80003f00 argv_struct=0x80003f08 cmd=0x80a60900:347
+[stage-server] assuming Wii stage server is already running on 192.0.2.2:39019
+[stage-auth] {"status":"PASS","reason":"auth_ok","bytes":0}
+[ack] sd:/apps/cavex-recrafted/boot.dol 131072 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 262144 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 393216 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 524288 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 663552 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 794624 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 917504 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 1055876 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 1179648 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 1318912 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 1441792 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 1572864 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 1703936 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 1835008 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 1966080 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 2105344 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 2228224 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 2367488 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 2491828 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 2628740 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 2753972 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 2883584 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 3021956 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 3153920 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 3284992 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 3407872 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 3538944 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 3670016 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 3808388 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 3932160 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 4063232 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 4201604 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 4325376 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 4456448 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 4588980 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 4726784 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 4856964 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 4980736 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 5111808 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 5242880 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 5373952 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 5505024 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 5643396 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 5774468 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 5906432 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 6035152 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 6160384 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 6291456 / 6424308
+[ack] sd:/apps/cavex-recrafted/boot.dol 6422528 / 6424308
+[stage-result] {"status":"PASS","reason":"staged","bytes":6424308,"sha256":"5686f1eacb290117730a684d0e0498bcabfaadcbcb525f63e135e070c7832b04"}
+[args-result] {"status":"PASS","reason":"staged","bytes":337,"sha256":"2ccdd3dadf7d7a3520b35760772377a89f4226ea0f11f5b37b220331307ffbcb"}
+[runprep-result] {"status":"PASS","reason":"run_ready","protocol":"CWSTAGE4","dol_bytes":6424308,"dol_sha256":"5686f1eacb290117730a684d0e0498bcabfaadcbcb525f63e135e070c7832b04","args_bytes":337,"args_sha256":"2ccdd3dadf7d7a3520b35760772377a89f4226ea0f11f5b37b220331307ffbcb","entry_point":"0x80003f00","min_address":"0x80003f00","max_address":"0x80a608ec","sections":3,"argv_count":27,"argv_marker_address":"0x80003f04","argv_marker_file_offset":260,"argv_struct_address":"0x80003f08","argv_struct_bytes":24,"command_line_address":"0x80a60900","command_line_bytes":347}
+[RUNPREP] entry=0x80003f00 mem=0x80003f00..0x80a608ec argv=27 argv_struct=0x80003f08 cmd=0x80a60900:347
+[launch-result] {"status":"PASS","reason":"launching","protocol":"CWSTAGE4","dol_bytes":6424308,"dol_sha256":"5686f1eacb290117730a684d0e0498bcabfaadcbcb525f63e135e070c7832b04","args_bytes":337,"args_sha256":"2ccdd3dadf7d7a3520b35760772377a89f4226ea0f11f5b37b220331307ffbcb","entry_point":"0x80003f00","min_address":"0x80003f00","max_address":"0x80a608ec","sections":3,"argv_count":27,"argv_marker_address":"0x80003f04","argv_marker_file_offset":260,"argv_struct_address":"0x80003f08","argv_struct_bytes":24,"command_line_address":"0x80a60900","command_line_bytes":347}
+[LAUNCH] entry=0x80003f00 mem=0x80003f00..0x80a608ec argv=27
+[STAGED] sd:/apps/cavex-recrafted/boot.dol bytes=6424308 md5=2be839167960182a7c88301e877f1b6b sha256=5686f1eacb290117730a684d0e0498bcabfaadcbcb525f63e135e070c7832b04
+[RUN-ARGS] run_id=b4_s4_actions2_s12345 profile=split_actions_6m telemetry=tcp-pull:39017
+[NEXT] Stage server should have jumped into CaveWii_v2; run:
+[NEXT] powershell -NoProfile -ExecutionPolicy Bypass -File tools\collect_staged_wii.ps1 -WiiHost 192.0.2.2 -RunId b4_s4_actions2_s12345 -Profile split_actions_6m -TelemetryPort 39017
+[run-staged] CWRUN1 was requested; collector will wait for CaveWii_v2 telemetry immediately.
+[run-staged] collector will wait up to 600s for telemetry.
+[collect-staged] run_id=b4_s4_actions2_s12345 profile=split_actions_6m expected_build=f175a89_11.07
+[collect-staged] waiting for CaveWii telemetry on 192.0.2.2:39017
+[connect] tcp://192.0.2.2:39017 -> C:/tmp/cavex-jobs/fix012-1104/wii/b4_s4_actions2
+[hb 0001] fps=0.0 rt=0us wt=0us mem1=9028K mem2=1371K cflood=0 ndisp=0
+[hb 0002] fps=16.89 rt=0us wt=0us mem1=8928K mem2=1371K cflood=0 ndisp=0
+[hb 0003] fps=53.92 rt=0us wt=0us mem1=7472K mem2=1371K cflood=0 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4160
+[hb 0004] fps=59.94 rt=0us wt=0us mem1=7472K mem2=1371K cflood=0 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4160
+[hb 0005] fps=58.86 rt=908us wt=115us mem1=7240K mem2=1371K cflood=0 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4160
+[hb 0006] fps=59.94 rt=913us wt=121us mem1=7064K mem2=1371K cflood=0 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4160
+[hb 0007] fps=59.94 rt=907us wt=127us mem1=7064K mem2=1371K cflood=0 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4160
+[hb 0008] fps=59.94 rt=1045us wt=129us mem1=6776K mem2=1371K cflood=0 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4248
+[hb 0009] fps=59.87 rt=1067us wt=147us mem1=6776K mem2=1371K cflood=0 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4248
+[hb 0010] fps=60.07 rt=1067us wt=130us mem1=6776K mem2=1371K cflood=0 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4248
+[hb 0011] fps=59.94 rt=1054us wt=130us mem1=6776K mem2=1371K cflood=0 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4248
+[hb 0012] fps=59.78 rt=1173us wt=132us mem1=6776K mem2=1371K cflood=0 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4248
+[hb 0013] fps=60.02 rt=1198us wt=131us mem1=6736K mem2=1371K cflood=0 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4178
+[hb 0014] fps=59.95 rt=1306us wt=145us mem1=6736K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4178
+[hb 0015] fps=59.94 rt=1153us wt=141us mem1=6736K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4178
+[hb 0016] fps=59.8 rt=1375us wt=137us mem1=6696K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4178
+[hb 0017] fps=60.13 rt=1401us wt=151us mem1=6596K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4178
+[hb 0018] fps=59.95 rt=1371us wt=168us mem1=6596K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4194
+[hb 0019] fps=59.94 rt=1381us wt=148us mem1=6596K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4194
+[hb 0020] fps=59.8 rt=1560us wt=140us mem1=6536K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4194
+[hb 0021] fps=60.07 rt=1551us wt=190us mem1=6456K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4194
+[hb 0022] fps=59.94 rt=1550us wt=163us mem1=6456K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4194
+[hb 0023] fps=59.87 rt=1642us wt=266us mem1=6456K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4253
+[hb 0024] fps=59.96 rt=1638us wt=179us mem1=6396K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4253
+[hb 0025] fps=59.94 rt=1658us wt=188us mem1=6396K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4253
+[hb 0026] fps=59.99 rt=1659us wt=179us mem1=6396K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4253
+[hb 0027] fps=59.87 rt=1734us wt=174us mem1=6336K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4253
+[hb 0028] fps=60.01 rt=1777us wt=150us mem1=6316K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4193
+[hb 0029] fps=59.94 rt=1762us wt=198us mem1=6316K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4193
+[hb 0030] fps=59.61 rt=1808us wt=157us mem1=6316K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4193
+[hb 0031] fps=60.21 rt=1755us wt=2403us mem1=6316K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4193
+[hb 0032] fps=59.87 rt=1719us wt=1362us mem1=6316K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4193
+[hb 0033] fps=60.06 rt=1746us wt=1568us mem1=6316K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4198
+[hb 0034] fps=59.81 rt=1872us wt=1344us mem1=6296K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4198
+[hb 0035] fps=59.94 rt=1847us wt=171us mem1=6236K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4198
+[hb 0036] fps=59.94 rt=1819us wt=198us mem1=6236K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4198
+[hb 0037] fps=59.94 rt=1851us wt=205us mem1=6236K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4198
+[hb 0038] fps=59.89 rt=2010us wt=203us mem1=6236K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4179
+[hb 0039] fps=60.12 rt=1830us wt=223us mem1=6156K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4179
+[hb 0040] fps=59.94 rt=1821us wt=168us mem1=6156K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4179
+[hb 0041] fps=59.94 rt=1834us wt=190us mem1=6156K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4179
+[hb 0042] fps=59.94 rt=1852us wt=170us mem1=6076K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4179
+[hb 0043] fps=59.94 rt=1843us wt=197us mem1=6076K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4243
+[hb 0044] fps=59.94 rt=1865us wt=217us mem1=6076K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4243
+[hb 0045] fps=59.94 rt=1834us wt=184us mem1=6076K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4243
+[hb 0046] fps=59.94 rt=1846us wt=197us mem1=6056K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4243
+[hb 0047] fps=59.94 rt=1856us wt=221us mem1=6056K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4243
+[hb 0048] fps=59.81 rt=1994us wt=225us mem1=6060K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4252
+[hb 0049] fps=59.75 rt=3038us wt=205us mem1=6060K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4252
+[hb 0050] fps=60.21 rt=1823us wt=226us mem1=6060K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4252
+[hb 0051] fps=59.94 rt=1826us wt=227us mem1=6060K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4252
+[hb 0052] fps=59.67 rt=1842us wt=179us mem1=6060K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4252
+[hb 0053] fps=60.25 rt=1862us wt=227us mem1=6040K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4263
+[hb 0054] fps=59.94 rt=1837us wt=215us mem1=6040K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4263
+[hb 0055] fps=59.94 rt=1835us wt=233us mem1=6040K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4263
+[hb 0056] fps=59.94 rt=1831us wt=237us mem1=6040K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4263
+[hb 0057] fps=59.94 rt=1849us wt=205us mem1=6040K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4263
+[hb 0058] fps=59.95 rt=1839us wt=202us mem1=6040K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4213
+[hb 0059] fps=59.93 rt=1838us wt=228us mem1=6048K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4213
+[hb 0060] fps=59.81 rt=1824us wt=216us mem1=6048K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4213
+[hb 0061] fps=60.01 rt=1843us wt=231us mem1=6048K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4213
+[hb 0062] fps=59.95 rt=1869us wt=221us mem1=6048K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4213
+[hb 0063] fps=59.94 rt=1856us wt=209us mem1=6048K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4251
+[hb 0064] fps=59.81 rt=1847us wt=227us mem1=6028K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4251
+[hb 0065] fps=59.99 rt=2031us wt=237us mem1=6028K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4251
+[hb 0066] fps=60.01 rt=1831us wt=192us mem1=6028K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4251
+[hb 0067] fps=59.91 rt=1839us wt=230us mem1=6028K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4251
+[hb 0068] fps=59.98 rt=1859us wt=269us mem1=6028K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4183
+[hb 0069] fps=59.95 rt=1832us wt=223us mem1=6028K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4183
+[hb 0070] fps=59.85 rt=1834us wt=229us mem1=6028K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4183
+[hb 0071] fps=59.95 rt=1994us wt=228us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4183
+[hb 0072] fps=60.07 rt=1819us wt=233us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4183
+[hb 0073] fps=59.94 rt=1830us wt=231us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4263
+[hb 0074] fps=59.94 rt=1831us wt=209us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4263
+[hb 0075] fps=59.93 rt=1839us wt=195us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4263
+[hb 0076] fps=59.94 rt=1864us wt=211us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4263
+[hb 0077] fps=59.94 rt=1861us wt=244us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4263
+[hb 0078] fps=59.94 rt=1833us wt=229us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4237
+[hb 0079] fps=59.94 rt=1832us wt=248us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4237
+[hb 0080] fps=59.81 rt=1841us wt=210us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4237
+[hb 0081] fps=59.95 rt=1971us wt=223us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4237
+[hb 0082] fps=59.8 rt=3192us wt=196us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4237
+[hb 0083] fps=60.21 rt=1853us wt=243us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4275
+[hb 0084] fps=59.95 rt=1823us wt=243us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4275
+[hb 0085] fps=59.94 rt=1816us wt=215us mem1=6008K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4275
+[hb 0086] fps=59.94 rt=1842us wt=219us mem1=5988K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4275
+[hb 0087] fps=59.94 rt=1856us wt=223us mem1=6000K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4275
+[hb 0088] fps=59.94 rt=1862us wt=213us mem1=6000K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4239
+[hb 0089] fps=59.95 rt=1817us wt=204us mem1=6000K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4239
+[hb 0090] fps=59.94 rt=1830us wt=269us mem1=6000K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4239
+[hb 0091] fps=59.94 rt=1841us wt=201us mem1=6000K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4239
+[hb 0092] fps=59.94 rt=1844us wt=250us mem1=6000K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4239
+[hb 0093] fps=59.94 rt=1860us wt=219us mem1=5980K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4257
+[hb 0094] fps=59.94 rt=1867us wt=207us mem1=6000K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4257
+[hb 0095] fps=59.95 rt=1871us wt=252us mem1=6000K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4257
+[hb 0096] fps=59.94 rt=1883us wt=222us mem1=6000K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4257
+[hb 0097] fps=59.55 rt=1971us wt=235us mem1=6000K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4257
+[hb 0098] fps=60.13 rt=1991us wt=194us mem1=5984K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4190
+[hb 0099] fps=60.13 rt=2024us wt=214us mem1=5984K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4190
+[hb 0100] fps=59.95 rt=1846us wt=222us mem1=5984K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4190
+[hb 0101] fps=59.94 rt=1831us wt=245us mem1=5984K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4190
+[hb 0102] fps=59.95 rt=1829us wt=196us mem1=5984K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4190
+[hb 0103] fps=59.94 rt=1844us wt=212us mem1=5984K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4259
+[hb 0104] fps=59.94 rt=1825us wt=205us mem1=5984K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4259
+[hb 0105] fps=59.94 rt=1820us wt=238us mem1=5984K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4259
+[hb 0106] fps=59.94 rt=1846us wt=241us mem1=5984K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4259
+[hb 0107] fps=59.95 rt=1836us wt=227us mem1=5984K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4259
+[hb 0108] fps=59.81 rt=1817us wt=215us mem1=5984K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4190
+[hb 0109] fps=59.92 rt=1836us wt=239us mem1=5924K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4190
+[hb 0110] fps=60.09 rt=1844us wt=205us mem1=5848K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4190
+[hb 0111] fps=59.95 rt=1850us wt=241us mem1=5848K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4190
+[hb 0112] fps=59.74 rt=1861us wt=219us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4190
+[hb 0113] fps=60.13 rt=1861us wt=220us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4258
+[hb 0114] fps=59.81 rt=3161us wt=234us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4258
+[hb 0115] fps=59.93 rt=2019us wt=234us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4258
+[hb 0116] fps=58.95 rt=2022us wt=214us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4258
+[hb 0117] fps=60.0 rt=1847us wt=213us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4258
+[hb 0118] fps=59.72 rt=1831us wt=218us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4847
+[hb 0119] fps=60.22 rt=1825us wt=253us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4847
+[hb 0120] fps=59.95 rt=1826us wt=217us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4847
+[hb 0121] fps=59.94 rt=1826us wt=222us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4847
+[hb 0122] fps=59.9 rt=1829us wt=199us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4847
+[hb 0123] fps=59.93 rt=1828us wt=234us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4260
+[hb 0124] fps=59.99 rt=1829us wt=205us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4260
+[hb 0125] fps=59.94 rt=1827us wt=246us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4260
+[hb 0126] fps=59.94 rt=1870us wt=246us mem1=5828K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4260
+[hb 0127] fps=59.93 rt=1837us wt=227us mem1=5824K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4260
+[hb 0128] fps=59.94 rt=1842us wt=196us mem1=5824K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4228
+[hb 0129] fps=59.95 rt=1849us wt=231us mem1=5824K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4228
+[hb 0130] fps=59.68 rt=1849us wt=178us mem1=5824K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4228
+[hb 0131] fps=60.13 rt=3202us wt=224us mem1=5804K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4228
+[hb 0132] fps=59.9 rt=2026us wt=253us mem1=5804K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4228
+[hb 0133] fps=59.86 rt=1824us wt=227us mem1=5804K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4263
+[hb 0134] fps=60.06 rt=1835us wt=237us mem1=5804K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4263
+[hb 0135] fps=60.01 rt=1835us wt=212us mem1=5804K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4263
+[hb 0136] fps=59.94 rt=1846us wt=257us mem1=5804K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4263
+[hb 0137] fps=59.94 rt=1812us wt=233us mem1=5804K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4263
+[hb 0138] fps=59.54 rt=1838us wt=230us mem1=5800K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4183
+[hb 0139] fps=60.27 rt=1822us wt=256us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4183
+[hb 0140] fps=59.95 rt=1827us wt=237us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4183
+[hb 0141] fps=60.0 rt=1832us wt=218us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4183
+[hb 0142] fps=59.94 rt=1839us wt=220us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4183
+[hb 0143] fps=59.95 rt=1876us wt=217us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4283
+[hb 0144] fps=59.94 rt=2558us wt=224us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4283
+[hb 0145] fps=59.93 rt=1840us wt=241us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4283
+[hb 0146] fps=59.94 rt=1859us wt=283us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4283
+[hb 0147] fps=59.95 rt=3128us wt=207us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4283
+[hb 0148] fps=59.94 rt=1938us wt=243us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4267
+[hb 0149] fps=59.94 rt=1851us wt=179us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4267
+[hb 0150] fps=59.94 rt=1830us wt=202us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4267
+[hb 0151] fps=59.95 rt=1829us wt=213us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4267
+[hb 0152] fps=59.93 rt=1833us wt=243us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4267
+[hb 0153] fps=59.94 rt=1851us wt=228us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4251
+[hb 0154] fps=59.95 rt=1835us wt=225us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4251
+[hb 0155] fps=59.94 rt=1812us wt=221us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4251
+[hb 0156] fps=59.8 rt=1844us wt=201us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4251
+[hb 0157] fps=60.07 rt=1829us wt=233us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4251
+[hb 0158] fps=59.94 rt=1829us wt=207us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4298
+[hb 0159] fps=59.88 rt=1846us wt=202us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4298
+[hb 0160] fps=59.66 rt=1858us wt=211us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4298
+[hb 0161] fps=60.29 rt=1866us wt=225us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4298
+[hb 0162] fps=59.94 rt=1857us wt=203us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4298
+[hb 0163] fps=59.74 rt=1847us wt=251us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4187
+[hb 0164] fps=60.0 rt=3117us wt=1489us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4187
+[hb 0165] fps=59.95 rt=1952us wt=195us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4187
+[hb 0166] fps=60.01 rt=1824us wt=227us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4187
+[hb 0167] fps=59.74 rt=1826us wt=199us mem1=5660K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4187
+[hb 0168] fps=60.19 rt=1846us wt=262us mem1=5796K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4260
+[hb 0169] fps=59.94 rt=1829us wt=192us mem1=5796K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4260
+[hb 0170] fps=59.95 rt=1831us wt=230us mem1=5796K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4260
+[hb 0171] fps=59.8 rt=1992us wt=213us mem1=5796K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4260
+[hb 0172] fps=60.07 rt=1840us wt=206us mem1=5796K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4260
+[hb 0173] fps=59.94 rt=1822us wt=218us mem1=5796K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4267
+[hb 0174] fps=59.94 rt=1824us wt=217us mem1=5796K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4267
+[hb 0175] fps=59.87 rt=1845us wt=197us mem1=5776K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4267
+[hb 0176] fps=59.95 rt=1847us wt=230us mem1=5776K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4267
+[hb 0177] fps=59.94 rt=1859us wt=209us mem1=5776K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4267
+[hb 0178] fps=59.87 rt=1837us wt=229us mem1=5764K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4252
+[hb 0179] fps=59.88 rt=1841us wt=193us mem1=5764K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4252
+[hb 0180] fps=60.14 rt=1840us wt=242us mem1=5764K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4252
+[hb 0181] fps=59.95 rt=1958us wt=189us mem1=5764K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4252
+[hb 0182] fps=59.55 rt=1828us wt=233us mem1=5764K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4252
+[hb 0183] fps=60.26 rt=1836us wt=218us mem1=5764K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4268
+[hb 0184] fps=59.94 rt=1821us wt=227us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4268
+[hb 0185] fps=59.94 rt=1845us wt=216us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4268
+[hb 0186] fps=59.85 rt=1852us wt=244us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4268
+[hb 0187] fps=60.1 rt=1835us wt=232us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4268
+[hb 0188] fps=59.94 rt=1825us wt=210us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4197
+[hb 0189] fps=59.56 rt=1836us wt=208us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4197
+[hb 0190] fps=60.33 rt=1849us wt=207us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4197
+[hb 0191] fps=59.94 rt=1822us wt=193us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4197
+[hb 0192] fps=59.79 rt=1853us wt=179us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4197
+[hb 0193] fps=59.7 rt=1868us wt=199us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4201
+[hb 0194] fps=60.33 rt=1872us wt=243us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4201
+[hb 0195] fps=59.94 rt=1846us wt=202us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4201
+[hb 0196] fps=59.94 rt=1864us wt=197us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4201
+[hb 0197] fps=59.93 rt=3048us wt=240us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4201
+[hb 0198] fps=59.81 rt=2027us wt=210us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4258
+[hb 0199] fps=59.94 rt=1824us wt=234us mem1=5780K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4258
+[hb 0200] fps=59.93 rt=1848us wt=218us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4258
+[hb 0201] fps=60.01 rt=1867us wt=207us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4258
+[hb 0202] fps=59.95 rt=1815us wt=222us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4258
+[hb 0203] fps=59.93 rt=1833us wt=213us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4250
+[hb 0204] fps=59.73 rt=1843us wt=243us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4250
+[hb 0205] fps=60.21 rt=1827us wt=228us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4250
+[hb 0206] fps=59.94 rt=1831us wt=195us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4250
+[hb 0207] fps=59.94 rt=1858us wt=236us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4250
+[hb 0208] fps=59.81 rt=1840us wt=228us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4257
+[hb 0209] fps=60.0 rt=1840us wt=252us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4257
+[hb 0210] fps=59.94 rt=1869us wt=202us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4257
+[hb 0211] fps=59.62 rt=1848us wt=217us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4257
+[hb 0212] fps=60.33 rt=1865us wt=206us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4257
+[hb 0213] fps=59.94 rt=1856us wt=207us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4194
+[hb 0214] fps=59.94 rt=2968us wt=238us mem1=5844K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4194
+[hb 0215] fps=59.74 rt=1829us wt=194us mem1=5748K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4194
+[hb 0216] fps=60.01 rt=1829us wt=242us mem1=5748K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4194
+[hb 0217] fps=59.86 rt=1849us wt=198us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4194
+[hb 0218] fps=59.98 rt=1866us wt=235us mem1=5760K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4182
+[hb 0219] fps=59.71 rt=1859us wt=206us mem1=5604K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4182
+[hb 0220] fps=60.34 rt=1810us wt=218us mem1=5584K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4182
+[hb 0221] fps=59.94 rt=1833us wt=293us mem1=5584K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4182
+[hb 0222] fps=59.94 rt=1858us wt=188us mem1=5564K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4182
+[hb 0223] fps=59.94 rt=1853us wt=208us mem1=5564K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4241
+[hb 0224] fps=59.94 rt=1837us wt=209us mem1=5564K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4241
+[hb 0225] fps=59.94 rt=1822us wt=240us mem1=5564K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4241
+[hb 0226] fps=59.87 rt=1831us wt=274us mem1=5524K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4241
+[hb 0227] fps=59.86 rt=1869us wt=216us mem1=5428K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4241
+[hb 0228] fps=59.8 rt=1862us wt=242us mem1=5408K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4897
+[hb 0229] fps=60.23 rt=1866us wt=224us mem1=5408K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4897
+[hb 0230] fps=59.94 rt=1847us wt=223us mem1=5388K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4897
+[collect] malformed telemetry line skipped (1 total, 1 consecutive): Unterminated string starting at: line 1 column 1019 (char 1018)
+[hb 0231] fps=59.94 rt=2952us wt=217us mem1=5388K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4897
+[hb 0232] fps=59.9 rt=1830us wt=257us mem1=5388K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4897
+[hb 0233] fps=59.98 rt=1841us wt=219us mem1=5388K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4258
+[hb 0234] fps=59.94 rt=1848us wt=190us mem1=5368K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4258
+[hb 0235] fps=59.94 rt=1838us wt=199us mem1=5368K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4258
+[hb 0236] fps=59.93 rt=1832us wt=224us mem1=5368K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4258
+[hb 0237] fps=59.75 rt=1828us wt=233us mem1=5348K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4258
+[hb 0238] fps=59.94 rt=1842us wt=205us mem1=5328K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4267
+[hb 0239] fps=60.12 rt=1840us wt=1410us mem1=5328K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4267
+[hb 0240] fps=59.95 rt=1826us wt=1311us mem1=5328K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4267
+[hb 0241] fps=59.93 rt=1838us wt=1282us mem1=5308K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4267
+[hb 0242] fps=59.74 rt=1851us wt=1344us mem1=5308K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4267
+[hb 0243] fps=59.96 rt=1868us wt=1297us mem1=5308K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4247
+[hb 0244] fps=60.12 rt=1854us wt=1343us mem1=5396K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4247
+[hb 0245] fps=59.79 rt=1843us wt=208us mem1=5300K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4247
+[hb 0246] fps=60.07 rt=1839us wt=1375us mem1=5300K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4247
+[hb 0247] fps=59.94 rt=1848us wt=1301us mem1=5316K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4247
+[hb 0248] fps=59.74 rt=3082us wt=2395us mem1=5316K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4233
+[hb 0249] fps=60.06 rt=1829us wt=391us mem1=5316K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4233
+[hb 0250] fps=59.94 rt=1826us wt=213us mem1=5316K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4233
+[hb 0251] fps=59.88 rt=1830us wt=210us mem1=5316K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4233
+[hb 0252] fps=59.68 rt=1831us wt=230us mem1=5296K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4233
+[hb 0253] fps=60.34 rt=1818us wt=211us mem1=5296K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4259
+[hb 0254] fps=59.94 rt=1836us wt=223us mem1=5296K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4259
+[hb 0255] fps=59.94 rt=1835us wt=221us mem1=5296K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4259
+[hb 0256] fps=59.94 rt=1849us wt=224us mem1=5296K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4259
+[hb 0257] fps=59.94 rt=2521us wt=201us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4259
+[hb 0258] fps=59.94 rt=1852us wt=204us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4259
+[hb 0259] fps=59.94 rt=1851us wt=223us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4259
+[hb 0260] fps=59.94 rt=1856us wt=222us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4259
+[hb 0261] fps=59.94 rt=1881us wt=222us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4259
+[hb 0262] fps=59.94 rt=1841us wt=193us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4259
+[hb 0263] fps=59.81 rt=1846us wt=189us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4260
+[hb 0264] fps=59.94 rt=3100us wt=223us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4260
+[hb 0265] fps=59.94 rt=1963us wt=225us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4260
+[hb 0266] fps=59.94 rt=1840us wt=250us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4260
+[hb 0267] fps=59.99 rt=1860us wt=218us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4260
+[hb 0268] fps=59.81 rt=1847us wt=251us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4257
+[hb 0269] fps=59.99 rt=1848us wt=208us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4257
+[hb 0270] fps=60.09 rt=1819us wt=203us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4257
+[hb 0271] fps=59.94 rt=1840us wt=224us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4257
+[hb 0272] fps=59.95 rt=1840us wt=203us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4257
+[hb 0273] fps=59.93 rt=1836us wt=1323us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4203
+[hb 0274] fps=59.94 rt=1829us wt=218us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4203
+[hb 0275] fps=59.95 rt=2515us wt=194us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4203
+[hb 0276] fps=59.93 rt=1857us wt=214us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4203
+[hb 0277] fps=59.94 rt=1852us wt=232us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4203
+[hb 0278] fps=59.93 rt=2488us wt=215us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4257
+[hb 0279] fps=59.94 rt=1846us wt=207us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4257
+[hb 0280] fps=59.95 rt=1863us wt=222us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4257
+[hb 0281] fps=59.8 rt=1959us wt=216us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4257
+[hb 0282] fps=59.95 rt=1994us wt=194us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4257
+[hb 0283] fps=60.0 rt=1823us wt=186us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4203
+[hb 0284] fps=59.86 rt=1839us wt=192us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4203
+[hb 0285] fps=59.82 rt=1831us wt=188us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4203
+[hb 0286] fps=60.2 rt=1839us wt=240us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4203
+[hb 0287] fps=59.94 rt=1848us wt=229us mem1=5264K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4203
+[hb 0288] fps=59.93 rt=1833us wt=232us mem1=5284K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4272
+[hb 0289] fps=59.94 rt=1859us wt=212us mem1=5244K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4272
+[hb 0290] fps=59.95 rt=1820us wt=234us mem1=5244K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4272
+[hb 0291] fps=59.94 rt=1820us wt=216us mem1=5244K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4272
+[hb 0292] fps=59.94 rt=1865us wt=221us mem1=5244K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4272
+[hb 0293] fps=59.93 rt=1846us wt=219us mem1=5244K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4237
+[hb 0294] fps=59.94 rt=2537us wt=244us mem1=5244K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4237
+[hb 0295] fps=59.94 rt=1864us wt=193us mem1=5244K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4237
+[hb 0296] fps=59.75 rt=1815us wt=231us mem1=5244K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4237
+[hb 0297] fps=59.98 rt=1852us wt=204us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4237
+[hb 0298] fps=60.08 rt=3350us wt=247us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4192
+[hb 0299] fps=59.95 rt=1812us wt=382us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4192
+[hb 0300] fps=59.74 rt=1833us wt=253us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4192
+[hb 0301] fps=60.14 rt=1830us wt=204us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4192
+[hb 0302] fps=59.94 rt=1835us wt=216us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4192
+[hb 0303] fps=59.88 rt=1856us wt=218us mem1=5244K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4202
+[hb 0304] fps=59.92 rt=1836us wt=183us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4202
+[hb 0305] fps=59.87 rt=1835us wt=194us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4202
+[hb 0306] fps=60.1 rt=1825us wt=209us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4202
+[hb 0307] fps=59.81 rt=1818us wt=197us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4202
+[hb 0308] fps=59.8 rt=1845us wt=199us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4188
+[hb 0309] fps=60.21 rt=1820us wt=223us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4188
+[hb 0310] fps=59.95 rt=1848us wt=206us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4188
+[hb 0311] fps=59.93 rt=1856us wt=218us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4188
+[hb 0312] fps=59.95 rt=1867us wt=238us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4188
+[hb 0313] fps=59.94 rt=1845us wt=216us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4211
+[hb 0314] fps=59.94 rt=3258us wt=2887us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4211
+[hb 0315] fps=59.94 rt=2006us wt=210us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4211
+[hb 0316] fps=59.94 rt=1829us wt=207us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4211
+[hb 0317] fps=59.94 rt=1858us wt=232us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4211
+[hb 0318] fps=59.93 rt=1830us wt=186us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4193
+[hb 0319] fps=59.94 rt=1839us wt=226us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4193
+[hb 0320] fps=59.95 rt=1833us wt=240us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4193
+[hb 0321] fps=59.95 rt=1829us wt=223us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4193
+[hb 0322] fps=59.8 rt=1847us wt=217us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4193
+[hb 0323] fps=60.07 rt=1824us wt=211us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4201
+[hb 0324] fps=59.94 rt=1831us wt=230us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4201
+[hb 0325] fps=59.86 rt=1864us wt=186us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4201
+[hb 0326] fps=59.86 rt=1874us wt=214us mem1=5256K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4201
+[hb 0327] fps=59.88 rt=1837us wt=227us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4201
+[hb 0328] fps=60.15 rt=1847us wt=201us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4193
+[hb 0329] fps=59.81 rt=1847us wt=218us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4193
+[hb 0330] fps=60.07 rt=1835us wt=195us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4193
+[hb 0331] fps=59.82 rt=3214us wt=269us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4193
+[hb 0332] fps=59.95 rt=1855us wt=348us mem1=5260K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4193
+[hb 0333] fps=59.87 rt=1864us wt=222us mem1=5132K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4195
+[hb 0334] fps=60.05 rt=1843us wt=222us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4195
+[hb 0335] fps=59.96 rt=1819us wt=224us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4195
+[hb 0336] fps=59.93 rt=1853us wt=219us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4195
+[hb 0337] fps=59.81 rt=1833us wt=216us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4195
+[hb 0338] fps=60.0 rt=1851us wt=227us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4182
+[hb 0339] fps=60.1 rt=1820us wt=236us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4182
+[hb 0340] fps=59.94 rt=1844us wt=208us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4182
+[hb 0341] fps=59.94 rt=1846us wt=238us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4182
+[hb 0342] fps=59.94 rt=1869us wt=208us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4182
+[hb 0343] fps=59.94 rt=1849us wt=184us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4196
+[hb 0344] fps=59.93 rt=1830us wt=206us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4196
+[hb 0345] fps=59.94 rt=1839us wt=183us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4196
+[hb 0346] fps=59.95 rt=1886us wt=202us mem1=5252K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4196
+[hb 0347] fps=59.81 rt=3092us wt=249us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4196
+[hb 0348] fps=59.99 rt=3105us wt=209us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4194
+[hb 0349] fps=59.94 rt=1844us wt=222us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4194
+[hb 0350] fps=59.95 rt=1841us wt=210us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4194
+[hb 0351] fps=59.94 rt=1825us wt=228us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4194
+[hb 0352] fps=59.93 rt=1831us wt=228us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4194
+[hb 0353] fps=59.87 rt=1839us wt=205us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4232
+[hb 0354] fps=60.09 rt=1823us wt=200us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4232
+[hb 0355] fps=59.93 rt=1845us wt=224us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4232
+[hb 0356] fps=59.94 rt=1839us wt=236us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4232
+[hb 0357] fps=59.94 rt=1861us wt=239us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4232
+[hb 0358] fps=59.81 rt=1842us wt=196us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4272
+[hb 0359] fps=59.88 rt=1837us wt=256us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4272
+[hb 0360] fps=60.05 rt=1840us wt=218us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4272
+[hb 0361] fps=59.94 rt=1866us wt=209us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:3s us:4272
+[hb 0362] fps=59.95 rt=1847us wt=232us mem1=5176K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:4s us:4272
+[hb 0363] fps=59.8 rt=1835us wt=233us mem1=5204K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:0s us:4184
+[hb 0364] fps=60.16 rt=1859us wt=266us mem1=5204K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:1s us:4184
+[hb 0365] fps=59.93 rt=1817us wt=1356us mem1=5204K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4184
+[hb 0366] fps=59.97 rt=1827us wt=198us mem1=5204K mem2=1371K cflood=7 ndisp=0 blc=dim:0 cols:9 shared:9 client_lit:0 server_lit:0 age:2s us:4184
+[telemetry trace: stage_mailbox/previous_cw_tel_trace.txt]
+run=b4_s4_n5_s12345 reason=2 errno=0 net_send=0 syscall_errno=0 queued=0 partial_unknown=0 pending=0 kind= length=0 stalls=0 frame_counter=1277 tick=23 OSGetTime=51476031421054344 mem2_free_kb=1371 last3=[1,115,1]
+
+[FAIL] residency gate UNPROVEN: undecodable telemetry line after rza began: Unterminated string starting at: line 1 column 1019 (char 1018)
+[FAIL] C:\tmp\cavex-jobs\fix012-1104\wii\b4_s4_actions2\FAIL.json
+# Wii Hardware Run FAIL
+
+
+Telemetry trace (stage_mailbox/previous_cw_tel_trace.txt; check embedded run id):
+```text
+run=b4_s4_n5_s12345 reason=2 errno=0 net_send=0 syscall_errno=0 queued=0 partial_unknown=0 pending=0 kind= length=0 stalls=0 frame_counter=1277 tick=23 OSGetTime=51476031421054344 mem2_free_kb=1371 last3=[1,115,1]
+
+```
+- Run id: `b4_s4_actions2_s12345`
+- Profile: `split_actions_6m`
+- Reason: residency gate UNPROVEN: undecodable telemetry line after rza began: Unterminated string starting at: line 1 column 1019 (char 1018)
+- Failure class: `residency_gate_failed`
+- Last watchdog phases: MAIN=CTICK(2) SRV=IDLE_SLEEP(13) WRK=RECV(1)
+- Last main timings: bfs=0.27ms light=0.0ms lod=0.24ms build=0.15ms max=(1.12, 0.05, 0.96, 10.24) hb_gap_max=55ms
+- Last telemetry: event=`profile_done` tick=`365` world_loaded=`True` creative=`False` pos=(0.5, 5.62, 1549.88) near_evict_defer=0
+- Heartbeats: 366
+- Max server rt/wt: 6215us / 12073us
+- Max OOM/trunc: 0 / 0
+- Storage samples: 366/366 (whole run, including loading)
+- op (overlay pages): min=0 peak=1
+- oph (overlay boot high-water pages): min=0 peak=2
+- opc (overlay capacity pages): min=1024 peak=1024
+- opf (page-allocation failures): min=0 peak=0
+- oer (emergency uses): min=0 peak=0
+- orc (accepted recovery entries): min=0 peak=0
+- db (resident backings): min=0 peak=169
+- ds (shared backings): min=0 peak=162
+- dln (resident finalized lists): min=0 peak=206
+- dls (capacity slack bytes (includes pad)): min=0 peak=0
+- dlp (trailing allocation pad bytes): min=0 peak=0
+- dlc (compaction enabled): unavailable
+- Recovery telemetry: 366/366 heartbeats (missing is unavailable, not zero)
+- ocy (recovery request cycles): min=0 peak=0
+- oex (deadline expiries): min=0 peak=0
+- owu (maximum completed recovery wait us): min=0 peak=0
+- Overlay 1024-page headroom against boot high-water: 1022 pages
+- Sampled list slack includes pad; do not add dlp to dls. This run does not bound arbitrary edits or prove carve recovery.
+- Max mesher worker build: 324.32ms, max mem2 lock-wait: 19
+- Far-ring keep-up (gate 4): missing max=0 (device-reported 0), settle max=0ms, srv gen max=0us/0cols, backlog max=0
+- Telemetry robustness: tel_fail max=0, quiesced this run=False, frame_counter max=21889, mem2 carve free min=12594KB, tel_drop max=161, staged_skipped max=0
+- Telemetry sender: loop iters/s min=40, sends/s min=3, single send max=262052us, ring occupancy max=5/5, heartbeats superseded=0
+- Telemetry stage: worst dwell=10000us in stage=idle, stages seen={'accept': 1, 'idle': 342, 'send': 14, 'poll': 9}, single poll max=1768us, single send max=256191us, nonblock abandoned=0, last poll ret/revents=1/8, last send ret=1
+- Latest build: `f175a89_11.07`
+- Latest fps: `59.97`

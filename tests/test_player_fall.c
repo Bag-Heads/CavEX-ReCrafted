@@ -48,6 +48,21 @@ int main(void) {
 	assert(player_fall_damage_hp(4.7f, false) != HALF);       // not the floored 8
 	assert(player_fall_damage_hp(3.0f, false) == 0);          // exactly 3 is safe
 
+	// --- C40 r2: a huge FallDistance (level.dat Player, any finite value) ---
+	// Beta: (int)Math.ceil(f-3F) points through EntityPlayer.damageEntity's
+	// armor (25 - armor >= 5) -> lethal from full health for any i >= 100,
+	// every armor piece broken for i/4 > 384. The engine bills at most
+	// PLAYER_FALL_POINTS_CAP (4095) points: the same outcome, no int overflow,
+	// and it fits the short health/last_damage fields.
+	assert(player_fall_damage_hp(4098.0f, false) == HALF * 4095);
+	assert(player_fall_damage_hp(65539.0f, false) == HALF * 4095);
+	assert(player_fall_damage_hp(2147483520.0f, false) == HALF * 4095);
+	assert(player_fall_damage_hp(INFINITY, false) == HALF * 4095);
+	assert(player_fall_damage_hp(NAN, false) == 0);
+	assert(player_fall_damage_hp(4097.5f, false) == HALF * 4095); // ceil(4094.5)
+	assert(player_fall_damage_hp(4096.5f, false) == HALF * 4094);
+	assert(HALF * 4095 <= 32767 && 4095 / 5 >= 20); // short-safe, lethal
+
 	// --- B3: on a ladder there is NO fall damage at any distance --------------
 	assert(player_fall_damage_hp(4, true) == 0);
 	assert(player_fall_damage_hp(30, true) == 0);

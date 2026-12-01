@@ -104,6 +104,7 @@ size_t tex_gx_bytes(enum tex_format type, size_t width, size_t height) {
 		case TEX_FMT_RGBA16:
 		case TEX_FMT_RGB16: return width * height * 2;
 		case TEX_FMT_I8:
+		case TEX_FMT_I8_PLANE:
 		case TEX_FMT_IA4: return width * height;
 		default: return 0;
 	}
@@ -126,6 +127,27 @@ static void conv_rgba32(const uint8_t* image, size_t width, size_t height,
 				}
 		}
 	}
+}
+
+bool tex_gx_subimage_rgba32(uint8_t* out, size_t width, size_t height,
+	int x, int y, int w, int h, const uint8_t* rgba) {
+	if(!out || !rgba || !width || !height || width % 4 || height % 4
+	   || x < 0 || y < 0 || w <= 0 || h <= 0
+	   || (size_t)x > width || (size_t)w > width - (size_t)x
+	   || (size_t)y > height || (size_t)h > height - (size_t)y)
+		return false;
+	for(int row = 0; row < h; row++)
+		for(int col = 0; col < w; col++) {
+			size_t px = (size_t)x + col, py = (size_t)y + row;
+			size_t tile = ((py / 4) * (width / 4) + px / 4) * 64;
+			size_t pixel = ((py % 4) * 4 + px % 4) * 2;
+			const uint8_t* c = rgba + ((size_t)row * w + col) * 4;
+			out[tile + pixel] = c[3];
+			out[tile + pixel + 1] = c[0];
+			out[tile + pixel + 32] = c[1];
+			out[tile + pixel + 33] = c[2];
+		}
+	return true;
 }
 
 static void conv_rgba16(const uint8_t* image, size_t width, size_t height,
@@ -164,6 +186,18 @@ static void conv_i8(const uint8_t* image, size_t width, size_t height,
 				}
 }
 
+/* TEX_FMT_I8_PLANE: the source is already one byte per pixel; only the GX
+ * 8x4 block order is applied. */
+static void conv_i8_plane(const uint8_t* image, size_t width, size_t height,
+						  uint8_t* out) {
+	size_t idx = 0;
+	for(size_t y = 0; y < height; y += 4)
+		for(size_t x = 0; x < width; x += 8)
+			for(size_t by = 0; by < 4; by++)
+				for(size_t bx = 0; bx < 8; bx++)
+					out[idx++] = image[x + bx + (y + by) * width];
+}
+
 static void conv_ia4(const uint8_t* image, size_t width, size_t height,
 					 uint8_t* out) {
 	size_t idx = 0;
@@ -186,6 +220,7 @@ bool tex_gx_encode(enum tex_format type, const uint8_t* rgba, size_t width,
 		case TEX_FMT_RGBA16: conv_rgba16(rgba, width, height, out); return true;
 		case TEX_FMT_RGB16: conv_rgb16(rgba, width, height, out); return true;
 		case TEX_FMT_I8: conv_i8(rgba, width, height, out); return true;
+		case TEX_FMT_I8_PLANE: conv_i8_plane(rgba, width, height, out); return true;
 		case TEX_FMT_IA4: conv_ia4(rgba, width, height, out); return true;
 		default: return false;
 	}

@@ -19,6 +19,7 @@
 
 #include "../../graphics/gfx_settings.h"
 #include "../../graphics/gui_util.h"
+#include "../../network/client_world_payload.h"
 #include "../../network/server_interface.h"
 #include "../../platform/audio.h"
 #include "../../platform/gfx.h"
@@ -201,8 +202,21 @@ static void screen_death_activate(struct client_session* owner,
 				&&svin_rpc_send_from(source,&rpc);
 		} else {
 			struct client_session* guest=&gstate.players[1];
+			/* The server's same-world transaction owns the press only while
+			 * BOTH bodies are in the Overworld of the routed slot 0
+			 * (server_local_host_respawn_owned). With world-bound payloads
+			 * each view renders its own slot and gstate.world is slot 0's
+			 * store, so its dimension alone does not say where either body
+			 * is: require both views bound to slot 0 (NETHER-RESPAWN r3, Wii
+			 * b53_nd1: host in the Overworld, guest in the slot-1 Nether ->
+			 * the server answered the legacy way and this screen waited
+			 * forever for a same-world completion). r3b: this is only the
+			 * press-time record; completion follows the server's answer
+			 * (death_commit_poll), so a stale guess cannot hold the screen. */
+			const bool same_slot0=!clin_world_payloads_enabled()
+				||(clin_world_view_slot(0)==0&&clin_world_view_slot(1)==0);
 			host_local=!gstate.remote_session
-				&&gstate.world.dimension==WORLD_DIM_OVERWORLD
+				&&gstate.world.dimension==WORLD_DIM_OVERWORLD&&same_slot0
 				&&guest->local_bound&&guest->local_player
 				&&(guest->local_gameplay_ready||guest->local_respawn_loading);
 			accepted=svin_rpc_send(&(struct server_rpc){.type=SRPC_RESPAWN,
@@ -216,6 +230,10 @@ static void screen_death_activate(struct client_session* owner,
 				:owner->host_respawn_completed_epoch;
 			death->failure_serial=owner->respawn_failure_serial;
 			owner->respawn_request_observation_pending=true;
+			/* RESPAWN-TIMING: only a local transactional respawn completes
+			 * a record (guest split respawn; host same-world) */
+			if(!gstate.remote_session && (player || host_local))
+				client_session_respawn_timing_press(owner);
 		}
 		return;
 	}
@@ -269,9 +287,17 @@ static bool death_commit_poll(struct client_session* owner, unsigned player,
 	bool committed=player
 		? death->request_generation==owner->local_generation
 			&&owner->local_respawn_completed_epoch>death->completed_floor
-		: death->host_local_respawn
-			? owner->host_respawn_completed_epoch>death->completed_floor
-			: death_respawn_committed(alive,world_loaded,switch_pending);
+		/* NETHER-RESPAWN r3b (Sol R133): the route is the SERVER's answer,
+		 * never the press-time guess (host_local_respawn can be stale: the
+		 * guest's COMMIT may land between the client's last drain and the
+		 * press). The same-world transaction always answers LOADING before
+		 * its body revives (server_local_host_respawn_request -> poll), so
+		 * while host_respawn_loading is up only its completion epoch closes
+		 * the screen; with no such answer the legacy/transfer revival's
+		 * settled world does. */
+		: owner->host_respawn_completed_epoch>death->completed_floor
+			||(!owner->host_respawn_loading
+			   &&death_respawn_committed(alive,world_loaded,switch_pending));
 	if(!committed)
 		return false;
 	if(death->exit_pending)return false;
@@ -328,7 +354,7 @@ void screen_death_update_viewport(float dt, int width, int height) {
 	 * already replaced this one (CRPC_BEGIN_WORLD_SWITCH); this backstop
 	 * covers any flow that revives without a switch, gated on a settled
 	 * client world exactly like the RETURN_INGAME reveal. */
-	if(alive && !owner->death.host_local_respawn
+	if(alive && !owner->host_respawn_loading /* r3b: the server's route */
 	   && gstate.world_loaded && !gstate.world_switch_pending) {
 		screen_set(&screen_ingame);
 		return;
@@ -525,7 +551,13 @@ void screen_death_owner_render(struct client_session* owner,unsigned player,
 	const char* respawn=owner->local_death_leave_manual
 		?"Respawn unavailable":owner->respawn_failure==RESPAWN_FAILURE_TERMINAL
 		?"Respawn unavailable":owner->respawn_failure==RESPAWN_FAILURE_RETRY
-		?"Retry Respawn":"Respawn";
+		?"Retry Respawn"
+		/* GUEST-RESPAWN-STUCK (maintainer 2026-11-26, approved addition): while
+		 * this player's respawn loads its view the button says so, instead of
+		 * a "Respawn" that does nothing when pressed. Beta's own death screen
+		 * has no loading state (its respawn is immediate). */
+		:(owner->local_respawn_loading||owner->host_respawn_loading)
+		?"Loading...":"Respawn";
 	const char* exit_label=death->exit_failed
 		?(player?"Retry Leave":"Retry Save and quit"):death_exit_label(player);
 	const char* labels[]={respawn,exit_label};

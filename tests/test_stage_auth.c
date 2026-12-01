@@ -1,8 +1,73 @@
 #include "stage_auth.h"
+#include "stage_token_bootstrap.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
+
+static unsigned token_present, token_open_count, token_open_error;
+static int token_missing_errno = ENOENT;
+static FILE* token_fixture_open(const char* path, const char* mode) {
+	const char* paths[] = {CW_STAGE_TOKEN_PATH, CW_STAGE_TOKEN_LEGACY_PATH,
+		CW_STAGE_TOKEN_OLD_CAVEX_PATH};
+	assert(!strcmp(mode, "rb") && "legacy credentials must stay read-only");
+	assert(token_open_count < 3 && !strcmp(path, paths[token_open_count]));
+	unsigned slot = token_open_count++;
+	if(token_open_error == slot + 1) { errno = EACCES; return NULL; }
+	if(!(token_present & (1u << slot))) { errno = token_missing_errno; return NULL; }
+	FILE* f = tmpfile();
+	assert(f && fputs("upgrade-secret\n", f) >= 0);
+	rewind(f);
+	return f;
+}
+#define fopen token_fixture_open
+#include "stage_token_file.h"
+#undef fopen
+
+static void test_token_upgrade(void) {
+	const unsigned masks[] = {2, 4, 1, 3, 5, 6, 7, 0};
+	for(unsigned i = 0; i < sizeof masks / sizeof masks[0]; i++) {
+		unsigned mask = masks[i];
+		token_present = mask; token_open_count = 0; token_open_error = 0;
+		const char* path = NULL;
+		FILE* f = cw_stage_token_open(&path);
+		unsigned selected = mask & 1 ? 0 : mask & 2 ? 1 : 2;
+		assert(token_open_count == selected + 1);
+		if(!mask) { assert(!f && errno == ENOENT); continue; }
+		assert(f);
+		char token[64] = {0};
+		assert(fread(token, 1, sizeof token - 1, f) > 0 && fclose(f) == 0);
+		cw_stage_token_trim(token);
+		assert(cw_stage_token_equal(token, "upgrade-secret"));
+	}
+	/* A present-but-unreadable higher-priority credential is never bypassed. */
+	for(unsigned slot = 0; slot < 3; slot++) {
+		token_present = 1u << 2; token_open_count = 0; token_open_error = slot + 1;
+		const char* path;
+		assert(!cw_stage_token_open(&path) && errno == EACCES);
+		assert(token_open_count == slot + 1);
+		assert(cw_stage_token_state(0, 1, errno, 0, 0, 128)
+			== CW_STAGE_TOKEN_LOCKED);
+	}
+	/* A missing parent directory is as absent as a missing final file. */
+	token_missing_errno = ENOTDIR;
+	for(unsigned slot = 0; slot < 3; slot++) {
+		token_present = 1u << slot; token_open_count = token_open_error = 0;
+		const char* path;
+		FILE* f = cw_stage_token_open(&path);
+		assert(f && token_open_count == slot + 1);
+		assert(fclose(f) == 0);
+	}
+	token_present = token_open_count = token_open_error = 0;
+	const char* path;
+	assert(!cw_stage_token_open(&path) && errno == ENOTDIR);
+	assert(token_open_count == 3);
+	assert(cw_stage_token_state(0, 1, errno, 0, 0, 128)
+		== CW_STAGE_TOKEN_SOFT_LAUNCH);
+	token_missing_errno = ENOENT;
+	puts("PASS Stage token upgrade: ordered read-only fallback, current token wins, errors retained");
+}
 
 static uint32_t ipv4(unsigned a, unsigned b, unsigned c, unsigned d) {
 	return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)c << 8) |
@@ -129,7 +194,7 @@ static void test_valid_sd_path(void) {
 
 	/* A ".." anywhere in the path is rejected before any prefix check,
 	 * including inside an otherwise-allowed sd:/assets/ path. */
-	assert(!valid_sd_path("sd:/assets/../apps/CavEX/stage_token.txt"));
+	assert(!valid_sd_path("sd:/assets/../apps/cavex-recrafted/stage_token.txt"));
 
 	/* The allow-listed prefix must include the trailing slash -- a
 	 * same-prefix-but-different-directory name like "sd:/assetsX/..." must
@@ -144,20 +209,21 @@ static void test_valid_sd_path(void) {
 
 	/* The stage-auth token itself stays denied through every prefix,
 	 * sd:/apps/ included -- checked ahead of the allow-list prefixes. */
-	assert(!valid_sd_path("sd:/apps/CavEX/stage_token.txt"));
+	assert(!valid_sd_path("sd:/apps/cavex-recrafted/stage_token.txt"));
 
 	/* The live game config at the SD root and its default are allow-listed as
 	 * EXACT manifest paths (stage_manifest_paths.h, 2026-09-17): fetch/put-able
 	 * so a controls refresh is provable from the card. Only these two exact root
 	 * files -- no other sd:/ root file, and never the token. */
-	assert(valid_sd_path("sd:/config.json"));
-	assert(valid_sd_path("sd:/config_wii.json"));
+	assert(valid_sd_path("sd:/apps/cavex-recrafted/config.json"));
+	assert(valid_sd_path("sd:/apps/cavex-recrafted/config_wii.json"));
 	assert(!valid_sd_path("sd:/config.json.bak"));
+    assert(valid_sd_path("sd:/apps/cavex-recrafted/config.json.bak"));
 	assert(!valid_sd_path("sd:/config_other.json"));
-	assert(!valid_sd_path("sd:/config.json/../apps/CavEX/stage_token.txt"));
+	assert(!valid_sd_path("sd:/apps/cavex-recrafted/config.json/../apps/cavex-recrafted/stage_token.txt"));
 
 	/* Existing prefixes/exact paths are unaffected by the new one. */
-	assert(valid_sd_path("sd:/apps/CavEX/boot.dol"));
+	assert(valid_sd_path("sd:/apps/cavex-recrafted/boot.dol"));
 	assert(valid_sd_path("sd:/texturepacks/mypack/title/splashes.txt"));
 	assert(valid_sd_path(CW_STAGE_BOOT_TRACE_PATH));
 	assert(!valid_sd_path("sd:/random_file.txt"));
@@ -182,7 +248,66 @@ static void test_app_folder_migration(void) {
 	}
 }
 
+static void test_recrafted_mutations(void) {
+    assert(cw_recrafted_write_path("sd:/apps/cavex-recrafted/config.json"));
+    assert(!cw_recrafted_write_path("sd:/apps/cavex/config.json"));
+    assert(!cw_recrafted_write_path("sd:/config.json"));
+    assert(!cw_recrafted_write_path("sd:/texturepacks/user/terrain.png"));
+    assert(!cw_recrafted_write_path("sd:/apps/cavex-recrafted/stage_token.txt"));
+}
+
+static void test_usb_reads(void) {
+    const char* good[] = {
+        "usb:/apps/cavex-recrafted/cw_boot_trace.txt",
+        "usb:/apps/cavex-recrafted/.migration-v1/receipt.json",
+        "usb:/apps/CavEX/saves/New World/level.dat",
+        "usb:/config_wii.json", "usb:/config.json",
+        "usb:/saves/World/level.dat", "usb:/texturepacks/test/terrain.png",
+        "usb:/assets/sound/test.ogg"
+    };
+    const char* bad[] = {
+        "usb:/", "usb:/apps/other/config.json", "USB:/config.json",
+        "usb:/apps/CavEXtra/config.json", "usb:/config.json/child",
+        "usb:/apps/cavex-recrafted/../secret", "usb:/apps/CavEX//a",
+        "usb:/apps/CavEX/./stage_token.txt", "usb:/apps/CavEX/a\\b",
+        "usb:/apps/CavEX/a:secret", "usb:/apps/CavEX/STAGE_TOKEN.TXT",
+        "usb:/apps/cavex-recrafted/stage_token.txt",
+        "usb:/apps/CavEX/STAGE_~1.TXT", "usb:/apps/CavEX/file. ",
+        "usb:/apps/CavEX/a\nfile", "usb:/saves/a?b"
+    };
+    for(size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
+        assert(cw_stage_read_path(good[i]));
+        assert(cw_recrafted_write_path(good[i]) == (i < 2));
+    }
+    for(size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        assert(!cw_stage_read_path(bad[i]));
+    assert(cw_recrafted_write_path("usb:/apps/cavex-recrafted/boot.dol"));
+    assert(cw_recrafted_write_path("usb:/APPS/CAVEX-RECRAFTED/cw_run_args.txt"));
+    assert(!cw_recrafted_write_path("usb:/apps/CavEX/boot.dol"));
+    assert(!cw_recrafted_write_path("usb:/config.json"));
+    assert(!cw_recrafted_write_path("usb:/saves/World/level.dat"));
+    assert(!cw_recrafted_write_path("usb:/apps/cavex-recrafted/STAGE_~1.TXT"));
+    assert(!cw_recrafted_write_path("usb:/apps/cavex-recrafted/a/./config.json"));
+    assert(!cw_recrafted_write_path("usb:/apps/cavex-recrafted/config.json."));
+    assert(!cw_recrafted_write_path("sd:/apps/cavex-recrafted/STAGE_~1.TXT"));
+    assert(!strcmp(cw_stage_read_reason(good[0], 0), "device_missing"));
+    assert(cw_stage_read_reason(good[0], 1) == NULL);
+    assert(!strcmp(cw_stage_read_reason(bad[0], 1), "bad_target"));
+    assert(!cw_stage_read_path("sd:/apps/cavex-recrafted/./stage_token.txt"));
+    assert(!cw_stage_read_path("sd:/apps/cavex-recrafted/STAGE_~1.TXT"));
+    assert(!cw_stage_read_path("sd:/apps/cavex-recrafted/a\\stage_token.txt"));
+    assert(cw_stage_run_paths_reason("usb:/apps/cavex-recrafted/boot.dol", "usb:/apps/cavex-recrafted/cw_run_args.txt", 1) == NULL);
+    assert(!strcmp(cw_stage_run_paths_reason("usb:/apps/cavex-recrafted/boot.dol", "usb:/apps/cavex-recrafted/cw_run_args.txt", 0), "device_missing"));
+    assert(!strcmp(cw_stage_run_paths_reason("usb:/apps/cavex-recrafted/boot.dol", "sd:/apps/cavex-recrafted/cw_run_args.txt", 1), "bad_target"));
+    assert(!strcmp(cw_stage_run_paths_reason("sd:/apps/cavex-recrafted/boot.dol", "usb:/apps/cavex-recrafted/cw_run_args.txt", 1), "bad_target"));
+    assert(cw_stage_run_paths_reason("sd:/apps/cavex-recrafted/boot.dol", "sd:/apps/cavex-recrafted/cw_run_args.txt", 0) == NULL);
+    puts("PASS USB read allowlist, mirrored write guard and device-bound run paths");
+}
+
 int main(void) {
+	test_usb_reads();
+	test_token_upgrade();
+    test_recrafted_mutations();
 	test_app_folder_migration();
 	test_subnet();
 	test_token_equal();

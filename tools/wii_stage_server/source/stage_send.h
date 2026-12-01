@@ -10,7 +10,7 @@
  * ------------------------------------------------------------------------
  * WHY THIS EXISTS -- the 2026-09-02 real-Wii CWFETCH1 corruption
  * ------------------------------------------------------------------------
- * Symptom: fetching sd:/cw_boot_trace.txt returned the RIGHT byte count but
+ * Symptom: fetching sd:/apps/cavex-recrafted/cw_boot_trace.txt returned the RIGHT byte count but
  * the WRONG bytes (server declared sha256 X, client's received bytes hashed
  * to Y). Three independent hardware captures survive in tmp/wii_runs/<run>/
  * stage_mailbox/previous_cw_boot_trace.txt:
@@ -181,6 +181,34 @@ static inline int cw_stage_send_all(const struct cw_stage_send_ops* ops,
 			return CW_STAGE_SEND_ERR_STALLED;
 	}
 	return CW_STAGE_SEND_OK;
+}
+
+/* A refused PUT has already advertised a body and clients send it without
+ * waiting for an accept reply. Consume exactly that body before framing the
+ * failure, keeping the next request aligned. The injected recv retains the
+ * normal upload idle deadline; memory is bounded by the caller's scratch. */
+struct cw_stage_discard_ops {
+    int (*recv)(void* user, unsigned char* data, int len);
+    int (*ack)(void* user, unsigned long bytes);
+};
+
+static inline int cw_stage_discard_body(const struct cw_stage_discard_ops* ops,
+        void* user, unsigned long size, unsigned char* scratch, size_t cap,
+        int acknowledge, unsigned long* received) {
+    unsigned long got = 0;
+    if(received) *received = 0;
+    if(!ops || !ops->recv || !scratch || !cap || cap > 0x7fffffffu ||
+       (acknowledge && !ops->ack)) return 0;
+    while(got < size) {
+        unsigned long remain = size - got;
+        int want = remain > cap ? (int)cap : (int)remain;
+        int n = ops->recv(user, scratch, want);
+        if(n <= 0 || n > want) return 0;
+        got += (unsigned long)n;
+        if(received) *received = got;
+        if(acknowledge && !ops->ack(user, got)) return 0;
+    }
+    return 1;
 }
 
 #endif /* CAVEWII_STAGE_SEND_H */

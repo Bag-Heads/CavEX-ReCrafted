@@ -103,6 +103,7 @@ extern struct cworld_form screen_cworld_test_snapshot(bool* details_is_open);
 
 /* The Achievements board: inert. A walker that lands here has failed. */
 struct screen screen_achievements = {0};
+struct screen screen_statistics = {0}; /* STATS-SCREEN: the Pause links it */
 
 /* The stats-save gate's durable path: no dialog, done(SAVED) at once. */
 void screen_stats_save_open(unsigned owner, unsigned mask,
@@ -160,12 +161,20 @@ static unsigned md_pack_clicks;
 int screen_texpacks_row_count(void) { return 2; }
 int screen_texpacks_selected_row(void) { return md_pack_selected; }
 int screen_texpacks_focused_row(void) { return md_pack_focused; }
-bool screen_texpacks_apply_focused(void) { return md_pack_focused == -1; }
+/* r20 Texture packs (lane 3; merge/lane3/WALKER-REQUEST-lane2.patch): no
+ * Apply button. A press on a row USES that pack: a row other than the pack in
+ * use (row 0 here) starts a reload, which this rig does not allow. */
+static bool md_pack_busy;
+bool screen_texpacks_apply_focused(void) { return false; }
 bool screen_texpacks_apply_enabled(void) { return md_pack_pending != 0; }
 bool screen_texpacks_pending_selected(void) {
 	return md_pack_pending == md_pack_selected;
 }
-bool screen_texpacks_busy(void) { return false; }
+bool screen_texpacks_busy(void) { return md_pack_busy; }
+/* WALKER-REAL: the double counts a press only when a click landed on a row */
+static int md_pack_pressed = -1;
+unsigned screen_texpacks_row_presses(void) { return md_pack_clicks; }
+int screen_texpacks_pressed_row(void) { return md_pack_pressed; }
 bool screen_texpacks_row_center(int row, int width, int height, float* x,
 								float* y) {
 	if(row < 0 || row >= screen_texpacks_row_count())
@@ -200,8 +209,11 @@ static void md_texpacks_update(struct screen* s, float dt) {
 											 &cx, &cy));
 			if(x == cx && y == cy) {
 				md_pack_selected = md_pack_pending = row;
-				md_pack_focused = row ? -1 : row;
+				md_pack_focused = row;
+				if(row != 0)
+					md_pack_busy = true; /* a pack switch: the walk must fail */
 				md_pack_clicks++;
+				md_pack_pressed = row;
 				hit = true;
 			}
 		}
@@ -296,10 +308,12 @@ static struct menu_ap_observation md_observe(void) {
 	obs.texpacks_apply_enabled = screen_texpacks_apply_enabled();
 	obs.texpacks_pending_selected = screen_texpacks_pending_selected();
 	obs.texpacks_busy = screen_texpacks_busy();
+	obs.texpacks_row_presses = screen_texpacks_row_presses();
+	obs.texpacks_pressed_row = screen_texpacks_pressed_row();
 	obs.texpacks_pick_row = -1;
 	if(md_current() == &screen_texturepacks) {
 		const int sel = obs.texpacks_selected;
-		const int cand[3] = {sel + 1, sel - 1, sel};
+		const int cand[3] = {sel, sel, sel}; /* r20: the selected row (menu_autopilot.c) */
 		float x, y;
 		for(int k = 0; k < 3 && sel >= 0; k++)
 			if(screen_texpacks_row_center(cand[k], gfx_width(), gfx_height(),
@@ -344,14 +358,21 @@ enum md_fault { MD_NO_FAULT, MD_WRONG_DEST, MD_MISSING_OPEN,
 
 /* Offsets in the hand-counted 36..46 sub-leg block; the contract test pins
  * its start independently. This evidence never trusts subs_done alone. */
+/* UI card 04: the Details sub-leg is RETIRED (the locked Create tab has no
+ * Details card): it must never be walked, and the two editor sub-legs must
+ * each be fully proven. */
 static bool md_cworld_complete(const struct md_run* r) {
-	if(r->s.cworld_subs_done != 7u || r->s.cworld_osk_skipped
-	   || r->cw_changed != 6u || r->cw_restored != 7u)
+	if(r->s.cworld_subs_done != 6u || r->s.cworld_osk_skipped
+	   || r->cw_changed != 6u || r->cw_restored != 6u)
 		return false;
 	for(int sub = 0; sub < MENU_AP_CWORLD_SUB_COUNT; sub++) {
-		unsigned steps = sub == MENU_AP_CWORLD_SUB_DETAILS ? 0x73Fu : 0x7FFu;
-		if(r->cw_steps[sub] != steps || r->cw_inside[sub] < 180u
-		   || r->cw_keys[sub] != (sub == MENU_AP_CWORLD_SUB_DETAILS ? 0u : 1u))
+		if(sub == MENU_AP_CWORLD_SUB_DETAILS) {
+			if(r->cw_steps[sub] || r->cw_inside[sub] || r->cw_keys[sub])
+				return false;
+			continue;
+		}
+		if(r->cw_steps[sub] != 0x7FFu || r->cw_inside[sub] < 180u
+		   || r->cw_keys[sub] != 1u)
 			return false;
 	}
 	return true;
@@ -371,14 +392,16 @@ static void md_frame(struct md_run* r) {
 			r->cw_sig[sub] = obs.cworld_text_sig;
 		if(cw_step == 5) {
 			assert(md_current() == &screen_create_world);
-			if(sub == MENU_AP_CWORLD_SUB_DETAILS)
-				assert(obs.cworld_details_open && !obs.cworld_editing
-					   && obs.cworld_focus == MENU_AP_CWORLD_DETAILS_BACK);
-			else
-				assert(obs.cworld_editing && !obs.cworld_details_open
-					   && obs.cworld_osk_profile == (sub == MENU_AP_CWORLD_SUB_NAME_OSK
-							? MENU_AP_OSK_PROFILE_CREATE_NAME : MENU_AP_OSK_PROFILE_CREATE_SEED)
-					   && obs.cworld_osk_target == MENU_AP_OSK_CHAR_FIRST);
+			/* UI card 04: the seed editor is card 03's shared keyboard;
+			 * DESIGN-BUILD 11-22 (lane 2): the name editor is the r21
+			 * world-name keyboard. */
+			assert(sub != MENU_AP_CWORLD_SUB_DETAILS);
+			assert(obs.cworld_editing && !obs.cworld_details_open
+				   && obs.cworld_osk_profile
+					   == (sub == MENU_AP_CWORLD_SUB_NAME_OSK
+							   ? MENU_AP_OSK_PROFILE_NAME20
+							   : MENU_AP_OSK_PROFILE_DEFAULT)
+				   && obs.cworld_osk_target == MENU_AP_OSK_CHAR_FIRST);
 			r->cw_inside[sub]++;
 		}
 		if(cw_step == 8 && sub != MENU_AP_CWORLD_SUB_DETAILS
@@ -490,7 +513,7 @@ static void md_expect_created(const char* label) {
 		   && "after Create the walker must be waiting for the world");
 	assert(r.frames < MD_FRAME_BUDGET && "Create walk timed out");
 	assert(r.ever_editing && !form.editing && md_cworld_complete(&r)
-		   && "Create passed before Details and both OSKs were proven");
+		   && "Create passed before both editors were proven");
 	assert(!screen_cworld_details_open());
 	/* What Create submitted: Beta's default name, Survival (the default
 	 * target, after the capture hop to Creative and back). */
@@ -506,6 +529,8 @@ static void md_expect_created(const char* label) {
 	early.s.finished = true;
 	early.s.max_step = menu_ap_script_step_required_for_pass();
 	for(int sub = 0; sub < MENU_AP_CWORLD_SUB_COUNT; sub++) {
+		if(sub == MENU_AP_CWORLD_SUB_DETAILS)
+			continue; /* retired, never walked */
 		for(unsigned bit = 0; bit < 11; bit++) {
 			if(!(r.cw_steps[sub] & (1u << bit)))
 				continue;
@@ -525,8 +550,8 @@ static void case_create_failures(void) {
 	input_init();
 	for(int sub = 0; sub < MENU_AP_CWORLD_SUB_COUNT; sub++) {
 		for(int fault = MD_WRONG_DEST; fault <= MD_MISSING_CLOSE; fault++) {
-			if(sub == MENU_AP_CWORLD_SUB_DETAILS && fault == MD_MISSING_KEY)
-				continue;
+			if(sub == MENU_AP_CWORLD_SUB_DETAILS)
+				continue; /* UI card 04: retired, never walked */
 			struct md_run r;
 			md_begin(&r, &screen_create_world, menu_ap_script_step_cworld_entry());
 			r.fault = fault;
@@ -656,14 +681,25 @@ static void case_pause_legs(void) {
  * Rename / Delete sub-legs on a one-world card (the real Select World, Create
  * World, Rename World and confirm screens), Texture packs (double), then the
  * REAL Multiplayer screen's Direct / Add / Edit / player-name sub-legs, back
- * to the title and STEP_NP_LEG_DONE (161). RED on the hw1026c build: its
+ * to the title and STEP_NP_LEG_DONE (173 since WALKER-CREATIVE). RED on the hw1026c build: its
  * Direct Connect form heard only the owner frame, the walker's Close never
  * arrived and the leg died at STEP_NP_SUB_WAIT_OUT (122) -> STEP_NP_FAILED
  * (107), with no named marker on the tape. */
-static void case_no_pointer_leg_to_pass(void) {
+/* `saved_server` (UI card 05 r3): the same leg on a card that HAS a saved
+ * server, so "Edit server..." is enabled and the MPS_EDIT sub-leg must be
+ * ENTERED (the Edit server form opens directly, view EDIT) and left by Close
+ * -- RED with the old two-stage Options -> Edit route, which waited for a
+ * Server options card that no longer exists and failed the leg at
+ * STEP_NP_SUB_WAIT_IN. Nothing is joined, saved or removed. */
+static void case_no_pointer_leg_to_pass(bool saved_server) {
 	input_init();
 	assert(!input_player_frame(0));
 	assert(md_mkdir(MD_SAVES_DIR "/world00") == 0 || errno == EEXIST);
+	struct config_mp_server rows[1] = {{{0}, {0}}};
+	snprintf(rows[0].name, sizeof(rows[0].name), "Friends server");
+	snprintf(rows[0].address, sizeof(rows[0].address), "10.0.0.1:25565");
+	assert(config_write_server_list(&gstate.config_user, rows,
+									saved_server ? 1 : 0));
 	screen_multiplayer_setup = &screen_multiplayer_setup_impl;
 	struct md_run r;
 	md_begin(&r, &screen_title, -1);
@@ -676,7 +712,20 @@ static void case_no_pointer_leg_to_pass(void) {
 	md_end();
 	screen_multiplayer_setup = NULL;
 	md_rmdir(MD_SAVES_DIR "/world00");
-	const unsigned all_but_edit = 0x7Fu & ~(1u << MENU_AP_SUB_MPS_EDIT);
+	{
+		/* The walk changed nothing: the saved list is what it was. */
+		struct config_mp_server after[CONFIG_MP_SERVER_LIST_MAX];
+		size_t count = 99;
+		config_read_server_list(&gstate.config_user, after,
+								CONFIG_MP_SERVER_LIST_MAX, &count);
+		assert(count == (saved_server ? 1u : 0u)
+			   && (!saved_server || (!strcmp(after[0].name, rows[0].name)
+				   && !strcmp(after[0].address, rows[0].address)))
+			   && "the no-pointer walk changed the saved server list");
+		assert(config_write_server_list(&gstate.config_user, rows, 0));
+	}
+	const unsigned edit_bit = 1u << MENU_AP_SUB_MPS_EDIT;
+	const unsigned all_but_edit = saved_server ? 0x7Fu : 0x7Fu & ~edit_bit;
 	bool ok = r.s.np_leg_done && r.s.max_step >= menu_ap_script_step_required_for_pass()
 		&& (r.s.np_flags & ~(unsigned)MENU_AP_NP_FLAG_ENTRY_LEVER) == 0
 		&& (r.s.np_entered & all_but_edit) == all_but_edit && !r.s.map_fail;
@@ -696,16 +745,21 @@ static void case_no_pointer_leg_to_pass(void) {
 	assert((r.s.np_flags & (unsigned)MENU_AP_NP_FLAG_LEG_FAILED) == 0);
 	assert(r.s.np_leg_done
 		   && r.s.max_step >= menu_ap_script_step_required_for_pass()
-		   && "the no-pointer leg never reached its PASS ordinal (161)");
+		   && "the no-pointer leg never reached its PASS ordinal (173)");
 	/* What the console gate (tools/wii_telemetry_server.py) demands: every
 	 * always-enabled target ENTERED, Rename/Delete entered on a card with a
-	 * world, no flag but this test's own entry lever. Edit has no saved
-	 * server here and is a named row-gated skip. */
+	 * world, no flag but this test's own entry lever. Without a saved server
+	 * Edit is a named row-gated skip; with one it is ENTERED, like the rest. */
 	assert((r.s.np_entered & all_but_edit) == all_but_edit
 		   && "a no-pointer target was not entered");
-	assert(r.s.np_skipped == (1u << MENU_AP_SUB_MPS_EDIT));
+	assert(r.s.np_skipped == (saved_server ? 0u : edit_bit)
+		   && "the Edit server sub-leg was skipped on a card with a server "
+			  "(or entered on one without)");
+	assert(saved_server == ((r.s.np_entered & edit_bit) != 0));
 	assert((r.s.np_entered & ~r.s.np_focus_reached) == 0);
 	assert((r.s.np_flags & ~(unsigned)MENU_AP_NP_FLAG_ENTRY_LEVER) == 0);
+	if(saved_server)
+		puts("the next PASS line is the leg WITH a saved server (Edit entered)");
 	printf("PASS no-pointer leg to step %d on the real Select World / Create / "
 		   "Rename / confirm / Multiplayer screens (%d frames, entered=0x%02x "
 		   "skipped=0x%02x)\n",
@@ -790,7 +844,8 @@ int main(int argc, char** argv) {
 	case_pause_legs();
 	case_front_end_from_step_zero();
 	case_walker_presses_reach_editor();
-	case_no_pointer_leg_to_pass();
+	case_no_pointer_leg_to_pass(false);
+	case_no_pointer_leg_to_pass(true);
 	case_walker_creates_without_owner();
 	case_create_failures();
 	for(int family = 0; family < FE_FAMILY_COUNT; family++)

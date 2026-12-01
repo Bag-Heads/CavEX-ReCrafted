@@ -1,0 +1,69 @@
+{
+  "mode": "remote-corrupt-world",
+  "host": "192.0.2.2",
+  "run_id": "r7-remote",
+  "device": "sd",
+  "port": 39019,
+  "slot": "NPJ_R7_remote_1107",
+  "witness": {
+    "chunk": [
+      0,
+      0
+    ],
+    "spawn_chunk": [
+      0,
+      0
+    ],
+    "region": "r.0.0.mcr",
+    "sector": 2,
+    "sectors": 1,
+    "length": 4097,
+    "damaged_sha256": "5553ec17a53c00506d03a31eb4587c5e2378a04dd56e83c6ef061335dbefa464",
+    "fixture_hashes": {
+      "level.dat": "d7ca3f92cb604c3fadbdf97d1b3e85dc0de6e3b2d51c4df5c92b18005fd650ae",
+      "region": null,
+      "region/r.-1.-1.mcr": "91e2bd7093ce70b649fcdb5180c80389db558c2beadfef0ace0dcf56faca8d43",
+      "region/r.-1.0.mcr": "502984dbdd06207f5bce2c8665e529e53cd5de88468bd5333947c2079e17aa3f",
+      "region/r.0.-1.mcr": "8a163eb52d25602c12be4b24ee90a11991756d2cb8581965c0056852404562ed",
+      "region/r.0.0.mcr": "f22cf26abf903fa14d7d416e27fff60d316eedecdcb87417d0a24d83145c8d0d"
+    },
+    "world": "apps/cavex-recrafted/saves/NPJ_R7_remote_1107"
+  },
+  "created_files": [
+    "sd:/apps/cavex-recrafted/saves/NPJ_R7_remote_1107/level.dat"
+  ],
+  "created_dirs": [
+    "sd:/apps/cavex-recrafted/saves/NPJ_R7_remote_1107"
+  ],
+  "complete": false,
+  "put_temps": [
+    "sd:/apps/cavex-recrafted/saves/NPJ_R7_remote_1107/level.dat.tmp"
+  ],
+  "quarantine_files": [
+    "sd:/apps/cavex-recrafted/saves/NPJ_R7_remote_1107/quarantine/DIM0/c.0.0.0.bin",
+    "sd:/apps/cavex-recrafted/saves/NPJ_R7_remote_1107/quarantine/DIM0/c.0.0.0.bin.header",
+    "sd:/apps/cavex-recrafted/saves/NPJ_R7_remote_1107/quarantine/DIM0/c.0.0.0.bin.meta"
+  ],
+  "before": {
+    "target_absent": true,
+    "worlds": [
+      "cavewii test 1",
+      "cavewii tutorial",
+      "cavex tutorial",
+      "new world",
+      "new world 120",
+      "new world 2",
+      "new world 3",
+      "new world 4",
+      "new world 5",
+      "new world 6",
+      "new world 7",
+      "new world 8",
+      "new world-",
+      "new world--",
+      "new world---",
+      "new world----"
+    ]
+  },
+  "damaged_region_sha256": "64819b13e04385b289048942a156fccfd027a42152c0042a1e696108f415844f"
+}

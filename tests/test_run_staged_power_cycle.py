@@ -282,6 +282,7 @@ def main() -> int:
                 "Bypass",
                 "-File",
                 "tools/run_staged_wii_hardware.ps1",
+                "-ExpectedBuild", "abc1234_01.02",
                 "-WiiHost",
                 "127.0.0.1",
                 "-StagePort",
@@ -335,8 +336,8 @@ def main() -> int:
         raise AssertionError("staged run unexpectedly succeeded")
     assert stage_events == [
         "auth",
-        "stage sd:/apps/CavEX/boot.dol",
-        "stage sd:/apps/CavEX/cw_run_args.txt",
+        "stage sd:/apps/cavex-recrafted/boot.dol",
+        "stage sd:/apps/cavex-recrafted/cw_run_args.txt",
         "runprep",
         "run",
     ], stage_events

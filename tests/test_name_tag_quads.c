@@ -51,7 +51,7 @@ static uint8_t g_width[256];
 
 static void init_widths(void) {
 	memset(g_width, 6, sizeof(g_width)); // arbitrary default ink width
-	g_width[(unsigned char) ' '] = 4;	  // matches gui_util's real space width
+	g_width[(unsigned char) ' '] = 3;	  // matches gui_util's real space width (Beta advance 4, PARITY-TEXT)
 	// 'X': width+1 == 8 == the fixed glyph cell size (GLYPH_CELL_PX), so a
 	// single-char "X" name centers with pen_x == -4 exactly (total_width=8,
 	// -8/2=-4, no truncation ambiguity) -- the probe glyph for tests 3/4/5,

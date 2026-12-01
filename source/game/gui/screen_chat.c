@@ -52,6 +52,7 @@
 #include "../../network/server_interface.h"
 #include "../../platform/gfx.h"
 #include "../../platform/input.h"
+#include "../../platform/controller_events.h"
 #include "../../platform/input_glyph.h"
 #include "../../platform/input_owner.h"
 #include "../../platform/menu_sound.h"
@@ -61,7 +62,9 @@
 #include "chat_composer.h"
 #include "chat_composer_model.h"
 #include "chat_hud.h"
+#include "hud_survival_row.h"
 #include "menu_header.h"
+#include "r20_paint.h"
 #include "screen.h"
 #include "widget_osk.h"
 
@@ -70,53 +73,75 @@
 struct chat_layout {
 	struct menu_composition composition;
 	struct menu_rect panel, header, input, keyboard;
-	struct gutil_button_bounds send, cancel; /* bottom row pointer targets */
+	/* UI card 16: Send / Cancel are keys of the keyboard's last row (card
+	 * 03's inline cells) -- these are those keys' drawn == hit rectangles. */
+	struct gutil_button_bounds send, cancel;
 	struct gutil_hint_row hints;
-	int hint_targets[5]; /* Send, Cancel, previous/next page, Backspace */
-	struct chat_geometry g;					 /* the SPEC rect table (full) */
+	struct chat_geometry g;					 /* the SPEC rect table (model) */
 	int ox;
+	/* The keyboard widget's own rows start at y204 (card 03, widget_osk.c);
+	 * this screen draws them `kb_dy` px higher and hands the widget the
+	 * pointer `kb_dy` px lower, so drawn == hit with the widget untouched. */
+	int kb_dy;
 	int history_x, history_base, history_lines, history_width;
 	bool compact;
 };
 
+/* DESIGN-BUILD 11-22 full layout (r20-fable-keyboard.png): the box
+ * (42,58,556,298), the title strip "Chat" + "n / 100", the field
+ * (56,108,528,36), boxed key-set tabs at y150, 50x34 keys from (56,182) and
+ * ONE bottom row ABC / Space / Backspace / Send / Cancel at y297; the world is
+ * dimmed behind it and the owner's hearts + hotbar stay visible below (the
+ * box ends at row 355). Every rect is chat_geometry()'s (the model's table).
+ * The newest chat line is kept above the box, rows 36..53: the picture's
+ * scene has no chat in it, and one line is what fits above row 58. */
+#define CHAT20_HISTORY_LINES 1
+#define CHAT20_DIM 150 /* full_scene(dim=150) */
+
+/* The hint row, in the game's own strip (screen_ingame_row_band): Move /
+ * Type / Tab / Send / Cancel (5 full), Type / Tab / Send / Cancel (4 split).
+ * Glyphs live only here and the cells are NOT pointer targets: every action
+ * they name is a key of the keyboard (Send and Cancel in its last row). */
 static void chat_hint_row(struct chat_layout* l,
 		const struct input_player_frame* owner, int width, int height) {
-	const struct gutil_hint_item all[] = {
-		{{IB_GUI_QUICK_MOVE}, 1, "Send", 3, false},
-		{{IB_INVENTORY}, 1, "Cancel", 4, true},
-		{{IB_GUI_PREVIOUS}, 1, "Prev", 2, false},
-		{{IB_GUI_PAGE}, 1, "Next", 2, false},
-		{{IB_GUI_CLICK_ALT}, 1, "Backspace", 1, false}};
-	struct gutil_hint_item items[5];
-	int tab = osk_chat_tab_of_page(gstate.players[0].chat.osk.page), count = 0;
-	for(int k = 0; k < 5; k++) {
-		if((k == 2 && (l->compact || tab == 0))
-		   || (k == 3 && (l->compact || tab == OSK_CHAT_TABS - 1))) continue;
-		items[count] = all[k];
-		l->hint_targets[count++] = k < 2 ? k : k + 1;
-	}
-	(void)gutil_hint_row_layout(owner, 0, 0, width, height, l->compact,
-		GUTIL_HINT_ALIGN_CENTRE, items, count, &l->hints);
-	l->send = l->cancel = (struct gutil_button_bounds){0};
-	for(int k = 0; k < l->hints.count; k++) {
-		const struct gutil_hint_cell* cell = &l->hints.cells[k];
-		int target = l->hint_targets[cell->item];
-		if(target == 0) l->send = cell->rect;
-		if(target == 1) l->cancel = cell->rect;
-	}
+	bool one = owner->glyphs[IB_GUI_UP] == owner->glyphs[IB_GUI_DOWN]
+		&& owner->glyphs[IB_GUI_UP] == owner->glyphs[IB_GUI_LEFT]
+		&& owner->glyphs[IB_GUI_UP] == owner->glyphs[IB_GUI_RIGHT];
+	const struct gutil_hint_item items[] = {
+		{{IB_GUI_LEFT, IB_GUI_UP}, one ? 1 : 2, "Move", 0, false},
+		{{IB_GUI_CLICK}, 1, "Type", 3, false},
+		{{IB_GUI_PREVIOUS, IB_GUI_PAGE}, 2, "Tab", 1, false},
+		{{IB_GUI_QUICK_MOVE}, 1, "Send", 2, false},
+		{{IB_INVENTORY}, 1, "Cancel", 0, true}};
+	struct gutil_button_bounds band = screen_ingame_row_band(width, height);
+	bool ok = l->compact
+		? gutil_hint_row_layout_locked(owner, band, true,
+			GUTIL_HINT_ALIGN_CENTRE, items + 1, 4, 0u, &l->hints)
+		: gutil_hint_row_layout_locked(owner, band, false,
+			GUTIL_HINT_ALIGN_CENTRE, items, 5, 1u << 0, &l->hints);
+	if(!ok)
+		l->hints = (struct gutil_hint_row) {0};
 }
 
-static bool chat_row_key(const struct chat_layout* l, int target,
-		struct gutil_button_bounds* key) {
-	if(target < 3 || target > 5) return false;
-	if(l->compact)
-		return target == 5 && osk_sign_key_bounds(l->keyboard.x,
-			l->keyboard.y, l->keyboard.w, true, 4, 1, key);
-	if(target == 5)
-		return osk_chat_key_bounds(l->ox, OSK_CHAT_ROW_UTILITY, OSK_CHAT_UTIL_BACK, key);
-	int tab = osk_chat_tab_of_page(gstate.players[0].chat.osk.page)
-		+ (target == 3 ? -1 : 1);
-	return osk_chat_key_bounds(l->ox, OSK_CHAT_ROW_TABS, tab, key);
+/* The inline Send / Cancel keys of THIS composer's keyboard, where they are
+ * drawn and hit. */
+static void chat_inline_keys(struct chat_layout* l) {
+	struct osk_state inl = {.inline_actions = OSK_INLINE_CHAT,
+							.page = OSK_PAGE_LOWER};
+	l->send = l->cancel = (struct gutil_button_bounds) {0};
+	if(l->compact) {
+		(void)osk_sign_key_bounds_for(&inl, l->keyboard.x, l->keyboard.y,
+									  l->keyboard.w, true, 4, 2, &l->send);
+		(void)osk_sign_key_bounds_for(&inl, l->keyboard.x, l->keyboard.y,
+									  l->keyboard.w, true, 4, 3, &l->cancel);
+		return;
+	}
+	if(osk_chat_key_bounds_for(&inl, l->ox, OSK_CHAT_ROW_UTILITY,
+							   OSK_CHAT_UTIL_SEND, &l->send))
+		l->send.y -= l->kb_dy;
+	if(osk_chat_key_bounds_for(&inl, l->ox, OSK_CHAT_ROW_UTILITY,
+							   OSK_CHAT_UTIL_CANCEL, &l->cancel))
+		l->cancel.y -= l->kb_dy;
 }
 
 /* FULL layout: Astra's binding chat-keyboard design
@@ -138,15 +163,24 @@ static void chat_layout(struct chat_layout* l, const struct input_player_frame* 
 	int ox = (width - 640) / 2, oy = (height - (full ? 480 : 240)) / 2;
 	l->ox = ox;
 	chat_geometry(&l->g, ox);
+	l->kb_dy = 0;
 	if(full) {
-		l->panel = (struct menu_rect) {l->g.panel.x, l->g.panel.y, l->g.panel.w,
-									   l->g.panel.h};
-		l->header = (struct menu_rect) {l->g.header.x, l->g.header.y,
+		/* The model's r20 table, in a 480-row frame centred in the raster.
+		 * The widget's keys are at the table's rows for a 480-high raster, so
+		 * kb_dy is 0 there. */
+		struct gutil_button_bounds native = {0};
+		(void)osk_chat_key_bounds(ox, OSK_CHAT_ROW_TABS, 0, &native);
+		l->kb_dy = native.y - (oy + l->g.keyboard.y);
+		l->panel = (struct menu_rect) {l->g.panel.x, oy + l->g.panel.y,
+									   l->g.panel.w, l->g.panel.h};
+		l->header = (struct menu_rect) {l->g.header.x, oy + l->g.header.y,
 										l->g.header.w, l->g.header.h};
-		l->input = (struct menu_rect) {l->g.input.x, l->g.input.y, l->g.input.w,
-									   l->g.input.h};
-		l->keyboard = (struct menu_rect) {l->g.keyboard.x, l->g.keyboard.y,
-										  l->g.keyboard.w, l->g.keyboard.h};
+		l->input = (struct menu_rect) {l->g.input.x, oy + l->g.input.y,
+									   l->g.input.w, l->g.input.h};
+		l->keyboard = (struct menu_rect) {l->g.keyboard.x,
+										  oy + l->g.keyboard.y,
+										  l->g.keyboard.w,
+										  osk_kb_height(OSK_KB_FULL20)};
 	} else {
 		l->panel = (struct menu_rect) {ox + 32, oy + 8, 576, 188};
 		l->header = (struct menu_rect) {l->panel.x + 12, l->panel.y + 8,
@@ -159,17 +193,15 @@ static void chat_layout(struct chat_layout* l, const struct input_player_frame* 
 	menu_composition_header(&l->composition, l->header.x, l->header.y, l->header.w,
 							l->header.h);
 	chat_hint_row(l, owner, width, height);
-	/* The strip is outside the panel; the last full-size key ends at 420. */
-	if(l->hints.count && l->panel.y + l->panel.h > l->hints.strip.y)
-		l->panel.h = l->hints.strip.y - l->panel.y;
+	chat_inline_keys(l);
 	menu_composition_window(&l->composition, l->panel.x, l->panel.y, l->panel.w,
 							l->panel.h);
 	if(full) {
 		/* "Open history: newest text at (44,98) ... maximum 3 ... Clip both
 		 * text and strips to (44,60,552,54)." */
 		l->history_x = l->g.history.x;
-		l->history_base = l->g.history_newest_y;
-		l->history_lines = CHAT_HISTORY_OPEN_LINES;
+		l->history_base = oy + l->g.history_newest_y;
+		l->history_lines = CHAT20_HISTORY_LINES;
 		l->history_width = l->g.history.w;
 	} else {
 		l->history_x = ox + 2 * GFX_GUI_SCALE;
@@ -181,13 +213,6 @@ static void chat_layout(struct chat_layout* l, const struct input_player_frame* 
 							l->input.h);
 	menu_composition_action(&l->composition, l->keyboard.x, l->keyboard.y,
 							l->keyboard.w, l->keyboard.h);
-	if(full) {
-		/* Include the row's Send/Cancel targets in notice conflict checks. */
-		menu_composition_action(&l->composition, l->send.x, l->send.y,
-								l->send.width, l->send.height);
-		menu_composition_action(&l->composition, l->cancel.x, l->cancel.y,
-								l->cancel.width, l->cancel.height);
-	}
 	/* Ledger row "Header title16,y+4 -> title20,y+4; composition measurement20
 	 * too": the header's reservation must measure the title at the size it is
 	 * actually drawn, or the notice could be reserved over it. */
@@ -345,6 +370,9 @@ static void screen_chat_reset(struct screen* screen, int width, int height) {
 	c->menu_target = 2; /* the keyboard's initial q key */
 	c->menu_origin = GUTIL_MENU_ORIGIN_DEFAULT;
 	osk_sign_reset(&c->osk, c->buf, sizeof(c->buf), CHAT_COMPOSER_CAP);
+	/* UI card 16: Send | Cancel are keys of the last row (card 03's inline
+	 * cells; every reset clears the flag, so it is set right after it). */
+	c->osk.inline_actions = OSK_INLINE_CHAT;
 	/* Commands and chat are lowercase-first ("/register ..."), unlike a sign
 	 * title, so open on the lower-case page. SPEC: "Start on lowercase q,
 	 * never Send" -- row 1 col 0 of the Letters page IS 'q'. */
@@ -448,15 +476,15 @@ static void screen_chat_update(struct screen* screen, float dt) {
 		= input_pointer(&c->pointer_x, &c->pointer_y, &c->pointer_angle);
 	bool pointer = gutil_menu_pointer_focus(&c->focus, c->pointer_available,
 											c->pointer_x, c->pointer_y, nav);
-	if(nav) {
-		c->menu_target = 2;
-		c->menu_origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
-	}
-	/* B keeps its text-editor meaning (backspace) and outranks A in a
-	 * combined report -- the widget performs the deletion itself. Read from
-	 * the owner's frame like every other chat edge. */
-	bool backspace = osk_chat_back_edge(&c->kb, owner_in);
-	bool click = osk_chat_click_edge(&c->kb, owner_in) && !backspace;
+	/* UI card 16 (R-UI03b note 4): the composer's only targets are KEYS. The
+	 * hint cells are no longer pointer targets and Send / Cancel are keys of
+	 * the last row, so every A press is decided by the keyboard under THE
+	 * POINTER RULE (widget_osk.h): with the pointer on screen only the key it
+	 * rested on acts (never on arrival, never over blank, never the D-pad's
+	 * key); with it off screen, D-pad focus + A. */
+	c->menu_target = 2;
+	c->menu_origin = pointer ? GUTIL_MENU_ORIGIN_POINTER
+							 : GUTIL_MENU_ORIGIN_DIRECTIONAL;
 	bool send = false, cancel = false;
 	if(!typing) {
 		/* A focused Beta text screen owns the whole keyboard: while a PC
@@ -468,78 +496,26 @@ static void screen_chat_update(struct screen* screen, float dt) {
 		send = osk_chat_send_edge(&c->kb, owner_in);
 		cancel = osk_chat_cancel_edge(&c->kb, owner_in);
 	}
-	int hovered = GUTIL_MENU_TARGET_NONE;
-	if(c->pointer_available) {
-		int item = gutil_hint_row_hit(&l.hints, c->pointer_x, c->pointer_y);
-		if(item >= 0) hovered = l.hint_targets[item];
-		else {
-			struct gutil_button_bounds keys = {l.keyboard.x,l.keyboard.y,
-				l.keyboard.w,l.keyboard.h};
-			if(gutil_button_hit(&keys,c->pointer_x,c->pointer_y)) hovered = 2;
-		}
-	}
-	/* Over blank the pointer keeps the last REAL target (Fable G4 review 1):
-	 * pointing the Remote away then gives A back to it under rule (3) -- the
-	 * keyboard types -- as in screen_pause.c / container_menu.c. */
-	if(pointer) {
-		if(hovered != GUTIL_MENU_TARGET_NONE) c->menu_target = hovered;
-		c->menu_origin = GUTIL_MENU_ORIGIN_POINTER;
-	}
-	bool selected_enabled = c->menu_target == 2;
-	for(int k = 0; k < l.hints.count; k++)
-		selected_enabled |= l.hint_targets[l.hints.cells[k].item] == c->menu_target;
-	struct gutil_menu_decision decision = gutil_menu_activate_decide(
-		(struct gutil_menu_activate_state) {
-			.pressed = click, .navigated = nav,
-			.pointer_valid = c->pointer_available,
-			.selection_origin = c->menu_origin, .hovered = hovered,
-			.hovered_enabled = hovered >= 0, .selected = c->menu_target,
-			.selected_enabled = selected_enabled,
-		});
-	c->menu_target = decision.selected;
-	c->menu_origin = decision.selection_origin;
-	bool psend = decision.action == GUTIL_MENU_ACTIVATE && decision.target == 0;
-	bool pcancel = decision.action == GUTIL_MENU_ACTIVATE && decision.target == 1;
-	bool row_key = decision.action == GUTIL_MENU_ACTIVATE && decision.target >= 3;
-	/* Every click on a row target is consumed, including focus-only and
-	 * same-frame navigation. The keyboard receives A only for its own target. */
-	bool control = click && (decision.action != GUTIL_MENU_ACTIVATE
-		|| decision.target != 2);
-	/* Route page/Backspace row clicks through the keyboard's existing key
-	 * activation. The real owner A edge still supplies re-arm and text-queue
-	 * precedence; no second edit or paging path is introduced. */
-	float key_x = c->pointer_x, key_y = c->pointer_y;
-	bool key_pointer = pointer;
-	if(row_key) {
-		struct gutil_button_bounds key;
-		row_key = chat_row_key(&l, decision.target, &key);
-		if(row_key) {
-			key_x = key.x + key.width / 2;
-			key_y = key.y + key.height / 2;
-			key_pointer = true;
-		}
-	}
 	char before[CHAT_COMPOSER_CAP + 1];
 	memcpy(before, c->buf, sizeof(before));
 	int page_before = c->osk.page;
 	bool queued = false, focus_moved = false;
 	enum osk_event ev;
-	/* Hoisted out of the else-branch (was a local there) so the end-of-frame
-	 * observation store can read the SAME result the screen just acted on.
-	 * osk_chat_update_owned overwrites *out wholesale, so this initialiser is
-	 * only what the compact path -- which never fills it -- leaves behind. */
+	/* Hoisted so the end-of-frame observation store reads the SAME result the
+	 * screen just acted on; the compact path never fills it. */
 	struct osk_chat_result kb = {.press_row = -1, .press_col = -1};
+	bool allow = !send && !cancel;
 	if(l.compact) {
 		/* Compact uses the existing sign-profile key mutator. */
-		ev = osk_sign_update_owned(&c->osk, l.keyboard.x, l.keyboard.y,
-								   l.keyboard.w, true, key_pointer, key_x,
-								   key_y, !send && !cancel && (!control || row_key),
+		ev = osk_sign_update_ruled(&c->osk, l.keyboard.x, l.keyboard.y,
+								   l.keyboard.w, true, c->pointer_available,
+								   pointer, c->pointer_x, c->pointer_y, allow,
 								   &queued, owner_in, !c->controller_mode);
 	} else {
 		c->kb.ox = l.ox;
-		osk_chat_update_owned(&c->osk, &c->kb, dt, key_pointer, key_x,
-							  key_y, !send && !cancel && (!control || row_key),
-							  owner_in, !c->controller_mode, &kb);
+		osk_chat_update_ruled(&c->osk, &c->kb, dt, c->pointer_available,
+							  pointer, c->pointer_x, c->pointer_y + l.kb_dy,
+							  allow, owner_in, !c->controller_mode, &kb);
 		ev = kb.event;
 		queued = kb.text_queued;
 		focus_moved = kb.moved && !kb.moved_repeat;
@@ -572,10 +548,6 @@ static void screen_chat_update(struct screen* screen, float dt) {
 	 * decided everything this frame and before the close dispatch, so a
 	 * scripted run reads exactly what the screen acted on. */
 	chat_observe_store(c, owner_in, l.compact ? NULL : &kb, true);
-	if(!queued) {
-		send |= psend;
-		cancel |= pcancel;
-	}
 	if(cancel || ev == OSK_EV_CANCEL) {
 		chat_cancel(c);
 		chat_obs.open = false;
@@ -617,27 +589,18 @@ static void chat_outline(int x, int y, int w, int h, uint8_t r, uint8_t g,
 	gfx_texture(true);
 }
 
-/* One chat key in the SPEC's state table ("Art, typography and states"):
- *   default  normal widget row (y66..86), #E0E0E0 label with shadow
- *   hover    selected row (y86..106) -- the one focus target the pointer picks
- *   focus    selected row + an immediate white 2-px OUTER border, no movement
- *   pressed  normal row + a 2-px dark INSET border, label down 1 px for 80 ms,
- *            hit rect unchanged
- *   disabled disabled row (y46..66) and an #A0A0A0 label, no focus/activation
- * The split-half stretch and the sheet rows are the existing ones; no new
- * raster asset and no invented chrome. */
+/* One chat key (r20-fable-keyboard.png; r20_keycap):
+ *   default  the pack's idle button row, #E0E0E0 label with shadow
+ *   focus    the hover (blue) row and Beta's hover ink #FFFFA0 -- the ONE
+ *            highlight; no outer border (the keys are 3 px apart)
+ *   pressed  a 2-px dark INSET border, label down 1 px for 80 ms; the hit
+ *            rect never moves
+ *   disabled the disabled row and an #A0A0A0 label, no focus/activation
+ * No new raster asset: the rows are the pack's own gui.png button rows. */
 static void chat_key_draw(const struct gutil_button_bounds* q, const char* label,
 						  int font, bool selected, bool pressed,
-						  bool disabled, bool focused) {
-	int sy = disabled ? OSK_CHAT_TEX_DISABLED
-					  : selected ? OSK_CHAT_TEX_SELECTED : OSK_CHAT_TEX_NORMAL;
-	int half = q->width / 2;
-	gfx_bind_texture(&texture_gui_widgets);
-	gutil_texquad(q->x, q->y, 0, sy, 100, 20, half, q->height);
-	gutil_texquad(q->x + half, q->y, 100, sy, 100, 20, q->width - half,
-				  q->height);
-	if(focused)
-		gutil_menu_focus_border(q);
+						  bool disabled) {
+	r20_keycap(q, "", font, !disabled, selected, 0);
 	if(pressed) {
 		const int e = OSK_CHAT_BORDER;
 		chat_outline(q->x + e, q->y + e, q->width - 2 * e, q->height - 2 * e,
@@ -648,7 +611,7 @@ static void chat_key_draw(const struct gutil_button_bounds* q, const char* label
 	uint8_t ink = disabled ? 0xA0 : 0xE0;
 	uint8_t blue = disabled ? 0xA0 : 0xE0;
 	if(!disabled && selected)
-		ink = 0xFF, blue = 0xE0; /* focus-yellow #FFFFE0 */
+		ink = 0xFF, blue = 0xA0; /* [740c583 GuiButton] hover ink */
 	gutil_text_rgb(lx, ly, label, font, true, ink, ink, blue);
 }
 
@@ -656,16 +619,20 @@ static void chat_key_draw(const struct gutil_button_bounds* q, const char* label
  * over the chat-scoped geometry in widget_osk.c. `pressed_row`/`pressed_col` is
  * the key still inside its 80 ms pressed window, or -1/-1. */
 static void chat_keyboard_render(const struct osk_state* o,
-								 const struct osk_chat_view* view,
+								 const struct osk_chat_view* view, int dy,
 								 int pressed_row, int pressed_col) {
 	int ox = view->ox;
 	int tab = osk_chat_tab_of_page(o->page);
 	for(int row = 0; row < OSK_CHAT_ROWS; row++) {
-		int n = osk_chat_row_count(o->page, row);
+		/* UI card 16: THIS keyboard's rows (inline Send | Cancel), drawn
+		 * `dy` px above the widget's own rows -- the same shift the update
+		 * applies to the pointer, so drawn == hit. */
+		int n = osk_chat_row_count_for(o, row);
 		for(int col = 0; col < n; col++) {
 			struct gutil_button_bounds q;
-			if(!osk_chat_key_bounds(ox, row, col, &q))
+			if(!osk_chat_key_bounds_for(o, ox, row, col, &q))
 				continue;
+			q.y -= dy;
 			char one[2] = {0};
 			const char* label = one;
 			bool disabled = false;
@@ -675,11 +642,9 @@ static void chat_keyboard_render(const struct osk_state* o,
 				if(col == OSK_CHAT_UTIL_CASE) {
 					label = osk_chat_case_label(view->upper);
 					disabled = !osk_chat_case_enabled(o->page);
-				} else if(col == OSK_CHAT_UTIL_SPACE) {
-					/* "Space is a plain labelled key activated by A." */
-					label = "Space";
 				} else {
-					label = "Backspace";
+					/* Space / Backspace / Send / Cancel: card 03's words */
+					label = osk_kb_inline_label(OSK_INLINE_CHAT, col);
 				}
 			} else {
 				one[0] = osk_sign_page_char(o->page, row, col);
@@ -687,22 +652,17 @@ static void chat_keyboard_render(const struct osk_state* o,
 					continue;
 			}
 			bool focused = !disabled && o->row == row && o->col == col;
-			/* The active tab keeps the selected texture even without focus. */
-			bool selected = focused || (row == OSK_CHAT_ROW_TABS && col == tab);
-			bool pressed = row == pressed_row && col == pressed_col;
-			bool is_char = row >= OSK_CHAT_GRID_ROW_FIRST
-				&& row <= OSK_CHAT_GRID_ROW_LAST;
-			chat_key_draw(&q, label, is_char ? CHAT_FONT_KEY : CHAT_FONT_LABEL,
-						  selected, pressed, disabled, focused);
-			if(row == OSK_CHAT_ROW_TABS && col == tab) {
-				gfx_texture(false);
-				gutil_texquad_col(q.x + OSK_CHAT_TAB_UNDERLINE_INSET,
-								  OSK_CHAT_TAB_UNDERLINE_Y, 0, 0, 0, 0,
-								  q.width - 2 * OSK_CHAT_TAB_UNDERLINE_INSET,
-								  OSK_CHAT_TAB_UNDERLINE_H, 0xFF, 0xFF, 0xFF,
-								  255);
-				gfx_texture(true);
+			/* ONE highlight (UI card 03 r2): only the focused key is the
+			 * hover row. The open key set is the tab with the lit face and
+			 * dark word (r20), never the focus texture. */
+			if(row == OSK_CHAT_ROW_TABS) {
+				r20_boxtab(&q, label, col == tab, focused);
+				continue;
 			}
+			bool pressed = row == pressed_row && col == pressed_col;
+			/* r20: every key word is 16 px (the tabs' are 14). */
+			chat_key_draw(&q, label, CHAT_FONT_LABEL, focused, pressed,
+						  disabled);
 		}
 	}
 
@@ -715,10 +675,11 @@ static void screen_chat_render2D(struct screen* screen, int width, int height) {
 	input_prompt_frame(0, &owner);
 	struct chat_layout l;
 	chat_layout(&l, &owner, width, height);
-	/* Dim the world a little less than the sign editor does: the history
-	 * lines above the panel are read against it. SPEC "World remains live":
-	 * the world keeps rendering, nothing is blurred or paused. */
-	chat_rect(0, 0, width, height, 0, 0, 0, 140);
+	/* r20: the world is dimmed behind the full composer (the whole raster,
+	 * not the 640 frame); the owner's hearts and hotbar are drawn after it
+	 * and stay bright. The split composer keeps card 16's undimmed pane. */
+	if(!l.compact)
+		chat_rect(0, 0, width, height, 0, 0, 0, CHAT20_DIM);
 	/* GuiIngame's chat block in its "GuiChat open" branch: every line opaque
 	 * [740c583 GuiIngame.renderGameOverlay]. */
 	if(l.compact)
@@ -727,9 +688,10 @@ static void screen_chat_render2D(struct screen* screen, int width, int height) {
 	else
 		chat_hud_render_open(&gstate.chat_ring, l.history_x, l.history_base,
 							 l.history_lines, l.history_width);
-	screen_menu_panel_draw(&l.panel);
+	if(l.compact)
+		screen_menu_panel_draw(&l.panel);
 	if(l.compact) {
-		gutil_text_rgb(l.header.x, l.header.y + 4, "Chat", 16, false, 64, 64, 64);
+		gutil_text_rgb(l.header.x, l.header.y + 4, "Chat", 16, false, GUTIL_INK_RGB);
 		chat_rect(l.input.x, l.input.y, l.input.w, l.input.h, 0, 0, 0, 128);
 		const char* cursor = (c->update_counter / 6) % 2 == 0 ? "_" : "";
 		const char* tail = c->buf;
@@ -748,46 +710,49 @@ static void screen_chat_render2D(struct screen* screen, int width, int height) {
 		ptime_t now = time_get();
 		bool retry = c->retry_armed
 			&& time_diff_ms(c->retry_at, now) < CHAT_RETRY_MS;
-		/* Header title; action hints are in the bottom row. */
-		gutil_text_rgb(l.g.title_x, l.g.title_y, "Chat", CHAT_FONT_KEY, false,
-					   0x40, 0x40, 0x40);
-		/* GuiChat.drawScreen: drawRect(2, h-14, w-2, h-2, 0x80000000) and
-		 * "> " + message + a "_" cursor shown while (updateCounter / 6) % 2 ==
-		 * 0, colour 0xe0e0e0. */
-		chat_rect(l.input.x, l.input.y, l.input.w, l.input.h, 0, 0, 0, 128);
+		struct gutil_button_bounds card = {l.panel.x, l.panel.y, l.panel.w,
+										   l.panel.h};
+		struct gutil_button_bounds strip = {l.header.x, l.header.y, l.header.w,
+											l.header.h};
+		gutil_light_card(&card);
+		/* The counter, right in the title strip, n / 100 always, in the
+		 * strip's quiet ink. At the cap (or on a refused byte) it is the
+		 * focus yellow; a refused enqueue replaces it with `Retry` for
+		 * CHAT_RETRY_MS. */
+		char count[16];
+		size_t len = strlen(c->buf);
+		snprintf(count, sizeof(count), "%u / %u", (unsigned)len,
+				 (unsigned)CHAT_COMPOSER_CAP);
+		bool flash = c->cap_flash_armed
+			&& time_diff_ms(c->cap_flash_at, now) < CHAT_CAP_FLASH_MS;
+		bool yellow = !retry && ((int)len >= CHAT_COMPOSER_CAP || flash);
+		r20_strip(&strip, "Chat", retry ? "Retry" : count,
+				  yellow ? 0xFF : R20_PALE, yellow ? 0xFF : R20_PALE,
+				  yellow ? 0xE0 : R20_PALE);
+		/* The field: the message and a "_" cursor shown while (updateCounter
+		 * / 6) % 2 == 0 [740c583 GuiChat.drawScreen], white on the black
+		 * field. r20 drops Beta's "> " prompt: the title strip says "Chat". */
+		struct gutil_button_bounds field = {l.input.x, l.input.y, l.input.w,
+											l.input.h};
+		r20_field(&field);
 		if(retry)
 			chat_outline(l.input.x, l.input.y, l.input.w, l.input.h, 0xFF, 0xFF,
 						 0xE0);
 		const char* cursor = (c->update_counter / 6) % 2 == 0 ? "_" : "";
 		const char* tail = c->buf;
 		char line[CHAT_COMPOSER_CAP + 8];
-		/* "fixed 416-pixel draft clip ending 480; suffix scroll includes
-		 * underscore budget" -- the caret's width is always reserved, so the
-		 * tail does not jitter as the caret blinks. */
+		/* The caret's width is always reserved, so the tail does not jitter as
+		 * the caret blinks (deviation (2): an overlong draft shows its tail). */
+		int draft_w = l.input.w - 24;
 		for(;;) {
-			snprintf(line, sizeof(line), "> %s_", tail);
-			if(gutil_font_width(line, CHAT_FONT_LABEL) <= l.g.draft.w || !*tail)
+			snprintf(line, sizeof(line), "%s_", tail);
+			if(gutil_font_width(line, CHAT_FONT_LABEL) <= draft_w || !*tail)
 				break;
-			tail++; /* deviation (2): show the tail of an overlong draft */
+			tail++;
 		}
-		snprintf(line, sizeof(line), "> %s%s", tail, cursor);
-		gutil_text_rgb(l.g.draft.x, l.g.draft.y, line, CHAT_FONT_LABEL, true,
-					   0xE0, 0xE0, 0xE0);
-		/* "counter right 576, y172, font16, width 88, n/100 always". At the cap
-		 * (or on a refused byte) it is focus-yellow; a refused enqueue replaces
-		 * it with `Retry` inside the same 88-px allocation. */
-		char count[16];
-		size_t len = strlen(c->buf);
-		snprintf(count, sizeof(count), "%u/%u", (unsigned)len,
-				 (unsigned)CHAT_COMPOSER_CAP);
-		bool flash = c->cap_flash_armed
-			&& time_diff_ms(c->cap_flash_at, now) < CHAT_CAP_FLASH_MS;
-		bool yellow = !retry && ((int)len >= CHAT_COMPOSER_CAP || flash);
-		const char* counter_text = retry ? "Retry" : count;
-		gutil_text_rgb(l.g.counter.x + l.g.counter.w
-						   - gutil_font_width(counter_text, CHAT_FONT_LABEL),
-					   l.g.counter.y, counter_text, CHAT_FONT_LABEL, true,
-					   yellow ? 0xFF : 0xE0, yellow ? 0xFF : 0xE0, 0xE0);
+		snprintf(line, sizeof(line), "%s%s", tail, cursor);
+		gutil_text_rgb(l.input.x + 12, l.input.y + (l.input.h - CHAT_FONT_LABEL) / 2,
+					   line, CHAT_FONT_LABEL, false, 0xFF, 0xFF, 0xFF);
 		int press_row = -1, press_col = -1;
 		if(c->press_armed && time_diff_ms(c->press_at, now) < CHAT_PRESS_MS)
 			press_row = c->press_row, press_col = c->press_col;
@@ -795,13 +760,19 @@ static void screen_chat_render2D(struct screen* screen, int width, int height) {
 		 * offset from the layout that was just measured. */
 		struct osk_chat_view view = c->kb;
 		view.ox = l.ox;
-		chat_keyboard_render(&c->osk, &view, press_row, press_col);
+		chat_keyboard_render(&c->osk, &view, l.kb_dy, press_row, press_col);
 	}
-	gutil_hint_row_draw(&l.hints);
-	for(int k = 0; k < l.hints.count; k++) {
-		const struct gutil_hint_cell* cell = &l.hints.cells[k];
-		if(c->menu_target == l.hint_targets[cell->item])
-			gutil_menu_focus_border(&cell->rect);
+	if(l.hints.count)
+		gutil_hint_row_draw(&l.hints);
+	/* UI card 16: player 0's hearts and hotbar at their gameplay places, once
+	 * per composer frame. Display only: no highlight lands on it and the
+	 * held-slot frame is hidden while the composer is open. */
+	/* A controller-lost card over the composer dims the screen and draws the
+	 * HUD itself after the dim (screen.c): never two HUD draws in one frame. */
+	if(!l.compact
+	   && screen_controller_recovery_state()->phase == CONTROLLER_RECOVERY_NONE) {
+		struct hud_menu_hotbar bar = {.focus = -1, .hide_item = -1};
+		hud_menu_draw_hotbar(&gstate.players[0], width, height, &bar);
 	}
 	screen_notice_compose(l.composition.notice.x, l.composition.notice.y,
 						  l.composition.notice.w, l.composition.notice.h,
@@ -817,17 +788,18 @@ static void screen_chat_render2D(struct screen* screen, int width, int height) {
 }
 
 #ifdef CAVEWII_CLIENT_INTERFACE_TEST
-/* Row cells and the keyboard keys they activate, without a graphics context. */
+/* The hint row's cells, without a graphics context. Since UI card 16 no cell
+ * is a pointer target: every target is -1 and every key rectangle is empty. */
 void screen_chat_test_row(const struct input_player_frame* owner, int width,
 		int height, struct gutil_hint_row* row, int targets[5],
 		struct gutil_button_bounds keys[5]) {
 	struct chat_layout l;
 	chat_layout(&l, owner, width, height);
 	*row = l.hints;
-	for(int k = 0; k < row->count; k++) {
-		targets[k] = l.hint_targets[row->cells[k].item];
+	/* UI card 16: the cells name actions but are no pointer targets. */
+	for(int k = 0; k < row->count && k < 5; k++) {
+		targets[k] = -1;
 		keys[k] = (struct gutil_button_bounds){0};
-		(void)chat_row_key(&l, targets[k], &keys[k]);
 	}
 }
 
@@ -848,8 +820,9 @@ void screen_chat_test_layout(int width, int height, struct menu_composition* out
 		*history_lines = l.history_lines;
 }
 
-/* The bottom row's Send/Cancel targets and the unchanged full panel table.
- * The retired in-header Type hint reports an empty rectangle. */
+/* The Send / Cancel KEYS (the keyboard's inline cells, UI card 16) and the
+ * model's panel table. The retired in-header Type hint reports an empty
+ * rectangle. */
 void screen_chat_test_hints(int width, int height, struct chat_geometry* g,
 							struct gutil_button_bounds* send,
 							struct gutil_button_bounds* cancel,

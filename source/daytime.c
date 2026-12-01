@@ -92,14 +92,20 @@ float daytime_brightness(float time) {
 }
 
 float daytime_celestial_angle(float time) {
-	// `time` is the client's integer-tick day fraction ((ticks % 24000) / 24000.0F) -- Java's
-	// ((float)var4 + 0.0F) / 24000.0F -- so this is calculateCelestialAngle at partial 0.
+	// `time` is a day fraction: ((float)(ticks % 24000) + partial) / 24000.0F.
+	// Integer-tick callers use partial 0; the easing is identical for both.
 	return beta_angle_from_var5(time - 0.25F);
 }
 
+float daytime_render_ticks(uint64_t world_time, float partial) {
+	/* Beta WorldProvider.calculateCelestialAngle (RetroMCP:43-45): narrow
+	 * only AFTER long % 24000, then add the float partial tick. */
+	return (float)(world_time % DAY_LENGTH_TICKS) + partial;
+}
+
 float daytime_get_time(void) {
-	return gstate.world_time
-		+ time_diff_s(gstate.world_time_start, time_get()) * 1000.0f / DAY_TICK_MS;
+	return daytime_render_ticks(gstate.world_time,
+		time_diff_s(gstate.world_time_start, time_get()) * 1000.0F / DAY_TICK_MS);
 }
 
 void daytime_sky_colors_dimension(float time, int dimension, vec3 top_plane,

@@ -1,3 +1,7 @@
+#ifndef CW_TEST_PROFILES
+#include "../game/test_profiles.h"
+#endif
+#line 1
 /* Copyright (c) 2026 CaveWii_v2 contributors. GPL-3.0-or-later. */
 #ifndef PLATFORM_SERVICE_OBSERVER_H
 #define PLATFORM_SERVICE_OBSERVER_H
@@ -18,14 +22,37 @@ extern uint32_t service_observer_on;
 #define SO_BINS 8u
 #define SO_CONTEXT_WORDS 20u
 #define SO_LANES 4u
+#if CW_TEST_PROFILES
+#line 21
+#define SO_PHASES 24u
+#define SO_METRICS 40u
+#else
+#line 21
 #define SO_PHASES 23u
 #define SO_METRICS 39u
+#endif
+#if CW_TEST_PROFILES
+#line 20
+#else
+#line 22
+#endif
 #define SO_FINAL_TIMEOUT_US 1000000u
 enum so_state { SO_STARTUP, SO_LOADING, SO_GAMEPLAY, SO_MENU, SO_SHUTDOWN, SO_STATES };
 enum so_metric { SO_FRAME_GAP, SO_POLL_GAP, SO_POLL_US, SO_CONSUME_AGE,
 	SO_REUSE_AGE, SO_AUDIO_GAP, SO_AUDIO_RESERVE, SO_PRESENT_AGE,
 	SO_TICK_US, SO_RT_US, SO_WT_US, SO_BOOST_US, SO_PHASE_BASE,
+#if CW_TEST_PROFILES
+#line 28
+	SO_WAIT_BASE = 35, SO_CAP_US = 38, SO_TRAVEL_US = 39 };
+#else
+#line 28
 	SO_WAIT_BASE = 35, SO_CAP_US = 38 };
+#endif
+#if CW_TEST_PROFILES
+#line 26
+#else
+#line 28
+#endif
 enum so_audio_event { SO_AUDIO_SERVICE, SO_AUDIO_PRIME, SO_AUDIO_UNDERRUN,
 	SO_AUDIO_STOP, SO_AUDIO_REPRIME, SO_AUDIO_DECODE_UNDERRUN,
 	SO_AUDIO_RESET, SO_AUDIO_RATE_CHANGE, SO_AUDIO_TRACK_STOP, SO_AUDIO_SHUTDOWN,

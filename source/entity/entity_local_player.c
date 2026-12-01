@@ -18,6 +18,8 @@
 */
 
 #include <math.h> /* nextafterf: local_eye_on_feet */
+#include "../config.h" /* config_read_int: fly-speed tunables, fly-soak diag */
+#include "../platform/hw_telemetry.h" /* hw_telemetry_emit_dump: fly-soak lines for the runner */
 
 #include "../block/block_slipperiness.h"
 #include "../block/blocks.h" /* block_is_normal_cube */
@@ -37,6 +39,8 @@
 #include "entity_minecart.h"
 #include "combat.h" // PIG_MOUNTED_Y_OFFSET, MONSTER_PIG (saddle-slice review fix)
 #include "../network/vehicle_smoke_probe.h" /* host_vehicle_smoke_8m follow witness */
+#include "../game/achievements/game_event.h" /* PR-ACH-MONSTER: On A Rail */
+#include "../game/stats/stats_beta.h" /* R24: Beta float cm chain */
 
 #define EYE_HEIGHT 1.62F
 
@@ -44,9 +48,81 @@
  * section 1, ruling 912c987. Horizontal walk acceleration/friction stays
  * unchanged; these are playability values, not Beta constants. */
 #define FLY_TOGGLE_WINDOW_MS 250
-#define FLY_SPEED_BASE 0.05F
-#define FLY_ASCEND_SPEED FLY_SPEED_BASE
-#define FLY_DESCEND_SPEED FLY_SPEED_BASE
+/* Creative fly speed (fix012 item 2, maintainer ruling 2026-11-06: aim for
+ * MC 1.0's ~10.9 b/s but MEASURE on the Wii and ship the fastest that passes).
+ * Both are named tunables, INTEGER TENTHS of a block per second (the rig's
+ * -Set accepts integers only: stage_wii_dol.ps1 regex `key=-?[0-9]+`, and
+ * hw_run --cw-set / main.c apply them as JSON numbers), overridable per card
+ * so the Wii runner can try 76 / 90 / 109 without a rebuild:
+ *   creative.fly_speed_h_tenths  (default FLY_SPEED_H_TENTHS_DEFAULT = 7.6 b/s)
+ *   creative.fly_speed_v_tenths  (default FLY_SPEED_V_TENTHS_DEFAULT = 3.0 b/s)
+ * Valid range 10..200 (1.0..20.0 b/s); anything else -- absent, a string,
+ * 0, negative, 300 -- falls back to the default and says so on stderr. 20
+ * b/s is twice MC 1.0 creative and already outruns the Wii's near ring
+ * (5 chunks = 80 blocks in 4 s), so a larger value could only measure
+ * streaming starvation, never a playable speed. The effective speeds are
+ * logged once per flight bind so a run's log names what it flew at.
+ * Horizontal flight reuses Beta's airborne moveFlying/friction chain
+ * (accel a, moveForward*0.98, motion*0.91 after the move), whose steady
+ * displacement per tick is 0.98*a*(1 + 0.91/0.09) = 10.889*a, so
+ * a = (bps/20)/10.889: 7.6 b/s -> 0.0349, 10.9 b/s -> 0.0500 (MC 1.0's
+ * flySpeed 0.05). Vertical is a plain per-tick speed (bps/20). Not Beta:
+ * creative flight is a sanctioned net-new addition; local sessions only --
+ * local_flight_sync returns NULL in a remote session, so online never
+ * reads these. Water/lava flight keeps Beta's 0.02. */
+#define FLY_SPEED_H_TENTHS_DEFAULT 76
+#define FLY_SPEED_V_TENTHS_DEFAULT 30
+#define FLY_SPEED_TENTHS_MIN 10
+#define FLY_SPEED_TENTHS_MAX 200
+#define FLY_SPEED_H_KEY "creative.fly_speed_h_tenths"
+#define FLY_SPEED_V_KEY "creative.fly_speed_v_tenths"
+#define FLY_SPEED_H_BPS_DEFAULT (FLY_SPEED_H_TENTHS_DEFAULT / 10.0F)
+#define FLY_SPEED_V_BPS_DEFAULT (FLY_SPEED_V_TENTHS_DEFAULT / 10.0F)
+#define FLY_STEADY_TICKS_PER_ACCEL (0.98F * (1.0F + 0.91F / 0.09F))
+/* Diag: debug.fly_soak_minutes = N (>0) arms flight on the host, climbs to
+ * FLY_SOAK_ALTITUDE and then holds FORWARD level for N minutes so the Wii
+ * runner can fly straight and measure chunk fill / frame time at a given
+ * fly speed. Altitude 112: Beta terrain is generated from 17 noise cells of
+ * 8 blocks (world height 128) around sea level 64 [740c583
+ * ChunkProviderGenerate.generateTerrain: sea level 64, 17 cells, height 128];
+ * hills reach the 90s and the rare extreme hill ~105, so 112 clears the
+ * terrain and tree tops at the cost of one more chunk section. A stall
+ * detector logs a NAMED failure if the horizontal step stays near zero
+ * for FLY_SOAK_STALL_TICKS (5 s), so a run that hit something cannot pass
+ * as a flight. Local creative only; read once per flight bind; 0
+ * (default) is inert. */
+#define FLY_SOAK_KEY "debug.fly_soak_minutes"
+#define FLY_SOAK_ALTITUDE 112.0F
+#define FLY_SOAK_STALL_TICKS 100
+#define FLY_SOAK_STALL_STEP 0.05F
+
+static float fly_accel_from_bps(float bps) {
+	return (bps / 20.0F) / FLY_STEADY_TICKS_PER_ACCEL;
+}
+
+/* Integer tenths from config; out-of-range or non-number -> default. */
+static int fly_read_tenths(const char* key, int fallback) {
+	int v = config_read_int(&gstate.config_user, key, fallback);
+	if(v < FLY_SPEED_TENTHS_MIN || v > FLY_SPEED_TENTHS_MAX) {
+		fprintf(stderr, "[fly] %s=%d out of range %d..%d, using %d\n", key, v,
+				FLY_SPEED_TENTHS_MIN, FLY_SPEED_TENTHS_MAX, fallback);
+		return fallback;
+	}
+	return v;
+}
+
+/* Stall detector for the diag hold: true once per stall when the
+ * horizontal step has been below FLY_SOAK_STALL_STEP for
+ * FLY_SOAK_STALL_TICKS consecutive ticks. */
+static bool fly_soak_observe_step(uint32_t* stalled_ticks, float step) {
+	if(step >= FLY_SOAK_STALL_STEP) {
+		*stalled_ticks = 0;
+		return false;
+	}
+	if(*stalled_ticks == FLY_SOAK_STALL_TICKS)
+		return false; /* already reported */
+	return ++*stalled_ticks == FLY_SOAK_STALL_TICKS;
+}
 
 /* Main-thread state for the two local owners. A constructor reset also
  * handles allocator reuse; body/session/input/world changes fence old taps.
@@ -60,7 +136,159 @@ static struct creative_flight {
 	ptime_t last_jump;
 	bool tap_pending, flying;
 	bool sneak_was_latched, sneak_latched_in_flight;
+	/* Tunables, read from config at each flight bind (see the FLY_SPEED_*
+	 * block): airborne horizontal accel per tick and vertical blocks/tick. */
+	float h_accel, v_speed;
+	/* debug.fly_soak_minutes hold: ticks of forced FORWARD left (0 = off);
+	 * ascend is held while below FLY_SOAK_ALTITUDE. soak_stalled_ticks is
+	 * the stall detector's run of near-zero horizontal steps. */
+	bool soak_active;
+	ptime_t soak_start;      /* WALL clock: the hold runs N minutes of real time */
+	uint32_t soak_minutes;
+	uint32_t soak_reports;   /* 10 s reports emitted so far */
+	uint32_t soak_stalls;    /* stall episodes (walk ran, body did not move) */
+	uint32_t soak_stalled_ticks;
+	/* Previous hold tick's position for the stall detector (pos_old is
+	 * already this tick's sample where the hold runs). */
+	float soak_last_x, soak_last_z;
+	bool soak_last_valid;
+	/* chunk_wait: wall time spent in entity_tick's unloaded-column gate while
+	 * the hold is active (the walk never runs there, so this is the only
+	 * place a chunk-frontier wait is visible). */
+	bool wait_active, wait_fail_reported;
+	ptime_t wait_start;
+	uint32_t wait_count;
+	int32_t wait_total_ms, wait_longest_ms;
+	/* Fixed heading for the whole hold (radians, camera rx) and the arm
+	 * position, for the straight-line displacement check. The hold OWNS yaw,
+	 * pitch and every movement input: on the Wii (b2_fly76) the far_walk_6m
+	 * autopilot kept publishing its drifting yaw into orient[0] each tick
+	 * before the walk, and the body flew circles near spawn. */
+	float soak_yaw, soak_start_x, soak_start_y, soak_start_z;
+	float soak_h_bps, soak_v_bps;
+	uint32_t soak_displacement_fails;
+	/* SIMULATED hold ticks (the walk ran under the hold) and how many of
+	 * them were still climbing: the displacement expectation is built from
+	 * these, so chunk waits (gated ticks) and TPS below 20 never count as
+	 * flying time; chunk_wait stays its own measured value. */
+	uint32_t soak_hold_ticks, soak_climb_ticks;
 } s_flight[2];
+static bool s_fly_soak_consumed; /* the diag hold arms once per process */
+/* Wall clock for the hold; tests swap it for a fake clock. */
+static ptime_t (*s_fly_clock)(void) = time_get;
+#define FLY_SOAK_REPORT_MS 10000
+#define FLY_SOAK_WAIT_FAIL_MS 5000
+
+/* One soak line on the boot trace (stderr) and as a telemetry dump line the
+ * runner reads (cause "fly_soak"; a no-op when telemetry is off). */
+static void fly_soak_say(const char* line) {
+	fprintf(stderr, "%s\n", line);
+	hw_telemetry_emit_dump("fly_soak", line, false);
+}
+
+/* Straight-line check: the body must be at least 80% of (per-tick speed x
+ * the SIMULATED level hold ticks) away from where it was armed. Ticks spent
+ * climbing and the 0.91 speed ramp (~20 ticks) are excluded; ticks that never
+ * ran (chunk waits at the column gate, TPS below 20) are simply not counted,
+ * so a legitimate wait cannot false-FAIL and chunk_wait stays its own
+ * measurement. A circle, a yaw fight or a silent stop still fail it. */
+#define FLY_SOAK_DISPLACEMENT_FRACTION 0.8F
+#define FLY_SOAK_DISPLACEMENT_FROM_S 20
+#define FLY_SOAK_RAMP_TICKS 20
+static float fly_soak_expected_blocks(const struct creative_flight* f) {
+	uint32_t level = f->soak_hold_ticks > f->soak_climb_ticks
+		? f->soak_hold_ticks - f->soak_climb_ticks : 0;
+	float moving_ticks = (float)level - (float)FLY_SOAK_RAMP_TICKS;
+	return moving_ticks > 0.0F
+		? FLY_SOAK_DISPLACEMENT_FRACTION * (f->soak_h_bps / 20.0F) * moving_ticks
+		: 0.0F;
+}
+
+static void fly_soak_report(struct creative_flight* f, const struct entity* e,
+							const char* tag, ptime_t now) {
+	int elapsed_s = time_diff_ms(f->soak_start, now) / 1000;
+	float dx = e->pos[0] - f->soak_start_x, dz = e->pos[2] - f->soak_start_z;
+	float dist = sqrtf(dx * dx + dz * dz);
+	char line[300];
+	float want = fly_soak_expected_blocks(f);
+	snprintf(line, sizeof line,
+			 "[fly_soak] %s t=%ds dist=%.1f expected>=%.1f hold_ticks=%u climb_ticks=%u "
+			 "heading=%.2f chunk_wait total=%dms longest=%dms count=%u stalls=%u "
+			 "pos=(%.1f,%.1f,%.1f)",
+			 tag, elapsed_s, (double)dist, (double)want, (unsigned)f->soak_hold_ticks,
+			 (unsigned)f->soak_climb_ticks, (double)f->soak_yaw, f->wait_total_ms,
+			 f->wait_longest_ms, (unsigned)f->wait_count, (unsigned)f->soak_stalls,
+			 (double)e->pos[0], (double)e->pos[1], (double)e->pos[2]);
+	fly_soak_say(line);
+	if(elapsed_s >= FLY_SOAK_DISPLACEMENT_FROM_S && dist < want) {
+		f->soak_displacement_fails++;
+		snprintf(line, sizeof line,
+				 "[fly_soak] FAIL displacement: %.1f blocks from the arm point after %ds, "
+				 "expected >= %.1f (%.0f%% of %.1f b/s x %u simulated level ticks, "
+				 "waits and slow ticks not counted)",
+				 (double)dist, elapsed_s, (double)want,
+				 (double)(FLY_SOAK_DISPLACEMENT_FRACTION * 100.0F), (double)f->soak_h_bps,
+				 (unsigned)(f->soak_hold_ticks - f->soak_climb_ticks));
+		fly_soak_say(line);
+	}
+}
+
+/* Shared by the gated and the walking tick: close a chunk wait when the
+ * walk runs again, emit the 10 s report, end the hold on wall time. */
+static void fly_soak_clock_tick(struct creative_flight* f, const struct entity* e,
+								bool column_loaded, ptime_t now) {
+	if(column_loaded && f->wait_active) {
+		int32_t ms = time_diff_ms(f->wait_start, now);
+		f->wait_active = false;
+		f->wait_fail_reported = false;
+		f->wait_count++;
+		f->wait_total_ms += ms;
+		if(ms > f->wait_longest_ms)
+			f->wait_longest_ms = ms;
+		char line[160];
+		snprintf(line, sizeof line, "[fly_soak] chunk_wait ended after %dms (wait #%u)",
+				 ms, (unsigned)f->wait_count);
+		fly_soak_say(line);
+	}
+	int32_t elapsed = time_diff_ms(f->soak_start, now);
+	if(elapsed >= (int32_t)((f->soak_reports + 1) * FLY_SOAK_REPORT_MS)) {
+		f->soak_reports++;
+		fly_soak_report(f, e, "progress", now);
+	}
+	if(elapsed >= (int32_t)(f->soak_minutes * 60000u)) {
+		f->soak_active = false;
+		fly_soak_report(f, e, "done", now);
+	}
+}
+
+bool entity_local_player_fly_soak_active(void) {
+	return s_flight[0].soak_active;
+}
+
+/* entity_tick's unloaded-column gate while the hold is active: count the
+ * wait in wall time and name a FAIL once it passes FLY_SOAK_WAIT_FAIL_MS. */
+static void fly_soak_gated_tick(struct entity* e) {
+	struct creative_flight* f = &s_flight[0];
+	if(!f->soak_active || f->body != e)
+		return;
+	ptime_t now = s_fly_clock();
+	if(!f->wait_active) {
+		f->wait_active = true;
+		f->wait_start = now;
+	} else if(!f->wait_fail_reported
+			  && time_diff_ms(f->wait_start, now) > FLY_SOAK_WAIT_FAIL_MS) {
+		f->wait_fail_reported = true;
+		char line[200];
+		snprintf(line, sizeof line,
+				 "[fly_soak] FAIL chunk_wait: column (%d,%d) unloaded for %dms at "
+				 "(%.1f,%.1f,%.1f)",
+				 (int)floorf(e->pos[0]), (int)floorf(e->pos[2]),
+				 time_diff_ms(f->wait_start, now), (double)e->pos[0],
+				 (double)e->pos[1], (double)e->pos[2]);
+		fly_soak_say(line);
+	}
+	fly_soak_clock_tick(f, e, false, now);
+}
 
 static void local_flight_end(unsigned slot, struct creative_flight* f) {
 	/* A direct clear (including body reuse) may precede the next sync. Only
@@ -105,11 +333,114 @@ static struct creative_flight* local_flight_sync(
 	   || f->generation != session->local_generation
 	   || f->input_epoch != input_epoch
 	   || f->dimension != world->dimension) {
+		struct creative_flight keep = *f;
 		local_flight_end(slot, f);
 		*f = (struct creative_flight){.body = e, .bound_world = world,
 			.generation = session->local_generation,
 			.input_epoch = input_epoch, .dimension = world->dimension,
 			.sneak_was_latched = input_sneak_toggle_latched(slot)};
+		/* A running fly-soak hold survives a rebind of the SAME body in the
+		 * SAME overworld world (input-epoch or generation changes, e.g. the
+		 * input owner flipping): its clock, counters, heading and arm point
+		 * carry over, and flight stays armed. A world or dimension change
+		 * ends it like any other flight. */
+		if(keep.soak_active && keep.body == e && keep.bound_world == world
+		   && world->dimension == WORLD_DIM_OVERWORLD) {
+			f->flying = true;
+			f->soak_active = true;
+			f->soak_start = keep.soak_start;
+			f->soak_minutes = keep.soak_minutes;
+			f->soak_reports = keep.soak_reports;
+			f->soak_stalls = keep.soak_stalls;
+			f->soak_stalled_ticks = keep.soak_stalled_ticks;
+			f->soak_last_x = keep.soak_last_x;
+			f->soak_last_z = keep.soak_last_z;
+			f->soak_last_valid = keep.soak_last_valid;
+			f->wait_active = keep.wait_active;
+			f->wait_fail_reported = keep.wait_fail_reported;
+			f->wait_start = keep.wait_start;
+			f->wait_count = keep.wait_count;
+			f->wait_total_ms = keep.wait_total_ms;
+			f->wait_longest_ms = keep.wait_longest_ms;
+			f->soak_yaw = keep.soak_yaw;
+			f->soak_start_x = keep.soak_start_x;
+			f->soak_start_y = keep.soak_start_y;
+			f->soak_start_z = keep.soak_start_z;
+			f->soak_h_bps = keep.soak_h_bps;
+			f->soak_v_bps = keep.soak_v_bps;
+			f->soak_displacement_fails = keep.soak_displacement_fails;
+			f->soak_hold_ticks = keep.soak_hold_ticks;
+			f->soak_climb_ticks = keep.soak_climb_ticks;
+		}
+		int h_tenths = fly_read_tenths(FLY_SPEED_H_KEY, FLY_SPEED_H_TENTHS_DEFAULT);
+		int v_tenths = fly_read_tenths(FLY_SPEED_V_KEY, FLY_SPEED_V_TENTHS_DEFAULT);
+		f->h_accel = fly_accel_from_bps((float)h_tenths / 10.0F);
+		f->v_speed = ((float)v_tenths / 10.0F) / 20.0F;
+		int soak_minutes = config_read_int(&gstate.config_user, FLY_SOAK_KEY, 0);
+		{
+			/* Boot trace always; telemetry (cause fly_soak) ONLY when a
+			 * soak is configured, so an ordinary creative flight never emits
+			 * a dump line (B2 needed the speed named in the run's telemetry). */
+			char line[200];
+			snprintf(line, sizeof line, "[fly] slot %u bound: horizontal %d.%d b/s (%s=%d), "
+					 "vertical %d.%d b/s (%s=%d)", slot, h_tenths / 10, h_tenths % 10,
+					 FLY_SPEED_H_KEY, h_tenths, v_tenths / 10, v_tenths % 10,
+					 FLY_SPEED_V_KEY, v_tenths);
+			if(slot == 0 && soak_minutes > 0)
+				fly_soak_say(line);
+			else
+				fprintf(stderr, "%s\n", line);
+		}
+		/* Host-only diag hold (debug.fly_soak_minutes), armed once per
+		 * process: a card restart is the way to run it again. */
+		if(slot == 0 && !s_fly_soak_consumed) {
+			int minutes = soak_minutes;
+			if(minutes > 0 && minutes <= 600 && world->dimension != WORLD_DIM_OVERWORLD) {
+				/* The Nether has a bedrock ceiling (~y 123) and netherrack at
+				 * 112; the climb would end inside rock and the "flight" would
+				 * measure nothing. Refuse by name, once. */
+				char line[160];
+				snprintf(line, sizeof line, "[fly_soak] REFUSED: dimension %d is not the "
+						 "overworld (no sky to climb into); not armed", world->dimension);
+				fly_soak_say(line);
+				s_fly_soak_consumed = true;
+			} else if(minutes > 0 && minutes <= 600) {
+				f->soak_active = true;
+				f->soak_start = s_fly_clock();
+				f->soak_minutes = (uint32_t)minutes;
+				f->soak_yaw = e->orient[0]; /* the heading at arm, held for the whole hold */
+				f->soak_start_x = e->pos[0];
+				f->soak_start_y = e->pos[1];
+				f->soak_start_z = e->pos[2];
+				f->soak_h_bps = (float)h_tenths / 10.0F;
+				f->soak_v_bps = (float)v_tenths / 10.0F;
+				f->flying = true;
+				s_fly_soak_consumed = true;
+				char line[240];
+				snprintf(line, sizeof line, "[fly_soak] armed: %d min straight at y>=%.0f "
+						 "heading %.2f rad from (%.1f,%.1f,%.1f) (wall clock), stall = "
+						 "step<%.2f b/tick for %u ticks, chunk_wait FAIL at >%dms, "
+						 "displacement FAIL < %.0f%% of speed x time from %ds, report every %ds",
+						 minutes, (double)FLY_SOAK_ALTITUDE, (double)f->soak_yaw,
+						 (double)e->pos[0], (double)e->pos[1], (double)e->pos[2],
+						 (double)FLY_SOAK_STALL_STEP, (unsigned)FLY_SOAK_STALL_TICKS,
+						 (int)FLY_SOAK_WAIT_FAIL_MS,
+						 (double)(FLY_SOAK_DISPLACEMENT_FRACTION * 100.0F),
+						 (int)FLY_SOAK_DISPLACEMENT_FROM_S, (int)(FLY_SOAK_REPORT_MS / 1000));
+				fly_soak_say(line);
+				/* The hold owns heading and movement. A walking autopilot
+				 * (far_walk_6m: mode 0, curving yaw drift) is NOT disarmed:
+				 * gstate.autopilot.active is also the rig's "controllerless
+				 * host is driven" gate (main.c: driven -> capture_input, the
+				 * flight tap frame, forced buttons). Instead autopilot_tick
+				 * yields and camera.c's look hook is gated while the hold runs
+				 * (entity_local_player_fly_soak_active), and the hold re-locks
+				 * yaw/look every tick. */
+				if(gstate.autopilot.active)
+					fly_soak_say("[fly_soak] autopilot walker stays armed as the input "
+								 "driver; its yaw/look publishers yield for the hold");
+			}
+		}
 	}
 	if(f->flying && e->on_ground)
 		local_flight_end(slot, f);
@@ -336,11 +667,19 @@ static bool local_ride_action_input_live(void) {
 	return !owner || owner->connected;
 }
 
+/* C61 GUEST-JUMP-LATCH: the same capture serves the split guest (slot 1),
+ * fed by the guest's own tick frame edge. `fresh` is that owner's JUMP edge
+ * for this input frame. The input epoch is the HOST's position handoff
+ * stamp; the guest has none (vsp_client_actor_epoch: guest = 0), so a guest
+ * latch records 0 and is never dropped by a host handoff. */
+static uint32_t local_ride_action_epoch(unsigned slot) {
+	return slot == 0 ? clin_input_epoch() : 0u;
+}
+
 static void local_ride_action_capture(struct entity* e,
 	struct client_session* session, struct dict_entity_s* entities,
-	bool eligible) {
+	bool eligible, bool fresh, unsigned slot) {
 	struct minecart_ride_client_state* r = &session->ride;
-	bool fresh = input_pressed(IB_JUMP);
 	if(!eligible) {
 		r->action_latched = false;
 		return;
@@ -359,13 +698,13 @@ static void local_ride_action_capture(struct entity* e,
 	r->action_latched = true;
 	r->action_cart_id = cart->id;
 	r->action_ride_epoch = cart->data.minecart.ride_epoch;
-	r->action_input_epoch = clin_input_epoch();
+	r->action_input_epoch = local_ride_action_epoch(slot);
 	r->action_request_seq = r->next_request_seq;
 }
 
 /* Consume the latch at the JUMP site for `cart`: true at most once. */
 static bool local_ride_action_take(struct client_session* session,
-								   const struct entity* cart) {
+								   const struct entity* cart, unsigned slot) {
 	struct minecart_ride_client_state* r = &session->ride;
 	if(!r->action_latched)
 		return false;
@@ -374,14 +713,260 @@ static bool local_ride_action_take(struct client_session* session,
 	 * taken under epoch 0 (the optimistic mount, before its confirmation)
 	 * stays valid when that mount is confirmed. O07 D1-2: never consumed
 	 * while the owner's controller is gone. */
+	/* The guest's live-controller check is its tick frame's `connected`,
+	 * which the JUMP site already requires. */
 	bool ok = r->action_cart_id == cart->id
-		&& r->action_input_epoch == clin_input_epoch()
+		&& r->action_input_epoch == local_ride_action_epoch(slot)
 		&& r->action_request_seq == r->next_request_seq
 		&& (r->action_ride_epoch == 0
 			|| r->action_ride_epoch == cart->data.minecart.ride_epoch)
-		&& local_ride_action_input_live();
+		&& (slot != 0 || local_ride_action_input_live());
 	r->action_latched = false;
 	return ok;
+}
+
+/* PR-ACH-MONSTER (On A Rail): Beta EntityPlayer.updateRidden ->
+ * addMountedMovementStat(posX - prevX, ...) [EntityPlayer.java:147-155,
+ * 868-893]: i = Math.round(sqrt(d*d) * 100F); only when i > 0, a minecart
+ * rider gets distanceByMinecart AND the onARail origin/threshold rule, which
+ * reads the rider's floored position. EntityPlayer.onUpdate clears the origin
+ * on every tick ridingEntity == null [EntityPlayer.java:123-127]; the client
+ * sends that as ONE GE_RIDE_END on the first unmounted tick after any mount
+ * (later unmounted ticks would only clear an already-clear origin). Client-
+ * owned facts (GE_AUTH_CLIENT). STATS-PARITY r2: in local AND remote play --
+ * minecartOneCm/boatOneCm/pigOneCm are client-owned (StatList.java:28-30,
+ * func_27082_h), so an online Beta client counts them itself
+ * (EntityClientPlayerMP.addStat:148-155) and a server's Packet 200 for them is
+ * rejected (:157-164); the consumer keeps onARail (an Achievement, server-
+ * decided online) to the local column. Nothing is sent to any server. Main
+ * thread only, one slot per local session. */
+static bool s_ach_was_mounted[2];
+
+/* R24 (Sol) 2: the STATISTIC position is Beta's rider posY, not the camera
+ * seat (cart + 1.0): Entity.updateRiderPosition sets it to cart.posY +
+ * getMountedYOffset() + rider.getYOffset() [Entity.java:1018-1020] =
+ * posY - 0.30000001192092896D [EntityMinecart.java:72-74]
+ * + (double)(yOffset 1.62F - 0.5F) [EntityPlayer.java:528-530], about
+ * cartY + 0.82. A cart's pos[1] is Beta's posY (entity_minecart.c:375-379).
+ * X/Z are the cart's (the seat has no horizontal offset). */
+#define BETA_CART_MOUNTED_Y_OFFSET (-0.30000001192092896)
+static double local_player_ach_rider_stat_y(const struct entity* cart) {
+	return (double)cart->pos[1] + BETA_CART_MOUNTED_Y_OFFSET
+		+ (double)(1.62F - 0.5F);
+}
+
+static void local_player_ach_cart_ride(struct client_session* session,
+	unsigned slot, const struct entity* e, const struct entity* cart) {
+	s_ach_was_mounted[slot ? 1 : 0] = true;
+	if(!session->achievement_epoch)
+		return;
+	/* R24 (Sol) 1: Beta's chain is float: Math.round(
+	 * MathHelper.sqrt_double(d*d+d1*d1+d2*d2) * 100F) [EntityPlayer.java:
+	 * 872, MathHelper.java:30-32] -- stats_beta_3d_cm is that port. The
+	 * displacement is the seat's, which moves exactly with the cart. */
+	int32_t cm = stats_beta_3d_cm((double)e->pos[0] - (double)e->pos_old[0],
+		(double)e->pos[1] - (double)e->pos_old[1],
+		(double)e->pos[2] - (double)e->pos_old[2]);
+	if(cm <= 0)
+		return;
+	game_event_emit(&(struct game_event){.kind = GE_RIDE,
+		.authority = GE_AUTH_CLIENT, .sub = GE_MOUNT_MINECART,
+		.who = {.slot = slot, .generation = session->achievement_epoch},
+		.u.ride = {.x = (int32_t)floor((double)cart->pos[0]),
+			.y = (int32_t)floor(local_player_ach_rider_stat_y(cart)),
+			.z = (int32_t)floor((double)cart->pos[2]), .cm = cm}});
+}
+
+/* STATS-PARITY r2: boatOneCm / pigOneCm, the other two arms of
+ * addMountedMovementStat [EntityPlayer.java:762-778, called from
+ * updateRidden:140-147 with the rider's own displacement]: the same float
+ * 3-D chain, `if(i > 0)`, no origin rule. The seat branches below have just
+ * moved the rider (pos_old = the previous seat, pos = the new one). The
+ * coordinates are the floored rider position (Beta posX/posY/posZ; pos[1]
+ * is this port's posY); only the minecart arm ever reads them. */
+static void local_player_ach_seat_ride(struct client_session* session,
+	unsigned slot, const struct entity* e, uint8_t mount) {
+	s_ach_was_mounted[slot ? 1 : 0] = true;
+	if(!session->achievement_epoch)
+		return;
+	int32_t cm = stats_beta_3d_cm((double)e->pos[0] - (double)e->pos_old[0],
+		(double)e->pos[1] - (double)e->pos_old[1],
+		(double)e->pos[2] - (double)e->pos_old[2]);
+	if(!stats_beta_walk_counts(cm))
+		return;
+	game_event_emit(&(struct game_event){.kind = GE_RIDE,
+		.authority = GE_AUTH_CLIENT, .sub = mount,
+		.who = {.slot = slot, .generation = session->achievement_epoch},
+		.u.ride = {.x = (int32_t)floor((double)e->pos[0]),
+			.y = (int32_t)floor((double)e->pos[1]),
+			.z = (int32_t)floor((double)e->pos[2]), .cm = cm}});
+}
+
+static void local_player_ach_unmounted(struct client_session* session,
+	unsigned slot) {
+	if(!s_ach_was_mounted[slot ? 1 : 0])
+		return;
+	s_ach_was_mounted[slot ? 1 : 0] = false;
+	if(!session->achievement_epoch)
+		return;
+	game_event_emit(&(struct game_event){.kind = GE_RIDE_END,
+		.authority = GE_AUTH_CLIENT, .sub = GE_MOUNT_MINECART,
+		.who = {.slot = slot, .generation = session->achievement_epoch}});
+}
+
+/* STATS-PARITY (maintainer 2026-11-28 "A"): the player's own movement, jump,
+ * fall and play-time statistics, decided where Beta decides them -- the local
+ * player's client-side update [mcb173-retromcp EntityPlayer.java], in both
+ * local and remote play (all of them are client-owned stats: StatList.java:
+ * 21-31 marks them func_27082_h, and EntityClientPlayerMP.addStat:148-155
+ * counts exactly those on an online client). Main thread only; nothing here
+ * allocates, does I/O or sends anything to a server -- the emit only copies
+ * the event into the achievements ring.
+ *
+ * Per owner slot: Beta's Entity.fallDistance [Entity.java:41] (this port's
+ * entity has no client fall tracker, and entity.h is outside this card), the
+ * previous tick's death-screen level (a respawn is a NEW EntityPlayer in Beta,
+ * Minecraft.respawn, net/minecraft/client/Minecraft.java:1405/1443, so a
+ * fall gathered before death is discarded), and the
+ * mount the seat branch reported this tick (GE_TICK's sub).
+ *
+ * Creative mode is a CaveWii addition (maintainer exception 2026-08-25;
+ * Beta 1.7.3 has no creative mode, so no Beta rule exists for it): these
+ * statistics keep counting there by the same survival rules -- creative
+ * flight is simply airborne movement (flyOneCm past 25 cm per tick). */
+static struct local_player_stats {
+	const struct entity* body;
+	float fall_distance;
+	bool dead;
+	int8_t mount; /* enum game_event_mount_kind this tick, -1 = not riding */
+} s_stats[2] = {{.mount = -1}, {.mount = -1}};
+
+static void local_player_stat_emit(const struct client_session* session,
+	unsigned slot, uint8_t kind, uint8_t sub, int32_t cm) {
+	if(!session->achievement_epoch)
+		return;
+	game_event_emit(&(struct game_event){.kind = kind,
+		.authority = GE_AUTH_CLIENT, .sub = sub,
+		.who = {.slot = (uint8_t)slot, .generation = session->achievement_epoch},
+		.u.move.cm = cm});
+}
+
+static struct local_player_stats* local_player_stats_of(const struct entity* e,
+	const struct client_session* session, unsigned slot) {
+	struct local_player_stats* st = &s_stats[slot ? 1 : 0];
+	bool dead = session->death.active;
+	if(st->body != e || (st->dead && !dead)) {
+		st->body = e;
+		st->fall_distance = 0.0F;
+	}
+	st->dead = dead;
+	return st;
+}
+
+/* Entity.isInsideOfMaterial(Material.water) [Entity.java:547-560]: the cell
+ * at the eye -- `posY + (double)getEyeHeight()` [Entity.java:548], and
+ * EntityPlayer overrides getEyeHeight() to 0.12F [EntityPlayer.java:348-350]
+ * (STATS-PARITY r2; r1 wrongly read Entity's 0.0F), on Beta's posY, which is
+ * this port's pos[1] (feet + yOffset 1.62) -- is water and the eye is below its surface: (y + 1) - (getPercentAir(meta)
+ * - 1/9) in float [BlockFluid.java:18-25], compared in double. An unreadable
+ * cell is getBlockId 0 (not water). */
+static bool local_player_eye_in_water(struct entity* e) {
+	double eye = (double)e->pos[1] + (double)0.12F;
+	w_coord_t x = (w_coord_t)floor((double)e->pos[0]);
+	w_coord_t y = (w_coord_t)floor(eye);
+	w_coord_t z = (w_coord_t)floor((double)e->pos[2]);
+	struct block_data b;
+	if(!entity_get_block(e, x, y, z, &b)
+	   || (b.type != BLOCK_WATER_FLOW && b.type != BLOCK_WATER_STILL))
+		return false;
+	int m = b.metadata & 0x0F;
+	if(m >= 8)
+		m = 0;
+	float percent = (float)(m + 1) / 9.0F - 1.0F / 9.0F;
+	float surface = (float)(y + 1) - percent;
+	return eye < (double)surface;
+}
+
+/* EntityPlayer.moveEntityWithHeading:722-728 -> addMovementStat:730-760 on
+ * the displacement of this tick's move (pos - pos_old: the walk copies
+ * pos_old right before the move, and nothing else moves the body in
+ * between), then Entity.updateFallState:505-514 for the same move -- which
+ * Beta runs INSIDE moveEntity, so before addMovementStat; the two touch
+ * different stats, so only the fall half's own order matters:
+ *   on the ground: fall(fallDistance) if it is > 0, then zero it -- the
+ *     landing move's own dy is NOT added;
+ *   airborne: fallDistance -= dy while dy < 0 (a rising move adds nothing).
+ * EntityPlayer.fall:783-789 counts fallOneCm only at >= 2.0F, as
+ * (int)Math.round((double)f * 100D) (stats_beta_fall_cm).
+ * `in_water` is Beta's isInWater(), the pre-move handleWaterMovement verdict
+ * of this tick [Entity.java:167-198]. The ladder test is isOnLadder() at the
+ * POST-move feet cell [EntityLiving.java:550-555]. */
+static void local_player_stat_move(struct entity* e,
+	const struct client_session* session, unsigned slot,
+	struct local_player_stats* st, bool in_water) {
+	double dx = (double)e->pos[0] - (double)e->pos_old[0];
+	double dy = (double)e->pos[1] - (double)e->pos_old[1];
+	double dz = (double)e->pos[2] - (double)e->pos_old[2];
+
+	if(e->on_ground) {
+		if(st->fall_distance > 0.0F) {
+			int32_t cm = stats_beta_fall_cm(st->fall_distance);
+			if(cm > 0)
+				local_player_stat_emit(session, slot, GE_FELL, 0, cm);
+			st->fall_distance = 0.0F;
+		}
+	} else if(dy < 0.0) {
+		st->fall_distance = (float)((double)st->fall_distance - dy);
+	}
+
+	struct block_data rung;
+	bool on_ladder = entity_get_block(e, (w_coord_t)floorf(e->pos[0]),
+		(w_coord_t)floorf(e->pos[1] - EYE_HEIGHT),
+		(w_coord_t)floorf(e->pos[2]), &rung) && rung.type == BLOCK_LADDER;
+	uint8_t kind;
+	int32_t cm;
+	if(local_player_eye_in_water(e)) {
+		kind = GE_MOVE_DIVE; /* :733-737 */
+		cm = stats_beta_3d_cm(dx, dy, dz);
+		if(!stats_beta_walk_counts(cm))
+			return;
+	} else if(in_water) {
+		kind = GE_MOVE_SWIM; /* :738-742 */
+		cm = stats_beta_horizontal_cm(dx, dz);
+		if(!stats_beta_walk_counts(cm))
+			return;
+	} else if(on_ladder) {
+		kind = GE_MOVE_CLIMB; /* :743-746: dy > 0, no > 0 test on the cm */
+		if(!(dy > 0.0))
+			return;
+		cm = stats_beta_climb_cm(dy);
+		if(cm <= 0)
+			return; /* adding 0 is Beta's no-op; the seam takes cm > 0 */
+	} else if(e->on_ground) {
+		kind = GE_MOVE_WALK; /* :747-751 */
+		cm = stats_beta_horizontal_cm(dx, dz);
+		if(!stats_beta_walk_counts(cm))
+			return;
+	} else {
+		kind = GE_MOVE_FLY; /* :752-756: only past 25 cm */
+		cm = stats_beta_horizontal_cm(dx, dz);
+		if(!stats_beta_fly_counts(cm))
+			return;
+	}
+	local_player_stat_emit(session, slot, GE_MOVED, kind, cm);
+}
+
+/* EntityPlayer.onUpdate:120-123: minutesPlayedStat + 1 at the END of every
+ * update (after the move/ride stats of the same update), then the rail
+ * origin reset while ridingEntity == null -- GE_TICK carries which mount. */
+static void local_player_stat_tick(const struct client_session* session,
+	unsigned slot) {
+	struct local_player_stats* st = &s_stats[slot ? 1 : 0];
+	uint8_t sub = st->mount >= 0
+		? (uint8_t)(GE_TICK_RIDING_BASE + st->mount)
+		: (uint8_t)GE_TICK_NOT_RIDING;
+	st->mount = -1;
+	local_player_stat_emit(session, slot, GE_TICK, sub, 0);
 }
 
 /* The legacy mounted path, shared by both local sessions. True means the
@@ -425,11 +1010,18 @@ static bool local_player_follow_mounted(struct entity* e,
 			   && pig->data.monster.id == MONSTER_PIG
 			   && pig->data.monster.pig_ridden
 			   && pig->data.monster.pig_rider_id == e->id) {
+				/* Beta order: lastTickPos/prevPos = pos BEFORE the seat
+				 * write, so the camera lerps from the previous seat to the
+				 * new one across the tick [740c583 World.updateEntity:
+				 * 1288-1296, Entity.onEntityUpdate:163,
+				 * Entity.updateRiderPosition:929-930]. The old post-seat
+				 * snap made the rider's camera step at 20 Hz. */
+				glm_vec3_copy(e->pos, e->pos_old);
 				e->pos[0] = pig->pos[0];
 				e->pos[1] = pig->pos[1] + PIG_MOUNTED_Y_OFFSET
 					+ PLAYER_EYE_HEIGHT;
 				e->pos[2] = pig->pos[2];
-				glm_vec3_copy(e->pos, e->pos_old);
+				e->data.local_player.mounted = true;
 				glm_vec3_zero(e->vel);
 				/* P2's pose producer carries boat input even on another mount.
 				 * Retire the previous boat's steering; preserve the host path. */
@@ -455,6 +1047,8 @@ static bool local_player_follow_mounted(struct entity* e,
 					vsp_client_follow(session, e, pig,
 									  vsp_seat_error(e->pos, want));
 				}
+				s_stats[slot ? 1 : 0].mount = GE_MOUNT_PIG; /* STATS-PARITY */
+				local_player_ach_seat_ride(session, slot, e, GE_MOUNT_PIG);
 				return true; // skip walking physics when riding (minecart precedent)
 			}
 			dict_entity_next(pig_it);
@@ -567,12 +1161,13 @@ static bool local_player_follow_mounted(struct entity* e,
 			 * desired_occupied=false, predict local detachment, set the
 			 * clearance floor, and skip the follow-copy this tick. */
 			bool jump_escape = false;
-			/* D1: the host consumes its tick-latched ride action (once); the
-			 * guest keeps its own owned frame edge, unchanged. */
+			/* D1 + C61: each owner consumes its own tick-latched ride
+			 * action (once). The guest no longer reads its one-frame edge
+			 * here: a press on a frame that ran no tick was lost, and a
+			 * catch-up frame re-fired it on every tick. */
 			bool jump_action = e->data.local_player.capture_input
 				&& frame && frame->connected
-				&& (slot == 0 ? local_ride_action_take(session, cart)
-							  : frame->pressed[IB_JUMP]);
+				&& local_ride_action_take(session, cart, slot);
 			if(gstate.remote_session) {
 				/* Online: the F3-1 JUMP dismount keeps working, but as
 				 * Beta's own dismount -- ONE Packet7 use-entity on the cart we
@@ -647,11 +1242,17 @@ static bool local_player_follow_mounted(struct entity* e,
 				}
 			}
 
-			// Follow cart position (simple, cheap copy)
+			// Follow cart position (simple, cheap copy). Previous seat is
+			// kept as pos_old (Beta order: lastTickPos/prevPos = pos BEFORE
+			// updateRiderPosition [740c583 World.updateEntity:1288-1296,
+			// Entity.onEntityUpdate:163, Entity.updateRiderPosition:929-930])
+			// so camera_attach's pos_old->pos lerp spans the cart's own
+			// tick step instead of jumping once per 20 Hz tick.
+			glm_vec3_copy(e->pos, e->pos_old);
 			e->pos[0] = cart->pos[0];
 			e->pos[1] = cart->pos[1] + 1.0f;
 			e->pos[2] = cart->pos[2];
-			glm_vec3_copy(e->pos, e->pos_old);
+			e->data.local_player.mounted = true;
 			} /* end !jump_escape */
 
 			/* Send once after this tick's authoring and possible optimistic
@@ -690,12 +1291,14 @@ static bool local_player_follow_mounted(struct entity* e,
 					e->data.local_player.boat_rider_vel_x = 0.0F;
 					e->data.local_player.boat_rider_vel_z = 0.0F;
 				}
+				local_player_ach_cart_ride(session, slot, e, cart);
 				if(vsp_armed()) {
 					float want[3] = {cart->pos[0], cart->pos[1] + 1.0f,
 									 cart->pos[2]};
 					vsp_client_follow(session, e, cart,
 									  vsp_seat_error(e->pos, want));
 				}
+				s_stats[slot ? 1 : 0].mount = GE_MOUNT_MINECART; /* STATS-PARITY */
 				return true; // skip walking physics when riding
 			}
 			/* On JUMP escape: leave the riding branch and continue through
@@ -747,16 +1350,18 @@ static bool local_player_follow_mounted(struct entity* e,
 			// posY -- add EYE_HEIGHT once at this boundary, matching every
 			// other feet->eye conversion already in this file, rather than
 			// changing what pos[1] means anywhere else.
+			// Previous seat stays in pos_old (Beta: lastTickPos/prevPos = pos
+			// BEFORE updateRiderPosition [740c583 World.updateEntity:
+			// 1288-1296, Entity.onEntityUpdate:163]), so the camera lerps
+			// across the boat's tick step like the minecart follow above.
+			glm_vec3_copy(e->pos, e->pos_old);
 			e->pos[0] = (float)((double)boat->pos[0]
 				+ cos((double)boat->orient[0]) * BOAT_RIDER_MOUNT_HORIZONTAL_OFFSET);
 			e->pos[1] = boat->pos[1] + BOAT_MOUNTED_Y_OFFSET + e->y_offset
 				+ EYE_HEIGHT;
 			e->pos[2] = (float)((double)boat->pos[2]
 				+ sin((double)boat->orient[0]) * BOAT_RIDER_MOUNT_HORIZONTAL_OFFSET);
-			// Snap pos_old to the new pos every tick, matching the minecart
-			// follow's own precedent above (a mounted avatar does not
-			// interpolate render/camera between ticks).
-			glm_vec3_copy(e->pos, e->pos_old);
+			e->data.local_player.mounted = true;
 
 			// RIDER STEERING INPUT (closes docs/deviations.md "Boat rider
 			// steering"): Beta's riddenByEntity.motionX/Z is re-derived
@@ -813,6 +1418,8 @@ static bool local_player_follow_mounted(struct entity* e,
 						* BOAT_RIDER_MOUNT_HORIZONTAL_OFFSET)};
 				vsp_client_follow(session, e, boat, vsp_seat_error(e->pos, want));
 			}
+			s_stats[slot ? 1 : 0].mount = GE_MOUNT_BOAT; /* STATS-PARITY */
+			local_player_ach_seat_ride(session, slot, e, GE_MOUNT_BOAT);
 			return true; // skip walking physics when riding, matching the cart above
 		}
 		dict_entity_next(boat_it);
@@ -854,9 +1461,38 @@ static void local_ride_action_frame_capture(void) {
 	bool entered = clin_world_view_enter(0, &v);
 	local_ride_action_capture(s->local_player, s,
 		entered ? v.entities : NULL,
-		entered && entity_local_player_ride_action_eligible());
+		entered && entity_local_player_ride_action_eligible(),
+		input_pressed(IB_JUMP), 0);
 	if(entered)
 		clin_world_view_leave(&v);
+}
+
+/* C61 GUEST-JUMP-LATCH (see entity_local_player.h). The guest's entity set is
+ * the one its owned walk scans (local_player_follow_mounted). */
+void entity_local_player_guest_ride_action_frame(
+	const struct input_player_frame* frame, bool gameplay_active) {
+	struct client_session* s = &gstate.players[1];
+	struct entity* e = s->local_player;
+	if(!e) {
+		s->ride.action_latched = false;
+		return;
+	}
+	struct dict_entity_s* entities = world_view_entities();
+	if(clin_world_payloads_enabled()) {
+		struct clin_world_payload payload;
+		entities = clin_world_payload_of_view(1, &payload)
+			? payload.entities : NULL;
+	}
+	/* R58: !gstate.paused as in the host's eligibility. The split input
+	 * update skips paused frames, so capture_input alone stays true under the
+	 * global pause / quit-save dialog; this hook runs on every frame, so the
+	 * first paused frame also CLEARS a latch taken before the dialog. */
+	bool eligible = gameplay_active && !gstate.paused && entities
+		&& frame && frame->connected
+		&& e->data.local_player.capture_input
+		&& !clin_transfer_actor_held(1);
+	local_ride_action_capture(e, s, entities, eligible,
+		frame && frame->pressed[IB_JUMP], 1);
 }
 
 void entity_local_player_ride_action_frame(void) {
@@ -880,6 +1516,10 @@ void entity_local_player_ride_action_frame_end(void) {
 static bool entity_tick(struct entity* e) {
 	assert(e);
 	(void)local_flight_sync(e, &gstate.players[0]);
+	/* Seat level for this tick: only a riding branch below sets it. Cleared
+	 * here, ahead of every early return, so a held-still body (column gate,
+	 * sleeping) and the walking path both read "not seated". */
+	e->data.local_player.mounted = false;
 
 	/* BETA blockExists GATE -- literally the first thing onUpdate does
 	 * [740c583 EntityClientPlayerMP.onUpdate]:
@@ -909,6 +1549,9 @@ static bool entity_tick(struct entity* e) {
 		glm_vec3_copy(e->pos, e->pos_old);
 		glm_vec2_copy(e->orient, e->orient_old);
 		glm_vec3_zero(e->vel);
+		/* The fly-soak hold is frozen here too: count this as chunk_wait
+		 * (wall clock) so a frontier wait is measured, not hidden. */
+		fly_soak_gated_tick(e);
 		return false;
 	}
 
@@ -925,6 +1568,9 @@ static bool entity_tick(struct entity* e) {
 		glm_vec3_copy(e->pos, e->pos_old);
 		glm_vec2_copy(e->orient, e->orient_old);
 		glm_vec3_zero(e->vel);
+		/* STATS-PARITY: EntityPlayer.onUpdate:120 counts play time on a
+		 * sleeping update too (only the blockExists hold above skips it). */
+		local_player_stat_tick(&gstate.players[0], 0);
 		return false;
 	}
 
@@ -1017,11 +1663,22 @@ static float local_eye_on_feet(float feet, float box_lo) {
 	return eye;
 }
 
-bool entity_local_player_walk_owned(struct entity* e,
+static bool local_player_walk_owned_tick(struct entity* e,
 	struct client_session* session, const struct input_player_frame* frame) {
 	assert(e && session);
 	struct creative_flight* flight = local_flight_sync(e, session);
-	const bool flying = flight && flight->flying;
+	bool flying = flight && flight->flying;
+	/* debug.fly_soak_minutes hold: keep flight armed for the whole hold (the
+	 * on-ground end in local_flight_sync would otherwise drop it on the lift
+	 * ticks); the forced inputs are applied where the frame is read below. */
+	if(flight && flight->soak_active) {
+		flight->flying = true;
+		flying = true;
+	}
+	/* Seat level for this tick (see entity_tick): P2 enters here from main's
+	 * guest dispatch and never runs entity_tick's clear, so clear it on this
+	 * entry too, ahead of every early return; the riding branches re-set it. */
+	e->data.local_player.mounted = false;
 	/* EntityClientPlayerMP.onUpdate:31-35 sends after every eligible update,
 	 * including sleep (func_4056_N:80-81, stationary Packet10). Main's guest
 	 * dispatch / the host entity tick already checked the terrain boundary. */
@@ -1050,10 +1707,13 @@ bool entity_local_player_walk_owned(struct entity* e,
 	}
 
 	if(local_player_follow_mounted(e, session, frame)) {
+		/* Any seat (cart, pig, boat) keeps Beta's ridingEntity non-null. */
+		s_ach_was_mounted[session == &gstate.players[1] ? 1 : 0] = true;
 		if(flight)
 			local_flight_end(session == &gstate.players[1] ? 1 : 0, flight);
 		return false;
 	}
+	local_player_ach_unmounted(session, session == &gstate.players[1] ? 1 : 0);
 
 	// Audit 2026-09-01 #1 (REGRESSION-TODAY, CONFIRMED): reaching this point
 	// means the boat search above did NOT find an occupied boat for this
@@ -1096,6 +1756,12 @@ bool entity_local_player_walk_owned(struct entity* e,
 		e, (double)e->pos[0], (double)e->pos[1] - (double)EYE_HEIGHT,
 		(double)e->pos[2], 0.6F, 1.8F);
 	bool in_lava  = entity_intersection(e, &bbox, test_in_lava);
+	/* STATS-PARITY: Entity.onEntityUpdate:167-194 -- handleWaterMovement
+	 * true zeroes fallDistance, before the jump and the move. */
+	const unsigned stat_slot = session == &gstate.players[1] ? 1 : 0;
+	struct local_player_stats* stats = local_player_stats_of(e, session, stat_slot);
+	if(in_water)
+		stats->fall_distance = 0.0F;
 
 	/* Beta ground friction, computed BEFORE the move from the pre-move
 	 * onGround and the block under the pre-move feet [retromcp b1.7.3
@@ -1131,6 +1797,11 @@ bool entity_local_player_walk_owned(struct entity* e,
 			   / (ground_friction * ground_friction * ground_friction));
 	else
 		move_accel = 0.02F;
+	/* Creative flight: the tunable airborne accel (see FLY_SPEED_H_KEY).
+	 * Water/lava flight keeps Beta's 0.02. Local sessions only: `flying` is
+	 * false whenever local_flight_sync returned NULL (remote session). */
+	if(flying && !in_water && !in_lava)
+		move_accel = flight->h_accel;
 
 	float forward = 0.0F;
 	float strafe  = 0.0F;
@@ -1145,9 +1816,52 @@ bool entity_local_player_walk_owned(struct entity* e,
 		jumping  = (frame && frame->connected && frame->down[IB_JUMP]);
 		sneaking = (frame && frame->connected && frame->down[IB_SNEAK]);
 	}
+	if(flight && flight->soak_active) {
+		/* Diag hold: straight ahead; climb until FLY_SOAK_ALTITUDE, then
+		 * level. The stall detector compares this tick's position with the
+		 * previous hold tick's (pos_old was already resampled above). The
+		 * hold's duration, its 10 s reports and any chunk_wait are WALL
+		 * clock (fly_soak_clock_tick), so a frozen walk cannot stretch it. */
+		ptime_t now = s_fly_clock();
+		if(flight->soak_last_valid) {
+			float ldx = e->pos[0] - flight->soak_last_x;
+			float ldz = e->pos[2] - flight->soak_last_z;
+			if(fly_soak_observe_step(&flight->soak_stalled_ticks,
+									 sqrtf(ldx * ldx + ldz * ldz))) {
+				flight->soak_stalls++;
+				char line[200];
+				snprintf(line, sizeof line,
+						 "[fly_soak] FAIL stalled: horizontal step < %.2f b/tick for %u "
+						 "ticks at (%.1f,%.1f,%.1f), t=%ds",
+						 (double)FLY_SOAK_STALL_STEP, (unsigned)FLY_SOAK_STALL_TICKS,
+						 (double)e->pos[0], (double)e->pos[1], (double)e->pos[2],
+						 time_diff_ms(flight->soak_start, now) / 1000);
+				fly_soak_say(line);
+			}
+		}
+		flight->soak_last_x = e->pos[0];
+		flight->soak_last_z = e->pos[2];
+		flight->soak_last_valid = true;
+		/* Fixed heading, level look: re-locked EVERY tick, after any
+		 * autopilot_tick publish and before the move, on the body and on
+		 * the host camera (camera_attach would otherwise copy a steered
+		 * rx back into orient on the next frame). */
+		e->orient[0] = flight->soak_yaw;
+		e->orient[1] = GLM_PI_2f;
+		session->camera.rx = flight->soak_yaw;
+		session->camera.ry = GLM_PI_2f;
+		forward = 1.0F;
+		strafe = 0.0F;
+		jumping = e->pos[1] < FLY_SOAK_ALTITUDE;
+		sneaking = false;
+		flight->soak_hold_ticks++;
+		if(jumping)
+			flight->soak_climb_ticks++;
+		fly_soak_clock_tick(flight, e, true, now);
+	}
 	if(flying) {
-		e->vel[1] = (jumping ? FLY_ASCEND_SPEED : 0.0F)
-			- (sneaking ? FLY_DESCEND_SPEED : 0.0F);
+		e->vel[1] = (jumping ? flight->v_speed : 0.0F)
+			- (sneaking ? flight->v_speed : 0.0F);
 		sneaking = false; /* Descend replaces crouch while airborne. */
 	}
 
@@ -1219,8 +1933,12 @@ bool entity_local_player_walk_owned(struct entity* e,
 	if(jumping && !flying) {
 		if(in_water || in_lava)
 			e->vel[1] += 0.04F;
-		else if(e->on_ground)
+		else if(e->on_ground) {
 			e->vel[1] = 0.42F;
+			/* STATS-PARITY: EntityPlayer.jump:717-720 -- jumpStat + 1 for
+			 * every jump() call, i.e. this branch only. */
+			local_player_stat_emit(session, stat_slot, GE_JUMPED, 0, 0);
+		}
 	}
 
 	aabb_setsize_centered(&bbox, 0.6F, 1.8F, 0.6F);
@@ -1257,6 +1975,8 @@ bool entity_local_player_walk_owned(struct entity* e,
 			if(e->vel[0] > rail)  e->vel[0] = rail;
 			if(e->vel[2] < -rail) e->vel[2] = -rail;
 			if(e->vel[2] > rail)  e->vel[2] = rail;
+			/* STATS-PARITY: fallDistance = 0 [EntityLiving.java:517]. */
+			stats->fall_distance = 0.0F;
 			if((double)e->vel[1] < -0.15)
 				e->vel[1] = (float)-0.15;
 			if(sneaking && e->vel[1] < 0.0F)
@@ -1420,6 +2140,9 @@ bool entity_local_player_walk_owned(struct entity* e,
 		aabb_translate(&sbox, e->pos[0], e->pos[1], e->pos[2]);
 		entity_soulsand_slowdown(e, &sbox, &e->vel[0], &e->vel[2]);
 	}
+
+	/* STATS-PARITY: updateFallState + addMovementStat for this move. */
+	local_player_stat_move(e, session, stat_slot, stats, in_water);
 
 	// MP client-side footstep (remote_session only -- in SP server_local plays
 	// the identical step from the SRPC_PLAYER_POS delta, server_local.c, and
@@ -1592,6 +2315,64 @@ bool entity_local_player_walk_owned(struct entity* e,
 
 	return false;
 }
+/* STATS-PARITY r3: a vehicle's landing reaches its rider. Beta's boat and
+ * minecart inherit Entity.updateFallState / Entity.fall (neither overrides
+ * them): each of their own moveEntity calls (EntityBoat.java:223,
+ * EntityMinecart.java:439 off the rail) runs updateFallState [Entity.java:
+ * 419, 505-514] on the VEHICLE's fallDistance, and the landing calls
+ * Entity.fall, which forwards to riddenByEntity.fall(f) [:528-530] ->
+ * EntityPlayer.fall: fallOneCm if f >= 2.0F, (int)Math.round((double)f*100D)
+ * [:783-785]. The client-owned stat is decided by the client's own copy of
+ * the vehicle, as on a Beta client: here that is the copy's prediction /
+ * physics tick (boat_advance, minecart_offrail_tick), which calls this after
+ * its move. On a rail Beta moves with dy 0 and onGround false, so nothing
+ * changes there (no call). Online, a boat only interpolates
+ * (EntityBoat.java:149-181, setPosition: no callback) and a minecart only
+ * after its interpolation counter runs out (EntityMinecart.java:174-197),
+ * both exactly where these call sites sit. The vehicle's own fall_distance
+ * is Beta's vehicle fallDistance; server copies never use this path, so the
+ * saved FallDistance is unchanged. */
+void entity_local_player_vehicle_moved(struct entity* v, double dy) {
+	if(!v || v->on_server)
+		return;
+	if(!v->on_ground) {
+		if(dy < 0.0)
+			v->fall_distance = (float)((double)v->fall_distance - dy);
+		return;
+	}
+	if(!(v->fall_distance > 0.0F))
+		return;
+	float f = v->fall_distance;
+	v->fall_distance = 0.0F;
+	uint32_t rider;
+	if(v->type == ENTITY_BOAT && v->data.boat.occupied)
+		rider = v->data.boat.occupant_id;
+	else if(v->type == ENTITY_MINECART && v->data.minecart.occupied)
+		rider = v->data.minecart.occupant_id;
+	else
+		return; /* riddenByEntity == null: nothing to forward */
+	int32_t cm = stats_beta_fall_cm(f);
+	if(cm <= 0)
+		return;
+	for(unsigned slot = 0; slot < 2; slot++) {
+		const struct client_session* session = &gstate.players[slot];
+		if(session->local_player && session->local_player->id == rider) {
+			local_player_stat_emit(session, slot, GE_FELL, 0, cm);
+			return;
+		}
+	}
+}
+
+/* The owner's whole update (Beta EntityPlayer.onUpdate); STATS-PARITY adds
+ * the per-update play-time fact after every path -- sleeping, seated and
+ * walking alike -- as onUpdate:120 does after its move. */
+bool entity_local_player_walk_owned(struct entity* e,
+	struct client_session* session, const struct input_player_frame* frame) {
+	bool remove = local_player_walk_owned_tick(e, session, frame);
+	local_player_stat_tick(session, session == &gstate.players[1] ? 1 : 0);
+	return remove;
+}
+
 bool entity_local_player_block_collide(vec3 pos, struct block_info* blk_info) {
 	assert(pos && blk_info);
 
@@ -1613,6 +2394,9 @@ static size_t getBoundingBox_local_player(
 
 void entity_local_player(uint32_t id, struct entity* e, struct world* w) {
 	assert(e && w);
+	for(unsigned slot = 0; slot < 2; slot++)
+		if(s_stats[slot].body == e) /* STATS-PARITY: a new body falls from 0 */
+			s_stats[slot] = (struct local_player_stats){.mount = -1};
 	for(unsigned slot = 0; slot < 2; slot++)
 		if(s_flight[slot].body == e) {
 			local_flight_end(slot, &s_flight[slot]);
@@ -1652,4 +2436,5 @@ void entity_local_player(uint32_t id, struct entity* e, struct world* w) {
 	// allocator handed back.
 	e->data.local_player.boat_rider_vel_x = 0.0F;
 	e->data.local_player.boat_rider_vel_z = 0.0F;
+	e->data.local_player.mounted = false;
 }

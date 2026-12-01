@@ -63,6 +63,16 @@ bool svin_rpc_send(struct server_rpc* rpc) {
 		assert(0 && "the death screen sends only Beta's two RPCs");
 	return true;
 }
+/* NETHER-RESPAWN r3: screen_death's host-local predicate reads the view
+ * bindings. This client has world-bound payloads OFF (one world), so the
+ * predicate is unchanged here; test_nether_respawn_route__client_deaths
+ * covers the payloads-ON split. */
+bool clin_world_payloads_enabled(void) {
+	return false;
+}
+int clin_world_view_slot(unsigned view) {
+	return view <= 1 ? 0 : -1;
+}
 bool svin_rpc_send_from(struct server_rpc_source source,struct server_rpc* rpc) {
 	if(reject_rpc)return false;
 	owned_source=source;owned_rpc=*rpc;owned_respawn_rpcs++;return true;
@@ -493,11 +503,15 @@ static void test_split_host_protocol_and_exit(void) {
 	assert(respawn_rpcs==1&&host->death.host_local_respawn
 		&&host->death.commit_pending==DEATH_COMMIT_RESPAWN
 		&&host->respawn_request_observation_pending);
-	/* Health is not the split-host completion edge. */
+	/* Health is not the split-host completion edge while the server's
+	 * same-world transaction is live (its LOADING answer always precedes the
+	 * revival; r3b: the route is that answer, not the press-time guess). */
+	host->host_respawn_loading=true;host->host_respawn_epoch=1;
 	local_player.health=20;step(.016F);
 	assert(host->death.active&&!cue_count);
 	host->host_respawn_completed_epoch=1;step(.016F);
 	assert(!host->death.active&&cue_count==1&&cues[0]==MENU_SOUND_SELECT);
+	host->host_respawn_loading=false;host->host_respawn_epoch=0; /* READY retired it */
 
 	/* A typed failure retires only the pending press and never cues/closes. */
 	enter_death();gstate.world.dimension=WORLD_DIM_OVERWORLD;
@@ -725,8 +739,12 @@ void gutil_hint_row_draw(const struct gutil_hint_row* row){
   gutil_text(0,0,row->cells[k].label,GUTIL_HINT_TEXT,true);
  }
 }
+/* GUEST-RESPAWN-STUCK: every 16 px coloured label drawn (the button labels). */
+static char rgb16_labels[8][32];
+static int rgb16_count;
 void gutil_text_rgb(int x,int y,const char* str,int size,bool shadow,uint8_t r,uint8_t g,uint8_t b){
- (void)x;(void)y;(void)size;(void)shadow;if(!strcmp(str,"0")&&r==255&&g==255&&b==85)yellow_score=true;
+ (void)x;(void)y;(void)size;(void)shadow;
+ if(size==16&&rgb16_count<8)snprintf(rgb16_labels[rgb16_count++],32,"%s",str);if(!strcmp(str,"0")&&r==255&&g==255&&b==85)yellow_score=true;
  if(!strcmp(str,"Respawn")&&size==16)saw_respawn_label=true;
 }
 static void test_approved_geometry_and_pointer(void){
@@ -909,6 +927,66 @@ static void test_autopilot_respawns_end_to_end(void) {
 		 "750 ms hold, one respawn, no repeat 1/1");
 }
 
+
+/* ---- GUEST-RESPAWN-STUCK: the Respawn button while the respawn loads ---- */
+static bool drew16(const char* label){
+ for(int i=0;i<rgb16_count;i++)if(!strcmp(rgb16_labels[i],label))return true;
+ return false;
+}
+static void render_owner(struct client_session* o,unsigned player,int w,int h){
+ rgb16_count=0;screen_death_owner_render(o,player,w,h);
+}
+static void test_loading_label(void){
+ struct client_session* host=&gstate.players[0];
+ struct client_session* guest=&gstate.players[1];
+ const struct client_session host_saved=*host,guest_saved=*guest;
+ struct entity guest_body={.health=0};
+ screen_death_owner_reset(host);
+ *guest=(struct client_session){.local_bound=true,.local_ticket=7,
+  .local_generation=19,.local_phase=CLIENT_GUEST_ATTACHED,
+  .local_player=&guest_body,.local_gameplay_ready=true};
+ screen_death_owner_enter(guest);screen_death_owner_enter(host);
+ /* not loading: "Respawn" exactly as before, in both panes */
+ render_owner(guest,1,640,240);
+ assert(drew16("Respawn")&&!drew16("Loading..."));
+ render_owner(host,0,640,240);
+ assert(drew16("Respawn")&&!drew16("Loading..."));
+ /* guest respawn loading: its pane says "Loading...", never "Respawn"; the
+  * host's pane is unaffected */
+ guest->local_respawn_loading=true;
+ render_owner(guest,1,640,240);
+ assert(drew16("Loading...")&&!drew16("Respawn"));
+ render_owner(host,0,640,240);
+ assert(drew16("Respawn")&&!drew16("Loading..."));
+ /* host respawn loading: the host pane (split and full) says "Loading..." */
+ guest->local_respawn_loading=false;host->host_respawn_loading=true;
+ render_owner(host,0,640,240);
+ assert(drew16("Loading...")&&!drew16("Respawn"));
+ render_owner(host,0,640,480);
+ assert(drew16("Loading...")&&!drew16("Respawn"));
+ render_owner(guest,1,640,240);
+ assert(drew16("Respawn")&&!drew16("Loading..."));
+ /* failure / leave-manual states keep their own label while loading */
+ guest->local_respawn_loading=true;
+ guest->respawn_failure=RESPAWN_FAILURE_RETRY;
+ render_owner(guest,1,640,240);
+ assert(drew16("Retry Respawn")&&!drew16("Loading..."));
+ guest->respawn_failure=RESPAWN_FAILURE_TERMINAL;
+ render_owner(guest,1,640,240);
+ assert(drew16("Respawn unavailable")&&!drew16("Loading..."));
+ guest->respawn_failure=RESPAWN_FAILURE_NONE;guest->local_death_leave_manual=true;
+ render_owner(guest,1,640,240);
+ assert(drew16("Respawn unavailable")&&!drew16("Loading..."));
+ host->respawn_failure=RESPAWN_FAILURE_RETRY;
+ render_owner(host,0,640,240);
+ assert(drew16("Retry Respawn")&&!drew16("Loading..."));
+ host->respawn_failure=RESPAWN_FAILURE_TERMINAL;
+ render_owner(host,0,640,480);
+ assert(drew16("Respawn unavailable")&&!drew16("Loading..."));
+ screen_death_owner_reset(host);screen_death_owner_reset(guest);
+ *host=host_saved;*guest=guest_saved;
+ puts("  death: Respawn reads \"Loading...\" while that player's respawn loads; failure labels keep priority 1/1");
+}
 int main(void) {
 	puts("approved death screen: commit timing and composition");
 	test_approved_geometry_and_pointer();
@@ -923,6 +1001,7 @@ int main(void) {
 	test_owned_guest_state();
 	test_autopilot_forced_click_presses();
 	test_autopilot_respawns_end_to_end();
+	test_loading_label();
 	puts("PASS approved death commit timing");
 	return 0;
 }

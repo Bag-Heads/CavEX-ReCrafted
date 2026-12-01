@@ -296,6 +296,21 @@ void achievements_set_allocator(void* (*alloc_fn)(size_t),
 size_t achievements_block_bytes(void);
 uint32_t achievements_debug_coalescer_rebuilds(void);
 
+/* STATS-HITCH (maintainer 2026-11-30, "Full Beta-like fix (Recommended)"):
+ * the periodic autosave checkpoint (sub GE_CHECKPOINT_AUTOSAVE) writes the
+ * profile only for an unsaved achievement unlock / incomplete flag or a
+ * failed last write; any other checkpoint (world change) writes as before.
+ * achievements_tick writes once the oldest unsaved stat change is
+ * ACH_BACKGROUND_SAVE_MS (5 min) old. Session end, Save & Quit, shutdown,
+ * Retry and the stats-save screen still write everything. Test seams: the
+ * wait for later ticks, and a replacement for the uint32 persistence clock
+ * (milliseconds, wrapping modulo 2^32; NULL = the real clock). */
+#define ACH_HAS_BACKGROUND_SAVE_MS 1
+#define ACH_BACKGROUND_SAVE_MS 300000u
+void achievements_debug_set_background_save_ms(uint32_t ms);
+#define ACH_HAS_PERSIST_CLOCK 1
+void achievements_debug_set_persist_clock(uint32_t (*fn)(void));
+
 /* Injected wall clock for the `saved` header of the .cwstats file; a straight
  * passthrough to the B1 persistence layer so a caller never has to know both
  * module names. NULL restores time(NULL). */

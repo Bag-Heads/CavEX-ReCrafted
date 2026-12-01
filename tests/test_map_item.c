@@ -211,6 +211,42 @@ static void test_get_map_data_fallback(void) {
 		   "(100,-200), not player-centered OK\n");
 }
 
+/* SWEEP C3: RetroMCP minecraft/src_original/net/minecraft/src/
+ * MapData.java:23-24 accepts every dimension byte, :61-68 preserves it.
+ * ItemMap.java:22-37 allocates/re-stamps ONLY when map data is missing;
+ * :40-41 skips terrain updates outside the saved dimension. */
+static void test_foreign_dimension_keeps_map(void) {
+	int32_t id;
+	assert(map_idcounts_get_unique_id(s.level_name, "map", &id));
+	assert(id == 5); // follows the real missing-file fallback's id 4
+	struct map_data saved;
+	map_data_set_defaults(&saved, 123, -456, WORLD_DIM_OVERWORLD);
+	saved.dimension = 42;
+	for(int i = 0; i < MAP_DATA_COLORS_SIZE; i++)
+		saved.colors[i] = (uint8_t)(i * 7 + 3);
+	assert(map_data_archive_save(s.level_name, id, &saved));
+	assert(item_map_cache_resident(&s, id) == NULL);
+	struct item_data stack = {.id = ITEM_MAP, .durability = (uint16_t)id, .count = 1};
+	for(int tick = 0; tick < 32; tick++) {
+		item_map.onUpdate(&s, &stack, 0, true);
+		assert(stack.durability == id);
+		struct map_data* md = item_map_cache_resident(&s, id);
+		assert(md);
+		assert(md->dimension == 42 && md->step == 0);
+		assert(md->x_center == 123 && md->z_center == -456);
+		assert(memcmp(md->colors, saved.colors, sizeof saved.colors) == 0);
+	}
+	item_map_cache_flush_all(&s);
+	struct map_data loaded;
+	assert(map_data_archive_load(s.level_name, id, &loaded));
+	assert(loaded.dimension == 42);
+	assert(memcmp(loaded.colors, saved.colors, sizeof saved.colors) == 0);
+	int32_t next;
+	assert(map_idcounts_get_unique_id(s.level_name, "map", &next));
+	assert(next == id + 1); // no replacement id was allocated by onUpdate
+	puts("  PASS C3: foreign-dimension held map retains id/picture; no replacement allocation");
+}
+
 // ============================================================================
 // 4. Colour-scan core [740c583: ItemMap.updateMapData] -- synthetic world
 //    column, hand-computed expected colors[] byte, AND the stripe gate's
@@ -903,6 +939,10 @@ static void test_failed_dirty_eviction(void) {
  * writes the same trace for an independently built historical replay. */
 static uint64_t sp_hash;
 static FILE* sp_trace;
+static int32_t sp_expected_id;
+static int sp_center_x, sp_center_z, sp_scale;
+static const uint8_t* sp_expected_pixels;
+static unsigned sp_marker_count, sp_map_count;
 static void sp_bytes(const void* ptr, size_t n) {
 	const uint8_t* bytes = ptr;
 	for(size_t i = 0; i < n; i++)
@@ -913,16 +953,63 @@ static void sp_bytes(const void* ptr, size_t n) {
 static void sp_observe(const struct client_rpc* call, void* unused) {
 	(void)unused;
 	if(call->type == CRPC_MAP_MARKERS) {
+		if(call->payload.map_markers.map_id != sp_expected_id)
+			fprintf(stderr, "SP marker id got=%d expected=%d center=%d,%d scale=%d markers=%u\n", call->payload.map_markers.map_id, sp_expected_id, sp_center_x, sp_center_z, sp_scale, sp_marker_count);
+		assert(call->payload.map_markers.map_id == sp_expected_id);
+		assert(call->payload.map_markers.length == 4);
+		const uint8_t* marker = call->payload.map_markers.bytes;
+		/* MapData.java:89-109: float cast, division, +.5 then Java truncation. */
+		float mx = (float)(s.player.x - sp_center_x) / (1 << sp_scale);
+		float mz = (float)(s.player.z - sp_center_z) / (1 << sp_scale);
+		int rotation = (int)((double)(s.player.rx * 16.0f / 360.0f) + .5);
+		if(s.player.dimension == WORLD_DIM_NETHER) {
+			const struct map_data* md = item_map_cache_resident(&s, sp_expected_id);
+			uint32_t t = (uint32_t)(md->step / 10);
+			rotation = (int)((t * t * 34187121u + t * 121u) >> 15 & 15u);
+		}
+		assert(marker[0] == 1 && marker[1] == (uint8_t)((rotation & 15) * 16));
+		assert(marker[2] == (uint8_t)(int)((double)(mx * 2.0f) + .5));
+		assert(marker[3] == (uint8_t)(int)((double)(mz * 2.0f) + .5));
+		sp_marker_count++;
 		uint8_t tag = 1;
 		sp_bytes(&tag, 1);
 		sp_bytes(&call->payload.map_markers.map_id, sizeof(int32_t));
 		sp_bytes(&call->payload.map_markers.length, 1);
 		sp_bytes(call->payload.map_markers.bytes, call->payload.map_markers.length);
 	} else if(call->type == CRPC_MAP_DATA) {
+		assert(call->payload.map_data.slot->map_id == sp_expected_id);
+		assert(!memcmp(call->payload.map_data.slot->colors, sp_expected_pixels,
+			MAP_DATA_COLORS_SIZE));
+		sp_map_count++;
 		uint8_t tag = 2;
 		sp_bytes(&tag, 1);
 		sp_bytes(&call->payload.map_data.slot->map_id, sizeof(int32_t));
 		sp_bytes(call->payload.map_data.slot->colors, MAP_DATA_COLORS_SIZE);
+	}
+}
+/* Independent SP fixture oracle. Only chunk(0,0) exists: superflat has grass
+ * at Y3 and HeightMap4. At center(-3,7)/scale0, world x0..15 is px67..82;
+ * z1..15 is pz58..72, each grass byte5. z0 lacks its predecessor. Nether's
+ * priming samples establish height100 before the circle, giving dirt41 or
+ * stone45. RetroMCP ItemMap.java:40-207; never derived from port output. */
+static void sp_expected_colors(uint8_t expected[MAP_DATA_COLORS_SIZE],
+	unsigned dimension, unsigned step) {
+	if(!dimension) {
+		for(int px = 67; px <= 82; px++) {
+			if((unsigned)(px & 15) != (step & 15)) continue;
+			for(int pz = 58; pz <= 72; pz++) expected[px + pz * 128] = 5;
+		}
+	} else {
+		for(int px = 57; px <= 71; px++) {
+			if((unsigned)(px & 15) != (step & 15)) continue;
+			for(int pz = 56; pz <= 71; pz++) {
+				int dx = px - 64, dz = pz - 64, d2 = dx * dx + dz * dz;
+				if(d2 >= 64 || (d2 > 36 && !((px + pz) & 1))) continue;
+				uint32_t v = (uint32_t)(dx * 8) + (uint32_t)(dz * 8) * 231871u;
+				v = v * v * 31287121u + v * 11u;
+				expected[px + pz * 128] = (v >> 20 & 1u) ? 45 : 41;
+			}
+		}
 	}
 }
 static void test_production_sp_bytes(const char* trace_path) {
@@ -936,15 +1023,24 @@ static void test_production_sp_bytes(const char* trace_path) {
 	s.player.finished_loading = true;
 	memset(s.player.inventory.items, 0, INVENTORY_SIZE * sizeof(struct item_data));
 	for(unsigned dimension = 0; dimension < 2; dimension++) {
+		uint8_t expected[MAP_DATA_COLORS_SIZE] = {0};
 		s.worlds[0].dimension = s.player.dimension = dimension ? WORLD_DIM_NETHER : WORLD_DIM_OVERWORLD;
 		static struct map_data fresh;
 		map_data_set_defaults(&fresh, -3, 7, s.player.dimension);
 		fresh.scale = dimension ? 3 : 0;
 		int32_t id = 1200 + dimension;
+		sp_expected_id = id;
+		sp_center_x = -3; sp_center_z = 7; sp_scale = fresh.scale;
+		sp_expected_pixels = expected;
 		assert(item_map_cache_install(&s, id, &fresh, false));
 		s.player.inventory.items[INVENTORY_SLOT_HOTBAR] =
 			(struct item_data){.id = ITEM_MAP, .count = 1, .durability = (uint16_t)id};
 		for(unsigned tick = 0; tick < 32; tick++) {
+			uint8_t previous[MAP_DATA_COLORS_SIZE];
+			memcpy(previous, expected, sizeof(previous));
+			sp_expected_colors(expected, dimension, tick + 1);
+			bool colors_due = tick == 0 || memcmp(previous, expected, sizeof(previous));
+			sp_marker_count = sp_map_count = 0;
 			s.player.x = -2.5 + (tick % 3);
 			s.player.z = 6.5 - (tick % 2);
 			s.player.rx = tick * 13.0f;
@@ -953,6 +1049,17 @@ static void test_production_sp_bytes(const char* trace_path) {
 			assert(!memcmp(&rng, &s.rand_src, sizeof(rng)));
 			clin_drain_discard();
 			struct map_data* md = item_map_cache_resident(&s, id);
+			assert(sp_marker_count == 1 && sp_map_count == (unsigned)colors_due);
+			assert(md->step == (int32_t)(tick + 1));
+			assert(md->x_center == -3 && md->z_center == 7);
+			assert(md->dimension == (int8_t)s.player.dimension && md->scale == (dimension ? 3 : 0));
+			assert(!memcmp(md->colors, expected, sizeof(expected)));
+			for(size_t n = 0; n < INVENTORY_SIZE; n++) {
+				const struct item_data* it = &s.player.inventory.items[n];
+				assert(it->id == (n == INVENTORY_SLOT_HOTBAR ? ITEM_MAP : 0));
+				assert(it->count == (n == INVENTORY_SLOT_HOTBAR ? 1 : 0));
+				assert(it->durability == (n == INVENTORY_SLOT_HOTBAR ? (uint16_t)id : 0));
+			}
 			sp_bytes(&md->x_center, sizeof(md->x_center));
 			sp_bytes(&md->z_center, sizeof(md->z_center));
 			sp_bytes(&md->dimension, sizeof(md->dimension));
@@ -967,8 +1074,16 @@ static void test_production_sp_bytes(const char* trace_path) {
 	s.worlds[0].dimension = s.player.dimension = WORLD_DIM_OVERWORLD;
 	s.player.inventory.items[INVENTORY_SLOT_HOTBAR] =
 		(struct item_data){.id = ITEM_MAP, .count = 1, .durability = (uint16_t)-123};
+	/* Missing map fallback: spawn(0,0), scale3, step1 selects px65. Only its
+	 * second loaded pixel (pz65) has a known predecessor, grass byte5. */
+	uint8_t fallback[MAP_DATA_COLORS_SIZE] = {0};
+	fallback[65 + 65 * 128] = 5;
+	sp_expected_id = 1; sp_center_x = sp_center_z = 0; sp_scale = 3; /* existing reserved-zero policy */
+	sp_expected_pixels = fallback; sp_marker_count = sp_map_count = 0;
 	server_local_test_tick_item_updates(&s);
 	clin_drain_discard();
+	assert(sp_marker_count == 1 && sp_map_count == 1);
+	assert(s.player.inventory.items[INVENTORY_SLOT_HOTBAR].durability == 1);
 	sp_bytes(s.player.inventory.items, INVENTORY_SIZE * sizeof(struct item_data));
 	clin_test_set_rpc_observer(NULL, NULL);
 	if(sp_trace) {
@@ -984,7 +1099,9 @@ static void test_production_sp_bytes(const char* trace_path) {
 	 * blank colour of an UNLOADED column over a pixel (Beta's server would
 	 * have loaded it); this fixture's unloaded fringe moves the trace. HEAD
 	 * c8d7879ca without the fix still reproduces the old pin 81099e600b7dc26b. */
-	assert(sp_hash == UINT64_C(0x586873c53763063c));
+	/* MAPFILL replaces the historical missing-predecessor color pin
+	 * 586873c53763063c with the exact 64 per-tick arrays asserted above.
+	 * Keep trace hashing/export for comparison, not as a poisoned oracle. */
 	s.worlds[0].dimension = s.player.dimension = WORLD_DIM_OVERWORLD;
 }
 
@@ -1100,6 +1217,7 @@ int main(int argc, char** argv) {
 	test_recipe_shape();
 	test_on_created();
 	test_get_map_data_fallback();
+	test_foreign_dimension_keeps_map();
 	test_colour_scan_and_stripe_gate();
 	test_colour_scan_scale3();
 	test_dimension_mismatch_noop();

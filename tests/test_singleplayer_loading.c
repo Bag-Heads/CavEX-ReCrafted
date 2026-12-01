@@ -7,6 +7,7 @@
 #include "graphics/texture_atlas.h"
 #include "platform/texture.h"
 #include "game/gui/loading_tips.h"
+#include "item/item_types.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,9 +17,11 @@
 struct quad { int x,y,w,h; unsigned rgb; };
 static struct quad quads[16];
 static unsigned quad_count, text_count;
-static char texts[3][256];
-static int text_y[3], text_size[3];
-static int viewport_width=640, text_x[3];
+/* UI card 12: heading, name, stage and (measured only) the percent. */
+static char texts[4][256];
+static int text_y[4], text_size[4];
+static unsigned text_rgb[4];
+static int viewport_width=640, text_x[4];
 /* Fake the existing main-thread census, not the progress/gate arithmetic. */
 struct game_state gstate;
 static struct world host_terrain;
@@ -41,8 +44,19 @@ void gfx_wait_idle(void) { assert(!"portal waited for GPU"); }
 
 static uint8_t netherrack_cell = 103;
 void gfx_bind_texture(struct tex_gfx* tex) { bound_texture=tex; }
+/* UI card 12 r2: the portal heading icon is the obsidian cell. */
+static const uint8_t obsidian_cell = 37;
+static unsigned icon_quads, item_icons, item_icon_id;
 uint8_t tex_atlas_lookup(enum tex_atlas_entry entry) {
-	assert(entry==TEXAT_NETHERRACK); return netherrack_cell;
+	assert(entry==TEXAT_NETHERRACK || entry==TEXAT_OBSIDIAN);
+	return entry==TEXAT_OBSIDIAN ? obsidian_cell : netherrack_cell;
+}
+void gutil_draw_item_sized(struct item_data* item,int x,int y,int size,int layer) {
+	(void)layer;
+	struct loading_column column;
+	loading_column_layout(viewport_width,480,&column);
+	assert(x==column.icon_x && size==LOADING_COLUMN_ICON_SIZE && y>=24);
+	item_icons++; item_icon_id=item->id;
 }
 void gutil_bg(void) { dirt_calls++; }
 void gfx_draw_quads_flt(size_t count,const float* v,const uint8_t* c,const float* uv) {
@@ -154,6 +168,14 @@ int gutil_font_width(const char* s,int size) {
 }
 void gutil_texquad_col(int x,int y,int tx,int ty,int sx,int sy,int w,int h,
 	uint8_t r,uint8_t g,uint8_t b,uint8_t a) {
+	if(!preview && bound_texture==&texture_terrain && r==255) {
+		/* UI card 12 r2: the portal heading icon's obsidian cell. */
+		assert(tx==(obsidian_cell % 14) * 18 + 3 && ty==(obsidian_cell / 14) * 18 + 3);
+		assert(sx==16 && sy==16 && w==LOADING_COLUMN_ICON_SIZE-8
+			&& h==LOADING_COLUMN_ICON_SIZE && a==255);
+		icon_quads++;
+		return;
+	}
 	if(!preview && bound_texture==&texture_terrain) {
 		/* hw1102c: the netherrack fallback uses gutil_bg's padded-atlas
 		 * texcoords (the float-UV path tiled the whole atlas on Wii). */
@@ -179,12 +201,17 @@ void gutil_text_rgb(int x,int y,const char* s,int size,bool shadow,
 		printf("{\"kind\":\"text\",\"x\":%d,\"y\":%d,\"size\":%d,\"text\":\"%s\"}\n",x,y,size,s);
 		return;
 	}
-	assert(text_count<3 && shadow && r==255 && g==255 && b==255);
-	assert(x==(viewport_width-gutil_font_width(s,size))/2);
+	/* UI card 12: the locked LEFT column (loading_column_layout); every
+	 * text keeps the Beta shadow. The name is light grey, the rest white. */
+	assert(text_count<4 && shadow);
+	struct loading_column column;
+	loading_column_layout(viewport_width,480,&column);
+	assert(x>=column.x);
 	snprintf(texts[text_count],sizeof texts[0],"%s",s);
+	text_rgb[text_count]=(unsigned)r<<16|(unsigned)g<<8|b;
 	text_x[text_count]=x; text_y[text_count]=y; text_size[text_count++]=size;
 }
-static void clear(void) { quad_count=text_count=0; }
+static void clear(void) { quad_count=text_count=item_icons=icon_quads=0; }
 static void remote_unchanged(void) {
 	for(int split=0;split<2;split++) for(int tick=0;tick<40;tick++) {
 		int height=split?240:480;
@@ -194,10 +221,14 @@ static void remote_unchanged(void) {
 		 * local arguments must have no effect on any remote drawing. */
 		lworld_draw_loading_status(true,640,height,elapsed,"Connecting",
 			"LOCAL NAME","LOCAL STAGE",72);
+		/* UI card 12: heading + moving marker in the left column. */
+		struct loading_column column;
+		loading_column_layout(640,height,&column);
 		assert(text_count==1 && !strcmp(texts[0],"Connecting"));
-		assert(text_y[0]==(split?24:170) && text_size[0]==22);
+		assert(text_x[0]==column.head_x && text_y[0]==column.heading_y && text_size[0]==24);
+		assert(item_icons==1 && item_icon_id==BLOCK_COBBLESTONE); /* the world-type icon: online = Survival (ruling 11-22) */
 		struct loading_indicator old;
-		loading_indicator_layout(640,height,elapsed,&old);
+		loading_marker_layout(column.x,column.stage_y+5,elapsed,&old);
 		assert(quad_count==2*LOADING_INDICATOR_SQUARES);
 		for(int k=0;k<LOADING_INDICATOR_SQUARES;k++) {
 			const struct loading_indicator_square* q=&old.squares[k];
@@ -224,23 +255,35 @@ static void measured_progress(void) {
 		clear();
 		lworld_draw_loading_status(false,640,480,10,"ignored","New World",
 			"Generating level",p.percent);
-		assert(text_count==3 && !strcmp(texts[0],"Building terrain"));
-		assert(!strcmp(texts[1],"New World"));
-		assert(text_y[0]==150 && text_size[0]==24 && text_y[1]==186 && text_y[2]==248);
-		assert(quads[0].x==118 && quads[0].y==220 && quads[0].w==404 && quads[0].h==16);
-		/* Beta LoadingScreenRenderer.setLoadingProgress: track 8421504,
-		 * fill 8454016, track quad precedes proportional fill quad. */
-		assert(quads[1].x==120 && quads[1].y==222 && quads[1].w==400 && quads[1].h==12);
-		assert(quads[1].rgb==0x808080);
+		/* UI card 12 (bK-loading.png): left column x=48, 363 wide (r2: the
+		 * picture's width); world-type icon at 52, heading 216 and name 246
+		 * (grey) at 107 beside it, stage 290, bar 314 at the column width. */
+		assert(!strcmp(texts[0],"Building terrain"));
+		assert(!strcmp(texts[1],"New World") && text_rgb[1]==0xC0C0C0);
+		assert(text_x[0]==107 && text_y[0]==216 && text_size[0]==24);
+		assert(text_x[1]==107 && text_y[1]==246 && text_y[2]==290);
+		assert(item_icons==1 && item_icon_id==BLOCK_COBBLESTONE); /* Survival (ruling 11-22) */
 		if(p.percent>=0) {
+			assert(text_count==4 && !strcmp(texts[2],"Generating level"));
+			assert(text_x[2]==48 && strchr(texts[3],'%') && text_rgb[3]==0xFFFFFF);
+			assert(text_x[3]+gutil_font_width(texts[3],16)==48+363);
+			assert(quads[0].x==46 && quads[0].y==312 && quads[0].w==367 && quads[0].h==16);
+			/* Beta LoadingScreenRenderer.setLoadingProgress: track 8421504,
+			 * fill 8454016, track quad precedes proportional fill quad. */
+			assert(quads[1].x==48 && quads[1].y==314 && quads[1].w==363 && quads[1].h==12);
+			assert(quads[1].rgb==0x808080);
 			/* fep_solid intentionally omits zero-width quads. */
 			assert(quad_count==(p.percent?3u:2u));
 			if(p.percent) {
-				assert(quads[2].w==p.percent*4 && quads[2].h==12);
+				assert(quads[2].w==363*p.percent/100 && quads[2].h==12);
 				assert(quads[2].rgb==0x80FF80);
 			}
-			assert(strchr(texts[2],'%'));
-		} else { assert(quad_count==2 && !strchr(texts[2],'%')); }
+		} else {
+			/* Unknown: the marker (6 quads) + the stage, no bar, no %. */
+			assert(text_count==3 && !strchr(texts[2],'%'));
+			assert(quad_count==2*LOADING_INDICATOR_SQUARES);
+			assert(text_x[2]==48+LOADING_MARKER_TEXT_DX);
+		}
 	}
 	p=(struct lworld_loading_progress){.percent=-1};
 	lworld_loading_progress_update(&p,0);
@@ -308,7 +351,10 @@ static void owner_progress_and_stage_switch(void) {
 	lworld_reset_presentation();
 	gstate.world_loaded=true; radius=1; missing=pending=0;
 	assert(lworld_prepare_presentation()); /* host's gate is latched ready */
-	assert(lworld_local_loading_status(0,false,&stage)==100);
+	/* r2 (Sol R-UI12a P1-1): the gate's latch is not a measurement; this
+	 * load's ring is not identifiable yet (no switch, no move), so the
+	 * marker -- never the gate's 100. */
+	assert(lworld_local_loading_status(0,false,&stage)==-1);
 	for(int pass=0;pass<2;pass++) {
 		unsigned scans=census_calls, imports=import_calls;
 		int guest_percent=lworld_local_loading_status(1,false,&stage);
@@ -316,11 +362,12 @@ static void owner_progress_and_stage_switch(void) {
 		assert(census_calls==scans && import_calls==imports);
 		clear();
 		lworld_draw_loading_status(false,640,240,0,"ignored","Host world",stage,guest_percent);
-		assert(text_count==3 && !strchr(texts[2],'%') && quad_count==2);
-		assert(!strcmp(texts[2],"Loading level..."));
-		/* Host's latched 100 and subsequent rendering never leak to the guest. */
+		assert(text_count==3 && !strchr(texts[2],'%')
+			&& quad_count==2*LOADING_INDICATOR_SQUARES);
+		assert(!strcmp(texts[2],"Loading level")); /* + the moving marker */
+		/* The host's state and rendering never leak to the guest. */
 		missing=9;
-		assert(lworld_local_loading_status(0,false,&stage)==100);
+		assert(lworld_local_loading_status(0,false,&stage)==-1);
 	}
 	lworld_reset_presentation();
 	gstate.world_switch_pending=true; /* this load's reset has arrived */
@@ -328,8 +375,10 @@ static void owner_progress_and_stage_switch(void) {
 	assert(lworld_local_loading_status(0,false,&stage)==90);
 	assert(!strcmp(stage,"Converting world"));
 	converting=false;
-	assert(lworld_local_loading_status(0,false,&stage)==0);
-	assert(!strcmp(stage,"Loading level")); /* fresh terrain-stage fill */
+	/* r2 P1-1: the conversion -> terrain switch goes back to the marker,
+	 * not to 0%: the terrain phase has measured nothing yet. */
+	assert(lworld_local_loading_status(0,false,&stage)==-1);
+	assert(!strcmp(stage,"Loading level"));
 	missing=8;
 	assert(lworld_local_loading_status(0,false,&stage)==11);
 	assert(lworld_local_loading_status(1,false,&stage)==-1);
@@ -348,11 +397,12 @@ static void stale_ring_reads_zero(void) {
 	gstate.world_loaded=false; gstate.world_switch_pending=false;
 	radius=1; missing=0; pending=0; /* the old scene: every column present */
 	assert(lworld_local_loading_percent()==99); /* the raw census */
+	/* r2 P1-1: before the ring is this load's: the marker, not 0%. */
 	for(int f=0;f<5;f++)
-		assert(lworld_local_loading_status(0,false,&stage)==0 && "stale 99% shown");
+		assert(lworld_local_loading_status(0,false,&stage)==-1 && "stale 99% shown");
 	gstate.world_switch_pending=true; /* WORLD_RESET: the new world streams */
 	missing=9;
-	assert(lworld_local_loading_status(0,false,&stage)==0);
+	assert(lworld_local_loading_status(0,false,&stage)==-1 && "0% is not progress");
 	missing=4;
 	assert(lworld_local_loading_status(0,false,&stage)==55);
 	gstate.world_switch_pending=false; /* stays this episode's census after */
@@ -360,13 +410,13 @@ static void stale_ring_reads_zero(void) {
 	assert(lworld_local_loading_status(0,false,&stage)==77);
 	lworld_reset_presentation();
 	missing=0;
-	assert(lworld_local_loading_status(0,false,&stage)==0 && "the next load starts at 0 again");
+	assert(lworld_local_loading_status(0,false,&stage)==-1 && "the next load starts on the marker again");
 	lworld_reset_presentation();
 	/* Fallback 1: no switch flag, but the ring centre moves to the spawn. */
 	gstate.world_switch_pending=false;
 	gstate.players[0].camera.x=160; gstate.players[0].camera.z=-64;
 	missing=0;
-	assert(lworld_local_loading_status(0,false,&stage)==0);
+	assert(lworld_local_loading_status(0,false,&stage)==-1);
 	gstate.players[0].camera.x+=64; /* 4 chunks away: the new spawn */
 	missing=4;
 	assert(lworld_local_loading_status(0,false,&stage)==55 && "centre moved");
@@ -375,11 +425,84 @@ static void stale_ring_reads_zero(void) {
 	/* Fallback 2: neither signal -- bounded by the reading count. */
 	missing=4;
 	int got=0;
-	for(int f=0;f<200&&!got;f++)
+	for(int f=0;f<200&&got<=0;f++)
 		got=lworld_local_loading_status(0,false,&stage);
 	assert(got==55 && "the zeroing is bounded");
 	lworld_reset_presentation();
-	puts("PASS stale-99: the bar starts at 0 for every load until that load's world switch, a spawn move, or 120 readings");
+	puts("PASS stale-99: every load shows the marker (no number) until that load's world switch, a spawn move, or 120 readings");
+}
+
+/* UI card 12 r2 (Sol R-UI12a P1-1): the shown percent is the measured
+ * fraction of the current phase only -- never the gate's 99 (census
+ * complete, waiting for the server's admission) nor its 100 (an admission
+ * with work outstanding); monotonic within a phase; the admission gate and
+ * lworld_local_loading_percent are unchanged. */
+static void measured_fraction_only(void) {
+	const char* stage;
+	lworld_reset_presentation();
+	gstate.world_loaded=false; gstate.world_switch_pending=true;
+	radius=1; missing=9; pending=0;
+	assert(lworld_local_loading_status(0,false,&stage)==-1); /* nothing yet */
+	missing=4;
+	assert(lworld_local_loading_status(0,false,&stage)==55);
+	/* Census complete, not admitted: the gate's reading is 99; the screen
+	 * (up only while not admitted) shows the MARKER, never 99 and never 100
+	 * (r3 F1, lead ruling: never 100% before the player is in). */
+	missing=0;
+	assert(lworld_local_loading_percent()==99 && !lworld_prepare_presentation());
+	assert(lworld_local_loading_status(0,false,&stage)==-1);
+	assert(!strcmp(stage,"Loading level"));
+	/* Latched for the phase: churn that re-dirties slots after completion
+	 * never brings back a number + bar ("99%" <-> marker flapping). */
+	pending=5;
+	assert(lworld_local_loading_status(0,false,&stage)==-1);
+	missing=4; pending=0;
+	assert(lworld_local_loading_status(0,false,&stage)==-1);
+	missing=0;
+	assert(lworld_local_loading_status(0,false,&stage)==-1);
+	/* A new episode clears the latch: numbers return with measured progress. */
+	lworld_reset_presentation();
+	gstate.world_switch_pending=true;
+	missing=4;
+	assert(lworld_local_loading_status(0,false,&stage)==55);
+	/* Sweep a whole load slot by slot: the highest number ever shown is 99
+	 * (radius 4: 81 columns, so one slot left is 99%; radius 1 tops at 98). */
+	lworld_reset_presentation();
+	gstate.world_switch_pending=true;
+	radius=4;
+	int highest=-1;
+	for(int left=81*COLUMN_HEIGHT;left>=0;left--) {
+		missing=left/COLUMN_HEIGHT; pending=left%COLUMN_HEIGHT;
+		int shown=lworld_local_loading_status(0,false,&stage);
+		assert(shown<100);
+		if(shown>highest) highest=shown;
+	}
+	assert(highest==99 && "the measured floor is reachable, 100 never");
+	missing=0; pending=0;
+	assert(lworld_local_loading_status(0,false,&stage)==-1);
+	radius=1;
+	/* An admission with work outstanding: the gate reads 100, the screen
+	 * keeps the measured value. */
+	lworld_reset_presentation();
+	gstate.world_loaded=true; gstate.world_switch_pending=true;
+	missing=4; pending=0;
+	assert(lworld_local_loading_status(0,false,&stage)==55);
+	gstate.world_switch_pending=false; /* the reset landed */
+	missing=0;
+	assert(lworld_prepare_presentation()); /* latched */
+	missing=4;
+	assert(lworld_local_loading_percent()==100); /* the gate's latch */
+	assert(lworld_local_loading_status(0,false,&stage)==55 && "not the gate's 100");
+	/* The measured floor: one slot left reads 99 because it IS 99%. */
+	lworld_reset_presentation();
+	gstate.world_switch_pending=true;
+	missing=0; pending=1;
+	unsigned total=9*COLUMN_HEIGHT;
+	assert(lworld_local_loading_status(0,false,&stage)==(int)((total-1)*100/total));
+	lworld_reset_presentation();
+	gstate.world_loaded=false; gstate.world_switch_pending=false;
+	missing=pending=0;
+	puts("PASS measured-only: no gate 99/100, marker before the ring, between phases and once complete (latched), monotonic, max shown 99");
 }
 
 static void split_name_and_tip_bounds(void) {
@@ -390,15 +513,19 @@ static void split_name_and_tip_bounds(void) {
 		clear();
 		lworld_draw_loading_status(false,width,240,0,"ignored",long_name,
 			"Loading level",99);
-		assert(text_count==3 && strstr(texts[1],"..."));
+		struct loading_column column;
+		loading_column_layout(width,240,&column);
+		assert(text_count==4 && strstr(texts[1],"..."));
 		assert(text_x[1]>=16);
 		assert(text_x[1]+gutil_font_width(texts[1],text_size[1])<=width-16);
 		assert(text_y[0]+text_size[0]+2<=text_y[1]);
-		assert(text_y[1]+text_size[1]+2<=quads[0].y);
-		assert(quads[0].y+quads[0].h<=text_y[2]);
-		/* loading_tips_layout rejects split tips above y=128. Include the
-		 * bitmap shadow in the status bounds, not just the text baseline. */
-		assert(text_y[2]+text_size[2]+2<=128);
+		assert(text_y[1]+text_size[1]+2<=text_y[2]);
+		/* UI card 12: the stage line sits above the bar. Include the bitmap
+		 * shadow in the status bounds, not just the text baseline. */
+		assert(text_y[2]+text_size[2]+2<=quads[0].y);
+		/* The tip starts under the bar's surround (loading_tips_layout). */
+		assert(quads[0].y+quads[0].h<=column.tip_y);
+		assert(text_y[0]>=24 && column.tip_y<=240-24);
 	}
 	viewport_width=640;
 }
@@ -411,6 +538,10 @@ static void portal_titles(void) {
 			lworld_draw_loading_status(remote,640,split?240:480,0,
 				headings[direction],"World","Loading level",42);
 			assert(!strcmp(texts[0],headings[direction]));
+			/* r2 P2-3: online travel names the same stage (no number). */
+			if(remote) assert(text_count==2 && !strcmp(texts[1],"Building terrain"));
+			for(unsigned t=0;t<text_count;t++) assert(!strchr(texts[t],'%'));
+			assert(!item_icons); /* the portal icon, not the grass block */
 		}
 }
 int main(int argc,char** argv) {
@@ -437,6 +568,7 @@ int main(int argc,char** argv) {
 	normal_load_gate();
 	owner_progress_and_stage_switch();
 	stale_ring_reads_zero();
+	measured_fraction_only();
 	split_name_and_tip_bounds();
 	puts("PASS singleplayer_loading: gate-aligned progress, monotone fill, name lookup, split bounds, unchanged remote");
 	return 0;

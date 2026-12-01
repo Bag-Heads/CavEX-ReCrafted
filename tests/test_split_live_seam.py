@@ -1259,6 +1259,62 @@ static void s8_host_loading_progress(void) {
     puts("PASS (8) host loading update advances despite consumed input; readiness probe, modal and gameplay gates remain intact");
 }
 
+/* UI card 12 r3 (lead F2: REVERT to the admission point). Player 2's JOIN --
+ * an attached body not yet admitted -- never splits Player 1's view: P1 stays
+ * one full-screen view (the pre-admission "Joining as Player 2" notice is a
+ * HUD card) until admission, and a join that fails, is refused or abandoned
+ * never flashes the split. A successful join opens the split AT admission. */
+static void s9_guest_join_no_early_split(void) {
+    bool converted = true;
+    reset_world();
+    fixture_payloads = true;
+    fixture_guest_view_slot = 0;
+    fixture_guest_request_id = 0;
+    fixture_guest_held = false;
+    gstate.players[0].current_screen = &screen_ingame;
+    struct client_session* guest = &gstate.players[1];
+    guest->local_bound = true;
+    guest->local_ticket = 42;
+    guest->local_generation = 18;
+    guest->local_phase = CLIENT_GUEST_ATTACHED;
+    guest->local_gameplay_ready = false;
+    for(int frame = 0; frame < 3; frame++) { /* joining, frame after frame */
+        local_transfer_panes_update();
+        assert(!s_guest_transfer_pane);
+        struct clin_frame_loading_policy loading = local_frame_loading_policy();
+        assert(!loading.keep_split && !loading.guest_transfer_loading);
+        assert(local_container_views(&converted, false) == 1 && !converted);
+    }
+    /* Failed joins: the server refused, the reply failed, the guest left. */
+    guest->local_join_failed = true;
+    local_transfer_panes_update();
+    assert(!s_guest_transfer_pane && local_container_views(&converted, false) == 1);
+    guest->local_join_failed = false;
+    guest->local_reply_failed = true;
+    local_transfer_panes_update();
+    assert(!s_guest_transfer_pane && local_container_views(&converted, false) == 1);
+    guest->local_reply_failed = false;
+    guest->local_phase = CLIENT_GUEST_LEAVING;
+    local_transfer_panes_update();
+    assert(!s_guest_transfer_pane && local_container_views(&converted, false) == 1);
+    guest->local_phase = CLIENT_GUEST_FAILED;
+    guest->local_bound = false;
+    local_transfer_panes_update();
+    assert(!s_guest_transfer_pane && local_container_views(&converted, false) == 1);
+    /* A successful (re)join: one view while joining, two AT admission. */
+    guest->local_bound = true;
+    guest->local_phase = CLIENT_GUEST_ATTACHED;
+    guest->local_generation = 19;
+    guest->local_gameplay_ready = false;
+    local_transfer_panes_update();
+    assert(!s_guest_transfer_pane && local_container_views(&converted, false) == 1);
+    guest->local_gameplay_ready = true; /* admitted */
+    local_transfer_panes_update();
+    assert(!s_guest_transfer_pane && local_container_views(&converted, false) == 2);
+    reset_world();
+    puts("PASS (9) Player 2's join keeps Player 1's single view until admission; failed/refused/abandoned joins never split; admission opens the split");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     s0_respawn_readiness_invocation();
@@ -1272,6 +1328,7 @@ int main(void) {
     s6_respawn_viewport_continuity();
     s7_guest_loading_null_screen_render();
     s8_host_loading_progress();
+    s9_guest_join_no_early_split();
     puts("test_split_live_seam: PASS (main.c's guest-maintenance block and "
          "config-flush falling edge, sliced verbatim from source/main.c)");
     return 0;

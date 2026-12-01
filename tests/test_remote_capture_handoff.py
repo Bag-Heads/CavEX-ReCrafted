@@ -6,7 +6,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 source = (root / "source/platform/remote_capture.c").read_text()
 logic = source[source.index("enum { SHOT_IDLE"):source.index("static void* run(")]
-logic = logic.replace('#define SHOT_PATH "sd:/apps/CavEX/remote_capture.rgba"',
+logic = logic.replace('#define SHOT_PATH "sd:/apps/cavex-recrafted/remote_capture.rgba"',
                       '#define SHOT_PATH "capture.rgba"')
 code = r'''
 #include <assert.h>

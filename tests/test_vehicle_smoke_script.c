@@ -25,6 +25,7 @@
 #include "game/vehicle_smoke_script.h"
 #include "network/server_transfer.h"
 #include "network/vehicle_smoke_probe.h"
+#include "platform/hw_telemetry.h"
 #include "worldgen/beta_math.h"
 
 /* ---- record capture ------------------------------------------------------ */
@@ -310,18 +311,92 @@ static void case_fixture(void) {
 		&& pig->data.monster.id == MONSTER_PIG && cart && cart->type == ENTITY_MINECART
 		&& cart->data.minecart.minecart_type == 0,
 		"fixture: boat, pig and type-0 cart spawned through the real spawn helpers");
-	uint8_t water = block_at(s, a[0] - 2, a[1], a[2]);
+	/* r11: the reload rematch takes each kind only inside its own footprint.
+	 * The real fixture entities are inside theirs; the naturally spawned pig
+	 * of FV10 vs_pc_cart_20261113_054242 (save file: (-4.81, 4, -8.36),
+	 * 9.7 m from the anchor, inside the old 12 m circle) is not; the pen pig
+	 * and the cart at both stops are; a second pig inside the pen (a real
+	 * duplicate) still matches, so ambiguous_matches still reports it. */
+	check(vsp_fixture_footprint(VSP_BOAT, boat->pos[0] - (float)a[0],
+								boat->pos[2] - (float)a[2])
+		&& vsp_fixture_footprint(VSP_PIG, pig->pos[0] - (float)a[0],
+								 pig->pos[2] - (float)a[2])
+		&& vsp_fixture_footprint(VSP_CART, cart->pos[0] - (float)a[0],
+								 cart->pos[2] - (float)a[2]),
+		"fixture: every spawned target is inside its reload footprint (r11)");
+	check(!vsp_fixture_footprint(VSP_PIG, -4.81F, -8.36F)
+		&& !vsp_fixture_footprint(VSP_PIG, -8.48F, 10.17F)
+		&& vsp_fixture_footprint(VSP_PIG, -0.50F, 2.55F)
+		&& vsp_fixture_footprint(VSP_PIG, -1.55F, 2.45F)
+		&& vsp_fixture_footprint(VSP_CART, 0.5F, 0.49F)
+		&& vsp_fixture_footprint(VSP_CART, 0.5F, 1.51F)
+		&& vsp_fixture_footprint(VSP_BOAT, -1.25F, -0.10F)
+		&& !vsp_fixture_footprint(VSP_BOAT, -1.25F, 2.5F)
+		&& !vsp_fixture_footprint(VSP_KIND_COUNT, 0.0F, 0.0F),
+		"fixture: a wild pig 9.7 m away is not a reload match; pen, track and basin poses are (r11)");
+	/* r11b (Sol R75): Sol's exact pose -- a wild pig at (0.49, 1.51), outside
+	 * the pen, clear of the fences and of a cart at its north stop -- is not
+	 * in the pig footprint (the 0.5 m slack reached it); the pen's interior
+	 * extremes for a 0.9 m pig still are. */
+	check(!vsp_fixture_footprint(VSP_PIG, 0.49F, 1.51F)
+		&& !vsp_fixture_footprint(VSP_PIG, -1.0F, 1.99F)
+		&& !vsp_fixture_footprint(VSP_PIG, -1.0F, 3.01F)
+		&& !vsp_fixture_footprint(VSP_PIG, 0.01F, 2.5F)
+		&& !vsp_fixture_footprint(VSP_PIG, -2.01F, 2.5F)
+		&& vsp_fixture_footprint(VSP_PIG, -1.55F, 2.45F)
+		&& vsp_fixture_footprint(VSP_PIG, -0.45F, 2.55F),
+		"fixture: Sol's wild pig at (0.49, 1.51) is outside the pig footprint; the pen interior is inside (r11b)");
+	{
+		int pick = -9;
+		/* the intact fixture pig + Sol's wild pig outside the pen */
+		const bool in1[2] = {false, true}, sad1[2] = {false, true};
+		bool one = vsp_fixture_pig_pick(2, in1, sad1, &pick) == 1 && pick == 1;
+		/* ... even if an unsaddled pig stood inside the pen with it */
+		const bool in2[2] = {true, true}, sad2[2] = {false, true};
+		bool wild_in = vsp_fixture_pig_pick(2, in2, sad2, &pick) == 1 && pick == 1;
+		/* a real duplicate (two saddled pigs in the pen) stays ambiguous */
+		const bool sad3[2] = {true, true};
+		bool dup = vsp_fixture_pig_pick(2, in2, sad3, &pick) == 2 && pick == 0;
+		/* the fixture pig lost its saddle: reported, saddle false */
+		const bool in4[2] = {false, true}, sad4[2] = {false, false};
+		bool lost = vsp_fixture_pig_pick(2, in4, sad4, &pick) == 1 && pick == 1;
+		/* a saddled pig OUTSIDE the pen is not the fixture pig; none inside */
+		const bool in5[1] = {false}, sad5[1] = {true};
+		bool gone = vsp_fixture_pig_pick(1, in5, sad5, &pick) == 0 && pick == -1;
+		check(one && wild_in && dup && lost && gone,
+			"fixture: the reload rematch takes the saddled pig in the pen; duplicate, lost saddle and missing pig still fail (r11b)");
+	}
+	/* r10: the layout re-laid for the 3.0 m pick (server_local.c
+	 * vsp_sl_plan; the same cells as tests/test_vehicle_guest_reach.c
+	 * fx2_cell, which proves every hop on them) */
+	uint8_t water = block_at(s, a[0] - 2, a[1], a[2] - 1);
+	uint8_t water2 = block_at(s, a[0] - 1, a[1], a[2]);
 	check((water == BLOCK_WATER_STILL || water == BLOCK_WATER_FLOW)
-		&& block_at(s, a[0] + 1, a[1] + 1, a[2]) == BLOCK_FENCE
-		/* O09 (CONTRACT-v1.3): two-ended stopped east-west cart track */
-		&& block_at(s, a[0] - 2, a[1] + 1, a[2] + 2) == BLOCK_STONE
-		&& block_at(s, a[0] - 1, a[1] + 1, a[2] + 2) == BLOCK_RAIL
-		&& block_at(s, a[0], a[1] + 1, a[2] + 2) == BLOCK_RAIL
-		&& block_at(s, a[0] + 1, a[1] + 1, a[2] + 2) == BLOCK_FENCE
-		&& block_at(s, a[0], a[1] + 1, a[2] + 1) == BLOCK_AIR
-		&& block_at(s, a[0], a[1] + 1, a[2] + 3) == BLOCK_AIR
-		&& block_at(s, a[0], a[1] + 1, a[2]) == BLOCK_AIR,
-		"fixture: basin, rails, pen and end stop placed; host column untouched");
+		&& (water2 == BLOCK_WATER_STILL || water2 == BLOCK_WATER_FLOW)
+		/* the north-south track on the basin's east rim, two stops */
+		&& block_at(s, a[0], a[1] + 1, a[2] - 1) == BLOCK_STONE
+		&& block_at(s, a[0], a[1] + 1, a[2]) == BLOCK_RAIL
+		&& block_at(s, a[0], a[1] + 1, a[2] + 1) == BLOCK_RAIL
+		&& block_at(s, a[0], a[1] + 1, a[2] + 2) == BLOCK_FENCE
+		/* the pen's wall toward the basin: an open door and a fence */
+		&& block_at(s, a[0] - 2, a[1] + 1, a[2] + 1) == BLOCK_DOOR_WOOD
+		&& block_at(s, a[0] - 2, a[1] + 2, a[2] + 1) == BLOCK_DOOR_WOOD
+		&& block_at(s, a[0] - 1, a[1] + 1, a[2] + 1) == BLOCK_FENCE
+		&& block_at(s, a[0] - 1, a[1] + 2, a[2] + 1) == BLOCK_AIR
+		/* the 2x1 pen: interior air, fenced ends and south wall + exit */
+		&& block_at(s, a[0] - 2, a[1] + 1, a[2] + 2) == BLOCK_AIR
+		&& block_at(s, a[0] - 1, a[1] + 1, a[2] + 2) == BLOCK_AIR
+		&& block_at(s, a[0] - 3, a[1] + 1, a[2] + 2) == BLOCK_FENCE
+		&& block_at(s, a[0] - 3, a[1] + 1, a[2] + 3) == BLOCK_FENCE
+		&& block_at(s, a[0] - 2, a[1] + 1, a[2] + 3) == BLOCK_DOOR_WOOD
+		&& block_at(s, a[0] - 1, a[1] + 1, a[2] + 3) == BLOCK_DOOR_WOOD
+		&& block_at(s, a[0], a[1] + 1, a[2] + 3) == BLOCK_FENCE
+		/* nothing solid in the host's column; the old pen is gone */
+		&& block_at(s, a[0], a[1] + 2, a[2]) == BLOCK_AIR
+		&& block_at(s, a[0] + 1, a[1] + 1, a[2]) == BLOCK_AIR
+		&& block_at(s, a[0] + 1, a[1] + 1, a[2] + 1) == BLOCK_AIR,
+		"fixture: r10 layout -- basin, north-south track with two stops, "
+		"door-walled 2x1 pen; nothing solid in the host column");
 	struct item_data held;
 	(void)inventory_get_hotbar_item(&s->player.inventory, &held);
 	check(held.id == ITEM_SADDLE
@@ -503,14 +578,43 @@ static void case_guest_probes(void) {
 	vsp_set_op(op + 1);
 	bool queued2 = svin_rpc_send_from(guest_source(s), &control);
 	capture();
-	unsigned ingress = 0;
+	/* MINECART-P2 (2026-11-11): both verbs pass the slot-1 mailbox (status
+	 * sent); a stale-epoch intent and a tuple for a cart the guest does not
+	 * ride are inert at the authority. */
+	unsigned ingress = 0, refused_ingress = 0;
 	for(unsigned i = 0; i < cap_n; i++)
 		if(cap[i].event == VSP_EV_ACTION_RESULT
 		   && cap[i].u.result.site == VSP_SITE_INGRESS
-		   && cap[i].u.result.status == VSP_ST_REFUSED)
-			ingress++;
-	check(!queued && !queued2 && ingress == 2,
-		"probes: guest cart RIDE_INTENT/CONTROL refused at the closed slot-1 mailbox");
+		   && (cap[i].u.result.action == VSP_ACT_GUEST_CART_INTENT
+			   || cap[i].u.result.action == VSP_ACT_GUEST_CART_CONTROL)) {
+			if(cap[i].u.result.status == VSP_ST_SENT) ingress++;
+			else refused_ingress++;
+		}
+	check(queued && queued2 && ingress == 2 && refused_ingress == 0,
+		"probes: guest cart RIDE_INTENT/CONTROL pass the slot-1 mailbox (MINECART-P2)");
+	/* r11: P2's OWN press on a cart reaches the mailbox as a RIDE_INTENT; the
+	 * ingress row carries the operation's action and the request's seq (FV10
+	 * cart tape ops 9/10: guest_cart_intent under a guest_ui attempt ->
+	 * vehicle_action_correlation). */
+	vsp_set_op(op + 2);
+	vsp_set_op_action(op + 2, VSP_ACT_GUEST_UI);
+	struct server_rpc press = intent;
+	press.payload.minecart_ride_intent.request_seq = 7;
+	bool queued3 = svin_rpc_send_from(guest_source(s), &press);
+	capture();
+	unsigned named = 0, misnamed = 0;
+	for(unsigned i = 0; i < cap_n; i++)
+		if(cap[i].event == VSP_EV_ACTION_RESULT && cap[i].op_id == op + 2
+		   && cap[i].u.result.site == VSP_SITE_INGRESS) {
+			if(cap[i].u.result.action == VSP_ACT_GUEST_UI
+			   && cap[i].u.result.request_seq == 7
+			   && cap[i].u.result.rpc == VSP_RPC_MINECART_RIDE_INTENT)
+				named++;
+			else
+				misnamed++;
+		}
+	check(queued3 && named == 1 && misnamed == 0,
+		"probes: a guest_ui press's RIDE_INTENT ingress row names the op's action and request (r11)");
 	ticks(s, 12);
 	vsp_iso_bracket(30, false);
 	ticks(s, 2);
@@ -1115,6 +1219,17 @@ static void case_driver_telemetry_lost(void) {
 }
 
 static void case_driver(void) {
+	for(unsigned run = 0; run < VSP_KIND_COUNT; run++) {
+		for(unsigned ride = 0; ride < VSP_KIND_COUNT; ride++)
+			check(vehicle_smoke_ride_timeout_ms(run, ride)
+				  == (run == VSP_PIG && ride == VSP_PIG ? 90000u : 25000u),
+				  "PIGWIN: only a pig run's primary pig windows get 90 seconds");
+		check(vehicle_smoke_p1_timeout_ms(run)
+			  == (run == VSP_PIG ? 280000u : 100000u),
+			  "PIGWIN: p1 reserves two full 90-second pig waits only");
+	}
+	check(VEHICLE_SMOKE_TOTAL_MS == 480000u,
+		  "PIGWIN: the eight-minute global deadline stays binding");
 	struct vehicle_smoke_hooks hooks = {.emit = drv_emit,
 		.profile_done = drv_profile_done, .create_world = drv_create,
 		.autoload_conflict = drv_conflict_fn};
@@ -1362,15 +1477,18 @@ static void case_pickup_negative(void) {
  *           lethal commit BY NAME (no death happens). */
 static void case_two_home(const char* sub) {
 	if(!strcmp(sub, "geom")) {
-		check(vsp_death_region_distance(0, 0, -0.5, -12.5) == 12.5,
+		/* r10: D and both homes follow the re-laid fixture (probe.h) */
+		const double h2x = (double)VSP_HOME2_DX, h2z = (double)VSP_HOME2_DZ;
+		check(vsp_death_region_distance(0, 0, h2x, h2z) == 12.5,
 			  "two-home: H2 is 12.5 m from the nearest D point");
-		check(vsp_death_region_distance(0, 0, -0.5, -12.5) >= VSP_DROP_N_M + 1.0,
+		check(vsp_death_region_distance(0, 0, h2x, h2z) >= VSP_DROP_N_M + 1.0,
 			  "two-home: H2 clears N = 11.0 m by >= 1 m");
-		check(vsp_death_region_distance(0, 0, -0.5, -1.0) == 1.0,
-			  "two-home: H1 (interaction home) is 1.0 m from D");
-		check(vsp_death_region_distance(0, 0, -2.0, 0.0) == 0.0
-				  && vsp_death_region_distance(0, 0, 4.0, 2.5) == 0.0
-				  && vsp_death_region_distance(0, 0, 3.0, 1.0) == 0.0,
+		check(fabs(vsp_death_region_distance(0, 0, (double)VSP_HOME1_DX,
+											 (double)VSP_HOME1_DZ) - 0.6) < 1e-6,
+			  "two-home: H1 (interaction home) is 0.6 m from D");
+		check(vsp_death_region_distance(0, 0, VSP_DEATH_D_X0, VSP_DEATH_D_Z0) == 0.0
+				  && vsp_death_region_distance(0, 0, VSP_DEATH_D_X1, VSP_DEATH_D_Z1) == 0.0
+				  && vsp_death_region_distance(0, 0, -1.0, 1.0) == 0.0,
 			  "two-home: the corners and interior of D are inside");
 		check(VSP_DROP_FLIGHT_M + VSP_PICKUP_REACH_EUCLID_M + 0.5 <= VSP_DROP_N_M,
 			  "two-home: N >= flight + pickup corner + margin");
@@ -1436,8 +1554,8 @@ static void case_two_home(const char* sub) {
 		check(!vsp_fixture_failure(), "two-home: a guest at H2 passes the envelope");
 		check(vsp_far_home_min_m() > 12.49 && vsp_far_home_min_m() < 12.51,
 			  "two-home: the enforced sample reads 12.5 m");
-		g->x = anchor[0] - 0.5;
-		g->z = anchor[2] - 1.0; /* back at H1 */
+		g->x = anchor[0] + (double)VSP_HOME1_DX;
+		g->z = anchor[2] + (double)VSP_HOME1_DZ; /* back at H1 */
 		ticks(s, 1);
 		check(!vsp_server_guest_at_rest(1), "two-home: a moved guest is not at rest");
 		check(vsp_fixture_failure()
@@ -1489,8 +1607,9 @@ static void case_two_home(const char* sub) {
 static float boat_window_disp(struct server_local* s, const int32_t a[3],
 							   float yaw, float* end_x) {
 	struct entity* boat = ent(s, target(VSP_BOAT));
-	/* the HW5b pose: centre x ax-1.25, z az+0.9, y 4.19 (floor top a[1]+1) */
-	vec3 p = {(float)a[0] - 1.25F, (float)a[1] + 1.19F, (float)a[2] + 0.9F};
+	/* the HW5b pose: centre x ax-1.25, y 4.19 (floor top a[1]+1); r10: the
+	 * basin is one row north, z az-0.1 is the old az+0.9 */
+	vec3 p = {(float)a[0] - 1.25F, (float)a[1] + 1.19F, (float)a[2] - 0.1F};
 	entity_default_teleport(boat, p);
 	boat->vel[0] = boat->vel[1] = boat->vel[2] = 0.0F;
 	/* let it float to its own bob before the window opens */
@@ -1513,6 +1632,148 @@ static float boat_window_disp(struct server_local* s, const int32_t a[3],
 	}
 	*end_x = boat->pos[0] - (float)a[0];
 	return best;
+}
+
+/* VEH-GAPS (1): the boat over the basin rim. Four Wii boat runs (b48_boat1,
+ * b48_boat2, b50_boat1, b51_boat1) ended their first window with the boat at
+ * x ax-1.79, y Y+1.30: on the ground, its hull over the west rim. The real
+ * server boat on the real fixture, re-seated at the fixture's own spawn pose
+ * (server_local.c: (ax-0.9, Y+1.0, az-0.1), at rest), then steered like a
+ * window (rider motion 0.02 along the facing) after `wait` idle updates. */
+struct boat_env {
+	float x0, x1, z0, z1, b0, b1; /* centre x/z and box bottom, anchor-relative */
+	bool grounded;
+};
+
+static void boat_env_add(struct boat_env* v, const struct entity* boat,
+						 const int32_t a[3]) {
+	const float x = boat->pos[0] - (float)a[0], z = boat->pos[2] - (float)a[2];
+	const float b = boat->pos[1] - 0.3F - (float)a[1];
+	if(x < v->x0) v->x0 = x;
+	if(x > v->x1) v->x1 = x;
+	if(z < v->z0) v->z0 = z;
+	if(z > v->z1) v->z1 = z;
+	if(b < v->b0) v->b0 = b;
+	if(b > v->b1) v->b1 = b;
+	v->grounded = v->grounded || boat->on_ground;
+}
+
+static void boat_steer(struct server_local* s, const int32_t a[3], float yaw,
+					   unsigned n, struct boat_env* v) {
+	struct entity* boat = ent(s, target(VSP_BOAT));
+	for(unsigned i = 0; i < n; i++) {
+		s->player.rider_vel_x = 0.02F * sinf(yaw);
+		s->player.rider_vel_z = 0.0F;
+		ticks(s, 1);
+		if(v)
+			boat_env_add(v, boat, a);
+	}
+}
+
+static void case_boat_rim(struct server_local* s, const int32_t a[3]) {
+	struct entity* boat = ent(s, target(VSP_BOAT));
+	const struct boat_env none = {9, -9, 9, -9, 9, -9, false};
+	/* RED: steered within the spawn bob */
+	static const unsigned early[6] = {0, 2, 4, 5, 6, 9};
+	unsigned crests = 0;
+	float crest_lo = 9.0F, crest_hi = -9.0F, pop = -9.0F;
+	for(unsigned k = 0; k < 6; k++) {
+		vec3 p = {(float)a[0] - 0.9F, (float)a[1] + 1.0F, (float)a[2] - 0.1F};
+		entity_default_teleport(boat, p);
+		boat->vel[0] = boat->vel[1] = boat->vel[2] = 0.0F;
+		boat->on_ground = false;
+		struct boat_env pre = none;
+		for(unsigned i = 0; i < 4u + early[k]; i++) { /* rig_ready = spawn + 4 */
+			s->player.rider_vel_x = s->player.rider_vel_z = 0.0F;
+			ticks(s, 1);
+			boat_env_add(&pre, boat, a);
+		}
+		if(pre.b1 > pop)
+			pop = pre.b1;
+		struct boat_env w = none;
+		boat_steer(s, a, -1.5707964F, VEHICLE_SMOKE_RIDE_UPDATES + 10u, &w);
+		const float ex = boat->pos[0] - (float)a[0];
+		const float ey = boat->pos[1] - (float)a[1];
+		printf("boat-rim: steered %u updates after rig_ready: end x %.3f y %.3f "
+			   "ground %d\n", early[k], ex, ey, (int)boat->on_ground);
+		if(boat->on_ground && ex < -1.3F) {
+			crests++;
+			if(ex < crest_lo) crest_lo = ex;
+			if(ex > crest_hi) crest_hi = ex;
+			check(fabsf(ey - 1.3F) < 0.001F,
+				  "boat-rim: a boat over the rim sits at y Y+1.30 (the Wii rows)");
+		}
+	}
+	printf("boat-rim: spawn bob lifts the box bottom to Y+%.3f (rim top Y+1.000); "
+		   "%u of 6 early windows end over the rim, x %.3f..%.3f (Wii: -1.793)\n",
+		   pop, crests, crest_lo, crest_hi);
+	check(pop > 1.0F && crests >= 3u && crest_lo < -1.793F && crest_hi > -1.793F,
+		  "boat-rim: steered inside the spawn bob the real boat rides over the "
+		  "west rim; the PC end poses bracket the Wii's ax-1.793");
+	/* GREEN: the script's wait (in updates at the Wii's 20 a second, and at
+	 * a third of that), then windows at many bob phases */
+	struct boat_env v = none, rest = none; /* rest: >= 10 updates unsteered,
+											* when the script hops and probes */
+	struct boat_env nominal = none;
+	unsigned windows = 0, short_w = 0;
+	for(unsigned pass = 0; pass < 2; pass++) {
+		const unsigned idle = VEHICLE_SMOKE_BOAT_SETTLE_MS / 50u / (pass ? 3u : 1u);
+		vec3 p = {(float)a[0] - 0.9F, (float)a[1] + 1.0F, (float)a[2] - 0.1F};
+		entity_default_teleport(boat, p);
+		boat->vel[0] = boat->vel[1] = boat->vel[2] = 0.0F;
+		boat->on_ground = false;
+		for(unsigned i = 0; i < idle; i++) {
+			s->player.rider_vel_x = s->player.rider_vel_z = 0.0F;
+			ticks(s, 1);
+		}
+		boat_env_add(&v, boat, a);
+		boat_env_add(&rest, boat, a);
+		for(unsigned k = 0; k < (pass ? 3u : 6u); k++)
+			for(unsigned half = 0; half < 2; half++) {
+				const float x0 = boat->pos[0];
+				boat_steer(s, a, vehicle_smoke_boat_yaw(boat->pos[0], a[0]),
+						   VEHICLE_SMOKE_RIDE_UPDATES + 10u, &v);
+				windows++;
+				if(fabsf(boat->pos[0] - x0) < VEHICLE_SMOKE_RIDE_DISPLACEMENT)
+					short_w++;
+				for(unsigned i = 0; i < 13u + k + half; i++) { /* shift the phase */
+					s->player.rider_vel_x = s->player.rider_vel_z = 0.0F;
+					ticks(s, 1);
+					boat_env_add(&v, boat, a);
+					if(i >= 10u)
+						boat_env_add(&rest, boat, a);
+				}
+			}
+		printf("boat-rim: after %u idle updates, %u windows so far: centre x "
+			   "%.3f..%.3f z %.3f..%.3f, box bottom Y+%.3f..Y+%.3f, ground %d, "
+			   "%u short\n", idle, windows, v.x0, v.x1, v.z0, v.z1, v.b0, v.b1,
+			   (int)v.grounded, short_w);
+		if(!pass)
+			nominal = v;
+	}
+	printf("boat-rim: at rest (>= 10 updates unsteered) the box bottom is "
+		   "Y+%.3f..Y+%.3f (Wii guest_dismount_track rows: 3.865..3.903 at "
+		   "Y = 3)\n", rest.b0, rest.b1);
+	check(!v.grounded && nominal.b1 < 1.0F - 0.03F && v.b1 < 1.0F - 0.03F,
+		  "boat-rim: a boat first steered after the wait (or a third of it) "
+		  "never has its box bottom within 3 cm of the rim top and never "
+		  "touches ground");
+	check(v.x0 > -1.2501F && v.x1 < -0.7499F && v.z0 > -0.2501F && v.z1 < 0.2501F,
+		  "boat-rim: its centre stays in x [ax-1.25, ax-0.75], z [az-0.25, "
+		  "az+0.25] (the layout's claim)");
+	check(rest.b0 >= 0.86F && rest.b1 <= 1.0F,
+		  "boat-rim: at rest its box bottom stays inside the hop sweeps' bob "
+		  "range (tests/test_vehicle_guest_reach.c FX2_BY 3.86..4.0 at Y = 3)");
+	check(short_w == 0u,
+		  "boat-rim: every window gives the RIDE displacement");
+	/* the seat is 0.4 m from the centre to any side */
+	check((double)v.x0 - 0.4 >= VSP_DEATH_D_X0 && (double)v.x1 + 0.4 <= VSP_DEATH_D_X1
+			  && (double)v.z0 - 0.4 >= VSP_DEATH_D_Z0
+			  && (double)v.z1 + 0.4 <= VSP_DEATH_D_Z1,
+		  "boat-rim: every seat of that range is inside the death region D");
+	check((double)crest_lo - 0.4 < VSP_DEATH_D_X0,
+		  "boat-rim: a seat on a boat over the rim can lie outside D: the wait "
+		  "is what keeps the layout's proof");
 }
 
 static void case_boat_window_yaw(void) {
@@ -1541,6 +1802,7 @@ static void case_boat_window_yaw(void) {
 		"boat-yaw: the old fixed west facing pins on the rim face (the HW5b trap)");
 	check(d_new >= VEHICLE_SMOKE_RIDE_DISPLACEMENT,
 		"boat-yaw: the helper's facing proves RIDE motion from the pinned pose");
+	case_boat_rim(s, a);
 	vsp_reset();
 	teardown(s);
 }
@@ -1971,6 +2233,148 @@ static struct entity* guest_view_entity(uint32_t id) {
 	struct entity** pp = ents ? dict_entity_get(ents, id) : NULL;
 	return pp ? *pp : NULL;
 }
+/* C70: P2's own press PREDICTS its cart mount (entity_minecart_ride_intent_for
+ * sets the relation and ride.pending before the server answers), so the
+ * correlated answer gains no relation (FV9 r9 witness: rel 4->4 gained=0
+ * pre_pred=1). The witness counts an answer that CONFIRMS exactly that
+ * prediction as the mount's one route / one attach, like the owned-RPC mount;
+ * a rejected, redirected or uncorrelated answer is never counted, so its
+ * bracket still fails the collector's census (route 1 / attach 1). */
+static void predict_guest_mount(struct entity* cart_e) {
+	vsp_client_counters_window_reset(true, false, 0);
+	bool ok = entity_minecart_ride_intent_for(cart_e, &gstate.players[1]);
+	gstate.players[1].ride.send_dirty = false; /* the test answers, not the rig */
+	check(ok && gstate.players[1].ride.pending
+		&& cart_e->data.minecart.occupied
+		&& cart_e->data.minecart.occupant_id == gstate.players[1].local_player->id,
+		"predicted: P2's own press predicts its cart mount");
+}
+static struct client_rpc guest_mount_answer(uint32_t cart, bool occupied,
+											uint32_t occupant, uint32_t epoch) {
+	const struct minecart_ride_client_state* r = &gstate.players[1].ride;
+	struct client_rpc a = {.type = CRPC_MINECART_OCCUPANCY,
+		.payload.minecart_occupancy = {.entity_id = cart, .occupied = occupied,
+			.occupant_id = occupant, .ride_epoch = epoch,
+			.input_epoch = r->input_epoch, .request_seq = r->pending_request_seq}};
+	return a;
+}
+static void case_predicted_mount(void) {
+	struct server_local* s = rig(VSP_CART);
+	assert(rig_ready(s));
+	clin_update_drain();
+	struct entity* guest = gstate.players[1].local_player;
+	struct entity* host = gstate.players[0].local_player;
+	assert(guest && host);
+	uint32_t cart = target(VSP_CART);
+	struct entity* cart_e = guest_view_entity(cart);
+	check(cart_e && !cart_e->data.minecart.occupied,
+		"predicted: the guest view holds the empty fixture cart");
+	if(!cart_e) {
+		vsp_reset();
+		teardown(s);
+		return;
+	}
+	struct vsp_client_counters cc;
+	struct client_rpc release = {.type = CRPC_MINECART_OCCUPANCY,
+		.payload.minecart_occupancy = {.entity_id = cart}};
+
+	/* (1) confirmed: the same cart, the echoed epoch/sequence, P2 as rider. */
+	predict_guest_mount(cart_e);
+	struct client_rpc yes = guest_mount_answer(cart, true, guest->id, 3);
+	clin_process(&yes);
+	vsp_client_counters(&cc);
+	check(!gstate.players[1].ride.pending && cc.unexpected_route_count == 1
+		&& cc.unexpected_attach_count == 1 && cc.guest_follow_count == 0,
+		"predicted: the confirming answer is the mount's one route / one attach");
+	clin_process(&yes); /* a duplicate answer is not a second mount */
+	vsp_client_counters(&cc);
+	check(cc.unexpected_route_count == 1 && cc.unexpected_attach_count == 1,
+		"predicted: a repeated confirmation is not counted again");
+	clin_process(&release);
+	check(!cart_e->data.minecart.occupied, "predicted: released for the next case");
+
+	/* (2) rejected: the server answers empty, the prediction rolls back. */
+	predict_guest_mount(cart_e);
+	struct client_rpc no = guest_mount_answer(cart, false, 0, 0);
+	clin_process(&no);
+	vsp_client_counters(&cc);
+	check(!gstate.players[1].ride.pending && !cart_e->data.minecart.occupied
+		&& cc.unexpected_route_count == 0 && cc.unexpected_attach_count == 0,
+		"predicted: a REJECTED prediction counts no route / attach (census fails)");
+
+	/* (3) redirected: the server seats someone else (P1) on that cart. */
+	predict_guest_mount(cart_e);
+	struct client_rpc other = guest_mount_answer(cart, true, host->id, 5);
+	clin_process(&other);
+	vsp_client_counters(&cc);
+	check(cart_e->data.minecart.occupant_id == host->id
+		&& cc.unexpected_route_count == 0 && cc.unexpected_attach_count == 0,
+		"predicted: an answer naming another rider counts no route / attach");
+	clin_process(&release);
+
+	/* (3b) R69: a correlated answer naming P2 whose ride epoch the consumer
+	 * REJECTS (zero for an occupied cart, or older than the view's live
+	 * epoch) retires the pending intent but is not an accepted mount. */
+	predict_guest_mount(cart_e);
+	struct client_rpc zero = guest_mount_answer(cart, true, guest->id, 0);
+	clin_process(&zero);
+	vsp_client_counters(&cc);
+	check(!gstate.players[1].ride.pending
+		&& cc.unexpected_route_count == 0 && cc.unexpected_attach_count == 0,
+		"predicted: a zero-epoch (rejected) answer counts no route / attach");
+	clin_process(&release);
+	predict_guest_mount(cart_e);
+	cart_e->data.minecart.ride_epoch = 9; /* the view holds a newer ride */
+	struct client_rpc old = guest_mount_answer(cart, true, guest->id, 5);
+	clin_process(&old);
+	vsp_client_counters(&cc);
+	check(!gstate.players[1].ride.pending && cart_e->data.minecart.ride_epoch == 9
+		&& cc.unexpected_route_count == 0 && cc.unexpected_attach_count == 0,
+		"predicted: a stale-epoch (rejected) answer counts no route / attach");
+	cart_e->data.minecart.ride_epoch = 0;
+	clin_process(&release);
+
+	/* (3c) R69b (Sol): P1 has its own request pending on the SAME cart, so
+	 * P2's correlated answer retires P2's intent but the consumer exits on
+	 * P1's stale correlation before applying it; the cart is unchanged and
+	 * already holds P2's prediction under the answer's epoch. Not applied,
+	 * never counted. */
+	predict_guest_mount(cart_e);
+	cart_e->data.minecart.ride_epoch = 3;
+	struct minecart_ride_client_state p1 = gstate.players[0].ride;
+	gstate.players[0].ride.pending = true;
+	gstate.players[0].ride.desired_occupied = true;
+	gstate.players[0].ride.target_id = cart;
+	gstate.players[0].ride.input_epoch = gstate.players[1].ride.input_epoch;
+	gstate.players[0].ride.pending_request_seq
+		= gstate.players[1].ride.pending_request_seq + 40;
+	struct client_rpc p1stale = guest_mount_answer(cart, true, guest->id, 3);
+	clin_process(&p1stale);
+	vsp_client_counters(&cc);
+	check(!gstate.players[1].ride.pending && gstate.players[0].ride.pending
+		&& cart_e->data.minecart.ride_epoch == 3
+		&& cart_e->data.minecart.occupant_id == guest->id
+		&& cc.unexpected_route_count == 0 && cc.unexpected_attach_count == 0,
+		"predicted: an answer the consumer did not apply (P1 stale on the cart) counts 0/0");
+	gstate.players[0].ride = p1;
+	clin_process(&release);
+
+	/* (4) uncorrelated: a newer-sequence answer for the cart is not this
+	 * request's answer (stale, inert) and is never counted. */
+	predict_guest_mount(cart_e);
+	struct client_rpc stale = guest_mount_answer(cart, true, guest->id, 7);
+	stale.payload.minecart_occupancy.request_seq += 1;
+	clin_process(&stale);
+	vsp_client_counters(&cc);
+	check(gstate.players[1].ride.pending
+		&& cc.unexpected_route_count == 0 && cc.unexpected_attach_count == 0,
+		"predicted: an uncorrelated answer counts no route / attach");
+	struct client_rpc undo = guest_mount_answer(cart, false, 0, 0);
+	clin_process(&undo);
+	vsp_reset();
+	teardown(s);
+}
+
 static void case_cart_route(void) {
 	struct server_local* s = rig(VSP_CART);
 	assert(rig_ready(s));
@@ -2080,7 +2484,630 @@ static void case_cart_route(void) {
 	teardown(s);
 }
 
+/* C77 GUEST-STALE-RIDE (FV11 STOP): P2 rides the cart, gets off, then the
+ * HOST rides that cart. The guest client must send ZERO cart control for
+ * it: its own confirmed dismount ends its ride transaction, so the O03 retry
+ * no longer admits the host's unacknowledged tuple on slot 1 (base: one
+ * slot-1 MINECART_CONTROL per guest tick). A refused or redirected mount and
+ * a destroyed cart end the guest's target too; the host's state is
+ * untouched. */
+static void case_guest_stale_ride(void) {
+	struct server_local* s = rig(VSP_CART);
+	assert(rig_ready(s));
+	clin_update_drain();
+	struct client_session* g = &gstate.players[1];
+	struct entity* guest = g->local_player;
+	assert(guest && gstate.players[0].local_player);
+	uint32_t cart = target(VSP_CART);
+	struct entity* cart_e = guest_view_entity(cart);
+	check(cart_e && !cart_e->data.minecart.occupied,
+		"stale_ride: the guest view holds the empty fixture cart");
+	if(!cart_e) {
+		vsp_reset();
+		teardown(s);
+		return;
+	}
+	/* (1) P2 rides: predicted, then confirmed with P2 as rider. */
+	predict_guest_mount(cart_e);
+	struct client_rpc yes = guest_mount_answer(cart, true, guest->id, 3);
+	clin_process(&yes);
+	check(!g->ride.pending && g->ride.target_id == cart
+		&& cart_e->data.minecart.occupant_id == guest->id,
+		"stale_ride: P2 rides the cart (its ride names the cart)");
+	/* (2) P2 gets off: its own press predicts the leave, the server confirms. */
+	bool ok = entity_minecart_ride_intent_for(cart_e, g);
+	g->ride.send_dirty = false; /* the test answers, not the rig */
+	check(ok && g->ride.pending && !g->ride.desired_occupied
+		&& !cart_e->data.minecart.occupied,
+		"stale_ride: P2's own press predicts its dismount");
+	struct client_rpc off = guest_mount_answer(cart, false, 0, 0); /* empty = epoch 0 */
+	clin_process(&off);
+	check(!g->ride.pending && g->ride.target_id == 0,
+		"stale_ride: the confirmed dismount ends P2's ride target");
+	/* (3) The HOST rides that cart (real ride intent) and holds an
+	 * unacknowledged control tuple, as the client view has it. */
+	host_mount(s, 25, VSP_CART);
+	ticks(s, 3);
+	clin_update_drain();
+	check(host_on(s, VSP_CART), "stale_ride: the host rides the cart");
+	struct minecart_ride_client_state host_ride = gstate.players[0].ride;
+	cart_e = guest_view_entity(cart);
+	assert(cart_e);
+	cart_e->data.minecart.occupied = true;
+	cart_e->data.minecart.occupant_id = 0; /* the host body */
+	cart_e->data.minecart.control_ready = true;
+	cart_e->data.minecart.control_dirty = true;
+	if(!cart_e->data.minecart.ride_epoch)
+		cart_e->data.minecart.ride_epoch = 5;
+	struct input_player_frame gf;
+	memset(&gf, 0, sizeof(gf));
+	gf.connected = true;
+	capture();
+	unsigned base = cap_n;
+	for(unsigned i = 0; i < 5; i++)
+		(void)entity_local_player_walk_owned(guest, g, &gf);
+	server_local_test_process_messages(s);
+	ticks(s, 1);
+	capture();
+	unsigned sent = slot1_cart_controls(base);
+	printf("stale_ride: slot-1 MINECART_CONTROL over 5 guest ticks = %u\n", sent);
+	check(sent == 0,
+		"stale_ride: P2 sends 0 control for the cart the HOST now rides");
+	check(gstate.players[0].ride.target_id == host_ride.target_id
+		&& gstate.players[0].ride.next_request_seq == host_ride.next_request_seq,
+		"stale_ride: the host's ride state is untouched by the guest ticks");
+	/* (4) A refused and a redirected P2 mount also end its target. */
+	cart_e->data.minecart.occupied = false;
+	cart_e->data.minecart.control_dirty = false;
+	predict_guest_mount(cart_e);
+	struct client_rpc no = guest_mount_answer(cart, false, 0, 0);
+	clin_process(&no);
+	check(!g->ride.pending && g->ride.target_id == 0,
+		"stale_ride: a refused P2 mount ends its ride target");
+	cart_e->data.minecart.occupied = false;
+	predict_guest_mount(cart_e);
+	struct client_rpc other = guest_mount_answer(cart, true,
+		gstate.players[0].local_player->id, 7);
+	clin_process(&other);
+	check(!g->ride.pending && g->ride.target_id == 0,
+		"stale_ride: a mount redirected to the host ends P2's ride target");
+	/* (5) Destroying the cart P2 names resets its ride state. */
+	struct client_rpc release = {.type = CRPC_MINECART_OCCUPANCY,
+		.payload.minecart_occupancy = {.entity_id = cart}};
+	clin_process(&release);
+	predict_guest_mount(cart_e);
+	check(g->ride.pending && g->ride.target_id == cart,
+		"stale_ride: P2's pending mount names the cart");
+	struct client_rpc destroy = {.type = CRPC_ENTITY_DESTROY,
+		.payload.entity_destroy.entity_id = cart};
+	clin_process(&destroy);
+	check(!g->ride.pending && g->ride.target_id == 0,
+		"stale_ride: destroying the named cart resets P2's ride state");
+	vsp_reset();
+	teardown(s);
+}
+
 /* hw_run: the kind is required for the profile and refused elsewhere. */
+/* ===== VEH-ROBOT-B22 #1: the cart window brakes in EITHER rail direction ====
+ * A kinematic ride on the r10 north-south track (stops at az+0.49 / az+1.51)
+ * driven by the script's own regulator. The step signs come from the REAL
+ * entity_minecart_resolve_throttle on the rail heading (+Z), counted the way
+ * entity_local_player counts them; 0.01 per step, ridden displacement 0.75 x
+ * speed (the O06 note). Measured on the Wii (b45_cart2 window 1): from the +Z
+ * stop the cart faced -Z, authored positive 0 / negative 10, never braked and
+ * coasted to the -Z stop. */
+struct cart_sim {
+	float z, v, disp_max;
+	uint32_t pos, neg;
+	bool hit_stop;
+};
+
+static void cart_sim_ride(struct cart_sim* c, float yaw, unsigned ticks_n) {
+	struct vehicle_smoke_cart_reg reg;
+	vehicle_smoke_cart_reg_open(&reg, c->pos, c->neg);
+	const float z0 = c->z;
+	for(unsigned t = 0; t < ticks_n; t++) {
+		int intent = vehicle_smoke_cart_reg_step(&reg, c->pos, c->neg, c->disp_max);
+		int8_t thr = entity_minecart_resolve_throttle((int8_t)intent, c->v, 0, 1, yaw);
+		if(thr > 0)
+			c->pos++;
+		else if(thr < 0)
+			c->neg++;
+		c->v += 0.01F * (float)thr;
+		if(fabsf(c->v) < 1e-6F)
+			c->v = 0.0F;
+		c->z += 0.75F * c->v;
+		if(c->z < 0.49F || c->z > 1.51F) {
+			c->hit_stop = true;
+			c->z = c->z < 0.49F ? 0.49F : 1.51F;
+			c->v = 0.0F;
+		}
+		float d = fabsf(c->z - z0);
+		if(d > c->disp_max)
+			c->disp_max = d;
+	}
+}
+
+static void case_cart_brake(void) {
+	/* window 1: from the +Z stop (z 1.5), facing the farther stop = -Z (pi) */
+	struct cart_sim a = {.z = 1.5F};
+	cart_sim_ride(&a, 3.1415927F, 200);
+	printf("cart -Z window: z=%.3f v=%.4f disp=%.3f pos=%u neg=%u stop=%d\n",
+		(double)a.z, (double)a.v, (double)a.disp_max, (unsigned)a.pos,
+		(unsigned)a.neg, (int)a.hit_stop);
+	check(a.neg > 0 && a.disp_max >= VEHICLE_SMOKE_RIDE_DISPLACEMENT,
+		"cart-brake: the -Z window authors negative steps and proves RIDE motion");
+	check(a.v == 0.0F && !a.hit_stop && a.z > 0.49F,
+		"cart-brake: the -Z window brakes to rest ON the rail (never coasts to the stop)");
+	check(a.pos == a.neg,
+		"cart-brake: the -Z brake pays exactly the authored forward steps");
+	/* window 2: from where it rested, the farther stop is now +Z (yaw 0) */
+	struct cart_sim b = {.z = 0.5F};
+	cart_sim_ride(&b, 0.0F, 200);
+	printf("cart +Z window: z=%.3f v=%.4f disp=%.3f pos=%u neg=%u stop=%d\n",
+		(double)b.z, (double)b.v, (double)b.disp_max, (unsigned)b.pos,
+		(unsigned)b.neg, (int)b.hit_stop);
+	check(b.pos > 0 && b.v == 0.0F && !b.hit_stop && b.z < 1.51F
+		&& b.pos == b.neg && b.disp_max >= VEHICLE_SMOKE_RIDE_DISPLACEMENT,
+		"cart-brake: the +Z window still brakes to rest on the rail (unchanged)");
+	/* counters that did not start at 0 (a later window of the same ride) */
+	struct vehicle_smoke_cart_reg r;
+	vehicle_smoke_cart_reg_open(&r, 40u, 7u);
+	check(vehicle_smoke_cart_reg_step(&r, 40u, 7u, 0.0F) == 1
+		&& vehicle_smoke_cart_reg_step(&r, 40u, 17u, 0.31F) == -1
+		&& r.fwd_negative && r.budget == 10u
+		&& vehicle_smoke_cart_reg_step(&r, 49u, 17u, 0.5F) == -1
+		&& vehicle_smoke_cart_reg_step(&r, 50u, 17u, 0.5F) == 0,
+		"cart-brake: budget and brake count from the window's own baseline");
+}
+
+/* ===== VEH-ROBOT-B22 #2: the home walker's bounded stuck exit ===============
+ * Measured on the Wii (b45_pig1): P2 stood in the 1-deep boat basin at
+ * (-0.4, 4.62, -0.7) for 18 s with FORWARD held, guest_home_walk_timeout. */
+static void case_home_stuck(void) {
+	struct vehicle_smoke_stuck s;
+	const float stuck_pos[3] = {-0.4F, 4.62F, -0.7F};
+	vehicle_smoke_stuck_open(&s, stuck_pos, 1000u);
+	uint32_t first_jump = 0, last_jump = 0, replan = 0, fail = 0;
+	unsigned jumps = 0, replans = 0;
+	for(uint32_t t = 1000u; t <= 21000u && !fail; t += 50u) {
+		float p[3] = {stuck_pos[0], stuck_pos[1], stuck_pos[2]};
+		/* a jump in place moves the body up, never across */
+		if(first_jump && t < first_jump + VEHICLE_SMOKE_STUCK_JUMP_MS)
+			p[1] += 0.8F;
+		switch(vehicle_smoke_stuck_step(&s, p, t)) {
+			case VEHICLE_SMOKE_STUCK_JUMP:
+				if(!first_jump)
+					first_jump = t;
+				last_jump = t;
+				jumps++;
+				break;
+			case VEHICLE_SMOKE_STUCK_REPLAN: replan = t; replans++; break;
+			case VEHICLE_SMOKE_STUCK_FAIL: fail = t; break;
+			default: break;
+		}
+	}
+	printf("home-stuck: jump %u..%u (%u frames) replan %u (x%u) fail %u\n",
+		(unsigned)first_jump, (unsigned)last_jump, jumps, (unsigned)replan,
+		replans, (unsigned)fail);
+	check(first_jump == 1000u + VEHICLE_SMOKE_STUCK_MS
+		&& last_jump < first_jump + VEHICLE_SMOKE_STUCK_JUMP_MS,
+		"home-stuck: a still body jumps once, after one stuck window, for a bounded hold");
+	check(replans == 1 && replan == first_jump + VEHICLE_SMOKE_STUCK_MS,
+		"home-stuck: then re-plans exactly once, one stuck window later");
+	check(fail == replan + VEHICLE_SMOKE_STUCK_MS && fail < 1000u + 20000u,
+		"home-stuck: then fails by name, before the 20 s walk deadline");
+	/* a walking body never escalates */
+	vehicle_smoke_stuck_open(&s, stuck_pos, 0u);
+	bool calm = true;
+	for(uint32_t t = 0; t <= 30000u; t += 50u) {
+		float p[3] = {0.002F * (float)t, 4.0F, 0.0F}; /* 0.1 m per 50 ms */
+		calm = calm && vehicle_smoke_stuck_step(&s, p, t) == VEHICLE_SMOKE_STUCK_WALK;
+	}
+	check(calm, "home-stuck: a body making progress is never jumped, re-planned or failed");
+	/* progress between escalations does not reset them (bounded overall) */
+	vehicle_smoke_stuck_open(&s, stuck_pos, 0u);
+	enum vehicle_smoke_stuck_act seen[3];
+	unsigned n = 0;
+	float x = 0.0F;
+	for(uint32_t t = 0; t <= 40000u && n < 3; t += 50u) {
+		if(t % 4000u == 3500u)
+			x += 1.0F; /* progress between the escalations (3.0/6.5/10.5 s) */
+		float p[3] = {x, 4.0F, 0.0F};
+		enum vehicle_smoke_stuck_act a = vehicle_smoke_stuck_step(&s, p, t);
+		if(a != VEHICLE_SMOKE_STUCK_WALK && (n == 0 || a != seen[n - 1]))
+			seen[n++] = a;
+	}
+	check(n == 3 && seen[0] == VEHICLE_SMOKE_STUCK_JUMP
+		&& seen[1] == VEHICLE_SMOKE_STUCK_REPLAN && seen[2] == VEHICLE_SMOKE_STUCK_FAIL,
+		"home-stuck: intermittent progress still ends in jump, re-plan, fail");
+}
+
+/* ===== VEH-ROBOT-B22 #3: vehicle_diag row format ============================ */
+static bool diag_line_ok(const char* line, size_t len, const char* what) {
+	if(!len || strlen(line) != len || line[len - 1] != '}')
+		return false;
+	char head[96];
+	snprintf(head, sizeof(head), "{\"event\":\"vehicle_diag\",\"what\":\"%s\"", what);
+	if(strncmp(line, head, strlen(head)) != 0)
+		return false;
+	/* never routed as a vehicle_smoke record by the collector */
+	if(strstr(line, "\"schema\"") || strstr(line, "\"op_id\"")
+	   || strstr(line, "\"origin\"") || strstr(line, "\"seq\"")
+	   || strstr(line, "vehicle_smoke"))
+		return false;
+	if(strstr(line, "nan") || strstr(line, "inf"))
+		return false;
+	int depth = 0;
+	bool in_str = false;
+	for(size_t i = 0; i < len; i++) {
+		char c = line[i];
+		if(c == '"')
+			in_str = !in_str;
+		else if(!in_str && (c == '{' || c == '['))
+			depth++;
+		else if(!in_str && (c == '}' || c == ']'))
+			depth--;
+		if(depth < 0 || c == '\n')
+			return false;
+	}
+	return depth == 0 && !in_str;
+}
+
+static void case_diag_rows(void) {
+	/* worst-case reserve: ,"run_id":"<63 chars>" */
+	const size_t cap = VSP_LINE_MAX + 1u - (12u + 63u + 1u);
+	char line[VSP_LINE_CAP];
+	struct vehicle_smoke_diag_probe d;
+	memset(&d, 0, sizeof(d));
+	d.kind = "boat";
+	d.probe_kind = "boat";
+	d.ms = 4294967295u;
+	d.op = d.dis_op = d.target = 4294967295u;
+	d.stage = 6;
+	d.reach_code = VEHICLE_SMOKE_REACH_SIGHT;
+	for(unsigned k = 0; k < 3; k++) {
+		d.eye[k] = -29999999.0F;
+		d.aim[k] = d.target_pos[k] = d.host_pos[k] = d.host_eye[k] = -29999999.0F;
+	}
+	d.have_box = d.have_target = d.host_present = true;
+	d.d_aim = NAN;
+	d.d_target = INFINITY;
+	d.host_id = 4294967295u;
+	d.pick = (struct vehicle_smoke_diag_pick) {.entity_hit = true,
+		.entity_id = 4294967295u, .what = "host", .have_box = true,
+		.block_hit = true, .cell = {-2147483647, -2147483647, -2147483647}};
+	for(unsigned k = 0; k < 6; k++)
+		d.box[k] = d.pick.box[k] = -29999999.0F;
+	d.paced = false;
+	d.line_pending = true;
+	d.pending_records = d.skipped = 4294967295u;
+	size_t n = vehicle_smoke_diag_probe_line(&d, line, cap);
+	printf("probe row (%zu B): %s\n", n, line);
+	check(diag_line_ok(line, n, "probe_timeout") && n < cap,
+		"diag-rows: the worst-case probe_timeout row is one bounded vehicle_diag line");
+	check(strstr(line, "\"stage\":6") && strstr(line, "\"pick\":{\"entity_hit\":true")
+		&& strstr(line, "\"what\":\"host\"") && strstr(line, "\"d_aim\":null")
+		&& strstr(line, "\"d_target\":null") && strstr(line, "\"paced\":false")
+		&& strstr(line, "\"line_pending\":true") && strstr(line, "\"host_pos\":[")
+		&& strstr(line, "\"aim\":[") && strstr(line, "\"pending_records\":"),
+		"diag-rows: the probe row names the pick, aim, distances, host and pacing");
+	d.have_box = d.have_target = d.host_present = false;
+	d.pick = (struct vehicle_smoke_diag_pick) {.what = "none"};
+	n = vehicle_smoke_diag_probe_line(&d, line, cap);
+	check(diag_line_ok(line, n, "probe_timeout") && strstr(line, "\"box\":null")
+		&& strstr(line, "\"aim\":null") && strstr(line, "\"host_pos\":null")
+		&& strstr(line, "\"cell\":null"),
+		"diag-rows: absent box/target/host/pick are null, never stale numbers");
+	check(vehicle_smoke_diag_probe_line(&d, line, 40) == 0 && line[0] == '\0',
+		"diag-rows: a row that does not fit is refused whole");
+	/* VEH-ROBOT-2 (3): the press-frame row */
+	d.what = "guest_press";
+	d.presses = 2;
+	d.accepted = 1;
+	d.admitted = 0;
+	n = vehicle_smoke_diag_probe_line(&d, line, cap);
+	check(diag_line_ok(line, n, "guest_press")
+		&& strstr(line, ",\"presses\":2,\"accepted\":true,\"admitted\":false,\"look\":["),
+		"diag-rows: the guest_press row carries presses and the action pass answer");
+	d.accepted = d.admitted = -1;
+	n = vehicle_smoke_diag_probe_line(&d, line, cap);
+	check(diag_line_ok(line, n, "guest_press")
+		&& strstr(line, "\"accepted\":null,\"admitted\":null,\"look\":["),
+		"diag-rows: an unreported action pass is null, never a guess");
+	d.what = NULL;
+	n = vehicle_smoke_diag_probe_line(&d, line, cap);
+	check(diag_line_ok(line, n, "probe_timeout") && !strstr(line, "\"presses\""),
+		"diag-rows: the probe_timeout row is unchanged");
+	/* r2 (Sol R120 P2): a moving pig. The press submitted a look at `aim`
+	 * against the box at the action pass; on the next frame the pig has moved
+	 * 0.18 m. The row is the SUBMITTED ray and the action-pass geometry. */
+	{
+		struct vehicle_smoke_press_snap s;
+		memset(&s, 0, sizeof(s));
+		s.valid = true;
+		s.accepted = true;
+		s.admitted = true;
+		const float eye[3] = {1.6F, 5.62F, 3.72F};
+		const float aim[3] = {-0.815F, 4.765F, 2.865F};
+		const float box0[6] = {-0.95F, 4.0F, 2.1F, -0.05F, 4.9F, 3.0F};
+		memcpy(s.eye, eye, sizeof(eye));
+		memcpy(s.aim, aim, sizeof(aim));
+		s.look[0] = atan2f(aim[0] - eye[0], aim[2] - eye[2]);
+		s.look[1] = 1.9F;
+		s.ray[0] = s.look[0];
+		s.ray[1] = s.look[1];
+		s.have_box = true;
+		memcpy(s.box, box0, sizeof(box0));
+		s.pick.what = "none";
+		const float box1[6] = {-1.109F, 4.0F, 2.016F, -0.209F, 4.9F, 2.916F};
+		float next_aim[3];
+		vehicle_smoke_hull_aim(box1, eye, next_aim); /* the old r1 builder */
+		struct vehicle_smoke_diag_probe pd;
+		memset(&pd, 0, sizeof(pd));
+		pd.kind = pd.probe_kind = "pig";
+		pd.presses = 1;
+		vehicle_smoke_diag_press_fill(&pd, &s);
+		size_t pn = vehicle_smoke_diag_probe_line(&pd, line, cap);
+		printf("press row: %s\n", line);
+		check(diag_line_ok(line, pn, "guest_press")
+			&& pd.aim[0] == aim[0] && pd.aim[1] == aim[1] && pd.aim[2] == aim[2]
+			&& pd.box[0] == box0[0] && pd.box[2] == box0[2]
+			&& strstr(line, "\"aim\":[-0.815,4.765,2.865]")
+			&& strstr(line, "\"box\":[-0.950,4.000,2.100,-0.050,4.900,3.000]")
+			&& strstr(line, "\"look\":[") && strstr(line, "\"ray\":["),
+			"diag-rows: the guest_press row is the submitted aim and the action-pass box");
+		printf("next-frame hull aim (the r1 row): %.3f,%.3f,%.3f\n",
+			(double)next_aim[0], (double)next_aim[1], (double)next_aim[2]);
+		check(fabsf(next_aim[0] - aim[0]) > 0.05F || fabsf(next_aim[2] - aim[2]) > 0.05F,
+			"diag-rows: the next-frame hull aim the r1 row used differs from the submitted aim");
+		s.valid = false;
+		vehicle_smoke_diag_press_fill(&pd, &s);
+		pn = vehicle_smoke_diag_probe_line(&pd, line, cap);
+		check(strstr(line, "\"accepted\":null,\"admitted\":null"),
+			"diag-rows: no action-pass report -> accepted/admitted null");
+	}
+	struct vehicle_smoke_diag_track t;
+	memset(&t, 0, sizeof(t));
+	t.kind = "pig";
+	t.probe_kind = "boat";
+	t.index = t.t0_ms = t.op = t.dis_op = t.boat_id = t.skipped = 4294967295u;
+	t.walk_dt_ms = -1;
+	t.n = VEHICLE_SMOKE_DTRACK_N + 5u; /* clamped */
+	for(unsigned i = 0; i < VEHICLE_SMOKE_DTRACK_N; i++) {
+		t.s[i].dt_ms = 4294967295u;
+		t.s[i].pos[0] = t.s[i].pos[1] = t.s[i].pos[2] = -29999999.0F;
+		t.s[i].eye_y = -29999999.0F;
+		t.s[i].ground = true;
+		t.s[i].boat = (i % 2u) == 0u;
+		t.s[i].boat_y[0] = t.s[i].boat_y[1] = -29999999.0F;
+	}
+	n = vehicle_smoke_diag_track_line(&t, line, cap);
+	printf("track row (%zu B of %zu)\n", n, cap);
+	unsigned samples = 0;
+	const char* arr = strstr(line, "\"samples\":[");
+	for(const char* c = arr ? strchr(arr, '[') : NULL; c && (c = strchr(c + 1, '[')); )
+		samples++; /* the samples' own '[' is skipped: one per sample */
+	check(diag_line_ok(line, n, "guest_dismount_track") && n < cap
+		&& samples == VEHICLE_SMOKE_DTRACK_N && strstr(line, "\"walk_dt_ms\":-1")
+		&& strstr(line, ",null,null]"),
+		"diag-rows: the worst-case 2 s get-off track (21 samples) fits one line");
+	t.n = 2;
+	memset(t.s, 0, sizeof(t.s));
+	t.s[0].pos[0] = t.s[1].pos[0] = -0.9F;
+	t.s[0].pos[2] = t.s[1].pos[2] = -0.1F;
+	t.s[0].pos[1] = t.s[0].eye_y = 6.115F;
+	t.s[0].ground = t.s[0].boat = true;
+	t.s[0].boat_y[0] = 4.195F;
+	t.s[0].boat_y[1] = 4.495F;
+	t.s[1].dt_ms = 100;
+	t.s[1].pos[1] = t.s[1].eye_y = 5.851F;
+	n = vehicle_smoke_diag_track_line(&t, line, cap);
+	printf("track row: %s\n", line);
+	check(diag_line_ok(line, n, "guest_dismount_track")
+		&& strstr(line, "[[0,-0.900,6.115,-0.100,6.115,1,4.195,4.495],"
+						"[100,-0.900,5.851,-0.100,5.851,0,null,null]]"),
+		"diag-rows: the track samples are dt_ms,x,y,z,eye_y,ground,boat_y1,boat_y2");
+}
+
+/* ===== VEH-ROBOT-B22 r2 (Sol R109 P1): P2's get-off body is graded =========
+ * b45_pig1 (Wii): the server put P2 on the boat top (eye 6.084); 18 ms later
+ * the client body stood with its feet at 4.23, 0.26 m inside the boat box
+ * (top 4.495), then fell into the basin (feet 3.0). With the stuck exit P2
+ * can now jump out and walk home: the fault must stay latched by name. */
+static void box_at(float out[6], float x, float feet, float z, float w, float h) {
+	out[0] = x - w; out[1] = feet; out[2] = z - w;
+	out[3] = x + w; out[4] = feet + h; out[5] = z + w;
+}
+
+static void case_dismount_grade(void) {
+	const float floor_top = 4.0F;
+	float boat[6], body[6];
+	box_at(boat, -0.9F, 4.195F, -0.1F, 0.75F, 0.3F); /* top 4.495 */
+	struct vehicle_smoke_dismount_grade g;
+	memset(&g, 0, sizeof(g));
+	vehicle_smoke_dismount_grade_open(&g, 1000u);
+	/* still seated (client not yet detached): the rider is IN the boat */
+	box_at(body, -0.9F, 4.3F, -0.1F, 0.3F, 1.8F);
+	check(!vehicle_smoke_dismount_grade_step(&g, 1000u, false, false, VSP_BOAT,
+											 body, true, boat, floor_top),
+		"dismount-grade: a still-seated rider is never graded");
+	/* detached, feet 0.26 m inside the hull, no walk input yet */
+	box_at(body, -0.9F, 4.23F, -0.1F, 0.3F, 1.8F);
+	const char* f = vehicle_smoke_dismount_grade_step(&g, 1018u, true, false,
+		VSP_BOAT, body, true, boat, floor_top);
+	/* then: falls into the basin, the stuck exit jumps it out, it walks home */
+	box_at(body, -0.4F, 3.0F, -0.7F, 0.3F, 1.8F);
+	(void)vehicle_smoke_dismount_grade_step(&g, 1100u, true, true, VSP_BOAT,
+											body, true, boat, floor_top);
+	for(uint32_t t = 1150u; t <= 12000u; t += 50u) {
+		box_at(body, 1.6F, 4.0F, 0.5F, 0.3F, 1.8F); /* home, on the floor */
+		f = vehicle_smoke_dismount_grade_step(&g, t, true, true, VSP_BOAT,
+											  body, true, boat, floor_top);
+	}
+	check(f && !strcmp(f, "guest_dismount_in_hull") && !g.open,
+		"dismount-grade: the basin case fails as guest_dismount_in_hull even after the walk home succeeds");
+	vehicle_smoke_dismount_grade_open(&g, 20000u);
+	check(g.fault && !strcmp(g.fault, "guest_dismount_in_hull"),
+		"dismount-grade: the next get-off never clears a latched fault");
+	/* a clean boat get-off: feet at the top while the boat bobs 0.05 */
+	memset(&g, 0, sizeof(g));
+	vehicle_smoke_dismount_grade_open(&g, 0u);
+	bool clean = true;
+	for(uint32_t t = 0; t <= 2000u; t += 50u) {
+		float bob[6];
+		box_at(bob, -0.9F, 4.195F + ((t / 50u) % 2u ? 0.05F : 0.0F), -0.1F, 0.75F, 0.3F);
+		box_at(body, -0.9F, 4.495F, -0.1F, 0.3F, 1.8F);
+		clean = clean && !vehicle_smoke_dismount_grade_step(&g, t, true, false,
+			VSP_BOAT, body, true, bob, floor_top);
+	}
+	/* past the window the guest may go anywhere */
+	box_at(body, -0.4F, 3.0F, -0.7F, 0.3F, 1.8F);
+	clean = clean && !vehicle_smoke_dismount_grade_step(&g, 2100u, true, false,
+		VSP_BOAT, body, true, boat, floor_top);
+	check(clean, "dismount-grade: a get-off onto the boat top (bobbing 0.05) is clean, and the window ends");
+	/* graded up to the first walk input, not after it */
+	memset(&g, 0, sizeof(g));
+	vehicle_smoke_dismount_grade_open(&g, 0u);
+	box_at(body, -0.9F, 4.495F, -0.1F, 0.3F, 1.8F);
+	(void)vehicle_smoke_dismount_grade_step(&g, 0u, true, true, VSP_BOAT, body,
+											true, boat, floor_top);
+	box_at(body, -0.4F, 3.0F, -0.7F, 0.3F, 1.8F);
+	check(!vehicle_smoke_dismount_grade_step(&g, 50u, true, true, VSP_BOAT, body,
+											 true, boat, floor_top),
+		"dismount-grade: a fall after the walk started is the walker's, not the get-off's");
+	/* a pig: falling through its body is Beta (no walker collision); the
+	 * floor still holds */
+	float pig[6];
+	box_at(pig, -1.1F, 4.0F, 2.5F, 0.45F, 0.9F);
+	memset(&g, 0, sizeof(g));
+	vehicle_smoke_dismount_grade_open(&g, 0u);
+	box_at(body, -1.1F, 4.3F, 2.5F, 0.3F, 1.8F);
+	bool pig_ok = !vehicle_smoke_dismount_grade_step(&g, 0u, true, false, VSP_PIG,
+		body, true, pig, floor_top);
+	box_at(body, -1.1F, 3.0F, 2.5F, 0.3F, 1.8F);
+	f = vehicle_smoke_dismount_grade_step(&g, 50u, true, false, VSP_PIG, body,
+										  true, pig, floor_top);
+	check(pig_ok && f && !strcmp(f, "guest_dismount_below_floor"),
+		"dismount-grade: a pig get-off overlapping the pig is clean; feet below the floor fail by name");
+}
+
+/* ===== VEH-ROBOT-B22 r2 (Sol R109 P2 #2): the track follows the release ===== */
+static void case_dtrack_release(void) {
+	struct vehicle_smoke_diag_track t;
+	memset(&t, 0, sizeof(t));
+	vehicle_smoke_dtrack_press(&t, 1000u);
+	uint32_t first = 0, last = 0, done_at = 0;
+	for(uint32_t now = 1000u; now <= 20000u && !done_at; now += 50u) {
+		if(now == 4000u)
+			vehicle_smoke_dtrack_release(&t, now); /* applied 3 s late */
+		if(vehicle_smoke_dtrack_due(&t, now)) {
+			t.s[t.n].dt_ms = now - t.t0_ms;
+			if(!t.n)
+				first = now;
+			last = now;
+			t.n++;
+		}
+		if(vehicle_smoke_dtrack_done(&t, now))
+			done_at = now;
+	}
+	printf("dtrack 3 s late release: first %u last %u n %u done %u release_dt %d\n",
+		(unsigned)first, (unsigned)last, t.n, (unsigned)done_at, (int)t.release_dt_ms);
+	check(first == 4000u && t.s[0].dt_ms == 0u && t.n == VEHICLE_SMOKE_DTRACK_N
+		&& last == 6000u && t.s[t.n - 1].dt_ms == VEHICLE_SMOKE_DTRACK_MS
+		&& done_at == 6000u && t.release_dt_ms == 3000,
+		"dtrack-release: a release 3 s after the press gets its full 2 s after the release");
+	char line[VSP_LINE_CAP];
+	t.kind = "pig";
+	t.probe_kind = "boat";
+	size_t n = vehicle_smoke_diag_track_line(&t, line, sizeof(line));
+	check(n && strstr(line, "\"press_ms\":1000,\"release_dt_ms\":3000,\"t0_ms\":4000"),
+		"dtrack-release: the row names press, release delay and the anchor");
+	/* no release ever: bounded, an empty row that says so */
+	memset(&t, 0, sizeof(t));
+	vehicle_smoke_dtrack_press(&t, 0u);
+	done_at = 0;
+	bool never_due = true;
+	for(uint32_t now = 0; now <= 30000u && !done_at; now += 50u) {
+		never_due = never_due && !vehicle_smoke_dtrack_due(&t, now);
+		if(vehicle_smoke_dtrack_done(&t, now))
+			done_at = now;
+	}
+	t.kind = "pig";
+	n = vehicle_smoke_diag_track_line(&t, line, sizeof(line));
+	check(never_due && done_at == VEHICLE_SMOKE_DTRACK_WAIT_MS + 50u && t.n == 0 && n
+		&& strstr(line, "\"release_dt_ms\":-1") && strstr(line, "\"samples\":[]"),
+		"dtrack-release: no release -> done at the 12 s bound with no samples, release_dt_ms -1");
+}
+
+/* ===== VEH-ROBOT-B22 r2 (Sol R109 P2 #1): diag rows never hold completion === */
+static bool drr_emit(void* u, const char* line) {
+	(void)u;
+	if(!strncmp(line, "{\"event\":\"vehicle_diag\"", 23))
+		return false; /* observer admission refuses the diagnostic forever */
+	snprintf(drv_last, sizeof(drv_last), "%s", line);
+	drv_emits++;
+	return true;
+}
+
+static void case_diag_drain(void) {
+	struct vehicle_smoke_hooks hooks = {.emit = drr_emit,
+		.profile_done = drv_profile_done, .create_world = drv_create,
+		.autoload_conflict = drv_conflict_fn};
+	struct client_session host = {0}, guest = {0};
+	struct vehicle_smoke_ctx ctx = {.host = &host, .guest = &guest};
+	struct vehicle_smoke_actions act;
+	struct hw_run_config cfg;
+	hw_run_config_init(&cfg);
+	char* argv[] = {"x", "--cw-tel-host", "h", "--cw-profile", "host_vehicle_smoke_8m",
+		"--cw-vehicle-kind", "cart", "--cw-run-id", "r1"};
+	char err[128];
+	check(hw_run_parse_args(&cfg, 9, argv, err, sizeof(err)), "diag-drain: profile parse");
+	vehicle_smoke_reset();
+	vehicle_smoke_arm(&cfg, &hooks, "b", 2);
+	check(vehicle_smoke_diag_offer("{\"event\":\"vehicle_diag\",\"what\":\"probe_timeout\"}")
+		&& !vehicle_smoke_diag_offer("{\"event\":\"heartbeat\"}"),
+		"diag-drain: the outbox takes only vehicle_diag rows");
+	drv_create_ok = false; /* the run fails at the create (fail record queued) */
+	drv_conflict = NULL;
+	drv_done = drv_emits = 0;
+	drv_last[0] = '\0';
+	uint32_t done_ms = 0;
+	for(uint32_t ms = 0; ms <= 20000u && !done_ms; ms += 16u) {
+		ctx.now_ms = ms;
+		vehicle_smoke_frame(&ctx, &act);
+		if(drv_done)
+			done_ms = ms;
+	}
+	printf("diag-drain: profile_done at %u ms, status %s, dropped %u\n",
+		(unsigned)done_ms, drv_status, (unsigned)vehicle_smoke_diag_dropped());
+	check(drv_done == 1 && strcmp(drv_status, "fail:rig_world_create_refused") == 0
+		&& strstr(drv_last, "\"event\":\"vehicle_smoke.fail\""),
+		"diag-drain: the graded fail record is not held behind a refused diag row");
+	check(done_ms <= VEHICLE_SMOKE_DIAG_DRAIN_MS + 100u,
+		"diag-drain: profile_done comes within the diag deadline, not the 15 s drain");
+	check(vehicle_smoke_diag_dropped() == 1,
+		"diag-drain: the undeliverable diag row is dropped and counted");
+	/* r3 (Sol R112): the count reaches the completion row on the wire (the
+	 * row hw_telemetry_try_emit_profile_done formats) */
+	char done[384], legacy[384];
+	size_t dn = hw_telemetry_format_profile_done_diag(done, sizeof(done), "r1",
+		"host_vehicle_smoke_8m", "ok", hw_telemetry_profile_done_diag_dropped());
+	printf("diag-drain: completion row %s\n", done);
+	check(dn && hw_telemetry_profile_done_diag_dropped() == 1
+		&& !strcmp(done, "{\"event\":\"profile_done\",\"run_id\":\"r1\","
+				   "\"profile\":\"host_vehicle_smoke_8m\",\"status\":\"ok\","
+				   "\"diag_dropped\":1}"),
+		"diag-drain: profile_done carries diag_dropped=1 (status stays ok: ungraded)");
+	hw_telemetry_set_profile_done_diag_dropped(0);
+	(void)hw_telemetry_format_profile_done_diag(done, sizeof(done), "r1", "p",
+		"ok", hw_telemetry_profile_done_diag_dropped());
+	(void)hw_telemetry_format_profile_done(legacy, sizeof(legacy), "r1", "p", "ok");
+	check(!strcmp(done, legacy) && !strstr(done, "diag_dropped"),
+		"diag-drain: with nothing dropped the completion row is byte-identical");
+	vehicle_smoke_reset();
+}
+
 static void case_hw_run(void) {
 	struct hw_run_config cfg;
 	char err[160];
@@ -2129,6 +3156,8 @@ int main(int argc, char** argv) {
 	else if(!strcmp(which, "switch") && argc > 2) case_switch((enum vsp_kind)atoi(argv[2]));
 	else if(!strcmp(which, "guest-probes")) case_guest_probes();
 	else if(!strcmp(which, "misroute")) case_misroute();
+	else if(!strcmp(which, "predicted_mount")) case_predicted_mount();
+	else if(!strcmp(which, "guest_stale_ride")) case_guest_stale_ride();
 	else if(!strcmp(which, "death")) case_death();
 	else if(!strcmp(which, "pending-transfer")) case_pending_transfer();
 	else if(!strcmp(which, "save")) case_save();
@@ -2150,6 +3179,12 @@ int main(int argc, char** argv) {
 		case_driver_telemetry_lost();
 	}
 	else if(!strcmp(which, "hw-run")) case_hw_run();
+	else if(!strcmp(which, "cart-brake")) case_cart_brake();
+	else if(!strcmp(which, "home-stuck")) case_home_stuck();
+	else if(!strcmp(which, "diag-rows")) case_diag_rows();
+	else if(!strcmp(which, "dismount-grade")) case_dismount_grade();
+	else if(!strcmp(which, "dtrack-release")) case_dtrack_release();
+	else if(!strcmp(which, "diag-drain")) case_diag_drain();
 	else {
 		printf("unknown case '%s'\n", which);
 		return 2;

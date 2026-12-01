@@ -3,6 +3,7 @@
  * Beta reference: 1.7.3-LTS server SaveConverterMcRegion.java:27-54,
  * converMapToMCRegion converts archives without a World/player. */
 #include <assert.h>
+#include "support/test_source_path.h" /* CCACHE-FILEPATH: fixtures via CW_SOURCE_DIR */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -235,12 +236,7 @@ static void compare_case(struct client_session* c, struct server_local* s,
 	snprintf(backup_before, sizeof backup_before, "%s/%s-backup-before", root, tag);
 	if(imported) {
 		char fixture[1024];
-		strcpy(fixture, __FILE__);
-		char* sep = strrchr(fixture, '/');
-		char* winsep = strrchr(fixture, '\\');
-		if(winsep && (!sep || winsep > sep)) sep = winsep;
-		assert(sep);
-		strcpy(sep + 1, "fixtures/beta_import/world");
+		TEST_SOURCE_PATH(fixture, "tests/fixtures/beta_import/world");
 		tree_copy(fixture, original);
 	} else {
 		migration_fixture(original, version, old_health, mixed);

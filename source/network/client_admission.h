@@ -55,6 +55,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "../platform/hw_tel_diag.h"
 #include "../world.h"
 
 /* ---- (1) capacity ---- */
@@ -62,6 +63,10 @@
 struct clin_capacity_need {
 	uint32_t mem1_bytes; /* terrain + mesh bytes the server expects in MEM1 */
 	uint32_t mem2_bytes; /* ... and in MEM2 (the display-list carve, Wii) */
+	/* ADMITREUSE: how many chunk shells mem1_bytes counts
+	 * (world_local_shared_capacity_shells x _shell_charge of it); 0 = the
+	 * request does not split them out (legacy per-column sizing): no credit. */
+	uint32_t mem1_shells;
 };
 
 enum clin_capacity_result {
@@ -77,6 +82,16 @@ enum clin_capacity_result {
 /* High-bit namespace shared by the client reply mailbox and the server's
  * single outstanding guest respawn capacity request. */
 #define CLIN_RESPAWN_CAP_ID_BIT 0x40000000u
+/* JOIN-BOUND: a guest Join's RESERVE (server_local_guest.h
+ * GUEST_JOIN_CAP_ID_BIT). Its reply is LOSSLESS: a reply the server inbox
+ * refuses is kept, with its grant, and re-offered in order every client
+ * frame (clin_landing_poll) until it is taken. */
+#define CLIN_JOIN_CAP_ID_BIT 0x80000000u
+/* Join replies kept right now; and replies that could not even be kept
+ * (0 in a correct build: the server has at most two Join RESERVEs unanswered;
+ * logged and counted, its grant returned locally). */
+unsigned clin_capacity_join_replies_kept(void);
+uint32_t clin_capacity_join_replies_lost(void);
 
 typedef uint32_t clin_capacity_ticket; /* 0 = none */
 
@@ -93,6 +108,35 @@ void clin_capacity_set_budget_provider(clin_capacity_budget_fn fn);
 #define CLIN_CAP_MEM1_MARGIN (4u * 1024u * 1024u)
 #define CLIN_CAP_MEM2_MARGIN (2u * 1024u * 1024u)
 
+/* ADMITREUSE (FABLE-ADMITREUSE): on the NEW branch only, free pooled chunk
+ * shells (chunk.c pool: a free slot serves a shell with no malloc, so it takes
+ * nothing from Arena1) are credited against the SHELL part of the need:
+ *   avail  = free slots - CLIN_CAP_SHELL_HOLDBACK - shells other live tickets
+ *            still have to allocate (need shells - resident chunks) - shells
+ *            every live view ring still has to allocate (r2, R44: its target
+ *            ring columns not installed x COLUMN_HEIGHT; the requesting
+ *            actor's own source view counts its arrival core only)  (>= 0)
+ *   credit = min(avail, need shells) x slot stride (not the need's per-shell
+ *            charge: the difference stays charged), at most the shell part;
+ *   the MEM1 test compares need - credit. MEM2, would_refuse_old and the
+ *   stored ticket keep the full need; the credit is never stored (recomputed
+ *   every decision). No credit for shares, a guest respawn reserve, a request
+ *   without shells, a pool with a live fallback shell or no slab, or a live
+ *   view whose world or player cannot be read (ring_unknown). The
+ *   holdback is for unticketed pool users (slot 0's world, the source's 3x3
+ *   core kept until commit, one replacement column, far skins). The pool is
+ *   main-thread only, like this decision. Default view: chunk_shell_pool_stats
+ *   and world_local_shared_capacity_shell_charge; tests may replace it with a
+ *   Wii-shaped view (stride 1,152, charge 1,252), as the budget provider
+ *   stands in for SYS_GetArena1Size (NULL restores). */
+#define CLIN_CAP_SHELL_HOLDBACK ((SERVER_TRANSFER_LANDING_CORE_COLUMNS + 1u) * COLUMN_HEIGHT)
+struct clin_capacity_shell_view {
+	struct chunk_shell_pool_stats pool;
+	uint32_t shell_charge; /* bytes the need counts per shell */
+};
+typedef void (*clin_capacity_shell_view_fn)(struct clin_capacity_shell_view* out);
+void clin_capacity_set_shell_view_provider(clin_capacity_shell_view_fn fn);
+
 enum clin_capacity_result clin_capacity_reserve(unsigned slot,
 	const struct clin_capacity_need* need, clin_capacity_ticket* out);
 /* The same for a known world instance (the stamped CRPC_CAPACITY_REQUEST's
@@ -105,7 +149,15 @@ enum clin_capacity_result clin_capacity_reserve(unsigned slot,
  * This is per-world sharing; it does not measure the incremental column union
  * of two distant actors. A different generation in a held slot stays BUSY.
  * Generation 0 (the legacy form above) never shares. Releasing the owning
- * ticket while shares remain hands the bytes to one of them. */
+ * ticket while shares remain hands the bytes to one of them.
+ * C45: on the resident-share (host return) path the host's own departing
+ * primary world's unallocated ticket remainder is not charged when the host
+ * views it alone and no other ticket names it (client_admission.c
+ * cap_departing_credit). This entry point is a non-respawn request; the wire
+ * handler passes CLIN_RESPAWN_CAP_ID_BIT requests as respawn (never
+ * credited). Known pre-existing under-count (row SHARE-FARLAND): the share
+ * charges 0 for the arriving host's ring columns the guest's ring does not
+ * cover (up to the full ~1.26 MB on the Wii when it lands far away). */
 enum clin_capacity_result clin_capacity_reserve_world(unsigned slot,
 	uint32_t generation, const struct clin_capacity_need* need,
 	clin_capacity_ticket* out);
@@ -118,6 +170,22 @@ bool clin_capacity_release(clin_capacity_ticket ticket);
 void clin_capacity_held(uint64_t* mem1, uint64_t* mem2, unsigned* contexts);
 /* Session teardown (flag flip): drop every reservation. */
 void clin_capacity_reset(void);
+
+/* ---- C42 admit_diag: decision records (diagnostics only) ----
+ * Every RESERVE that clin_admission_handle_capacity decides, and every
+ * COMMIT/RELEASE it refuses, is copied (plain stores, no allocation, no
+ * formatting) into a small ring the main thread drains at its frame tail
+ * (main.c -> hw_telemetry_format_admit_diag -> HW_DIAG_ADMIT). A full ring
+ * overwrites its oldest record and counts it in `lost`. Owner (main) thread
+ * only, like every clin_*. Nothing here changes a decision. */
+#define CLIN_ADMIT_DIAG_RING 8u
+bool clin_admit_diag_pop(struct hw_admit_diag* out);
+/* The server thread notes (request id -> actor, source and destination
+ * dimension) just before it sends a RESERVE, so the client's record can name
+ * them. Lock-free, bounded (4 entries); a torn or missing note reads as
+ * unknown. actor: enum hw_admit_actor. */
+void clin_admit_diag_note_request(uint32_t request_id, uint8_t actor,
+	int8_t from_dim, int8_t to_dim);
 
 /* ---- (2) landing ready ---- */
 
@@ -167,6 +235,7 @@ enum clin_capacity_op {
    CLIN_CAP_OK on success, CLIN_CAP_BUSY for an unknown/stale ticket. The
    reply is offered once for ordinary requests. A refused guest-respawn RESERVE
    reply is retained and retried each client frame, including refusal results;
+   so is a refused guest-JOIN RESERVE reply (JOIN-BOUND: lossless, in order);
    other refused replies keep the existing server timeout/re-ask rule. */
 typedef bool (*clin_capacity_reply_sender)(uint32_t request_id,
 										   enum clin_capacity_result result,

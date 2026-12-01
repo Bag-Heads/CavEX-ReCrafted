@@ -52,6 +52,11 @@ size_t tex_gx_bytes(enum tex_format type, size_t width, size_t height);
 bool tex_gx_encode(enum tex_format type, const uint8_t* rgba, size_t width,
 				   size_t height, uint8_t* out);
 
+/* Update a rectangle in existing GX RGBA8 (AR/GB plane) storage. Bounds
+ * checked before writing; unaffected pixels, even in edge tiles, survive. */
+bool tex_gx_subimage_rgba32(uint8_t* out, size_t width, size_t height,
+	int x, int y, int w, int h, const uint8_t* rgba);
+
 /* One RGB5A3 texel (the tex_gfx_subimage path). */
 uint16_t tex_gx_rgb5a3(const uint8_t* rgba);
 /* Inverse of tex_gx_rgb5a3: one RGB5A3 texel to 8-bit RGBA. */

@@ -9,30 +9,22 @@
  *   CWDELETE1 <mode> <path>        mode: file | dir | tree
  *
  * Why: the space-truncating put left a stray FILE
- * "sd:/apps/CavEX/saves/CaveWii" on the card and nothing could remove
+ * "sd:/apps/cavex-recrafted/saves/CaveWii" on the card and nothing could remove
  * it without a card reader.
  *
- * Scope is the PUT allow-list (valid_sd_path), never wider, plus floors so
- * one request can never wipe something the rig cannot rebuild over the
- * network:
- *   - sd:/apps/<app>/... : file/dir need >= 2 segments below sd:/apps/
- *     (never an app dir itself); tree needs >= 3 (never a top-level app
- *     subdir such as saves/ -- one world at a time);
- *   - sd:/texturepacks/..., sd:/assets/... and sd:/beta/... : >= 1 segment below the root
- *     (never the root itself);
- *   - the exact root telemetry files of CW_STAGE_MANIFEST_PATHS: file mode;
- *   - never any ".../boot.dol" directly in an app dir (a missing boot.dol
- *     loses the HBC entry; PUT replaces it, nothing deletes it), never
- *     anything under sd:/apps/CaveWiiStage/ (this server's own app), never
- *     the token file (valid_sd_path already refuses it).
- * Every entry the tree walker removes re-passes valid_sd_path() and the
- * token check. Trailing '/' on the request is ignored. Depth and entry
+ * ReCrafted keeps its app, boot file and data-root floors. Legacy SD
+ * directory scopes allow deletion below each root, and the exact legacy
+ * root files allow file mode only. The explicit B5 fixture envelope has
+ * its own file/empty-dir policy.
+ * Every tree entry re-passes the path policy, including the token check.
+ * A single trailing '/' on the request is ignored. Depth and entry
  * count are bounded; on a bound the walk stops and reports, it never
  * silently leaves a half-answer as PASS. */
 
 #include "stage_auth.h"
 
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 enum {
@@ -56,11 +48,11 @@ static inline int cw_delete_parse_mode(const char* s, size_t n) {
 	return CW_DELETE_MODE_BAD;
 }
 
-/* Strips trailing '/' in place (keeps "sd:/"). */
+/* Strips one trailing '/' in place (keeps "sd:/"). Reject "//" first. */
 static inline void cw_delete_strip_slashes(char* path) {
 	size_t n = strlen(path);
-	while(n > 4 && path[n - 1] == '/')
-		path[--n] = '\0';
+	if(n > 4 && path[n - 1] == '/')
+		path[n - 1] = '\0';
 }
 
 /* Non-empty '/'-separated segments in s (s has no "//"). */
@@ -81,8 +73,33 @@ static inline int cw_delete_segments(const char* s) {
 /* 1 when `path` (trailing slashes already stripped) may be deleted in
  * `mode`. */
 static inline int cw_delete_target_ok(const char* path, int mode) {
-	if(mode == CW_DELETE_MODE_BAD || !valid_sd_path(path))
+	if(mode != CW_DELETE_MODE_FILE && mode != CW_DELETE_MODE_DIR &&
+	   mode != CW_DELETE_MODE_TREE)
 		return 0;
+	enum cw_stage_legacy_scope legacy = cw_stage_legacy_path(path);
+	if(legacy == CW_STAGE_LEGACY_CHILD)
+		return 1;
+	if(legacy == CW_STAGE_LEGACY_FILE)
+		return mode == CW_DELETE_MODE_FILE;
+	if(!cw_recrafted_write_path(path))
+		return 0;
+    /* Reuse the SD floors byte-for-byte for the mirrored USB app home.
+     * This is policy-only; filesystem operations keep the original path. */
+    char sd_path[CW_DELETE_PATH_MAX];
+    if(strncmp(path, "usb:/", 5) == 0) {
+        snprintf(sd_path, sizeof(sd_path), "sd:%s", path + 4);
+        path = sd_path;
+    }
+	/* Moving data below apps/ must not turn a protected data root into an
+	 * ordinary deletable app subdirectory. Keep the original root floors. */
+	const char* roots[] = {"assets", "texturepacks", "beta"};
+	for(size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+		char protected_path[96];
+		snprintf(protected_path, sizeof(protected_path), "sd:/apps/cavex-recrafted/%s", roots[i]);
+		if(ci_streq(path, protected_path)) return 0;
+		strcat(protected_path, "/");
+		if(ci_streq(path, protected_path)) return 0;
+	}
 	if(ci_has_prefix(path, "sd:/apps/CaveWiiStage/") ||
 	   ci_streq(path, "sd:/apps/CaveWiiStage"))
 		return 0;
@@ -98,14 +115,7 @@ static inline int cw_delete_target_ok(const char* path, int mode) {
 		}
 		return 1;
 	}
-	if(ci_has_prefix(path, "sd:/texturepacks/"))
-		return cw_delete_segments(path + 17) >= 1;
-	if(ci_has_prefix(path, "sd:/assets/"))
-		return cw_delete_segments(path + 11) >= 1;
-	if(ci_has_prefix(path, "sd:/beta/"))
-		return cw_delete_segments(path + 9) >= 1;
-	/* An exact manifest root file: valid_sd_path passed, so it is one. */
-	return mode == CW_DELETE_MODE_FILE;
+	return 0;
 }
 
 /* Filesystem seam. stat: 1 = looked (exists/is_dir set), 0 = could not
@@ -203,7 +213,7 @@ static inline int cw_delete_tree_walk(const struct cw_delete_fs_ops* fs,
 		memcpy(path + base + 1, name, nlen + 1);
 		int rc;
 		int exists = 0, is_dir = 0;
-		if(!valid_sd_path(path) || ci_streq(path, CW_STAGE_TOKEN_PATH)) {
+		if(!cw_delete_target_ok(path, CW_DELETE_MODE_TREE)) {
 			rc = CW_DELETE_REFUSED;
 		} else if(!fs->stat(fs->user, path, &exists, &is_dir) || !exists) {
 			rc = CW_DELETE_IO;
@@ -232,14 +242,19 @@ static inline int cw_delete_tree_walk(const struct cw_delete_fs_ops* fs,
 /* The whole verb after parsing: policy, type check, removal. `target` is
  * modified (trailing slashes stripped). *removed = entries removed (files
  * plus directories), also on a partial failure. */
-static inline int cw_stage_delete(const struct cw_delete_fs_ops* fs,
+static inline int cw_stage_delete_scoped(const struct cw_delete_fs_ops* fs,
 								  char* target, int mode,
-								  unsigned* removed) {
+								  unsigned* removed, int upstream_fixture) {
 	*removed = 0;
+	if(strstr(target, "//"))
+		return CW_DELETE_REFUSED;
 	cw_delete_strip_slashes(target);
 	if(strlen(target) >= CW_DELETE_PATH_MAX)
 		return CW_DELETE_TOO_LONG;
-	if(!cw_delete_target_ok(target, mode))
+	if(upstream_fixture ?
+	   ((mode != CW_DELETE_MODE_FILE && mode != CW_DELETE_MODE_DIR) ||
+	    !cw_upstream_fixture_path(target, mode == CW_DELETE_MODE_DIR)) :
+	   !cw_delete_target_ok(target, mode))
 		return CW_DELETE_REFUSED;
 	int exists = 0, is_dir = 0;
 	if(!fs->stat(fs->user, target, &exists, &is_dir))
@@ -271,6 +286,11 @@ static inline int cw_stage_delete(const struct cw_delete_fs_ops* fs,
 	char path[CW_DELETE_PATH_MAX];
 	memcpy(path, target, strlen(target) + 1);
 	return cw_delete_tree_walk(fs, path, 0, removed);
+}
+
+static inline int cw_stage_delete(const struct cw_delete_fs_ops* fs,
+		char* target, int mode, unsigned* removed) {
+	return cw_stage_delete_scoped(fs, target, mode, removed, 0);
 }
 
 #endif

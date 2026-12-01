@@ -32,6 +32,11 @@
 #include "input_owner.h"
 
 static struct input_owner input_owners[INPUT_LOCAL_PLAYERS];
+/* SPLITHUD-S: each local player's look pane (input_set_look_pane). Zero =
+ * never set = the whole screen. */
+static struct {
+	int y, height, screen_height;
+} input_look_pane[INPUT_LOCAL_PLAYERS];
 static struct input_inventory device_inventory;
 static input_pointer_script_fn pointer_script;
 
@@ -109,63 +114,233 @@ void input_pointer_set_script(input_pointer_script_fn script) {
 	pointer_script = script;
 }
 
-static int primary_look_sensitivity = 3;
-static bool primary_look_inverted;
+/* ---- UI card 06: personal control preferences, one set per local player.
+ * Contract in input.h. */
+#define OWNER_PREF_SLOTS INPUT_LOCAL_PLAYERS
+#define OWNER_PROFILE_CAP 17 /* CONFIG_PROFILE_ID_CAP: 1..16 [a-z0-9_] + NUL */
+#define OWNER_PREFS_DEFAULT {3, false, 0, INPUT_HINTS_ALWAYS}
+static struct input_owner_prefs owner_prefs[OWNER_PREF_SLOTS]
+	= {OWNER_PREFS_DEFAULT, OWNER_PREFS_DEFAULT};
+static char owner_profile[OWNER_PREF_SLOTS][OWNER_PROFILE_CAP]
+	= {"player1", "player2"};
+static const char* const owner_pref_keys[4]
+	= {"look_sensitivity", "invert_look", "attack_assist", "button_hints"};
+/* The flat controls.* keys every release has used belong to ONE saved
+ * profile: the one named by controls.profile. A file without that key (0.1.1
+ * and older, or a fresh one) is bound ONCE, on load, to the profile of the
+ * first player of that moment (round 2, P1-2). Every other profile keeps its
+ * values under controls.players.<id> and starts from the defaults: nobody
+ * borrows the flat keys. The flat keys stay in the file and stay current for
+ * their profile, so an older build still reads them. */
+#define OWNER_FLAT_KEY "controls.profile"
+static char owner_flat_profile[OWNER_PROFILE_CAP] = "player1";
+/* False while a player past the first has no attack-assist value of their
+ * own: they then follow the first player's switch, as every release did
+ * (round 2, P2-6). The first player's value is always their own. */
+static bool owner_assist_own[OWNER_PREF_SLOTS] = {true, false};
 
-int input_primary_look_sensitivity(void) { return primary_look_sensitivity; }
-bool input_primary_look_inverted(void) { return primary_look_inverted; }
+struct input_owner_prefs input_owner_prefs_default(void) {
+	return (struct input_owner_prefs) OWNER_PREFS_DEFAULT;
+}
 
-bool input_primary_look_set(int sensitivity, bool inverted) {
-	if(sensitivity < 1 || sensitivity > 5) return false;
-	primary_look_sensitivity = sensitivity;
-	primary_look_inverted = inverted;
+bool input_owner_prefs_valid(const struct input_owner_prefs* p) {
+	return p && p->look_sensitivity >= 1 && p->look_sensitivity <= 5
+		&& p->attack_assist >= 0 && p->attack_assist <= 2
+		&& p->button_hints >= 0 && p->button_hints < INPUT_HINTS_COUNT;
+}
+
+int input_owner_attack_assist(unsigned player) {
+	if(player >= OWNER_PREF_SLOTS)
+		return 0;
+	return owner_assist_own[player] ? owner_prefs[player].attack_assist
+									: owner_prefs[0].attack_assist;
+}
+
+struct input_owner_prefs input_owner_prefs(unsigned player) {
+	if(player >= OWNER_PREF_SLOTS)
+		return input_owner_prefs_default();
+	struct input_owner_prefs p = owner_prefs[player];
+	p.attack_assist = input_owner_attack_assist(player);
+	return p;
+}
+
+bool input_owner_prefs_set(unsigned player,
+						   const struct input_owner_prefs* prefs) {
+	if(player >= OWNER_PREF_SLOTS || !input_owner_prefs_valid(prefs))
+		return false;
+	/* A value equal to the one being followed is not a choice yet. */
+	if(prefs->attack_assist != input_owner_attack_assist(player))
+		owner_assist_own[player] = true;
+	owner_prefs[player] = *prefs;
 	return true;
 }
 
-void input_primary_look_reload(void) {
-	JSON_Object* controls = json_object(gstate.config_user.root);
-	int sensitivity = 3;
-	bool inverted = false;
-	/* Validate before conversion: config_read_int's cast is unsuitable for
-	 * unbounded/malformed JSON numbers. Missing keys retain native defaults. */
-	if(json_object_dothas_value_of_type(controls, "controls.look_sensitivity",
-										  JSONNumber)) {
-		double value = json_object_dotget_number(controls, "controls.look_sensitivity");
-		if(value >= 1 && value <= 5 && floor(value) == value)
-			sensitivity = (int)value;
-	}
-	if(json_object_dothas_value_of_type(controls, "controls.invert_look", JSONNumber))
-		inverted = json_object_dotget_number(controls, "controls.invert_look") == 1;
-	(void)input_primary_look_set(sensitivity, inverted);
-	int assist = 0; /* Off unless the user opted in */
-	if(json_object_dothas_value_of_type(controls, "controls.attack_assist",
-										  JSONNumber)) {
-		double value = json_object_dotget_number(controls, "controls.attack_assist");
-		if(value >= 0 && value <= 2 && floor(value) == value)
-			assist = (int)value;
-	}
-	(void)input_attack_assist_set(assist);
+const char* input_owner_profile(unsigned player) {
+	return player < OWNER_PREF_SLOTS ? owner_profile[player] : "";
 }
 
-static int attack_assist_level;
+static void owner_pref_key(char* out, size_t cap, const char* profile,
+						   int field) {
+	if(!strcmp(profile, owner_flat_profile))
+		snprintf(out, cap, "controls.%s", owner_pref_keys[field]);
+	else
+		snprintf(out, cap, "controls.players.%s.%s", profile,
+				 owner_pref_keys[field]);
+}
 
-int input_attack_assist_level(void) { return attack_assist_level; }
+/* Validate before conversion: config_read_int's cast is unsuitable for
+ * unbounded/malformed JSON numbers. A missing, non-numeric, fractional or
+ * out-of-range value leaves *out alone. Invert keeps its old rule (== 1). */
+static bool owner_pref_read(JSON_Object* root, const char* key, int field,
+							int* out) {
+	static const int lo[4] = {1, 0, 0, 0};
+	static const int hi[4] = {5, 1, 2, INPUT_HINTS_COUNT - 1};
+	if(!json_object_dothas_value_of_type(root, key, JSONNumber))
+		return false;
+	double value = json_object_dotget_number(root, key);
+	if(field == 1) {
+		*out = value == 1;
+		return true;
+	}
+	if(value < lo[field] || value > hi[field] || floor(value) != value)
+		return false;
+	*out = (int)value;
+	return true;
+}
+
+/* 1..16 of [a-z0-9_]: the rule of config_read_profiles, read here directly
+ * so input.c gains no link dependency. */
+static bool owner_profile_id_ok(const char* id) {
+	size_t n = 0;
+	for(; id && id[n]; n++) {
+		char ch = id[n];
+		if(n >= OWNER_PROFILE_CAP - 1
+		   || !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+				|| ch == '_'))
+			return false;
+	}
+	return n > 0;
+}
+
+/* A bad or duplicate pair falls back to the default ids: preferences must
+ * still load and save when the achievement keys are refused. */
+static void owner_profiles_reload(JSON_Object* root) {
+	static const char* const keys[OWNER_PREF_SLOTS]
+		= {"profile.player1", "profile.player2"};
+	static const char* const defaults[OWNER_PREF_SLOTS]
+		= {"player1", "player2"};
+	const char* ids[OWNER_PREF_SLOTS];
+	bool ok = true;
+	for(unsigned p = 0; p < OWNER_PREF_SLOTS; p++) {
+		JSON_Value* value = root ? json_object_dotget_value(root, keys[p])
+								 : NULL;
+		ids[p] = value ? json_value_get_string(value) : defaults[p];
+		if(!owner_profile_id_ok(ids[p]))
+			ok = false;
+	}
+	if(ok && !strcmp(ids[0], ids[1]))
+		ok = false;
+	for(unsigned p = 0; p < OWNER_PREF_SLOTS; p++)
+		snprintf(owner_profile[p], OWNER_PROFILE_CAP, "%s",
+				 ok ? ids[p] : defaults[p]);
+}
+
+/* Who owns the flat keys. An unbound file is bound here, in the in-memory
+ * config only: the key reaches the file with the next config_save, which
+ * writes the whole object, and a profile can only be renamed through one. */
+static void owner_flat_bind(JSON_Object* root) {
+	const char* bound = root ? json_object_dotget_string(root, OWNER_FLAT_KEY)
+							 : NULL;
+	if(owner_profile_id_ok(bound)) {
+		snprintf(owner_flat_profile, OWNER_PROFILE_CAP, "%s", bound);
+		return;
+	}
+	snprintf(owner_flat_profile, OWNER_PROFILE_CAP, "%s", owner_profile[0]);
+	if(root)
+		(void)json_object_dotset_string(root, OWNER_FLAT_KEY,
+										owner_flat_profile);
+}
+
+void input_owner_prefs_reload(void) {
+	JSON_Object* root = gstate.config_user.root
+		? json_object(gstate.config_user.root) : NULL;
+	owner_profiles_reload(root);
+	owner_flat_bind(root);
+	for(unsigned p = 0; p < OWNER_PREF_SLOTS; p++) {
+		int v[4] = {3, 0, 0, INPUT_HINTS_ALWAYS};
+		bool own[4] = {false, false, false, false};
+		for(int f = 0; root && f < 4; f++) {
+			char key[64];
+			owner_pref_key(key, sizeof(key), owner_profile[p], f);
+			own[f] = owner_pref_read(root, key, f, &v[f]);
+		}
+		owner_prefs[p] = (struct input_owner_prefs) {v[0], v[1] != 0, v[2],
+			v[3]};
+		owner_assist_own[p] = p == 0 || own[2];
+	}
+}
+
+bool input_owner_prefs_store(unsigned player,
+							 const struct input_owner_prefs* prefs) {
+	if(player >= OWNER_PREF_SLOTS || !input_owner_prefs_valid(prefs))
+		return false;
+	int v[4] = {prefs->look_sensitivity, prefs->invert_look ? 1 : 0,
+		prefs->attack_assist, prefs->button_hints};
+	for(int f = 0; f < 4; f++) {
+		/* A player who still follows the first player's attack assist has
+		 * no value of their own to write. */
+		if(f == 2 && !owner_assist_own[player]
+		   && prefs->attack_assist == input_owner_attack_assist(player))
+			continue;
+		char key[64];
+		owner_pref_key(key, sizeof(key), owner_profile[player], f);
+		if(!config_set_int(&gstate.config_user, key, v[f]))
+			return false;
+	}
+	return true;
+}
+
+void input_owner_look_apply(unsigned player, float* x, float* y) {
+	if(!x || !y || player >= OWNER_PREF_SLOTS) return;
+	const struct input_owner_prefs* p = &owner_prefs[player];
+	/* Skip arithmetic at the native default, preserving even signed zero. */
+	if(p->look_sensitivity != 3) {
+		float scale = .25F * (p->look_sensitivity + 1);
+		*x *= scale;
+		*y *= scale;
+	}
+	if(p->invert_look) *y = -*y;
+}
+
+int input_owner_button_hints(unsigned player) {
+	return player < OWNER_PREF_SLOTS ? owner_prefs[player].button_hints
+									 : INPUT_HINTS_ALWAYS;
+}
+
+int input_primary_look_sensitivity(void) {
+	return owner_prefs[0].look_sensitivity;
+}
+bool input_primary_look_inverted(void) { return owner_prefs[0].invert_look; }
+
+bool input_primary_look_set(int sensitivity, bool inverted) {
+	if(sensitivity < 1 || sensitivity > 5) return false;
+	owner_prefs[0].look_sensitivity = sensitivity;
+	owner_prefs[0].invert_look = inverted;
+	return true;
+}
+
+void input_primary_look_reload(void) { input_owner_prefs_reload(); }
+
+int input_attack_assist_level(void) { return owner_prefs[0].attack_assist; }
 
 bool input_attack_assist_set(int level) {
 	if(level < 0 || level > 2) return false;
-	attack_assist_level = level;
+	owner_prefs[0].attack_assist = level;
 	return true;
 }
 
 void input_primary_look_apply(float* x, float* y) {
-	if(!x || !y) return;
-	/* Skip arithmetic at the native default, preserving even signed zero. */
-	if(primary_look_sensitivity != 3) {
-		float scale = .25F * (primary_look_sensitivity + 1);
-		*x *= scale;
-		*y *= scale;
-	}
-	if(primary_look_inverted) *y = -*y;
+	input_owner_look_apply(0, x, y);
 }
 
 const struct input_inventory* input_devices(void) {
@@ -1075,6 +1250,38 @@ static uint32_t input_wpad_translate(int key, uint32_t expansion_type) {
 	return 0;
 }
 
+/* Controller feel only: one circular, rescaled deadzone for movement,
+ * neutral arming and camera look. Invalid calibration is neutral, not NaN. */
+#define INPUT_STICK_DEADZONE .25F
+static void input_stick_filter(float xy[2]) {
+	for(unsigned axis = 0; axis < 2; axis++)
+		if(!isfinite(xy[axis])) xy[axis] = 0;
+	float radius = hypotf(xy[0], xy[1]);
+	if(radius <= INPUT_STICK_DEADZONE) {
+		xy[0] = xy[1] = 0;
+		return;
+	}
+	float magnitude = (fminf(radius, 1) - INPUT_STICK_DEADZONE)
+		/ (1 - INPUT_STICK_DEADZONE);
+	xy[0] = xy[0] / radius * magnitude;
+	xy[1] = xy[1] / radius * magnitude;
+}
+static void input_device_stick(float* xy, float angle, float magnitude) {
+	if(!isfinite(angle) || !isfinite(magnitude)) {
+		xy[0] = xy[1] = 0;
+		return;
+	}
+	magnitude = glm_clamp(magnitude, 0, 1);
+	xy[0] = sinf(glm_rad(angle)) * magnitude;
+	xy[1] = cosf(glm_rad(angle)) * magnitude;
+}
+static bool input_wpad_stick_neutral(float angle, float magnitude) {
+	float xy[2];
+	input_device_stick(xy, angle, magnitude);
+	input_stick_filter(xy);
+	return xy[0] == 0 && xy[1] == 0;
+}
+
 /* ReadPending can synthesize a delayed edge into btns_h after its callback.
  * Rearm requires neutral in BOTH the fresh report and the coalesced frame. */
 static bool input_wpad_report_neutral(const WPADData* data) {
@@ -1086,14 +1293,14 @@ static bool input_wpad_report_neutral(const WPADData* data) {
 	if(data->exp.type == WPAD_EXP_NUNCHUK) {
 		if(data->btns_h & (WPAD_NUNCHUK_BUTTON_C | WPAD_NUNCHUK_BUTTON_Z))
 			return false;
-		return isfinite(data->exp.nunchuk.js.mag)
-			&& data->exp.nunchuk.js.mag <= .2F;
+		return input_wpad_stick_neutral(data->exp.nunchuk.js.ang,
+			data->exp.nunchuk.js.mag);
 	}
 	if(data->exp.type == WPAD_EXP_CLASSIC)
-		return isfinite(data->exp.classic.ljs.mag)
-			&& data->exp.classic.ljs.mag <= .2F
-			&& isfinite(data->exp.classic.rjs.mag)
-			&& data->exp.classic.rjs.mag <= .2F
+		return input_wpad_stick_neutral(data->exp.classic.ljs.ang,
+			data->exp.classic.ljs.mag)
+			&& input_wpad_stick_neutral(data->exp.classic.rjs.ang,
+				data->exp.classic.rjs.mag)
 			&& isfinite(data->exp.classic.l_shoulder)
 			&& data->exp.classic.l_shoulder <= .2F
 			&& isfinite(data->exp.classic.r_shoulder)
@@ -1122,8 +1329,8 @@ static uint32_t input_pad_translate(int key) {
 		case 406: return PAD_BUTTON_X;
 		case 407: return PAD_BUTTON_Y;
 		case 408: return PAD_TRIGGER_Z;	// GC Z shoulder (doc: SNEAK)
-		case 409: return PAD_TRIGGER_L;	// L shoulder, full digital click (doc: PLACE)
-		case 410: return PAD_TRIGGER_R;	// R shoulder, full digital click (doc: BREAK)
+		case 409: return PAD_TRIGGER_L;	// L shoulder, digital or analog (PLACE)
+		case 410: return PAD_TRIGGER_R;	// R shoulder, digital or analog (BREAK)
 		case 411: return PAD_BUTTON_START; // aka PAD_BUTTON_MENU, same bit
 		default: break;
 	}
@@ -1244,10 +1451,14 @@ void input_native_joystick(float dt, float* dx, float* dy) {
 		}
 		if(wiimote_ir_look && owner->category == INPUT_CAT_NUNCHUK) {
 			unsigned channel = input_owners[0].device.channel;
+			float ix, iy;
+			input_ir_look_axes(owner->pointer_x, owner->pointer_y,
+				input_look_pane[0].y, input_look_pane[0].height,
+				input_look_pane[0].screen_height, &ix, &iy);
 			input_ir_look(&ir_look, owner->pointer_valid,
 				(WPAD_ButtonsHeld(channel) & WPAD_BUTTON_2) != 0,
-				2 * owner->pointer_x - 1, 1 - 2 * owner->pointer_y, dt, dx, dy);
-		} else if(hypotf(owner->look_x, owner->look_y) > .2F) {
+				ix, iy, dt, dx, dy);
+		} else {
 			*dx = owner->look_x * dt; *dy = owner->look_y * dt;
 		}
 		return;
@@ -1342,6 +1553,45 @@ void input_ir_look(struct input_ir_look_state* s, bool valid, bool recenter,
 	s->y += alpha * (y - s->y);
 	*dx = s->x * dt;
 	*dy = s->y * dt;
+}
+
+void input_ir_look_axes(float px, float py, int pane_y, int pane_height,
+	int screen_height, float* x, float* y) {
+	*x = 2 * px - 1;
+	if(pane_height <= 0 || screen_height <= 0 || pane_height >= screen_height
+	   || !isfinite(py) || py < 0.0F || py > 1.0F) {
+		*y = 1 - 2 * py;
+		return;
+	}
+	float half = 0.5F * (float)pane_height;
+	float row = py * (float)screen_height;
+	*y = glm_clamp(((float)pane_y + half - row) / half, -1.0F, 1.0F);
+}
+
+
+void input_set_look_pane(unsigned player, int pane_y, int pane_height,
+	int screen_height) {
+	if(player >= INPUT_LOCAL_PLAYERS)
+		return;
+	bool was_set = input_look_pane[player].screen_height > 0;
+	bool changed = input_look_pane[player].y != pane_y
+		|| input_look_pane[player].height != pane_height
+		|| input_look_pane[player].screen_height != screen_height;
+	input_look_pane[player].y = pane_y;
+	input_look_pane[player].height = pane_height;
+	input_look_pane[player].screen_height = screen_height;
+#ifdef PLATFORM_WII
+	/* The first report only records the pane (nothing to reset yet). */
+	if(was_set && changed) {
+		if(player == 0)
+			ir_look = (struct input_ir_look_state) {0};
+		else
+			owned_ir_look[player] = (struct input_ir_look_state) {0};
+	}
+#else
+	(void)was_set;
+	(void)changed;
+#endif
 }
 
 #include "../game/autopilot.h"
@@ -1827,6 +2077,24 @@ bool input_text_mouse_pressed(enum input_button b) {
 #endif
 }
 
+/* ROBOT-SPLITMENU follow-up: see input.h. The same glyph rule as
+ * input_glyph_frame (one input_glyph_binding per role) over the same binding
+ * source input_poll fills input_map from (input_read_bindings), read fresh
+ * so it also works before the first poll (tests) -- on the console the two
+ * agree every frame. */
+void input_prompt_frame_present(struct input_player_frame* frame,
+	enum input_category family) {
+	if(!frame)
+		return;
+	frame->category = family;
+	for(int b = 0; b < IB_COUNT; b++) {
+		int keys[INPUT_MAX_BINDINGS];
+		size_t count = INPUT_MAX_BINDINGS;
+		frame->glyphs[b] = input_read_bindings((enum input_button)b, keys, &count)
+			? input_glyph_binding(family, keys, count) : -1;
+	}
+}
+
 #ifdef PLATFORM_WII
 /* The menus_dwell walker's player 1 (no controller paired) presented as the
  * floor controller so footers photograph the approved prompts; see
@@ -1962,29 +2230,39 @@ struct input_device_sample {
 };
 
 #ifdef PLATFORM_WII
-/* BUGS.md #07 (round 2): the C-stick is the GameCube page swap ("brief
- * C-stick left or right, then let it centre", docs/controls_sheet.md 2).
- * Read with the plain 0.2 stick threshold, a stiff C-stick springing back
- * overshoots past centre to the OTHER side (a second tap -> the page swaps
- * back), and a worn stick resting near 0.2 flickers on/off by itself, so the
- * inventory toggled between Inventory and Crafting with no deliberate input.
- * A direction now engages only past INPUT_CSTICK_ENGAGE and releases only
- * back inside INPUT_CSTICK_RELEASE, so one flick is one press. Feel layer
- * only (sanctioned deviation 2): the analog C-stick look path is unchanged,
- * and 940-943 have no gameplay binding. */
-#define INPUT_CSTICK_ENGAGE .5F
-#define INPUT_CSTICK_RELEASE .25F
-static void input_cstick_axis(bool* negative, bool* positive, float v) {
-	if(!isfinite(v)) v = 0;
-	if(*positive) *positive = v > INPUT_CSTICK_RELEASE;
-	else if(*negative) *negative = v < -INPUT_CSTICK_RELEASE;
-	else if(v > INPUT_CSTICK_ENGAGE) *positive = true;
-	else if(v < -INPUT_CSTICK_ENGAGE) *negative = true;
+/* GC page flick thresholds are raw origin-subtracted counts. libogc only
+ * guarantees 59 C-stick counts, so /128 with a .5 gate was unreachable.
+ * Two centred polls rearm a flick, preserving the spring-overshoot guard. */
+#define INPUT_CSTICK_ENGAGE 40
+#define INPUT_CSTICK_RELEASE 20
+struct input_cstick_state {
+	bool directions[4];
+	unsigned neutral_polls[2];
+};
+static void input_cstick_axis(bool* negative, bool* positive,
+	unsigned* neutral_polls, int v) {
+	bool centred = abs(v) <= INPUT_CSTICK_RELEASE;
+	if(*positive || *negative) {
+		if(*positive) *positive = v > INPUT_CSTICK_RELEASE;
+		else *negative = v < -INPUT_CSTICK_RELEASE;
+		if(!*positive && !*negative) *neutral_polls = centred ? 1 : 0;
+	} else if(centred) {
+		if(*neutral_polls < 2) (*neutral_polls)++;
+	} else {
+		if(*neutral_polls >= 2) {
+			if(v > INPUT_CSTICK_ENGAGE) *positive = true;
+			else if(v < -INPUT_CSTICK_ENGAGE) *negative = true;
+		}
+		/* Travel between release and engage keeps a centred stick armed. */
+		if(*positive || *negative || abs(v) > INPUT_CSTICK_ENGAGE)
+			*neutral_polls = 0;
+	}
 }
-/* latch: up, down, left, right (the 9x0..9x3 offset order). */
-static void input_cstick_latch(bool latch[4], float x, float y) {
-	input_cstick_axis(&latch[1], &latch[0], y);
-	input_cstick_axis(&latch[2], &latch[3], x);
+static void input_cstick_latch(struct input_cstick_state* state, int x, int y) {
+	input_cstick_axis(&state->directions[1], &state->directions[0],
+		&state->neutral_polls[0], y);
+	input_cstick_axis(&state->directions[2], &state->directions[3],
+		&state->neutral_polls[1], x);
 }
 #endif
 
@@ -2009,6 +2287,9 @@ static bool input_device_key(void* user, int key) {
 	if(key >= 900) {
 		int stick = (key - 900) / 10, direction = (key - 900) % 10;
 		float x = sample->sticks[stick][0], y = sample->sticks[stick][1];
+		/* Keep the existing per-axis direction gate outside the round
+		 * centre zone; tiny polar conversion residue is not a direction. */
+		if(hypotf(x, y) <= INPUT_STICK_DEADZONE) return false;
 		return direction == 0 ? y > .2F : direction == 1 ? y < -.2F
 			: direction == 2 ? x < -.2F : x > .2F;
 	}
@@ -2019,15 +2300,8 @@ static bool input_device_key(void* user, int key) {
 }
 
 #ifdef PLATFORM_WII
-static void input_device_stick(float* xy, float angle, float magnitude) {
-	xy[0] = sinf(glm_rad(angle)) * magnitude;
-	xy[1] = cosf(glm_rad(angle)) * magnitude;
-}
-#endif
-
-#ifdef PLATFORM_WII
 static struct input_device_sample device_samples[INPUT_DEVICE_COUNT];
-static bool gc_cstick_latch[4][4]; /* per GC channel; input_cstick_latch */
+static struct input_cstick_state gc_cstick_latch[4];
 static struct input_player_frame device_frames[INPUT_DEVICE_COUNT];
 
 /* Reuse the scan and the existing Probe/Data reads, once per channel, including
@@ -2051,22 +2325,26 @@ static void input_devices_poll(void) {
 				= (struct input_identity) {frame.connected, INPUT_CAT_GAMECUBE};
 			if(frame.connected) {
 				sample.buttons = PAD_ButtonsHeld(channel);
+				/* libogc returns origin-adjusted analog trigger counts. */
+				if(PAD_TriggerL(channel) > 0xAA) sample.buttons |= PAD_TRIGGER_L;
+				if(PAD_TriggerR(channel) > 0xAA) sample.buttons |= PAD_TRIGGER_R;
 				float dx, dy, magnitude;
 				input_stick_normalize(PAD_StickX(channel), PAD_StickY(channel),
 					128, &dx, &dy, &magnitude);
 				sample.sticks[3][0] = dx * magnitude;
 				sample.sticks[3][1] = dy * magnitude;
 				input_stick_normalize(PAD_SubStickX(channel), PAD_SubStickY(channel),
-					128, &dx, &dy, &magnitude);
+					75, &dx, &dy, &magnitude);
 				sample.sticks[4][0] = dx * magnitude;
 				sample.sticks[4][1] = dy * magnitude;
-				input_cstick_latch(gc_cstick_latch[channel],
-					sample.sticks[4][0], sample.sticks[4][1]);
+				input_cstick_latch(&gc_cstick_latch[channel],
+					PAD_SubStickX(channel), PAD_SubStickY(channel));
 			} else {
-				memset(gc_cstick_latch[channel], 0,
+				memset(&gc_cstick_latch[channel], 0,
 					sizeof(gc_cstick_latch[channel]));
 			}
-			memcpy(sample.cstick, gc_cstick_latch[channel], sizeof(sample.cstick));
+			memcpy(sample.cstick, gc_cstick_latch[channel].directions,
+				sizeof(sample.cstick));
 		} else {
 			uint32_t type = WPAD_EXP_NONE;
 			bool attached = WPAD_Probe(channel, &type) == WPAD_ERR_NONE;
@@ -2133,11 +2411,19 @@ static void input_devices_poll(void) {
 			}
 		}
 		frame.category = sample.category;
+		bool sticks_neutral = true;
+		for(unsigned j = 0; j < 5; j++) {
+			float xy[2] = {sample.sticks[j][0], sample.sticks[j][1]};
+			input_stick_filter(xy);
+			sticks_neutral &= xy[0] == 0 && xy[1] == 0;
+		}
 		unsigned look = sample.category == INPUT_CAT_GAMECUBE ? 4 :
 			sample.category == INPUT_CAT_CLASSIC_CONTROLLER	  ? 2 :
 																0;
-		frame.look_x = sample.sticks[look][0];
-		frame.look_y = sample.sticks[look][1];
+		float look_xy[2] = {sample.sticks[look][0], sample.sticks[look][1]};
+		input_stick_filter(look_xy);
+		frame.look_x = look_xy[0];
+		frame.look_y = look_xy[1];
 		/* Classic ignores the resting Remote's buttons and IR. All physical
 		 * controls in its own family, including unbound ones, must be neutral.
 		 */
@@ -2153,11 +2439,7 @@ static void input_devices_poll(void) {
 		   && (input_device_key(&sample, 100)
 			   || input_device_key(&sample, 101)))
 			neutral = false;
-		for(unsigned j = 0; j < 5; j++)
-			for(unsigned axis = 0; axis < 2; axis++)
-				if(!isfinite(sample.sticks[j][axis])
-				   || fabsf(sample.sticks[j][axis]) > .2F)
-					neutral = false;
+		neutral &= sticks_neutral;
 		struct input_device device
 			= {index < 4 ? INPUT_DEVICE_WPAD : INPUT_DEVICE_GAMECUBE, channel};
 		/* ---- SEAM S1, site 3 (docs/chat_login_profile.md 1.1) -------------
@@ -2177,6 +2459,9 @@ static void input_devices_poll(void) {
 		input_inventory_poll(&device_inventory, device, identity, cl_connected,
 							 cl_fresh, cl_neutral, now, input_owners,
 							 INPUT_LOCAL_PLAYERS);
+		input_inventory_stick_hint(&device_inventory, device,
+			cl_connected && cl_fresh && !sticks_neutral, now,
+			input_owners, INPUT_LOCAL_PLAYERS);
 		/* A wired GameCube pad passes supported=false on both feeds: the
 		 * approved map forbids an impossible GameCube battery or IR event. */
 		input_inventory_battery(&device_inventory, device,
@@ -3041,16 +3326,26 @@ void input_player_look(unsigned player, float dt, float* dx, float* dy) {
 	if(wiimote_ir_look && owner->category == INPUT_CAT_NUNCHUK
 	   && input_player_device(player, &device)
 	   && device.kind == INPUT_DEVICE_WPAD) {
+		float ix, iy;
+		input_ir_look_axes(owner->pointer_x, owner->pointer_y,
+			input_look_pane[player].y, input_look_pane[player].height,
+			input_look_pane[player].screen_height, &ix, &iy);
 		input_ir_look(&owned_ir_look[player], owner->pointer_valid,
 			(WPAD_ButtonsHeld(device.channel) & WPAD_BUTTON_2) != 0,
-			2 * owner->pointer_x - 1, 1 - 2 * owner->pointer_y, dt, dx, dy);
+			ix, iy, dt, dx, dy);
+		input_owner_look_apply(player, dx, dy);
 		return;
 	}
 #endif
-	/* Match the WPAD neutral gate. A measured Classic resting bias of
-	 * -0.125 was admitted as neutral but exceeded the old 0.1 look gate. */
+	/* Wii samples already share the radial deadzone with neutral arming. */
+#ifdef PLATFORM_WII
+	{
+#else
 	if(hypotf(owner->look_x, owner->look_y) > .2F) {
+#endif
 		*dx = owner->look_x * dt;
 		*dy = owner->look_y * dt;
+		/* UI card 06: the guest's OWN look speed / invert, once. */
+		input_owner_look_apply(player, dx, dy);
 	}
 }

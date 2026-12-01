@@ -238,10 +238,9 @@ bool worldgen_lake(struct wgen_world* w, struct java_random* rand, int x, int y,
 
 	Chest loot is now MATERIALISED through w->set_chest -- each rolled item is
 	placed at its nextInt(27) slot, faithful to Beta's getDungeonLootItem (a
-	later item overwrites an earlier slot, as setInventorySlotContents does). The
-	sole exception is music discs (item id 2256/2257, beyond the fork's
-	ITEMS_MAX): their slot is occupied but left empty, so the RNG and every other
-	item stay byte-exact.
+	later item overwrites an earlier slot, as setInventorySlotContents does),
+	music discs included (record "13"/"cat", ids 2256/2257: WorldGenDungeons.java:109,
+	1 in 110 per roll, stack 1). The disc slot was left empty until 2026-11-06.
 
 	FH-17: the spawner's mob type is MATERIALISED through w->set_spawner as a
 	Beta MobSpawner tile entity (EntityId string), not the block's metadata

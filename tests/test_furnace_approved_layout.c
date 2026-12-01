@@ -26,6 +26,7 @@
 #include "game/gui/container_compact.h"
 #include "game/gui/container_menu.h"
 #include "game/gui/menu_header.h"
+#include "graphics/gui_util.h"
 #include "block/blocks.h"
 #include "item/items.h"
 #include "item/window_container.h"
@@ -45,19 +46,43 @@ static void check_simultaneous(int height) {
  bool seen[FURNACE_SIZE]={0};
  for(size_t k=0;k<v.count;k++){
   assert(v.slots[k].slot<FURNACE_SIZE&&!seen[v.slots[k].slot]);seen[v.slots[k].slot]=true;
-  for(size_t j=0;j<k;j++)assert(v.slots[k].x>=v.slots[j].x+36||v.slots[j].x>=v.slots[k].x+36||v.slots[k].y>=v.slots[j].y+36||v.slots[j].y>=v.slots[k].y+36);
+  int ek=container_slot_extent(&v.menu,&v.slots[k]);
+  for(size_t j=0;j<k;j++){int ej=container_slot_extent(&v.menu,&v.slots[j]);
+   assert(v.slots[k].x>=v.slots[j].x+ej||v.slots[j].x>=v.slots[k].x+ek||v.slots[k].y>=v.slots[j].y+ej||v.slots[j].y>=v.slots[k].y+ek);}
  }
+ /* UI card 15 (r4-furnace-*-hb2, one hotbar): the bag on 40 px cells from
+  * 140,210 (split: the bag box, 28 px from 263,41); the hotbar is NOT in
+  * the window -- its 9 descriptors are the live HUD cells. */
+ bool full=height==480;int s=full?40:28;
  for(size_t k=0;k<36;k++){
   assert(v.slots[3+k].slot==3+k);
-  assert(v.slots[3+k].x==(height==480?158:272)+(int)(k%9)*36);
-  assert(v.slots[3+k].y==(height==480?206:40) /* B3: up 14 */+(int)(k/9)*36+(k>=27?4:0));
+  if(k>=27){
+   assert(container_menu_live_index(&v.menu,3+k)==(int)k-27);
+   if(!full){
+    /* DESIGN-BUILD 11-22 (lane 1 handoff; r20 / r21 split containers, lower pane b = 12): the hotbar is the Inventory box's own row at
+     * (330 + 30 k, b+121), still the menu's live row */
+    assert(v.slots[3+k].x==330+((int)k-27)*30&&v.slots[3+k].y==12+121&&container_slot_extent(&v.menu,&v.slots[3+k])==30);
+    continue;
+   }
+   struct gutil_button_bounds cell=container_live_hotbar_cell(640,height,(int)k-27);
+   assert(v.slots[3+k].x==cell.x&&v.slots[3+k].y==cell.y&&container_slot_extent(&v.menu,&v.slots[3+k])==cell.width);
+   continue;
+  }
+  /* split (r20-fable-furnace-split): the bag on 30 px cells from (330, b+27) */
+  if(!full)s=30;
+  assert(v.slots[3+k].x==(full?140:330)+(int)(k%9)*s);
+  assert(v.slots[3+k].y==(full?210:12+27)+(int)(k/9)*s);
  }
- assert(v.slots[0].x==(height==480?248:74)&&v.slots[0].y==(height==480?71:55));
+ /* machine slots = the art's own frames: round 4 full screen; split, Beta's
+  * art at 2x at (65, b+37): input (95, b+37), fuel (95, b+109), output (207, b+65) */
+ assert(v.slots[0].x==(full?240:95)&&v.slots[0].y==(full?64:12+37));
+ assert(v.slots[1].x==(full?240:95)&&v.slots[1].y==(full?136:12+109));
+ assert(v.slots[2].x==(full?352:207)&&v.slots[2].y==(full?92:12+65));
  size_t selected=v.menu.selected;struct container_input input={.page=true};
  assert(!container_compact_step(&v,&wc,7,&input,.016F,container_menu_send,NULL));
  assert(v.view==0&&v.menu.selected==selected);
  size_t target=v.count-1;v.menu.selected=0;v.menu.focus=(struct gutil_menu_focus){0};
- input=(struct container_input){.pointer_valid=true,.pointer_x=v.slots[target].x+35.5F,.pointer_y=v.slots[target].y+35.5F};
+ input=(struct container_input){.pointer_valid=true,.pointer_x=v.slots[target].x+(full?35.5F:29.5F),.pointer_y=v.slots[target].y+(full?35.5F:29.5F)};
  container_menu_focus_step(&v.menu,v.slots,v.count,0,0,&input,.016F);
  assert(v.menu.pointer_on_slot&&v.menu.selected==target);
  windowc_destroy(&wc);
@@ -110,11 +135,15 @@ static void test_distinct_space(void) {
 		struct window_container wc;
 		assert(windowc_create(&wc, WINDOW_TYPE_FURNACE, FURNACE_SIZE));
 		for(size_t k = 0; k < v.count; k++) {
-			struct menu_rect slot = {v.slots[k].x, v.slots[k].y, 32, 32};
-			assert(!menu_rect_overlap(&slot, &head));
-			assert(!menu_rect_overlap(&slot, &c.notice));
-			/* ... nor into the footer prompt row (drawn at y 196). */
-			assert(slot.y + slot.h <= 196);
+			int e = container_slot_extent(&v.menu, &v.slots[k]);
+			struct menu_rect slot = {v.slots[k].x, v.slots[k].y, e, e};
+			/* DESIGN-BUILD 11-22 (lane 1 handoff; r20 / r21 split containers, lower pane b = 12): the boxes start at row b+7 = 19, so the old
+			 * 16..40 header band is no longer part of this screen; the cells stay
+			 * under the 14 px title row (rows 24..37) and above the hint band
+			 * (b+176 = 188) */
+			(void)head;
+			assert(slot.y >= 12 + 27);
+			assert(slot.y + slot.h <= 12 + 176);
 		}
 		struct container_input page = {.page = true};
 		container_compact_step(&v, &wc, 7, &page, 0.016f, container_menu_send,

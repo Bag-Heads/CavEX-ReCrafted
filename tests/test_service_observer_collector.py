@@ -190,6 +190,7 @@ class ObserverTest(unittest.TestCase):
             'g9_capture_pending()': 'capture_pending',
             'service_observer_hold_transport()': 'observer_pending',
             'cw_tel_drained(&s_sender_ring)': 'fifo_drained',
+            '__atomic_load_n(&s_completion.state, __ATOMIC_ACQUIRE)': 'completion_state',
             '!strncmp(line, "{\\\"event\\\":\\\"profile_done\\\",", 24)': 'is_done',
         }
         for old, new in replacements.items():
@@ -233,13 +234,21 @@ class ObserverTest(unittest.TestCase):
 
     def test_final_before_profile_done_and_no_client_model(self):
         src = self.source("source/platform/hw_telemetry.c")
-        profile = src.split("void hw_telemetry_emit_profile_done", 1)[1].split("void hw_telemetry_quiesce", 1)[0]
+        profile = src.split("bool hw_telemetry_try_emit_profile_done", 1)[1].split("void hw_telemetry_emit_profile_done", 1)[0]
         final = "service_observer_request(true)" in profile
         sender = src.split("static void* sender_entry", 1)[1].split("if(TEL_LOAD(s_stop.requested))", 1)[0]
         pump = next(line.strip() for line in sender.splitlines() if "service_observer_pump" in line)
         # These are the production sender's two final-tail prerequisites.
         hold = self.condition(sender, "if(line && !TEL_LOAD(s_stop.requested)")
         quiesce = self.condition(sender, "if(TEL_LOAD(s_quiesce_requested)")
+        # ENDRECORDS retains a final pair outside the FIFO while admission is
+        # pending. An empty FIFO alone must not let the sender quiesce.
+        state = dict(s_quiesce_requested=True, s_quiesced=False,
+                     fifo_drained=True, s_pull=True, s_client_sock=0,
+                     observer_pending=False)
+        for completion in (0, 1, 2, 3):
+            self.assertEqual(self.sender_condition(quiesce, completion_state=completion,
+                                                  **state), completion != 1)
         for client in (False, True):
             for capture in (False, True):
                 with self.subTest(client=client, capture=capture):
@@ -255,7 +264,7 @@ class ObserverTest(unittest.TestCase):
                             elif step >= 50:
                                 pending = 0  # terminal 1 s deadline at 20 ms/pump
                         state = dict(line=True, is_done=True, s_stop_requested=False,
-                            s_quiesced=False, g9_pumped=g9_pumped,
+                            s_quiesced=False, g9_pumped=g9_pumped, completion_state=2,
                             capture_pending=bool(capture_rows), observer_pending=bool(pending),
                             s_quiesce_requested=True, fifo_drained=done,
                             s_pull=True, s_client_sock=0 if client else -1)

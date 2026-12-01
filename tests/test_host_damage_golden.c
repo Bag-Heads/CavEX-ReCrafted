@@ -90,7 +90,16 @@
  * hit). */
 /* pre-V6 pin (P=090d8948a): 0x57d97e67f436f9dd.
  * FAST re-pin (maintainer 2026-10-11): first divergence RPC envelope509 type66->type1 in source/network/server_local.c:14731 (d86e8d673/90cf80703). */
-#define GOLDEN_RPC UINT64_C(0x1415c8674031877a)
+/* PARITY-C1: independent HEAD-tape transform (C1/host_oracle.py), not a
+ * candidate capture. Entity:175-190 adds entry draws 15..81 and 84..150;
+ * Living hurt/death pitches use 82..83, 151..152 and 153..154. Two splash
+ * RPCs precede the quench/drowning calls: 962 -> 964. All other serialized
+ * bytes and every STATE fold equal HEAD 51c475c05. See RESULT-C1.md. */
+#define GOLDEN_RPC UINT64_C(0x2913466317dc8d64)
+/* FIRE-OVERLAY r2 (Fable N2): the solo host's CRPC_LOCAL_PLAYER_FIRE is on
+ * change only. This script publishes exactly 3 (first publish not burning,
+ * ignition, burn-out); a per-tick regression would send ~one per tick. */
+#define GOLDEN_FIRE_RPCS 3ul
 
 #define FNV_BASIS UINT64_C(14695981039346656037)
 #define FNV_PRIME UINT64_C(1099511628211)
@@ -152,8 +161,18 @@ static uint64_t hash_item(uint64_t h, const struct item_data* it) {
 	return h;
 }
 
+static unsigned long s_fire_rpcs;
+
 static void observe_send(const struct client_rpc* call, void* user) {
 	(void)user;
+	/* FIRE-OVERLAY (B48 bug 2): the solo host's presentation-only burning flag
+	 * (CRPC_LOCAL_PLAYER_FIRE, on change) is new to the single-player stream.
+	 * It is counted apart and kept OUT of the order hash, so GOLDEN_RPC still
+	 * proves every other envelope byte-identical to the pre-fix stream. */
+	if(call->type == CRPC_LOCAL_PLAYER_FIRE) {
+		s_fire_rpcs++;
+		return;
+	}
 	s_rpc_count++;
 	int type = (int)call->type;
 	s_rpc_hash = hash_bytes(s_rpc_hash, &type, sizeof(type));
@@ -298,13 +317,14 @@ static void eat(struct server_local* s, uint16_t food, bool expect_heal) {
 struct result {
 	uint64_t state, rpc;
 	unsigned steps;
-	unsigned long rpcs, health_rpcs;
+	unsigned long rpcs, health_rpcs, fire_rpcs;
 };
 
 static struct result run(void) {
 	s_state_hash = FNV_BASIS;
 	s_rpc_hash = FNV_BASIS;
 	s_rpc_count = 0;
+	s_fire_rpcs = 0;
 	s_health_rpcs = 0;
 	s_step = 0;
 
@@ -537,14 +557,16 @@ static struct result run(void) {
 
 	struct result r = {.state = s_state_hash, .rpc = s_rpc_hash,
 					   .steps = s_step, .rpcs = s_rpc_count,
-					   .health_rpcs = s_health_rpcs};
+					   .health_rpcs = s_health_rpcs,
+					   .fire_rpcs = s_fire_rpcs};
 	/* Non-vacuity: the script must actually have moved the pipeline. */
 	assert(s->player.health <= 0 && s->player.has_death_pos);
 	assert(r.steps >= 25 && r.rpcs > 0 && r.health_rpcs > 20);
 
 	printf("host_damage state=%016" PRIx64 " rpc=%016" PRIx64
-		   " steps=%u rpcs=%lu health_rpcs=%lu tick=%u\n",
-		r.state, r.rpc, r.steps, r.rpcs, r.health_rpcs, s->world.current_tick);
+		   " steps=%u rpcs=%lu health_rpcs=%lu fire_rpcs=%lu tick=%u\n",
+		r.state, r.rpc, r.steps, r.rpcs, r.health_rpcs, s_fire_rpcs,
+		s->world.current_tick);
 	fflush(stdout);
 	split_destroy(s);
 	if(attr_bytes) { assert(fflush(attr_bytes) == 0); assert(fflush(attr_map) == 0); }
@@ -577,6 +599,12 @@ int main(void) {
 			PRIx64 " (base 14a84643)\n",
 			a.state, GOLDEN_STATE);
 		assert(false && "host damage STATE diverged from the pre-actor golden");
+	}
+	if(a.fire_rpcs != GOLDEN_FIRE_RPCS || b.fire_rpcs != GOLDEN_FIRE_RPCS) {
+		fprintf(stderr,
+			"test_host_damage_golden: fire RPCs %lu/%lu != GOLDEN %lu\n",
+			a.fire_rpcs, b.fire_rpcs, GOLDEN_FIRE_RPCS);
+		assert(false && "solo host fire flag is no longer on-change only");
 	}
 	if(a.rpc != GOLDEN_RPC) {
 		fprintf(stderr,

@@ -99,8 +99,15 @@ bool inventory_click_pre(struct inventory* inv, enum window_type type,
 			|| (slot == 5 && cursor.id == 86))) return false;
 		if(!output.id) {
 			inv->items[slot] = cursor;
-			inv->items[slot].count = 1;
-			if(!--inv->picked_item.count) inventory_clear_picked_item(inv);
+			if(cursor.count > 1) {
+				inv->items[slot].count = 1;
+				inv->picked_item.count--;
+			} else {
+				/* PR-SAVE-B r3: a cursor of 1 or an imported Count 0 moves
+				 * whole; placing "one" from Count 0 would wrap the uint8
+				 * cursor to 255 (same signed difference as inventory.c). */
+				inventory_clear_picked_item(inv);
+			}
 			changed(changes, slot);
 			changed(changes, SPECIAL_SLOT_PICKED_ITEM);
 			return false;
@@ -244,7 +251,12 @@ struct item_data inventory_click_predict(struct inventory* inv, enum window_type
 	size_t slot, bool right, bool quick) {
 	if(quick) return inventory_transfer(inv, type, slot, NULL, NULL);
 	struct item_data expected = inv->items[slot];
-	if(inventory_click_pre(inv, type, slot, right, NULL, NULL))
+	/* N1STONE r3: the server refuses a pinned click before its pre_action
+	 * (inventory_action); predict the same refusal, or the client cleared a
+	 * pinned output and the server, accepting the matching pre-click stack,
+	 * sent no correction (a ghost count survived the ack). */
+	if(!inventory_click_pin_refused(inv, slot)
+	   && inventory_click_pre(inv, type, slot, right, NULL, NULL))
 		inventory_action(inv, NULL, slot, right, NULL);
 	inventory_click_post(inv, type, slot, NULL);
 	return expected;

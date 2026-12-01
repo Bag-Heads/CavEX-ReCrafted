@@ -67,7 +67,6 @@
 #include "network/server_local_state.h" // full server state (split from server_local.h)
 #include "network/server_world.h"
 #include "platform/thread.h"
-#include "support/clin_drain.h"
 #include "support/drain_quiesce.h" /* quiesce-0926 */
 
 static char s_fixture_TMP_WORLD[128]; /* was #define TMP_WORLD='test_animal_interact_tmp' (a literal) */
@@ -419,8 +418,10 @@ int main(void) {
 	chicken->data.monster.egg_timer = 4321;
 
 	size_t wool_saved = count_items(BLOCK_WOOL, -1);
+	/* The background drain is the only inbox consumer; main only flushes. */
+	while(!clin_rpc_flush_pending())
+		test_drain_quiesce();
 	test_drain_quiesce();
-	test_clin_drain();
 	assert(server_world_save_chunk(&s.world, true, 0, 0));
 	assert(!server_world_is_chunk_loaded(&s.world, 0, 0));
 	assert(count_monsters(MONSTER_SHEEP) == 0);
@@ -799,8 +800,9 @@ int main(void) {
 		mid->data.egg.age = 2000;
 		assert(server_local_test_entity_join(&s, id));
 	}
+	while(!clin_rpc_flush_pending())
+		test_drain_quiesce();
 	test_drain_quiesce();
-	test_clin_drain();
 	assert(server_world_save_chunk(&s.world, true, 0, 0));
 	assert(!server_world_is_chunk_loaded(&s.world, 0, 0));
 	assert(count_type(ENTITY_SNOWBALL) == 0);
@@ -831,7 +833,18 @@ int main(void) {
 		no_drop->health = 0;
 		for(int tick = 1; tick <= 2; tick++) {
 			(void)jrand_next_int_bound(&before, 1000);
+			/* Slime.onUpdate:45-59 runs AFTER super, even for corpses.
+			 * This size-2 fixture starts airborne and lands on tick 2:
+			 * 2*8 pairs = 32 floats, no size>2 sound pitch. */
+			if(no_drop_ids[i] == MONSTER_SLIME_MEDIUM && tick == 2) {
+				assert(!no_drop->on_ground);
+				for(unsigned draw = 0; draw < 32; draw++)
+					before.seed = (before.seed * UINT64_C(0x5deece66d) + 11)
+						& UINT64_C(0xffffffffffff);
+			}
 			assert(!no_drop->tick_server(no_drop, &s));
+			if(no_drop_ids[i] == MONSTER_SLIME_MEDIUM && tick == 2)
+				assert(no_drop->on_ground);
 			assert(no_drop->data.monster.death_loot_dropped);
 			assert(no_drop->data.monster.death_time == tick);
 			assert(count_type(ENTITY_ITEM) == items_before);
@@ -839,7 +852,7 @@ int main(void) {
 				? "wolf no-drop death" : "medium-slime no-drop death", no_drop, before);
 		}
 	}
-	puts("  S7: wolf/slime deaths consume only the corpse sound-scheduler roll");
+	puts("  S7: corpse scheduler and medium-slime landing draws match Beta");
 
 	/* Positive base-drop control: scheduler then one count draw, actual pork
 	 * quantity/id, then only the scheduler on repeat. Item construction uses a separate stream;

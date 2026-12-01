@@ -74,7 +74,11 @@ static inline void input_owner_latch(struct input_owner* owner,
 		|| owner->frame.category != sample->category;
 	if(changed || !sample->connected) owner->look_blocked = true;
 	if(sample->connected && isfinite(sample->look_x) && isfinite(sample->look_y)
+#ifdef PLATFORM_WII
+	   && sample->look_x == 0 && sample->look_y == 0)
+#else
 	   && fabsf(sample->look_x) <= .2F && fabsf(sample->look_y) <= .2F)
+#endif
 		owner->look_blocked = false;
 	if(owner->look_blocked || !isfinite(next.look_x) || !isfinite(next.look_y))
 		next.look_x = next.look_y = 0;

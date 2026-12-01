@@ -39,6 +39,9 @@
 #include "play_session.h"
 #include "screen.h"
 #include "widget_osk.h"
+#include "menu_header.h" /* UI card 04: safe area, tab strip */
+#include "r20_paint.h" /* call 5: Load's title strip */
+#include "screen_world_editor.h" /* UI card 04: the shared editor look */
 
 /* Beta GuiCreateWorld, cited from [740c583 GuiCreateWorld]:
  *   initGui: name field (w/2-100, y=60, 200x20, max 32, default
@@ -65,8 +68,10 @@
  * docs/ui_design/create_world_console_2026-09-01.md (the approved design; it
  * supersedes the layout half of osk_create_world_2026-08-15.md):
  *   - Beta's Tab-toggles-two-fields + mouse-click focus becomes four screen
- *     rows in Beta's visual order (Name -> Seed | New seed -> Game Mode ->
- *     Create world | Details | Cancel, wrapping) driven by the D-pad -- a Wii
+ *     rows in Beta's visual order (Name -> Seed -> Game mode -> Create
+ *     world | Back, wrapping; UI card 04: no New seed / Random key and no
+ *     Details card -- a blank seed is Beta's random seed, maintainer ruling
+ *     on R-UI04a P2-3) driven by the D-pad -- a Wii
  *     has no Tab key and no mouse (ui-build-1026 T05; see "Screen" below).
  *     The IR pointer focuses the same controls, so pointer and d-pad always
  *     agree on ONE focus.
@@ -148,6 +153,9 @@ static void cworld_derive_folder(const char* name, char* out, size_t out_cap) {
 		}
 	}
 
+	/* Keep the folder visible in the save list; the display name stays intact. */
+	if(out[0] == '.') out[0] = '_';
+
 	/* MathHelper.stringNullOrLengthZero -> "World"
 	 * [740c583 GuiCreateWorld.calcSaveDirName]. */
 	if(!out[0])
@@ -220,61 +228,24 @@ static bool cworld_resolve_seed(const char* text, int64_t* out) {
 	return true;
 }
 
-/* Java Long.toString for the "New seed" button: the decimal text that
- * cworld_java_parse_long reads back to the same value. */
-static void cworld_format_long(int64_t v, char* out, size_t cap) {
-	snprintf(out, cap, "%lld", (long long)v);
-}
-
 /* ---- Screen ------------------------------------------------------------
- *
- * THE APPROVED CREATE SCREEN (tmp/jobs/design-round-1026c/opus/opus-B-create
- * .png + NOTES.md section B, ui-build-1026 T05). Beta's own form in Beta's own
- * order [GuiCreateWorld.drawScreen l.120-124 + initGui l.26-31 in
- * mcb173-retromcp]: the title, "World Name" label (y 47), the name field
- * (y 60), "Will be saved in: <folder>" (y 85), "Seed for the World Generator"
- * (y 104), the seed field (y 116), "Leave blank for a random seed" (y 140),
- * then Create + Cancel. Labels are Beta's en_US.lang strings in the frontend's
- * sentence case, as the approved mock draws them.
- *
- * CavEX additions, each approved:
- *   - "New seed" beside the seed field (mock): fills a VISIBLE random number,
- *     so the player can note the seed before creating. Create then reads it
- *     through the unchanged Beta chain (parseLong), so the world gets exactly
- *     the number shown. A blank seed still means a random seed at create time.
- *   - Game mode (creative exception, docs/creative_mode.md), Survival default.
- *   - DETAILS (separately approved 2026-10-25, design-hub-1024/investigate
- *     item 1: "Left/Right reach Details and the Details card fits all 4
- *     lines"). The approved create mock has NO Details control (its Cancel
- *     replaced the old Details button). Reconciliation, documented rather than
- *     invented: Details sits IN the mock's own action row, between Create
- *     world and Cancel, so RIGHT from Create world reaches it and LEFT from
- *     Cancel reaches it. The mock's two buttons keep their order, height and
- *     y; only their widths shrink to make room (Create 268 -> 212, Cancel
- *     160 -> 108). The card is wider than before and WRAPS its lines, so all
- *     four are shown whole.
- *   - "+" = Create world from anywhere on the form, "1" = Back (mock footer).
- *
- * The approved mock has no Load/Create/Join strip, so this screen no longer
- * draws one: Cancel / Back returns to the Load tab (Beta's Cancel returns to
- * the parent screen [GuiCreateWorld.actionPerformed id 1]), whose own strip
- * still reaches Join. The play_session draft is unchanged: leaving stores the
- * form, re-entering restores it, and only a successful create or a fresh title
- * entry drops it.
- *
- * Every control has ONE rect function (cworld_target_rect) used for BOTH the
- * draw and the hit test. cworld_form_model.c still owns the text, the mode,
- * the editor and Beta's enable rule; this screen owns the visual order and the
- * sub-focus the model has no row for:
- *     Name                        -> CWORLD_ROW_NAME
- *     Seed field / New seed       -> CWORLD_ROW_SEED   (+ seed_sub)
- *     Survival / Creative         -> CWORLD_ROW_MODE   (+ which is lit)
+ * UI card 04 replaced the approved B-create composition (Name / Seed + New
+ * seed / two mode buttons / Create world | Details | Cancel, no tab strip)
+ * with the LOCKED Create tab described at "THE LOCKED CREATE TAB" below.
+ * cworld_form_model.c still owns the text, the mode, the editor and Beta's
+ * enable rule; this screen owns the visual order (Name, Seed, Game mode,
+ * Create world | Back, with the tab strip above) and the tab sub-focus the
+ * model has no row for:
+ *     Load / Create / Join tabs   -> tab_focus 0..2 (the model row is kept)
+ *     World name                  -> CWORLD_ROW_NAME
+ *     Seed (optional)             -> CWORLD_ROW_SEED
+ *     Game mode                   -> CWORLD_ROW_MODE
  *     Create world                -> CWORLD_ROW_CREATE
- *     Details / Cancel            -> CWORLD_ROW_CANCEL (+ action_sub)
- * The model's own Up/Down ring (Name, Mode, Seed, ...) is NOT used here: the
- * approved visual order puts the seed above the mode, so Up/Down walk the
- * SCREEN rows below and set the model row with cworld_form_set_focus (which
- * still refuses a disabled Create and is a no-op while editing). */
+ *     Back                        -> CWORLD_ROW_CANCEL
+ * The model's own Up/Down ring (Name, Mode, Seed, ...) is NOT used here:
+ * Up/Down walk the SCREEN rows and set the model row with
+ * cworld_form_set_focus (which still refuses a disabled Create and is a
+ * no-op while editing). */
 
 /* The canvas: 640x480, scaled by height/480 and centred, exactly as the title
  * and the Load tab map theirs. */
@@ -295,81 +266,55 @@ static int cw_x(const struct cworld_canvas* c, int v) {
 	return c->ox + cw_d(c, v);
 }
 
-/* Header: the Load tab's own title/subtitle numbers. */
-#define CW_HEAD_X 88
-#define CW_HEAD_Y 14
-#define CW_HEAD_FONT 26
-#define CW_SUB_RIGHT 552
-#define CW_SUB_Y 18
-#define CW_SUB_W 226
-#define CW_SUB_FONT 15
+/* THE LOCKED CREATE TAB (UI card 04; DESIGN-LOCK "Create = Astra + game-mode
+ * cycling (D-pad to row, A switches)", bAB2-astra-create*.png), canvas units:
+ *   tabs Load/Create/Join   screen_play_tabs_layout (the Load tab's strip)
+ *   light card              42,88 556x330 (the play tabs' one box)
+ *   title strip             54,100 532x30 "New world" (Load's strip, call 5)
+ *   rows                    56,138 / 56,190 / 56,242, 528x42: World name,
+ *                           Seed (optional), Game mode -- label left, value
+ *                           right; the focused row is the one blue highlight
+ *   two lines               56,300 / 56,322: what the Game mode row does (or
+ *                           a failed create, in red)
+ *   actions                 56,364 260x40 Create world | 324,364 260x40 Back
+ *                           (Load's button row, call 5)
+ *   hint row                Move (legend) / A Edit|Switch to X|Select /
+ *                           -+ Tab / Back, card 01's locked row
+ * A on Game mode switches Survival <-> Creative (cworld_form_cycle_mode);
+ * LEFT/RIGHT never change it. "+" is the TAB key now (UI card 04: Plus no
+ * longer creates); the Create world button keeps Beta's enable rule
+ * (cworld_form_create_enabled) and the createClicked latch. The name / seed
+ * editor is card 03's shared keyboard (the Rename look). */
+/* DESIGN-GAPS-2: the play tabs' ONE box is the r20 Load box (42,88 556x330,
+ * r20-fable-tabs.png), so nothing moves when the tab changes; the form's own
+ * strip, rows, lines and buttons stay at the bAB2 picture's places. */
+#define CW_PANEL_X 42
+#define CW_PANEL_Y 88
+#define CW_PANEL_W 556
+#define CW_PANEL_H 330
+#define CW_ROW_X 56
+#define CW_ROW_W 528
+#define CW_ROW_H 42
+#define CW_ROW_Y0 138
+#define CW_ROW_PITCH 52
+#define CW_INFO_Y 300
+#define CW_INFO_PITCH 22
+/* Maintainer call 5 (2026-11-23, DESIGN-GAPS-2): the strip and the button
+ * row are Load's, so nothing moves when the tab changes -- the strip 30 rows
+ * (was 28) with its title at (+10,+8), and Load's two-button row: 260 x 40
+ * at 56 / 324, y 364 (was 256 wide at 56 / 328, y 366). */
+#define CW_STRIP_H 30
+#define CW_ACTION_Y 364
+#define CW_ACTION_H 40
+#define CW_ACTION_W 260
+#define CW_CREATE_X 56
+#define CW_CANCEL_X 324
 
-/* The approved B-create geometry (make_spec.py "B-create"), canvas units. */
-#define CW_PANEL_X 88
-#define CW_PANEL_Y 50
-#define CW_PANEL_W 464
-#define CW_PANEL_H 300
-#define CW_LABEL_X 104
-#define CW_LABEL_FONT 16
-#define CW_HINT_FONT 13
-#define CW_NAME_LABEL_Y 62
-#define CW_NAME_X 104
-#define CW_NAME_Y 82
-#define CW_NAME_W 432
-#define CW_NAME_H 44
-#define CW_FOLDER_Y 132
-#define CW_SEED_LABEL_Y 158
-#define CW_SEED_X 104
-#define CW_SEED_Y 178
-#define CW_SEED_W 300
-#define CW_SEED_H 44
-#define CW_NEWSEED_X 412
-#define CW_NEWSEED_Y 178
-#define CW_NEWSEED_W 124
-#define CW_NEWSEED_H 44
-#define CW_SEED_INFO_Y 228
-#define CW_MODE_LABEL_Y 256
-#define CW_MODE_Y 276
-#define CW_MODE_W 212
-#define CW_MODE_H 44
-#define CW_MODE_SURVIVAL_X 104
-#define CW_MODE_CREATIVE_X 324
-#define CW_MODE_ICON 24
-#define CW_ACTION_Y 366
-#define CW_ACTION_H 48
-#define CW_CREATE_X 100
-#define CW_CREATE_W 212
-#define CW_DETAILS_X 320
-#define CW_DETAILS_W 104
-#define CW_CANCEL_X 432
-#define CW_CANCEL_W 108
-#define CW_FOOTER_Y 432
-#define CW_FOOTER_H 36
-#define CW_FIELD_FONT 20
-#define CW_BUTTON_FONT 18
-#define CW_FAIL_Y 334
-
-/* The Details card: as wide as the approved OSK panel, lines WRAPPED. */
-#define CW_DET_X 56
-#define CW_DET_Y 50
-#define CW_DET_W 528
-#define CW_DET_H 368
-#define CW_DET_TITLE_X 76
-#define CW_DET_TITLE_Y 66
-#define CW_DET_TITLE_FONT 24
-#define CW_DET_BODY_X 76
-#define CW_DET_BODY_Y 108
-#define CW_DET_BODY_W 488
-#define CW_DET_BODY_FONT 16
-#define CW_DET_BODY_LINE 22
-#define CW_DET_ITEM_GAP 8
-#define CW_DET_BACK_X 216
-#define CW_DET_BACK_Y 354
-#define CW_DET_BACK_W 208
-#define CW_DET_BACK_H 48
-#define CW_DET_LINES_MAX 12
-#define CW_DET_LINE_CAP 128
-
+/* The target ids. NEW_SEED / DETAILS / DETAILS_BACK are kept only so the
+ * observer values (screen.h enum screen_cworld_focus) keep their meaning; the
+ * locked form has no such controls (never drawn, hit or focused). The ONE
+ * Game mode row reports MODE_SURVIVAL or MODE_CREATIVE by the mode it shows;
+ * both ids are the same row. CANCEL is the drawn Back button. */
 enum cworld_target {
 	CW_T_NAME = 0,
 	CW_T_SEED,
@@ -380,30 +325,30 @@ enum cworld_target {
 	CW_T_DETAILS,
 	CW_T_CANCEL,
 	CW_T_DETAILS_BACK,
+	CW_T_TAB_LOAD,
+	CW_T_TAB_CREATE,
+	CW_T_TAB_JOIN,
 	CW_T_COUNT
 };
 
 static const char* const cworld_target_names[CW_T_COUNT] = {
-	"name",		"seed",	   "new_seed", "survival",	   "creative",
-	"create",	"details", "cancel",   "details_back",
+	"name",	   "seed",	"new_seed",		"survival", "creative", "create",
+	"details", "cancel", "details_back", "tab_load", "tab_create", "tab_join",
 };
 
 static struct cworld_form form;
-static char folder_preview[96];
 static struct osk_frontend osk;
 static bool create_latch;
 static bool pointer_available;
 static float pointer_x, pointer_y, pointer_angle;
 
-/* Screen-only sub-focus the model has no row for. */
-static bool seed_sub_new;  /* seed row: New seed (true) or the field */
-static int action_sub;	   /* CANCEL row: CW_T_DETAILS or CW_T_CANCEL */
-static int mode_focus;	   /* mode row: which button is lit */
-static bool details_open;  /* the Details card is up */
-static enum gutil_menu_origin focus_origin;
+/* Screen-only sub-focus the model has no row for: the tab strip (-1 = the
+ * ring is on the form, else 0 Load / 1 Create / 2 Join). */
+static int tab_focus;
 static bool create_failed; /* the last create attempt failed */
 static struct gutil_menu_focus pointer_focus;
-static uint64_t new_seed_salt;
+/* THE POINTER RULE's memory (widget_osk.h osk_pointer_rest_step). */
+static struct osk_pointer_rest pointer_rest;
 
 #ifdef CAVEWII_CLIENT_INTERFACE_TEST
 /* What the screen last handed to the create path (test observer only). */
@@ -412,36 +357,11 @@ static bool test_submit_seed_set;
 static int64_t test_submit_seed;
 #endif
 
-/* Preview-only dedupe probe [GuiCreateWorld.generateUnusedFolderName l.52-58
- * -- Beta's preview shows the ALREADY-deduped name]: append "-" while the
- * directory exists. Display only; the create path re-runs the loop with mkdir
- * as the reservation (TOCTOU-safe), producing the same name. */
-static void cworld_probe_unused(const char* saves_path, char* folder,
-								size_t cap) {
-	struct world_copy_journals* journals;
-	if(!world_copy_journals_read(saves_path, &journals))
-		return; /* The final reservation refuses unreadable journals. */
-	for(int guard = 0; guard < 64; guard++) {
-		char full[512];
-		snprintf(full, sizeof(full), "%s/%s", saves_path, folder);
-		struct stat st;
-		if(!world_copy_journals_contains(journals, full) && stat(full, &st) != 0)
-			break;
-		size_t len = strlen(folder);
-		if(len + 2 > cap)
-			break;
-		folder[len] = '-';
-		folder[len + 1] = 0;
-	}
-	world_copy_journals_free(journals);
-}
-
-static void cworld_refresh_preview(void) {
-	cworld_derive_folder(form.name, folder_preview, sizeof(folder_preview));
-	const char* saves_path
-		= config_read_string(&gstate.config_user, "paths.worlds", "saves");
-	cworld_probe_unused(saves_path, folder_preview, sizeof(folder_preview));
-}
+/* UI card 04: the locked Create tab shows no "Will be saved in" folder line
+ * (the Details card that carried it is gone), so the display-only folder
+ * preview and its per-keystroke SD probe are gone too. The create path keeps
+ * Beta's folder rule and its own TOCTOU-safe reservation
+ * (screen_sworld_create_from_dialog). */
 
 /* ---- geometry: ONE rect per control, draw and hit ---------------------- */
 
@@ -449,311 +369,198 @@ static struct fep_rect cworld_target_rect(int width, int height, int target) {
 	struct cworld_canvas c = cworld_canvas_of(width, height);
 #define CW_R(X, Y, W, H) fep_rect(cw_x(&c, X), cw_d(&c, Y), cw_d(&c, W), cw_d(&c, H))
 	switch(target) {
-		case CW_T_NAME: return CW_R(CW_NAME_X, CW_NAME_Y, CW_NAME_W, CW_NAME_H);
-		case CW_T_SEED: return CW_R(CW_SEED_X, CW_SEED_Y, CW_SEED_W, CW_SEED_H);
-		case CW_T_NEW_SEED:
-			return CW_R(CW_NEWSEED_X, CW_NEWSEED_Y, CW_NEWSEED_W, CW_NEWSEED_H);
+		case CW_T_NAME: return CW_R(CW_ROW_X, CW_ROW_Y0, CW_ROW_W, CW_ROW_H);
+		case CW_T_SEED:
+			return CW_R(CW_ROW_X, CW_ROW_Y0 + CW_ROW_PITCH, CW_ROW_W, CW_ROW_H);
 		case CW_T_MODE_SURVIVAL:
-			return CW_R(CW_MODE_SURVIVAL_X, CW_MODE_Y, CW_MODE_W, CW_MODE_H);
 		case CW_T_MODE_CREATIVE:
-			return CW_R(CW_MODE_CREATIVE_X, CW_MODE_Y, CW_MODE_W, CW_MODE_H);
+			return CW_R(CW_ROW_X, CW_ROW_Y0 + 2 * CW_ROW_PITCH, CW_ROW_W, CW_ROW_H);
 		case CW_T_CREATE:
-			return CW_R(CW_CREATE_X, CW_ACTION_Y, CW_CREATE_W, CW_ACTION_H);
-		case CW_T_DETAILS:
-			return CW_R(CW_DETAILS_X, CW_ACTION_Y, CW_DETAILS_W, CW_ACTION_H);
+			return CW_R(CW_CREATE_X, CW_ACTION_Y, CW_ACTION_W, CW_ACTION_H);
 		case CW_T_CANCEL:
-			return CW_R(CW_CANCEL_X, CW_ACTION_Y, CW_CANCEL_W, CW_ACTION_H);
-		default:
-			return CW_R(CW_DET_BACK_X, CW_DET_BACK_Y, CW_DET_BACK_W,
-						CW_DET_BACK_H);
+			return CW_R(CW_CANCEL_X, CW_ACTION_Y, CW_ACTION_W, CW_ACTION_H);
+		case CW_T_TAB_LOAD:
+		case CW_T_TAB_CREATE:
+		case CW_T_TAB_JOIN: {
+			struct menu_tab_strip strip;
+			screen_play_tabs_layout(width, height, 1, &strip);
+			struct menu_rect t = strip.tabs[target - CW_T_TAB_LOAD];
+			/* The drawn FACE (lane 3 review r1): the kit paints a closed tab
+			 * GUTIL_WORD_TAB_DROP rows lower and that much shorter, so the rows
+			 * above it are empty ground and belong to no target. Create is
+			 * the open tab here; Load and Join are closed. The kit's own
+			 * rule: gutil_word_tab_face. */
+			struct gutil_button_bounds face = gutil_word_tab_face(
+				(struct gutil_button_bounds) {t.x, t.y, t.w, t.h},
+				target == CW_T_TAB_CREATE);
+			return fep_rect(face.x, face.y, face.width, face.height);
+		}
+		default: return fep_rect(0, 0, 0, 0); /* not on the locked form */
 	}
 #undef CW_R
 }
 
-/* Is this target reachable RIGHT NOW? Details owns the frame while it is up;
- * Create is Beta's `name.length() > 0` rule [GuiCreateWorld.keyTyped l.107]. */
+/* Is this target reachable RIGHT NOW? Create is Beta's `name.length() > 0`
+ * rule [GuiCreateWorld.keyTyped l.107]; the retired ids never are. */
 static bool cworld_target_enabled(int target) {
-	if(details_open)
-		return target == CW_T_DETAILS_BACK;
-	if(target == CW_T_DETAILS_BACK)
-		return false;
-	if(target == CW_T_CREATE)
-		return cworld_form_create_enabled(&form);
-	return target >= 0 && target < CW_T_COUNT;
+	switch(target) {
+		case CW_T_NAME:
+		case CW_T_SEED:
+		case CW_T_MODE_SURVIVAL:
+		case CW_T_MODE_CREATIVE:
+		case CW_T_CANCEL:
+		case CW_T_TAB_LOAD:
+		case CW_T_TAB_CREATE:
+		case CW_T_TAB_JOIN: return true;
+		case CW_T_CREATE: return cworld_form_create_enabled(&form);
+		default: return false;
+	}
 }
 
-/* The target the highlight is on, DERIVED from the model row plus the
- * screen-only sub-focus -- never stored twice. */
+/* The target the highlight is on, DERIVED from the model row plus the tab
+ * sub-focus -- never stored twice. */
 static int cworld_focus_target(void) {
-	if(details_open)
-		return CW_T_DETAILS_BACK;
+	if(tab_focus >= 0)
+		return CW_T_TAB_LOAD + tab_focus;
 	switch(form.focus) {
 		case CWORLD_ROW_NAME: return CW_T_NAME;
-		case CWORLD_ROW_SEED: return seed_sub_new ? CW_T_NEW_SEED : CW_T_SEED;
-		case CWORLD_ROW_MODE: return mode_focus;
+		case CWORLD_ROW_SEED: return CW_T_SEED;
+		case CWORLD_ROW_MODE:
+			return form.mode == CWORLD_MODE_CREATIVE ? CW_T_MODE_CREATIVE
+													 : CW_T_MODE_SURVIVAL;
 		case CWORLD_ROW_CREATE: return CW_T_CREATE;
-		default: return action_sub;
+		default: return CW_T_CANCEL;
 	}
 }
 
 /* Put the highlight ON a target. The model's set_focus is the only thing that
- * moves a content row (it refuses a disabled Create and is a no-op while
- * editing); the sub-focus only follows when the row move was accepted. */
+ * moves a form row (it refuses a disabled Create and is a no-op while
+ * editing); the tab sub-focus is the screen's. */
 static void cworld_focus_set_target(int target) {
+	if(target >= CW_T_TAB_LOAD && target <= CW_T_TAB_JOIN) {
+		tab_focus = target - CW_T_TAB_LOAD;
+		return;
+	}
+	int row = -1;
 	switch(target) {
-		case CW_T_NAME: cworld_form_set_focus(&form, CWORLD_ROW_NAME); return;
-		case CW_T_SEED:
-		case CW_T_NEW_SEED:
-			cworld_form_set_focus(&form, CWORLD_ROW_SEED);
-			if(form.focus == CWORLD_ROW_SEED)
-				seed_sub_new = target == CW_T_NEW_SEED;
-			return;
+		case CW_T_NAME: row = CWORLD_ROW_NAME; break;
+		case CW_T_SEED: row = CWORLD_ROW_SEED; break;
 		case CW_T_MODE_SURVIVAL:
-		case CW_T_MODE_CREATIVE:
-			cworld_form_set_focus(&form, CWORLD_ROW_MODE);
-			if(form.focus == CWORLD_ROW_MODE)
-				mode_focus = target;
-			return;
-		case CW_T_CREATE: cworld_form_set_focus(&form, CWORLD_ROW_CREATE); return;
-		case CW_T_DETAILS:
-		case CW_T_CANCEL:
-			cworld_form_set_focus(&form, CWORLD_ROW_CANCEL);
-			if(form.focus == CWORLD_ROW_CANCEL)
-				action_sub = target;
-			return;
+		case CW_T_MODE_CREATIVE: row = CWORLD_ROW_MODE; break;
+		case CW_T_CREATE: row = CWORLD_ROW_CREATE; break;
+		case CW_T_CANCEL: row = CWORLD_ROW_CANCEL; break;
 		default: return;
 	}
+	cworld_form_set_focus(&form, row);
+	if(form.focus == row)
+		tab_focus = -1;
 }
 
-/* The four SCREEN rows, top to bottom, in the approved visual order. */
+/* The SCREEN rows, top to bottom: -1 tabs, 0 name, 1 seed, 2 mode,
+ * 3 Create world | Back. */
 static int cworld_row_of(int target) {
 	switch(target) {
+		case CW_T_TAB_LOAD:
+		case CW_T_TAB_CREATE:
+		case CW_T_TAB_JOIN: return -1;
 		case CW_T_NAME: return 0;
-		case CW_T_SEED:
-		case CW_T_NEW_SEED: return 1;
+		case CW_T_SEED: return 1;
 		case CW_T_MODE_SURVIVAL:
 		case CW_T_MODE_CREATIVE: return 2;
 		default: return 3;
 	}
 }
 
-/* Up/Down: the entry target of a screen row. The mode row lands on the CHOSEN
- * mode; the action row on Create world, or Details while Create is disabled. */
+/* Up/Down: the entry target of a screen row. The tab row lands on the active
+ * Create tab; the action row on Create world, or Back while Create is
+ * disabled. */
 static int cworld_row_entry(int row) {
 	switch(row) {
+		case -1: return CW_T_TAB_CREATE;
 		case 0: return CW_T_NAME;
 		case 1: return CW_T_SEED;
-		case 2:
-			return form.mode == CWORLD_MODE_CREATIVE ? CW_T_MODE_CREATIVE
-													 : CW_T_MODE_SURVIVAL;
+		case 2: return CW_T_MODE_SURVIVAL;
 		default:
-			return cworld_form_create_enabled(&form) ? CW_T_CREATE
-													 : CW_T_DETAILS;
+			return cworld_form_create_enabled(&form) ? CW_T_CREATE : CW_T_CANCEL;
 	}
 }
 
+/* The control under the sprite: only what the form draws. */
 static int cworld_pointer_target(int width, int height) {
 	if(!pointer_available)
 		return GUTIL_MENU_TARGET_NONE;
-	for(int k = 0; k < CW_T_COUNT; k++) {
-		if(details_open ? k != CW_T_DETAILS_BACK : k == CW_T_DETAILS_BACK)
+	static const int drawn[] = {CW_T_TAB_LOAD, CW_T_TAB_CREATE, CW_T_TAB_JOIN,
+								CW_T_NAME,	   CW_T_SEED,		CW_T_MODE_SURVIVAL,
+								CW_T_CREATE,   CW_T_CANCEL};
+	for(size_t k = 0; k < sizeof(drawn) / sizeof(drawn[0]); k++) {
+		int t = drawn[k];
+		if(!cworld_target_enabled(t))
 			continue;
-		if(fep_rect_hit(cworld_target_rect(width, height, k), pointer_x,
-						pointer_y))
-			return k;
+		/* The Game mode row is ONE target for the pointer (CW_T_MODE_SURVIVAL
+		 * whatever the mode), so A switching the mode does not "move" the
+		 * pointer off it for the rest rule. */
+		struct fep_rect tr = cworld_target_rect(width, height, t);
+		/* round 3: a tab is hit only on its painted pixels */
+		bool is_tab = t == CW_T_TAB_LOAD || t == CW_T_TAB_CREATE || t == CW_T_TAB_JOIN;
+		if(is_tab ? gutil_tab_face_hit((struct gutil_button_bounds) {tr.x, tr.y, tr.w, tr.h},
+					   pointer_x, pointer_y)
+				  : fep_rect_hit(tr, pointer_x, pointer_y))
+			return t;
 	}
 	return GUTIL_MENU_TARGET_NONE;
 }
 
-/* ---- the Details card's text, wrapped (draw and test share it) ---------- */
-
-/* Greedy word wrap of `src` into `room` px at `font`; a word wider than the
- * room is broken by characters. Returns the number of lines written. */
-static int cworld_wrap(const char* src, int font, int room,
-					   char lines[][CW_DET_LINE_CAP], int max_lines) {
-	int n = 0;
-	const char* p = src;
-	while(*p && n < max_lines) {
-		while(*p == ' ')
-			p++;
-		if(!*p)
-			break;
-		char line[CW_DET_LINE_CAP];
-		size_t len = 0, last_break = 0;
-		const char* q = p;
-		while(*q && len + 1 < sizeof(line)) {
-			line[len] = *q;
-			line[len + 1] = 0;
-			if(gutil_font_width(line, font) > room) {
-				line[len] = 0;
-				break;
-			}
-			len++;
-			q++;
-			if(*q == ' ' || !*q)
-				last_break = len;
-		}
-		if(*q && last_break > 0 && *q != ' ') {
-			len = last_break; /* back off to the last whole word */
-			q = p + last_break;
-		}
-		if(len == 0) { /* not even one glyph fits: emit it alone */
-			len = 1;
-			q = p + 1;
-		}
-		line[len] = 0;
-		memcpy(lines[n], line, len + 1);
-		n++;
-		p = q;
-	}
-	return n;
-}
-
-/* The card's four items, from the SAME state Create will submit. */
-static void cworld_details_items(char items[4][CW_DET_LINE_CAP]) {
-	snprintf(items[0], CW_DET_LINE_CAP, "Will be saved in: %s", folder_preview);
-	snprintf(items[1], CW_DET_LINE_CAP,
-			 "Game mode: %s. It is fixed when the world is created.",
-			 cworld_form_mode_label(form.mode));
-	int64_t v;
-	if(!form.seed[0]) {
-		snprintf(items[2], CW_DET_LINE_CAP,
-				 "Seed: blank, so Create picks a random seed.");
-	} else if(!cworld_resolve_seed(form.seed, &v)) {
-		snprintf(items[2], CW_DET_LINE_CAP,
-				 "Seed: 0 counts as blank, so Create picks a random seed.");
-	} else {
-		char num[24];
-		cworld_format_long(v, num, sizeof(num));
-		if(strcmp(num, form.seed) == 0)
-			snprintf(items[2], CW_DET_LINE_CAP, "Seed: %s, used as typed.", num);
-		else
-			snprintf(items[2], CW_DET_LINE_CAP,
-					 "Seed: the text \"%.24s%s\" becomes the number %s.", form.seed,
-					 strlen(form.seed) > 24 ? "..." : "", num);
-	}
-	snprintf(items[3], CW_DET_LINE_CAP,
-			 "Create world starts a new local world on this console.");
-}
-
-/* Lays the card out at this resolution. Returns the line count; *fits says
- * every line is inside the body width AND above the Back button. */
-static int cworld_details_layout(int width, int height,
-								 char lines[CW_DET_LINES_MAX][CW_DET_LINE_CAP],
-								 int item_of[CW_DET_LINES_MAX], bool* fits) {
-	struct cworld_canvas c = cworld_canvas_of(width, height);
-	int font = cw_d(&c, CW_DET_BODY_FONT);
-	int room = cw_d(&c, CW_DET_BODY_W);
-	char items[4][CW_DET_LINE_CAP];
-	cworld_details_items(items);
-	int n = 0;
-	bool ok = true;
-	for(int k = 0; k < 4; k++) {
-		int got = cworld_wrap(items[k], font, room, lines + n,
-							  CW_DET_LINES_MAX - n);
-		if(got == 0)
-			ok = false;
-		for(int j = 0; j < got; j++) {
-			item_of[n + j] = k;
-			if(gutil_font_width(lines[n + j], font) > room)
-				ok = false;
-		}
-		n += got;
-	}
-	/* Every item's text must be shown WHOLE: the wrapped lines rejoin to it. */
-	for(int k = 0; k < 4 && ok; k++) {
-		char joined[CW_DET_LINE_CAP * 2] = "";
-		for(int j = 0; j < n; j++) {
-			if(item_of[j] != k)
-				continue;
-			if(joined[0] && lines[j][0] != ' ')
-				strncat(joined, " ", sizeof(joined) - strlen(joined) - 1);
-			strncat(joined, lines[j], sizeof(joined) - strlen(joined) - 1);
-		}
-		char want[CW_DET_LINE_CAP];
-		snprintf(want, sizeof(want), "%s", items[k]);
-		/* compare ignoring the spaces the wrap consumed at breaks */
-		const char *a = joined, *b = want;
-		while(*a || *b) {
-			if(*a == ' ' && *b != ' ') { a++; continue; }
-			if(*b == ' ' && *a != ' ') { b++; continue; }
-			if(*a != *b) { ok = false; break; }
-			a++;
-			b++;
-		}
-	}
-	int bottom = cw_d(&c, CW_DET_BODY_Y) + n * cw_d(&c, CW_DET_BODY_LINE)
-		+ 3 * cw_d(&c, CW_DET_ITEM_GAP);
-	if(bottom > cw_d(&c, CW_DET_BACK_Y))
-		ok = false;
-	if(fits)
-		*fits = ok;
-	return n;
-}
-
 /* ---- editor plumbing (semantics unchanged) ----------------------------- */
 
-/* Bind the OSK to the field the modal just opened, on that field's page. */
+/* Bind card 03's shared keyboard to the field the editor just opened: the
+ * name on Letters, the seed on Numbers (design section 3.2). */
 static void cworld_bind_editor(void) {
 	assert(form.editing);
 	osk_frontend_reset(&osk, cworld_form_edit_buffer(&form),
 		cworld_form_edit_cap(&form), cworld_form_edit_max(&form),
 		form.edit_row == CWORLD_ROW_SEED ? 1 : 0, false);
-	/* T05a: big name keys / seed keypad (opus-B name-osk, seed-osk). */
-	osk_frontend_set_profile(&osk, form.edit_row == CWORLD_ROW_SEED
-		? OSK_FRONT_PROFILE_CREATE_SEED : OSK_FRONT_PROFILE_CREATE_NAME);
-	/* The PC physical keyboard owns the screen only while the modal is up;
+	/* DESIGN-BUILD 11-22 (r21 "worldname"): the NAME is typed on the picked
+	 * chat keyboard. The seed editor has no r20 / r21 picture and keeps the
+	 * locked card 03 keyboard. */
+	if(form.edit_row == CWORLD_ROW_NAME)
+		osk_frontend_set_profile(&osk, OSK_FRONT_PROFILE_NAME20);
+	/* The PC physical keyboard owns the screen only while the editor is up;
 	 * on the form the same keys are the menu action aliases (input.h). */
 	input_text_enable(true);
 }
 
+/* r21 "worldname-empty": an empty name field shows "New World" in grey, "the
+ * name used if you press Done now" -- so committing an EMPTY name writes
+ * Beta's default name [740c583 GuiCreateWorld.initGui: selectWorld.newWorld]
+ * instead of leaving a nameless form whose Create button is disabled. The
+ * model and its rules are untouched; only this editor's commit fills it. */
+#define CWORLD_DEFAULT_NAME "New World"
+static void cworld_name_default_if_empty(void) {
+	if(!form.editing || form.edit_row != CWORLD_ROW_NAME)
+		return;
+	char* buf = cworld_form_edit_buffer(&form);
+	if(!buf[0] && cworld_form_edit_cap(&form) > sizeof(CWORLD_DEFAULT_NAME))
+		memcpy(buf, CWORLD_DEFAULT_NAME, sizeof(CWORLD_DEFAULT_NAME));
+}
+
 static void cworld_close_editor(bool commit) {
+	if(commit)
+		cworld_name_default_if_empty();
 	if(commit)
 		cworld_form_commit_editor(&form);
 	else
 		cworld_form_revert_editor(&form);
 	input_text_enable(false);
-	cworld_refresh_preview();
-}
-
-/* "New seed": a VISIBLE random long, typed into the seed field so Create's
- * unchanged Beta chain reads it back exactly [GuiCreateWorld.actionPerformed
- * l.75-86]. 0 is skipped because Beta treats a parsed 0 as blank. The source
- * is the same clock + session-salt mix the create path uses for a blank seed
- * (screen_select_world.c sworld_finish_create), finished with splitmix64 so
- * two presses in the same second still differ. */
-static void cworld_new_seed_into(char* out, size_t cap) {
-	int64_t v = 0;
-	while(v == 0) {
-		new_seed_salt++;
-		uint64_t z = (uint64_t)CLOCK_SEED_TIME() * 6364136223846793005ULL
-			+ new_seed_salt * 0x9E3779B97F4A7C15ULL;
-		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-		z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-		z ^= z >> 31;
-		v = (int64_t)z;
-	}
-	cworld_format_long(v, out, cap);
-}
-static void cworld_new_seed(void) {
-	cworld_new_seed_into(form.seed, sizeof(form.seed));
 }
 
 /* ---- the session seam -------------------------------------------------- */
-
-static void cworld_sync_subfocus(void) {
-	seed_sub_new = false;
-	action_sub = CW_T_CANCEL;
-	mode_focus = form.mode == CWORLD_MODE_CREATIVE ? CW_T_MODE_CREATIVE
-												   : CW_T_MODE_SURVIVAL;
-}
 
 static void screen_cworld_reset(struct screen* s, int width, int height) {
 	(void)s;
 	(void)width;
 	(void)height;
 	input_pointer_enable(true);
-	/* Text input is armed only while the OSK modal is open. */
+	/* Text input is armed only while the editor is open. */
 	input_text_enable(false);
 
 	/* RESUME, then FRESH. A retained draft is restored verbatim; with no
@@ -763,14 +570,12 @@ static void screen_cworld_reset(struct screen* s, int width, int height) {
 		cworld_form_reset(&form);
 	form.editing = false;
 
-	cworld_sync_subfocus();
-	details_open = false;
+	tab_focus = -1;
 	create_latch = false;
 	create_failed = false;
 	pointer_available = false;
-	focus_origin = GUTIL_MENU_ORIGIN_DEFAULT;
 	pointer_focus = (struct gutil_menu_focus) {0};
-	cworld_refresh_preview();
+	pointer_rest = (struct osk_pointer_rest) {false, -1};
 }
 
 /* LEAVE to the Load tab: commit the form to the session first. Nothing is
@@ -780,6 +585,16 @@ static void cworld_leave_to_load(void) {
 	play_session_store_draft(&form);
 	play_session_set_tab(PLAY_TAB_LOAD);
 	screen_set(&screen_select_world);
+}
+
+/* The Join tab: the same hand-off, the draft kept. */
+static void cworld_leave_to_join(void) {
+	if(!screen_multiplayer_setup)
+		return;
+	input_text_enable(false);
+	play_session_store_draft(&form);
+	play_session_set_tab(PLAY_TAB_JOIN);
+	screen_set(screen_multiplayer_setup);
 }
 
 static void cworld_try_create(void) {
@@ -811,12 +626,14 @@ static void cworld_try_create(void) {
 	} else {
 		fprintf(stderr, "[cworld] create failed for '%s'\n", folder_base);
 		create_latch = false; /* stay on the form, retryable */
-		create_failed = true; /* and SAY so on the panel */
+		create_failed = true; /* and SAY so on the card */
 	}
 }
 
-/* A on the focused target. */
+/* A on a target. */
 static void cworld_activate(int target) {
+	if(target == CW_T_TAB_CREATE)
+		return; /* the ACTIVE tab is not an action */
 	audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
 	switch(target) {
 		case CW_T_NAME:
@@ -824,29 +641,23 @@ static void cworld_activate(int target) {
 			if(cworld_form_open_editor(&form))
 				cworld_bind_editor();
 			return;
-		case CW_T_NEW_SEED: cworld_new_seed(); return;
 		case CW_T_MODE_SURVIVAL:
 		case CW_T_MODE_CREATIVE:
-			/* Pressing a mode BUTTON chooses that mode outright; the model
-			 * stays the only mutator. */
-			if((target == CW_T_MODE_CREATIVE)
-			   != (form.mode == CWORLD_MODE_CREATIVE))
-				(void)cworld_form_cycle_mode(&form, 1);
+			/* The locked Game mode row: A switches to the other mode (the
+			 * model's one-press cycle stays the only mutator). */
+			(void)cworld_form_cycle_mode(&form, 1);
 			return;
 		case CW_T_CREATE: cworld_try_create(); return;
-		case CW_T_DETAILS:
-			details_open = true;
-			cworld_refresh_preview();
-			return;
-		case CW_T_CANCEL: cworld_leave_to_load(); return;
-		case CW_T_DETAILS_BACK: details_open = false; return;
+		case CW_T_CANCEL:
+		case CW_T_TAB_LOAD: cworld_leave_to_load(); return;
+		case CW_T_TAB_JOIN: cworld_leave_to_join(); return;
 		default: return;
 	}
 }
 
 /* ---- update ------------------------------------------------------------ */
 
-/* The OSK modal frame: the widget owns the d-pad, A, the backspace
+/* The editor frame: the keyboard owns the d-pad, A, the backspace
  * accelerator and (on PC) the physical keyboard. */
 static void cworld_update_modal(int width) {
 	struct input_player_frame scratch;
@@ -856,37 +667,21 @@ static void cworld_update_modal(int width) {
 
 	switch(ev) {
 		case OSK_EV_CHANGED:
-			/* keyTyped tail: live folder recompute [l.108]. Only the NAME
-			 * feeds the folder; do not stat() the SD per seed keystroke. */
-			if(form.edit_row == CWORLD_ROW_NAME)
-				cworld_refresh_preview();
+			/* The draft changed; Create's enable rule is derived live. */
 			return;
 		case OSK_EV_DONE: /* field Done: keep the text, close; never create */
 			cworld_close_editor(true);
 			return;
 		case OSK_EV_NEXT: /* physical Tab: commit + selectNextField [l.130] */
+			cworld_name_default_if_empty();
 			cworld_form_commit_editor(&form);
 			cworld_form_set_focus(&form, form.focus == CWORLD_ROW_NAME
 				? CWORLD_ROW_SEED : CWORLD_ROW_NAME);
-			seed_sub_new = false;
-			if(cworld_form_open_editor(&form)) {
-				osk_frontend_bind(&osk, cworld_form_edit_buffer(&form),
-					cworld_form_edit_cap(&form), cworld_form_edit_max(&form));
-				osk_frontend_set_profile(&osk, form.edit_row == CWORLD_ROW_SEED
-					? OSK_FRONT_PROFILE_CREATE_SEED : OSK_FRONT_PROFILE_CREATE_NAME);
-			}
-			cworld_refresh_preview();
+			if(cworld_form_open_editor(&form))
+				cworld_bind_editor();
 			return;
 		case OSK_EV_CANCEL:
 			cworld_close_editor(false);
-			return;
-		case OSK_EV_RANDOM:
-			/* Keypad Random (T05a): the same visible seed as "New seed", but
-			 * into the DRAFT, so Cancel still restores the old seed. */
-			cworld_new_seed_into(cworld_form_edit_buffer(&form),
-				cworld_form_edit_cap(&form));
-			osk_frontend_bind(&osk, cworld_form_edit_buffer(&form),
-				cworld_form_edit_cap(&form), cworld_form_edit_max(&form));
 			return;
 		default: break;
 	}
@@ -899,38 +694,27 @@ static bool cworld_navigate(void) {
 	bool left = input_pressed(IB_GUI_LEFT), right = input_pressed(IB_GUI_RIGHT);
 	if(!(up || down || left || right))
 		return false;
-	if(details_open)
-		return true; /* the card's one control already owns the focus */
 
 	int at = cworld_focus_target();
+	int row = cworld_row_of(at);
 	if(up != down) {
-		int row = (cworld_row_of(at) + (down ? 1 : 3)) % 4;
-		cworld_focus_set_target(cworld_row_entry(row));
+		/* -1 tabs .. 3 actions, ONE ring: DOWN from the actions wraps to the
+		 * tabs, UP from the tabs to the actions. */
+		int next = down ? (row >= 3 ? -1 : row + 1) : (row <= -1 ? 3 : row - 1);
+		cworld_focus_set_target(cworld_row_entry(next));
 		return true;
 	}
 	if(left == right)
 		return true;
-	int dir = right ? 1 : -1;
-	switch(cworld_row_of(at)) {
-		case 1:
-			cworld_focus_set_target(right ? CW_T_NEW_SEED : CW_T_SEED);
-			break;
-		case 2:
-			/* The model's one-press cycle; the highlight follows the mode. */
-			if(cworld_form_cycle_mode(&form, dir))
-				mode_focus = form.mode == CWORLD_MODE_CREATIVE
-					? CW_T_MODE_CREATIVE : CW_T_MODE_SURVIVAL;
-			break;
-		case 3: {
-			/* Create world | Details | Cancel, no wrap; a disabled Create is
-			 * refused by the model, so LEFT from Details stays put. */
-			int next = at + dir;
-			if(next >= CW_T_CREATE && next <= CW_T_CANCEL)
-				cworld_focus_set_target(next);
-			break;
-		}
-		default: break;
+	if(row == -1) {
+		/* The tab strip: focus moves, wrapping; A (or -/+) switches. */
+		tab_focus = (tab_focus + (right ? 1 : 2)) % 3;
+	} else if(row == 3) {
+		/* Create world | Back, no wrap; a disabled Create is refused. */
+		cworld_focus_set_target(right ? CW_T_CANCEL : CW_T_CREATE);
 	}
+	/* LEFT/RIGHT on Name, Seed and Game mode do nothing: A switches the mode
+	 * (the locked rule). */
 	return true;
 }
 
@@ -945,330 +729,204 @@ static void screen_cworld_update(struct screen* s, float dt) {
 
 	pointer_available = input_pointer(&pointer_x, &pointer_y, &pointer_angle);
 
-	/* THE EDITOR IS FIRST AND TOTAL: no form control exists while it is up. */
+	/* THE EDITOR IS FIRST AND TOTAL: no form control exists while it is up.
+	 * Its own keys follow the pointer rule (card 03). The form's memory is
+	 * cleared, so the first form frame after it is a "return" frame. */
 	if(form.editing) {
+		pointer_rest = (struct osk_pointer_rest) {false, -1};
 		cworld_update_modal(width);
 		return;
 	}
 
+	bool was_valid = pointer_rest.valid;
 	bool navigated = cworld_navigate();
-	if(navigated)
-		focus_origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
 
-	/* THE ONE activation rule (Astra ruling 2 / ruling 5 D2), shared with
-	 * every other menu: the sprite takes the highlight only when it MOVES onto
-	 * a control, a same-frame navigate+activate is ONE action, and a consumed
-	 * press cannot also do something else. */
+	/* The highlight follows the pointer when it MOVES onto an enabled
+	 * control (one highlight); THE POINTER RULE decides what A acts on. */
 	int hovered = cworld_pointer_target(width, height);
+	int rest = osk_pointer_rest_step(&pointer_rest, pointer_available,
+									 hovered == GUTIL_MENU_TARGET_NONE ? -1
+																	  : hovered);
 	bool pointer_owner = gutil_menu_pointer_focus(&pointer_focus,
 		pointer_available, pointer_x, pointer_y, navigated);
 	if(pointer_owner && hovered != GUTIL_MENU_TARGET_NONE
-	   && cworld_target_enabled(hovered)) {
+	   && cworld_target_enabled(hovered))
 		cworld_focus_set_target(hovered);
-		focus_origin = GUTIL_MENU_ORIGIN_POINTER;
+	if(was_valid && !pointer_available) {
+		/* The loss frame ENDS on the safe answer, Back, whatever else this
+		 * frame carried (a D-pad press included) -- as the World options
+		 * card (R-UI04a P2-2; checklist case 4). */
+		cworld_focus_set_target(CW_T_CANCEL);
 	}
-	int selected = cworld_focus_target();
-	struct gutil_menu_activate_state in = {
-		.pressed = input_pressed(IB_GUI_CLICK),
-		.navigated = navigated,
-		.pointer_valid = pointer_available,
-		.selection_origin = focus_origin,
-		.hovered = hovered,
-		.hovered_enabled
-		= hovered != GUTIL_MENU_TARGET_NONE && cworld_target_enabled(hovered),
-		.selected = selected,
-		.selected_enabled = cworld_target_enabled(selected),
-		.selected_destructive = false,
-	};
-	struct gutil_menu_decision decision = gutil_menu_activate_decide(in);
-	if(decision.selected != selected
-	   && decision.selected != GUTIL_MENU_TARGET_NONE)
-		cworld_focus_set_target(decision.selected);
-	focus_origin = decision.selection_origin;
 
-	if(decision.action == GUTIL_MENU_ACTIVATE
-	   && decision.target != GUTIL_MENU_TARGET_NONE) {
-		cworld_activate(decision.target);
-		return; /* activation may have opened the editor or left the screen */
-	}
-	if(in.pressed)
-		return; /* the rule consumed the press; nothing else may read it */
-
-	/* Back. Inside Details it closes the card and CONSUMES the frame; on the
-	 * form it stores the draft and returns to the Load tab. */
-	if(input_pressed(IB_INVENTORY) || input_pressed(IB_HOME)) {
-		if(details_open) {
-			details_open = false;
+	if(input_pressed(IB_GUI_CLICK)) {
+		/* Consumed whatever happens (R-C); never together with a direction
+		 * (R-B). Pointer on screen: only the rested target; off screen for a
+		 * full frame: the D-pad focus. */
+		if(navigated)
 			return;
+		int target = rest >= 0 ? rest
+			: rest == OSK_REST_DPAD ? cworld_focus_target()
+									: GUTIL_MENU_TARGET_NONE;
+		if(target != GUTIL_MENU_TARGET_NONE && cworld_target_enabled(target)) {
+			cworld_focus_set_target(target);
+			cworld_activate(target);
 		}
-		audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
-		cworld_leave_to_load();
 		return;
 	}
 
-	/* "+" = Create world from anywhere on the form (approved footer). Same
-	 * guard as the button: Beta's enable rule and the create latch. */
-	if(!details_open && !navigated && input_pressed(IB_GUI_PAGE)
-	   && cworld_form_create_enabled(&form)) {
+	/* -/+ are the play-session TAB keys (card 02's menu_tab_step from the
+	 * active Create tab): "-" opens Load, "+" opens Join. Never a create. */
+	bool tab_prev = input_pressed(IB_GUI_PREVIOUS);
+	bool tab_next = input_pressed(IB_GUI_PAGE);
+	if(!navigated && tab_prev != tab_next) {
+		unsigned to = menu_tab_step(1, 3, tab_prev, tab_next);
 		audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
-		cworld_try_create();
+		if(to == 0)
+			cworld_leave_to_load();
+		else if(to == 2)
+			cworld_leave_to_join();
+		return;
+	}
+
+	/* Back: stores the draft and returns to the Load tab. */
+	if(input_pressed(IB_INVENTORY) || input_pressed(IB_HOME)) {
+		audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+		cworld_leave_to_load();
+		return;
 	}
 }
 
 /* ---- render ------------------------------------------------------------ */
 
-#define CW_INK 0x30, 0x30, 0x30
-#define CW_GREY 0x60, 0x60, 0x60
-
-/* A control box: the pack's own widget material, the approved thin dark
- * border, and the bright ring only on the focused one. */
-static void cworld_draw_control(struct fep_rect r, bool focused, bool enabled) {
-	fep_widget(r, focused && enabled);
-	int border = GFX_GUI_SCALE / 2;
-	fep_outline(r, border > 0 ? border : 1, 0x00, 0x00, 0x00, 0x60);
-	if(focused)
-		fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
-	if(!enabled)
-		fep_fill(r, 0, 0, 0, 0x70);
+/* The A hint's word for the focused control (bAB2-astra-create*.png). */
+static const char* cworld_a_label(int focus) {
+	switch(focus) {
+		case CW_T_NAME:
+		case CW_T_SEED: return "Edit";
+		case CW_T_MODE_SURVIVAL: return "Switch to Creative";
+		case CW_T_MODE_CREATIVE: return "Switch to Survival";
+		default: return "Select";
+	}
 }
 
-static void cworld_draw_button(struct fep_rect r, const char* label, int font,
-							   bool focused, bool enabled) {
-	cworld_draw_control(r, focused, enabled);
-	char fitted[48];
-	(void)fep_text_fit(fitted, sizeof(fitted), label, font,
-					   r.w - 2 * GFX_GUI_SCALE * 3);
-	int tw = gutil_font_width(fitted, font);
-	gutil_text_rgb(r.x + (r.w - tw) / 2, r.y + (r.h - font) / 2, fitted, font,
-				   true, enabled ? 0xF4 : 0xA0, enabled ? 0xF4 : 0xA0,
-				   enabled ? 0xED : 0xA0);
-}
-
-static void cworld_draw_field(struct fep_rect r, bool focused) {
-	fep_fill(r, 0x23, 0x23, 0x21, 255);
-	fep_outline(r, GFX_GUI_SCALE, 0x70, 0x70, 0x68, 255);
-	if(focused)
-		fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 255);
-}
-
-/* One line of text inside a box, left-padded and fitted. */
-static void cworld_draw_boxed_text(struct fep_rect r, const char* text,
-								   int font, bool dim) {
-	char fitted[96];
-	int pad = GFX_GUI_SCALE * 4;
-	(void)fep_text_fit(fitted, sizeof(fitted), text, font, r.w - 2 * pad);
-	gutil_text_rgb(r.x + pad, r.y + (r.h - font) / 2, fitted, font, false,
-				   dim ? 0xA0 : 0xF4, dim ? 0xA0 : 0xF4, dim ? 0xA0 : 0xED);
-}
-
-static void cworld_label(const struct cworld_canvas* c, int y, const char* s,
-						 int size) {
-	char fitted[128];
-	(void)fep_text_fit(fitted, sizeof(fitted), s, cw_d(c, size),
-					   cw_d(c, CW_PANEL_W - 32));
-	gutil_text_rgb(cw_x(c, CW_LABEL_X), cw_d(c, y), fitted, cw_d(c, size),
-				   false, CW_GREY);
-}
-
-/* The footer: Move, A Type/Select, + Create, 1 Back (approved mock). */
-#define CW_FOOTER_N 4
-static void cworld_footer(int width, int height) {
-	static const enum input_button buttons[CW_FOOTER_N]
-		= {IB_GUI_UP, IB_GUI_CLICK, IB_GUI_PAGE, IB_INVENTORY};
+/* The two lines under the rows: what the Game mode row does, or the failed
+ * create (red). Fills `line` (2 entries) and returns true when line 0 is the
+ * failure. */
+static bool cworld_info_lines(const char* line[2]) {
+	line[1] = "You can change mode until you create the world.";
+	if(create_failed) {
+		line[0] = "Couldn't create that world - try another name.";
+		return true;
+	}
 	int focus = cworld_focus_target();
-	const char* labels[CW_FOOTER_N]
-		= {"Move", (focus == CW_T_NAME || focus == CW_T_SEED) ? "Type" : "Select",
-		   "Create", "Back"};
+	if(focus == CW_T_MODE_CREATIVE)
+		line[0] = "Creative gives you unlimited blocks.";
+	else if(focus == CW_T_MODE_SURVIVAL)
+		line[0] = "Survival is the Beta game: gather, build, survive.";
+	else
+		line[0] = form.mode == CWORLD_MODE_CREATIVE
+			? "Select the Game mode row to switch to Survival."
+			: "Select the Game mode row to switch to Creative.";
+	return false;
+}
+
+#define CWORLD_HINT_LEGENDS (1u << 0)
+static bool cworld_hint_row(int width, int height, struct gutil_hint_row* row) {
 	struct input_player_frame prompts;
 	input_prompt_frame(0, &prompts);
-	/* The centred hint row (controller UI redesign 10-31, A1 helper). */
-	struct gutil_hint_item items[CW_FOOTER_N];
-	for(int k = 0; k < CW_FOOTER_N; k++)
-		items[k] = (struct gutil_hint_item) {
-			{buttons[k]}, 1, labels[k], k == 2 ? 3 : 2 - k / 2,
-			k == CW_FOOTER_N - 1};
-	struct gutil_hint_row row;
-	if(gutil_hint_row_layout(&prompts, 0, 0, width, height, false,
-							 GUTIL_HINT_ALIGN_CENTRE, items, CW_FOOTER_N, &row))
-		gutil_hint_row_draw(&row);
+	bool one = prompts.glyphs[IB_GUI_UP] == prompts.glyphs[IB_GUI_DOWN];
+	const struct gutil_hint_item items[] = {
+		{{IB_GUI_UP, IB_GUI_DOWN}, one ? 1 : 2, "Move", 0, false},
+		{{IB_GUI_CLICK}, 1, cworld_a_label(cworld_focus_target()), 2, false},
+		{{IB_GUI_PREVIOUS, IB_GUI_PAGE}, 2, "Tab", 1, false},
+		{{IB_INVENTORY}, 1, "Back", 3, true}};
+	struct menu_rect safe = menu_safe_rect(MENU_PANE_FULL, 0, 0, width, height);
+	return gutil_hint_row_layout_locked(
+		&prompts, (struct gutil_button_bounds) {safe.x, safe.y, safe.w, safe.h},
+		false, GUTIL_HINT_ALIGN_CENTRE, items,
+		(int)(sizeof(items) / sizeof(items[0])), CWORLD_HINT_LEGENDS, row);
 }
 
+/* One form row: label left, value right, the blue highlight when focused. */
+static void cworld_draw_row(struct fep_rect r, const char* label,
+							const char* value, bool focused, bool value_dim) {
+	screen_world_form_row(r.x, r.y, r.w, r.h, focused);
+	int f = 8 * GFX_GUI_SCALE;
+	int pad = 7 * GFX_GUI_SCALE;
+	int ty = r.y + (r.h - f) / 2;
+	uint8_t ink = focused ? 0xFF : 0xE0, ink_b = focused ? 0xA0 : 0xE0;
+	char fl[64], fv[96];
+	fep_text_fit(fl, sizeof(fl), label, f, r.w / 2 - pad);
+	gutil_text_rgb(r.x + pad, ty, fl, f, true, ink, ink, ink_b);
+	fep_text_fit(fv, sizeof(fv), value, f, r.w / 2 - pad);
+	uint8_t vi = value_dim && !focused ? 0xC0 : ink;
+	gutil_text_rgb(r.x + r.w - pad - gutil_font_width(fv, f), ty, fv, f, true, vi,
+				   vi, value_dim && !focused ? 0xC0 : ink_b);
+}
+
+#define CWORLD_INFO2_SIZE 14
 static void cworld_render_form(int width, int height) {
 	struct cworld_canvas c = cworld_canvas_of(width, height);
 	int focus = cworld_focus_target();
 
-	/* Header: Beta's title [selectWorld.create] + the breadcrumb. */
-	gutil_text(cw_x(&c, CW_HEAD_X), cw_d(&c, CW_HEAD_Y), "Create new world",
-			   cw_d(&c, CW_HEAD_FONT), true);
+
+	struct gutil_button_bounds panel = {cw_x(&c, CW_PANEL_X), cw_d(&c, CW_PANEL_Y),
+										 cw_d(&c, CW_PANEL_W), cw_d(&c, CW_PANEL_H)};
+	gutil_light_card(&panel);
+	/* The kit's joined tabs stand on the panel and are drawn AFTER it, so
+	 * the open tab leaves no line under itself (LANE3-KIT-READY note). */
+	struct menu_tab_strip strip;
+	screen_play_tabs_layout(width, height, 1, &strip);
+	screen_play_tabs_draw(&strip, tab_focus);
 	{
-		int font = cw_d(&c, CW_SUB_FONT);
-		char fitted[64];
-		(void)fep_text_fit(fitted, sizeof(fitted), "Play game", font,
-						   cw_d(&c, CW_SUB_W));
-		int tw = gutil_font_width(fitted, font);
-		gutil_text_rgb(cw_x(&c, CW_SUB_RIGHT) - tw, cw_d(&c, CW_SUB_Y), fitted,
-					   font, true, 0xD5, 0xD6, 0xCA);
+		struct gutil_button_bounds title_strip = {cw_x(&c, 54), cw_d(&c, 100),
+												  cw_d(&c, 532), cw_d(&c, CW_STRIP_H)};
+		r20_strip(&title_strip, "New world", NULL, 0, 0, 0);
 	}
 
-	struct fep_rect panel = fep_rect(cw_x(&c, CW_PANEL_X), cw_d(&c, CW_PANEL_Y),
-									 cw_d(&c, CW_PANEL_W), cw_d(&c, CW_PANEL_H));
-	fep_paper(panel);
-	fep_bevel(panel);
-	int field_font = cw_d(&c, CW_FIELD_FONT);
-	int button_font = cw_d(&c, CW_BUTTON_FONT);
+	cworld_draw_row(cworld_target_rect(width, height, CW_T_NAME), "World name",
+					form.name, focus == CW_T_NAME, false);
+	cworld_draw_row(cworld_target_rect(width, height, CW_T_SEED),
+					"Seed (optional)", form.seed[0] ? form.seed : "Random",
+					focus == CW_T_SEED, form.seed[0] == '\0');
+	cworld_draw_row(cworld_target_rect(width, height, CW_T_MODE_SURVIVAL),
+					"Game mode", cworld_form_mode_label(form.mode),
+					focus == CW_T_MODE_SURVIVAL || focus == CW_T_MODE_CREATIVE,
+					false);
 
-	/* World name [selectWorld.enterName] + field + the folder line
-	 * [selectWorld.resultFolder + folderName, l.122]. */
-	cworld_label(&c, CW_NAME_LABEL_Y, "World name", CW_LABEL_FONT);
-	struct fep_rect name = cworld_target_rect(width, height, CW_T_NAME);
-	cworld_draw_field(name, focus == CW_T_NAME);
-	cworld_draw_boxed_text(name, form.name, field_font, false);
-	{
-		char line[128];
-		snprintf(line, sizeof(line), "Will be saved in: %s", folder_preview);
-		cworld_label(&c, CW_FOLDER_Y, line, CW_HINT_FONT);
-	}
-
-	/* Seed [selectWorld.enterSeed] + field + New seed + the hint
-	 * [selectWorld.seedInfo, l.124]. */
-	cworld_label(&c, CW_SEED_LABEL_Y, "Seed for the world generator",
-				 CW_LABEL_FONT);
-	struct fep_rect seed = cworld_target_rect(width, height, CW_T_SEED);
-	cworld_draw_field(seed, focus == CW_T_SEED);
-	cworld_draw_boxed_text(seed, form.seed[0] ? form.seed : "Random",
-						   field_font, form.seed[0] == '\0');
-	cworld_draw_button(cworld_target_rect(width, height, CW_T_NEW_SEED),
-					   "New seed", button_font, focus == CW_T_NEW_SEED, true);
-	cworld_label(&c, CW_SEED_INFO_Y, "Leave blank for a random seed",
-				 CW_HINT_FONT);
-
-	/* Game mode: two buttons with the pack's own block icons (cobblestone 4,
-	 * crafting table 58, as the Load list draws them); the chosen one has the
-	 * approved tan outline. */
-	cworld_label(&c, CW_MODE_LABEL_Y, "Game mode", CW_LABEL_FONT);
-	for(int k = CW_T_MODE_SURVIVAL; k <= CW_T_MODE_CREATIVE; k++) {
-		struct fep_rect r = cworld_target_rect(width, height, k);
-		bool chosen
-			= (k == CW_T_MODE_CREATIVE) == (form.mode == CWORLD_MODE_CREATIVE);
-		if(chosen)
-			fep_widget_based(r, focus == k, 0x50, 0x50, 0x48);
-		else
-			fep_widget(r, focus == k);
-		fep_outline(r, GFX_GUI_SCALE / 2 > 0 ? GFX_GUI_SCALE / 2 : 1, 0, 0, 0,
-					0x60);
-		if(chosen)
-			fep_outline(r, GFX_GUI_SCALE, 0xB8, 0xA8, 0x78, 0xFF);
-		if(focus == k)
-			fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
-		int icon = cw_d(&c, CW_MODE_ICON);
-		const char* label = cworld_form_mode_label(
-			k == CW_T_MODE_SURVIVAL ? CWORLD_MODE_SURVIVAL : CWORLD_MODE_CREATIVE);
-		int tw = gutil_font_width(label, button_font);
-		int gap = cw_d(&c, 6);
-		int x0 = r.x + (r.w - icon - gap - tw) / 2;
-		struct item_data item = {.id = k == CW_T_MODE_SURVIVAL ? 4 : 58,
-								 .count = 1};
-		gutil_draw_item_sized(&item, x0, r.y + (r.h - icon) / 2, icon, 0);
-		gutil_text_rgb(x0 + icon + gap, r.y + (r.h - button_font) / 2, label,
-					   button_font, true, 0xF4, 0xF4, 0xED);
-	}
-
-	/* A FAILED create is disclosed on the panel, not swallowed. */
-	if(create_failed) {
-		int font = cw_d(&c, 13);
+	const char* line[2];
+	bool failed = cworld_info_lines(line);
+	int f = 8 * GFX_GUI_SCALE;
+	for(int k = 0; k < 2; k++) {
+		/* The second help line is the quieter one: 14 px under the 16 px
+		 * first line (bAB2-astra-create.png), 1 px lower so the two lines
+		 * keep their pitch. */
+		int size = k ? CWORLD_INFO2_SIZE : f;
 		char fitted[96];
-		(void)fep_text_fit(fitted, sizeof(fitted),
-						   "Couldn't create that world - try another name.",
-						   font, cw_d(&c, CW_PANEL_W - 32));
-		gutil_text_rgb(cw_x(&c, CW_LABEL_X), cw_d(&c, CW_FAIL_Y), fitted, font,
-					   false, 0xC0, 0x30, 0x30);
+		fep_text_fit(fitted, sizeof(fitted), line[k], size, cw_d(&c, CW_ROW_W - 16));
+		/* On the box: the pack's ink (Beta's 0x40 on a light box, white on
+		 * Isabella II's dark one). The failure line is dark red only where
+		 * the box can carry a dark word; on a dark box it is the ink too. */
+		const struct menu_material* mat = menu_material_get();
+		bool red = failed && k == 0 && mat->ink[0] < 0x80;
+		gutil_text_rgb(cw_x(&c, CW_ROW_X + 8),
+					   cw_d(&c, CW_INFO_Y + CW_INFO_PITCH * k) + (f - size) / 2,
+					   fitted, size, false, red ? 0xA0 : mat->ink[0],
+					   red ? 0x20 : mat->ink[1], red ? 0x20 : mat->ink[2]);
 	}
 
-	/* The action row: Create world | Details | Cancel. */
 	bool can_create = cworld_form_create_enabled(&form);
-	cworld_draw_button(cworld_target_rect(width, height, CW_T_CREATE),
-					   "Create world", cw_d(&c, 20), focus == CW_T_CREATE,
-					   can_create);
-	cworld_draw_button(cworld_target_rect(width, height, CW_T_DETAILS),
-					   "Details", button_font, focus == CW_T_DETAILS, true);
-	cworld_draw_button(cworld_target_rect(width, height, CW_T_CANCEL),
-					   "Cancel", cw_d(&c, 20), focus == CW_T_CANCEL, true);
+	struct fep_rect cr = cworld_target_rect(width, height, CW_T_CREATE);
+	gutil_menu_row_draw(&(struct gutil_button_bounds) {cr.x, cr.y, cr.w, cr.h},
+						"Create world", can_create, can_create && focus == CW_T_CREATE);
+	struct fep_rect br = cworld_target_rect(width, height, CW_T_CANCEL);
+	gutil_menu_row_draw(&(struct gutil_button_bounds) {br.x, br.y, br.w, br.h},
+						"Back", true, focus == CW_T_CANCEL);
 
-	cworld_footer(width, height);
-}
-
-/* THE DETAILS CARD. A real modal over the form: it owns the frame, shows the
- * folder, mode and seed Create would actually use, and Back is its one
- * control. Every line is wrapped to the body width (never cut). */
-static void cworld_render_details(int width, int height) {
-	struct cworld_canvas c = cworld_canvas_of(width, height);
-	fep_fill(fep_rect(0, 0, width, height), 0, 0, 0, 0xA0);
-	struct fep_rect card = fep_rect(cw_x(&c, CW_DET_X), cw_d(&c, CW_DET_Y),
-									cw_d(&c, CW_DET_W), cw_d(&c, CW_DET_H));
-	fep_paper(card);
-	fep_bevel(card);
-
-	gutil_text_rgb(cw_x(&c, CW_DET_TITLE_X), cw_d(&c, CW_DET_TITLE_Y),
-				   "World details", cw_d(&c, CW_DET_TITLE_FONT), false, CW_INK);
-
-	char lines[CW_DET_LINES_MAX][CW_DET_LINE_CAP];
-	int item_of[CW_DET_LINES_MAX];
-	int n = cworld_details_layout(width, height, lines, item_of, NULL);
-	int font = cw_d(&c, CW_DET_BODY_FONT);
-	int y = cw_d(&c, CW_DET_BODY_Y);
-	for(int k = 0; k < n; k++) {
-		if(k > 0 && item_of[k] != item_of[k - 1])
-			y += cw_d(&c, CW_DET_ITEM_GAP);
-		gutil_text_rgb(cw_x(&c, CW_DET_BODY_X), y, lines[k], font, false,
-					   CW_INK);
-		y += cw_d(&c, CW_DET_BODY_LINE);
-	}
-
-	cworld_draw_button(cworld_target_rect(width, height, CW_T_DETAILS_BACK),
-					   "Back", cw_d(&c, 20), true, true);
-}
-
-/* Frontend-only editor: approved 640x480 geometry; parent form retains
- * commit/revert, raw seed semantics, live name/folder preview. (T05a owns the
- * big keys and the seed keypad; unchanged here.) */
-static void cworld_render_modal(int width, int height) {
-	struct cworld_canvas c = cworld_canvas_of(width, height);
-	if(!fep_backdrop_at(width, height, 90, menu_motion_time, !form.editing)) gutil_bg();
-	struct fep_rect panel = fep_rect(cw_x(&c,20),cw_d(&c,16),
-		cw_d(&c,600),cw_d(&c,448));
-	fep_paper(panel); fep_bevel(panel);
-	const char* title = form.edit_row == CWORLD_ROW_NAME ? "World name" : "World seed";
-	gutil_text_rgb(cw_x(&c,32),cw_d(&c,28),title,cw_d(&c,27),false,53,53,53);
-	char count[32];
-	size_t cap = osk.edit.beta_max > 0 ? (size_t)osk.edit.beta_max : osk.edit.buf_cap-1;
-	snprintf(count,sizeof(count),"%u / %u",(unsigned)strlen(osk.edit.buf),(unsigned)cap);
-	int count_font=cw_d(&c,14);
-	gutil_text_rgb(cw_x(&c,608)-gutil_font_width(count,count_font),cw_d(&c,37),
-		count,count_font,false,53,53,53);
-	struct fep_rect field=fep_rect(cw_x(&c,32),cw_d(&c,76),cw_d(&c,576),cw_d(&c,52));
-	fep_fill(field,0x19,0x1A,0x17,255);
-	fep_outline(field,cw_d(&c,1),85,85,85,255);
-	fep_fill(fep_rect(field.x,field.y+field.h-cw_d(&c,2),field.w,cw_d(&c,2)),184,188,178,255);
-	int pad=cw_d(&c,16), font=cw_d(&c,20), caret_w=cw_d(&c,2);
-	int room=field.w-2*pad-caret_w;
-	size_t start=osk_frontend_reveal(&osk,font,room);
-	int text_x=field.x+pad, text_y=field.y+(field.h-font)/2;
-	gfx_scissor(true,(uint32_t)text_x,(uint32_t)field.y,
-		(uint32_t)(field.w-2*pad),(uint32_t)field.h);
-	gutil_text_rgb(text_x,text_y,osk.edit.buf+start,font,false,244,244,237);
-	int caret_x=text_x;
-	for(size_t i=start;i<osk.caret;i++) {
-		char ch[2]={osk.edit.buf[i],0}; caret_x+=gutil_font_width(ch,font);
-	}
-	fep_fill(fep_rect(caret_x,text_y,caret_w,font),255,255,160,255);
-	gfx_scissor(false,0,0,0,0);
-	if(form.edit_row==CWORLD_ROW_SEED)
-		gutil_text_rgb(cw_x(&c,32),cw_d(&c,136),"Leave empty for a random seed. Letters work too.",
-			cw_d(&c,14),false,53,53,53);
-	osk_frontend_render(&osk,width,height,true);
-	struct input_player_frame prompts;
-	input_prompt_frame(0,&prompts);
-	osk_frontend_hint_row(&osk,&prompts,width,height);
+	struct gutil_hint_row row;
+	if(cworld_hint_row(width, height, &row))
+		gutil_hint_row_draw(&row);
 }
 
 static void screen_cworld_render2D(struct screen* s, int width, int height) {
@@ -1277,14 +935,23 @@ static void screen_cworld_render2D(struct screen* s, int width, int height) {
 
 	/* The scenic backdrop the whole front end shares, with the tiled-dirt
 	 * fallback disclosed when the active pack ships no menu background. */
-	if(!fep_backdrop_at(width, height, 90, menu_motion_time, !form.editing))
+	if(!fep_backdrop_at(width, height, FEP_BACKDROP_WASH_MENU, menu_motion_time, !form.editing))
 		gutil_bg();
 
-	cworld_render_form(width, height);
-	if(details_open)
-		cworld_render_details(width, height);
-	if(form.editing)
-		cworld_render_modal(width, height);
+	if(form.editing) {
+		/* The name / seed editor: the Rename look on card 03's keyboard. */
+		struct input_player_frame prompts;
+		input_prompt_frame(0, &prompts);
+		if(form.edit_row == CWORLD_ROW_NAME)
+			screen_world_editor_draw20(&osk, width, height, "World name",
+									   CWORLD_DEFAULT_NAME, true, NULL, &prompts);
+		else
+			screen_world_editor_draw(&osk, width, height, "Seed (optional)",
+				"Leave empty for a random seed. Letters work too.", NULL, true,
+				&prompts);
+	} else {
+		cworld_render_form(width, height);
+	}
 
 	if(pointer_available) {
 		gfx_bind_texture(&texture_pointer);
@@ -1305,8 +972,7 @@ bool screen_cworld_editing(void) {
 }
 
 bool screen_cworld_create_ready(void) {
-	return !form.editing && !details_open
-		&& cworld_focus_target() == CW_T_CREATE
+	return !form.editing && cworld_focus_target() == CW_T_CREATE
 		&& cworld_target_enabled(CW_T_CREATE);
 }
 
@@ -1319,10 +985,14 @@ _Static_assert((int)SCREEN_CWORLD_FOCUS_NAME == (int)CW_T_NAME
 				   && (int)SCREEN_CWORLD_FOCUS_CREATE == (int)CW_T_CREATE
 				   && (int)SCREEN_CWORLD_FOCUS_DETAILS == (int)CW_T_DETAILS
 				   && (int)SCREEN_CWORLD_FOCUS_CANCEL == (int)CW_T_CANCEL
-				   && (int)SCREEN_CWORLD_FOCUS_DETAILS_BACK == (int)CW_T_DETAILS_BACK,
+				   && (int)SCREEN_CWORLD_FOCUS_DETAILS_BACK == (int)CW_T_DETAILS_BACK
+				   && (int)SCREEN_CWORLD_FOCUS_TAB_LOAD == (int)CW_T_TAB_LOAD
+				   && (int)SCREEN_CWORLD_FOCUS_TAB_CREATE == (int)CW_T_TAB_CREATE
+				   && (int)SCREEN_CWORLD_FOCUS_TAB_JOIN == (int)CW_T_TAB_JOIN,
 			   "screen_cworld_focus drifted from cworld_target");
 int screen_cworld_focus_target(void) { return cworld_focus_target(); }
-bool screen_cworld_details_open(void) { return details_open; }
+/* UI card 04: the locked Create tab has no Details card; always false. */
+bool screen_cworld_details_open(void) { return false; }
 int screen_cworld_osk_profile(void) { return form.editing ? osk.profile : -1; }
 int screen_cworld_osk_target(void) { return form.editing ? osk.target : -1; }
 unsigned screen_cworld_text_signature(void) {
@@ -1349,7 +1019,7 @@ bool screen_cworld_test_resolve_seed(const char* text, int64_t* out) {
  * can see them, and none of them sets state. */
 struct cworld_form screen_cworld_test_snapshot(bool* details_is_open) {
 	if(details_is_open)
-		*details_is_open = details_open;
+		*details_is_open = false; /* UI card 04: no Details card */
 	return form;
 }
 
@@ -1365,15 +1035,35 @@ unsigned screen_cworld_test_last_submit(bool* seed_set, int64_t* seed) {
 	return test_submits;
 }
 
-/* The Details card exactly as render2D lays it out at this size. */
-int screen_cworld_test_details_lines(int width, int height,
-									 char lines[][128], int max_lines,
-									 bool* fits) {
-	char got[CW_DET_LINES_MAX][CW_DET_LINE_CAP];
-	int item_of[CW_DET_LINES_MAX];
-	int n = cworld_details_layout(width, height, got, item_of, fits);
-	for(int k = 0; k < n && k < max_lines; k++)
-		snprintf(lines[k], 128, "%d|%.120s", item_of[k], got[k]);
+/* UI card 04: the two lines under the rows and the A hint's word, exactly
+ * as render2D draws them. Returns true when line 0 is the failed create. */
+bool screen_cworld_test_info(const char* line[2], const char** a_label) {
+	if(a_label)
+		*a_label = cworld_a_label(cworld_focus_target());
+	return cworld_info_lines(line);
+}
+
+/* The drawn rect of a target id (enum screen_cworld_focus values), the SAME
+ * rect the pointer hit-tests; false (empty) for a retired id. */
+bool screen_cworld_test_target_rect(int target, int width, int height, int* x,
+									int* y, int* w, int* h) {
+	struct fep_rect r = cworld_target_rect(width, height, target);
+	if(x) *x = r.x;
+	if(y) *y = r.y;
+	if(w) *w = r.w;
+	if(h) *h = r.h;
+	return r.w > 0 && r.h > 0;
+}
+
+/* The hint row as render2D lays it out (labels in draw order). */
+int screen_cworld_test_hint_labels(int width, int height, const char** labels,
+								   int cap) {
+	struct gutil_hint_row row;
+	if(!cworld_hint_row(width, height, &row))
+		return 0;
+	int n = 0;
+	for(int k = 0; k < row.count && n < cap; k++)
+		labels[n++] = row.cells[k].label;
 	return n;
 }
 #endif

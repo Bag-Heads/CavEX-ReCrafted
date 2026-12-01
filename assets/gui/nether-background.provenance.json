@@ -8,7 +8,7 @@
     "yaw": 90,
     "pitch": 78
   },
-  "generator": "CaveWii worldgen_hell/native engine",
+  "generator": "CavEX: ReCrafted worldgen_hell/native engine",
   "sha256": "8fe6db87d9c963b16552ee61f01d9b8776eadbc4bf7002c4d5763490558ea846",
   "renderer_sha256": "5ed49cbaa0ac99b37ce641a6b16b230b152c495b19d1f9d5e24f0d195ad63d0c",
   "textures": {
@@ -23,5 +23,5 @@
   "method": "Native engine capture; crop/nearest scaling; no retouching",
   "limitations": "Fixed row-major population; no fluid ticks or lavafalls; not a live-world parity capture",
   "license": "CC0-1.0",
-  "source_capture": "C:\\tmp\\cavex-jobs\\ci-1101\\57d\\native-earth-ash.png"
+  "source_capture": "native-earth-ash.png (local capture; private job folder, not shipped)"
 }

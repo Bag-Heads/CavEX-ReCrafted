@@ -94,7 +94,7 @@ int main(void) {
 
 	/* Value compare (relative vs SD-anchored), eligibility, display name. */
 	assert(texturepacks_value_eq("texturepacks/My Pack",
-								 "sd:/texturepacks/My Pack"));
+								 "sd:/apps/cavex-recrafted/texturepacks/My Pack"));
 	assert(!texturepacks_value_eq("texturepacks/My Pack",
 								  "texturepacks/My"));
 	assert(texturepacks_is_raw_jar(pack));

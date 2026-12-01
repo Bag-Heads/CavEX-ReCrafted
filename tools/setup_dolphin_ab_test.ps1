@@ -17,7 +17,7 @@ if(-not (Test-Path $ProjectRoot)) {
 
 $stageScript = Join-Path $ProjectRoot "tools\stage_dolphin_app.ps1"
 $syncScript = Join-Path $ProjectRoot "tools\sync_dolphin_controls.ps1"
-$sourceSaves = Join-Path $SourceUserRoot "Load\WiiSDSync\apps\CavEX\saves"
+$sourceSaves = Join-Path $SourceUserRoot "Load\WiiSDSync\apps\cavex-recrafted\saves"
 $sourceWorld1 = Join-Path $sourceSaves "World1"
 $backupRoot = Join-Path $ProjectRoot "build\archive\world-backups"
 $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -60,7 +60,7 @@ function Stage-AppIntoUserRoot {
         [switch]$WithWorld1
     )
 
-    $appRoot = Join-Path $Root "Load\WiiSDSync\apps\CavEX"
+    $appRoot = Join-Path $Root "Load\WiiSDSync\apps\cavex-recrafted"
 
     & powershell -ExecutionPolicy Bypass -File $stageScript `
         -SourceRoot $ProjectRoot `
@@ -101,7 +101,7 @@ Stage-AppIntoUserRoot -Root $FreshUserRoot
 [pscustomobject]@{
     BackupWorld1 = $backupPath
     World1UserRoot = $World1UserRoot
-    World1BootDol = (Join-Path $World1UserRoot "Load\WiiSDSync\apps\CavEX\boot.dol")
+    World1BootDol = (Join-Path $World1UserRoot "Load\WiiSDSync\apps\cavex-recrafted\boot.dol")
     FreshUserRoot = $FreshUserRoot
-    FreshBootDol = (Join-Path $FreshUserRoot "Load\WiiSDSync\apps\CavEX\boot.dol")
+    FreshBootDol = (Join-Path $FreshUserRoot "Load\WiiSDSync\apps\cavex-recrafted\boot.dol")
 }

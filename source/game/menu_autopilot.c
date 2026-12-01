@@ -6,6 +6,8 @@
 
 #include "menu_autopilot.h"
 #include "save_reload_script.h"
+#include "split_menus_perf_script.h"
+#include "new_player_journey.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -18,6 +20,7 @@
 #include "gui/screen.h"
 #include "gui/widget_osk.h"
 #include "gui/recipe_browser.h"
+#include "gui/screen_creative_picker.h"
 #include "menu_autopilot_script.h"
 #include "autopilot.h"
 #include "../platform/gfx.h"
@@ -75,17 +78,23 @@ _Static_assert((int)MENU_AP_CWORLD_NAME == (int)SCREEN_CWORLD_FOCUS_NAME
 				   && (int)MENU_AP_CWORLD_DETAILS == (int)SCREEN_CWORLD_FOCUS_DETAILS
 				   && (int)MENU_AP_CWORLD_CANCEL == (int)SCREEN_CWORLD_FOCUS_CANCEL
 				   && (int)MENU_AP_CWORLD_DETAILS_BACK
-					   == (int)SCREEN_CWORLD_FOCUS_DETAILS_BACK,
+					   == (int)SCREEN_CWORLD_FOCUS_DETAILS_BACK
+				   && (int)MENU_AP_CWORLD_TAB_LOAD == (int)SCREEN_CWORLD_FOCUS_TAB_LOAD
+				   && (int)MENU_AP_CWORLD_TAB_CREATE
+					   == (int)SCREEN_CWORLD_FOCUS_TAB_CREATE
+				   && (int)MENU_AP_CWORLD_TAB_JOIN == (int)SCREEN_CWORLD_FOCUS_TAB_JOIN,
 			   "menu_ap_cworld_focus drifted from screen_cworld_focus");
-_Static_assert(MENU_AP_OSK_PROFILE_CREATE_NAME == (int)OSK_FRONT_PROFILE_CREATE_NAME
+_Static_assert(MENU_AP_OSK_PROFILE_DEFAULT == (int)OSK_FRONT_PROFILE_DEFAULT
+				   && MENU_AP_OSK_PROFILE_CREATE_NAME == (int)OSK_FRONT_PROFILE_CREATE_NAME
 				   && MENU_AP_OSK_PROFILE_CREATE_SEED
 					   == (int)OSK_FRONT_PROFILE_CREATE_SEED
+				   && MENU_AP_OSK_PROFILE_NAME20 == (int)OSK_FRONT_PROFILE_NAME20
 				   && MENU_AP_OSK_CHAR_FIRST == (int)OSK_FRONT_CHAR_FIRST
 				   && MENU_AP_OSK_CHAR_FIRST + MENU_AP_OSK_CHAR_CELLS
 					   == (int)OSK_FRONT_CASE,
 			   "menu_ap OSK mirrors drifted from widget_osk.h");
-_Static_assert(MENU_AP_CRAFT_TABS == RECIPE_CATALOG_CATEGORIES,
-			   "menu_ap craft tab count drifted from the recipe catalog");
+_Static_assert(MENU_AP_CRAFT_TABS == RECIPE_STATION_PAGES,
+			   "menu_ap craft tab count drifted from the crafting station");
 _Static_assert((int)MENU_AP_MPS_LIST == (int)SCREEN_MPS_FOCUS_LIST
 				   && (int)MENU_AP_MPS_NAME == (int)SCREEN_MPS_FOCUS_NAME
 				   && (int)MENU_AP_MPS_QUICK == (int)SCREEN_MPS_FOCUS_QUICK
@@ -211,6 +220,13 @@ void menu_autopilot_arm(bool target_creative) {
 	menu_ap_script_enable_pack_legs(
 		&s_state,
 		config_read_int(&gstate.config_user, "debug.menus_dwell_pack_legs", 0) != 0);
+	/* debug.menus_dwell_sign_optional (--cw-set, ephemeral; WALKER-REAL r2):
+	 * a sign editor that never opens is a NAMED FAILURE at the sign wait.
+	 * Only a run that sets this key (a card or world without the demo wall
+	 * sign) may skip the sign leg instead. No shipped profile sets it. */
+	menu_ap_script_set_sign_optional(
+		&s_state,
+		config_read_int(&gstate.config_user, "debug.menus_dwell_sign_optional", 0) != 0);
 	/* The PLATFORM FACT the pure script may not test for itself (A7 part 1c,
 	 * lead ruling): can a real keyboard own an OSK-backed screen's Close?
 	 * input_text_active() is a hard `return false` on the Wii
@@ -282,6 +298,12 @@ static enum menu_ap_screen classify_screen(void) {
 		return MENU_AP_SCREEN_SELECT_WORLD;
 	if(cur == &screen_create_world)
 		return MENU_AP_SCREEN_CREATE_WORLD;
+	/* WALKER-SIGN-B: in a split game player 1's sign editor is hosted in
+	 * the pane (screen_split_container_base keeps screen_ingame current), so
+	 * the editor is named by what is open, not by the screen pointer. */
+	if(cur == &screen_ingame && gstate.players[0].menu_host.split_owned
+	   && gstate.players[0].menu_host.mode == LOCAL_MENU_SIGN)
+		return MENU_AP_SCREEN_SIGN;
 	if(cur == &screen_ingame)
 		return MENU_AP_SCREEN_INGAME;
 	if(cur == &screen_inventory)
@@ -315,7 +337,86 @@ static enum menu_ap_screen classify_screen(void) {
 	/* ui-build-1026/T16a: same engine-core pool (CAVEX_CLIENT_SOURCES). */
 	if(cur == &screen_convert_backup)
 		return MENU_AP_SCREEN_CONVERT_BACKUP;
+	/* WALKER-CREATIVE: the full-screen Creative picker (a Creative world's
+	 * inventory button). A split pane's picker is hosted under
+	 * screen_ingame and is not walked. */
+	if(cur == &screen_creative_picker)
+		return MENU_AP_SCREEN_CREATIVE_PICKER;
 	return MENU_AP_SCREEN_OTHER; /* incl. the transient screen_load_world */
+}
+
+int menu_autopilot_classify_now(void) {
+	return (int)classify_screen();
+}
+
+/* WALKER-CREATIVE: every picker_* observation, from the full-screen
+ * Creative picker itself (screen_creative_picker_walk_view, read only); -1 /
+ * 0 when it is not up. One function for the frame tick and the test that
+ * drives the walker against the REAL picker
+ * (tests/test_walker_creative_real.c). */
+void menu_autopilot_observe_picker(struct menu_ap_observation* obs) {
+	if(!obs)
+		return;
+	struct creative_picker_walk_view v;
+	(void)screen_creative_picker_walk_view(&v);
+	obs->picker_tab = v.tab;
+	obs->picker_tabs = v.tabs;
+	obs->picker_cell = v.cell;
+	obs->picker_item = v.item;
+	obs->picker_slot = v.slot;
+	obs->picker_slot_x = v.slot_x;
+	obs->picker_slot_y = v.slot_y;
+	obs->picker_slot_w = v.slot_w;
+	obs->picker_armour_x = v.armour_x;
+	obs->picker_armour_y = v.armour_y;
+	obs->picker_armour_w = v.armour_w;
+	obs->picker_armour_h = v.armour_h;
+	obs->picker_takes = v.takes;
+	obs->picker_take_id = v.take_id;
+	obs->picker_free_slots = v.free_slots;
+	obs->picker_item_slots = v.item_slots;
+	obs->picker_take_slots = v.take_slots;
+}
+
+/* Every sign_* observation, from the editor itself (screen.h screen_sign_*;
+ * all engine-core, reads only). WALKER-REAL r2: the text, the prompt and the
+ * save count. WALKER-SIGN-B: the editor's own focus model (the highlight and
+ * the Done key, from the editor's layout and key rectangles); it stays
+ * zeroed (kind NONE) when no editor is open, and the leave step then fails
+ * by name instead of pressing blind. One function, so the frame tick and the
+ * test that drives the walker against the REAL editor
+ * (tests/test_walker_sign_real.c) cannot read the editor differently. */
+void menu_autopilot_observe_sign(struct menu_ap_observation* obs) {
+	if(!obs)
+		return;
+	obs->sign_text_sig = screen_sign_text_signature();
+	obs->sign_text_cells = screen_sign_text_cells();
+	obs->sign_prompt_open = screen_sign_prompt_open();
+	obs->sign_saves = screen_sign_saves();
+	obs->sign_saved_sig = screen_sign_saved_signature();
+	obs->sign_focus_kind = MENU_AP_SIGN_FOCUS_NONE;
+	obs->sign_focus_x = obs->sign_focus_y = 0;
+	obs->sign_focus_w = obs->sign_focus_h = 0;
+	obs->sign_done_x = obs->sign_done_y = 0;
+	obs->sign_done_w = obs->sign_done_h = 0;
+	struct screen_sign_walk_view sv;
+	if(!screen_sign_walk_view(&sv))
+		return;
+	static const int kinds[] = {
+		[SCREEN_SIGN_FOCUS_NONE] = MENU_AP_SIGN_FOCUS_NONE,
+		[SCREEN_SIGN_FOCUS_CHAR] = MENU_AP_SIGN_FOCUS_CHAR,
+		[SCREEN_SIGN_FOCUS_DONE] = MENU_AP_SIGN_FOCUS_DONE,
+		[SCREEN_SIGN_FOCUS_KEY] = MENU_AP_SIGN_FOCUS_KEY,
+		[SCREEN_SIGN_FOCUS_LINE] = MENU_AP_SIGN_FOCUS_LINE,
+		[SCREEN_SIGN_FOCUS_BOARD] = MENU_AP_SIGN_FOCUS_BOARD,
+	};
+	if(sv.focus_kind >= 0
+	   && sv.focus_kind < (int)(sizeof kinds / sizeof *kinds))
+		obs->sign_focus_kind = kinds[sv.focus_kind];
+	obs->sign_focus_x = sv.focus_x, obs->sign_focus_y = sv.focus_y;
+	obs->sign_focus_w = sv.focus_w, obs->sign_focus_h = sv.focus_h;
+	obs->sign_done_x = sv.done_x, obs->sign_done_y = sv.done_y;
+	obs->sign_done_w = sv.done_w, obs->sign_done_h = sv.done_h;
 }
 
 /* THE WALKER TRACE (push-0921 A14). One stderr line per CHANGE of the walker's
@@ -369,7 +470,10 @@ static void menu_ap_trace(enum menu_ap_screen screen,
  * its 200 B spare floor (hw_telemetry.h), so the walker's named failure is
  * sent ONCE as its own observer line instead of widening every heartbeat:
  *   {"event":"menu_ap_fail","map_fail":N,"step":S,"sub":U,"stalled":B,
- *    "np_failed_step":..,"walk_failed_step":..,"cworld_failed_step":..}
+ *    "np_failed_step":..,"walk_failed_step":..,"cworld_failed_step":..,
+ *    "blocked":B}
+ * blocked (WALKER-REAL r2): the front end stayed blocked (boot cards) past
+ * the walker's hold limit; map_fail then names the step that was held.
  * map_fail is 1 + the ordinal that gave up (menu_autopilot_script.h). The
  * lossless-retry producer is used and the line is re-offered every frame
  * until admitted, so a busy ring defers it rather than losing it. */
@@ -381,12 +485,13 @@ static void menu_ap_report_fail(void) {
 		"{\"event\":\"menu_ap_fail\",\"map_fail\":%d,\"step\":%d,"
 		"\"max\":%d,\"sub\":%d,\"stalled\":%s,\"np_failed_step\":%d,"
 		"\"np_failed_sub\":%d,\"walk_failed_step\":%d,"
-		"\"cworld_failed_step\":%d,\"cworld_sub\":%d,\"screen\":%d}",
+		"\"cworld_failed_step\":%d,\"cworld_sub\":%d,\"screen\":%d,"
+		"\"blocked\":%s}",
 		s_state.map_fail, s_state.step, s_state.max_step, s_state.np_sub,
 		s_state.stalled ? "true" : "false", s_state.np_failed_step,
 		s_state.np_failed_sub, s_state.walk_failed_step,
 		s_state.cworld_failed_step, s_state.cworld_sub,
-		(int)classify_screen());
+		(int)classify_screen(), s_state.front_end_hold_failed ? "true" : "false");
 	if(n < 0 || (size_t)n >= sizeof(line)) {
 		s_fail_reported = true; /* cannot happen at these widths */
 		return;
@@ -454,6 +559,12 @@ void menu_autopilot_frame_tick(void) {
 		.texpacks_pending_selected = screen_texpacks_pending_selected(),
 		.texpacks_busy = screen_texpacks_busy(),
 		.texpacks_pick_row = -1,
+		.texpacks_row_presses = screen_texpacks_row_presses(),
+		.texpacks_pressed_row = screen_texpacks_pressed_row(),
+		/* WALKER-REAL r2: the pack in use, and the sign editor's evidence
+		 * (screen.h; all engine-core, reads only). */
+		.texpacks_active_row = screen_texpacks_active_row(),
+		/* the sign_* fields: menu_autopilot_observe_sign, below */
 		.cworld_focus = screen_cworld_focus_target(),
 		.cworld_details_open = screen_cworld_details_open(),
 		.cworld_osk_profile = screen_cworld_osk_profile(),
@@ -463,12 +574,14 @@ void menu_autopilot_frame_tick(void) {
 		.inv_tab = screen_inventory_crafting_tab(),
 		.front_end_blocked = s_front_end_blocked,
 	};
-	/* The pack card the one-click pick may aim at: a row OTHER than the
-	 * selected one when one is fully visible (so the click proves it
-	 * selects), else the selected row itself. */
+	/* The pack card the one-click pick aims at. r20 Texture packs (lane 3,
+	 * merge/lane3/WALKER-REQUEST-lane2.patch): a click on a row USES that
+	 * pack at once (there is no Apply button), so the pick aims at the
+	 * SELECTED row -- on entry the pack in use -- a press that reloads
+	 * nothing and leaves the card as found. */
 	if(screen == MENU_AP_SCREEN_TEXTUREPACKS) {
 		int sel = obs.texpacks_selected;
-		const int cand[3] = {sel + 1, sel - 1, sel};
+		const int cand[3] = {sel, sel, sel};
 		float x, y;
 		for(int k = 0; k < 3 && sel >= 0; k++)
 			if(screen_texpacks_row_center(cand[k], gfx_width(), gfx_height(),
@@ -477,6 +590,8 @@ void menu_autopilot_frame_tick(void) {
 				break;
 			}
 	}
+	menu_autopilot_observe_sign(&obs);
+	menu_autopilot_observe_picker(&obs);
 	menu_ap_script_tick(&s_state, screen, obs, gstate.stats.dt,
 						 &s_last_output);
 	s_finished = s_state.finished;
@@ -505,10 +620,81 @@ void menu_autopilot_frame_tick(void) {
 										  &s_pointer_x, &s_pointer_y);
 }
 
+/* WALKER-SIGN-B r2 (Astra r1 blocker). A menu hosted in player 1's split
+ * pane does not read input_pressed(): main.c hands the pane host the
+ * player's OWNED frame (input_player_frame), where menu_autopilot_force_button
+ * never reaches. So the walker's press never arrived at a split sign editor:
+ * the typing click timed out and Done was never reached. This is the bridge:
+ * while the walker is armed, running, and player 1's sign editor is hosted in
+ * the pane, player 1's frame for this pass is the walker's -- connected, the
+ * floor controller's glyphs (as split_recovery's sr_frame presents its owned
+ * frames), the pointer off, and exactly the walker's one press as an edge and
+ * a level. Every other case returns `hardware` untouched (a disarmed or
+ * finished walker, another player, any other screen), so nothing changes for
+ * a run that is not a split menus_dwell. main.c's split pass calls this
+ * right where the other robots' owned frames are chosen. */
+const struct input_player_frame* menu_autopilot_player_frame(unsigned player,
+	const struct input_player_frame* hardware,
+	struct input_player_frame* storage) {
+	/* WALKER-CREATIVE: the full-screen Creative picker reads player 1's
+	 * OWNED frame whenever a controller owns player 1
+	 * (screen_creative_picker_update), so it is bridged too -- without a
+	 * controller it builds the same frame from input_pressed(). */
+	bool pane_sign = classify_screen() == MENU_AP_SCREEN_SIGN
+		&& gstate.players[0].current_screen != &screen_sign;
+	bool full_picker = classify_screen() == MENU_AP_SCREEN_CREATIVE_PICKER;
+	if(!s_armed || s_finished || player != 0 || !storage
+	   || !(pane_sign || full_picker))
+		return hardware; /* full-screen sign reads input_pressed(), as before */
+	memset(storage, 0, sizeof(*storage));
+	storage->connected = true;
+	input_prompt_frame_present(storage, s_device_family);
+	if(s_last_output.press && (int)s_last_output.button >= 0
+	   && s_last_output.button < IB_COUNT)
+		storage->pressed[s_last_output.button]
+			= storage->down[s_last_output.button] = true;
+	return storage;
+}
+
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+/* Test seams (tests/test_walker_sign_real.c): the armed walker's state, so a
+ * test can start it at the sign leg; one press as the walker would issue it
+ * (-1 = none), so a test can move the highlight through the SAME injection
+ * points (menu_autopilot_force_button, menu_autopilot_player_frame); disarm. */
+struct menu_ap_state* menu_autopilot_test_state(void) {
+	return &s_state;
+}
+void menu_autopilot_test_press(int button) {
+	s_last_output = (struct menu_ap_output) {0};
+	if(button >= 0 && button < IB_COUNT) {
+		s_last_output.press = true;
+		s_last_output.button = (enum input_button)button;
+	}
+}
+void menu_autopilot_test_disarm(void) {
+	s_armed = s_finished = false;
+	s_last_output = (struct menu_ap_output) {0};
+}
+#endif
+
 bool menu_autopilot_force_button(enum input_button b, bool* out) {
+	if(new_player_journey.armed) {
+		static const int buttons[] = {-1, IB_GUI_UP, IB_GUI_DOWN, IB_GUI_LEFT,
+			IB_GUI_RIGHT, IB_GUI_CLICK, IB_INVENTORY, IB_HOME, IB_GUI_PAGE, IB_SCROLL_RIGHT};
+		for(unsigned i = 1; i < sizeof buttons / sizeof *buttons; i++) {
+			if(buttons[i] != (int)b) continue;
+			*out = new_player_journey.out.button == (enum npj_button)i;
+			return true; /* own menu presses, including neutral frames */
+		}
+	}
 	/* save_reload_3m (R12): its one-frame pause-menu press. Answers false
 	 * on its first statement unless that profile armed the driver. */
 	if(save_reload_force_button((int)b, out))
+		return true;
+	/* split_menus_perf_5m (SPLITMENU-PERF): the full-screen half's one-frame
+	 * press. Answers false unless that profile armed the driver (a constant
+	 * false in a CW_TEST_PROFILES=0 build). */
+	if(split_menus_perf_force_button((int)b, out))
 		return true;
 	if(s_copy_sum.armed)
 		return copy_owns_input(b, out);
@@ -522,6 +708,11 @@ bool menu_autopilot_force_button(enum input_button b, bool* out) {
 
 bool menu_autopilot_force_pointer(float* x, float* y, float* angle,
 								   bool* available) {
+	if(new_player_journey.armed) {
+		*x = *y = *angle = 0;
+		*available = false;
+		return true;
+	}
 	/* T16a: the copy route is button-only and OWNS the pointer for its whole
 	 * window (reads unavailable), for the same stray-IR reason as below. */
 	if(s_copy_sum.armed && !s_copy_sum.finished) {

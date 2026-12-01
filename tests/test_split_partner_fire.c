@@ -114,6 +114,10 @@ static void tick(struct server_local* s) {
 	__atomic_store_n(&consumer_running, 1, __ATOMIC_RELEASE);
 	assert(thread_create(&consumer, consumer_entry, NULL, 64));
 	server_local_test_update_once(s);
+	/* FIRE-OVERLAY r3: exactly production's step -- update_body's opening
+	 * flush (inside update_once) plus ONE nonblocking order-2 flush before the
+	 * inter-tick sleep (server_local.c thread loop); never a draining loop. */
+	(void)clin_rpc_flush_pending();
 	__atomic_store_n(&consumer_running, 0, __ATOMIC_RELEASE);
 	thread_join(&consumer);
 	clin_update_drain();
@@ -229,6 +233,32 @@ static void ticks(struct server_local* s, unsigned n) {
 		tick(s);
 }
 #define STEADY_TICKS 10u
+
+/* FIRE-OVERLAY r3: the host copy must reach `want` within FLAG_BOUND_STEPS
+ * production-shaped steps after the step that changed the server state
+ * (same bound and reasoning as test_solo_fire_flag). Extra steps run with the
+ * simulation paused, so the fire state holds; the copy is read after each.
+ * Returns the measured delay in steps (FLAG_BOUND_STEPS + 1 = missed). */
+#define FLAG_BOUND_STEPS 1u
+static unsigned host_copy_delay(struct server_local* s, bool want) {
+	unsigned extra = 0;
+	while(gstate.players[0].local_player->on_fire != want
+		  && extra <= FLAG_BOUND_STEPS) {
+		const bool was = s->paused;
+		s->paused = true;
+		tick(s);
+		s->paused = was;
+		extra++;
+	}
+	return gstate.players[0].local_player->on_fire == want
+		? extra : FLAG_BOUND_STEPS + 1;
+}
+static void check_host_copy(struct server_local* s, bool want,
+	const char* label) {
+	const unsigned d = host_copy_delay(s, want);
+	printf("     delay %u step(s): %s\n", d, label);
+	check(d <= FLAG_BOUND_STEPS, label);
+}
 
 /* ======================================================================== */
 int main(void) {
@@ -364,11 +394,11 @@ int main(void) {
 	body->on_fire = false;
 
 	/* (iii) + N2: guest route generation change. The host burns, the guest
-	 * leaves, and a NEW guest is admitted: a new route generation. Nothing is
-	 * published while no guest is admitted, so the host copy's true is stale
-	 * by the time the new guest joins (N2) and must be cleared at admission;
-	 * the first tick then force-resends BOTH bodies even though the host's
-	 * burning state is the same value that was last published. */
+	 * leaves, and a NEW guest is admitted: a new route generation. Since
+	 * FIRE-OVERLAY the solo publisher keeps the host copy current while no
+	 * guest is admitted (it published the burn-out below), and r2 removed the
+	 * client's clear at OFFER bind; the first admitted tick then force-resends
+	 * BOTH bodies (generation edge). */
 	host->fire = 600;
 	tick(s);
 	check(host_client->local_player->on_fire,
@@ -384,7 +414,7 @@ int main(void) {
 	check(s->guest_generation != old_generation,
 		"(iii) fixture: a new guest route generation");
 	check(!host_client->local_player->on_fire,
-		"(iii/N2) guest admission clears the host copy's stale on_fire");
+		"(iii) host copy holds the solo publish (not burning) at admission");
 	s->paused = false;
 	guest->fire = -PLAYER_FIRE_RESISTANCE;
 	fire_count_reset();
@@ -419,8 +449,10 @@ int main(void) {
 	check(fire_msgs[0] == 1 && fire_msgs[1] == 0,
 		"(c) the epoch edge forces exactly one host resend");
 
-	/* (iv) N4: after guest_release no split partner exists -- nothing may be
-	 * published, burning or not, changing or not. */
+	/* (iv) N4, amended by FIRE-OVERLAY (B48 bug 2): after guest_release the
+	 * GUEST entry publishes nothing; the host entry falls back to the solo key
+	 * (generation 0): exactly one forced resend at the release edge, nothing in
+	 * steady burning, and one more message on the host's real fire change. */
 	guest_release(s);
 	s->paused = false;
 	host->fire = 600;
@@ -430,12 +462,66 @@ int main(void) {
 	ticks(s, 2);
 	printf("     (iv) fire messages over %u ticks after release: host %u "
 		"guest %u\n", STEADY_TICKS + 2, fire_msgs[0], fire_msgs[1]);
-	check(fire_msgs[0] == 0 && fire_msgs[1] == 0,
-		"(iv) guest released -> ZERO CRPC_LOCAL_PLAYER_FIRE over N ticks, "
-		"including across a host fire change");
+	check(fire_msgs[1] == 0,
+		"(iv) guest released -> ZERO guest CRPC_LOCAL_PLAYER_FIRE over N ticks");
+	check(fire_msgs[0] == 2,
+		"(iv) guest released -> host: 1 release-edge resend + 1 fire change");
+	check(!host_client->local_player->on_fire,
+		"(iv) solo host copy follows the burn-out");
 
-	/* Teardown (the guest was already released in (iv)), so no fixture
-	 * directory is left behind. */
+	/* (vi) FIRE-OVERLAY r2 (Astra blocking / Fable N1): a P2 join OFFER that
+	 * is cancelled before admission must not hide a burning host's overlay.
+	 * The OFFER is bound through the REAL handshake (guest_attach ->
+	 * clin_local_guest_status); the release is the function the client's
+	 * Leave runs once its checkpoint completes (guest_release, as above). The
+	 * server key stays at the solo generation the whole time, so there is no
+	 * resend: the host copy must simply never be cleared. */
+	s->paused = false;
+	host->fire = 600;
+	tick(s);
+	check_host_copy(s, true, "(vi) setup: solo host burning -> host copy on_fire");
+	s->paused = true;
+	guest_attach(s);
+	check(guest_client->local_bound && !s->guest_gameplay,
+		"(vi) fixture: OFFER bound, guest not admitted");
+	check(host_client->local_player->on_fire,
+		"(vi) OFFER bound while the host burns -> host copy still on_fire");
+	s->paused = false;
+	fire_count_reset();
+	ticks(s, 3);
+	check(host_client->local_player->on_fire,
+		"(vi) join pending, host still burning -> host copy on_fire");
+	guest_release(s);
+	s->paused = false;
+	ticks(s, STEADY_TICKS);
+	check(host_client->local_player->on_fire,
+		"(vi) join cancelled before admission, host still burning -> on_fire");
+	host->fire = 1;
+	tick(s);
+	check(host->fire <= 0, "(vi) fixture: host fire ran out");
+	check_host_copy(s, false,
+		"(vi) host fire runs out after the cancelled join -> host copy clears");
+
+	/* (vii) OFFER then admission while the host burns: on at every step. */
+	host->fire = 600;
+	tick(s);
+	check_host_copy(s, true,
+		"(vii) setup: solo host burning -> host copy on_fire");
+	guest_admit(s);
+	check(host_client->local_player->on_fire,
+		"(vii) OFFER + admission while the host burns -> host copy on_fire");
+	s->paused = false;
+	tick(s);
+	check(host_client->local_player->on_fire,
+		"(vii) first admitted tick -> host copy still on_fire");
+	host->fire = 1;
+	tick(s);
+	check_host_copy(s, false,
+		"(vii) host fire runs out while split -> host copy clears");
+	guest_release(s);
+
+	/* Teardown (the guest was released in (vii)), so no fixture directory is
+	 * left behind. */
 	s->paused = true;
 	split_destroy(s);
 

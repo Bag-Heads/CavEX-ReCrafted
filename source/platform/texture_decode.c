@@ -82,6 +82,28 @@ uint8_t* tex_png_decode32_bounded(const char* filename, size_t max_width,
 	uint8_t* encoded = read_png_file_bounded(filename, &encoded_size, status);
 	if(!encoded)
 		return NULL;
+	uint8_t* decoded = tex_png_decode32_bounded_mem(
+		encoded, encoded_size, max_width, max_height, width, height, status);
+	free(encoded);
+	return decoded;
+}
+
+uint8_t* tex_png_decode32_bounded_mem(const uint8_t* encoded,
+									  size_t encoded_size, size_t max_width,
+									  size_t max_height, size_t* width,
+									  size_t* height,
+									  enum tex_png_decode_status* status) {
+	assert(encoded && max_width && max_height && width && height && status);
+	if(!encoded || !max_width || !max_height || !width || !height || !status)
+		return NULL;
+	*width = 0;
+	*height = 0;
+	*status = TEX_PNG_DECODE_IO_ERROR;
+	if(encoded_size == 0 || encoded_size > TEX_PNG_MAX_FILE_BYTES) {
+		*status = encoded_size ? TEX_PNG_DECODE_FILE_TOO_LARGE
+							   : TEX_PNG_DECODE_INVALID_HEADER;
+		return NULL;
+	}
 
 	LodePNGState state;
 	lodepng_state_init(&state);
@@ -142,11 +164,9 @@ uint8_t* tex_png_decode32_bounded(const char* filename, size_t max_width,
 	*height = decoded_height;
 	*status = TEX_PNG_DECODE_OK;
 	lodepng_state_cleanup(&state);
-	free(encoded);
 	return decoded;
 
 fail:
 	lodepng_state_cleanup(&state);
-	free(encoded);
 	return NULL;
 }

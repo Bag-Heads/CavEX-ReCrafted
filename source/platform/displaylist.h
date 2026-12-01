@@ -138,8 +138,9 @@ void displaylist_storage_bytes(uint32_t* lists, uint32_t* bytes);
  * readiness is ladder slack and ~15,000 relocating grow-reallocs shredded the
  * carve to a 928 B largest block. In block mode the mesher worker emits a
  * chunk's lists into a private per-build SCRATCH arena (bump allocation, no
- * carve traffic), then packs the finished streams into ONE exact-size carve
- * block per chunk-mesh generation. GX bytes are identical; only where they
+ * carve traffic), then packs the finished streams into exact-size carve
+ * blocks per chunk-mesh generation (one block until PACKCAP; now capped at
+ * DISPLAYLIST_BLOCK_CAP_BYTES each, below). GX bytes are identical; only where they
  * live changes (T1). Opt-in via "memory.mesh_blocks" until hardware-proven. */
 void displaylist_set_block_mode(bool enabled);
 bool displaylist_block_mode(void);
@@ -150,23 +151,44 @@ void displaylist_scratch_begin(void);
 void displaylist_scratch_end(void);
 /* Worker thread: mark a freshly initialised list as eligible for the scratch. */
 void displaylist_allow_scratch(struct displaylist* l);
-/* Pack every finished scratch-resident list of `lists[0..n)` (has[k]) into one
- * exact-size carve block; on success each list points into the block and is
- * block_owned. `*out_block`/`*out_bytes` receive the block and STREAM bytes
- * (NULL/0 when no
- * list needed packing). Returns false when the carve cannot supply the block:
+/* PACKCAP (merge/FABLE-SP8FIX.md, row SP8-REGRESS-B7): the most STREAM bytes
+ * one packed block holds. The finished lists are packed in list order into
+ * consecutive exact-size blocks; a block closes when the next list would take
+ * it over the cap, and a single list larger than the cap gets a block of its
+ * own. 16 KiB (was 32 KiB): with 32 KiB, Wii build #11 split_play_8m went
+ * 3/4; the fail (b34_sp8c) was 17 cap-filled requests of 27.7-31.8 KB against
+ * listed holes of >= 25.6 KB (merge/FABLE-SP8NEXT.md), which 16 KiB blocks fit.
+ * Piece count stays bounded by the list count (DISPLAYLIST_PACK_MAX_LISTS).
+ * Placement only (T1): stream bytes, l->length, l->index and draw order are
+ * unchanged. */
+#define DISPLAYLIST_BLOCK_CAP_BYTES 16384u
+/* Pack every finished scratch-resident list of `lists[0..n)` (has[k]) into
+ * exact-size carve blocks of at most DISPLAYLIST_BLOCK_CAP_BYTES stream bytes
+ * (see above); on success each list points into its block and is
+ * block_owned. `*out_block`/`*out_bytes` receive the FIRST block and its
+ * STREAM bytes (NULL/0 when no list needed packing); later blocks are chained
+ * from it. Every block is allocated before any list moves: when the carve
+ * cannot supply ANY of them, the ones already obtained are freed (once), and
  * the lists are left untouched (still scratch-resident; the caller must
- * destroy them before the next scratch_begin). A private ownership record
- * follows the stream bytes in the same allocation; block_free recovers it
- * directly from this pair and releases the full allocation after its fence. */
+ * destroy them before the next scratch_begin) -- false, as for one block. A
+ * private ownership record follows each block's stream bytes in the same
+ * allocation; block_free recovers the first from this pair, walks the chain,
+ * and releases each full allocation after the GPU fence of its own lists.
+ * `n` is at most DISPLAYLIST_PACK_MAX_LISTS. */
+#define DISPLAYLIST_PACK_MAX_LISTS 32u
 bool displaylist_pack_block(struct displaylist* lists, const bool* has,
 							size_t n, void** out_block, size_t* out_bytes);
 void displaylist_block_free(void* block, size_t bytes);
 #ifdef PLATFORM_WII
 #define displaylist_block_allocation_bytes wii_displaylist_block_allocation_bytes
 #define displaylist_block_bad_free_count wii_displaylist_block_bad_free_count
+#define displaylist_block_chain_allocation_bytes wii_displaylist_block_chain_allocation_bytes
 #endif
 size_t displaylist_block_allocation_bytes(size_t stream_bytes);
+/* Full carve bytes (stream + ownership record) of EVERY block chained from a
+ * live owner pair (block, stream bytes) as returned by pack_block; 0 for
+ * NULL. Read-only; valid while the owner has not freed the pair. */
+size_t displaylist_block_chain_allocation_bytes(const void* block, size_t bytes);
 uint32_t displaylist_block_bad_free_count(void);
 
 /* MAIN configures once before workers start. NULL hooks give the PC's

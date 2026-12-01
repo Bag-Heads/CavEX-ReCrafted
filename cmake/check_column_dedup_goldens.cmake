@@ -1,3 +1,17 @@
+# PRE-RED-3 FAST re-pin (2026-11-23; maintainer ruling 2026-10-11): 770a9f10e passes the
+# old pins; FIRE-OVERLAY f185223ce adds ONE CRPC_LOCAL_PLAYER_FIRE (ordinal 65) client row per
+# seed (the first publication of the host flag, off). Removing it and renumbering reproduces every old client byte;
+# both server tapes and both render tapes unchanged. manifest.json prered3_fire_flag_repin.
+# Previous ms2_12345_client.gz 93e2c5a9e16c6971298a6044e128080cf7addf991caf44a44b0fc29da3e88012
+# Previous ms2_42_client.gz 34c987268f909cd4f5d5761f91a1f16b6c18e51a2531811cc78587fe9919e124
+# SKYRED3 FAST re-pin (2026-11-08; maintainer ruling 2026-10-11): HEAD 8cfd45791
+# reproduces old pins; complete candidate state/render walks identical 8/8.
+# Local EmptyChunk delta drop moves client light at drain; render changes only 21
+# dirty-generation fields. Both server tapes and seed42 render unchanged.
+# Provenance/first differences: manifest.json skyred3_repin and idxcheck/skyred/RESULT-SKYRED3.md.
+# Previous ms2_12345_client.gz f47101cd494efd3e66988dd1b8c1323022e5dc0fc303a895910e608615e311d2
+# Previous ms2_12345_render.gz 1ec6964bacb71288a01281d24a7566d0a0c5c9d1fe35d0ebbe880b3e70d4eecb
+# Previous ms2_42_client.gz 3edb42b895dcae14643db6e0766eb88a267abf5313203cfa465ea338c47738cb
 # ci-1101/12 render FAST re-pin: P=354809385; accepted changes, old pins
 # and first divergence in manifest.json ci_1101_12_render_repin.
 # ci-1101/12 state FAST re-pin: P=354809385; accepted changes, old pins
@@ -71,16 +85,26 @@
 # FAST re-pin 2026-11-02 (ci-1101/47, C:/tmp/cavex-jobs/ci-1101/DONE-47.md): 211def8d8 natural-spawn
 # 3-D 24 exclusion (SpawnerAnimals.java:115) + ci-1101/39 scheduled-tick dedup/order (World.java:1161);
 # seed-42 render unchanged. Previous hashes 13caf710ca5f 5137639b0482 e2afa463b2f3 f39fc4f83ba1 acf3f8efcb1e d06e0c0f345a.
+# CLIENT re-pin 2026-11-07 (SPAWNER-R2, C:/tmp/cavex-jobs/fix012-1104/s4/RESULT-FIXREDS.md): only the two *_client
+# streams change - cosmetic CRPC_SPAWNER rows inserted (seed12345 +14, seed42 +12) and the following sequence numbers
+# shift; *_server and *_render goldens are byte-identical (world unchanged). Previous client hashes 65997e7f227d 5d01df19eb7b.
+# FAST re-pin 2026-11-08 (PARITY C1, C:/tmp/cavex-jobs/fix012-1104/parity1/RESULT-FASTPIN.md, fast re-pin ruling 2026-10-11):
+# entity-owned water-entry draws (Entity.java:168-190) shift seed-42 zombie 24 AI -> despawn t968 -> spawn draws -> two
+# random-tick stores at t970; seed12345 server and both render streams unchanged. Previous hashes a84800d4e83b f254b088353d 19b5956b5a35.
+# WORLD-BOTTOM-MIRROR re-pin 2026-11-12 (C58 6be2a5797 + C59): only the two *_render tapes change; every changed
+# quad is a world-cube bottom face with texcoord v mirrored (Beta renderBottomFace v = 16z, was 16 - 16z), all
+# headers/positions/light/other lists byte-identical (merge/c59_dedup_check.py; manifest.json c59_world_bottom_mirror_repin).
+# Previous render hashes ae9b65c9ca3c acf3f8efcb1e.
 set(_column_baseline_files
     ms2_12345_client.gz ms2_12345_render.gz ms2_12345_server.gz
     ms2_42_client.gz ms2_42_render.gz ms2_42_server.gz)
 set(_column_baseline_hashes
-    65997e7f227d046ebce80b94664887cadd83a8350525e0bcd647694cb2bdb59e
-    1ec6964bacb71288a01281d24a7566d0a0c5c9d1fe35d0ebbe880b3e70d4eecb
+    568989b279d9bda455bed882bcad8b926a8542576ec7b8e287d2616546e5c7d9
+    99525c96f0042f16bc65428e6d82dec8e0de7aca2badf8ea9bbd35a8a85586ff
     a7e67d5a1a1c8f764bdd01277052c46bfd8ace381ac9bf569fdb265c7f5e0108
-    5d01df19eb7b4fa1cc4e35ff29c601a0072bcef97f1d99196fc3b451546e7d9f
-    acf3f8efcb1e26ec3cd8b07e4db52b7fdb1c228309f93e7db31e72b668c909d3
-    19b5956b5a35c79a623a3ad4e672479ad4eba959e40105592c4fb2afb7f608f8)
+    ee8dd729d8e9903cd866173ff0a3d568b15f059a700330e5c34e0aeeb8faafdc
+    1e3d5529d2be5d920918d7f2db951076daea9debe6da701e502a04556f34d50d
+    e2f832b7418414cb922c1484d5b74bd943591a16acea0cbea47cb9b6a51e6619)
 foreach(_i RANGE 0 5)
     list(GET _column_baseline_files ${_i} _file)
     list(GET _column_baseline_hashes ${_i} _expected)

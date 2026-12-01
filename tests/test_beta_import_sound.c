@@ -44,6 +44,7 @@
 	without a stale prebuilt sound_transcode binary in the way.
 */
 
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,7 +113,10 @@ struct bi_ctx {
 	char msg[128];
 	int steps;
 	int cancel_after; /* <0: never */
+	int skipped_memory;
 };
+
+void bi_progress_sound_skipped(bi_ctx* ctx) { ctx->skipped_memory++; }
 
 void bi_progress_set(bi_ctx* ctx, bi_state state, int done, int total,
 					 const char* msg) {
@@ -133,7 +137,66 @@ bool bi_cancel_requested(bi_ctx* ctx) {
 	return ctx->cancel_after >= 0 && ctx->steps >= ctx->cancel_after;
 }
 
+static bool fail_pcm, huge_hint, oom_decode, oom_cap;
+static unsigned huge_hints, pcm_failures;
+typedef struct stb_vorbis stb_vorbis;
+unsigned __real_stb_vorbis_stream_length_in_samples(stb_vorbis*);
+unsigned __wrap_stb_vorbis_stream_length_in_samples(stb_vorbis* v) {
+	unsigned length = __real_stb_vorbis_stream_length_in_samples(v);
+	/* Arm after Vorbis has opened, immediately before the PCM allocation. */
+	if(oom_decode) { fail_pcm = true; oom_decode = false; }
+	if(huge_hint) { huge_hints++; return UINT32_MAX; }
+	return length;
+}
+void* __real_realloc(void*, size_t);
+void* __wrap_realloc(void* p, size_t size) {
+	if(huge_hint) assert(size <= 16u * 1024u * 1024u);
+	if(fail_pcm && size >= 65536 * sizeof(int16_t)) {
+		fail_pcm = false;
+		pcm_failures++;
+		return NULL;
+	}
+	return __real_realloc(p, size);
+}
+void* __real_malloc(size_t);
+void* __wrap_malloc(size_t size) {
+	/* 4410 frames at 44.1k -> 3200 PCM16 frames at 32k. */
+	if(oom_cap && size == 6400) {
+		oom_cap = false;
+		puts("RATE_CAP_OOM_INJECTED");
+		return NULL;
+	}
+	if(huge_hint) assert(size <= 16u * 1024u * 1024u);
+	if(fail_pcm && size >= 65536 * sizeof(int16_t)) {
+		fail_pcm = false;
+		pcm_failures++;
+		return NULL;
+	}
+	return __real_malloc(size);
+}
+extern bool bi_pcm_capacity(size_t, size_t, size_t, size_t*);
+static void capacity_test(void) {
+	const size_t cases[] = {0x40000001u, 0x7fffffffu, 0x80000000u, 0xfffffffeu};
+	size_t cap;
+	for(size_t i = 0; i < 4; i++) {
+		bool ok = bi_pcm_capacity(0, cases[i], UINT32_MAX, &cap);
+		if(cases[i] <= UINT32_MAX / 2) {
+			assert(ok && cap >= cases[i] && cap <= UINT32_MAX / 2);
+			assert(cap * sizeof(int16_t) <= UINT32_MAX);
+		} else assert(!ok);
+	}
+	assert(bi_pcm_capacity(0, 65537, UINT32_MAX, &cap) && cap == 131072);
+	assert(!bi_pcm_capacity(0, SIZE_MAX, SIZE_MAX, &cap));
+	puts("PASS PPC32 PCM capacity wrap cases");
+}
+
 int main(int argc, char** argv) {
+	if(argc == 2 && !strcmp(argv[1], "--pcm-capacity")) { capacity_test(); return 0; }
+	if(argc > 1 && !strcmp(argv[1], "--huge-hint")) { huge_hint = true; argc--; argv++; }
+	if(argc > 1 && !strcmp(argv[1], "--oom-decode")) {
+		oom_decode = true; argc--; argv++;
+	}
+	if(argc > 1 && !strcmp(argv[1], "--oom-cap")) { oom_cap = true; argc--; argv++; }
 	if(argc == 4 && strcmp(argv[1], "--tool") == 0)
 		return tool_main(argv[2], argv[3]);
 	if(argc < 3) {
@@ -148,7 +211,10 @@ int main(int argc, char** argv) {
 	ctx.cancel_after = argc > 3 ? atoi(argv[3]) : -1;
 	const char* res = strcmp(argv[1], "-") == 0 ? NULL : argv[1];
 	int r = bi_sounds_import(res, argv[2], &ctx);
+	if(huge_hint) { assert(huge_hints > 0); puts("PASS huge Ogg hint bounded to 8M frames"); }
+	if(pcm_failures) printf("PCM_OOM_INJECTED %u\n", pcm_failures);
 	printf("RESULT %d\n", r);
+	printf("SKIPPED_MEMORY %d\n", ctx.skipped_memory);
 	printf("STATE %d\n", (int)ctx.state);
 	printf("MSG %s\n", ctx.msg);
 	printf("PROGRESS %d/%d\n", ctx.done, ctx.total);

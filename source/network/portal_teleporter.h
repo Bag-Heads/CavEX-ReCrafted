@@ -97,6 +97,9 @@ void portal_teleporter_test_find_stats_get(
 	struct portal_teleporter_find_stats* out);
 void portal_teleporter_test_set_find_radius(unsigned radius);
 unsigned portal_teleporter_test_default_find_radius(void);
+/* TRAVEL-TPCLOCK: true = a FIND slice ends only on its chunk/coordinate caps,
+ * never on elapsed wall time (replay determinism under load). */
+void portal_teleporter_test_set_find_ignore_elapsed(bool ignore);
 bool portal_teleporter_test_create_volume_clear(
 	struct server_local* s, w_coord_t x, w_coord_t y, w_coord_t z,
 	int orientation, bool relaxed);

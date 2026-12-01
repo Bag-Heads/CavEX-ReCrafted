@@ -72,10 +72,16 @@ void controller_recovery_commit(struct controller_recovery* recovery,
 								enum controller_recovery_action action,
 								bool succeeded);
 
+/* The lost card's instruction line (wave 2, the locked words): "Press 1 and
+ * 2 together on the Wii Remote." full screen, "Press 1 and 2 on the Wii
+ * Remote." in a split pane, "Plug the controller back in." for a GameCube
+ * controller. controller_recovery_card puts it in `detail`. */
+const char* controller_reconnect_words(enum input_category family, bool split);
+
 /* The persistent recovery dialog, rendered by screen.c over the retained menu. */
 struct controller_recovery_card {
 	char title[48];	 /* "Controller disconnected" */
-	char detail[48]; /* "Reconnect your controller." */
+	char detail[48]; /* controller_reconnect_words() while lost */
 	char status[24]; /* "Game paused" / "World continues" */
 	char action[16]; /* "Resume", only once the neutral gate has passed */
 	enum controller_picture picture;

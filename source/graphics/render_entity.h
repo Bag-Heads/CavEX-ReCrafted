@@ -31,6 +31,15 @@ typedef struct {
 void render_entity_minecart(mat4 view);
 void render_entity_update_light(uint8_t light);
 void render_entity_set_limb_swing(float amt);
+/* SEASONAL-CODE (addition, render-only): the block drawn on the head of the
+ * NEXT model draw -- BLOCK_PUMPKIN or BLOCK_PUMPKIN_LIT, anything else = none.
+ * Only the zombie / skeleton / zombie pigman biped draw shows it; the biped
+ * draw consumes it and the caller clears it after, so it never leaks to the
+ * next entity. Never on a player
+ * (whose own helmet slot is the Beta renderSpecials path). */
+void render_entity_set_seasonal_head(int block_id);
+/* Seasonal heads drawn since start (tests/diagnostics only; no behaviour). */
+uint32_t render_entity_seasonal_heads_drawn(void);
 void render_entity_init(void);
 void render_entity_creeper(mat4 view, float headYawDeg, float bodyYawDeg, int frame, int fuse, float td);
 void render_entity_zombie(mat4 view, float headYawDeg, float bodyYawDeg, int frame);
@@ -67,10 +76,14 @@ void render_entity_skeleton(mat4 view, float headYawDeg, float bodyYawDeg, int f
 // slot -- and renders RenderPlayer's armor-layer pass [740c583
 // RenderPlayer.setArmorModel] over the base biped. Pass NULL for "no armor
 // data available" (every non-player biped caller).
+// SKINS: `skin` is tex_player_skin(slot) -- a network player passes the pack
+// skin (PLAYER_SKIN_SLOT_PACK), a local split owner its own profile slot.
+struct tex_gfx;
 void render_entity_player(mat4 view, float headYawDeg, float bodyYawDeg,
 						  float headPitchDeg, int frame, int held_item,
 						  bool is_sneak, float swing_progress,
-						  bool is_riding, const uint16_t armor_ids[4]);
+						  bool is_riding, const uint16_t armor_ids[4],
+						  struct tex_gfx* skin);
 void render_entity_spider(mat4 view, float headYawDeg, float bodyYawDeg, int frame);
 void render_entity_pig(mat4 view, float headYawDeg, float bodyYawDeg, int frame);
 void render_entity_wolf(mat4 view, float headYawDeg, float bodyYawDeg, int frame,

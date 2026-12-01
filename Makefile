@@ -103,6 +103,39 @@ endif
 ifeq ($(CW_STOCK_LIBOGC),1)
 TARGET		:=	$(TARGET)-stock
 endif
+# MEM1-HEADROOM item A: test-only run drivers in or out of the .dol
+# (source/game/test_profiles.h). Every byte of .dol image comes straight out of
+# Arena1, i.e. out of split-screen Nether admission headroom.
+#   unset: today's build, unchanged (drivers in, CaveWii_v2.dol from build/,
+#          plain build ID). The lead flips the default by setting
+#          `CW_TEST_PROFILES ?= 0` just above this block.
+#   0:     the SHIPPING .dol. vehicle_smoke_script.c, split_nether_death_script.c
+#          (and split_guest_respawn_script.c, GUEST-RESPAWN-PROFILE)
+#          and vehicle_smoke_probe.c are not built, their armed() predicates are
+#          constant false, and host_vehicle_smoke_8m / split_nether_death_3m fail
+#          --cw-profile ("profile not in this build"). CaveWii_v2.dol, plain
+#          build ID, objects in build-ship/ (never mixed with a drivers-in build/).
+#   1:     the TEST .dol for the vehicle and nether-death rows: drivers in,
+#          CaveWii_v2-testprof.dol from build-testprof/, build ID suffix
+#          "-testprof", so it can never be mistaken for the shipping .dol.
+CW_TP_EXCLUDE	:=
+CW_TP_SUFFIX	:=
+CW_TP_DEFS	:=
+CW_TP_VARIANT	:=	legacy
+ifeq ($(CW_TEST_PROFILES),0)
+CW_TP_EXCLUDE	:=	vehicle_smoke_script.c split_nether_death_script.c vehicle_smoke_probe.c split_menus_perf_script.c split_guest_respawn_script.c
+CW_TP_DEFS	:=	-DCW_TEST_PROFILES=0
+CW_TP_VARIANT	:=	ship
+BUILD		:=	$(BUILD)-ship
+else ifeq ($(CW_TEST_PROFILES),1)
+CW_TP_SUFFIX	:=	-testprof
+CW_TP_DEFS	:=	-DCW_TEST_PROFILES=1
+CW_TP_VARIANT	:=	testprof
+TARGET		:=	$(TARGET)-testprof
+BUILD		:=	$(BUILD)-testprof
+else ifneq ($(strip $(CW_TEST_PROFILES)),)
+$(error CW_TEST_PROFILES must be 0, 1 or unset (got '$(CW_TEST_PROFILES)'))
+endif
 SOURCES		:=	source source/block source/entity source/graphics source/network source/game source/game/gui source/game/achievements source/game/stats source/platform source/item source/item/items source/worldgen source/cNBT source/lodepng source/parson
 DATA		:=
 TEXTURES	:=	textures
@@ -144,7 +177,15 @@ CW_BUILD_DATE	:=	$(shell date +%m.%d)
 # CW_BUILD_ROOT is $(CURDIR) captured in PASS 1 (see above) -- NOT a $(CURDIR)
 # reference here, which would wrongly re-evaluate to the pass-2 build/ subdir.
 CW_PREFIX_MAP	=	-ffile-prefix-map=$(CW_BUILD_ROOT)=. -fmacro-prefix-map=$(CW_BUILD_ROOT)=. -fdebug-prefix-map=$(CW_BUILD_ROOT)=.
-CFLAGS		=	-std=c11 -pedantic -Wextra -Wno-unused-parameter $(CW_LTO_CFLAG) -O3 -ffp-contract=off -Wall -DNDEBUG -DPLATFORM_WII -DFCAVEX_PROFILE_WII_LOW -DCW_BUILD_ID=\"$(CW_GIT_HASH)_$(CW_BUILD_DATE)$(CW_DEV_SUFFIX)\" $(EXTRA_DEFS) $(MACHDEP) $(INCLUDE) $(CW_PREFIX_MAP)
+# CW_NO_UNWIND (NOEH, J/merge/SIZE-PLAN.md S1): the game is C only and nothing
+# reads call-frame tables (no _Unwind_*, no __register_frame_info, no C++ EH;
+# the watchdog and libogc's exception dump walk the PPC stack back-chain), yet
+# GCC emitted ~400 KB of .eh_frame/.eh_frame_hdr for game code into the loaded
+# image. These two flags drop the tables only: per-object code, data and
+# relocations are identical with and without them. Library tables (libogc,
+# newlib, libgcc) are untouched. Wii Makefile only; PC/CMake unaffected.
+CW_NO_UNWIND	=	-fno-asynchronous-unwind-tables -fno-unwind-tables
+CFLAGS		=	-std=c11 -pedantic -Wextra -Wno-unused-parameter $(CW_LTO_CFLAG) $(CW_NO_UNWIND) -O3 -ffp-contract=off -Wall -DNDEBUG -DPLATFORM_WII -DFCAVEX_PROFILE_WII_LOW -DCW_BUILD_ID=\"$(CW_GIT_HASH)_$(CW_BUILD_DATE)$(CW_DEV_SUFFIX)$(CW_TP_SUFFIX)\" $(CW_TP_DEFS) $(EXTRA_DEFS) $(MACHDEP) $(INCLUDE) $(CW_PREFIX_MAP)
 CXXFLAGS	=	$(CFLAGS)
 
 # The objects are GIMPLE (CFLAGS -flto=auto), so LTO codegen happens at LINK
@@ -203,7 +244,7 @@ export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 #---------------------------------------------------------------------------------
 # automatically build a list of object files for our project
 #---------------------------------------------------------------------------------
-CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+CFILES		:=	$(filter-out $(CW_TP_EXCLUDE),$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c))))
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 sFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.S)))
@@ -259,14 +300,17 @@ $(BUILD):
 # Fast-iteration Wii build: re-enter this Makefile with CW_DEV=1 (see the
 # variant block at the top). Produces CaveWii_v2-dev.dol from build-dev/.
 dev:
-	@$(MAKE) --no-print-directory CW_DEV=1 build-dev
+	@$(MAKE) --no-print-directory CW_DEV=1 $(patsubst build%,build-dev%,$(BUILD))
 
 #---------------------------------------------------------------------------------
 # Removes BOTH variants regardless of which one this invocation selected.
 clean:
 	@echo clean ...
-	@rm -fr build build-dev $(CURDIR)/CaveWii_v2.elf $(CURDIR)/CaveWii_v2.dol \
-		$(CURDIR)/CaveWii_v2-dev.elf $(CURDIR)/CaveWii_v2-dev.dol
+	@rm -fr build build-dev build-ship build-dev-ship build-testprof build-dev-testprof \
+		$(CURDIR)/CaveWii_v2.elf $(CURDIR)/CaveWii_v2.dol \
+		$(CURDIR)/CaveWii_v2-dev.elf $(CURDIR)/CaveWii_v2-dev.dol \
+		$(CURDIR)/CaveWii_v2-testprof.elf $(CURDIR)/CaveWii_v2-testprof.dol \
+		$(CURDIR)/CaveWii_v2-dev-testprof.elf $(CURDIR)/CaveWii_v2-dev-testprof.dol
 #---------------------------------------------------------------------------------
 run:
 	wiiload $(OUTPUT).dol
@@ -343,6 +387,25 @@ $(OUTPUT).dol: $(OUTPUT).elf
 		echo "[bootdeath-0917] build FAILED: no stageable $(notdir $(OUTPUT)).dol was produced (gate rc=$$RC)"; \
 		exit 1; \
 	}
+# MEM1-HEADROOM item C: __bss_end ceiling. Every byte of static image is a byte
+# of Arena1 the split-screen Nether admission never gets back; the ceiling per
+# variant lives in ONE place, tools/wii_bss_end_ceiling.txt. Release (LTO,
+# sidecar libogc) builds only: dev and stock images are never hardware proof
+# and lay out differently. Fails closed like the sd0 gate above.
+ifneq ($(CW_DEV),1)
+ifneq ($(CW_STOCK_LIBOGC),1)
+	@sh $(CW_BUILD_ROOT)/tools/check_bss_end_ceiling.sh "$<" '$(DEVKITPPC)/bin/powerpc-eabi-nm' \
+		'$(CW_TP_VARIANT)' '$(CW_BUILD_ROOT)/tools/wii_bss_end_ceiling.txt' || { \
+		RC=$$?; \
+		if [ -f "$(OUTPUT).dol" ]; then \
+			mv -f "$(OUTPUT).dol" "$(OUTPUT)-REFUSED-bssend.dol" && \
+			echo "[bss-end] stale $(notdir $(OUTPUT)).dol renamed to $(notdir $(OUTPUT))-REFUSED-bssend.dol -- do NOT stage it"; \
+		fi; \
+		echo "[bss-end] build FAILED: no stageable $(notdir $(OUTPUT)).dol was produced (gate rc=$$RC)"; \
+		exit 1; \
+	}
+endif
+endif
 	$(SILENTMSG) output ... $(notdir $@)
 	$(SILENTCMD)elf2dol $< $@
 $(OUTPUT).elf: $(OFILES)

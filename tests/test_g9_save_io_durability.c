@@ -39,6 +39,7 @@
  *                shipped g9_save_io_int = 0 settings, with its exact
  *                durability boundary (see "powercut, part 2" below). */
 #include "support/g9_save_io_rig.h"
+#include "support/powercut_snapshot.h"
 #include "support/test_fixture_dir.h"
 
 #include "block/blocks.h"
@@ -52,6 +53,8 @@
 #include "network/entity_archive.h"
 #include "platform/time.h"
 #include "cNBT/buffer.h"
+
+#include <errno.h>
 
 #include <m-lib/m-string.h>
 
@@ -187,7 +190,7 @@ static void verify(struct server_world* w, bool barrier_ok, const char* label) {
 				T[k].acked = T[k].mem;
 		}
 	test_fixture_rm_rf(s_copy);
-	g9io_copy_tree(s_root, s_copy);
+	powercut_snapshot_copy_tree(s_root, s_copy);
 	uint8_t a[NTRACK], b[NTRACK];
 	uint64_t da = reopen_once(s_copy, a, label);
 	uint64_t db = reopen_once(s_copy, b, label);
@@ -290,7 +293,7 @@ static void fail_pending_publication(void) {
 }
 
 static void check_old_pending_revision(void) {
-	g9io_copy_tree(s_root, s_copy);
+	powercut_snapshot_copy_tree(s_root, s_copy);
 	uint8_t rev[NTRACK];
 	(void)reopen_once(s_copy, rev, "unpublished index stays OLD");
 	check(rev[0] == T[0].acked,
@@ -379,7 +382,7 @@ static void pending_clean_eviction(unsigned mode) {
 	uint8_t rev[NTRACK];
 	/* Inspect an isolated crash-image copy, as verify() does, instead
 	 * of reopening the active region a second time. */
-	g9io_copy_tree(s_root, s_copy);
+	powercut_snapshot_copy_tree(s_root, s_copy);
 	(void)reopen_once(s_copy, rev, "pending eviction recovered NEW");
 	test_fixture_rm_rf(s_copy);
 	check(rev[0] == T[0].mem,
@@ -491,7 +494,7 @@ static void pending_helper_eviction(unsigned mode) {
 	assert(server_world_checkpoint_chunks(&w));
 	assert(server_world_sync_regions(&w));
 	verify(&w, true, "helper eviction final barrier");
-	g9io_copy_tree(s_root, s_copy);
+	powercut_snapshot_copy_tree(s_root, s_copy);
 	uint8_t rev[NTRACK];
 	(void)reopen_once(s_copy, rev, "helper eviction recovered NEW");
 	test_fixture_rm_rf(s_copy);
@@ -636,7 +639,7 @@ static void stress_finish(struct server_world* w) {
 }
 static void stress_snapshot_revision(uint8_t expected, const char* label) {
 	test_fixture_rm_rf(s_copy);
-	g9io_copy_tree(s_root, s_copy);
+	powercut_snapshot_copy_tree(s_root, s_copy);
 	uint8_t a[NTRACK], b[NTRACK];
 	uint64_t da = reopen_once(s_copy, a, label), db = reopen_once(s_copy, b, label);
 	check(da == db && !memcmp(a, b, sizeof a), "R24 two reopens are identical");
@@ -943,8 +946,17 @@ static void preserve_read_stall(enum preserve_read_mode mode) {
 				 * are still checked identical to the synchronous arm. */
 				check(held && st1[5] == st0[5] && st1[10] > st0[10],
 					"unpublished extension served from its retired payload (no drain)");
-			} else
+			} else {
 				check(held, "preservation read does not wait on the worker SD mutex");
+				if(zero_reserved) {
+					/* R1 restores the pre-T4 empty reserved-record exception:
+					 * there is no NBT to preserve, and no quarantine barrier. */
+					struct stat st;
+					errno = 0;
+					check(stat(test_fixture_join(root, "/quarantine"), &st) != 0
+						&& errno == ENOENT, "zero reserved record creates no quarantine files");
+				}
+			}
 			region_archive_test_payload_hook(NULL);
 			__atomic_store_n(&s_disk_hold, 2, __ATOMIC_RELEASE);
 			thread_join(&rel);
@@ -1148,6 +1160,52 @@ static void stalls_script(int arm, struct g9io_snap* final) {
 	g9io_arm(1);
 }
 
+/* Hold the observer's source handle across the exact atomic rename used by
+ * region_journal_open_impl. No sleeps or scheduler luck: the old Windows
+ * fopen reader denies delete/rename until fclose, causing ERROR_SHARING_VIOLATION. */
+static void snapshot_rename_regression(void) {
+	char dir[200], source[256], published[256];
+	test_fixture_dir("g9io_snapshot_rename", dir, sizeof dir);
+	G9IO_MKDIR(dir);
+	snprintf(source, sizeof source, "%s/r.1.0.mcr.idx_new", dir);
+	snprintf(published, sizeof published, "%s/r.1.0.mcr.idx", dir);
+	static const char bytes[] = "CWIDX003 snapshot rename witness";
+	FILE* writer = fopen(source, "wb");
+	assert(writer);
+	assert(fwrite(bytes, 1, sizeof bytes, writer) == sizeof bytes);
+	assert(!fclose(writer));
+	FILE* observer = powercut_snapshot_open(source);
+	assert(observer);
+	int result = rename(source, published);
+	if(result) {
+		int cause = errno;
+#ifdef _WIN32
+		unsigned long win_error = 0;
+		_get_doserrno(&win_error);
+		printf("snapshot journal rename refused: result=%d errno=%d win=%lu\n",
+			result, cause, win_error);
+#else
+		printf("snapshot journal rename refused: result=%d errno=%d (%s)\n",
+			result, cause, strerror(cause));
+#endif
+	}
+	check(result == 0, "snapshot reader permits journal rename while still open");
+	char readback[sizeof bytes];
+	check(fread(readback, 1, sizeof readback, observer) == sizeof readback
+		&& !memcmp(readback, bytes, sizeof bytes),
+		"snapshot retains the complete source bytes across journal rename");
+	check(!fclose(observer), "snapshot source handle closes");
+	if(result == 0) {
+		FILE* reopened = fopen(published, "rb");
+		assert(reopened);
+		check(fread(readback, 1, sizeof readback, reopened) == sizeof readback
+			&& !memcmp(readback, bytes, sizeof bytes),
+			"published journal retains the complete source bytes");
+		assert(!fclose(reopened));
+	}
+	test_fixture_dir_cleanup(dir);
+}
+
 /* ---- case: powercut ----------------------------------------------------- */
 #define MAX_CUTS 600
 static char s_cut_base[220];
@@ -1174,7 +1232,7 @@ static void cut_hook(int op, const char* rel) {
 	memcpy(s_cut_acked[k], s_acked_now, NTRACK);
 	thread_mutex_unlock(&g9io_trace_lock);
 	test_fixture_rm_rf(dst);
-	g9io_copy_tree(s_root, dst);
+	powercut_snapshot_copy_tree(s_root, dst);
 	thread_mutex_unlock(&s_cut_lock);
 }
 static void publish_acks(void) {
@@ -1626,7 +1684,7 @@ static void kw_reopen_copy(const char* dir, struct kw_obs* o, const char* label)
 	char copy[260];
 	snprintf(copy, sizeof copy, "%s_copy", dir);
 	test_fixture_rm_rf(copy);
-	g9io_copy_tree(dir, copy);
+	powercut_snapshot_copy_tree(dir, copy);
 	struct kw_obs second;
 	kw_reopen(copy, o, label);
 	kw_reopen(copy, &second, label);
@@ -1664,7 +1722,7 @@ static int kw_child(int argc, char** argv) {
 		return 4;
 	char img[260];
 	snprintf(img, sizeof img, "%s_gen1", s_kw_root);
-	g9io_copy_tree(s_kw_root, img);
+	powercut_snapshot_copy_tree(s_kw_root, img);
 	kw_apply(s, 2);
 	region_archive_test_trace(kw_hook);
 	bool ok = server_local_test_checkpoint_live_world(s, "rel12_gen2");
@@ -1674,7 +1732,7 @@ static int kw_child(int argc, char** argv) {
 	if(!ok)
 		return 5;
 	snprintf(img, sizeof img, "%s_gen2", s_kw_root);
-	g9io_copy_tree(s_kw_root, img);
+	powercut_snapshot_copy_tree(s_kw_root, img);
 	snprintf(img, sizeof img, "%s_ops.txt", s_kw_root);
 	FILE* f = fopen(img, "w");
 	if(!f)
@@ -1866,6 +1924,68 @@ static void* drain_entry(void* arg) {
 	}
 	return NULL;
 }
+/* T4: the old malformed payload must outlive a failed replacement and retry. */
+static void recovery_durability(void) {
+	char dir[256], path[512];
+	test_fixture_dir("g9_recovery", dir, sizeof dir);
+	assert(G9IO_MKDIR(dir) == 0);
+	string_t name;
+	string_init_set_str(name, dir);
+	struct server_chunk sc = {0};
+	assert(server_chunk_arrays_alloc(&sc));
+	memset(sc.ids, 1, 32768);
+	memset(sc.metadata, 0, 16384);
+	memset(sc.lighting_sky, 0, 16384);
+	memset(sc.lighting_torch, 0, 16384);
+	memset(sc.heightmap, 0, 256);
+	struct chunk_entities e = {0};
+	struct chunk_tile_entities te = {.legacy_flat_complete = true};
+	struct region_archive ra;
+	assert(region_archive_create_new(&ra, name, 0, 0, WORLD_DIM_OVERWORLD));
+	assert(region_archive_set_chunk(&ra, 0, 0, &sc, &te, &e));
+	uint32_t entry = ra.offsets[0];
+	assert(region_archive_destroy(&ra));
+	snprintf(path, sizeof path, "%s/region/r.0.0.mcr", dir);
+	FILE* f = fopen(path, "rb+");
+	assert(f && fseek(f, (long)(entry >> 8) * 4096 + 4, SEEK_SET) == 0);
+	assert(fputc(99, f) == 99);
+	assert(fseek(f, 4096, SEEK_SET) == 0);
+	assert(fwrite((uint8_t[4]){0}, 4, 1, f) == 1);
+	assert(fclose(f) == 0);
+	assert(region_archive_create(&ra, name, 0, 0, WORLD_DIM_OVERWORLD));
+	sc.ids[0] = 2;
+	/* Quarantine is durable before ANY replacement can be published. A
+	 * failed publication keeps the old index and the complete retry source. */
+	region_archive_test_fail_next(REGION_ARCHIVE_TEST_FAIL_PAYLOAD_WRITE);
+	assert(!region_archive_set_chunk(&ra, 0, 0, &sc, &te, &e));
+	assert(ra.offsets[0] == entry);
+	char q[512];
+	snprintf(q, sizeof q, "%s/quarantine/DIM0/c.0.0.0.bin", dir);
+	f = fopen(q, "rb");
+	assert(f && fseek(f, 4, SEEK_SET) == 0 && fgetc(f) == 99 && fclose(f) == 0);
+	region_archive_test_fail_next(REGION_ARCHIVE_TEST_FAIL_INDEX_FLUSH);
+	assert(!region_archive_set_chunk(&ra, 0, 0, &sc, &te, &e));
+	assert(ra.offsets[0] == entry);
+	assert(region_archive_destroy(&ra));
+	assert(region_archive_create(&ra, name, 0, 0, WORLD_DIM_OVERWORLD));
+	assert(region_archive_set_chunk(&ra, 0, 0, &sc, &te, &e)
+		&& "non-transient readback refusal must quarantine and save fresh");
+	assert(region_archive_sync(&ra));
+	assert(region_archive_destroy(&ra));
+	assert(region_archive_create(&ra, name, 0, 0, WORLD_DIM_OVERWORLD));
+	struct server_chunk back = {0};
+	assert(region_archive_get_chunk(&ra, 0, 0, &back, NULL, NULL));
+	assert(back.ids[0] == 2);
+	assert(region_archive_set_chunk(&ra, 0, 0, &sc, &te, &e));
+	snprintf(q, sizeof q, "%s/quarantine/DIM0/c.0.0.1.bin", dir);
+	assert(!fopen(q, "rb") && "second save converges without another quarantine");
+	server_chunk_arrays_free(&back);
+	assert(region_archive_destroy(&ra));
+	server_chunk_arrays_free(&sc);
+	string_clear(name);
+	test_fixture_dir_cleanup(dir);
+}
+
 int main(int argc, char** argv) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	assert(clin_init() && svin_init());
@@ -1879,7 +1999,11 @@ int main(int argc, char** argv) {
 		return kw_child(argc, argv);
 	if(!strcmp(which, "kw_resume"))
 		return kw_resume(argc, argv);
-	if(!strcmp(which, "faults")) {
+	if(!strcmp(which, "snapshot_rename")) {
+		snapshot_rename_regression();
+	} else if(!strcmp(which, "recovery")) {
+		recovery_durability();
+	} else if(!strcmp(which, "faults")) {
 		for(unsigned mode = 0; mode < 3; mode++) pending_helper_eviction(mode);
 		pending_clean_eviction(0);
 		pending_clean_eviction(1);
@@ -1908,6 +2032,7 @@ int main(int argc, char** argv) {
 		check(same, "the stalled deferred run ends byte-identical to the "
 					"reference");
 	} else if(!strcmp(which, "powercut")) {
+		snapshot_rename_regression();
 		assert(thread_mutex_init(&s_cut_lock));
 		/* All three arms. The per-file mutation trace of the deferred worker
 		 * must equal the SHIPPING helper's: both leave a batch publication

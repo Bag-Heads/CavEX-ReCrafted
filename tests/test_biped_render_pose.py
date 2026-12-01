@@ -56,7 +56,7 @@ int main(void) {
   render_entity_body_mv(view,(vec3){.5f,1.125f,.5f},yaw,body);
   piece=0;
   render_entity_biped(view,yaw,yaw,pitch,0,&texture_creeper,false,false,
-                      0,sneak,0,false,NULL);
+                      0,sneak,0,false,NULL,0);
   assert(piece==6);
   float a=sneak?.5f:0, arm=sneak?.4f:0;
   /* Torso's lower centre: reflected Beta R_x(+0.5)*(0,12,0). */
@@ -76,12 +76,49 @@ int main(void) {
          (vec3){(2+12*arm_i)/16.0f,(24-12*cosf(arm))/16,
                 (8+12*sinf(arm))/16},body);
  }
- puts("PASS: actual biped draws bend forward, lift hips and lower head; all facings/pitches and repeat cycles");
+ /* Beta ModelBiped.setRotationAngles isRiding (740c583; also
+  * mcb173-retromcp/minecraft/src/net/minecraft/src/ModelBiped.java):
+  * legs Rx(-1.2566371), Ry(+/-0.31415927), arms Rx(-0.62831855).
+  * Apply Beta Ry Rx to (0,12,0), then reflect Y into our box space.
+  * Expected points use the reference literals, never the pose helper. */
+ for(int cycle=0;cycle<2;cycle++) for(int yaw=-180;yaw<=180;yaw+=45)
+ for(int pitch=-45;pitch<=45;pitch+=45) {
+  mat4 view=GLM_MAT4_IDENTITY_INIT,body;
+  render_entity_body_mv(view,(vec3){.5f,1.125f,.5f},yaw,body);
+  piece=0;
+  render_entity_biped(view,yaw,yaw,pitch,0,&texture_creeper,false,false,
+                      0,false,0,true,NULL,0);
+  assert(piece==6);
+  for(int leg=0;leg<2;leg++) {
+   float rx=-1.2566371f, ry=leg?-0.31415927f:0.31415927f;
+   vec3 foot,hip;
+   glm_mat4_mulv3(matrices[2+leg],(vec3){.125f,0,.125f},1,foot);
+   glm_mat4_mulv3(matrices[2+leg],(vec3){.125f,.75f,.125f},1,hip);
+   /* Project onto the body's forward (-Z) axis at every facing. */
+   float forward=0;
+   for(int axis=0;axis<3;axis++)
+    forward+=(foot[axis]-hip[axis]) * -body[2][axis];
+   if(forward<=0) {
+    fprintf(stderr,"riding leg %d: foot must be in front of hip (-Z); forward=%f\n",leg,forward);
+    assert(0);
+   }
+   point(2+leg,(vec3){.125f,0,.125f},
+         (vec3){(6+4*leg+12*sinf(rx)*sinf(ry))/16.0f,
+                (12-12*cosf(rx))/16,
+                (8+12*sinf(rx)*cosf(ry))/16},body);
+  }
+  for(int arm_i=0;arm_i<2;arm_i++)
+   point(4+arm_i,(vec3){.125f,0,.125f},
+         (vec3){(2+12*arm_i)/16.0f,(24-12*cosf(-0.62831855f))/16,
+                (8+12*sinf(-0.62831855f))/16},body);
+ }
+ puts("PASS: actual biped sneak and Beta riding feet/arms; all facings/pitches and repeat cycles");
 }
 '''.replace('DRAW', draw)
 c = out / 'biped-render-regression.c'
 c.write_text(harness, encoding='utf-8')
 exe = out / 'biped-render-regression.exe'
-subprocess.run(['C:/msys64/ucrt64/bin/gcc.exe', '-UNDEBUG', '-DCGLM_ALL_UNALIGNED',
+cc = sys.argv[2] if len(sys.argv) > 2 else 'C:/msys64/ucrt64/bin/gcc.exe'
+subprocess.run([cc, '-UNDEBUG', '-DCGLM_ALL_UNALIGNED',
                 '-I'+str(root/'source'), str(c), '-o', str(exe), '-lm'], check=True)
 subprocess.run([str(exe.resolve())], check=True)

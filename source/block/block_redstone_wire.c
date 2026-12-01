@@ -98,7 +98,7 @@ static void onNeighbourBlockChange(struct server_local* s,
 }
 
 struct block block_redstone_wire = {
-	.name = "Redstone wire",
+	.name = "Redstone Dust",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,

@@ -148,7 +148,7 @@ static void onRandomTick(struct server_local* s, struct block_info* this) {
 }
 
 struct block block_red_mushroom = {
-	.name = "Red mushroom",
+	.name = "Mushroom",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,

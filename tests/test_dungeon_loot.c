@@ -104,7 +104,8 @@ static void cap_set_spawner(void* ctx, int x, int y, int z,
 
 static int is_singleton(uint16_t id) {
 	return id == ITEM_SADDLE || id == ITEM_BREAD || id == ITEM_BUCKET
-		|| id == ITEM_APPLE_GOLDEN || id == ITEM_DYE;
+		|| id == ITEM_APPLE_GOLDEN || id == ITEM_DYE
+		|| id == ITEM_RECORD_13 || id == ITEM_RECORD_CAT; /* ItemRecord.java:9 maxStackSize 1 */
 }
 static int valid_loot_id(uint16_t id) {
 	switch(id) {
@@ -117,7 +118,9 @@ static int valid_loot_id(uint16_t id) {
 		case ITEM_BUCKET:
 		case ITEM_APPLE_GOLDEN:
 		case ITEM_REDSTONE:
-		case ITEM_DYE: return 1;
+		case ITEM_DYE:
+		case ITEM_RECORD_13: /* WorldGenDungeons.java:109: record "13" or "cat" */
+		case ITEM_RECORD_CAT: return 1;
 	}
 	return 0;
 }
@@ -183,7 +186,7 @@ int main(void) {
 		for(int s = 0; s < DUNGEON_CHEST_SLOTS; s++) {
 			struct item_data it = g_cap[c].items[s];
 			if(!it.id)
-				continue; // empty slot (incl. the unrepresentable music disc)
+				continue; // empty slot
 			total_items++;
 			assert(valid_loot_id(it.id));
 			assert(it.count >= 1 && it.count <= 4);

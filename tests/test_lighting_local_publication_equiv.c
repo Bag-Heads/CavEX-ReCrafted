@@ -295,7 +295,12 @@ static struct result run(bool enabled, enum control control, int dim, bool seam)
 			.payload.world_reset = {.dimension = WORLD_DIM_NETHER}});
 	clin_update_drain();
 	struct column_light_publication* p = gstate.world.settled_light;
-	if(enabled && control <= EVENTS) assert(p);
+	/* 2026-11-05 approved re-pin: tests/oracle/lighting/lightceil/r3-admission.json SHA256 b3ddbeccaa1e96c5d4282cd0f94f3079c91f7369485d2b26fecaa567e6eb863c;
+	 * JAR leaves both planes untouched at(15,8,15) without diagonal(1,1).
+	 * This Overworld fixture has no other stores to publish. The Nether's
+	 * existing publication/height-mismatch expectations remain unchanged. */
+	if(enabled && control <= EVENTS)
+		assert((p != NULL) == (!seam || dim == WORLD_DIM_NETHER));
 	if(p) {
 		if(control == OWNER) p->owner++;
 		if(control == DIMENSION) p->dimension = dim == WORLD_DIM_NETHER ? 0 : -1;
@@ -359,7 +364,8 @@ static struct result run(bool enabled, enum control control, int dim, bool seam)
 		puts("");
 	}
 	if((control == MATCH || control == CHECKPOINT) && enabled && dim == WORLD_DIM_OVERWORLD)
-		assert(result.hits == 1 && result.avoided > 0);
+		assert(seam ? result.hits == 0 && result.avoided == 0
+			: result.hits == 1 && result.avoided > 0);
 	if(dim == WORLD_DIM_NETHER) assert(result.hits == 0); /* differing height identity */
 	if(control != MATCH && control != CHECKPOINT) assert(result.hits == 0);
 	stop(s);

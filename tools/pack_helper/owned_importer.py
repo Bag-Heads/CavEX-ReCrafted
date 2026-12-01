@@ -244,7 +244,7 @@ def load_frozen_mapping(path: Path) -> dict:
 
 # sd:/texturepacks/beta-1.7.3 -- the exact folder name tools/provision_wii_sd.ps1
 # auto-selects and config.json's paths.texturepack points at on the live card.
-SD_PACK_SUBDIR = Path("texturepacks") / "beta-1.7.3"
+SD_PACK_SUBDIR = Path("apps") / "cavex-recrafted" / "texturepacks" / "beta-1.7.3"
 
 # The project's documented oracle record for a genuine b1.7.3.jar
 # (docs/ship_distribution_plan_2026-08-17.md, Track 2 step 4). INFORMATIONAL
@@ -303,6 +303,11 @@ NOT_IN_BETA_173_DEST = {
 # artwork, which is a worse idea than just not drawing one).
 OPTIONAL_NO_FALLBACK_DEST = {
     "misc/dial.png",
+    # PARITY-HANDSON (2026-11-23): GuiIngame.renderPumpkinBlur's sheet. A real
+    # b1.7.3 jar has it. Since EA-PUMPKINBLUR (2026-11-23) the bundled Earth &
+    # Ash CC0 view (assets/misc/pumpkinblur.png) is drawn when a pack lacks
+    # it, so it is never required; it stays listed here like misc/dial.png.
+    "misc/pumpkinblur.png",
 }
 
 # Beta's two jukebox discs [item_types.h ITEM_RECORD_13=2256 / _CAT=2257;
@@ -570,7 +575,7 @@ def convert_textures_like_the_helper(jar_path: Path):
     Returns (dest -> bytes, None) or (None, the helper's error message)."""
     core = _pack_helper_core()
     with tempfile.TemporaryDirectory(prefix="cw-import-textures-") as td:
-        result = core.prepare(jar_path, Path(td))
+        result = core.prepare(jar_path, Path(td), discover_resources=False)
         if not result["ok"]:
             return None, result["errors"][0]["message"]
         prepared = Path(result["path"])
@@ -1215,7 +1220,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              help="write the pack directly into this directory")
     dest_group.add_argument("--sd", type=Path,
                              help="an SD card drive/mount; writes into "
-                                  "<sd>/texturepacks/beta-1.7.3/")
+                                  "<sd>/apps/cavex-recrafted/texturepacks/beta-1.7.3/")
     p.add_argument("--dry-run", action="store_true",
                     help="report what would happen; write nothing")
     p.add_argument("--manifest", action="store_true",
@@ -1278,6 +1283,13 @@ def main(argv=None) -> int:
             args.modern_minecraft), file=sys.stderr)
         return 2
 
+    if args.sd:
+        from . import core
+        try:
+            core.validate_destination(args.sd, select=False)
+        except core.PackError as exc:
+            print("error: " + str(exc), file=sys.stderr)
+            return 2
     raw_dest = (args.sd / SD_PACK_SUBDIR) if args.sd else args.out
     try:
         dest_root = guard_destination(raw_dest)

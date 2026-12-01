@@ -1,21 +1,21 @@
-/* ui-build-1026 T05: the APPROVED Create screen (design-round-1026c/opus/
- * opus-B-create + NOTES.md B), driven through the REAL screen_create_world.c
- * on the PLATFORM_WII input rig, all three controller families.
+/* ui-build-1026 T05, re-pinned by UI card 04 to the LOCKED Create tab
+ * (bAB2-astra-create*.png), driven through the REAL screen_create_world.c on
+ * the PLATFORM_WII input rig, all three controller families.
  *
  * What is proven here, each through real presses / pointer frames and the
  * screen's own observers (never a second opinion on its geometry):
  *   1. Beta field order [GuiCreateWorld.drawScreen l.120-124]: DOWN walks
- *      Name -> Seed -> Game mode -> Create world, and wraps.
- *   2. "New seed" is a visible random number; Create submits exactly it.
+ *      Name -> Seed -> Game mode -> Create world -> the tab strip, and wraps
+ *      (UP is the reverse); LEFT/RIGHT never change the mode, A does.
+ *   2. (retired with the New seed button: the locked form has none)
  *   3. Seeds as Beta reads them [actionPerformed l.75-86], via the real Create
  *      press: empty = random, numeric = parseLong, "0" = random, text and an
  *      out-of-range number = String.hashCode.
- *   4. Details: RIGHT from Create world and LEFT from Cancel reach it; the
- *      card shows all four lines whole (wrapped, none cut) and Back closes it.
- *   5. Cancel and the Back role return to the Load tab with the draft kept;
- *      "+" creates from anywhere; a blank name disables Create (Beta l.107).
- *   6. Remote pointer: the approved rects (make_spec.py B-create) focus their
- *      controls. */
+ *   4. (retired with the Details card: the locked form has none)
+ *   5. Back (button and role) returns to the Load tab with the draft kept;
+ *      "+" is the TAB key and never creates; a blank name disables Create
+ *      (Beta l.107).
+ *   6. Remote pointer: the locked rects focus their controls. */
 
 #include "support/frontend_screen_rig.h"
 
@@ -33,9 +33,6 @@ struct tex_gfx texture_menu_background;
 extern struct cworld_form screen_cworld_test_snapshot(bool* details_is_open);
 extern const char* screen_cworld_test_focus_name(void);
 extern unsigned screen_cworld_test_last_submit(bool* seed_set, int64_t* seed);
-extern int screen_cworld_test_details_lines(int width, int height,
-											char lines[][128], int max_lines,
-											bool* fits);
 #ifdef _WIN32
 #include <direct.h>
 #define cw_mkdir(p) _mkdir(p)
@@ -170,10 +167,8 @@ static void case_journal_names_taken(const struct cw_roles* r) {
 			assert(cw_rmdir("saves/Journal (backup)") == 0);
 		}
 		cw_open_with("Journal (backup)", "42");
-		char lines[12][128];
-		bool fits;
-		assert(screen_cworld_test_details_lines(640, 480, lines, 12, &fits) > 0);
-		assert(!strcmp(lines[0], "0|Will be saved in: Journal (backup)-"));
+		/* UI card 04: no folder line is drawn any more (the Details card
+		 * is gone); the reservation itself is what matters. */
 		char reserved[256];
 		assert(screen_sworld_test_reserve_beta("saves", "Journal (backup)",
 			reserved, sizeof(reserved)));
@@ -199,58 +194,35 @@ static void case_beta_field_order(const struct cw_roles* r) {
 	play_session_clear_draft();
 	cw_open();
 	cw_expect("name", "Beta initGui focuses the name field");
-	static const char* const order[] = {"seed", "survival", "create", "name"};
-	for(size_t k = 0; k < 4; k++) {
+	static const char* const order[] = {"seed", "survival", "create",
+										"tab_create", "name"};
+	for(size_t k = 0; k < 5; k++) {
 		cw_tap(r->down);
-		cw_expect(order[k], "DOWN order is not Name, Seed, Game mode, Create");
+		cw_expect(order[k], "DOWN order is not Name, Seed, Game mode, Create, tabs");
 	}
-	static const char* const back[] = {"create", "survival", "seed", "name"};
-	for(size_t k = 0; k < 4; k++) {
+	static const char* const back[] = {"tab_create", "create", "survival", "seed",
+									   "name"};
+	for(size_t k = 0; k < 5; k++) {
 		cw_tap(r->up);
 		cw_expect(back[k], "UP order is not the reverse");
 	}
-	/* Seed row: RIGHT = New seed, LEFT = the field. Mode row: LEFT/RIGHT pick
-	 * the mode and the highlight follows it. */
+	/* UI card 04: LEFT/RIGHT on Seed and Game mode change nothing; A on Game
+	 * mode switches it and the reported id follows the mode. */
 	cw_tap(r->down);
 	cw_tap(r->right);
-	cw_expect("new_seed", "RIGHT on the seed field");
+	cw_expect("seed", "RIGHT on the seed row moved");
+	cw_tap(r->down);
+	cw_tap(r->right);
 	cw_tap(r->left);
-	cw_expect("seed", "LEFT on New seed");
-	cw_tap(r->down);
-	cw_tap(r->right);
-	cw_expect("creative", "RIGHT on the mode row");
+	cw_expect("survival", "LEFT/RIGHT on the mode row");
+	assert(screen_cworld_test_snapshot(NULL).mode == CWORLD_MODE_SURVIVAL);
+	cw_tap(r->click);
+	cw_expect("creative", "A on the mode row");
 	assert(screen_cworld_test_snapshot(NULL).mode == CWORLD_MODE_CREATIVE);
-	cw_tap(r->left);
-	cw_expect("survival", "LEFT on the mode row");
+	cw_tap(r->click);
+	cw_expect("survival", "A again on the mode row");
 	assert(screen_cworld_test_snapshot(NULL).mode == CWORLD_MODE_SURVIVAL);
 	assert(fe_screen_sets == 0);
-}
-
-static void case_new_seed_visible_and_submitted(const struct cw_roles* r) {
-	play_session_clear_draft();
-	cw_open();
-	cw_tap(r->down);
-	cw_tap(r->right);
-	cw_expect("new_seed", "route to New seed");
-	cw_tap(r->click);
-	struct cworld_form f = screen_cworld_test_snapshot(NULL);
-	assert(f.seed[0] && "New seed left the field blank");
-	assert(!f.editing && "New seed opened the editor");
-	char* end = NULL;
-	long long shown = strtoll(f.seed, &end, 10);
-	assert(end && *end == '\0' && shown != 0
-		   && "New seed is not a plain non-zero number");
-	char first[CWORLD_SEED_CAP];
-	snprintf(first, sizeof(first), "%s", f.seed);
-	cw_tap(r->click);
-	assert(strcmp(screen_cworld_test_snapshot(NULL).seed, first) != 0
-		   && "a second New seed press repeated the number");
-	shown = strtoll(screen_cworld_test_snapshot(NULL).seed, NULL, 10);
-	bool set;
-	int64_t seed;
-	cw_create_submits(r, &set, &seed);
-	assert(set && seed == (int64_t)shown
-		   && "Create did not use the number New seed showed");
 }
 
 static void case_seed_semantics(const struct cw_roles* r) {
@@ -282,73 +254,19 @@ static void case_seed_semantics(const struct cw_roles* r) {
 	}
 }
 
-static void case_details_reach_and_fit(const struct cw_roles* r) {
-	/* A long name and a long text seed: the worst case for the card. */
-	cw_open_with("A Very Long World Name For Wrap", "the quick brown fox jumps");
-	for(int k = 0; k < 8 && strcmp(cw_focus(), "create"); k++)
-		cw_tap(r->down);
-	cw_tap(r->right);
-	cw_expect("details", "RIGHT from Create world must reach Details");
-	cw_tap(r->right);
-	cw_expect("cancel", "RIGHT from Details");
-	cw_tap(r->right);
-	cw_expect("cancel", "the action row does not wrap");
-	cw_tap(r->left);
-	cw_expect("details", "LEFT from Cancel must reach Details");
-	cw_tap(r->click);
-	bool open = false;
-	(void)screen_cworld_test_snapshot(&open);
-	assert(open && fe_screen_sets == 0 && "Details did not open in place");
-	cw_expect("details_back", "the card owns the focus");
-	fe_render(&screen_create_world);
-
-	static const int sizes[][2] = {{640, 480}, {854, 480}, {1280, 960}};
-	for(size_t s = 0; s < 3; s++) {
-		char lines[16][128];
-		bool fits = false;
-		int n = screen_cworld_test_details_lines(sizes[s][0], sizes[s][1],
-												 lines, 16, &fits);
-		bool seen[4] = {false, false, false, false};
-		for(int k = 0; k < n && k < 16; k++)
-			seen[lines[k][0] - '0'] = true;
-		if(!fits || !(seen[0] && seen[1] && seen[2] && seen[3])) {
-			for(int k = 0; k < n && k < 16; k++)
-				fprintf(stderr, "  %s\n", lines[k]);
-			assert(!"the Details card does not show all four lines whole");
-		}
-		if(s == 0)
-			for(int k = 0; k < n; k++)
-				printf("  details[%d] %s\n", k, lines[k]);
-	}
-
-	/* No action reaches the form under the card; A on Back closes it. */
-	unsigned before = screen_cworld_test_last_submit(NULL, NULL);
-	cw_tap(r->page);
-	cw_tap(r->down);
-	assert(screen_cworld_test_last_submit(NULL, NULL) == before);
-	cw_tap(r->click);
-	(void)screen_cworld_test_snapshot(&open);
-	assert(!open && fe_screen_sets == 0);
-	cw_expect("details", "closing Details returns to Details");
-	/* The Back role also closes it without leaving the screen. */
-	cw_tap(r->click);
-	cw_tap(r->close);
-	(void)screen_cworld_test_snapshot(&open);
-	assert(!open && fe_screen_sets == 0 && "Back inside Details left the screen");
-}
-
 static void case_cancel_back_plus(const struct cw_roles* r) {
-	/* Cancel = Beta's id 1: back to the parent (Load), draft kept. */
+	/* Back = Beta's Cancel id 1: back to the parent (Load), draft kept. */
 	cw_open_with("Kept", "42");
 	for(int k = 0; k < 8 && strcmp(cw_focus(), "create"); k++)
 		cw_tap(r->down);
 	cw_tap(r->right);
+	cw_expect("cancel", "route to Back");
 	cw_tap(r->right);
-	cw_expect("cancel", "route to Cancel");
+	cw_expect("cancel", "the action row does not wrap");
 	unsigned before = screen_cworld_test_last_submit(NULL, NULL);
 	cw_tap(r->click);
 	assert(fe_screen_last == &screen_select_world && fe_screen_sets == 1
-		   && play_session_tab() == PLAY_TAB_LOAD && "Cancel did not return to Load");
+		   && play_session_tab() == PLAY_TAB_LOAD && "Back did not return to Load");
 	assert(screen_cworld_test_last_submit(NULL, NULL) == before);
 	struct cworld_form kept;
 	assert(play_session_restore_draft(&kept) && !strcmp(kept.name, "Kept")
@@ -359,32 +277,29 @@ static void case_cancel_back_plus(const struct cw_roles* r) {
 	cw_tap(r->close);
 	assert(fe_screen_last == &screen_select_world && fe_screen_sets == 1);
 
-	/* "+" creates from the name field, with the typed seed. */
+	/* UI card 04: "+" is the TAB key (Join; no Join screen in this rig), it
+	 * never creates. */
 	cw_open_with("Plus", "77");
 	cw_expect("name", "resume focus");
-	bool set = false;
-	int64_t seed = 0;
 	cw_tap(r->page);
-	assert(screen_cworld_test_last_submit(&set, &seed) == before + 1 && set
-		   && seed == 77 && "+ did not create from the form");
+	assert(screen_cworld_test_last_submit(NULL, NULL) == before
+		   && "+ created a world");
 	assert(!screen_cworld_test_snapshot(NULL).editing);
 
-	/* Blank name: Create disabled (Beta l.107); + does nothing, DOWN skips to
-	 * Details, LEFT cannot reach the disabled button. */
+	/* Blank name: Create disabled (Beta l.107); DOWN skips to Back, LEFT
+	 * cannot reach the disabled button, A on Back leaves without creating. */
 	cw_open_with("", "");
 	unsigned b2 = screen_cworld_test_last_submit(NULL, NULL);
-	cw_tap(r->page);
 	for(int k = 0; k < 3; k++)
 		cw_tap(r->down);
-	cw_expect("details", "a disabled Create must be skipped");
+	cw_expect("cancel", "a disabled Create must be skipped");
 	cw_tap(r->left);
-	cw_expect("details", "LEFT reached a disabled Create");
-	cw_tap(r->click);
+	cw_expect("cancel", "LEFT reached a disabled Create");
 	cw_tap(r->click);
 	assert(screen_cworld_test_last_submit(NULL, NULL) == b2);
 }
 
-/* The approved B-create rects (make_spec.py), aimed at their centres. */
+/* The locked rects (bAB2-astra-create.png), aimed at their centres. */
 static void case_pointer_rects(const struct cw_roles* r) {
 	if(fe_family != FE_REMOTE)
 		return;
@@ -392,10 +307,9 @@ static void case_pointer_rects(const struct cw_roles* r) {
 		int x, y, w, h;
 		const char* name;
 	} rects[] = {
-		{104, 82, 432, 44, "name"},		  {104, 178, 300, 44, "seed"},
-		{412, 178, 124, 44, "new_seed"},  {104, 276, 212, 44, "survival"},
-		{324, 276, 212, 44, "creative"},  {100, 366, 212, 48, "create"},
-		{320, 366, 104, 48, "details"},	  {432, 366, 108, 48, "cancel"},
+		{56, 138, 528, 42, "name"},	   {56, 190, 528, 42, "seed"},
+		{56, 242, 528, 42, "survival"}, {56, 366, 256, 40, "create"},
+		{328, 366, 256, 40, "cancel"},
 	};
 	play_session_clear_draft();
 	cw_open();
@@ -407,11 +321,11 @@ static void case_pointer_rects(const struct cw_roles* r) {
 		fe_ir_x = (float)rects[k].x + rects[k].w / 2.0F;
 		fe_ir_y = (float)rects[k].y + rects[k].h / 2.0F;
 		cw_step();
-		cw_expect(rects[k].name, "pointer on an approved rect");
+		cw_expect(rects[k].name, "pointer on a locked rect");
 	}
-	/* Pointer + A on Creative picks it. */
-	fe_ir_x = 324 + 106;
-	fe_ir_y = 276 + 22;
+	/* Pointer resting on Game mode + A switches it. */
+	fe_ir_x = 56 + 264;
+	fe_ir_y = 242 + 21;
 	cw_step();
 	cw_tap(r->click);
 	assert(screen_cworld_test_snapshot(NULL).mode == CWORLD_MODE_CREATIVE);
@@ -423,15 +337,125 @@ static void run_family(enum fe_family family) {
 	fe_attach(family);
 	struct cw_roles r = cw_roles_for(family);
 	case_beta_field_order(&r);
-	case_new_seed_visible_and_submitted(&r);
 	case_seed_semantics(&r);
-	case_details_reach_and_fit(&r);
 	case_cancel_back_plus(&r);
 	case_pointer_rects(&r);
 	case_journal_names_taken(&r);
 	printf("PASS create world UI (%s)\n", fe_family_name[family]);
 }
 
+extern void screen_cworld_test_derive_folder(const char*, char*, size_t);
+extern int screen_sworld_test_row(size_t, const char**, const char**, const char**, int64_t*, int64_t*);
+extern void screen_sworld_test_row_meta(size_t, char*, size_t);
+extern size_t screen_sworld_test_resolve_step(size_t);
+extern size_t screen_sworld_test_row_count(void);
+static bool fail_archive;
+bool __real_level_archive_create(struct level_archive*, string_t);
+bool __wrap_level_archive_create(struct level_archive* la, string_t name) {
+	return fail_archive ? false : __real_level_archive_create(la, name);
+}
+static void downloaded_worlds(void) {
+	char folder[128];
+	screen_cworld_test_derive_folder(".", folder, sizeof(folder)); assert(!strcmp(folder, "_"));
+	screen_cworld_test_derive_folder(" .Hidden ", folder, sizeof(folder)); assert(!strcmp(folder, "_Hidden"));
+	screen_cworld_test_derive_folder("Normal.name", folder, sizeof(folder)); assert(!strcmp(folder, "Normal.name"));
+	cw_open_with(".Display", "42");
+	assert(!strcmp(screen_cworld_test_snapshot(NULL).name, ".Display"));
+	assert(cw_mkdir("saves") == 0 || errno == EEXIST);
+	assert(cw_mkdir("saves/__MACOSX") == 0);
+	assert(cw_mkdir("saves/Nested") == 0);
+	assert(cw_mkdir("saves/Nested/Inner") == 0);
+	FILE* f = fopen("saves/Nested/Inner/level.dat", "wb"); assert(f); fputs("synthetic", f); fclose(f);
+	fail_archive = true;
+	screen_select_world.reset(&screen_select_world, 640, 480);
+	while(screen_sworld_test_resolve_step(8)) {}
+	assert(screen_sworld_test_row_count() == 1);
+	assert(screen_sworld_test_row(0, NULL, NULL, NULL, NULL, NULL) == 3);
+	char meta[128]; screen_sworld_test_row_meta(0, meta, sizeof(meta));
+	assert(!strcmp(meta, "This world is inside another folder"));
+	/* Two child worlds are ambiguous; a present corrupt root is ordinary unreadable. */
+	assert(cw_mkdir("saves/Nested/Other") == 0);
+	f = fopen("saves/Nested/Other/level.dat", "wb"); assert(f); fclose(f);
+	screen_select_world.reset(&screen_select_world, 640, 480); screen_sworld_test_resolve_step(8);
+	screen_sworld_test_row_meta(0, meta, sizeof(meta)); assert(!strcmp(meta, "Unreadable save"));
+	remove("saves/Nested/Other/level.dat"); cw_rmdir("saves/Nested/Other");
+	f = fopen("saves/Nested/level.dat", "wb"); assert(f); fclose(f);
+	screen_select_world.reset(&screen_select_world, 640, 480); screen_sworld_test_resolve_step(8);
+	screen_sworld_test_row_meta(0, meta, sizeof(meta)); assert(!strcmp(meta, "Unreadable save"));
+	fail_archive = false;
+	remove("saves/Nested/level.dat"); remove("saves/Nested/Inner/level.dat");
+	cw_rmdir("saves/Nested/Inner"); cw_rmdir("saves/Nested"); cw_rmdir("saves/__MACOSX"); cw_rmdir("saves");
+	puts("PASS select/create world: nested hint, ambiguous/root refusal, Mac junk, leading-dot folder/display");
+}
+
+static void* refuse_list_owner(size_t size) {
+	(void)size;
+	return NULL;
+}
+static void migrated_card_create(void) {
+	/* Actual P5 directory spellings. Beta GuiCreateWorld.initGui focuses Name;
+	 * generateUnusedFolderName appends "-" (no space), preserving display name.
+	 * ../mcb173-retromcp/minecraft/src/net/minecraft/src/GuiCreateWorld.java. */
+	static const char* const names[]={"New World","New World 2","New World 3",
+		"New World -","New World --","New World ---","New World ----",
+		"CavEX Tutorial","CaveWii Tutorial","CaveWii Test 1","New World 120"};
+	assert(cw_mkdir("saves")==0);
+	char path[160];
+	for(size_t k=0;k<sizeof names/sizeof names[0];k++) {
+		snprintf(path,sizeof path,"saves/%s",names[k]);
+		assert(cw_mkdir(path)==0);
+	}
+	screen_select_world.reset(&screen_select_world,640,480);
+	while(!screen_sworld_settled()) screen_sworld_test_resolve_step(8);
+	assert(screen_sworld_row_of_directory("New World 120")>=0);
+	assert(screen_sworld_row_of_directory("new world 120")==-1);
+	assert(screen_sworld_row_of_directory("Absent")==-1);
+	assert(screen_sworld_row_of_directory("CavEX Tutorial")==-1);
+	assert(screen_sworld_row_of_directory("CaveWii Tutorial")==-1);
+	for(int k=7;k<=8;k++) {
+		screen_sworld_set_journey_tutorial_directory(names[k]);
+		screen_select_world.reset(&screen_select_world,640,480);
+		while(!screen_sworld_settled()) screen_sworld_test_resolve_step(8);
+		assert(screen_sworld_row_of_directory(names[k])>=0);
+		assert(screen_sworld_row_of_directory(names[15-k])==-1);
+	}
+	screen_sworld_set_journey_tutorial_directory(NULL);
+	screen_select_world.reset(&screen_select_world,640,480);
+	assert(screen_sworld_row_of_directory("CaveWii Tutorial")==-1);
+	assert(!screen_sworld_list_failed());
+	screen_sworld_test_set_owner_alloc_hook(refuse_list_owner);
+	screen_select_world.reset(&screen_select_world,640,480);
+	assert(screen_sworld_settled() && screen_sworld_list_failed());
+	screen_sworld_test_set_owner_alloc_hook(NULL);
+	screen_select_world.reset(&screen_select_world,640,480);
+	assert(!screen_sworld_list_failed());
+	struct cw_roles r=cw_roles_for(FE_REMOTE);
+	play_session_clear_draft(); cw_open();
+	struct cworld_form f=screen_cworld_test_snapshot(NULL);
+	assert(!strcmp(f.name,"New World") && !f.seed[0] && !f.editing);
+	assert(cworld_form_create_enabled(&f));
+	for(int frame=0;frame<120*60;frame++) {
+		cw_step();
+		assert(!screen_cworld_create_ready());
+	}
+	cw_expect("name","P5 stall: the idle robot never moved initial focus");
+	/* UI card 04: no folder line is drawn any more; the reservation is. */
+	char reserved[256];
+	assert(screen_sworld_test_reserve_beta("saves","New World",reserved,sizeof reserved));
+	assert(!strcmp(reserved,"saves/New World-") && cw_rmdir(reserved)==0);
+	for(int k=0;k<3;k++) cw_tap(r.down);
+	assert(screen_cworld_create_ready());
+	unsigned before=fe_world_create_attempts;
+	cw_tap(r.click); /* UI card 04: A on Create world ("+" is the tab key) */
+	assert(fe_world_create_attempts==before+1);
+	assert(!strcmp(screen_cworld_test_snapshot(NULL).name,"New World"));
+	for(size_t k=0;k<sizeof names/sizeof names[0];k++) {
+		snprintf(path,sizeof path,"saves/%s",names[k]);
+		assert(cw_rmdir(path)==0); /* unchanged original directories */
+	}
+	assert(cw_rmdir("saves")==0);
+	puts("PASS migrated 11-world card: idle120s Name/not-ready; enabled; New World- reserved; player DOWNx3/A on Create submits; originals intact");
+}
 int main(int argc, char** argv) {
 	/* The screen stat()s the saves dir and the rig may write config.json:
 	 * run inside a scratch dir under the BUILD tree (argv[1]). */
@@ -456,6 +480,9 @@ int main(int argc, char** argv) {
 	assert(config_set_string(&gstate.config_user, "paths.worlds", "saves"));
 	assert(config_set_string(&gstate.config_user, "mp.username", ""));
 
+	fe_attach(FE_REMOTE);
+	migrated_card_create();
+	downloaded_worlds();
 	for(int family = 0; family < FE_FAMILY_COUNT; family++)
 		run_family((enum fe_family)family);
 

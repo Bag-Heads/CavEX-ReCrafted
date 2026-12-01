@@ -75,6 +75,14 @@ unsigned portal_teleporter_test_default_find_radius(void) {
 	return TP_FIND_RADIUS;
 }
 
+/* TRAVEL-TPCLOCK: a replay test that compares whole runs may drop the
+ * wall-clock end of a FIND slice; the chunk and coordinate caps still bound
+ * every slice. Test builds only; the game always keeps TP_FIND_BUDGET_MS. */
+static bool s_test_find_ignore_elapsed = false;
+void portal_teleporter_test_set_find_ignore_elapsed(bool ignore) {
+	s_test_find_ignore_elapsed = ignore;
+}
+
 #define TP_FIND_NOTE_CHUNK_RESOLVE() (s_find_stats.chunk_resolves++)
 #define TP_FIND_RAW_ID(ptr) (s_find_stats.raw_id_reads++, *(ptr))
 #else
@@ -778,6 +786,10 @@ static enum portal_teleporter_result tp_job_find_chunks(
 		scanned_chunks++;
 		coordinates++;
 		tp_job_advance(job);
+#ifdef CAVEWII_PORTAL_TELEPORTER_TEST
+		if(s_test_find_ignore_elapsed)
+			continue;
+#endif
 		if(time_diff_ms(started, time_get()) >= TP_FIND_BUDGET_MS)
 			break;
 	}
@@ -1113,7 +1125,7 @@ portal_teleporter_begin_w(struct server_local* s, struct server_world* w,
 	struct portal_teleporter_job* job = calloc(1, sizeof(*job));
 	if(!job)
 		return NULL;
-	job->find_ids = mem2_alloc(TP_FIND_IDS_BYTES);
+	job->find_ids = mem2_alloc_tagged(TP_FIND_IDS_BYTES, MEM2_T_PORTAL);
 	if(!job->find_ids) {
 		free(job);
 		return NULL;

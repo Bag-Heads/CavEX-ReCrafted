@@ -9,15 +9,19 @@
 	    NOT libm sinf), matching Beta's TextureFX math.
 	  - atan2 is computed in double and cast to float, as Beta does
 	    ((float)Math.atan2((double)v, (double)u)). libm atan2 is not formally
-	    guaranteed bit-identical to Java's StrictMath-backed result, so the golden
-	    is a SELF-golden (pins OUR bytes for regression); every other term is
-	    draw-order and table exact. Render-layer only -- no sim parity at stake.
+	    guaranteed bit-identical to Java's StrictMath-backed result, so tests compare all 32768 bytes against the recovered Java implementation
+	    as well as retaining the original regression hash.
 
 	This file is part of CaveWii_v2 (GPLv3, like the rest of source/).
 */
 
 #include <math.h>
 #include <stddef.h>
+#include <stdlib.h>
+
+#ifdef PLATFORM_WII
+#include "../platform/mem2.h"
+#endif
 
 #include "portal_fx.h"
 #include "../worldgen/beta_math.h"
@@ -31,12 +35,25 @@ void portal_fx_color(float intensity, uint8_t out[4]) {
 	out[3] = (uint8_t)(int)(intensity * 100.0f + 155.0f);		  // A
 }
 
-void portal_fx_generate(uint8_t* out) {
-	/* static: 32 KB, offline bake only -- never on a Wii thread stack. */
-	static float intensity[PORTAL_FX_FRAMES * PORTAL_FX_TEXELS];
+bool portal_fx_generate(uint8_t* out) {
+	/* Constructor-only scratch: never consume permanent MEM1 or a Wii stack.
+	 * Strict MEM2 refuses exhaustion instead of silently spilling to MEM1. */
+	size_t bytes = PORTAL_FX_FRAMES * PORTAL_FX_TEXELS * sizeof(float);
+#ifdef PLATFORM_WII
+	float* intensity = mem2_alloc_strict_tagged(bytes, MEM2_T_FX);
+#else
+	float* intensity = malloc(bytes);
+#endif
+	if(!intensity) return false;
 	portal_fx_generate_intensity(intensity);
 	for(size_t i = 0; i < PORTAL_FX_FRAMES * PORTAL_FX_TEXELS; i++)
 		portal_fx_color(intensity[i], out + i * 4);
+#ifdef PLATFORM_WII
+	mem2_free(intensity);
+#else
+	free(intensity);
+#endif
+	return true;
 }
 
 void portal_fx_generate_intensity(float* out) {

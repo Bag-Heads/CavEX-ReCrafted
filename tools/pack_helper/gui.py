@@ -386,7 +386,8 @@ class PackHelper:
                                     progress=self.report_progress)
             if not prepared["ok"]:
                 return prepared
-            has_audio = any(row.get("category") == "audio" for row in prepared["files"])
+            has_audio = any(row.get("category") == "audio" and row.get("status") == "transcoded"
+                            for row in prepared["files"])
             result = core.install(prepared, destination, select=select, audio_select=has_audio,
                                   progress=self.report_progress)
             result["warnings"] = prepared.get("warnings", []) + result.get("warnings", [])

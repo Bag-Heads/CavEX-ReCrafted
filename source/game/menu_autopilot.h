@@ -89,6 +89,27 @@ bool menu_autopilot_sign_reached(void);
  * to log which sign gate failed -- see menu_autopilot_script.h's design
  * note. */
 bool menu_autopilot_sign_wait_timed_out(void);
+/* WALKER-SIGN-B: the two reads the frame tick makes of the sign editor,
+ * callable on their own (armed or not, reads only) so a test can drive the
+ * walker script against the REAL editor with production's own observation
+ * code: player 1's screen as an enum menu_ap_screen (a sign editor hosted in
+ * a split pane is MENU_AP_SCREEN_SIGN too), and every sign_* field of the
+ * observation. */
+struct menu_ap_observation;
+struct input_player_frame;
+int menu_autopilot_classify_now(void);
+/* WALKER-SIGN-B r2: the frame player `player`'s split pane menus read this
+ * pass. `hardware` (input_player_frame(player), may be NULL) unless the
+ * walker is armed and running and player 1's sign editor is hosted in the
+ * pane, or (WALKER-CREATIVE) player 1's full-screen Creative picker is up:
+ * then *storage, filled with the walker's one press. See the .c. */
+const struct input_player_frame* menu_autopilot_player_frame(unsigned player,
+	const struct input_player_frame* hardware,
+	struct input_player_frame* storage);
+void menu_autopilot_observe_sign(struct menu_ap_observation* obs);
+/* WALKER-CREATIVE: every picker_* field, from the full-screen Creative
+ * picker (screen_creative_picker_walk_view). */
+void menu_autopilot_observe_picker(struct menu_ap_observation* obs);
 
 /* ---- the NO-POINTER leg (push-0921 A7 part 1) -------------------------- */
 /* Which no-pointer-leg step's bounded wait ran out, or 0 if none has. One

@@ -4,8 +4,10 @@
 #include <string.h>
 #include "client_session.h"
 #include "game_state.h"
+#include "client_world_context.h"
 #include "respawn_clearance.h"
 #include "../network/client_interface.h"
+#include "../network/client_world_payload.h"
 #include "../network/server_interface.h"
 #include "../network/server_local_state.h"
 #include "../network/vehicle_smoke_probe.h"
@@ -18,10 +20,19 @@
 #include "achievements/achievements.h"
 
 bool client_session_convert_start(struct client_session* session, const char* path) {
+	struct svin_convert_request req;
+	return svin_convert_request_encode(&req, path, NULL, 0, NULL)
+		&& client_session_convert_start_typed(session, &req);
+}
+
+/* CONVERT-BACKUP-GONE r3: the typed request (Back up & convert carries its
+ * published backup and that backup's identity). */
+bool client_session_convert_start_typed(struct client_session* session,
+	const struct svin_convert_request* req) {
 	if(!session || session->convert_pending || session->local_player
 	   || session->local_bound)
 		return false;
-	uint64_t ticket = svin_convert_request(path);
+	uint64_t ticket = svin_convert_request_typed(req);
 	if(!ticket)
 		return false;
 	session->convert = (struct svin_convert_result){
@@ -266,6 +277,8 @@ void client_session_sort_tick(struct client_session* session, uint8_t window,
 	}
 }
 
+/* RESPAWN-TIMING: a session's per-owner timing record (gstate) */
+#define RT(s) (gstate.respawn_timing[(s) == &gstate.players[1] ? 1 : 0])
 void client_session_clear_windows(struct client_session* session) {
 	if(!session) return;
 	for(size_t k = 0; k < CLIENT_LOCAL_PLAYERS; k++)
@@ -307,6 +320,10 @@ void client_session_clear_windows(struct client_session* session) {
 	session->respawn_failure_epoch=0;
 	session->respawn_request_observation_pending=false;
 	session->local_death_leave_manual=false;
+	/* RESPAWN-TIMING: an unfinished record dies with the session's windows
+	 * (leave, unbind, quit, world reset); a completed one waiting for
+	 * telemetry is kept */
+	client_session_respawn_timing_abandon(session);
 	for(size_t k = 0; k < 256; k++) {
 		if(session->windows[k]) {
 			windowc_destroy(session->windows[k]);
@@ -324,6 +341,14 @@ void client_session_clear_windows(struct client_session* session) {
 	 * either reply. Wiping it here left the host on the loading screen with no
 	 * world and nothing to press (tests/test_local_pause.c). Every other pause
 	 * (guest, or a host pause without a pending exit) is cleared as before. */
+	/* UI card 07 r2 (Sol R-UI07a P1-1): the owner's skin picker goes with
+	 * the world at once -- list, preview and faces -- whether its pause is
+	 * cleared below or kept for a pending exit. */
+	int skin_owner = -1;
+	for(int k = 0; k < CLIENT_LOCAL_PLAYERS; k++)
+		if(session == &gstate.players[k])
+			skin_owner = k;
+	local_pause_world_teardown(&session->pause, skin_owner);
 	if(!(session->pause.open && session->pause.host && session->pause.exit_pending))
 		session->pause = (struct local_pause){0};
 	session->death = (struct death_ui){0};
@@ -374,7 +399,8 @@ bool client_session_bind_local(struct client_session* session, uint64_t generati
  * at once, exactly as before. */
 static void hud_show(struct client_session* session, const char* text,
 	ptime_t now, bool protect) {
-	memcpy(session->hud_message, text, sizeof(session->hud_message));
+	snprintf(session->hud_message, sizeof(session->hud_message), "%.*s",
+		(int)sizeof(session->hud_message) - 1, text);
 	session->hud_message[sizeof(session->hud_message) - 1] = '\0';
 	session->hud_message_until = time_add_ms(now, CLIENT_HUD_NOTICE_MS);
 	session->hud_message_protected = protect;
@@ -395,7 +421,8 @@ static void hud_enqueue(struct client_session* session, const char* text) {
 	}
 	unsigned slot = (session->hud_queue_head + session->hud_queue_count++)
 		% CLIENT_HUD_QUEUE_MAX;
-	memcpy(session->hud_queue[slot], text, sizeof(session->hud_queue[slot]));
+	snprintf(session->hud_queue[slot], sizeof(session->hud_queue[slot]), "%.*s",
+		(int)sizeof(session->hud_queue[slot]) - 1, text);
 	session->hud_queue[slot][sizeof(session->hud_queue[slot]) - 1] = '\0';
 }
 
@@ -490,6 +517,48 @@ const char* client_session_local_admit_failure_reason(
 	const struct client_session* guest) {
 	return guest && guest->local_admit_notice[0]
 		? guest->local_admit_notice : NULL;
+}
+
+/* JOIN-BOUND (2026-11-25, merge/JOIN-BOUND-CONTRACT.md). */
+static bool local_join_waiting(const struct client_session* s) {
+	return s && s->local_ticket && !s->local_gameplay_ready
+		&& !s->local_join_failed
+		&& (s->local_phase == CLIENT_GUEST_REQUESTED
+			|| s->local_phase == CLIENT_GUEST_INSTALLING
+			|| s->local_phase == CLIENT_GUEST_CONFIRMING
+			|| s->local_phase == CLIENT_GUEST_ATTACHED);
+}
+
+bool client_session_local_join_waiting(const struct client_session* s) {
+	return local_join_waiting(s);
+}
+
+const char* client_session_local_join_stage(const struct client_session* s) {
+	if(!local_join_waiting(s)) return NULL;
+	if(s->local_phase != CLIENT_GUEST_ATTACHED) return "Waiting for server";
+	return s->local_join_reason == LOCAL_GUEST_JOIN_REASON_TERRAIN
+		? "Waiting for terrain" : "Waiting to join";
+}
+
+static void local_join_fail(struct client_session* s, uint8_t reason) {
+	s->local_join_failed = true;
+	s->local_join_clock = false;
+	s->local_join_reason = reason;
+	if(s->local_pending && s->local_pending_action == LOCAL_GUEST_GAMEPLAY)
+		s->local_pending = false;
+	admit_notice(s, local_guest_join_reason_text(reason));
+}
+
+void client_session_local_join_tick(struct client_session* s, ptime_t now) {
+	if(!s || !s->local_join_clock) return;
+	if(!local_join_waiting(s)) {
+		s->local_join_clock = false; /* admitted, failed or leaving */
+		return;
+	}
+	if(time_diff_ms(s->local_join_started, now) < CLIENT_GUEST_JOIN_DEADLINE_MS)
+		return;
+	local_join_fail(s, s->local_join_heard ? s->local_join_reason
+		: LOCAL_GUEST_JOIN_REASON_NO_RESPONSE);
 }
 
 void client_session_local_admit_failure_clear(struct client_session* guest) {
@@ -951,6 +1020,11 @@ bool client_session_request_local_join(struct client_session* session) {
 	session->local_leave_receipt_manual_retry = false;
 	session->local_ticket = ++client_guest_ticket;
 	session->local_join_failed = false; /* R2: a re-Join starts clean */
+	/* JOIN-BOUND: the 30 s client deadline starts at the press */
+	session->local_join_started = time_get();
+	session->local_join_clock = true;
+	session->local_join_heard = false;
+	session->local_join_reason = LOCAL_GUEST_JOIN_REASON_UNKNOWN;
 	session->local_phase = CLIENT_GUEST_REQUESTED;
 	session->local_pending_action = LOCAL_GUEST_JOIN;
 	session->local_pending = true;
@@ -1143,6 +1217,7 @@ void client_session_local_leave_tick(struct client_session* session,ptime_t now)
 void client_session_flush_local(struct client_session* session) {
 	if(!session) return;
 	client_session_local_leave_tick(session,time_get());
+	client_session_local_join_tick(session, time_get());
 	client_session_hud_tick(session, time_get());
 	if(session->local_admit.active
 	   && session->local_phase == CLIENT_GUEST_ATTACHED
@@ -1164,6 +1239,7 @@ void client_session_flush_local(struct client_session* session) {
 		if(svin_rpc_send_from(source, &ready)) {
 			session->local_respawn_ack_send_pending = false;
 			session->local_respawn_awaiting_commit = true;
+			client_session_respawn_timing_ready(session);
 		}
 		return;
 	}
@@ -1198,17 +1274,139 @@ static bool client_respawn_get_moving(void* ctx,w_coord_t x,w_coord_t y,
 static bool respawn_target_ready(struct world* world,double x,double y,double z,
 	bool world_loaded,bool world_failed,bool terrain_hold) {
 	if(!world||!world_loaded||world_failed||terrain_hold)return false;
-	int missing = 0, mesh_pending = 0;
-	int radius = world_server_view_radius();
-	if(radius <= 0) radius = MAX_VIEW_DISTANCE;
-	world_near_ring_status(world,
-		WCOORD_CHUNK_OFFSET((w_coord_t)floor(x)),
-		WCOORD_CHUNK_OFFSET((w_coord_t)floor(z)),
-		radius, &missing, &mesh_pending);
+	/* GUEST-RESPAWN-STUCK. A respawn keeps the FULL wait (maintainer
+	 * 2026-11-26): the whole server-view ring must be resident. What changed
+	 * is the mesh condition. Before, this asked for one frame in which NO
+	 * lod 0 chunk of the ring was dirty or in flight
+	 * (world_near_ring_status). In a live world (a fresh crater relighting,
+	 * fluids, grass, the other player) that frame may never come, so READY
+	 * was never sent, the server gave up after its 30 s LOADING bound, and
+	 * the pane showed the death screen with a dead "Respawn" button all the
+	 * while (hands-on #1, 2026-11-25). Now: every lod 0 chunk of the ring has
+	 * had a mesh installed (world_near_ring_unbuilt) -- a chunk that is
+	 * merely being RE-meshed draws its previous mesh, exactly as during
+	 * play, and is not waited for. On top, the 3x3 arrival core is strict:
+	 * no dormant (lod 2) chunk and no never-meshed chunk of any tier, because
+	 * this runs before the frame's LOD pass. main.c offers the ring's
+	 * never-meshed chunks to the mesher first while the respawn loads. */
+	const w_coord_t rcx = WCOORD_CHUNK_OFFSET((w_coord_t)floor(x));
+	const w_coord_t rcz = WCOORD_CHUNK_OFFSET((w_coord_t)floor(z));
+	int missing = 0, unbuilt = 0, core_missing = 0, core_unbuilt = 0;
+	world_near_ring_unbuilt(world, rcx, rcz,
+		client_session_respawn_ring_radius(), false, &missing, &unbuilt);
+	world_near_ring_unbuilt(world, rcx, rcz, CLIENT_RESPAWN_CORE_RADIUS, true,
+		&core_missing, &core_unbuilt);
+	unbuilt += core_unbuilt;
+	missing += core_missing;
 	struct AABB body;
-	if(missing||mesh_pending||!respawn_clearance_body(x,y,z,&body))return false;
+	if(missing||unbuilt||!respawn_clearance_body(x,y,z,&body))return false;
 	return respawn_clearance_blocks_clear(world,client_respawn_get_block,
 		client_respawn_get_moving,&body);
+}
+
+/* RESPAWN-TIMING. s_respawn_timing_frames is the index of the CURRENT
+ * main-loop frame; _frame runs at the loop tail: it first stamps a press made
+ * in this frame with this frame's index, then advances to the next frame.
+ * ready/alive frames = current index - press index = the frames that began
+ * after the press frame up to and including the READY/alive frame
+ * (respawn_timing_record.h). */
+static uint32_t s_respawn_timing_frames;
+void client_session_respawn_timing_frame(void) {
+	for(unsigned p = 0; p < 2; p++) {
+		struct client_respawn_timing* t = &gstate.respawn_timing[p];
+		if(t->armed && !t->done && !t->frame_set) {
+			t->press_frame = s_respawn_timing_frames;
+			t->frame_set = true;
+		}
+	}
+	s_respawn_timing_frames++;
+}
+/* frames since the press frame; 0 while still in the press frame (its tail
+ * has not stamped it yet) */
+static uint32_t respawn_timing_frames_since(const struct client_respawn_timing* t) {
+	return t->frame_set ? s_respawn_timing_frames - t->press_frame : 0;
+}
+/* Every writer checks `done` first: a completed record is immutable until
+ * _take hands it out. */
+void client_session_respawn_timing_ready(struct client_session* s) {
+	if(!s) return;
+	struct client_respawn_timing* t = &RT(s);
+	if(!t->armed || t->done || t->ready_seen) return;
+	t->ready_seen = true;
+	t->ready_ms = (uint32_t)(time_diff_s(t->press, time_get()) * 1000.0F);
+	t->ready_frames = respawn_timing_frames_since(t);
+}
+void client_session_respawn_timing_alive(struct client_session* s) {
+	if(!s) return;
+	struct client_respawn_timing* t = &RT(s);
+	if(!t->armed || t->done) return;
+	/* local split-screen only: an online respawn never reaches here, and a
+	 * record must never be emitted for one */
+	if(gstate.remote_session || !t->ready_seen) {
+		client_session_respawn_timing_abandon(s);
+		return;
+	}
+	t->done = true;
+	t->alive_ms = (uint32_t)(time_diff_s(t->press, time_get()) * 1000.0F);
+	t->alive_frames = respawn_timing_frames_since(t);
+}
+void client_session_respawn_timing_abandon(struct client_session* s) {
+	if(s && !RT(s).done) RT(s) = (struct client_respawn_timing){0};
+}
+bool client_session_respawn_timing_take(struct client_session* s,
+	struct client_respawn_timing* out) {
+	if(!s) return false;
+	struct client_respawn_timing* t = &RT(s);
+	if(!t->armed || !t->done) return false;
+	if(out) *out = *t;
+	*t = (struct client_respawn_timing){0};
+	return true;
+}
+
+int client_session_respawn_ring_radius(void) {
+	int radius = world_server_view_radius();
+	return radius > 0 ? radius : MAX_VIEW_DISTANCE;
+}
+
+bool client_session_respawn_build_focus(const struct world* w,
+	const struct world* host_world, w_coord_t* cx, w_coord_t* cz) {
+	if(!w || !cx || !cz) return false;
+	const struct client_session* host = &gstate.players[0];
+	const struct client_session* guest = &gstate.players[1];
+	if(guest->local_respawn_loading
+	   && guest->local_phase == CLIENT_GUEST_ATTACHED) {
+		const struct world* target = &gstate.world;
+		if(clin_world_payloads_enabled()) {
+			/* the same target checks as clin_frame_prepare_respawn: a slot
+			 * that was reused, is retiring or changed dimension since the
+			 * respawn began is not this respawn's world */
+			unsigned slot = guest->local_respawn_world_slot;
+			const struct client_world_context* ctx
+				= slot < CLIENT_CTX_SLOT_COUNT
+				? client_ctx_registry_current(clin_world_contexts(), slot)
+				: NULL;
+			struct clin_world_payload p;
+			target = ctx && !ctx->retiring
+				&& guest->local_respawn_world_generation
+				&& ctx->server_generation
+					== guest->local_respawn_world_generation
+				&& ctx->dimension == guest->local_respawn_dimension
+				&& clin_world_payload_ready(slot)
+				&& clin_world_payload_of_slot(slot, &p)
+				? p.terrain : NULL;
+		}
+		if(target && target == w) {
+			*cx = WCOORD_CHUNK_OFFSET((w_coord_t)floor(guest->local_respawn_x));
+			*cz = WCOORD_CHUNK_OFFSET((w_coord_t)floor(guest->local_respawn_z));
+			return true;
+		}
+	}
+	if(host->host_respawn_loading && w == host_world) {
+		*cx = WCOORD_CHUNK_OFFSET((w_coord_t)floor(host->host_respawn_x));
+		*cz = WCOORD_CHUNK_OFFSET((w_coord_t)floor(host->host_respawn_z));
+		return true;
+	}
+	return false;
 }
 
 bool client_session_local_respawn_readiness(struct client_session* session,
@@ -1239,7 +1437,8 @@ void client_session_flush_host_respawn(struct client_session* s) {
 	struct server_rpc ack={.type=SRPC_RESPAWN,.payload.respawn={.owner=0,
 		.generation=0,.respawn_epoch=s->host_respawn_epoch}};
 	if(svin_rpc_send(&ack)){s->host_respawn_ack_send_pending=false;
-		s->host_respawn_awaiting_commit=true;}
+		s->host_respawn_awaiting_commit=true;
+		client_session_respawn_timing_ready(s);}
 }
 
 bool client_session_host_respawn_hidden_camera(const struct client_session* s,
@@ -1284,6 +1483,9 @@ bool client_session_local_gameplay_active(const struct client_session* s) {
 
 void client_session_host_respawn_world_reset(struct client_session* s) {
 	if(!s)return;
+	/* RESPAWN-TIMING: a world reset ends the host's death in that world; an
+	 * unfinished record goes, a completed one waiting for telemetry is kept */
+	client_session_respawn_timing_abandon(s);
 	if(s->host_respawn_epoch>s->host_respawn_completed_epoch)
 		s->host_respawn_completed_epoch=s->host_respawn_epoch;
 	s->host_respawn_loading=s->host_respawn_correction_installed=false;
@@ -1334,10 +1536,25 @@ void client_session_local_status(struct client_session* session,
 	uint64_t ticket = session->local_ticket;
 	uint64_t generation = call->payload.local_guest.generation;
 	int result = call->payload.local_guest.result;
+	session->local_join_heard = true; /* JOIN-BOUND: the server answered */
+	/* JOIN-BOUND r2: a Join its deadline retired advances no further -- a
+	 * late OFFER never binds or schedules ACCEPT (the bind would wipe the
+	 * failure), nor does INSTALLED/ATTACHED/READY move it. Only the leave
+	 * replies (LEFT, LEAVE_FAILED) and refusals still land. */
+	if(session->local_join_failed
+	   && (result == LOCAL_GUEST_OFFER || result == LOCAL_GUEST_INSTALLED
+		   || result == LOCAL_GUEST_ATTACHED
+		   || (result == LOCAL_GUEST_GAMEPLAY_READY && !session->local_gameplay_ready)))
+		return;
 	if(result == LOCAL_GUEST_OFFER) {
 		if(session->local_phase != CLIENT_GUEST_REQUESTED) return;
+		const ptime_t join_started = session->local_join_started;
+		const bool join_clock = session->local_join_clock;
 		bool bound = client_session_bind_local(session,generation);
 		session->local_ticket=ticket; /* bind initializes the new generation */
+		session->local_join_started = join_started; /* JOIN-BOUND: one clock */
+		session->local_join_clock = join_clock;
+		session->local_join_heard = true;
 		session->local_phase = bound ? CLIENT_GUEST_INSTALLING : CLIENT_GUEST_LEAVING;
 		session->local_pending_action = bound ? LOCAL_GUEST_ACCEPT : LOCAL_GUEST_CANCEL;
 		session->local_pending=true;
@@ -1364,6 +1581,10 @@ void client_session_local_status(struct client_session* session,
         if(session->pause.open && !session->pause.host && session->pause.exit_pending)
             audio_menu_event(MENU_SOUND_BACK,time_get());
 		client_session_clear_windows(session);
+		/* R26b / MINECART-P2: the guest's ride transaction ends with its
+		 * lifetime; a pending (e.g. backpressured) intent must not outlive
+		 * the leave and correlate later replies. */
+		minecart_ride_client_state_reset(&session->ride, NULL, false);
 		if(receipt_left) {
 			session->local_leave_receipt = receipt;
 			session->local_leave_receipt_outcome = CLIENT_LOCAL_LEAVE_LEFT;
@@ -1386,6 +1607,13 @@ void client_session_local_status(struct client_session* session,
 	}
 	if(result == LOCAL_GUEST_REJECTED) {
 		if(session->local_phase == CLIENT_GUEST_LEAVING) return; /* cancel ACK follows */
+		/* JOIN-BOUND r2: a Join-time refusal (before ATTACHED: the JOIN
+		 * itself, its capacity round trip, or an invalid ACCEPT snapshot)
+		 * names its contract reason. ATTACHED refusals keep their own
+		 * contracts (admission retirement, not a Join failure). */
+		if(local_join_waiting(session)
+		   && session->local_phase != CLIENT_GUEST_ATTACHED)
+			local_join_fail(session, call->payload.local_guest.join_reason);
 		if(session->local_bound) {
 			(void)client_session_request_local_leave(session);
 		} else {
@@ -1405,14 +1633,11 @@ void client_session_local_status(struct client_session* session,
 	 * for a body that was admitted, is inert (a foreign generation never got
 	 * here). */
 	if(result==LOCAL_GUEST_JOIN_LOADING_FAILED) {
-		if(session->local_phase==CLIENT_GUEST_ATTACHED
-		   &&!session->local_gameplay_ready&&!session->local_join_failed) {
-			session->local_join_failed=true;
-			if(session->local_pending
-			   &&session->local_pending_action==LOCAL_GUEST_GAMEPLAY)
-				session->local_pending=false;
-			admit_notice(session,"Player 2 could not join: no terrain");
-		}
+		/* JOIN-BOUND: the server's whole-Join budget ended this generation
+		 * in whichever unadmitted phase it was; the reason it names is the
+		 * one the card shows. Duplicates and admitted bodies are inert. */
+		if(local_join_waiting(session))
+			local_join_fail(session, call->payload.local_guest.join_reason);
 		return;
 	}
 	uint64_t epoch = call->payload.local_guest.respawn_epoch;
@@ -1440,6 +1665,7 @@ void client_session_local_status(struct client_session* session,
 		session->respawn_failure=RESPAWN_FAILURE_RETRY;
 		session->respawn_failure_epoch=epoch;
 		session->respawn_failure_serial++;
+		client_session_respawn_timing_abandon(session);
 		return;
 	}
 	if(result==LOCAL_GUEST_RESPAWN_LOADING_FAILED)return; /* stale/foreign */
@@ -1522,15 +1748,19 @@ void client_session_local_status(struct client_session* session,
 				session->local_gameplay_ready = true;
 				session->local_respawn_render_camera_frozen = false;
 				session->respawn_failure=RESPAWN_FAILURE_NONE;
+				client_session_respawn_timing_alive(session);
 			}
 		} else if(session->local_phase == CLIENT_GUEST_ATTACHED && session->local_player
-		   && !session->local_reply_failed) {
-			/* admit-retry-0925: retained replies land before gameplay opens. */
+		   && !session->local_reply_failed && !session->local_join_failed) {
+			/* admit-retry-0925: retained replies land before gameplay opens.
+			 * JOIN-BOUND: never for a Join its deadline already retired. */
 			admit_replay(session);
 			session->local_gameplay_ready = true;
 		}
 	} else if(result == LOCAL_GUEST_GAMEPLAY_DENIED) {
 		session->local_gameplay_ready = false;
+		if(!session->local_join_failed)
+			session->local_join_reason = call->payload.local_guest.join_reason;
 	} else if(result == LOCAL_GUEST_CORRECTION) {
 		/* The server rejected a movement sample and re-authored this body's
 		 * position. Install it through the SAME routine the primary player's
@@ -1558,6 +1788,9 @@ void client_session_local_status(struct client_session* session,
 					 * server record of it for diagnostics, not to apply. */
 					.correction_flags
 						= call->payload.local_guest.correction_flags,
+					.dismount = call->payload.local_guest.dismount,
+					.dismount_vehicle_id
+						= call->payload.local_guest.dismount_vehicle_id,
 				}};
 			if(clin_apply_player_position(session, &correction) && epoch) {
 				session->local_respawn_correction_installed = true;

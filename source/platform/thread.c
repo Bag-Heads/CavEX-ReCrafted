@@ -70,6 +70,16 @@ static struct {
 	struct stripe_record role[4];
 } s_stripes[8];
 static uint32_t s_role_id[4], s_role_phase[4];
+#if CW_TEST_PROFILES
+/* Cache role identity when claimed, never query an LWP/pthread id for a wait. */
+#ifdef PLATFORM_PC
+static __thread bool s_wait_main;
+#else
+static KThread* s_wait_main;
+#endif
+
+#endif
+#line 73
 /* The main thread's in-progress wait: one seqlock record (single writer, the
  * main thread), so a reader never pairs one wait's stripe with another wait's
  * start time. */
@@ -658,6 +668,50 @@ static bool tick_owner_runnable(uint32_t id) {
  * every thread.c wait primitive (tick_wait_enter/leave) instead. */
 static bool tick_owner_runnable(uint32_t id) { (void)id; return true; }
 #endif
+#if CW_TEST_PROFILES
+/* TRAVEL-FIX (diagnostic, test builds only): one scheduler sample for the
+ * travel_present row (hw_tel_diag.h names the 12 words). Wii: called from the
+ * display retrace interrupt, where KThreadGetSelf() is the interrupted thread
+ * (as g9_timer_sample); scalar reads only, no lock, no wait, no formatting.
+ * A thread that is not running has its saved pc/lr and wait queue in its
+ * KThread. PC has no scheduler view: every word 0 and main_state 255. */
+void thread_travel_sample(uint32_t o[12]) {
+	memset(o, 0, 12u * sizeof *o);
+	o[3] = 255;
+#ifdef PLATFORM_WII
+	KThread* const current = KThreadGetSelf();
+	const uint32_t id = ~(uint32_t)(uintptr_t)current;
+	const uint32_t ids[2] = {s_main_pacing.owner,
+		__atomic_load_n(&s_tick_owner, __ATOMIC_ACQUIRE)};
+	o[0] = id == ids[0] ? 0u : id == ids[1] ? 1u : 2u;
+	o[1] = 127u - current->prio;
+	o[2] = 127u - current->baseprio;
+	for(unsigned i = 0; i < 2; i++) {
+		KThread* const kt = (KThread*)(uintptr_t)~ids[i];
+		if(!ids[i] || ((uintptr_t)kt & (sizeof(uint32_t) - 1u)) != 0
+		   || !thread_cached_ram_range((uintptr_t)kt, sizeof(*kt)))
+			continue;
+		if(i == 0) {
+			o[4] = 127u - kt->prio;
+			if(kt == current) continue;
+			o[3] = kt->state;
+			o[5] = kt->ctx.pc;
+			o[6] = kt->ctx.lr;
+			if(kt->state >= KTHR_STATE_WAITING)
+				o[7] = (uint32_t)(uintptr_t)kt->wait.queue;
+		} else {
+			o[8] = kt->state;
+			o[9] = 127u - kt->prio;
+			o[10] = 127u - kt->baseprio;
+		}
+	}
+	if(__atomic_load_n(&s_tb.boosted, __ATOMIC_RELAXED)) {
+		o[11] = lease_now() - s_tb.start;
+		if(!o[11]) o[11] = 1;
+	}
+#endif
+}
+#endif
 /* Public lease dependency entry points: unchanged lease behaviour plus the
  * owner's wait depth (explicit dependencies: MAIN-owned recovery, COW
  * allocation gaps, channel/condition waits, sleeps). */
@@ -930,6 +984,18 @@ void thread_stripe_set_name(struct thread_mutex* mutex, const char* name) {
 void thread_stripe_phase(enum thread_stripe_tag tag, uint32_t phase) {
 	if(tag == THREAD_STRIPE_MAIN) g9_probe_main_phase(phase);
 	if(tag <= THREAD_STRIPE_OTHER || tag > THREAD_STRIPE_MESHER) return;
+#if CW_TEST_PROFILES
+#ifdef PLATFORM_PC
+	s_wait_main = tag == THREAD_STRIPE_MAIN;
+#else
+	KThread* self = KThreadGetSelf();
+	if(tag == THREAD_STRIPE_MAIN) __atomic_store_n(&s_wait_main, self, __ATOMIC_RELAXED);
+	else if(__atomic_load_n(&s_wait_main, __ATOMIC_RELAXED) == self)
+		__atomic_store_n(&s_wait_main, NULL, __ATOMIC_RELAXED);
+#endif
+
+#endif
+#line 933
 	const uint32_t id = stripe_thread_id();
 	if(__atomic_load_n(&s_role_id[tag], __ATOMIC_RELAXED) != id) {
 		for(uint32_t other = THREAD_STRIPE_MAIN; other <= THREAD_STRIPE_MESHER; other++) {
@@ -953,6 +1019,47 @@ static uint32_t stripe_role(uint32_t id) {
 	for(uint32_t tag = THREAD_STRIPE_MAIN; tag <= THREAD_STRIPE_MESHER; tag++)
 		if(__atomic_load_n(&s_role_id[tag], __ATOMIC_RELAXED) == id) return tag;
 	return THREAD_STRIPE_OTHER;
+#if CW_TEST_PROFILES
+}
+
+static void (*s_main_wait_note)(const char*, const void*, const char*, uint32_t,
+	uint32_t);
+void thread_main_wait_observer(void (*note)(const char*, const void*, const char*,
+	uint32_t, uint32_t)) {
+	__atomic_store_n(&s_main_wait_note, note, __ATOMIC_RELEASE);
+}
+static bool main_wait_started(ptime_t start) {
+#ifdef PLATFORM_PC
+	return start.tv_sec || start.tv_nsec;
+#else
+	return start != 0;
+#endif
+}
+/* Called only after the inline observer check, and only on a native wait. */
+static __attribute__((noinline)) ptime_t main_wait_begin(void) {
+	ptime_t start = {0};
+#ifdef PLATFORM_PC
+	bool main = s_wait_main;
+#else
+	bool main = KThreadGetSelf() == __atomic_load_n(&s_wait_main, __ATOMIC_RELAXED);
+#endif
+	if(main) start = time_get();
+	return start;
+}
+static __attribute__((noinline)) void main_wait_end(ptime_t start, const char* call, const void* object,
+	struct thread_mutex* mutex, uint32_t holder) {
+	if(!main_wait_started(start)) return;
+	uint64_t us = time_diff_us(start, time_get());
+	if(us < 100000u) return;
+	unsigned stripe = mutex ? stripe_index(mutex) : 8;
+	const char* name = stripe < 8 && s_stripes[stripe].name
+		? s_stripes[stripe].name : "";
+ void (*note)(const char*, const void*, const char*, uint32_t, uint32_t) =
+  __atomic_load_n(&s_main_wait_note, __ATOMIC_ACQUIRE);
+ if(note) note(call, object, name, holder,
+  us > UINT32_MAX ? UINT32_MAX : (uint32_t)us);
+#endif
+#line 956
 }
 
 /* SEQLOCK DISCIPLINE (all three records here: role records, the completed
@@ -1270,7 +1377,17 @@ bool thread_create(struct thread* t, void* (*entry)(void* arg), void* arg,
 void thread_join(struct thread* t) {
 	assert(t);
 	if(t && t->created) {
+#if CW_TEST_PROFILES
+		ptime_t wait_start = {0};
+		if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			wait_start = main_wait_begin();
+#endif
+#line 1273
 		pthread_join(t->native, NULL);
+#if CW_TEST_PROFILES
+		if(main_wait_started(wait_start)) main_wait_end(wait_start, "thread_join", t, NULL, 0);
+#endif
+#line 1274
 		uintptr_t native = (uintptr_t)t->native;
 		uint32_t id = (uint32_t)(native ^ (native >> 32));
 		g9_thread_joined(id ? id : UINT32_MAX);
@@ -1332,18 +1449,48 @@ void tchannel_close(struct thread_channel* c) {
 	c->initialized = false;
 }
 
+#if CW_TEST_PROFILES
+static bool tchannel_receive_impl(struct thread_channel* c, void** msg, bool block, ptime_t* wait) {
+#else
+#line 1335
 static bool tchannel_receive_impl(struct thread_channel* c, void** msg, bool block) {
+#endif
+#line 1336
 	assert(c && msg);
 	if(!c || !c->initialized || !msg)
 		return false;
 
 	bool waiting = false;
+#if CW_TEST_PROFILES
+	if((s_lease.enabled || __atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+		&& pthread_mutex_trylock(&c->lock) == 0) lease_lock_held();
+	else {
+		if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			*wait = main_wait_begin();
+		g9_lease_dependency_impl();
+		pthread_mutex_lock(&c->lock); /* hold, not a tick wait */
+	}
+#else
+#line 1341
 	if(s_lease.enabled && pthread_mutex_trylock(&c->lock) == 0) lease_lock_held();
 	else { g9_lease_dependency_impl(); pthread_mutex_lock(&c->lock); } /* hold, not a tick wait */
+#endif
+#line 1343
 
 	if(block) {
 		while(!c->count) {
+#if CW_TEST_PROFILES
+			if(!waiting) {
+				if(!main_wait_started(*wait)
+					&& __atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+					*wait = main_wait_begin();
+				thread_g9_lease_dependency(); waiting = true;
+			}
+#else
+#line 1346
 			if(!waiting) { thread_g9_lease_dependency(); waiting = true; }
+#endif
+#line 1347
 			if(c == s_g9_rpc_pool) g9_probe_rpc(1, NULL);
 			tps_note(thread_tps_observe, TPS_ENTER, TPS_CHANNEL_WAIT);
 			pthread_cond_wait(&c->signal, &c->lock);
@@ -1371,14 +1518,33 @@ static bool tchannel_receive_impl(struct thread_channel* c, void** msg, bool blo
 	return true;
 }
 
+#if CW_TEST_PROFILES
+static bool tchannel_send_impl(struct thread_channel* c, void* msg, bool block, ptime_t* wait) {
+#else
+#line 1374
 static bool tchannel_send_impl(struct thread_channel* c, void* msg, bool block) {
+#endif
+#line 1375
 	assert(c && msg);
 	if(!c || !c->initialized || !msg)
 		return false;
 
 	bool waiting = false;
+#if CW_TEST_PROFILES
+	if((s_lease.enabled || __atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+		&& pthread_mutex_trylock(&c->lock) == 0) lease_lock_held();
+	else {
+		if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			*wait = main_wait_begin();
+		g9_lease_dependency_impl();
+		pthread_mutex_lock(&c->lock); /* hold, not a tick wait */
+	}
+#else
+#line 1380
 	if(s_lease.enabled && pthread_mutex_trylock(&c->lock) == 0) lease_lock_held();
 	else { g9_lease_dependency_impl(); pthread_mutex_lock(&c->lock); } /* hold, not a tick wait */
+#endif
+#line 1382
 
 	if(block) {
 		// Full on a blocking send = token conservation broken somewhere (see
@@ -1388,7 +1554,18 @@ static bool tchannel_send_impl(struct thread_channel* c, void* msg, bool block) 
 		if(c->count >= c->length)
 			__atomic_fetch_add(&tchannel_full_events, 1, __ATOMIC_RELAXED);
 		while(c->count >= c->length) {
+#if CW_TEST_PROFILES
+			if(!waiting) {
+				if(!main_wait_started(*wait)
+					&& __atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+					*wait = main_wait_begin();
+				thread_g9_lease_dependency(); waiting = true;
+			}
+#else
+#line 1391
 			if(!waiting) { thread_g9_lease_dependency(); waiting = true; }
+#endif
+#line 1392
 			tps_note(thread_tps_observe, TPS_ENTER, TPS_CHANNEL_WAIT);
 			pthread_cond_wait(&c->signal, &c->lock);
 			tps_note(thread_tps_observe, TPS_LEAVE, TPS_CHANNEL_WAIT);
@@ -1455,7 +1632,16 @@ void thread_mutex_destroy(struct thread_mutex* m) {
 
 void thread_mutex_lock(struct thread_mutex* m) {
 	assert(m && m->initialized);
+#if CW_TEST_PROFILES
+	/* Only a failed native try-lock needs diagnostic identity/clock work.
+	 * The uncontended telemetry path adds one atomic observer load. */
+	if((s_lease.enabled || __atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+		&& m && m->initialized && stripe_mutex_trylock(m)) return;
+#else
+#line 1458
 	if(s_lease.enabled && m && m->initialized && stripe_mutex_trylock(m)) return;
+#endif
+#line 1459
 	thread_g9_lease_dependency();
 	if(m && m->initialized) {
 		tps_note(thread_tps_observe, TPS_ENTER, TPS_MUTEX_WAIT);
@@ -1465,7 +1651,17 @@ void thread_mutex_lock(struct thread_mutex* m) {
 		/* ci-1101/37: sample the holder BEFORE blocking; once we hold the
 		 * lock the owner field is ours, so a post-wait read would name US. */
 		uint32_t holder = m->owner;
+#if CW_TEST_PROFILES
+		ptime_t wait_start = {0};
+		if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			wait_start = main_wait_begin();
+#endif
+#line 1468
 		pthread_mutex_lock(&m->native);
+#if CW_TEST_PROFILES
+		if(main_wait_started(wait_start)) main_wait_end(wait_start, "mutex_lock", m, m, holder);
+#endif
+#line 1469
 		m->owner = stripe_thread_id();
 		if(armed) {
 			uint32_t waited = (uint32_t)time_diff_us(start, time_get());
@@ -1508,7 +1704,17 @@ void thread_cond_wait(struct thread_cond* c, struct thread_mutex* m) {
 	assert(c && c->initialized && m && m->initialized);
 	if(c && c->initialized && m && m->initialized) {
 		thread_g9_lease_dependency();
+#if CW_TEST_PROFILES
+		ptime_t wait_start = {0};
+		if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			wait_start = main_wait_begin();
+#endif
+#line 1511
 		pthread_cond_wait(&c->native, &m->native);
+#if CW_TEST_PROFILES
+		if(main_wait_started(wait_start)) main_wait_end(wait_start, "cond_wait", c, m, 0);
+#endif
+#line 1512
 		thread_g9_lease_dependency_done();
 	}
 }
@@ -1530,7 +1736,17 @@ bool thread_cond_timedwait(struct thread_cond* c, struct thread_mutex* m,
 		deadline.tv_sec += 1;
 	}
 	thread_g9_lease_dependency();
+#if CW_TEST_PROFILES
+	ptime_t wait_start = {0};
+	if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			wait_start = main_wait_begin();
+#endif
+#line 1533
 	bool signalled = pthread_cond_timedwait(&c->native, &m->native, &deadline) == 0;
+#if CW_TEST_PROFILES
+	if(main_wait_started(wait_start)) main_wait_end(wait_start, "cond_timedwait", c, m, 0);
+#endif
+#line 1534
 	thread_g9_lease_dependency_done();
 	return signalled;
 }
@@ -1575,6 +1791,7 @@ void thread_cond_broadcast(struct thread_cond* c) {
  * memalign objects in cached Broadway RAM. Reject a corrupted handle/stack
  * before dereferencing it; uncached aliases and MMIO are not diagnostic
  * targets. These are the Wii MEM1 and MEM2 cached virtual ranges. */
+#line 1578
 static bool thread_cached_ram_range(uintptr_t addr, size_t bytes) {
 	static const struct { uintptr_t lo, hi; } ranges[] = {
 		{UINT32_C(0x80000000), UINT32_C(0x81800000)},
@@ -1756,7 +1973,17 @@ void thread_join(struct thread* t) {
 	if(!t || !t->created)
 		return;
 	void* unused;
+#if CW_TEST_PROFILES
+	ptime_t wait_start = {0};
+	if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			wait_start = main_wait_begin();
+#endif
+#line 1759
 	LWP_JoinThread(t->native, &unused);
+#if CW_TEST_PROFILES
+	if(main_wait_started(wait_start)) main_wait_end(wait_start, "thread_join", t, NULL, 0);
+#endif
+#line 1760
 	g9_thread_joined((uint32_t)t->native);
 	if(t->stack) {
 		free(t->stack);
@@ -1819,7 +2046,13 @@ void tchannel_close(struct thread_channel* c) {
 	}
 }
 
+#if CW_TEST_PROFILES
+static bool tchannel_receive_impl(struct thread_channel* c, void** msg, bool block, ptime_t* wait) {
+#else
+#line 1822
 static bool tchannel_receive_impl(struct thread_channel* c, void** msg, bool block) {
+#endif
+#line 1823
 	if(!c || !c->initialized || !msg)
 		return false;
 	if(c == s_g9_rpc_pool && g9_probe_enabled() && !block) {
@@ -1832,8 +2065,20 @@ static bool tchannel_receive_impl(struct thread_channel* c, void** msg, bool blo
 	}
 	/* The tick owner's blocking receive is a wait MAIN must not donate into
 	 * (PC: the condition wait in tchannel_receive_impl). */
+#if CW_TEST_PROFILES
+	if(block && (thread_g9_lease_active_owner() || tick_owner_self()
+		|| __atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))) {
+#else
+#line 1835
 	if(block && (thread_g9_lease_active_owner() || tick_owner_self())) {
+#endif
+#line 1836
 		if(MQ_Receive(c->native, msg, MQ_MSG_NOBLOCK)) return true;
+#if CW_TEST_PROFILES
+		if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			*wait = main_wait_begin();
+#endif
+#line 1837
 		thread_g9_lease_dependency();
 		bool got = MQ_Receive(c->native, msg, MQ_MSG_BLOCK);
 		thread_g9_lease_dependency_done();
@@ -1855,7 +2100,13 @@ static bool g9_mq_send(struct thread_channel* c, void* msg, uint32_t flags) {
 	return sent;
 }
 
+#if CW_TEST_PROFILES
+static bool tchannel_send_impl(struct thread_channel* c, void* msg, bool block, ptime_t* wait) {
+#else
+#line 1858
 static bool tchannel_send_impl(struct thread_channel* c, void* msg, bool block) {
+#endif
+#line 1859
 	if(!c || !c->initialized || !msg)
 		return false;
 	if(!block)
@@ -1881,6 +2132,11 @@ static bool tchannel_send_impl(struct thread_channel* c, void* msg, bool block) 
 	// app's threads, so a plain `x++` here can lose an increment the same
 	// way the PC arm's comment at line ~183 describes. Match it exactly.
 	__atomic_fetch_add(&tchannel_full_events, 1, __ATOMIC_RELAXED);
+#if CW_TEST_PROFILES
+	if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+		*wait = main_wait_begin();
+#endif
+#line 1884
 	thread_g9_lease_dependency();
 	do {
 		usleep(1000);
@@ -1937,7 +2193,16 @@ void thread_mutex_destroy(struct thread_mutex* m) {
 
 void thread_mutex_lock(struct thread_mutex* m) {
 	assert(m && m->initialized);
+#if CW_TEST_PROFILES
+	/* Only a failed native try-lock needs diagnostic identity/clock work.
+	 * The uncontended telemetry path adds one atomic observer load. */
+	if((s_lease.enabled || __atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+		&& m && m->initialized && stripe_mutex_trylock(m)) return;
+#else
+#line 1940
 	if(s_lease.enabled && m && m->initialized && stripe_mutex_trylock(m)) return;
+#endif
+#line 1941
 	thread_g9_lease_dependency();
 	if(m && m->initialized) {
 		bool armed = drain_owner();
@@ -1945,7 +2210,17 @@ void thread_mutex_lock(struct thread_mutex* m) {
 		if(armed) start = time_get();
 		/* ci-1101/37: sample the holder BEFORE blocking; see the PC arm. */
 		uint32_t holder = m->owner;
+#if CW_TEST_PROFILES
+		ptime_t wait_start = {0};
+		if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			wait_start = main_wait_begin();
+#endif
+#line 1948
 		LWP_MutexLock(m->native);
+#if CW_TEST_PROFILES
+		if(main_wait_started(wait_start)) main_wait_end(wait_start, "mutex_lock", m, m, holder);
+#endif
+#line 1949
 		m->owner = stripe_thread_id();
 		if(armed) {
 			uint32_t waited = (uint32_t)time_diff_us(start, time_get());
@@ -2023,7 +2298,17 @@ void thread_cond_wait(struct thread_cond* c, struct thread_mutex* m) {
 			cw_cond_trace("wait_before", LWP_GetSelf(), 0);
 		}
 		thread_g9_lease_dependency();
+#if CW_TEST_PROFILES
+		ptime_t wait_start = {0};
+		if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			wait_start = main_wait_begin();
+#endif
+#line 2026
 		s32 rc = LWP_CondWait(c->native, m->native);
+#if CW_TEST_PROFILES
+		if(main_wait_started(wait_start)) main_wait_end(wait_start, "cond_wait", c, m, 0);
+#endif
+#line 2027
 		thread_g9_lease_dependency_done();
 		if(trace_this)
 			cw_cond_trace("wait_after", LWP_GetSelf(), rc);
@@ -2047,7 +2332,17 @@ bool thread_cond_timedwait(struct thread_cond* c, struct thread_mutex* m,
 	// 0 = signalled; any non-zero (libogc returns a timeout/EINVAL code) is
 	// reported as "not a signal". The caller re-checks its predicate anyway.
 	thread_g9_lease_dependency();
+#if CW_TEST_PROFILES
+	ptime_t wait_start = {0};
+	if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			wait_start = main_wait_begin();
+#endif
+#line 2050
 	bool signalled = LWP_CondTimedWait(c->native, m->native, &reltime) == 0;
+#if CW_TEST_PROFILES
+	if(main_wait_started(wait_start)) main_wait_end(wait_start, "cond_timedwait", c, m, 0);
+#endif
+#line 2051
 	thread_g9_lease_dependency_done();
 	return signalled;
 }
@@ -2084,6 +2379,7 @@ void thread_cond_broadcast(struct thread_cond* c) {
 
 #endif
 
+#line 2087
 void thread_mutex_unlock(struct thread_mutex* m) {
 	thread_mutex_unlock_native(m);
 	main_hold(false);
@@ -2119,6 +2415,12 @@ void thread_mutex_release_guard(struct thread_mutex* m, struct thread_mutex_guar
 }
 
 void thread_msleep(size_t ms) {
+#if CW_TEST_PROFILES
+	ptime_t wait_start = {0};
+	if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+			wait_start = main_wait_begin();
+#endif
+#line 2122
 	if(s_lease.enabled) {
 		g9_lock_t lock = g9_lock();
 		if(lease_owner()) s_lease.stats.sleep_requested_us += (uint32_t)(ms * 1000u);
@@ -2134,12 +2436,34 @@ void thread_msleep(size_t ms) {
 	thread_msleep_native(ms);
 	if(owner) thread_g9_lease_dependency_done();
 	else if(tick) tick_wait_leave();
+#if CW_TEST_PROFILES
+	if(main_wait_started(wait_start)) main_wait_end(wait_start, "thread_msleep", NULL, NULL, 0);
+#endif
+#line 2137
 }
 
 /* Native arms drop only on contention or an actual MQ/condition wait. */
 bool tchannel_receive(struct thread_channel* c, void** msg, bool block) {
+#if CW_TEST_PROFILES
+	ptime_t wait_start = {0};
+	bool result = tchannel_receive_impl(c, msg, block, &wait_start);
+	if(main_wait_started(wait_start)) main_wait_end(wait_start, "channel_receive", c, NULL, 0);
+	return result;
+#else
+#line 2141
 	return tchannel_receive_impl(c, msg, block);
+#endif
+#line 2142
 }
 bool tchannel_send(struct thread_channel* c, void* msg, bool block) {
+#if CW_TEST_PROFILES
+	ptime_t wait_start = {0};
+	bool result = tchannel_send_impl(c, msg, block, &wait_start);
+	if(main_wait_started(wait_start)) main_wait_end(wait_start, "channel_send", c, NULL, 0);
+	return result;
+#else
+#line 2144
 	return tchannel_send_impl(c, msg, block);
+#endif
+#line 2145
 }

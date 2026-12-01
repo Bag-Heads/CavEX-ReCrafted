@@ -33,6 +33,7 @@
 #include "stage_send.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
@@ -387,7 +388,54 @@ static void test_overcount_refused(void) {
 	assert(sent == 0);
 }
 
+struct discard_fixture { unsigned long offset, available, last_ack; int reads, acks, fail_ack; };
+static int discard_recv(void* user, unsigned char* data, int len) {
+    struct discard_fixture* f = user;
+    unsigned long remain = f->available - f->offset;
+    int n = remain < (unsigned long)len ? (int)remain : len;
+    if(n > 997) n = 997; /* deliberately split every request */
+    memset(data, 0x5a, (size_t)n);
+    f->offset += (unsigned long)n;
+    ++f->reads;
+    return n;
+}
+static int discard_ack(void* user, unsigned long bytes) {
+    struct discard_fixture* f = user;
+    assert(bytes > f->last_ack && bytes == f->offset);
+    f->last_ack = bytes;
+    ++f->acks;
+    return !f->fail_ack;
+}
+static void test_refused_put_preserves_framing(void) {
+    const struct cw_stage_discard_ops ops = {discard_recv, discard_ack};
+    unsigned char scratch[4096];
+    const unsigned long sizes[] = {0, 1, 65537};
+    for(size_t i = 0; i < sizeof(sizes)/sizeof(sizes[0]); ++i) {
+        struct discard_fixture f = {0};
+        unsigned long received = 99;
+        f.available = sizes[i] + 9; /* following CWHELLO1 must stay unread */
+        assert(cw_stage_discard_body(&ops, &f, sizes[i], scratch, sizeof(scratch), 1, &received));
+        assert(received == sizes[i] && f.offset == sizes[i]);
+        assert(f.acks == f.reads && f.last_ack == sizes[i]);
+        if(!sizes[i]) assert(!f.reads && !f.acks);
+        memset(&f, 0, sizeof(f)); f.available = sizes[i] + 9;
+        assert(cw_stage_discard_body(&ops, &f, sizes[i], scratch, sizeof(scratch), 0, &received));
+        assert(received == sizes[i] && f.offset == sizes[i] && !f.acks);
+    }
+    {
+        struct discard_fixture f = {0};
+        unsigned long received;
+        f.available = 100;
+        assert(!cw_stage_discard_body(&ops, &f, 101, scratch, sizeof(scratch), 1, &received));
+        assert(received == 100);
+        f.offset = f.last_ack = 0; f.fail_ack = 1;
+        assert(!cw_stage_discard_body(&ops, &f, 100, scratch, sizeof(scratch), 1, &received));
+    }
+    puts("PASS missing-device PUT drain: zero-byte, large, next-header boundary, EOF and ACK failure");
+}
+
 int main(void) {
+    test_refused_put_preserves_framing();
 	build_payload();
 	test_legacy_loop_reproduces_field_signature();
 	test_fixed_loop_never_duplicates();

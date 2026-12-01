@@ -20,6 +20,7 @@
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
 #include <assert.h>
+#include "../../game/gui/portal_notice.h"
 #include <m-lib/m-string.h>
 #include <malloc.h>
 #include <math.h>
@@ -333,8 +334,13 @@ void gfx_clear_buffers(uint8_t r, uint8_t g, uint8_t b) {
 	glClearColor(r / 255.0F, g / 255.0F, b / 255.0F, 1.0F);
 }
 
+static uint32_t s_notice_tag;
+void gfx_frame_notice(uint32_t token) { s_notice_tag = token; }
+
 void gfx_finish(bool vsync) {
 	glfwSwapBuffers(window);
+	portal_notice_displayed(s_notice_tag);
+	s_notice_tag = 0;
 	gfx_write_buffers(true, true, true);
 	glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
 	glfwPollEvents();
@@ -361,8 +367,11 @@ bool gfx_can_present(void) {
 void gfx_wait_vsync(void) {
 }
 
+static void gfx_tint_mask_apply(const struct tex_gfx* bound); /* below */
+
 void gfx_bind_texture(struct tex_gfx* tex) {
 	tex_gfx_bind(tex, 0);
+	gfx_tint_mask_apply(tex); /* SEASONAL leaf lights: the mask follows its atlas */
 }
 
 void gfx_copy_framebuffer(uint8_t* dest, size_t* width, size_t* height) {
@@ -495,6 +504,46 @@ void gfx_tint(bool enable) {
 	(void)enable;
 }
 
+// SEASONAL leaf lights (gfx.h): the mask lives on texture unit 2; the fragment
+// shader drops the biome tint where it is non-zero, and only while the mask's
+// atlas is the bound texture (gfx_bind_texture keeps the uniform in step).
+static struct tex_gfx* gfx_tint_mask_tex = NULL;
+static struct tex_gfx* gfx_tint_mask_atlas = NULL;
+static int gfx_tint_mask_on = 0;
+static void gfx_tint_mask_apply(const struct tex_gfx* bound) {
+	int on = gfx_tint_mask_tex && bound == gfx_tint_mask_atlas ? 1 : 0;
+	if(on == gfx_tint_mask_on || !shader_prog)
+		return;
+	gfx_tint_mask_on = on;
+	glUniform1i(glGetUniformLocation(shader_prog, "enable_tint_mask"), on);
+}
+void gfx_tint_mask(struct tex_gfx* mask, struct tex_gfx* atlas) {
+	if(mask && (!mask->data || !atlas || !atlas->data))
+		mask = NULL;
+	gfx_tint_mask_tex = mask;
+	gfx_tint_mask_atlas = mask ? atlas : NULL;
+	if(!shader_prog)
+		return; /* no program (headless loaders): nothing to set */
+	if(mask) {
+		glActiveTexture(GL_TEXTURE2);
+		glBindTexture(GL_TEXTURE_2D, mask->id);
+		glActiveTexture(GL_TEXTURE0);
+		glUniform1i(glGetUniformLocation(shader_prog, "tint_mask"), 2);
+	}
+	/* the atlas is re-bound by the next world pass; until then: off */
+	gfx_tint_mask_apply(NULL);
+}
+
+// PUMPKIN-HEAD-PARITY: cached last gfx_entity_tint arguments (amount clamped).
+static float gfx_entity_tint_cur[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+void gfx_entity_tint_current(float* r, float* g, float* b, float* amount) {
+	*r = gfx_entity_tint_cur[0];
+	*g = gfx_entity_tint_cur[1];
+	*b = gfx_entity_tint_cur[2];
+	*amount = gfx_entity_tint_cur[3];
+}
+
 // audit #17f: emissive colour-tint overlay for entity draws. Sets the fragment
 // shader's tint uniforms; the shader lerps the lit/textured colour toward
 // (r,g,b) by `amount`. amount==0 leaves the model exactly as today (the mix() is a
@@ -512,6 +561,10 @@ void gfx_entity_tint(float r, float g, float b, float amount) {
 		amount = 0.0f;
 	if(amount > 1.0f)
 		amount = 1.0f;
+	gfx_entity_tint_cur[0] = r;
+	gfx_entity_tint_cur[1] = g;
+	gfx_entity_tint_cur[2] = b;
+	gfx_entity_tint_cur[3] = amount;
 	if(amount == 0.0f && tint_amount_prev == 0.0f)
 		return; // already untinted -> nothing to upload
 	tint_amount_prev = amount;
@@ -668,9 +721,32 @@ void gfx_scissor(bool enable, uint32_t x, uint32_t y, uint32_t width,
 	glScissor((int)cx, (int)(fb_h - cy - ch), (int)cw, (int)ch);
 }
 
+/* SPLITMENU-PERF (split_menus_perf_5m, test-profile builds only): the
+ * immediate draws of one frame -- calls into gfx_draw_lines / gfx_draw_quads /
+ * gfx_draw_quads_flt, and the quads in them -- counted on the main thread
+ * and read once per frame by main.c. A CW_TEST_PROFILES=0 build compiles
+ * none of it: the shipping object is unchanged. */
+#ifndef CW_TEST_PROFILES
+#define CW_TEST_PROFILES 1
+#endif
+#if CW_TEST_PROFILES
+static uint32_t s_imm_calls, s_imm_quads;
+void gfx_imm_counters_take(uint32_t* calls, uint32_t* quads) {
+	if(calls) *calls = s_imm_calls;
+	if(quads) *quads = s_imm_quads;
+	s_imm_calls = s_imm_quads = 0;
+}
+#define GFX_IMM_COUNT(vertices_) (s_imm_calls++, s_imm_quads += (uint32_t)((vertices_) / 4))
+#define GFX_IMM_COUNT_CALL() (s_imm_calls++)
+#else
+#define GFX_IMM_COUNT(vertices_) ((void)0)
+#define GFX_IMM_COUNT_CALL() ((void)0)
+#endif
+
 void gfx_draw_lines(size_t vertex_count, const int16_t* vertices,
 					const uint8_t* colors) {
 	assert(vertices && colors);
+	GFX_IMM_COUNT_CALL();
 	glLineWidth(2.0F);
 
 	assert(vertex_count < 256);
@@ -694,6 +770,7 @@ void gfx_draw_lines(size_t vertex_count, const int16_t* vertices,
 void gfx_draw_quads(size_t vertex_count, const int16_t* vertices,
 					const uint8_t* colors, const uint16_t* texcoords) {
 	assert(vertices && colors && texcoords);
+	GFX_IMM_COUNT(vertex_count);
 
 	assert(vertex_count < 256);
 
@@ -724,6 +801,7 @@ void gfx_draw_quads(size_t vertex_count, const int16_t* vertices,
 void gfx_draw_quads_flt(size_t vertex_count, const float* vertices,
 						const uint8_t* colors, const float* texcoords) {
 	assert(vertices && colors && texcoords);
+	GFX_IMM_COUNT(vertex_count);
 
 	glEnableVertexAttribArray(0);
 	glEnableVertexAttribArray(1);

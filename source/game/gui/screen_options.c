@@ -23,6 +23,7 @@
 #include "../../platform/audio_music.h"
 #include "../../platform/gfx.h"
 #include "../../platform/input.h"
+#include "../../platform/texture.h"
 #include "../../platform/time.h"
 #include "../../network/client_interface.h"
 #include "../../network/server_interface.h"
@@ -31,6 +32,9 @@
 #include "../game_state.h"
 #include "screen.h"
 #include "frontend_presentation.h"
+#include "menu_header.h"
+#include "r20_paint.h"
+#include "../../platform/controller_events.h"
 #include "../../platform/input_owner.h"
 #include "../../platform/input_glyph.h"
 
@@ -175,6 +179,26 @@ static float music_value = 1.0F;
 static int difficulty_value = DIFFICULTY_DEFAULT;
 static bool save_failed;
 static char labels[OPTIONS_COUNT][64];
+/* UI card 06. View bobbing (render.view_bobbing) sits on this screen now and
+ * is applied on change like Beta's; Button hints is Player 1's own
+ * preference (input_owner_prefs), a draft here until the screen commits. */
+static bool bobbing_value = true;
+static int hints_value;
+static const char* const options_hint_names[INPUT_HINTS_COUNT]
+	= {"Always", "First minutes", "Off"};
+/* Pointer rule (round 2, P1-1): the target the pointer was on in the frame
+ * before, and whether there was a pointer then. A acts only on a target the
+ * pointer has RESTED on; the frame the pointer appears or is lost acts on
+ * nothing. */
+static int pointer_rest = -1;
+static bool pointer_was;
+/* What the split panes' "Game options" page shows (one copy, both panes). */
+static int shared_music = 100, shared_sound = 100;
+static int shared_difficulty = DIFFICULTY_DEFAULT;
+/* The volumes the FILE holds, and whether a pane has moved one since (the
+ * write follows when the page is left, screen_options_shared_commit). */
+static int file_music = 100, file_sound = 100;
+static bool shared_volume_dirty;
 
 static struct split_off_transaction {
 	enum screen_options_split_off_phase phase;
@@ -207,7 +231,6 @@ bool screen_options_from_pause(void) {
 	return options_return == &screen_pause;
 }
 
-#ifdef CAVEWII_CLIENT_INTERFACE_TEST
 /* GuiSlider pointer mapping: (mouseX-(x+4))/(width-8), clamp 0..1.
  * [740c583 GuiSlider.mousePressed]
  * [740c583 GuiSlider.mouseDragged] */
@@ -225,8 +248,6 @@ static float options_slider_value(float mouse_x, int x, int width) {
 static int options_slider_thumb(int x, int width, float value) {
 	return x + (int)(value * (float)(width - 8));
 }
-
-#endif
 
 /* Keep Beta's Music/Sound label composition and live independent values. */
 static void options_format_label(int id, float value, char* out,
@@ -1079,27 +1100,6 @@ static bool split_off_modal_update(void) {
 	}
 	return true;
 }
-static struct fep_rect opt_footer(bool draw) {
-	/* The centred hint row (controller UI redesign 10-31, A1 helper); the
-	 * Back hit target is the row's own Back cell, so pointer == drawn. */
-	struct input_player_frame prompts;
-	input_prompt_frame(0, &prompts);
-	static const struct gutil_hint_item items[] = {
-		{{IB_GUI_UP}, 1, "Move", 1, false},
-		{{IB_GUI_CLICK}, 1, "Select", 2, false},
-		{{IB_INVENTORY}, 1, "Back", 0, true}};
-	struct gutil_hint_row row;
-	(void)gutil_hint_row_layout(&prompts, 0, 0, gfx_width(), gfx_height(),
-		false, GUTIL_HINT_ALIGN_CENTRE, items, 3, &row);
-	struct fep_rect back = fep_rect(0, 0, 0, 0);
-	for(int k = 0; k < row.count; k++)
-		if(row.cells[k].item == 2)
-			back = fep_rect(row.cells[k].rect.x, row.cells[k].rect.y,
-				row.cells[k].rect.width, row.cells[k].rect.height);
-	if(draw)
-		gutil_hint_row_draw(&row);
-	return back;
-}
 static void opt_text(int x, int y, int size, int room, const char* text, bool dark) {
 	char fit[192];
 	fep_text_fit(fit, sizeof(fit), text, opt_px(size), opt_px(room));
@@ -1113,24 +1113,6 @@ static void opt_button(struct fep_rect r, const char* text, bool enabled, bool f
 	if(!enabled) fep_fill(r, 0, 0, 0, 100);
 	if(focused) fep_outline(r, opt_px(3), 255, 255, 255, 255);
 	int size = opt_px(20);
-	gutil_text_rgb(r.x + (r.w - gutil_font_width(text, size)) / 2,
-		r.y + (r.h - size) / 2, text, size, true,
-			enabled ? 255 : 160, enabled ? 255 : 160, enabled ? 255 : 160);
-}
-
-/* opt_button, but the label steps down from the 20-px button size (never
- * below 14) until it fits inside the button with a 6-px margin each side.
- * Only the half-width Difficulty button needs it: "Controlled by server" is
- * about 267 px at 20 px against a 258-px half. */
-static void opt_button_fit(struct fep_rect r, const char* text, bool enabled,
-						   bool focused) {
-	fep_widget(r, focused && enabled);
-	fep_bevel(r);
-	if(!enabled) fep_fill(r, 0, 0, 0, 100);
-	if(focused) fep_outline(r, opt_px(3), 255, 255, 255, 255);
-	int size = opt_px(20);
-	while(size > opt_px(14) && gutil_font_width(text, size) > r.w - opt_px(12))
-		size--;
 	gutil_text_rgb(r.x + (r.w - gutil_font_width(text, size)) / 2,
 		r.y + (r.h - size) / 2, text, size, true,
 			enabled ? 255 : 160, enabled ? 255 : 160, enabled ? 255 : 160);
@@ -1165,80 +1147,152 @@ static void split_off_modal_render(int width, int height) {
 		opt_button(split_off_button(1), "Retry turn off", true, true);
 	}
 }
-/* Existing targets 0..4 and plus targets 5/6 are a test/input contract. The
- * new Controller settings row is appended as target 7 even though it appears
- * between Display and Split on screen. */
+/* ---- UI card 06: the full-screen Options (DESIGN-LOCK: Astra's two-column
+ * Options + the "Button hints" switch, bC-fable-hud-option.png) --------------
+ * Light card, inset title strip, Beta button rows, ONE highlight, and the
+ * locked hint row at the bottom of the safe area. Up/Down move the highlight;
+ * Left/Right move it too, except on a volume slider, where they step the
+ * volume by 5% as they always did (round 2, P2-5); A changes the highlighted
+ * setting.
+ *
+ * Target ids 0..4 and 7..9 keep their meaning for the tests and the walker
+ * (0 = Music is still the opening focus, 2 still opens the Display page).
+ * Changed by this card:
+ *   - Music and Sound are ONE slider cell each (Beta's GuiSlider); the old
+ *     "+" targets 5 and 6 are retired (no rectangle, never enabled);
+ *   - 10 = Button hints, 11 = Texture packs, 12 = View bobbing (the Display
+ *     page's one setting, also offered here; same key). */
 enum {
-	OT_MUSIC_PLUS = 5,
-	OT_SOUND_PLUS = 6,
+	OT_MUSIC_PLUS = 5, /* retired */
+	OT_SOUND_PLUS = 6, /* retired */
 	OT_CONTROLS = 7,
-	/* W1F: appended; drawn as the right half of the Display row. */
 	OT_DIFFICULTY = 8,
+	OT_SKINS = 9,
+	OT_HINTS = 10,
+	OT_PACKS = 11,
+	OT_BOBBING = 12,
 	OT_COUNT,
 };
-static int options_row(int target) {
-	if(target == OT_MUSIC_PLUS)
-		return OC_MUSIC;
-	if(target == OT_SOUND_PLUS)
-		return OC_SOUND;
-	if(target == OT_CONTROLS)
-		return OC_CONTROLS;
-	if(target == OT_DIFFICULTY)
-		return OC_DIFFICULTY;
-	return target;
-}
-static const int visual_targets[] = {
-	OC_MUSIC, OC_SOUND, OC_VIDEO, OT_CONTROLS, OC_SPLIT, OC_DONE,
+/* DESIGN-BUILD 11-22 (r20-fable-options.png): nine settings + Done = five
+ * even rows, Done the last, right-hand cell. "Texture packs..." is not on
+ * this page any more (it is on the title screen and the Game menu): target
+ * OT_PACKS keeps its number but has no cell, no rectangle and is never
+ * enabled. */
+#define OPT_GRID_ROWS 5
+/* Rows top to bottom, left and right cell; -1 = no cell. */
+static const signed char options_grid[OPT_GRID_ROWS][2] = {
+	{OC_MUSIC, OC_SOUND},
+	{OT_DIFFICULTY, OT_BOBBING},
+	{OT_HINTS, OC_SPLIT},
+	{OT_CONTROLS, OT_SKINS},
+	{OC_VIDEO, OC_DONE},
 };
-static int options_visual_row(int target) {
-	int row = options_row(target);
-	/* Difficulty shares the Display row (right half): Up/Down leave it
-	 * exactly as they leave Display. */
-	if(row == OC_DIFFICULTY)
-		row = OC_VIDEO;
-	for(int i = 0; i < (int)(sizeof(visual_targets) / sizeof(visual_targets[0]));
-		i++) {
-		if(options_row(visual_targets[i]) == row)
-			return i;
-	}
-	return 0;
+/* Row tops in the 640x480 frame: three setting rows 4 px apart, then the two
+ * rows of screens that open (and Done) 16 px lower. */
+static const short options_row_y[OPT_GRID_ROWS] = {112, 156, 200, 256, 300};
+#define OPT_BOX_X 84
+#define OPT_BOX_Y 58
+#define OPT_BOX_W 472
+#define OPT_BOX_H 296
+#define OPT_COL_L 98
+#define OPT_COL_R 324
+#define OPT_CELL_W 218
+#define OPT_CELL_H 40
+static bool options_grid_find(int target, int* row, int* col) {
+	for(int r = 0; r < OPT_GRID_ROWS; r++)
+		for(int c = 0; c < 2; c++)
+			if(options_grid[r][c] == target) {
+				*row = r;
+				*col = c;
+				return true;
+			}
+	return false;
+}
+/* The locked look is laid out in PHYSICAL pixels, the 640x480 design centred
+ * in the frame (as cards 01 and 02 do): the Beta button rows are whole GUI
+ * units, so nothing here is scaled by the frame height. The split-OFF dialog
+ * below keeps its older scaled opt_rect. */
+static struct fep_rect card_rect(int x, int y, int w, int h) {
+	return fep_rect((gfx_width() - 640) / 2 + x, (gfx_height() - 480) / 2 + y,
+					w, h);
+}
+static struct fep_rect options_card_rect(void) {
+	return card_rect(OPT_BOX_X, OPT_BOX_Y, OPT_BOX_W, OPT_BOX_H);
 }
 static struct fep_rect options_target_rect(int target) {
-	switch(target) {
-	case OC_MUSIC: return opt_rect(332, 98, 60, 44);
-	case OC_SOUND: return opt_rect(332, 160, 60, 44);
-	case OT_MUSIC_PLUS: return opt_rect(524, 98, 60, 44);
-	case OT_SOUND_PLUS: return opt_rect(524, 160, 60, 44);
-	/* W1F: Display gives up the right half of its row to Difficulty --
-	 * Beta's own GuiSmallButton pair form (GuiOptions.java:24, two 150 px
-	 * buttons per row); every other approved rect is unchanged. */
-	case OC_VIDEO: return opt_rect(56, 222, 258, 44);
-	case OT_DIFFICULTY: return opt_rect(326, 222, 258, 44);
-	case OT_CONTROLS: return opt_rect(56, 276, 528, 44);
-	case OC_SPLIT: return opt_rect(476, 338, 108, 44);
-	case OC_DONE: return opt_footer(false);
-	default: return fep_rect(0, 0, 0, 0);
-	}
+	int row, col;
+	if(target < 0 || target >= OT_COUNT
+	   || !options_grid_find(target, &row, &col))
+		return fep_rect(0, 0, 0, 0);
+	return card_rect(col ? OPT_COL_R : OPT_COL_L, options_row_y[row],
+					 OPT_CELL_W, OPT_CELL_H);
 }
 static bool options_target_enabled(int target) {
-	if(target < 0 || target >= OT_COUNT) return false;
-	int row = options_row(target);
-	if(row == OC_MUSIC || row == OC_SOUND) {
-		float value = row == OC_MUSIC ? music_value : sound_value;
-		bool plus = target == OT_MUSIC_PLUS || target == OT_SOUND_PLUS;
-		return plus ? value < 1.0F : value > 0.0F;
-	}
+	int row, col;
+	if(target < 0 || target >= OT_COUNT
+	   || !options_grid_find(target, &row, &col))
+		return false;
 	/* W1F: a remote server owns its difficulty; the local option is shown
 	 * but cannot be changed from inside a remote session. */
-	if(row == OC_DIFFICULTY && gstate.remote_session)
+	if(target == OT_DIFFICULTY && gstate.remote_session)
 		return false;
-	return controls[row].enabled;
+	/* UI card 07: the picker reads skins/ files; an online client reads no
+	 * new file, so Skins is shown but closed in a remote session. */
+	if(target == OT_SKINS && !screen_skins_available())
+		return false;
+	return true;
 }
-static void options_adjust(int row, int direction) {
-	float* value = row == OC_MUSIC ? &music_value : &sound_value;
-	*value = (roundf(*value * 100.0F) + direction * 5) / 100.0F;
-	if(*value < 0.0F) *value = 0.0F;
-	if(*value > 1.0F) *value = 1.0F;
+/* The locked hint row; its Done cell is a second pointer target for Done. */
+static struct fep_rect opt_hints(bool draw) {
+	struct input_player_frame prompts;
+	input_prompt_frame(0, &prompts);
+	static const struct gutil_hint_item items[] = {
+		{{IB_GUI_UP}, 1, "Move", 1, false},
+		{{IB_GUI_CLICK}, 1, "Change", 2, false},
+		{{IB_INVENTORY}, 1, "Done", 0, true}};
+	struct menu_rect safe = menu_safe_local(MENU_PANE_FULL, gfx_width(),
+											gfx_height());
+	struct gutil_hint_row row;
+	struct fep_rect done = fep_rect(0, 0, 0, 0);
+	if(!gutil_hint_row_layout_locked(&prompts,
+			(struct gutil_button_bounds) {safe.x, safe.y, safe.w, safe.h},
+			false, GUTIL_HINT_ALIGN_CENTRE, items, 3, 1u, &row))
+		return done;
+	for(int k = 0; k < row.count; k++)
+		if(row.cells[k].item == 2)
+			done = fep_rect(row.cells[k].rect.x, row.cells[k].rect.y,
+				row.cells[k].rect.width, row.cells[k].rect.height);
+	if(draw)
+		gutil_hint_row_draw(&row);
+	return done;
+}
+
+/* The volume keeps the stepping every release had (round 2, P2-5): 5% steps,
+ * clamped at 0 and 100, never wrapped. Left/Right on the slider step it down
+ * and up. A with no pointer is the old "+" button: up 5%, and nothing at
+ * 100%. With the pointer resting on the slider, A puts the handle under the
+ * pointer (options_slider_value, Beta's GuiSlider mapping), on 5% steps. */
+static int options_volume_step(int percent, int direction) {
+	percent += direction * 5;
+	return percent < 0 ? 0 : percent > 100 ? 100 : percent;
+}
+static void options_adjust(int target, int direction) {
+	float* value = target == OC_MUSIC ? &music_value : &sound_value;
+	*value = (float)options_volume_step((int)roundf(*value * 100.0F),
+										direction) / 100.0F;
+	save_failed = false;
+	options_refresh_labels();
+}
+static void options_slider_set(int target, bool from_pointer) {
+	if(!from_pointer) {
+		options_adjust(target, 1);
+		return;
+	}
+	float* value = target == OC_MUSIC ? &music_value : &sound_value;
+	struct fep_rect r = options_target_rect(target);
+	const int unit = GFX_GUI_SCALE;
+	*value = roundf(options_slider_value((pointer_x - (float)r.x)
+		/ (float)unit, 0, r.w / unit) * 20.0F) / 20.0F;
 	save_failed = false;
 	options_refresh_labels();
 }
@@ -1249,7 +1303,7 @@ static bool options_commit(void) {
 		old_sound = 0;
 	if(old_sound > 100)
 		old_sound = 100;
-	int new_sound = (int)(sound_value * 100.0F);
+	int new_sound = (int)roundf(sound_value * 100.0F);
 
 	/* music.volume mirrors audio.volume's own default/range -- Beta's
 	 * options.musicVolume is a slider INDEPENDENT of soundVolume
@@ -1260,13 +1314,21 @@ static bool options_commit(void) {
 		old_music = 0;
 	if(old_music > 100)
 		old_music = 100;
-	int new_music = (int)(music_value * 100.0F);
+	int new_music = (int)roundf(music_value * 100.0F);
 	int old_split = config_read_int(&gstate.config_user,
 									"experimental.local_splitscreen", 0) ? 1 : 0;
 	int old_difficulty = config_read_difficulty(&gstate.config_user);
+	/* UI card 06: View bobbing moved here from the Display page (same key,
+	 * same save-on-leave), and Button hints is Player 1's own preference. */
+	int old_bobbing = config_read_int(&gstate.config_user,
+									  "render.view_bobbing", 1) ? 1 : 0;
+	struct input_owner_prefs old_prefs = input_owner_prefs(0);
+	struct input_owner_prefs new_prefs = old_prefs;
+	new_prefs.button_hints = hints_value;
+	bool hints_changed = new_prefs.button_hints != old_prefs.button_hints;
 
 	/* The texture-pack transaction precedent: set -> apply -> save; on any
-	 * failure restore BOTH old keys, re-apply them, and re-save. */
+	 * failure restore the old keys, re-apply them, and re-save. */
 	bool applied = config_set_int(&gstate.config_user, "audio.volume", new_sound)
 		&& audio_set_master_volume(new_sound)
 		&& config_set_int(&gstate.config_user, "music.volume", new_music)
@@ -1277,10 +1339,17 @@ static bool options_commit(void) {
 		&& config_set_int(&gstate.config_user, "experimental.local_splitscreen",
 						  split_config_value())
 		&& config_set_difficulty(&gstate.config_user, difficulty_value)
+		&& config_set_int(&gstate.config_user, "render.view_bobbing",
+						  bobbing_value ? 1 : 0)
+		/* Written only when it changed, and only Player 1's keys. */
+		&& (!hints_changed || input_owner_prefs_store(0, &new_prefs))
 		&& config_save(&gstate.config_user, "config.json");
 	if(applied) {
 		/* The deferred acknowledged value (A8-M6) is now on disk. */
 		split_key_dirty = false;
+		screen_options_shared_saved();
+		gstate.config.view_bobbing = bobbing_value;
+		(void)input_owner_prefs_set(0, &new_prefs);
 		return true;
 	}
 	(void)config_set_int(&gstate.config_user, "experimental.local_splitscreen",
@@ -1290,6 +1359,13 @@ static bool options_commit(void) {
 	/* W1F: the file keeps the old difficulty, so the world returns to it. */
 	(void)config_set_difficulty(&gstate.config_user, old_difficulty);
 	difficulty_apply(old_difficulty);
+	(void)config_set_int(&gstate.config_user, "render.view_bobbing",
+						 old_bobbing);
+	bobbing_value = old_bobbing != 0;
+	gstate.config.view_bobbing = bobbing_value;
+	if(hints_changed)
+		(void)input_owner_prefs_store(0, &old_prefs);
+	hints_value = old_prefs.button_hints;
 
 	if(config_set_int(&gstate.config_user, "audio.volume", old_sound))
 		(void)audio_set_master_volume(old_sound);
@@ -1316,19 +1392,186 @@ static bool options_commit(void) {
  * also commits the Options screen's audio/music slider statics, which are not
  * the live values when the screen is not open.
  *
- * Costs nothing when nothing is owed: with the key clean this is a bool test
- * and no file is touched, so the ordinary unload path is unchanged. Returns
- * false only when the write itself failed, leaving the key dirty so a later
- * menu commit still carries it. */
+ * Costs nothing when nothing is owed: with the flag clean this is one bool
+ * test and no file is touched, so the ordinary unload path is unchanged.
+ * Returns false only when the write itself failed, leaving the flag set so a
+ * later menu commit still carries it. */
 bool screen_options_split_flush(void) {
+	/* A net only (UI card 06 r2): a pane's volume change is saved when its
+	 * page is left, closed or reset; one that somehow is still pending here
+	 * is written now (or put back). One bool test when nothing is. */
+	bool volumes = screen_options_shared_commit();
 	if(!split_key_dirty)
-		return true;
+		return volumes;
 	if(!config_set_int(&gstate.config_user, "experimental.local_splitscreen",
 					   split_config_value())
 	   || !config_save(&gstate.config_user, "config.json"))
 		return false;
 	split_key_dirty = false;
+	screen_options_shared_saved();
 	return true;
+}
+
+/* ---- UI card 06: the shared settings a split pane shows ("Game options") ---
+ * Saved the way Beta saves its options (round 2, P1-3; never left for the
+ * world's teardown):
+ *   - a switch (Difficulty, View bobbing) is written when it changes
+ *     [740c583 GameSettings.setOptionValue -> saveOptions, GameSettings.java:138]
+ *     and is put in force only after the file has it;
+ *   - a volume slider is live at once [GameSettings.setOptionFloatValue] and
+ *     written when the page is left [GuiOptions.actionPerformed, id 200 ->
+ *     saveOptions, GuiOptions.java:55]: screen_options_shared_commit.
+ * A write that fails changes nothing: the in-memory config is put back whole
+ * and the live value stays (or returns to) the file's, so live == file. */
+static int options_read_percent(const char* key) {
+	int value = config_read_int(&gstate.config_user, key, 100);
+	return value < 0 ? 0 : value > 100 ? 100 : value;
+}
+
+/* Read from the config tree here, when a pane opens its options, never per
+ * frame. One copy: both panes show the same game. While a pane's volume
+ * change is still unsaved the file's values are the ones remembered. */
+void screen_options_shared_refresh(void) {
+	shared_sound = options_read_percent("audio.volume");
+	shared_music = options_read_percent("music.volume");
+	shared_difficulty = config_read_difficulty(&gstate.config_user);
+	if(!shared_volume_dirty) {
+		file_sound = shared_sound;
+		file_music = shared_music;
+	}
+}
+
+void screen_options_shared_saved(void) {
+	file_sound = options_read_percent("audio.volume");
+	file_music = options_read_percent("music.volume");
+	shared_volume_dirty = false;
+}
+
+bool screen_options_shared_enabled(enum options_shared which) {
+	/* UI-HANDSON 3 (ruling 2026-11-23): "Texture packs..." opens Player 1's
+	 * pane list (it was closed while two panes are drawn). Difficulty keeps
+	 * the full screen's gate (W1F). */
+	return which != OPTIONS_SHARED_DIFFICULTY || !gstate.remote_session;
+}
+
+int screen_options_shared_percent(enum options_shared which) {
+	return which == OPTIONS_SHARED_MUSIC ? shared_music
+		: which == OPTIONS_SHARED_SOUND ? shared_sound : 0;
+}
+
+void screen_options_shared_label(enum options_shared which, char* out,
+								 size_t out_size) {
+	switch(which) {
+		case OPTIONS_SHARED_MUSIC:
+			options_format_label(OPTIONS_MUSIC, (float)shared_music / 100.0F,
+								 out, out_size);
+			break;
+		case OPTIONS_SHARED_SOUND:
+			options_format_label(OPTIONS_SOUND, (float)shared_sound / 100.0F,
+								 out, out_size);
+			break;
+		case OPTIONS_SHARED_DIFFICULTY:
+			if(gstate.remote_session)
+				snprintf(out, out_size, "Controlled by server");
+			else
+				snprintf(out, out_size, "Difficulty: %s",
+						 difficulty_name(shared_difficulty));
+			break;
+		case OPTIONS_SHARED_BOBBING:
+			snprintf(out, out_size, "View bobbing: %s",
+					 gstate.config.view_bobbing ? "ON" : "OFF");
+			break;
+		case OPTIONS_SHARED_PACKS:
+			snprintf(out, out_size, "Texture packs...");
+			break;
+		default:
+			/* The ACKNOWLEDGED switch: a pane never shows an ungranted state. */
+			snprintf(out, out_size, "Split-screen: %s",
+					 split_row_state == SPLIT_ROW_PENDING ? "..."
+					 : split_applied ? "ON" : "OFF");
+			break;
+	}
+}
+
+static bool shared_volume_apply(bool music, int percent) {
+	return config_set_int(&gstate.config_user,
+						  music ? "music.volume" : "audio.volume", percent)
+		&& (music ? audio_music_set_volume(percent)
+				  : audio_set_master_volume(percent));
+}
+
+/* Only Player 1 (owner 0) may move a volume. Kept on the 5% steps, clamped
+ * at 0 and 100 (never wrapped). */
+bool screen_options_shared_volume(unsigned owner, enum options_shared which,
+								  int percent) {
+	if(owner != 0
+	   || (which != OPTIONS_SHARED_MUSIC && which != OPTIONS_SHARED_SOUND))
+		return false;
+	bool music = which == OPTIONS_SHARED_MUSIC;
+	int* value = music ? &shared_music : &shared_sound;
+	percent = percent < 0 ? 0 : percent > 100 ? 100 : (percent + 2) / 5 * 5;
+	if(percent == *value)
+		return false;
+	if(!shared_volume_apply(music, percent)) {
+		(void)shared_volume_apply(music, *value);
+		return false;
+	}
+	*value = percent;
+	shared_volume_dirty = true;
+	return true;
+}
+
+bool screen_options_shared_commit(void) {
+	if(!shared_volume_dirty)
+		return true;
+	if(config_save(&gstate.config_user, "config.json")) {
+		screen_options_shared_saved();
+		return true;
+	}
+	/* Back to what the file holds, live and in memory. */
+	(void)shared_volume_apply(true, file_music);
+	(void)shared_volume_apply(false, file_sound);
+	shared_music = file_music;
+	shared_sound = file_sound;
+	shared_volume_dirty = false;
+	return false;
+}
+
+/* Only Player 1 (owner 0) may change a shared setting; anybody else is
+ * refused and nothing moves. The split switch is not changed here: it keeps
+ * its own confirmed flow (local_pause). */
+enum options_shared_result
+screen_options_shared_change(unsigned owner, enum options_shared which) {
+	if(owner != 0 || !screen_options_shared_enabled(which)
+	   || (which != OPTIONS_SHARED_DIFFICULTY
+		   && which != OPTIONS_SHARED_BOBBING))
+		return OPTIONS_SHARED_REFUSED;
+	JSON_Value* before = json_value_deep_copy(gstate.config_user.root);
+	if(!before)
+		return OPTIONS_SHARED_SAVE_FAILED;
+	int difficulty = difficulty_cycle(shared_difficulty, 1);
+	bool bobbing = !gstate.config.view_bobbing;
+	bool saved = (which == OPTIONS_SHARED_DIFFICULTY
+			? config_set_difficulty(&gstate.config_user, difficulty)
+			: config_set_int(&gstate.config_user, "render.view_bobbing",
+							 bobbing ? 1 : 0))
+		&& config_save(&gstate.config_user, "config.json");
+	if(!saved) {
+		/* The whole tree, as controller_commit does: nothing half-set stays
+		 * behind, and an unsaved volume change is still in it. */
+		json_value_free(gstate.config_user.root);
+		gstate.config_user.root = before;
+		return OPTIONS_SHARED_SAVE_FAILED;
+	}
+	json_value_free(before);
+	/* The file has it (and any pending volume): now put it in force. */
+	screen_options_shared_saved();
+	if(which == OPTIONS_SHARED_DIFFICULTY) {
+		difficulty_apply(difficulty);
+		shared_difficulty = difficulty_value;
+	} else
+		gstate.config.view_bobbing = bobbing;
+	return OPTIONS_SHARED_CHANGED;
 }
 
 static void options_leave(void) {
@@ -1352,28 +1595,25 @@ static void screen_options_reset(struct screen* s, int width, int height) {
 	if(gstate.players[0].local_player)
 		gstate.players[0].local_player->data.local_player.capture_input = false;
 	input_pointer_enable(true);
+	/* Music stays the opening focus: menus_dwell presses RIGHT once on it
+	 * (menu_autopilot_script.c STEP_OPTIONS_SLIDER), which is the Music
+	 * row's + as before: up 5%, nothing at 100%. */
 	selected = OC_MUSIC;
 	focus = (struct gutil_menu_focus) {0};
 	repeat = (struct gutil_menu_repeat) {0};
 	pointer_available = false;
 	pointer_target = -1;
+	pointer_rest = -1;
+	pointer_was = false;
 	origin = GUTIL_MENU_ORIGIN_DEFAULT;
 	save_failed = false;
-	int volume = config_read_int(&gstate.config_user, "audio.volume", 100);
-	if(volume < 0)
-		volume = 0;
-	if(volume > 100)
-		volume = 100;
-	sound_value = (float)volume / 100.0F;
-	int music_volume = config_read_int(&gstate.config_user, "music.volume", 100);
-	if(music_volume < 0)
-		music_volume = 0;
-	if(music_volume > 100)
-		music_volume = 100;
-	music_value = (float)music_volume / 100.0F;
+	sound_value = (float)options_read_percent("audio.volume") / 100.0F;
+	music_value = (float)options_read_percent("music.volume") / 100.0F;
 	/* W1F: the config IS the option (GameSettings); main.c applied it to the
 	 * server at boot and every change since went through difficulty_apply. */
 	difficulty_value = config_read_difficulty(&gstate.config_user);
+	bobbing_value = gstate.config.view_bobbing;
+	hints_value = input_owner_prefs(0).button_hints;
 	/* Each screen shows the truth about its OWN scope (R-A8 A8-M4):
 	 *  - a request in flight shows the value it is asking for;
 	 *  - IN-WORLD there is a live switch to disagree with, so the row shows the
@@ -1407,7 +1647,28 @@ static void screen_options_reset(struct screen* s, int width, int height) {
 		split_value = config_read_int(&gstate.config_user,
 									  "experimental.local_splitscreen", 0) ? 1 : 0;
 	options_refresh_labels();
-	if(!options_target_enabled(selected)) selected = OT_MUSIC_PLUS;
+}
+
+/* One step of the highlight. Up/Down keep the column where the row has one,
+ * and pass a cell that cannot be focused (the remote Difficulty); Left/Right
+ * go to the row's other cell. Nothing here changes a value. */
+static int options_step(int from, int dx, int dy) {
+	int row, col;
+	if(!options_grid_find(from, &row, &col))
+		return OC_MUSIC;
+	if(dx) {
+		int other = options_grid[row][col ? 0 : 1];
+		return (dx > 0) != (col != 0) && other >= 0 && other != from
+			&& options_target_enabled(other) ? other : from;
+	}
+	for(int r = row + dy; r >= 0 && r < OPT_GRID_ROWS; r += dy) {
+		int same = options_grid[r][col], other = options_grid[r][col ? 0 : 1];
+		if(same >= 0 && options_target_enabled(same))
+			return same;
+		if(other >= 0 && options_target_enabled(other))
+			return other;
+	}
+	return from;
 }
 
 static void screen_options_update(struct screen* s, float dt) {
@@ -1434,75 +1695,102 @@ static void screen_options_update(struct screen* s, float dt) {
 	bool navigating = up || down || left || right;
 	bool owner = gutil_menu_pointer_focus(&focus, pointer_available, pointer_x, pointer_y, navigating);
 	pointer_target = -1;
-	if(pointer_available) for(int i = 0; i < OT_COUNT; i++) {
-		if(fep_rect_hit(options_target_rect(i), pointer_x, pointer_y)) {
-			pointer_target = i;
-			if(owner) { selected = i; origin = GUTIL_MENU_ORIGIN_POINTER; }
-			break;
+	if(pointer_available) {
+		for(int i = 0; i < OT_COUNT; i++) {
+			if(fep_rect_hit(options_target_rect(i), pointer_x, pointer_y)) {
+				pointer_target = i;
+				break;
+			}
+		}
+		/* The hint row's Done cell is Done's second hit area. */
+		if(pointer_target < 0
+		   && fep_rect_hit(opt_hints(false), pointer_x, pointer_y))
+			pointer_target = OC_DONE;
+		if(pointer_target >= 0 && owner
+		   && options_target_enabled(pointer_target)) {
+			selected = pointer_target;
+			origin = GUTIL_MENU_ORIGIN_POINTER;
 		}
 	}
 	int step = gutil_menu_repeat_step(&repeat, (up || down) ? down - up : 2 * (right - left), dt);
 	if(navigating) origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
-	if(step) {
-		int row = options_row(selected);
-		if(step == 1 || step == -1) {
-			int visual = options_visual_row(selected) + step;
-			if(visual < 0) visual = 0;
-			if(visual >= (int)(sizeof(visual_targets) / sizeof(visual_targets[0])))
-				visual = (int)(sizeof(visual_targets) / sizeof(visual_targets[0])) - 1;
-			selected = visual_targets[visual];
-			row = options_row(selected);
-			if((row == OC_MUSIC || row == OC_SOUND) && !options_target_enabled(selected))
-				selected = row == OC_MUSIC ? OT_MUSIC_PLUS : OT_SOUND_PLUS;
-		} else if(row == OC_MUSIC || row == OC_SOUND) {
-			selected = step > 0 ? (row == OC_MUSIC ? OT_MUSIC_PLUS : OT_SOUND_PLUS) : row;
-			options_adjust(row, step / 2);
-			audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
-		} else if(row == OC_SPLIT
-		   && (input_pressed(IB_GUI_LEFT) || input_pressed(IB_GUI_RIGHT))
-		   && split_ui_set(step > 0)) {
-			save_failed = false;
-			audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
-		}
-		else if(row == OC_VIDEO || row == OC_DIFFICULTY)
-			/* W1F: Left/Right walk the two halves of the row; only a
-			 * fresh activation changes the value (Beta's click cycle). A
-			 * disabled (remote) Difficulty half is not a focus stop. */
-			selected = step > 0 && options_target_enabled(OT_DIFFICULTY)
-				? OT_DIFFICULTY : OC_VIDEO;
-	}
+	if(step == 1 || step == -1)
+		selected = options_step(selected, 0, step);
+	else if(step && (selected == OC_MUSIC || selected == OC_SOUND)) {
+		/* The old Left/Right volume stepping: 5%, clamped (P2-5). */
+		options_adjust(selected, step > 0 ? 1 : -1);
+		audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+	} else if(step)
+		selected = options_step(selected, step > 0 ? 1 : -1, 0);
 	bool click = input_pressed(IB_GUI_CLICK);
-	struct gutil_menu_decision d = gutil_menu_activate_decide((struct gutil_menu_activate_state) {
-		.pressed = click, .navigated = navigating, .pointer_valid = pointer_available,
-		.selection_origin = origin, .hovered = pointer_target,
-		.hovered_enabled = options_target_enabled(pointer_target), .selected = selected,
-		.selected_enabled = options_target_enabled(selected),
-	});
-	selected = d.selected;
-	origin = d.selection_origin;
+	/* The pointer rule at this call site (round 2, P1-1; the frozen
+	 * gutil_menu_activate_decide let a D-pad choice win over the pointer):
+	 *  - pointer ON screen: a fresh A changes only the target the pointer has
+	 *    rested on since the frame before; over blank space, on a disabled
+	 *    target, with a direction held, or in the frame the pointer appeared,
+	 *    it changes nothing;
+	 *  - pointer OFF screen: the D-pad's highlight and A; the frame the
+	 *    pointer was lost changes nothing. */
+	int rested = pointer_was && pointer_available ? pointer_rest : -1;
+	bool pointer_edge = pointer_was != pointer_available;
+	pointer_rest = pointer_available ? pointer_target : -1;
+	pointer_was = pointer_available;
+	struct gutil_menu_decision d = {.action = GUTIL_MENU_NOTHING, .target = -1};
+	if(click && !pointer_edge && !navigating) {
+		int target = pointer_available ? pointer_target : selected;
+		if(target >= 0 && options_target_enabled(target)
+		   && (!pointer_available || rested == target)) {
+			d.action = GUTIL_MENU_ACTIVATE;
+			d.target = target;
+			selected = target;
+			origin = pointer_available ? GUTIL_MENU_ORIGIN_POINTER
+									   : GUTIL_MENU_ORIGIN_DIRECTIONAL;
+		}
+	}
 	if(d.action == GUTIL_MENU_ACTIVATE) {
 		audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
-		int row = options_row(d.target);
-		if(row == OC_MUSIC || row == OC_SOUND)
-			options_adjust(row,
-				d.target == OT_MUSIC_PLUS || d.target == OT_SOUND_PLUS ? 1 : -1);
-		else if(row == OC_SPLIT) {
+		if(d.target == OT_SKINS) {
+			if(options_commit()) {
+				screen_skins_set_return(&screen_options);
+				screen_set(&screen_skins);
+			} else save_failed = true;
+		} else if(d.target == OC_MUSIC || d.target == OC_SOUND)
+			options_slider_set(d.target,
+				pointer_available && pointer_target == d.target);
+		else if(d.target == OC_SPLIT) {
 			int shown = split_row_state == SPLIT_ROW_PENDING ? split_pending_want : split_value;
 			save_failed = false;
 			split_ui_set(!shown);
-		} else if(row == OC_DIFFICULTY) {
+		} else if(d.target == OT_DIFFICULTY) {
 			/* GuiOptions.actionPerformed -> setOptionValue(DIFFICULTY, 1):
 			 * difficulty = difficulty + 1 & 3 (GameSettings.java:125). */
 			save_failed = false;
 			difficulty_apply(difficulty_cycle(difficulty_value, 1));
 			options_refresh_labels();
-		} else if(row == OC_VIDEO) {
+		} else if(d.target == OT_BOBBING) {
+			/* viewBobbing = !viewBobbing, applied immediately
+			 * [740c583 GameSettings.setOptionValue:131]. */
+			bobbing_value = !bobbing_value;
+			gstate.config.view_bobbing = bobbing_value;
+			save_failed = false;
+		} else if(d.target == OT_HINTS) {
+			hints_value = (hints_value + 1) % INPUT_HINTS_COUNT;
+			save_failed = false;
+		} else if(d.target == OC_VIDEO) {
+			/* The Display page keeps its contracted route (round 2, a). */
 			if(options_commit()) screen_set(&screen_video_settings);
 			else save_failed = true;
-		} else if(row == OC_CONTROLS) {
+		} else if(d.target == OT_CONTROLS) {
 			if(options_commit()) screen_set(&screen_controller_settings);
 			else save_failed = true;
-		} else if(row == OC_DONE) options_leave();
+		} else if(d.target == OT_PACKS) {
+			if(options_commit()) {
+				/* The route the Game menu's own Texture packs row uses. */
+				screen_texturepacks_set_return(&screen_options);
+				screen_texturepacks_set_ingame(screen_options_from_pause());
+				screen_set(&screen_texturepacks);
+			} else save_failed = true;
+		} else if(d.target == OC_DONE) options_leave();
 	}
 	/* Every activation edge is consumed, including a remapped Close collision. */
 	if(click) return;
@@ -1512,54 +1800,102 @@ static void screen_options_update(struct screen* s, float dt) {
 	}
 }
 
+static struct gutil_button_bounds opt_bounds(struct fep_rect r) {
+	return (struct gutil_button_bounds) {r.x, r.y, r.w, r.h};
+}
+static void opt_row(int target, const char* text) {
+	struct gutil_button_bounds b = opt_bounds(options_target_rect(target));
+	char fit[64];
+	fep_text_fit(fit, sizeof(fit), text, 8 * GFX_GUI_SCALE,
+				 b.width - 6 * GFX_GUI_SCALE);
+	/* r20: 218-px cells (109 GUI units, odd): the pack's button row with
+	 * unstretched ends (r20_keycap), the ONE highlight = the hover row. */
+	r20_keycap(&b, fit, 8 * GFX_GUI_SCALE, options_target_enabled(target),
+			   selected == target, 0);
+}
+/* Beta's GuiSlider: the dark (disabled-look) button row with an 8-unit handle
+ * cut from the button texture at value * (width - 8)
+ * [740c583 GuiSlider.mouseDragged]. The focused slider's handle is the blue
+ * highlight row and its label the highlight ink. */
+static void opt_slider(int target, const char* text, float value) {
+	struct fep_rect r = options_target_rect(target);
+	struct gutil_button_bounds b = opt_bounds(r);
+	bool on = selected == target;
+	const int unit = GFX_GUI_SCALE;
+	r20_keycap(&b, "", 8 * GFX_GUI_SCALE, false, false, 0);
+	int x = r.x + options_slider_thumb(0, r.w / unit, value) * unit;
+	int ty = on ? 86 : 66;
+	gfx_bind_texture(&texture_gui_widgets);
+	gutil_texquad(x, r.y, 0, ty, 4, 20, 4 * unit, r.h);
+	gutil_texquad(x + 4 * unit, r.y, 196, ty, 4, 20, 4 * unit, r.h);
+	int size = 8 * GFX_GUI_SCALE;
+	gutil_text_rgb(r.x + (r.w - gutil_font_width(text, size)) / 2,
+		r.y + (r.h - size) / 2, text, size, true, 0xFF, 0xFF, on ? 0xA0 : 0xFF);
+}
+
 static void screen_options_render2D(struct screen* s, int width, int height) {
 	(void)s;
-	if(screen_options_from_pause()) fep_fill(fep_rect(0, 0, width, height), 0, 0, 0, 180);
-	else if(!fep_backdrop(width, height, 90)) gutil_bg();
-	opt_text(32, 22, 28, 576, "Options", false);
-	struct fep_rect panel = opt_rect(32, 78, 576, 330);
-	fep_paper(panel); fep_bevel(panel);
-	for(int row = OC_MUSIC; row <= OC_SOUND; row++) {
-		int y = row == OC_MUSIC ? 98 : 160;
-		int plus = row == OC_MUSIC ? OT_MUSIC_PLUS : OT_SOUND_PLUS;
-		float value = row == OC_MUSIC ? music_value : sound_value;
-		char text[16]; snprintf(text, sizeof(text), "%d%%", (int)roundf(value * 100.0F));
-		opt_text(60, y + 13, 20, 204, controls[row].name, true);
-		struct fep_rect value_rect = opt_rect(404, y + 13, 108, 20);
-		gutil_text_rgb(value_rect.x + (value_rect.w - gutil_font_width(text, opt_px(19))) / 2,
-			value_rect.y, text, opt_px(19), false, 32, 32, 32);
-		opt_button(options_target_rect(row), "-", options_target_enabled(row), selected == row);
-		opt_button(options_target_rect(plus), "+", options_target_enabled(plus), selected == plus);
-	}
-	opt_button(options_target_rect(OC_VIDEO), "Display", true, selected == OC_VIDEO);
-	{
-		char difficulty_label[64];
-		options_format_label(OPTIONS_DIFFICULTY, 0.0F, difficulty_label,
-							 sizeof(difficulty_label));
-		opt_button_fit(options_target_rect(OT_DIFFICULTY), difficulty_label,
-					   options_target_enabled(OT_DIFFICULTY),
-					   selected == OT_DIFFICULTY);
-	}
-	opt_button(options_target_rect(OT_CONTROLS), "Controller settings", true,
-			   selected == OT_CONTROLS);
-	opt_text(60, 351, 18, 350, "Local split-screen", true);
-	const char* split_label = split_row_state == SPLIT_ROW_PENDING ? "..." : split_value ? "On" : "Off";
-	opt_button(options_target_rect(OC_SPLIT), split_label, true, selected == OC_SPLIT);
-	if(split_value && selected != OC_SPLIT)
-		fep_outline(options_target_rect(OC_SPLIT), opt_px(2), 48, 48, 48, 255);
-	/* Preserve readable helper text below the label. The first line ends
-	 * before the toggle; the second lies below it inside the paper panel. */
+	/* r20: in a world the world is dimmed (150) and the owner's hearts and
+	 * hotbar stay visible under the box, which ends at row 353. */
+	if(screen_options_from_pause()) fep_fill(fep_rect(0, 0, width, height), 0, 0, 0, 150);
+	else if(!fep_backdrop(width, height, FEP_BACKDROP_WASH_MENU)) gutil_bg();
+	struct gutil_button_bounds card = opt_bounds(options_card_rect());
+	struct gutil_button_bounds title = opt_bounds(card_rect(OPT_BOX_X + 12,
+		OPT_BOX_Y + 12, OPT_BOX_W - 24, 30));
+	gutil_light_card(&card);
+	r20_strip(&title, "Options", NULL, 0, 0, 0);
+	opt_slider(OC_MUSIC, labels[OC_MUSIC], music_value);
+	opt_slider(OC_SOUND, labels[OC_SOUND], sound_value);
+	char text[64];
+	options_format_label(OPTIONS_DIFFICULTY, 0.0F, text, sizeof(text));
+	opt_row(OT_DIFFICULTY, text);
+	snprintf(text, sizeof(text), "View bobbing: %s", bobbing_value ? "ON" : "OFF");
+	opt_row(OT_BOBBING, text);
+	snprintf(text, sizeof(text), "Button hints: %s",
+			 options_hint_names[hints_value]);
+	opt_row(OT_HINTS, text);
+	snprintf(text, sizeof(text), "Split-screen: %s",
+			 split_row_state == SPLIT_ROW_PENDING ? "..." : split_value ? "ON" : "OFF");
+	opt_row(OC_SPLIT, text);
+	opt_row(OT_CONTROLS, "Controls...");
+	opt_row(OT_SKINS, "Skins...");
+	opt_row(OC_VIDEO, "Display...");
+	opt_row(OC_DONE, "Done");
+	/* Two helper lines: a failed save first, then the split row's own status
+	 * (S-A13 wording, unchanged), then the focused row. The r20 box has no
+	 * room for them (its five rows fill it and the hearts start 10 px under
+	 * it), so they are a white caption on the dimmed ground ABOVE the box,
+	 * rows 26..39 and 42..55 of the frame: inside the safe area, clear of the
+	 * box (58) and of the HUD. The picture's lit row (Difficulty) has no
+	 * helper; nothing is lost and nothing is truncated. */
+	const char *line1 = NULL, *line2 = NULL;
 	if(save_failed)
-		opt_text(60, 390, 14, 520,
-			"Could not save. Press Back again to leave without saving", true);
-	else if(selected == OC_SPLIT || split_row_state != SPLIT_ROW_SETTLED || split_status[0]) {
-		const char *line1, *line2;
+		line2 = "Could not save. Press Back again to leave without saving";
+	else if(selected == OC_SPLIT || split_row_state != SPLIT_ROW_SETTLED || split_status[0])
 		split_helper_lines(&line1, &line2);
-		opt_text(60, 371, 14, 400, line1, true);
-		opt_text(60, 390, 14, 520, line2, true);
+	else if(selected == OT_HINTS) {
+		line1 = "Button hints: the button help under the hotbar.";
+		line2 = "Always, First minutes, or Off.";
 	}
-	struct fep_rect back = opt_footer(true);
-	if(selected == OC_DONE) fep_outline(back, opt_px(3), 255, 255, 255, 255);
+	for(int k = 0; k < 2; k++) {
+		const char* line = k ? line2 : line1;
+		if(!line)
+			continue;
+		char fit[96];
+		struct fep_rect at = card_rect(OPT_BOX_X, 26 + 16 * k, OPT_BOX_W, 14);
+		fep_text_fit(fit, sizeof(fit), line, 14, at.w);
+		gutil_text_rgb(at.x + (at.w - gutil_font_width(fit, 14)) / 2, at.y,
+					   fit, 14, true, 0xFF, 0xFF, 0xFF);
+	}
+	(void)opt_hints(true);
+	/* Player 1's hearts and hotbar at their gameplay places (display only;
+	 * a controller-lost card draws the HUD itself after its dim). Through
+	 * screen_ingame.menu_hud, the no-hard-link hook screen.c uses: a narrow
+	 * test target that links this screen without screen_ingame.c draws no
+	 * HUD. */
+	if(screen_options_from_pause() && screen_ingame.menu_hud
+	   && screen_controller_recovery_state()->phase == CONTROLLER_RECOVERY_NONE)
+		screen_ingame.menu_hud(&gstate.players[0], width, height);
 	split_off_modal_render(width, height);
 	if(pointer_available) {
 		gfx_bind_texture(&texture_pointer);
@@ -1574,6 +1910,12 @@ bool screen_options_test_target_rect(int target, struct gutil_button_bounds* out
 	return r.w > 0 && r.h > 0;
 }
 int screen_options_test_focus(void) { return selected; }
+/* The PC capture harness (tests/ui_capture_lane2.inc) lights a cell without
+ * driving the global input: any cell that can take the highlight. */
+void screen_options_test_focus_set(int target) {
+	if(options_target_enabled(target))
+		selected = target;
+}
 int screen_options_test_difficulty(void) { return difficulty_value; }
 const char* screen_options_test_difficulty_label(void) {
 	static char row[64];

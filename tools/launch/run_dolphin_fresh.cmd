@@ -5,7 +5,7 @@ set "SCRIPT_DIR=%~dp0"
 for %%I in ("%SCRIPT_DIR%..\..") do set "PROJECT_ROOT=%%~fI"
 set "DOLPHIN=%USERPROFILE%\Desktop\Tools\Dolphin\dev-2603-49\Dolphin-x64\Dolphin.exe"
 set "USERROOT=%USERPROFILE%\Desktop\Tools\Dolphin\cavewii_v2-fresh-user"
-set "DOL=%USERROOT%\Load\WiiSDSync\apps\CavEX\boot.dol"
+set "DOL=%USERROOT%\Load\WiiSDSync\apps\cavex-recrafted\boot.dol"
 
 if not exist "%DOLPHIN%" (
 	echo Dolphin dev was not found at:
@@ -22,4 +22,4 @@ if not exist "%DOL%" (
 	exit /b 1
 )
 
-start "" /D "%USERROOT%\Load\WiiSDSync\apps\CavEX" "%DOLPHIN%" -u "%USERROOT%" -e "%DOL%"
+start "" /D "%USERROOT%\Load\WiiSDSync\apps\cavex-recrafted" "%DOLPHIN%" -u "%USERROOT%" -e "%DOL%"

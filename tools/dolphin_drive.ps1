@@ -49,7 +49,7 @@ $ErrorActionPreference = 'Stop'
 
 $DOLPHIN = "$env:USERPROFILE\Desktop\Tools\Dolphin\stable-2603\Dolphin-x64\Dolphin.exe"
 $USERDIR = "$env:USERPROFILE\Desktop\Tools\Dolphin\cavewii_v2-fresh-user"
-$DOL     = "$USERDIR\Load\WiiSDSync\apps\CavEX\boot.dol"
+$DOL     = "$USERDIR\Load\WiiSDSync\apps\cavex-recrafted\boot.dol"
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms

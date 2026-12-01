@@ -18,6 +18,9 @@
 
 #define DEATH_DROP_JOURNAL_MAX_RECORDS 128
 #define DEATH_DROP_JOURNAL_MAX_CONTAINER_SLOTS 54
+/* C37: per-stack import-template bytes kept in the journal file. Equal to
+ * ITEM_NBT_RECORD_BYTES (256): every template a stack can carry fits. */
+#define DEATH_DROP_JOURNAL_MAX_TAG_BYTES 256
 
 enum death_drop_journal_phase {
 	DEATH_DROP_JOURNAL_PREPARING = 1,
@@ -81,6 +84,10 @@ struct death_drop_journal {
 	size_t count;
 	struct death_drop_record records[DEATH_DROP_JOURNAL_MAX_RECORDS];
 	size_t container_count;
+	/* C37: decoded from a version-4 journal, so every stack's nbt_record is
+	 * its recorded template (0 = none or a counted fallback). False for v2/v3
+	 * and for live journals: recovery then compares id/Count/Damage only. */
+	bool tags_recorded;
 	struct death_drop_container_slot
 		container_slots[DEATH_DROP_JOURNAL_MAX_CONTAINER_SLOTS];
 };
@@ -108,8 +115,19 @@ enum death_drop_journal_store_result {
  * reopening/fsyncing/closing that committed name did not prove durability. */
 enum death_drop_journal_store_result death_drop_journal_store(
 	string_t world_name, const struct death_drop_journal* journal);
+/* Decodes Beta's id/Count/Damage form; recorded tags are validated but every
+ * stack comes back nbt_record 0 (no template table write). */
 enum death_drop_journal_load_result death_drop_journal_load(
 	string_t world_name, struct death_drop_journal* journal);
+/* C37: as load, and re-interns each recorded tag (version 4) into the import
+ * template table so the replayed stack carries it again. Writes the table, so
+ * only the archive-owning recovery path calls it. A tag that cannot be kept
+ * falls back to nbt_record 0 and is counted. */
+enum death_drop_journal_load_result death_drop_journal_load_tags(
+	string_t world_name, struct death_drop_journal* journal);
+/* C37: stacks stored or replayed in id/Count/Damage form because their tag
+ * could not be kept (unknown/oversize record, template table full, OOM). */
+unsigned death_drop_journal_tag_fallbacks(void);
 bool death_drop_journal_remove(string_t world_name);
 
 #ifdef CAVEWII_DEATH_DROP_TEST
@@ -126,6 +144,8 @@ void death_drop_journal_test_fail_next(
 	enum death_drop_journal_test_fail_stage stage);
 void death_drop_journal_test_fail_after(
 	enum death_drop_journal_test_fail_stage stage, unsigned occurrence);
+/* Lowers the store-side tag cap to exercise the oversize fallback. */
+void death_drop_journal_test_set_tag_cap(size_t cap);
 #endif
 
 #endif

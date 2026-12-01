@@ -28,3 +28,14 @@ cavex_private_test_input(test_anim_fire_strip_fallback artwork/cc0-pack/earth-an
 cavex_private_test_input(test_make_release artwork/cc0-pack/earth-and-ash-complete/manifest.json)
 # Private approved GameCube glyph source artwork (the shipped atlases remain public).
 cavex_private_test_input(test_gc_glyph_style_c artwork/controller-glyphs/gamecube-style-c/32-A.png)
+# Private inputs new in 0.1.2: animation frame captures, original-JAR worlds,
+# held-map tapes and the light-ceiling oracle.
+cavex_private_test_input(test_dynamic_texture_wiring tests/oracle/dynamic/frames-100.rgba)
+cavex_private_test_input(test_dynamic_texture_fx tests/oracle/dynamic)
+cavex_private_test_input(test_portal_animation_wiring tests/oracle/portal/frames.rgba)
+cavex_private_test_input(test_portal_fx tests/oracle/portal/frames.rgba)
+cavex_private_test_input(test_chunk_recovery tests/oracle/lighting/g9_option_b/fixtures/no-downgrade/original-jar.bin.gz)
+foreach(test test_map_trace_replay test_map_gen_servicer test_map_gen_servicer_nether test_map_gen_servicer_prewalk test_map_gen_servicer_ow_unload test_map_gen_servicer_nether_unload)
+    cavex_private_test_input(${test} tests/oracle/mapfill/beta-1.7.3/trace/TAPE-DIGESTS.json)
+endforeach()
+cavex_private_test_input(test_lightceil tests/oracle/lighting/lightceil)

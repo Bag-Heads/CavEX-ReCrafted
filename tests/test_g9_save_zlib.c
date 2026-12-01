@@ -53,6 +53,26 @@ static struct buffer record(struct region_archive* ra) {
 	assert(!buffer_reserve(&b, n - 1)); b.len = n - 1;
 	assert(fread(b.data, 1, b.len, f) == b.len); return b;
 }
+/* Raw allocated bytes, including damaged framing/padding, are the recovery
+ * evidence. Never compare only the parseable compressed prefix. */
+static struct buffer allocation(struct region_archive* ra) {
+	uint32_t claim = ra->offsets[33];
+	struct buffer b = BUFFER_INIT;
+	size_t n = (claim & 255) * REGION_SECTOR_SIZE;
+	assert(n && !buffer_reserve(&b, n)); b.len = n;
+	assert(!fseek(ra->file, (long)(claim >> 8) * REGION_SECTOR_SIZE, SEEK_SET));
+	assert(fread(b.data, 1, n, ra->file) == n);
+	return b;
+}
+static void quarantine_exact(const char* dir, struct buffer expected) {
+	char path[320];
+	snprintf(path, sizeof path, "%s/quarantine/DIM0/c.1.1.0.bin", dir);
+	FILE* f = fopen(path, "rb"); assert(f);
+	for(size_t k = 0; k < expected.len; k++) assert(fgetc(f) == expected.data[k]);
+	assert(fgetc(f) == EOF && !fclose(f));
+	snprintf(path, sizeof path, "%s/quarantine/DIM0/c.1.1.1.bin", dir);
+	errno = 0; f = fopen(path, "rb"); assert(!f && errno == ENOENT);
+}
 static struct buffer decoded(struct buffer b) {
 	struct buffer raw = BUFFER_INIT; assert(!buffer_reserve(&raw, 1024 * 1024));
 	uLongf n = raw.cap;
@@ -210,8 +230,9 @@ int main(int argc, char** argv) {
 			assert(region_archive_set_chunk(&ra[1], 1, 1, &sc, &te, &entities));
 			assert(region_archive_sync(&ra[1])); loader(&ra[1], false);
 		}
-		/* Flip the zlib checksum in an isolated copy. The actual loader must
-		 * refuse it, and an attempted preserving save must fail closed. */
+		/* T4-DESIGN B + STATE "Yes both": the loader refuses damage; saving
+		 * requires a complete snapshot and durable raw quarantine before
+		 * replacement, then must converge without further recovery. */
 		char bad[260]; snprintf(bad, sizeof bad, "%s_corrupt", root[1]);
 		g9io_copy_tree(root[1], bad);
 		string_init_set_str(name, bad); struct region_archive broken = {0};
@@ -222,13 +243,33 @@ int main(int argc, char** argv) {
 		assert(!fseek(broken.file, last, SEEK_SET) && fputc(byte ^ 1, broken.file) != EOF && !fflush(broken.file));
 		struct server_chunk rejected = {0};
 		assert(!region_archive_get_chunk(&broken, 1, 1, &rejected, NULL, NULL));
+		assert(region_archive_result(&broken) == REGION_RESULT_CORRUPT);
+		struct buffer damaged = allocation(&broken);
+		uint32_t claim = broken.offsets[33];
+		te.legacy_flat_complete = false;
 		assert(!region_archive_set_chunk(&broken, 1, 1, &sc, &te, &entities));
-		buffer_free(&bytes); assert(region_archive_destroy(&broken)); test_fixture_dir_cleanup(bad);
+		assert(!broken.last_save_recovered && broken.offsets[33] == claim);
+		struct buffer unchanged = allocation(&broken);
+		assert(unchanged.len == damaged.len
+			&& !memcmp(unchanged.data, damaged.data, damaged.len));
+		buffer_free(&unchanged);
+		char qdir[320]; snprintf(qdir, sizeof qdir, "%s/quarantine", bad);
+		struct stat st; assert(stat(qdir, &st) != 0 && errno == ENOENT);
+		te.legacy_flat_complete = true;
+		assert(region_archive_set_chunk(&broken, 1, 1, &sc, &te, &entities));
+		assert(broken.last_save_recovered && region_archive_sync(&broken));
+		quarantine_exact(bad, damaged); loader(&broken, false);
+		assert(region_archive_set_chunk(&broken, 1, 1, &sc, &te, &entities));
+		assert(!broken.last_save_recovered && region_archive_sync(&broken));
+		quarantine_exact(bad, damaged);
+		buffer_free(&damaged); buffer_free(&bytes);
+		assert(region_archive_destroy(&broken));
+		reopen(bad, false); test_fixture_dir_cleanup(bad);
 		assert(region_archive_destroy(&ra[1]));
 	}
 	for(unsigned arm = 0; arm < 2; arm++) test_fixture_dir_cleanup(root[arm]);
 	region_archive_save_zlib_level_configure(6); region_archive_test_clock(0);
 	assert(write_faults == 24);
-	puts("test_g9_save_zlib: PASS (72 exact decoded/reuse checks, induced 1->2 sector allocation, 60 cuts reopened twice, 84 large-record faults, 24 real short-write/ENOSPC injections, 12 corrupt refusals)");
+	puts("test_g9_save_zlib: PASS (72 exact decoded/reuse checks, induced 1->2 sector allocation, 60 cuts reopened twice, 84 large-record faults, 24 real short-write/ENOSPC injections, 12 corrupt load refusals + incomplete-save refusals + byte-exact quarantine/fresh-save/reopen convergence)");
 	return 0;
 }

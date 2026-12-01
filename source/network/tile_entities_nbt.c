@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../block/blocks_data.h" // C33: container host block ids
 #include "../block/noteblock_logic.h" // NOTEBLOCK_NOTE_MIN/MAX (readFromNBT clamp)
 #include "../cNBT/list.h" // INIT_LIST_HEAD, list_add_tail, list_for_each, list_entry
 
@@ -792,8 +793,40 @@ static bool te_native_deletion_safe(const nbt_node* old,int32_t x,int32_t z) {
 	return same;
 }
 
+/* C33 BOOMCHEST: a stored Chest/Furnace/Trap record whose block in the chunk
+ * being saved no longer hosts that kind (same host test as the orphan sweep,
+ * server_local_retry_orphaned_container_drops_in: chest or iron chest,
+ * furnace or lit furnace, dispenser). Beta removes the tile entity with its
+ * block (BlockChest.java:192-227, BlockFurnace.java:201-239,
+ * BlockDispenser.java:238-273 scatter the contents, then BlockContainer
+ * .onBlockRemoval -> World.removeBlockTileEntity, BlockContainer.java:32-35),
+ * ChunkLoader writes only the live map (ChunkLoader.java:172-179), and Beta's
+ * load drops a record on a non-container block (Chunk.java:467-478). CaveWii
+ * frees its row only after the contents were handed out (onBreak or the
+ * orphan sweep), so a missing row on a non-host block is that removal. */
+static bool te_container_gone(const nbt_node* record, const uint8_t* ids,
+	int32_t chunk_x, int32_t chunk_z) {
+	const nbt_node* id = find_child(record, "id");
+	int32_t x, y, z;
+	if(!ids || !id || id->type != TAG_STRING || !id->payload.tag_string
+	   || !child_int(record, "x", &x) || !child_int(record, "y", &y)
+	   || !child_int(record, "z", &z)
+	   || !te_position_is_owned(x, y, z, chunk_x, chunk_z))
+		return false;
+	uint8_t block = ids[((x & 15) << 11) | ((z & 15) << 7) | y];
+	const char* kind = id->payload.tag_string;
+	if(!strcmp(kind, "Chest"))
+		return block != BLOCK_CHEST && block != BLOCK_IRON_CHEST;
+	if(!strcmp(kind, "Furnace"))
+		return block != BLOCK_FURNACE && block != BLOCK_FURNACE_LIT;
+	if(!strcmp(kind, "Trap"))
+		return block != BLOCK_DISPENSER;
+	return false;
+}
+
 nbt_node* tile_entities_preserve(const nbt_node* original,
-	const nbt_node* generated, const struct chunk_tile_entities* current, bool native, int32_t x, int32_t z) {
+	const nbt_node* generated, const struct chunk_tile_entities* current, bool native, int32_t x, int32_t z,
+	const uint8_t* ids) {
 	if(!original) return nbt_clone((nbt_node*)generated);
 	if(original->type!=TAG_LIST || generated->type!=TAG_LIST) return NULL;
 	if(native && current) {
@@ -823,6 +856,11 @@ nbt_node* tile_entities_preserve(const nbt_node* original,
 			if(same_owner(w->data,n)) { if(candidate) goto fail; candidate=n; }
 		}
 		if(!candidate) {
+			/* C33: the container was destroyed in play; its contents left
+			 * with it. Drop the record as Beta's save does (see above). */
+			if(current && te_container_gone(w->data,ids,x,z)) {
+				list_del(p); nbt_free(w->data); free(w); continue;
+			}
 			const nbt_node* id=find_child(w->data,"id");
 			static const char* const known[]={"Chest","Sign","Furnace","Trap", "Music","RecordPlayer","MobSpawner","Piston"};
 			bool recognized=false;
@@ -1147,12 +1185,17 @@ bool tile_entities_parse(const nbt_node* te_list, int32_t chunk_x,
 				  && parsed.spawners) {
 			struct te_spawner* sp = &parsed.spawners[parsed.n_spawner++];
 			const char* entity_id;
-			int16_t delay;
+			/* SAVE-C: Beta reads delay = getShort("Delay")
+			 * (TileEntityMobSpawner.java:118-123), which is 0 for an ABSENT
+			 * key (NBTTagCompound.java:124-133); a present non-short still
+			 * throws in Beta and still refuses here. */
+			int16_t delay = 0;
 			if(!child_int(comp, "x", &sp->x)
 			   || !child_int(comp, "y", &sp->y)
 			   || !child_int(comp, "z", &sp->z)
 			   || !child_string(comp, "EntityId", &entity_id)
-			   || !child_short(comp, "Delay", &delay)
+			   || (find_child(comp, "Delay")
+				   && !child_short(comp, "Delay", &delay))
 			   || !te_position_is_owned(sp->x, sp->y, sp->z, chunk_x,
 									chunk_z))
 				goto fail;

@@ -50,6 +50,15 @@
 #include "network/server_local.h"
 #include "network/server_local_state.h" // full server state (split from server_local.h)
 #include "network/server_world.h"
+
+static unsigned s_restore_spawns, s_restore_spawn_block;
+static void count_restore_spawns(const struct client_rpc* call, void* user) {
+	(void)user;
+	if(call->type == CRPC_SPAWN_FALLING_SAND) {
+		s_restore_spawns++;
+		s_restore_spawn_block = call->payload.spawn_falling_sand.block_id;
+	}
+}
 #include "platform/thread.h"
 
 static char s_fixture_TMP_WORLD[128]; /* was #define TMP_WORLD='test_falling_sand_golden_tmp' (a literal) */
@@ -396,12 +405,23 @@ static void test_save_load_roundtrip_mid_air(void) {
 	chunk_entities_free(&gathered);
 
 	clear_all_entities();
+	s_restore_spawns = 0;
+	s_restore_spawn_block = 0;
+	clin_test_set_rpc_observer(count_restore_spawns, NULL);
 	assert(server_local_restore_chunk_entities(&s, &parsed));
+	clin_test_set_rpc_observer(NULL, NULL);
 	chunk_entities_free(&parsed);
 
 	struct entity* restored = find_entity_of_type(ENTITY_FALLING_SAND);
 	assert(restored);
 	assert(restored->data.falling_sand.block_id == BLOCK_GRAVEL);
+	/* FALLDRAW: the client must be told about a restored faller, or nothing
+	 * draws in the air while the server ticks and lands it (Dolphin F1). */
+	if(s_restore_spawns != 1 || s_restore_spawn_block != BLOCK_GRAVEL) {
+		fprintf(stderr, "FALLDRAW RED: restored faller announced %u time(s), block %u\n",
+				s_restore_spawns, s_restore_spawn_block);
+		assert(!"restored FallingSand must be announced to the client once");
+	}
 	assert(fabsf(restored->pos[0] - pos[0]) < 0.01f);
 	assert(fabsf(restored->pos[2] - pos[2]) < 0.01f);
 	// Beta persists no fallTime-equivalent tag; a restored faller starts its
@@ -409,6 +429,31 @@ static void test_save_load_roundtrip_mid_air(void) {
 	assert(restored->data.falling_sand.fall_time == 0);
 
 	clear_all_entities();
+}
+
+/* SWEEP C4: EntityFallingSand.onUpdate uses its OWN worldObj for motion,
+ * removal and placement (RetroMCP EntityFallingSand.java:37-68). A generation
+ * retired by a world switch has no worldObj to update; do not touch its pointer. */
+static void test_retired_world_faller(void) {
+	for(unsigned i = 0; i < 2; i++) {
+		struct entity e;
+		entity_falling_sand(0x7000 + i, &e, true, &s.worlds[0],
+			i ? BLOCK_GRAVEL : BLOCK_SAND);
+		glm_vec3_copy((vec3){8.5f, 10.5f, 8.5f}, e.pos);
+		e.world_slot = 0;
+		e.world_generation = s.worlds[0].generation + 1;
+		if(e.world_generation == 0) e.world_generation = 1;
+		/* Poison the retired address: resolution must use the lifetime stamp
+		 * before collision or block access, including the timeout/drop path. */
+		e.world = (void*)(uintptr_t)1;
+		e.data.falling_sand.fall_time = 101;
+		vec3 before;
+		glm_vec3_copy(e.pos, before);
+		assert(e.tick_server(&e, &s));
+		assert(memcmp(before, e.pos, sizeof before) == 0);
+		assert(e.data.falling_sand.fall_time == 101);
+	}
+	puts("PASS C4: retired sand/gravel world pointers never dereferenced");
 }
 
 int main(void) {
@@ -447,6 +492,7 @@ int main(void) {
 			assert(server_world_load_chunk(&s.world, cx, cz, &sc) && sc);
 		}
 
+	test_retired_world_faller();
 	test_schedule_and_three_tick_spawn();
 	test_landing_places_block_and_clears_origin();
 	test_gravel_behaves_identically();

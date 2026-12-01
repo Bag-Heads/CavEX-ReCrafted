@@ -27,6 +27,15 @@
 	  3. the saved record keeps all three, the chest's items, and the unknown
 	     tag verbatim;
 	  4. a reload sees the same three tile entities again.
+
+	SPAWNCHUNK-ENTITIES (C46): the same spawn chunk also holds SPAWN_ITEMS
+	saved Items, two FallingSand and one PrimedTnt (Beta's own record shape,
+	Entity.writeToNBT + the kind's writeEntityToNBT). The probe restores and
+	announces them BEFORE CRPC_WORLD_RESET, which the client applies by
+	clearing its world, so every one of them must be announced again AFTER
+	the reset or it is invisible in play (Dolphin, FallTex2). More than 16
+	entities (the RPC inbox) puts the reset itself behind pending output, so
+	the re-announce must not be a refusable try-send.
 */
 #include "support/split_residency_fixture.h"
 
@@ -73,6 +82,11 @@ static void t_list(struct nb* b, const char* n, unsigned elem, uint32_t count) {
 	nb_name(b, 9, n); nb_u8(b, elem); nb_u32(b, count);
 }
 static void t_compound(struct nb* b, const char* n) { nb_name(b, 10, n); }
+static void t_float(struct nb* b, const char* n, float v) {
+	uint32_t u; memcpy(&u, &v, 4); nb_name(b, 5, n); nb_u32(b, u);
+}
+static void l_double(struct nb* b, double v) { uint64_t u; memcpy(&u, &v, 8); nb_u64(b, u); }
+static void l_float(struct nb* b, float v) { uint32_t u; memcpy(&u, &v, 4); nb_u32(b, u); }
 static void t_end(struct nb* b) { nb_u8(b, 0); }
 static void item(struct nb* b, int slot, int id, int count) {
 	t_byte(b, "Slot", slot); t_short(b, "id", id); t_byte(b, "Count", count);
@@ -80,6 +94,55 @@ static void item(struct nb* b, int slot, int id, int count) {
 }
 
 enum { CHEST_X = 20, CHEST_Y = 64, CHEST_Z = 20, SIGN_X = 21, FURNACE_X = 22 };
+enum { SPAWN_ITEMS = 20, SPAWN_FALLERS = 2, SPAWN_TNT = 1, SPAWN_ARROWS = 2,
+	   SPAWN_ENTITIES = SPAWN_ITEMS + SPAWN_FALLERS + SPAWN_TNT + SPAWN_ARROWS };
+
+/* Entity.writeToNBT's common tags [740c583 Entity.java:751-757]. */
+static void entity_common(struct nb* b, const char* id, double x, double y, double z) {
+	t_str(b, "id", id);
+	t_list(b, "Pos", 6, 3); l_double(b, x); l_double(b, y); l_double(b, z);
+	t_list(b, "Motion", 6, 3); l_double(b, 0); l_double(b, 0); l_double(b, 0);
+	t_list(b, "Rotation", 5, 2); l_float(b, 0); l_float(b, 0);
+	t_float(b, "FallDistance", 0);
+	t_short(b, "Fire", -1);
+	t_short(b, "Air", 300);
+	t_byte(b, "OnGround", 0);
+}
+
+static void spawn_entities(struct nb* b) {
+	t_list(b, "Entities", 10, SPAWN_ENTITIES);
+	for(int k = 0; k < SPAWN_ITEMS; k++) {
+		/* EntityItem.writeEntityToNBT: Health, Age, Item */
+		entity_common(b, "Item", 16.5 + (k % 8), 64.125, 26.5 + k / 8);
+		t_short(b, "Health", 5);
+		t_short(b, "Age", 0);
+		t_compound(b, "Item");
+		t_short(b, "id", 4); t_short(b, "Damage", 0); t_byte(b, "Count", 1 + k);
+		t_end(b);
+		t_end(b);
+	}
+	for(int k = 0; k < SPAWN_FALLERS; k++) {
+		/* EntityFallingSand.writeEntityToNBT: Tile */
+		entity_common(b, "FallingSand", 25.5 + k, 70.5, 17.5);
+		t_byte(b, "Tile", k ? 13 : 12);
+		t_end(b);
+	}
+	/* EntityTNTPrimed.writeEntityToNBT: Fuse */
+	entity_common(b, "PrimedTnt", 29.5, 64.0, 17.5);
+	t_byte(b, "Fuse", 80);
+	t_end(b);
+	/* ARROW-BUBBLE r2: EntityArrow.writeEntityToNBT, one stuck and one in
+	 * flight; the post-reset re-announce must carry inGround. */
+	for(int k = 0; k < SPAWN_ARROWS; k++) {
+		entity_common(b, "Arrow", 18.5 + k, 64.05, 30.5);
+		t_short(b, "xTile", (short)(18 + k)); t_short(b, "yTile", 63);
+		t_short(b, "zTile", 30);
+		t_byte(b, "inTile", 0); t_byte(b, "inData", 0);
+		t_byte(b, "shake", 0); t_byte(b, "inGround", k == 0 ? 1 : 0);
+		t_byte(b, "player", 0);
+		t_end(b);
+	}
+}
 
 static void chunk_nbt(struct nb* b, int cx, int cz) {
 	static unsigned char blocks[32768], data[16384], sky[16384], light[16384], hm[256];
@@ -117,7 +180,10 @@ static void chunk_nbt(struct nb* b, int cx, int cz) {
 	t_bytes(b, "SkyLight", sky, sizeof sky);
 	t_bytes(b, "BlockLight", light, sizeof light);
 	t_bytes(b, "HeightMap", hm, sizeof hm);
-	t_list(b, "Entities", 10, 0);
+	if(spawn)
+		spawn_entities(b);
+	else
+		t_list(b, "Entities", 10, 0);
 	if(!spawn) {
 		t_list(b, "TileEntities", 10, 0);
 	} else {
@@ -291,6 +357,105 @@ static void check_saved(const char* region) {
 
 static struct server_local s_load;
 
+/* C46: the load's spawn announcements, split at CRPC_WORLD_RESET. */
+static struct {
+	bool reset_seen;
+	int pre[3], post[3]; /* item, falling sand, primed tnt */
+	uint32_t post_ids[64];
+	int n_post_ids;
+	uint32_t arrow_ids[8];
+	bool arrow_in_ground[8];
+	int n_arrows;
+} s_obs;
+
+static void observe(const struct client_rpc* call, void* user) {
+	(void)user;
+	int kind = -1;
+	uint32_t id = 0;
+	switch(call->type) {
+	case CRPC_WORLD_RESET: s_obs.reset_seen = true; return;
+	case CRPC_SPAWN_ITEM: kind = 0; id = call->payload.spawn_item.entity_id; break;
+	case CRPC_SPAWN_FALLING_SAND:
+		kind = 1; id = call->payload.spawn_falling_sand.entity_id; break;
+	case CRPC_SPAWN_PRIMED_TNT:
+		kind = 2; id = call->payload.spawn_primed_tnt.entity_id; break;
+	case CRPC_SPAWN_ARROW:
+		if(s_obs.reset_seen && s_obs.n_arrows < 8) {
+			s_obs.arrow_ids[s_obs.n_arrows] = call->payload.spawn_arrow.entity_id;
+			s_obs.arrow_in_ground[s_obs.n_arrows++]
+				= call->payload.spawn_arrow.in_ground;
+		}
+		return;
+	default: return;
+	}
+	if(!s_obs.reset_seen) {
+		s_obs.pre[kind]++;
+		return;
+	}
+	s_obs.post[kind]++;
+	if(s_obs.n_post_ids < 64)
+		s_obs.post_ids[s_obs.n_post_ids++] = id;
+}
+
+static void check_spawn_announces(struct server_local* s) {
+	int live[3] = {0};
+	int unannounced = 0;
+	dict_entity_it_t it;
+	for(dict_entity_it(it, s->entities); !dict_entity_end_p(it);
+		dict_entity_next(it)) {
+		const struct entity* e = dict_entity_ref(it)->value;
+		int kind = e->type == ENTITY_ITEM ? 0
+			: e->type == ENTITY_FALLING_SAND ? 1
+			: e->type == ENTITY_PRIMED_TNT ? 2 : -1;
+		if(kind < 0)
+			continue;
+		live[kind]++;
+		bool seen = false;
+		for(int i = 0; i < s_obs.n_post_ids; i++)
+			seen |= s_obs.post_ids[i] == e->id;
+		unannounced += !seen;
+	}
+	printf("[announce] live items=%d fallers=%d tnt=%d; before reset %d/%d/%d; "
+		   "after reset %d/%d/%d; live entities with no post-reset spawn: %d\n",
+		   live[0], live[1], live[2], s_obs.pre[0], s_obs.pre[1], s_obs.pre[2],
+		   s_obs.post[0], s_obs.post[1], s_obs.post[2], unannounced);
+	CHECK(s_obs.reset_seen, "the load sent no CRPC_WORLD_RESET");
+	CHECK(live[0] == SPAWN_ITEMS && live[1] == SPAWN_FALLERS && live[2] == SPAWN_TNT,
+		  "fixture: spawn chunk entities not restored (items=%d fallers=%d tnt=%d)",
+		  live[0], live[1], live[2]);
+	CHECK(s_obs.post[0] == SPAWN_ITEMS && s_obs.post[1] == SPAWN_FALLERS
+			  && s_obs.post[2] == SPAWN_TNT,
+		  "spawn chunk entities not announced after CRPC_WORLD_RESET "
+		  "(items %d/%d, fallers %d/%d, tnt %d/%d): invisible on the client",
+		  s_obs.post[0], SPAWN_ITEMS, s_obs.post[1], SPAWN_FALLERS,
+		  s_obs.post[2], SPAWN_TNT);
+	CHECK(unannounced == 0, "%d live spawn-chunk entities have no post-reset spawn",
+		  unannounced);
+	/* ARROW-BUBBLE r2: every live arrow is re-announced once after the
+	 * reset with its own inGround (a stuck one sends no MOVE). */
+	int arrows = 0, stuck = 0, wrong = 0;
+	for(dict_entity_it(it, s->entities); !dict_entity_end_p(it);
+		dict_entity_next(it)) {
+		const struct entity* e = dict_entity_ref(it)->value;
+		if(e->type != ENTITY_ARROW)
+			continue;
+		arrows++;
+		stuck += e->data.arrow.in_ground;
+		int seen = 0;
+		for(int i = 0; i < s_obs.n_arrows; i++)
+			if(s_obs.arrow_ids[i] == e->id) {
+				seen++;
+				wrong += s_obs.arrow_in_ground[i] != e->data.arrow.in_ground;
+			}
+		wrong += seen != 1;
+	}
+	printf("ARROW-BUBBLE r2 reset re-announce arrows=%d stuck=%d post-reset spawns=%d "
+		   "in_ground mismatches=%d\n", arrows, stuck, s_obs.n_arrows, wrong);
+	CHECK(arrows == SPAWN_ARROWS && stuck == 1,
+		  "fixture: arrows not restored (arrows=%d stuck=%d)", arrows, stuck);
+	CHECK(wrong == 0, "post-reset arrow re-announce lost inGround (%d)", wrong);
+}
+
 int main(void) {
 	assert(clin_init());
 	blocks_init();
@@ -317,8 +482,11 @@ int main(void) {
 											false, false, false, false);
 	string_t lvl;
 	string_init_set_str(lvl, dir);
+	clin_test_set_rpc_observer(observe, NULL);
 	assert(server_local_load_world_impl(&s_load, lvl));
+	clin_test_set_rpc_observer(NULL, NULL);
 	check_live(&s_load, "after load");
+	check_spawn_announces(&s_load);
 	bool unloaded = server_local_unload_world_impl(&s_load, false);
 	clin_drain_discard();
 	printf("[unload] %s\n", unloaded ? "ok" : "REFUSED (checkpoint failed)");

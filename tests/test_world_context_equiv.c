@@ -92,7 +92,13 @@
  * two float draws to World.rand. HEAD8/8 complete captures are identical;
  * D:/cavewii-evidence/l3/world-{P-0,R8,fizz-only,HEAD-0}.{bin,map,log}. */
 /* G9X-6 re-record (REGRESS-1015, maintainer re-record ruling 2026-10-14): old pin 0x88ad13b935a6bbf6 (chunks/actor/entities/per_tick unchanged; sends 4540 -> 4601). With the G9X-6 post-drain refresh disabled the old pin reproduces exactly; with it the fold stream differs ONLY by 61 inserted CRPC_CHUNK republishes of already-sent columns, each carrying a stored Sky/Block light change (Beta publishes every light store, CFR World.java:512-517). tmp/jobs/loop/REGRESS-1015/RERECORD.md. */
-#define GOLDEN UINT64_C(0x1c9801d25d730485)
+/* fast re-pin 2026-10-11 ruling, PARITY C1: P=51c475c05 reproduces
+ * old pin 0x1c9801d25d730485; candidate repeats 8/8. Water-entry
+ * Entity.rand draws and cached pre-move fireball water drag intentionally
+ * change this stream (Entity.java:168-190; EntityFireball.java:156-173).
+ * Evidence: parity1/RESULT-C1.md, RESULT-C1R2.md, RESULT-FASTPIN.md.
+ * Frozen CaveWii regression value, not a complete Beta oracle. */
+#define GOLDEN UINT64_C(0xf62fdfe04b9b1631)
 
 #define FNV_BASIS UINT64_C(14695981039346656037)
 #define FNV_PRIME UINT64_C(1099511628211)
@@ -165,6 +171,13 @@ static int send_trace_tick = -1; /* -1 = load phase */
 static uint64_t send_hash;
 static void observe_send(const struct client_rpc* call, void* user) {
 	(void)user;
+	/* FIRE-OVERLAY (B48 bug 2): the solo host's presentation-only burning
+	 * flag (CRPC_LOCAL_PLAYER_FIRE, on change) is new to this stream; it stays
+	 * out of the digest so the pin still proves every other RPC unchanged. */
+	if(call->type == CRPC_LOCAL_PLAYER_FIRE) {
+		clin_drain_discard();
+		return;
+	}
 	sends++;
 	uint32_t type = (uint32_t)call->type;
 	send_hash = hash_bytes(send_hash, &type, sizeof(type));

@@ -141,6 +141,60 @@ static void test_vehicle_rel_move_from_spawn(void) {
 		 "from its spawn");
 }
 
+
+/* Beta NetClientHandler.handleEntity/handleEntityTeleport ->
+ * EntityBoat.setPositionAndRotation2/onUpdate (sibling RetroMCP b1.7.3):
+ * byte*360/256, seven increments, shortest arc [-180,180), no steering.
+ * The real wire decoder, dispatcher, client consumer AND tick run here. */
+static void boat_ticks(struct entity* e, float yaw_deg, float pitch_deg) {
+ float from = e->orient[0] * 180.0F / GLM_PIf;
+ float pitch_from = e->orient[1] * 180.0F / GLM_PIf;
+ float delta = yaw_deg - from;
+ while(delta < -180.0F) delta += 360.0F;
+ while(delta >= 180.0F) delta -= 360.0F;
+ assert(e->network_increments == 7);
+ for(unsigned k=1;k<=7;k++) {
+  float old = e->orient[0];
+  assert(!e->tick_client(e));
+  assert(fabsf(e->orient_old[0]-old)<1e-5F);
+  assert(fabsf(e->orient[0]-glm_rad(from+delta*k/7.0F))<1e-5F);
+  assert(fabsf(e->orient[1]-glm_rad(pitch_from+(pitch_deg-pitch_from)*k/7.0F))<1e-5F);
+  assert(e->network_increments == 7-k);
+ }
+}
+static void test_boat_wire_rotation(void) {
+ static const uint8_t spawn[]={0x17,0,0,2,0xBF,1,
+  0,0,2,0x80,0,0,8,0,0,0,0,0x60,0,0,0,0};
+ feed(spawn,sizeof spawn);
+ struct entity* e=client_entity(703); assert(e && e->type==ENTITY_BOAT);
+ static const uint8_t velocity[]={0x1C,0,0,2,0xBF,3,0x20,0,0,0,0};
+ feed(velocity,sizeof velocity); assert(near(e->vel[0],0.1F));
+ static const uint8_t look[]={0x20,0,0,2,0xBF,64,16};
+ feed(look,sizeof look);
+ boat_ticks(e,90.0F,22.5F);
+ float yaw=e->orient[0], x=e->pos[0];
+ assert(!e->tick_client(e));
+ assert(near(e->orient[0],yaw) && near(e->pos[0],x+0.1F));
+ assert(near(e->vel[0],0.099F)); /* Packet28 drift never steers. */
+ static const uint8_t move[]={0x1F,0,0,2,0xBF,32,0,0};
+ feed(move,sizeof move);
+ assert(near(e->vel[0],0.1F)); /* setPositionAndRotation2 reinstalls it. */
+ boat_ticks(e,90.0F,22.5F);
+ assert(near(e->pos[0],21.0F));
+ static const uint8_t both[]={0x21,0,0,2,0xBF,0,0,32,0xC0,0xF0};
+ feed(both,sizeof both); boat_ticks(e,-90.0F,-22.5F);
+ static const uint8_t teleport[]={0x22,0,0,2,0xBF,
+  0,0,3,0,0,0,8,0,0,0,0,0x60,127,0};
+ feed(teleport,sizeof teleport); boat_ticks(e,127*360.0F/256.0F,0);
+ assert(near(e->pos[0],24.0F) && near(e->pos[1],64.015625F));
+ static const uint8_t wrap[]={0x20,0,0,2,0xBF,0x80,0};
+ feed(wrap,sizeof wrap); boat_ticks(e,-180.0F,0);
+ assert(near(e->pos[1],64.0F)); /* look re-arms the unbiased server target. */
+ static const uint8_t destroy[]={0x1D,0,0,2,0xBF}; feed(destroy,sizeof destroy);
+ assert(!client_entity(703));
+ puts("PASS boat Packet28/31/32/33/34: seven-tick wire yaw/pitch, wrap, drift, teleport");
+}
+
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	blocks_init();
@@ -161,6 +215,7 @@ int main(void) {
 	test_hook_with_velocity();
 	test_hook_without_thrower();
 	test_vehicle_rel_move_from_spawn();
+	test_boat_wire_rotation();
 	puts("PASS test_mp_remote_bobber");
 	return 0;
 }

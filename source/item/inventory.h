@@ -285,6 +285,16 @@ static inline bool inventory_slot_valid(const struct inventory* inv,
 	return inv && slot < inv->capacity;
 }
 
+/* N1STONE r3: the ONE click refusal shared by the server (inventory_action)
+ * and the client prediction (inventory_click_predict), so both end in the
+ * same state: a click on a pinned slot, or with a pinned cursor, changes
+ * nothing -- not even the window's own output take (inventory_click_pre). */
+static inline bool inventory_click_pin_refused(const struct inventory* inv,
+	size_t slot) {
+	return item_data_pinned(&inv->items[slot])
+		|| item_data_pinned(&inv->picked_item);
+}
+
 static inline bool inventory_slot_pinned(const struct inventory* inv,
 									 size_t slot) {
 	return inventory_slot_valid(inv, slot) && item_data_pinned(&inv->items[slot]);

@@ -20,6 +20,7 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "../../block/blocks_data.h" /* BLOCK_GRASS: the heading icon */
 #include "../../graphics/gui_util.h"
 #include "../../graphics/texture_atlas.h"
 #include "../../graphics/render_block.h" /* TEX_OFFSET, as gutil_bg */
@@ -40,6 +41,7 @@
 #include "frontend_presentation.h"
 #include "loading_indicator.h"
 #include "loading_tips.h"
+#include "menu_header.h" /* menu_safe_local: the join pane's hint row */
 
 /* Load-world hold escape hatch (task_db613f13, 2026-08-31). REMOTE sessions
  * only: this screen has TWO legitimate triggers that both park it
@@ -123,6 +125,13 @@ static char s_world_name[256];
 static struct lworld_loading_progress s_local_progress[LOADING_TIPS_OWNERS] = {
 	{.percent = -1}, {.percent = -1}
 };
+/* UI card 12 r3 (lead ruling 09:45, Fable R-UI12b F1): this screen is up only
+ * while the load is NOT admitted, so a complete terrain census here means
+ * "every slot done, waiting for admission" -- shown as the marker, never as
+ * 100% (never 100% before the player is in). Latched for the terrain phase:
+ * once complete, mesh churn after it never flaps back to "99%" + a bar.
+ * Cleared with the episode (lworld_reset_presentation) and at a phase switch. */
+static bool s_terrain_complete[LOADING_TIPS_OWNERS];
 /* stale-99-1030 (round2 bug 06, 9:40 and 12:57): a new load opened at
  * "Loading level 99%" with a full bar and then fell to 0%. The census counts
  * the chunks around the camera, and until this load's world reset arrives
@@ -373,6 +382,7 @@ void lworld_reset_presentation(void) {
 	s_time_on_screen = 0.0f;
 	for(unsigned owner = 0; owner < LOADING_TIPS_OWNERS; owner++)
 		s_local_progress[owner] = (struct lworld_loading_progress){.percent = -1};
+	memset(s_terrain_complete, 0, sizeof s_terrain_complete);
 	s_episode_switch_seen = false;
 	s_episode_centre_set = false;
 	s_episode_readings = 0;
@@ -386,6 +396,102 @@ void lworld_reset_presentation(void) {
 	s_waiting_core_stage = LWORLD_WAIT_COLUMNS;
 	s_waiting_core_next_log_s = 0.0f;
 	s_core_force_admit = false;
+}
+
+/* wave 2b: the spawn search's tip (spawn_search_wait.c calls this at the end
+ * of each presented "Finding a spawn point" frame; main.c registers it). The
+ * search is the first part of a new world's wait (the create flow begins the
+ * NEW_WORLD episode before it), so it ticks owner 0's tips on the loading
+ * screen's own clock: the card comes up after the tips' delay, in the spawn
+ * picture's own card (lworld_spawn_tip_layout; full screen only: a new world
+ * is never created in a split pane). The episode is NOT begun again for the load, so the tip
+ * state carries: a tip the player is reading stays up on the loading screen
+ * (loading_tips_tick works on time deltas, so that screen restarting the
+ * clock at its entry costs one frame of dwell time, nothing visible). */
+static void lworld_render_tip(unsigned owner, const struct loading_tip* tip);
+static bool lworld_draw_spawn_tip(const struct loading_tip* tip, int width,
+	int height);
+/* Round 3: the search of the new-world episode now running drew its tip
+ * card; the loading screen of the SAME episode keeps drawing the tips in
+ * that card (lworld_render_loading_art). A search that showed no card, and
+ * every other kind of load, keeps card 12's own tip place. */
+static bool s_spawn_tip_shown;
+void lworld_spawn_tip_paint(int width, int height) {
+	if(!s_tip_clock_started) {
+		s_tip_epoch = time_get();
+		s_tip_clock_started = true;
+	}
+	uint64_t now_ms = time_diff_us(s_tip_epoch, time_get()) / 1000;
+	struct loading_tip_context context;
+	lworld_tip_context(0, width, height <= 240, false, &context);
+	/* the mode of the world being made (gstate takes it after the search) */
+	bool creative;
+	if(loading_reason_new_world_mode(&creative))
+		context.creative = creative;
+	s_spawn_tip_shown = lworld_draw_spawn_tip(
+		loading_tips_tick(0, now_ms, &context), width, height);
+}
+
+/* The spawn picture's tip card, drawn (false: no tip, a split pane, or a tip
+ * that does not fit the card). Round 3: also the loading screen's painter
+ * for a new world whose search was already showing a tip, so the card the
+ * player is reading stays where it is (it used to move up 13 rows to card
+ * 12's place when loading started). */
+static bool lworld_draw_spawn_tip(const struct loading_tip* tip, int width,
+	int height) {
+	const struct loading_tip_layout* words = loading_tips_current_layout(0);
+	struct lworld_spawn_tip t;
+	if(!tip || !words || height <= 240
+	   || !lworld_spawn_tip_layout(words, width, gutil_font_width(" ", 16), &t))
+		return false;
+	struct gutil_button_bounds card = {t.x, t.y, t.width, t.height};
+	gutil_light_card(&card);
+	if(tip->item) {
+		struct item_data item = {.id = tip->item, .durability = tip->metadata, .count = 1};
+		gutil_draw_item_sized(&item, t.icon_x, t.icon_y, t.icon_size, 0);
+	}
+	gutil_text_rgb(t.label_x, t.label_y, "Tip", t.label_size, false, 0x16, 0x52, 0x96);
+	for(unsigned k = 0; k < words->count; k++) {
+		const struct loading_tip_token* w = &words->tokens[k];
+		int y = t.line_y[t.line_of[k]], glyph = 0;
+		if(w->glyph >= 0) glyph = gutil_prompt_glyph(t.word_x[k], y - 4, 24, w->glyph);
+		gutil_text_rgb(t.word_x[k] + glyph, y, w->text, 16, false, GUTIL_INK_RGB);
+	}
+	return true;
+}
+
+bool lworld_spawn_tip_layout(const struct loading_tip_layout* words, int frame_width,
+	int space_width, struct lworld_spawn_tip* out) {
+	if(!words || !out || !words->count || words->count > LOADING_TIPS_WORDS_MAX)
+		return false;
+	struct loading_column c;
+	loading_column_layout(frame_width, 480, &c);
+	struct lworld_spawn_tip t = {.x = c.x, .y = LWORLD_SPAWN_TIP_Y, .width = c.width};
+	t.icon_size = 32;
+	t.icon_x = t.x + 16;
+	t.label_x = t.text_x = t.x + 60;
+	t.label_y = t.y + 12;
+	t.label_size = 14;
+	int right = t.x + t.width - 12, x = t.text_x;
+	unsigned line = 0;
+	for(unsigned k = 0; k < words->count; k++) {
+		int w = words->tokens[k].width;
+		if(x > t.text_x && x + w > right) {
+			if(++line == LWORLD_SPAWN_TIP_LINES) return false;
+			x = t.text_x;
+		}
+		if(x + w > right) return false; /* one word wider than the card */
+		t.line_of[k] = (unsigned char)line;
+		t.word_x[k] = x;
+		x += w + space_width;
+	}
+	t.lines = line + 1;
+	for(unsigned k = 0; k < 4; k++) t.line_y[k] = t.y + 32 + 20 * (int)k;
+	t.height = 60 + 20 * (int)(t.lines - 1);
+	t.icon_y = t.y + (t.height - t.icon_size) / 2;
+	if(t.y + t.height > c.bottom) return false;
+	*out = t;
+	return true;
 }
 
 static void screen_lworld_reset(struct screen* s, int width, int height) {
@@ -633,6 +739,8 @@ static void screen_lworld_remote_escape(const char* reason) {
 
 	snprintf(gstate.remote_disconnect_reason,
 			sizeof(gstate.remote_disconnect_reason), "%s", reason);
+	/* Our own plain line ("Connection stalled", "Terrain never arrived"). */
+	gstate.remote_disconnect_kind = MPC_DISCONNECT_LOCAL;
 	gstate.remote_disconnect_requested = true;
 	if(screen_multiplayer_connect)
 		screen_set(screen_multiplayer_connect);
@@ -960,26 +1068,25 @@ bool lworld_admit_gameplay(void) {
 /* Presentation only. Admission, the remote stall timer and held disconnect
  * above retain their existing semantics. Unknown work has no fake percentage. */
 static void lworld_center_text(int width,int y,const char* text,int size,bool dark) {
+    uint8_t ink[3]={0xFF,0xFF,0xFF};
+    if(dark) gutil_card_ink(0x30,ink); /* on the pack's paper */
     gutil_text_rgb((width-gutil_font_width(text,size))/2,y,text,size,!dark,
-        dark?0x30:0xFF,dark?0x30:0xFF,dark?0x30:0xFF);
+        ink[0],ink[1],ink[2]);
 }
 static void lworld_render_tip(unsigned owner, const struct loading_tip* tip) {
 	const struct loading_tip_layout* l = loading_tips_current_layout(owner);
 	if(!tip || !l) return;
-	/* Approved paper/2px edges, then a fully opaque inner text well. */
-	fep_fill(fep_rect(l->x,l->y,l->width,l->height),0x64,0x60,0x57,255);
-	fep_fill(fep_rect(l->x,l->y,l->width,2),0x25,0x25,0x25,255);
-	fep_fill(fep_rect(l->x,l->y,2,l->height),0x25,0x25,0x25,255);
-	fep_fill(fep_rect(l->x+2,l->y+2,l->width-4,2),0xE2,0xDE,0xD3,255);
-	fep_fill(fep_rect(l->x+2,l->y+2,2,l->height-4),0xE2,0xDE,0xD3,255);
-	fep_fill(fep_rect(l->x+l->width-2,l->y,2,l->height),0x45,0x41,0x3B,255);
-	fep_fill(fep_rect(l->x,l->y+l->height-2,l->width,2),0x45,0x41,0x3B,255);
-	fep_fill(fep_rect(l->x+8,l->y+6,l->width-16,l->height-12),0x20,0x24,0x1F,255);
+	/* UI card 12 (DESIGN-LOCK 2026-11-18 22:44: "locked light-grey tip (Nov 12
+	 * style) under the bar at bar width"): card 01's light bevelled card --
+	 * Beta's container panel inks -- with dark body text and a blue label,
+	 * at the layout's rect (the column's x/width, directly under the bar). */
+	struct gutil_button_bounds card={l->x,l->y,l->width,l->height};
+	gutil_light_card(&card);
 	if(l->icon) {
 		struct item_data item = {.id=tip->item,.durability=tip->metadata,.count=1};
 		gutil_draw_item_sized(&item,l->x+16,l->y+8,40,0);
 	}
-	gutil_text_rgb(l->body_x,l->y+8,"Tip",16,false,0xFF,0xF0,0xB0);
+	gutil_text_rgb(l->body_x,l->y+8,"Tip",16,false,0x20,0x48,0xA8);
 	int x=l->body_x, line=0;
 	int gap=gutil_font_width(" ",16);
 	for(unsigned k=0;k<l->count;k++) {
@@ -987,64 +1094,165 @@ static void lworld_render_tip(unsigned owner, const struct loading_tip* tip) {
 		if(t->line!=line) { line=t->line; x=l->body_x; }
 		int y=l->y+32+line*24, glyph=0;
 		if(t->glyph>=0) glyph=gutil_prompt_glyph(x,y-4,24,t->glyph);
-		gutil_text_rgb(x+glyph,y,t->text,16,false,0xFF,0xF8,0xE7);
+		gutil_text_rgb(x+glyph,y,t->text,16,false,GUTIL_INK_RGB);
 		x+=t->width+gap;
 	}
 }
 
+/* The activity marker: three blocks, one lit, stepping on the supplied
+ * clock (loading_indicator.h). Fixed quad count, no heap. */
+static void lworld_draw_marker(int x,int y,float elapsed_s) {
+	struct loading_indicator ind;
+	loading_marker_layout(x,y,elapsed_s,&ind);
+	for(int k=0;k<LOADING_INDICATOR_SQUARES;k++) {
+		const struct loading_indicator_square* q=&ind.squares[k];
+		int b=LOADING_INDICATOR_BORDER;
+		unsigned rgb=k==ind.lit?LOADING_INDICATOR_LIT_RGB:LOADING_INDICATOR_UNLIT_RGB;
+		fep_fill(fep_rect(q->x-b,q->y-b,q->size+2*b,q->size+2*b),
+			(LOADING_INDICATOR_BORDER_RGB>>16)&0xFF,(LOADING_INDICATOR_BORDER_RGB>>8)&0xFF,
+			LOADING_INDICATOR_BORDER_RGB&0xFF,255);
+		fep_fill(fep_rect(q->x,q->y,q->size,q->size),
+			(rgb>>16)&0xFF,(rgb>>8)&0xFF,rgb&0xFF,255);
+	}
+}
+
+/* UI card 12 r2 (lead P2-4, the lock bK-*.png): the heading's icon, from
+ * art that is already resident -- never a load. World load / join: the
+ * WORLD-TYPE icon (maintainer ruling 2026-11-22, DESIGN-BUILD: "Creative
+ * world = crafting table, Survival = cobblestone", the same two items the
+ * Load rows draw; it was the grass block) as an inventory item (the same
+ * renderer and terrain atlas the tip's item icon uses). An online session is
+ * a Beta server's world: Survival. Portal travel: Beta's terrain.png has no portal cell
+ * (BlockPortal is drawn from the animated TexturePortalFX), so the icon is
+ * the frame's obsidian cell from the resident terrain atlas with the
+ * portal's purple inside it (untextured fill); with no atlas resident only
+ * the purple is drawn. This path is also the travel CHECKPOINT's
+ * (portal_notice_draw), so it stays texquads + fills: no item renderer, no
+ * heap, no texture load. */
+static void lworld_draw_heading_icon(const struct loading_column* c,
+	bool portal, bool creative) {
+	const int s = LOADING_COLUMN_ICON_SIZE;
+	if(portal) {
+		if(texture_terrain.data) {
+			uint8_t cell = tex_atlas_lookup(TEXAT_OBSIDIAN);
+			gfx_bind_texture(&texture_terrain);
+			gutil_texquad_col(c->icon_x + 4, c->icon_y,
+				TEX_OFFSET(TEXTURE_X(cell)), TEX_OFFSET(TEXTURE_Y(cell)), 16, 16,
+				s - 8, s, 0xFF, 0xFF, 0xFF, 0xFF);
+		}
+		fep_fill(fep_rect(c->icon_x + 10, c->icon_y + 6, s - 20, s - 12),
+			0x8C, 0x3C, 0xDC, 0xFF);
+		return;
+	}
+	struct item_data item = {.id = creative ? BLOCK_WORKBENCH : BLOCK_COBBLESTONE,
+		.durability = 0, .count = 1};
+	gutil_draw_item_sized(&item, c->icon_x, c->icon_y, s, 0);
+}
+
+static bool lworld_portal_heading(const char* heading) {
+	return heading && (!strcmp(heading,"Entering the Nether")
+		|| !strcmp(heading,"Leaving the Nether"));
+}
+
 /* Beta client decompile: ../mcb173-retromcp/minecraft/src_original/net/
  * minecraft/src/LoadingScreenRenderer.java, setLoadingProgress (GuiProgress):
- * var1 >= 0 draws the 100x2 track first (8421504 = 0x808080), then
- * var1-wide fill (8454016 = 0x80FF80), both untextured quads. Fable's approved
- * TV presentation scales that geometry to 400x12 and adds a 2px surround. */
+ * a progress p >= 0 draws the 100x2 track first (8421504 = 0x808080), then
+ * a p-wide fill (8454016 = 0x80FF80), both untextured quads; p < 0 draws
+ * no bar. The locked column (UI card 12, bK-*.png) scales that track to the
+ * column width x 12 with a 2px surround, left-aligned: icon + heading, world
+ * name, then the stage line -- "stage" + white percent at the bar's right
+ * end ONLY for a real measurement, else the moving marker + stage and no bar
+ * (no invented percent). Portal travel never has a measurement (maintainer
+ * ruling 2026-11-19): stage name "Building terrain" + marker, always -- also
+ * in an online session (r2 P2-3: the server's dimension change opens this
+ * same screen; NetClientHandler.handleRespawn). Headings: the portal's own
+ * (Beta's title), Player 2's join (r2 P2-4), else "Building terrain". */
 void lworld_draw_loading_status(bool remote, int width, int height,
 	float elapsed_s, const char* heading, const char* world_name,
 	const char* stage, int percent) {
-	bool split = height <= 240;
+	struct loading_column c;
+	loading_column_layout(width,height,&c);
+	bool portal = lworld_portal_heading(heading);
+	lworld_draw_heading_icon(&c,portal,!remote&&gstate.config_creative);
+	char label[96];
 	if(remote) {
-		lworld_center_text(width,split?24:170,heading,22,false);
-    /* Activity, not completion: installation and meshing have no aggregate
-     * denominator. The supplied episode clock steps the lit block. */
-    struct loading_indicator ind;
-    loading_indicator_layout(width,height,elapsed_s,&ind);
-    for(int k=0;k<LOADING_INDICATOR_SQUARES;k++) {
-        const struct loading_indicator_square* q=&ind.squares[k];
-        int b=LOADING_INDICATOR_BORDER;
-        unsigned rgb=k==ind.lit?LOADING_INDICATOR_LIT_RGB:LOADING_INDICATOR_UNLIT_RGB;
-        fep_fill(fep_rect(q->x-b,q->y-b,q->size+2*b,q->size+2*b),
-            (LOADING_INDICATOR_BORDER_RGB>>16)&0xFF,(LOADING_INDICATOR_BORDER_RGB>>8)&0xFF,
-            LOADING_INDICATOR_BORDER_RGB&0xFF,255);
-        fep_fill(fep_rect(q->x,q->y,q->size,q->size),
-            (rgb>>16)&0xFF,(rgb>>8)&0xFF,rgb&0xFF,255);
-    }
+		/* Remote: the heading and the marker. Installation and meshing have
+		 * no aggregate denominator, and no local name/percent belongs to a
+		 * server's world (remote counts stay in log/F3). A dimension change
+		 * names its stage like the local one (the same words, no number). */
+		gutil_text_rgb(c.head_x,c.heading_y,heading,c.heading_size,true,0xFF,0xFF,0xFF);
+		lworld_draw_marker(c.x,c.stage_y+5,elapsed_s);
+		if(portal)
+			gutil_text_rgb(c.x+LOADING_MARKER_TEXT_DX,c.stage_y,"Building terrain",
+				c.text_size,true,0xFF,0xFF,0xFF);
 		return;
 	}
-	/* Keep ordinary world-load wording; portal episodes use Beta's title. */
-	bool portal = !strcmp(heading,"Entering the Nether")
-		|| !strcmp(heading,"Leaving the Nether");
-	lworld_center_text(width,split?24:150,portal?heading:"Building terrain",24,false);
-	int name_size = 18;
-	if(gutil_font_width(world_name,name_size) > width-32) name_size = 12;
-	char fitted_name[sizeof s_world_name];
-	fep_text_fit(fitted_name,sizeof fitted_name,world_name,name_size,width-32);
-	lworld_center_text(width,split?54:186,fitted_name,name_size,false);
-	int bar_width = width < 432 ? width-32 : 400;
-	int x = (width-bar_width)/2, y = split?82:222;
-	fep_fill(fep_rect(x-2,y-2,bar_width+4,16),0x20,0x20,0x20,255);
-	fep_fill(fep_rect(x,y,bar_width,12),0x80,0x80,0x80,255);
-	char label[128];
-	if(percent >= 0 && percent <= 100) {
-		fep_fill(fep_rect(x,y,bar_width*percent/100,12),0x80,0xFF,0x80,255);
-		snprintf(label,sizeof label,"%s %d%%",stage,percent);
-	} else {
-		/* No denominator: no fill and no numeric completion claim. */
-		snprintf(label,sizeof label,"%s...",stage);
+	if(portal) {
+		stage = "Building terrain"; /* maintainer ruling 2026-11-06 */
+		percent = -1;
 	}
-	lworld_center_text(width,split?108:248,label,16,false);
+	gutil_text_rgb(c.head_x,c.heading_y,portal?heading:"Building terrain",
+		c.heading_size,true,0xFF,0xFF,0xFF);
+	char fitted_name[sizeof s_world_name];
+	fep_text_fit(fitted_name,sizeof fitted_name,world_name,c.text_size,
+		c.x+c.width-c.head_x);
+	gutil_text_rgb(c.head_x,c.name_y,fitted_name,c.text_size,true,0xC0,0xC0,0xC0);
+	if(percent >= 0 && percent <= 100) {
+		fep_text_fit(label,sizeof label,stage,c.text_size,c.width-64);
+		gutil_text_rgb(c.x,c.stage_y,label,c.text_size,true,0xFF,0xFF,0xFF);
+		char value[8];
+		snprintf(value,sizeof value,"%d%%",percent);
+		gutil_text_rgb(c.x+c.width-gutil_font_width(value,c.text_size),c.stage_y,
+			value,c.text_size,true,0xFF,0xFF,0xFF);
+		fep_fill(fep_rect(c.x-2,c.bar_y-2,c.width+4,16),0x20,0x20,0x20,255);
+		fep_fill(fep_rect(c.x,c.bar_y,c.width,12),0x80,0x80,0x80,255);
+		fep_fill(fep_rect(c.x,c.bar_y,c.width*percent/100,12),0x80,0xFF,0x80,255);
+	} else {
+		/* No denominator: no bar and no numeric completion claim. */
+		lworld_draw_marker(c.x,c.stage_y+5,elapsed_s);
+		fep_text_fit(label,sizeof label,stage,c.text_size,
+			c.width-LOADING_MARKER_TEXT_DX);
+		gutil_text_rgb(c.x+LOADING_MARKER_TEXT_DX,c.stage_y,label,c.text_size,
+			true,0xFF,0xFF,0xFF);
+	}
+}
+
+/* UI card 12 r2 (Sol R-UI12a P1-1): the MEASURED terrain fraction of this
+ * load, for presentation only -- completed near-ring mesh slots over
+ * (2r+1)^2 x COLUMN_HEIGHT, the same bounded census, radius and centre as
+ * lworld_local_loading_percent / the admission gate, but WITHOUT the gate's
+ * clamps: no 99 for "census complete, waiting for admission" and no 100 for
+ * a timeout admission with work outstanding. 100 here means every slot is
+ * done. Never asks or changes readiness. */
+static uint32_t lworld_local_measured_percent(void) {
+	int radius = world_server_view_radius() ? world_server_view_radius()
+		: MAX_VIEW_DISTANCE;
+	int missing = 0, pending = 0;
+	w_coord_t cx = WCOORD_CHUNK_OFFSET((w_coord_t)floorf(gstate.players[0].camera.x));
+	w_coord_t cz = WCOORD_CHUNK_OFFSET((w_coord_t)floorf(gstate.players[0].camera.z));
+	world_near_ring_status(lworld_terrain(), cx, cz, radius, &missing, &pending);
+	uint32_t total = (uint32_t)(2 * radius + 1) * (2 * radius + 1) * COLUMN_HEIGHT;
+	uint32_t remaining = (uint32_t)missing * COLUMN_HEIGHT + (uint32_t)pending;
+	return remaining >= total ? 0 : (total - remaining) * 100 / total;
 }
 
 /* Shared with the draw-capture test: only the host owns the local census
- * and prepared latch. Guest transfer readiness has no measured fraction. */
+ * and prepared latch. Guest transfer readiness has no measured fraction.
+ * UI card 12 r2 (Sol R-UI12a P1-1): a percent is shown ONLY for a valid
+ * measured fraction of the current phase, never above it and never falling
+ * within the phase (lworld_loading_progress_update's high-water); otherwise
+ * -1 = the moving marker:
+ *  - before this load's ring is identifiable (the previous scene's ring is
+ *    still around the camera, stale-99-1030) -> marker, not 0%;
+ *  - a phase (conversion, then terrain) shows a number only once it has
+ *    measured some progress, so the conversion -> terrain switch goes back
+ *    to the marker, not to 0%;
+ *  - terrain: the census fraction itself (lworld_local_measured_percent),
+ *    so a timeout admission with work outstanding is not "100%"; a
+ *    complete census (waiting for admission) is the marker, latched for
+ *    the phase (r3 F1: never 100% before the player is in, never 99);
+ *  - conversion: the importer's own fraction.
+ * The admission gate (lworld_prepare_presentation) is not consulted. */
 int lworld_local_loading_status(unsigned owner, bool generating,
 	const char** stage) {
 	*stage = generating ? "Generating level" : "Loading level";
@@ -1052,7 +1260,6 @@ int lworld_local_loading_status(unsigned owner, bool generating,
 	struct lworld_loading_progress* progress = &s_local_progress[owner];
 	uint32_t measured = UINT32_MAX;
 	if(owner == 0) {
-		measured = lworld_local_loading_percent();
 		w_coord_t cx = WCOORD_CHUNK_OFFSET((w_coord_t)floorf(gstate.players[0].camera.x));
 		w_coord_t cz = WCOORD_CHUNK_OFFSET((w_coord_t)floorf(gstate.players[0].camera.z));
 		if(!s_episode_centre_set) {
@@ -1063,21 +1270,30 @@ int lworld_local_loading_status(unsigned owner, bool generating,
 		if(gstate.world_switch_pending || cx != s_episode_cx || cz != s_episode_cz
 		   || ++s_episode_readings > LWORLD_STALE_RING_FRAMES)
 			s_episode_switch_seen = true;
-		if(!s_episode_switch_seen && measured < 100)
-			measured = 0; /* the old scene's ring, not this load's */
 		uint32_t imported = UINT32_MAX;
 		bool converting = server_local_import_progress(&imported);
-		if(converting != progress->converting)
+		if(converting != progress->converting) {
 			*progress = (struct lworld_loading_progress){
 				.percent = -1, .converting = converting};
+			s_terrain_complete[owner] = false;
+		}
 		if(converting) {
 			*stage = "Converting world";
-			/* Conversion completion does not replace the terrain gate. */
-			if(imported <= 100 && measured < 100 && imported > measured)
-				measured = imported == 100 ? 99 : imported;
+			/* The importer's own fraction; the terrain gate is separate. */
+			measured = imported <= 100 ? imported : UINT32_MAX;
+		} else if(s_episode_switch_seen) {
+			measured = lworld_local_measured_percent();
+			if(measured >= 100) s_terrain_complete[owner] = true;
 		}
+		/* No number for a phase until it has measured progress. */
+		if(progress->percent < 0 && measured == 0)
+			measured = UINT32_MAX;
 	}
 	lworld_loading_progress_update(progress, measured);
+	/* r3 F1: complete, awaiting admission -> the marker for the rest of the
+	 * terrain phase (the conversion's own 100% is left as measured). */
+	if(owner == 0 && s_terrain_complete[owner] && !progress->converting)
+		progress->percent = -1;
 	return progress->percent;
 }
 
@@ -1141,7 +1357,16 @@ static void lworld_render_loading_art(unsigned owner,int width,int height,
 		loading_reason_heading(reason),lworld_world_name(),local_stage,percent);
 	struct loading_tip_context context;
 	lworld_tip_context(owner,width,split,false,&context);
-	lworld_render_tip(owner,loading_tips_tick(owner,now_ms,&context));
+	const struct loading_tip* tip = loading_tips_tick(owner,now_ms,&context);
+	/* round 3: a new world whose spawn search was showing its tip card keeps
+	 * that card (same row, same height) for the rest of its wait; if a later
+	 * tip does not fit that card it falls back to card 12's */
+	if(owner == 0 && !split && s_spawn_tip_shown
+	   && loading_reason_new_world_mode(NULL)) {
+		if(!tip || lworld_draw_spawn_tip(tip, width, height)) return;
+	}
+	if(owner == 0 && !loading_reason_new_world_mode(NULL)) s_spawn_tip_shown = false;
+	lworld_render_tip(owner,tip);
 }
 
 void lworld_render_loading_owner(unsigned owner,int width,int height,
@@ -1163,6 +1388,70 @@ void lworld_render_loading_viewport(int width,int height,float elapsed_s,
     lworld_render_loading_art(1,width,height,(uint64_t)(elapsed_s*1000.0F),elapsed_s,stage);
 }
 
+/* ---- Player 2's joining pane (r20 join-split; screen_load_world.h) ------
+ * Owner 1's tip episode: SPLIT_START (no control or split tips, loading_tips.c
+ * eligible) for exactly as long as the pane is up. */
+static bool s_join_pane_tips;
+static const char* s_join_pane_stage; /* JOIN-BOUND; NULL = the default */
+void lworld_join_pane_set_stage(const char* stage) {
+	s_join_pane_stage = stage;
+}
+void lworld_join_pane_begin(void) {
+	if(s_join_pane_tips) return;
+	s_join_pane_tips = true;
+	loading_reason_begin(1, SPLIT_START);
+}
+void lworld_join_pane_end(void) {
+	if(!s_join_pane_tips) return;
+	s_join_pane_tips = false;
+	loading_reason_end(1);
+}
+/* The pane's own hint row: one hint, "Cancel" on Player 2's Back, under the
+ * locked policy in the LOWER pane's safe rectangle (glyphs on rows b + 178,
+ * words from b + 182; b = 12). */
+bool lworld_join_pane_hint(const struct input_player_frame* frame, int width,
+	struct gutil_hint_row* row) {
+	if(!frame || !row) return false;
+	struct menu_rect safe = menu_safe_local(MENU_PANE_BOTTOM, width, 240);
+	const struct gutil_hint_item cancel = {{IB_INVENTORY}, 1,
+		LWORLD_JOIN_PANE_CANCEL, 0, true};
+	return gutil_hint_row_layout_locked(frame,
+		(struct gutil_button_bounds) {safe.x, safe.y, safe.w, safe.h}, true,
+		GUTIL_HINT_ALIGN_CENTRE, &cancel, 1, 0, row);
+}
+void lworld_render_join_pane(int width, int height, float elapsed_s,
+	uint64_t now_ms, const struct input_player_frame* frame) {
+	struct loading_column c;
+	loading_join_pane_layout(width, true, &c);
+	lworld_draw_loading_backdrop(SPLIT_START, width, height, elapsed_s, 1);
+	lworld_draw_heading_icon(&c, false, gstate.config_creative);
+	gutil_text_rgb(c.head_x, c.heading_y, LWORLD_JOIN_PANE_HEADING,
+		c.heading_size, true, 0xFF, 0xFF, 0xFF);
+	char fitted_name[sizeof s_world_name];
+	fep_text_fit(fitted_name, sizeof fitted_name, lworld_world_name(),
+		c.text_size, c.x + c.width - c.head_x);
+	gutil_text_rgb(c.head_x, c.name_y, fitted_name, c.text_size, true,
+		0xC0, 0xC0, 0xC0);
+	lworld_draw_marker(c.x, c.stage_y + 5, elapsed_s);
+	gutil_text_rgb(c.x + LOADING_MARKER_TEXT_DX, c.stage_y,
+		s_join_pane_stage ? s_join_pane_stage : LWORLD_JOIN_PANE_STAGE,
+		c.text_size, true, 0xFF, 0xFF, 0xFF);
+	struct loading_tip_context context;
+	lworld_tip_context(1, width, true, false, &context);
+	context.join_pane = true;
+	lworld_render_tip(1, loading_tips_tick(1, now_ms, &context));
+	struct gutil_hint_row row;
+	if(lworld_join_pane_hint(frame, width, &row))
+		gutil_hint_row_draw(&row);
+}
+
+/* The failure card's heading (CRPC_LOAD_FAILED). */
+const char* lworld_failed_heading(void) {
+    /* a stop while a world was loaded is not a failed open (lead, 11-15) */
+    return gstate.world_load_failed_in_world ? "Could not continue the world"
+                                             : "Could not open world";
+}
+
 static void screen_lworld_render2D(struct screen* s,int width,int height) {
     (void)s;
     float scale=(float)height/480.0F;
@@ -1172,7 +1461,7 @@ static void screen_lworld_render2D(struct screen* s,int width,int height) {
         if(!fep_backdrop_at(width,height,72,s_time_on_screen,false)) gutil_bg();
         fep_paper(fep_rect(ox+(int)(80*scale),(int)(108*scale),
             (int)(480*scale),(int)(256*scale)));
-        lworld_center_text(width,(int)(128*scale),"Could not open world",(int)(24*scale),true);
+        lworld_center_text(width,(int)(128*scale),lworld_failed_heading(),(int)(24*scale),true);
         lworld_center_text(width,(int)(208*scale),
             gstate.world_load_failed_reason[0]?gstate.world_load_failed_reason
                                               :"Terrain memory could not be recovered",

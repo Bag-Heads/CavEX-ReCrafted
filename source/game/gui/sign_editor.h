@@ -24,8 +24,12 @@ struct sign_editor {
  enum menu_sound_event exit_cue;
  int discard_selected;
  int discard_origin; /* enum gutil_menu_origin */
- int action_target; /* 0..3 controls, 4 on-screen keyboard */
- int action_origin; /* enum gutil_menu_origin */
+ int action_target; /* UI card 16: 0/1 Prev/Next line, 4 on-screen keyboard, 5..8 a board line */
+ int action_origin; /* enum gutil_menu_origin (unused since UI card 16) */
+ /* UI card 16: the settled-pointer rule's memory (gutil_settled_activate,
+  * menu_focus.h) for the editor's own targets and for the discard prompt;
+  * one per owner because the editor is per session. Zeroed on open. */
+ struct gutil_settle settle, discard_settle;
 };
 bool sign_editor_open(struct client_session*,uint8_t window);
 /* Frame coordinates are remapped into this owner's viewport; no global input. */

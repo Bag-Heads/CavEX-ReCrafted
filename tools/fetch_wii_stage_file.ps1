@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)]
     [string]$WiiHost,
-    [string]$RemotePath = "sd:/hang_report.txt",
+    [string]$RemotePath = "sd:/apps/cavex-recrafted/hang_report.txt",
     [string]$OutFile = "",
     [int]$Port = 39019,
     [int]$ConnectTimeoutSeconds = 60,
@@ -51,7 +51,7 @@ function Read-AsciiLine {
     while($true) {
         $n = $Stream.Read($one, 0, 1)
         if($n -le 0) {
-            throw "stage server closed while reading line"
+            throw [System.IO.EndOfStreamException]::new("stage server closed while reading line")
         }
         if($one[0] -eq 10) {
             break
@@ -115,7 +115,7 @@ function Invoke-StageAuth {
 }
 
 if([string]::IsNullOrWhiteSpace($OutFile)) {
-    $safe = $RemotePath.Replace("sd:/", "sd_").Replace("/", "_").Replace("\", "_").Replace(":", "")
+    $safe = $RemotePath.Replace("sd:/", "sd_").Replace("usb:/", "usb_").Replace("/", "_").Replace("\", "_").Replace(":", "")
     if([string]::IsNullOrWhiteSpace($safe)) {
         $safe = "stage_fetch.bin"
     }
@@ -131,11 +131,10 @@ if([string]::IsNullOrWhiteSpace($OutFile)) {
 # what used to hand this client a full byte count of duplicated bytes. It
 # aborts and closes instead, so the honest failure shape moved from "silent
 # corruption" to "truncated stream". A GET is idempotent, so retry it whole
-# -- but ONLY that shape: a sha256 mismatch or a byte-count mismatch is an
-# integrity failure that must stay fatal on the first occurrence, never
-# papered over by another attempt.
+# after EOF, reset or timeout. Integrity failures remain fatal. Each attempt
+# uses a private file; publish only after the declared length AND hash match.
 $TruncatedMarker = "stage server closed after"
-$MaxFetchAttempts = 3
+$MaxFetchAttempts = 5
 
 function Invoke-StageFetch {
     param(
@@ -164,9 +163,10 @@ function Invoke-StageFetch {
         }
     }
     if($null -eq $client -or -not $client.Connected) {
-        throw "could not connect to stage server ${RemoteHost}:$RemotePort"
+        throw [System.TimeoutException]::new("could not connect to stage server ${RemoteHost}:$RemotePort")
     }
 
+    $partial = $null
     try {
         $stream = $client.GetStream()
         $stream.ReadTimeout = 5000
@@ -182,8 +182,11 @@ function Invoke-StageFetch {
         Send-AsciiLine -Stream $stream -Line "CWFETCH1 $Remote"
         $fetchLine = Read-AsciiLine -Stream $stream
         $fetch = Assert-PassJson -Line $fetchLine -Operation "fetch"
-        if(-not ($fetch.PSObject.Properties.Name -contains "sha256")) {
-            throw "fetch reply did not include sha256: $fetchLine"
+        if(-not ($fetch.PSObject.Properties.Name -contains "bytes") -or
+           ([string]$fetch.bytes) -cnotmatch '^(0|[1-9][0-9]*)$' -or
+           [decimal]$fetch.bytes -ge 8388608 -or
+           ([string]$fetch.sha256) -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "fetch reply has invalid length or sha256: $fetchLine"
         }
         $expectedBytes = [int64]$fetch.bytes
         $expectedSha = ([string]$fetch.sha256).ToLowerInvariant()
@@ -193,7 +196,8 @@ function Invoke-StageFetch {
         if(-not [string]::IsNullOrWhiteSpace($outDir)) {
             New-Item -ItemType Directory -Force -Path $outDir | Out-Null
         }
-        $fs = [System.IO.File]::Open($Destination, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
+        $partial = $Destination + "." + [System.IO.Path]::GetRandomFileName() + ".partial"
+        $fs = [System.IO.File]::Open($partial, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
         try {
             $buf = New-Object byte[] 8192
             $remaining = $expectedBytes
@@ -201,7 +205,7 @@ function Invoke-StageFetch {
                 $want = [Math]::Min($buf.Length, $remaining)
                 $n = $stream.Read($buf, 0, [int]$want)
                 if($n -le 0) {
-                    throw "$TruncatedMarker $($expectedBytes - $remaining) / $expectedBytes bytes"
+                    throw [System.IO.EndOfStreamException]::new("$TruncatedMarker $($expectedBytes - $remaining) / $expectedBytes bytes")
                 }
                 $fs.Write($buf, 0, $n)
                 $remaining -= $n
@@ -210,17 +214,21 @@ function Invoke-StageFetch {
             $fs.Dispose()
         }
 
-        $actualSha = (Get-FileHash -Algorithm SHA256 $Destination).Hash.ToLowerInvariant()
-        $actualBytes = (Get-Item $Destination).Length
+        $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $partial).Hash.ToLowerInvariant()
+        $actualBytes = (Get-Item -LiteralPath $partial).Length
         if($actualBytes -ne $expectedBytes) {
             throw "fetch byte-count mismatch: expected $expectedBytes got $actualBytes"
         }
         if($actualSha -ne $expectedSha) {
             throw "fetch sha256 mismatch: expected $expectedSha got $actualSha"
         }
+        Move-Item -LiteralPath $partial -Destination $Destination -Force
         Write-Host "[FETCHED] $Remote -> $Destination bytes=$actualBytes sha256=$actualSha protocol=$($hello.protocol)"
     } finally {
         $client.Close()
+        if($partial -and (Test-Path -LiteralPath $partial)) {
+            Remove-Item -LiteralPath $partial
+        }
     }
 }
 
@@ -232,11 +240,19 @@ for($fetchAttempt = 1; $fetchAttempt -le $MaxFetchAttempts; $fetchAttempt++) {
         break
     } catch {
         $message = "$($_.Exception.Message)"
-        $isTruncated = $message.StartsWith($TruncatedMarker)
-        if(-not $isTruncated -or $fetchAttempt -ge $MaxFetchAttempts) {
+        # PowerShell wraps Stream.Read/Write failures in MethodInvocationException.
+        $transportFailure = $false
+        $exception = $_.Exception
+        while($null -ne $exception) {
+            if($exception -is [System.IO.IOException] -or
+               $exception -is [System.Net.Sockets.SocketException] -or
+               $exception -is [System.TimeoutException]) { $transportFailure = $true }
+            $exception = $exception.InnerException
+        }
+        if(-not $transportFailure -or $fetchAttempt -ge $MaxFetchAttempts) {
             throw
         }
-        Write-Warning "[stage-fetch] truncated body on attempt $fetchAttempt/$MaxFetchAttempts ($message); retrying whole fetch"
-        Start-Sleep -Milliseconds 500
+        Write-Warning "[stage-fetch] attempt $fetchAttempt/$MaxFetchAttempts ($message); retrying whole fetch"
+        Start-Sleep -Milliseconds (250 * $fetchAttempt)
     }
 }

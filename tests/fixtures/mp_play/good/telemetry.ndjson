@@ -5,7 +5,7 @@
 {"event":"heartbeat","load_screen_ms":3000,"run_id":"0921_120000","tick":3,"profile":"mp_play_10m","world_loaded":true,"lw_to_admits":0}
 {"event":"mp_play","seq":3,"marker":"login_begin","run_id":"0921_120000","gen":1}
 {"event":"heartbeat","load_screen_ms":3000,"run_id":"0921_120000","tick":4,"profile":"mp_play_10m","world_loaded":true,"lw_to_admits":0}
-{"event":"chat_login","seq":1,"phase":"p0","marker":"session","ms":100,"corr":0,"ok":true,"run_id":"0921_120000","epoch":4,"x":8.5,"y":65.6,"z":8.5,"platform":"wii","username":"cw4c926a","contract":2}
+{"event":"chat_login","seq":1,"phase":"p0","marker":"session","ms":100,"corr":0,"ok":true,"run_id":"0921_120000","epoch":4,"x":8.5,"y":65.6,"z":8.5,"platform":"wii","username":"cw4c926a","contract":3}
 {"event":"heartbeat","load_screen_ms":3000,"run_id":"0921_120000","tick":5,"profile":"mp_play_10m","world_loaded":true,"lw_to_admits":0}
 {"event":"chat_login","seq":2,"phase":"p1","marker":"pad_bound","ms":200,"corr":0,"ok":true,"run_id":"0921_120000","bound":true,"kind":2,"channel":3,"category":1}
 {"event":"heartbeat","load_screen_ms":3000,"run_id":"0921_120000","tick":6,"profile":"mp_play_10m","world_loaded":true,"lw_to_admits":0}
@@ -127,7 +127,7 @@
 {"event":"heartbeat","load_screen_ms":3000,"run_id":"0921_120000","tick":64,"profile":"mp_play_10m","world_loaded":true,"lw_to_admits":0}
 {"event":"mp_play","seq":61,"marker":"login_begin","run_id":"0921_120000","gen":2}
 {"event":"heartbeat","load_screen_ms":3000,"run_id":"0921_120000","tick":65,"profile":"mp_play_10m","world_loaded":true,"lw_to_admits":0}
-{"event":"chat_login","seq":4,"phase":"p0","marker":"session","ms":100,"corr":0,"ok":true,"run_id":"0921_120000","epoch":4,"x":8.5,"y":65.6,"z":8.5,"platform":"wii","username":"cw4c926a","contract":2}
+{"event":"chat_login","seq":4,"phase":"p0","marker":"session","ms":100,"corr":0,"ok":true,"run_id":"0921_120000","epoch":4,"x":8.5,"y":65.6,"z":8.5,"platform":"wii","username":"cw4c926a","contract":3}
 {"event":"heartbeat","load_screen_ms":3000,"run_id":"0921_120000","tick":66,"profile":"mp_play_10m","world_loaded":true,"lw_to_admits":0}
 {"event":"chat_login","seq":5,"phase":"p1","marker":"pad_bound","ms":200,"corr":0,"ok":true,"run_id":"0921_120000","bound":true,"kind":2,"channel":3,"category":1}
 {"event":"heartbeat","load_screen_ms":3000,"run_id":"0921_120000","tick":67,"profile":"mp_play_10m","world_loaded":true,"lw_to_admits":0}

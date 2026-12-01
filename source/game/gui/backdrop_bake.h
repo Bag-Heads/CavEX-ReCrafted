@@ -229,6 +229,13 @@ struct backdrop_job_hooks {
 	int (*sounds_state)(void);
 	const char* (*sounds_reason)(void);
 	bool (*sounds_retry)(void);
+	/* A successful texture Apply may replace files at the same pack path. */
+	void (*invalidate)(void);
+#define BACKDROP_JOB_KEEP_API 1
+	/* UI-HANDSON r2: ON around a texture reload that runs inside a world
+	 * (texture.h tex_backdrop_keep_previous): the picture on screen stays
+	 * where the new pack's cannot be shown. NULL = no such adapter. */
+	void (*keep_previous)(bool on);
 };
 
 enum backdrop_job_readiness { BACKDROP_JOB_LOADING, BACKDROP_JOB_READY,
@@ -240,6 +247,11 @@ void screen_texturepacks_backdrop_service(bool frontend_idle);
 enum backdrop_job_readiness screen_texturepacks_backdrop_ready_state(void);
 const char* screen_texturepacks_backdrop_failure_reason(void);
 void screen_texturepacks_backdrop_retry(void);
+#define BACKDROP_JOB_RELOAD_PENDING_API 1
+/* UI-HANDSON: the current pack has a backdrop that is not on the GPU and
+ * will be loaded at the title (after an in-game pack switch). The title
+ * draws a plain dark ground meanwhile, never the pack's dirt. */
+bool screen_texturepacks_backdrop_reload_pending(void);
 void screen_texturepacks_backdrop_cancel(void);
 
 /* Admission (review-2 #1): may a bake run now? Built from actual world /

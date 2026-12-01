@@ -10,6 +10,7 @@
 */
 
 #include "server_remote_internal.h"
+#include "../platform/hw_telemetry.h"
 
 #ifdef CAVEWII_MP_CLIENT
 
@@ -29,8 +30,110 @@
  * here that other server_remote_*.c files call are declared non-static in
  * server_remote_internal.h; everything else stays static. */
 
+_Static_assert(REMOTE_CHUNK_ENTRY_CAPACITY == HW_MP_TRACE_WAIT_SLOTS,
+			   "MPFILL wait slots must cover the remote entry table");
+
+/* A piston can inspect/push through 12 blocks and write the thirteenth
+ * [BlockPistonBase.playBlock/tryExtend, BETA-CITATIONS.txt]. A 3x3 column
+ * neighborhood contains every possible horizontal facing, also at negatives.
+ * It is conservative for notes and vertical pistons, without guessing the
+ * block ID before its preceding body has installed. */
+static bool remote_action_touches(const struct remote_block_action* a,
+	int32_t cx, int32_t cz) {
+	int64_t ax = (int32_t)floor((double)a->x / 16.0);
+	int64_t az = (int32_t)floor((double)a->z / 16.0);
+	return llabs((int64_t)cx - ax) <= 1 && llabs((int64_t)cz - az) <= 1;
+}
+
+/* Is there a non-assignment operation between these two versions? Reader
+ * registration makes this true even before the pump reaches Packet54. */
+static bool remote_action_between(const struct server_remote_impl* r,
+	const struct remote_chunk* c, uint64_t lo, uint64_t hi) {
+	for(uint32_t i = 0; i < r->block_action_count; i++) {
+		const struct remote_block_action* a = &r->block_actions[i];
+		if(!a->cancelled && a->epoch == c->epoch && lo < a->arrival
+		   && a->arrival < hi && remote_action_touches(a, c->chunk_x, c->chunk_z))
+			return true;
+	}
+	return false;
+}
+
+/* The reader may be blocked behind actions the pump has not reached yet.
+ * At the fold deadline retire every touching action, rather than letting an
+ * animation prefix turn body-chain pressure into a session disconnect. */
+static bool remote_actions_drop_for_fold_locked(struct server_remote_impl* r,
+	const struct remote_chunk* c) {
+	uint32_t kept = 0, dropped = 0;
+	for(uint32_t i = 0; i < r->block_action_count; i++) {
+		struct remote_block_action* a = &r->block_actions[i];
+		if(!a->cancelled && a->epoch == c->epoch
+		   && remote_action_touches(a, c->chunk_x, c->chunk_z)) {
+			if(i == 0)
+				r->block_action_waiting = false;
+			dropped++;
+		} else
+			r->block_actions[kept++] = *a;
+	}
+	r->block_action_count = kept;
+	r->block_action_timeouts += dropped;
+	r->block_actions_dropped += dropped;
+	if(dropped)
+		r->block_action_report_dirty = true;
+	return dropped != 0;
+}
+
+static struct remote_block_action* remote_action_first(struct server_remote_impl* r) {
+	for(uint32_t i = 0; i < r->block_action_count; i++) {
+		struct remote_block_action* a = &r->block_actions[i];
+		if(!a->ready)
+			return NULL; /* FIFO dispatch has not reached it yet */
+		if(!a->cancelled)
+			return a;
+	}
+	return NULL;
+}
+static void remote_actions_step_locked(struct server_remote_impl* r);
+
+static void remote_mp_trace(struct server_remote_impl* r,
+							struct remote_chunk* c,
+							enum hw_mp_trace_stage stage,
+							enum hw_mp_trace_reason reason) {
+	if(!hw_mp_trace_enabled())
+		return;
+	if(stage == HW_MT_WAIT
+	   && !hw_mp_trace_wait((unsigned)(c - r->chunks), r->mp_trace_connection,
+	                        c->arrival, reason)) return;
+	hw_mp_trace_push(
+		(struct hw_mp_trace_record) {.connection = r->mp_trace_connection,
+									 .epoch = c->epoch,
+									 .packet = c->arrival >> 16,
+									 .x = c->chunk_x,
+									 .y = -1,
+									 .z = c->chunk_z,
+									 .stage = stage,
+									 .reason = reason});
+}
 
 #define REMOTE_PROMOTION_OUTPUT_BUDGET (32u * 1024u)
+/* Opt-in experimental.mp_fill_scheduling_int=1; default OFF keeps HEAD's
+ * single 32KiB step. R2 PC full/partial benchmark: worst slice/install 201us.
+ * Three such slices fit below 1ms with 397us headroom. This is a scheduling
+ * deadline, checked BETWEEN bounded zlib calls; an atomic install can overrun
+ * it. Wii measured inflate is ~0.43ms mean (~1ms p95) per call; the
+ * per-pump promotion bound is 1ms + one 32KiB slice + atomic install,
+ * NOT 1ms total. Exact-build mp_* Wii proof remains required. */
+#define REMOTE_PROMOTION_FRAME_US 1000u
+static uint32_t s_promotion_test_slice_us;
+void remote_test_promotion_slice_us(uint32_t us) { s_promotion_test_slice_us = us; }
+void remote_test_promotion_single_slice(bool enabled) {
+	/* Exercise the production config path, rather than override its policy. */
+	if(!gstate.config_user.root)
+		gstate.config_user.root = json_value_init_object();
+	bool configured = config_set_int(&gstate.config_user,
+		"experimental.mp_fill_scheduling_int", enabled ? 0 : 1);
+	assert(configured);
+	(void)configured;
+}
 
 /* --- F4: MEMORY-AWARE PROMOTION -----------------------------------------
  * docs/mp_admission_budget_design_2026-09-13.md 2.3/2.4; Astra gate-2 items
@@ -338,7 +441,8 @@ static bool remote_chunk_append_body_locked(struct server_remote_impl* remote,
 	uint8_t kept = 0;
 	for(uint8_t k = 0; k < chunk->queued_count; k++) {
 		struct mp_map_chunk* q = &chunk->queued[k];
-		if(remote_volume_covers(wire, q)) {
+		if(remote_volume_covers(wire, q)
+		   && !remote_action_between(remote, chunk, chunk->queued_arrival[k], arrival)) {
 			if(q->compressed) {
 				if(remote->retained_bytes >= q->compressed_length)
 					remote->retained_bytes -= q->compressed_length;
@@ -358,7 +462,8 @@ static bool remote_chunk_append_body_locked(struct server_remote_impl* remote,
 	}
 	chunk->queued_count = kept;
 	if(chunk->state == REMOTE_CHUNK_RETAINED && chunk->queued_count == 0
-	   && remote_volume_covers(wire, &chunk->wire)) {
+	   && remote_volume_covers(wire, &chunk->wire)
+	   && !remote_action_between(remote, chunk, chunk->arrival, arrival)) {
 		remote_chunk_install_head_locked(remote, chunk, wire, arrival);
 		return true;
 	}
@@ -423,6 +528,9 @@ static void remote_promotion_cancel_locked(struct server_remote_impl* remote,
 }
 
 void remote_chunks_clear_locked(struct server_remote_impl* remote) {
+	remote->block_actions_dropped += remote->block_action_count;
+	remote->block_action_count = 0;
+	remote->block_action_waiting = false;
 	remote_promotion_cancel_locked(remote, false);
 	for(size_t i = 0; i < REMOTE_CHUNK_ENTRY_CAPACITY; i++) {
 		remote_chunk_drop_queued_locked(remote, &remote->chunks[i]);
@@ -641,7 +749,8 @@ static size_t remote_reclaim_superseded_locked(struct server_remote_impl* remote
 			continue; /* the head is mid-decode: it is being consumed, not idle */
 		for(uint8_t k = 0; k < chunk->queued_count; k++) {
 			if(chunk->queued_arrival[k] <= chunk->arrival
-			   || !remote_volume_covers(&chunk->queued[k], &chunk->wire))
+			   || !remote_volume_covers(&chunk->queued[k], &chunk->wire)
+			   || remote_action_between(remote, chunk, chunk->arrival, chunk->queued_arrival[k]))
 				continue;
 			size_t freed = chunk->wire.compressed_length;
 			/* Drop the superseded head and promote the chain: the new head
@@ -1201,6 +1310,10 @@ remote_fold_gate_locked(const struct server_remote_impl* remote, size_t index,
 		*cause = REMOTE_FOLD_WAIT_PARTIAL_HEAD;
 		return REMOTE_FOLD_GATE_WAIT;
 	}
+	if(remote_action_between(remote, chunk, 0, UINT64_MAX)) {
+		*cause = REMOTE_FOLD_WAIT_EDIT_ORDER;
+		return REMOTE_FOLD_GATE_WAIT;
+	}
 	if(remote_ring_touches_column_locked(remote, chunk->chunk_x,
 										 chunk->chunk_z, newest)) {
 		*cause = REMOTE_FOLD_WAIT_EDIT_ORDER;
@@ -1286,6 +1399,27 @@ bool remote_retain_map_locked(struct server_remote_impl* remote,
 	 * thread under the lock, so everything already parked or queued was
 	 * received BEFORE this body. */
 	uint64_t arrival = ((uint64_t)++remote->arrival_sequence) << 16;
+	if(hw_mp_trace_enabled()) {
+		struct hw_mp_trace_record r
+			= {.connection = remote->mp_trace_connection,
+			   .epoch = remote->world_epoch,
+			   .packet = arrival >> 16,
+			   .x = chunk_x,
+			   .y = -1,
+			   .z = chunk_z};
+		r.stage = HW_MT_FIRST;
+		r.us = remote->mp_trace_first_us;
+		if(r.us)
+			hw_mp_trace_push(r);
+		r.stage = HW_MT_LAST;
+		r.us = remote->mp_trace_last_us;
+		if(r.us)
+			hw_mp_trace_push(r);
+		r.stage = HW_MT_EVENT;
+		r.us = remote->mp_trace_event_us;
+		if(r.us)
+			hw_mp_trace_push(r);
+	}
 	bool waited = false;
 	ptime_t wait_deadline = time_get();
 	unsigned reclaims = 0;
@@ -1313,6 +1447,16 @@ bool remote_retain_map_locked(struct server_remote_impl* remote,
 			remote->fold.wait_active = false;
 			remote_chunk_install_head_locked(remote, chunk, wire, arrival);
 			chunk->state = REMOTE_CHUNK_RETAINED;
+			if(hw_mp_trace_enabled())
+				hw_mp_trace_push((struct hw_mp_trace_record) {
+					.connection = remote->mp_trace_connection,
+					.epoch = remote->world_epoch,
+					.packet = arrival >> 16,
+					.x = chunk_x,
+					.y = -1,
+					.z = chunk_z,
+					.stage = HW_MT_RETAIN,
+					.reason = HW_MR_SERIAL});
 			return true;
 		}
 		/* Fix A (2026-08-30) generalized: a body for a column whose head is
@@ -1322,6 +1466,16 @@ bool remote_retain_map_locked(struct server_remote_impl* remote,
 		 * partial that does not is applied after it, as Beta does. */
 		if(remote_chunk_append_body_locked(remote, chunk, wire, arrival)) {
 			remote->fold.wait_active = false;
+			if(hw_mp_trace_enabled())
+				hw_mp_trace_push((struct hw_mp_trace_record) {
+					.connection = remote->mp_trace_connection,
+					.epoch = remote->world_epoch,
+					.packet = arrival >> 16,
+					.x = chunk_x,
+					.y = -1,
+					.z = chunk_z,
+					.stage = HW_MT_RETAIN,
+					.reason = HW_MR_SERIAL});
 			return true;
 		}
 		/* IN-009: the chain is full -- fold it (see the block above). */
@@ -1334,6 +1488,16 @@ bool remote_retain_map_locked(struct server_remote_impl* remote,
 				= remote_chunk_fold_locked(remote, chunk, wire, &nospace_bytes);
 			if(result == REMOTE_FOLD_DONE) {
 				remote->fold.wait_active = false;
+				if(hw_mp_trace_enabled())
+					hw_mp_trace_push((struct hw_mp_trace_record) {
+						.connection = remote->mp_trace_connection,
+						.epoch = remote->world_epoch,
+						.packet = arrival >> 16,
+						.x = chunk_x,
+						.y = -1,
+						.z = chunk_z,
+						.stage = HW_MT_RETAIN,
+						.reason = HW_MR_SERIAL});
 				return true;
 			}
 			if(result == REMOTE_FOLD_FAILED) {
@@ -1386,6 +1550,8 @@ bool remote_retain_map_locked(struct server_remote_impl* remote,
 			wait_deadline = time_add_ms(time_get(), REMOTE_FOLD_WAIT_MS);
 			remote->fold.waits++;
 		} else if(time_reached(time_get(), wait_deadline)) {
+			if(remote_actions_drop_for_fold_locked(remote, chunk))
+				continue; /* retry folding without any queued action barrier */
 			remote->fold.wait_active = false;
 			remote_fold_fail_locked(
 				remote, chunk,
@@ -1474,6 +1640,13 @@ bool remote_pre_chunk_locked(struct server_remote_impl* remote,
 		 * "column we threw away", so a load can no longer collide with one. */
 		return true;
 	}
+	/* Beta handleNotePlay precedes a later neighbor unload. Only an OWN-column
+	 * unload invalidates this residency; keep its tombstone until dispatch.
+	 * [NetClientHandler.handleNotePlay/handlePreChunk, BETA-CITATIONS.txt]. */
+	for(uint32_t i = 0; i < remote->block_action_count; i++)
+		if((int32_t)floor((double)remote->block_actions[i].x / 16.0) == chunk_x
+		   && (int32_t)floor((double)remote->block_actions[i].z / 16.0) == chunk_z)
+			remote->block_actions[i].cancelled = true;
 	if(chunk->state == REMOTE_CHUNK_PROMOTING)
 		remote_promotion_cancel_locked(remote, false);
 	else
@@ -1655,7 +1828,8 @@ static void remote_deferred_edit_supersede_locked(
 		struct remote_deferred_edit* e = remote_edit_at(remote, *link);
 		if(e->arrival >= arrival)
 			break;
-		if(remote_edit_in_volume(chunk, e, wire)) {
+		if(remote_edit_in_volume(chunk, e, wire)
+		   && !remote_action_between(remote, chunk, e->arrival, arrival)) {
 			remote_edit_drop_locked(remote, chunk, link, prev);
 			remote->deferred_edits_superseded++;
 			continue;
@@ -1713,11 +1887,13 @@ static void remote_deferred_edit_record_locked(struct server_remote_impl* remote
 		if((chunk->state == REMOTE_CHUNK_RETAINED
 			|| chunk->state == REMOTE_CHUNK_PROMOTING)
 		   && arrival < chunk->arrival
-		   && remote_volume_contains(&chunk->wire, x, y, z))
+		   && remote_volume_contains(&chunk->wire, x, y, z)
+		   && !remote_action_between(remote, chunk, arrival, chunk->arrival))
 			covered = true;
 		for(uint8_t q = 0; !covered && q < chunk->queued_count; q++)
 			if(arrival < chunk->queued_arrival[q]
-			   && remote_volume_contains(&chunk->queued[q], x, y, z))
+			   && remote_volume_contains(&chunk->queued[q], x, y, z)
+			   && !remote_action_between(remote, chunk, arrival, chunk->queued_arrival[q]))
 				covered = true;
 		if(covered) {
 			remote->deferred_edits_superseded++;
@@ -1730,7 +1906,8 @@ static void remote_deferred_edit_record_locked(struct server_remote_impl* remote
 		uint16_t* link = &chunk->edit_head;
 		while(*link) {
 			struct remote_deferred_edit* e = remote_edit_at(remote, *link);
-			if(e->cell == cell) {
+			if(e->cell == cell
+			   && !remote_action_between(remote, chunk, e->arrival, arrival)) {
 				/* The later edit of this cell wins, and moves to its new
 				 * arrival position in the chain. */
 				uint16_t ref = remote_edit_detach_locked(remote, chunk, link, prev);
@@ -1836,6 +2013,8 @@ static void remote_deferred_edit_drain_chunk_locked(
 	while(chunk->edit_head) {
 		struct remote_deferred_edit* entry
 			= remote_edit_at(remote, chunk->edit_head);
+		if(remote_action_between(remote, chunk, 0, entry->arrival))
+			return;
 		int32_t x = chunk->chunk_x * 16 + (int32_t)((entry->cell >> 11) & 15u);
 		int32_t z = chunk->chunk_z * 16 + (int32_t)((entry->cell >> 7) & 15u);
 		uint8_t y = (uint8_t)(entry->cell & 127u);
@@ -1847,13 +2026,16 @@ static void remote_deferred_edit_drain_chunk_locked(
 		 * CRPC_SET_BLOCK is not just a cell write, it relights and touches
 		 * neighbours, so application order stays wire order). */
 		bool shadowed = entry->arrival < chunk->arrival
-			&& remote_volume_contains(&chunk->wire, x, y, z);
+			&& remote_volume_contains(&chunk->wire, x, y, z)
+			&& !remote_action_between(remote, chunk, entry->arrival, chunk->arrival);
 		bool blocked = false;
 		for(uint8_t q = 0; q < chunk->queued_count; q++) {
 			if(!remote_volume_contains(&chunk->queued[q], x, y, z))
 				continue;
-			if(entry->arrival < chunk->queued_arrival[q])
-				shadowed = true;
+			if(entry->arrival < chunk->queued_arrival[q]) {
+				if(!remote_action_between(remote, chunk, entry->arrival, chunk->queued_arrival[q]))
+					shadowed = true;
+			}
 			else
 				blocked = true;
 		}
@@ -1898,6 +2080,12 @@ void remote_apply_block_change(struct server_remote_impl* remote,
 									  uint8_t type, uint8_t metadata) {
 	thread_mutex_lock(&remote->lock);
 	bool resident = remote_chunk_resident_locked(remote, x, z);
+	if(resident) {
+		size_t i = remote_chunk_find_locked(remote,
+			(int32_t)floor((double)x / 16.0), (int32_t)floor((double)z / 16.0));
+		resident = !remote_action_between(remote, &remote->chunks[i], 0,
+			(remote->pump_packet_seq << 16) | remote->pump_packet_sub);
+	}
 	if(!resident)
 		remote_deferred_edit_record_locked(remote, x, y, z, type, metadata);
 	else {
@@ -1948,6 +2136,168 @@ static void remote_compute_heightmap(struct chunk_rpc_slot* slot) {
 		}
 }
 
+/* Registration is on the reader, before any later body may supersede its
+ * prefix. The pump only marks ready; it never waits in the receive FIFO. */
+bool remote_block_action_locked(struct server_remote_impl* r,
+	struct remote_event* event, bool ready) {
+	if(event->world_epoch != r->world_epoch)
+		return true; /* dimension clear already accounted for this queued event */
+	uint64_t arrival = event->seq << 16;
+	struct remote_block_action* a = NULL;
+	if(ready && arrival)
+		for(uint32_t i = 0; i < r->block_action_count; i++)
+			if(r->block_actions[i].arrival == arrival) {
+				a = &r->block_actions[i];
+				break;
+			}
+	if(!a) {
+		if(ready && event->block_action_registered)
+			return true; /* cap eviction already counted; never re-register */
+		if(r->block_action_count == REMOTE_BLOCK_ACTION_CAPACITY) {
+			/* Keep the head's prefix/deadline. Evict the oldest non-head. */
+			r->block_actions_exhausted++;
+			r->block_actions_dropped++;
+			r->block_action_report_dirty = true;
+			memmove(r->block_actions + 1, r->block_actions + 2,
+				(REMOTE_BLOCK_ACTION_CAPACITY - 2) * sizeof(*r->block_actions));
+			r->block_action_count--;
+		}
+		if(!arrival)
+			arrival = ++r->arrival_sequence << 16; /* direct dispatcher callers */
+		a = &r->block_actions[r->block_action_count++];
+		*a = (struct remote_block_action) {
+			.arrival = arrival, .epoch = event->world_epoch,
+			.x = event->packet.payload.note_block.x,
+			.y = event->packet.payload.note_block.y,
+			.z = event->packet.payload.note_block.z,
+			.b1 = event->packet.payload.note_block.instrument,
+			.b2 = event->packet.payload.note_block.pitch};
+		size_t index = remote_chunk_find_locked(r,
+			(int32_t)floor((double)a->x / 16.0), (int32_t)floor((double)a->z / 16.0));
+		bool present = false;
+		if(index != REMOTE_CHUNK_ENTRY_CAPACITY) {
+			struct remote_chunk* c = &r->chunks[index];
+			present = c->epoch == a->epoch && arrival >= c->residency_seq
+				&& !c->unload_pending
+				&& (c->installed || (c->wire.compressed && c->arrival < arrival));
+		}
+		a->cancelled = !present || a->y < 0 || a->y >= 128
+			|| a->epoch != r->world_epoch;
+	}
+	event->block_action_registered = true;
+	if(ready) {
+		a->ready = true;
+		remote_actions_step_locked(r);
+	}
+	return true;
+}
+
+/* Use the normal admission gates before waiting for an older body. A full
+ * carve or a view-edge clock must never make this bounded animation log
+ * hold the session hostage. The server's Packet52/53 still own block state.
+ * Policy: BRIEF-SOL-PKT54R2.md (maintainer signature remains pending). */
+static bool remote_action_can_promote(struct server_remote_impl* r,
+	const struct remote_chunk* c) {
+	if(c->state == REMOTE_CHUNK_PROMOTING)
+		return true; /* its resources have already been reserved */
+	uint64_t radius = r->admit_radius > 0 ? r->admit_radius
+		: SERVER_REMOTE_ADMIT_RADIUS_MAX;
+	if(r->have_admit_centre
+	   && remote_chunk_distance_locked(r, c) > radius + (c->installed ? 1u : 0u))
+		return false;
+	if(c->installed)
+		return remote_carve_can_replace_installed(c);
+	return r->resident_cols < REMOTE_RESIDENT_COLUMN_CAP(radius)
+		&& remote_carve_can_hold_column();
+}
+
+/* One small cumulative observer record, at most once/second, from the pump.
+ * Failed telemetry admission keeps dirty set for retry; no heartbeat/status
+ * struct growth and no reader-thread network/log work. */
+static void remote_actions_report_locked(struct server_remote_impl* r) {
+	if(!r->block_action_report_dirty
+	   || (r->block_action_report_waiting
+		   && !time_reached(time_get(), r->block_action_report_after)))
+		return;
+	r->block_action_report_waiting = true;
+	r->block_action_report_after = time_add_ms(time_get(), 1000);
+	char line[256];
+	snprintf(line, sizeof(line),
+		"{\"event\":\"mp_block_actions\",\"generation\":%u,"
+		"\"block_actions_degraded\":%u,\"block_action_timeouts\":%u,"
+		"\"block_actions_exhausted\":%u}",
+		r->generation, r->block_actions_degraded, r->block_action_timeouts,
+		r->block_actions_exhausted);
+	printf("%s\n", line);
+	r->block_action_report_dirty = hw_telemetry_active()
+		&& !hw_telemetry_emit_observer_retry(line);
+}
+
+static void remote_actions_step_locked(struct server_remote_impl* r) {
+	while(r->block_action_count && r->block_actions[0].ready && !r->stop_now) {
+		struct remote_block_action a = r->block_actions[0];
+		if(!a.cancelled && a.epoch == r->applied_epoch) {
+			bool blocked = false, degraded = false, timed_out = false;
+			for(size_t i = 0; i < REMOTE_CHUNK_ENTRY_CAPACITY; i++) {
+				struct remote_chunk* c = &r->chunks[i];
+				if(c->epoch != a.epoch || !remote_action_touches(&a, c->chunk_x, c->chunk_z))
+					continue;
+				if(c->wire.compressed && c->arrival < a.arrival) {
+					blocked = true;
+					if(!remote_action_can_promote(r, c))
+						degraded = true;
+				}
+				if(c->installed)
+					remote_deferred_edit_drain_chunk_locked(r, c);
+			}
+			if(blocked && !degraded) {
+				if(!r->block_action_waiting) {
+					r->block_action_waiting = true;
+					r->block_action_deadline = time_add_ms(time_get(), REMOTE_BLOCK_ACTION_WAIT_MS);
+				} else if(time_reached(time_get(), r->block_action_deadline)) {
+					r->block_action_timeouts++;
+					r->block_actions_dropped++;
+					r->block_action_report_dirty = true;
+					timed_out = true;
+				}
+				if(!timed_out)
+					return;
+			}
+			if(!timed_out) {
+				if(degraded) {
+					r->block_actions_degraded++;
+					r->block_action_report_dirty = true;
+				}
+				remote_dispatch_block_action(a.x, a.y, a.z, a.b1, a.b2);
+				r->block_actions_applied++;
+				/* A degraded dispatch may run ahead of an older pending body.
+				 * Keep its re-encoded installed prefix before that body. */
+				for(size_t i = 0; i < REMOTE_CHUNK_ENTRY_CAPACITY; i++) {
+					struct remote_chunk* c = &r->chunks[i];
+					if(c->installed && c->epoch == a.epoch
+					   && remote_action_touches(&a, c->chunk_x, c->chunk_z)
+					   && (!c->wire.compressed || c->arrival > a.arrival)
+					   && c->newest_applied < a.arrival)
+						c->newest_applied = a.arrival;
+				}
+			}
+		} else if(!a.cancelled && a.epoch == r->world_epoch)
+			return; /* consumer has not applied the dimension reset */
+		else
+			r->block_actions_dropped++;
+		r->block_action_count--;
+		memmove(r->block_actions, r->block_actions + 1,
+			r->block_action_count * sizeof(*r->block_actions));
+		r->block_action_waiting = false;
+		/* Release edits after the action, but never ahead of their bodies. */
+		for(size_t i = 0; i < REMOTE_CHUNK_ENTRY_CAPACITY; i++) {
+			struct remote_chunk* c = &r->chunks[i];
+			if(c->installed && c->state == REMOTE_CHUNK_RESIDENT)
+				remote_deferred_edit_drain_chunk_locked(r, c);
+		}
+	}
+}
+
 static bool remote_start_promotion_locked(struct server_remote_impl* remote) {
 	if(remote->promotion.active)
 		return true;
@@ -1963,13 +2313,27 @@ static bool remote_start_promotion_locked(struct server_remote_impl* remote) {
 	 * this, a column in the R+1 hysteresis band (not promoted, not demoted)
 	 * would hold the read thread until REMOTE_FOLD_WAIT_MS. A FULL head is
 	 * never given this bypass (its install allocates a replacement column). */
+	struct remote_block_action* action = remote_action_first(remote);
+	bool action_priority = false;
+	if(action && action->epoch == remote->applied_epoch)
+		for(size_t i = 0; i < REMOTE_CHUNK_ENTRY_CAPACITY; i++) {
+			struct remote_chunk* c = &remote->chunks[i];
+			if(c->state == REMOTE_CHUNK_RETAINED && !c->unload_pending
+			   && c->epoch == action->epoch && c->arrival < action->arrival
+			   && remote_action_touches(action, c->chunk_x, c->chunk_z)) {
+				best = i;
+				action_priority = true;
+				break;
+			}
+		}
 	bool fold_priority = false;
-	if(remote->fold.wait_active) {
+	if(!action_priority && remote->fold.wait_active) {
 		size_t wait_index = remote_chunk_find_locked(remote, remote->fold.wait_x,
 													 remote->fold.wait_z);
 		if(wait_index != REMOTE_CHUNK_ENTRY_CAPACITY
 		   && remote->chunks[wait_index].state == REMOTE_CHUNK_RETAINED
 		   && remote->chunks[wait_index].installed
+		   && !remote_action_between(remote, &remote->chunks[wait_index], 0, remote->chunks[wait_index].arrival)
 		   /* Partial heads only: a partial reuses the installed voxels, but
 		    * a FULL head installs through a replacement that allocates all
 		    * new chunks before releasing the old column (world.c), i.e.
@@ -1993,15 +2357,18 @@ static bool remote_start_promotion_locked(struct server_remote_impl* remote) {
 	size_t best_installed = REMOTE_CHUNK_ENTRY_CAPACITY;
 	uint64_t installed_distance = UINT64_MAX,
 			 installed_arrival = UINT64_MAX;
-	for(size_t i = 0; !fold_priority && i < REMOTE_CHUNK_ENTRY_CAPACITY; i++) {
+	for(size_t i = 0; !action_priority && !fold_priority && i < REMOTE_CHUNK_ENTRY_CAPACITY; i++) {
 		struct remote_chunk* chunk = &remote->chunks[i];
-		if(chunk->state != REMOTE_CHUNK_RETAINED)
+		if(chunk->state != REMOTE_CHUNK_RETAINED
+		   || remote_action_between(remote, chunk, 0, chunk->arrival))
 			continue;
 		/* A body of a dimension whose Respawn the consumer has not applied
 		 * yet waits: installing it now would put it into the OLD world and
 		 * CRPC_WORLD_RESET would throw it away (protocol 14 never re-sends). */
-		if(chunk->epoch != remote->applied_epoch)
+		if(chunk->epoch != remote->applied_epoch) {
+			remote_mp_trace(remote, chunk, HW_MT_WAIT, HW_MR_EPOCH);
 			continue;
+		}
 		uint64_t distance = remote_chunk_distance_locked(remote, chunk);
 		if(chunk->installed && !chunk->unload_pending
 		   && (!remote->have_admit_centre
@@ -2041,8 +2408,10 @@ static bool remote_start_promotion_locked(struct server_remote_impl* remote) {
 		 * not, the HARD CAP below is the backstop -- it does not depend on a
 		 * centre at all. */
 		if(remote->have_admit_centre
-		   && distance > (uint64_t)remote->admit_radius)
+		   && distance > (uint64_t)remote->admit_radius) {
+			remote_mp_trace(remote, chunk, HW_MT_WAIT, HW_MR_RADIUS);
 			continue;
+		}
 		if(best == REMOTE_CHUNK_ENTRY_CAPACITY || distance < best_distance
 		   || (distance == best_distance && chunk->arrival < best_arrival)) {
 			best = i;
@@ -2123,12 +2492,22 @@ static bool remote_start_promotion_locked(struct server_remote_impl* remote) {
 			best = best_installed;
 			start = true;
 		}
-		if(!start)
+		if(!start) {
+			if(best != REMOTE_CHUNK_ENTRY_CAPACITY)
+				remote_mp_trace(
+					remote, &remote->chunks[best], HW_MT_WAIT,
+					remote->resident_cols
+							>= REMOTE_RESIDENT_COLUMN_CAP(cap_radius) ?
+						HW_MR_CAP :
+						HW_MR_MEMORY);
 			return true;
+		}
 	}
 	struct chunk_rpc_slot* slot = clin_chunk_slot_try_acquire();
-	if(!slot)
+	if(!slot) {
+		remote_mp_trace(remote, &remote->chunks[best], HW_MT_WAIT, HW_MR_SLOT);
 		return true;
+	}
 	struct remote_chunk* chunk = &remote->chunks[best];
 	/* F5a (review finding L10): the inflate scratch comes out of the backing
 	 * reservation's scratch side budget, not MEM1 malloc -- 81,920 B per
@@ -2145,6 +2524,7 @@ static bool remote_start_promotion_locked(struct server_remote_impl* remote) {
 		inflated = mp_backing_scratch_acquire(MP_BACKING_SCRATCH_INFLATE,
 											  MP_CHUNK_INFLATED_CAP);
 	if(!inflated) {
+		remote_mp_trace(remote, chunk, HW_MT_WAIT, HW_MR_SCRATCH);
 		remote->retention_allocation_failures++;
 		clin_chunk_slot_release(slot);
 		return true;
@@ -2180,6 +2560,7 @@ static bool remote_start_promotion_locked(struct server_remote_impl* remote) {
 	remote->promotion_inflate_init_failures = 0;
 	promotion->stream_initialized = true;
 	chunk->state = REMOTE_CHUNK_PROMOTING;
+	remote_mp_trace(remote, chunk, HW_MT_PROMOTE, HW_MR_NONE);
 	return true;
 }
 
@@ -2231,6 +2612,7 @@ static bool remote_finish_promotion_locked(struct server_remote_impl* remote) {
 	 * discarded for a later one: it installs, then the chain continues. */
 	if(remote->event_count
 	   && remote->events[remote->event_head].seq < (chunk->arrival >> 16)) {
+		remote_mp_trace(remote, chunk, HW_MT_WAIT, HW_MR_EVENT_ORDER);
 		remote->promotion_publish_waits++;
 		return true;
 	}
@@ -2331,7 +2713,33 @@ static bool remote_finish_promotion_locked(struct server_remote_impl* remote) {
 	// never returns false (there is no pool to exhaust), so the old
 	// "retry next pump" deferral branch is now unreachable and removed --
 	// see clin_process_direct's declaration comment for the full pattern.
+#ifdef PLATFORM_WII
+	hw_mp_fill_column(wire->mp_fill_arrived_us, promotion->mp_fill_decoded_us);
+#endif
 	clin_process_direct_remote(&call);
+	if(hw_mp_trace_enabled()) {
+		uint32_t installed_us = hw_mp_trace_stamp();
+		int lo = full || expand ? 0 : (wire->y / 16) * 16;
+		int hi = full || expand ? 128 : wire->y + wire->sy;
+		for(int y = lo; y < hi; y += 16) {
+			struct chunk* c = world_find_chunk(
+				&gstate.world, chunk->chunk_x * 16, y, chunk->chunk_z * 16);
+			if(c)
+				hw_mp_trace_bind(c,
+								 (struct hw_mp_trace_record) {
+									 .us = installed_us,
+									 .connection = remote->mp_trace_connection,
+									 .epoch = chunk->epoch,
+									 .packet = chunk->arrival >> 16,
+									 .x = chunk->chunk_x,
+									 .y = y / 16,
+									 .z = chunk->chunk_z,
+									 .generation = c->dirty_generation});
+		}
+	}
+#ifdef PLATFORM_WII
+	hw_mp_fill_column(0, 0);
+#endif
 	/* hw1030g: a body covering the watched cell IS the server's answer for
 	 * that cell -- record it before the parked edits below replay on top. */
 	remote_record_watch_body_locked(remote, wire, promotion->inflated);
@@ -2375,6 +2783,7 @@ static bool remote_finish_promotion_locked(struct server_remote_impl* remote) {
 		? REMOTE_CHUNK_RETAINED
 		: REMOTE_CHUNK_RESIDENT;
 	memset(promotion, 0, sizeof(*promotion));
+	remote_actions_step_locked(remote);
 	return true;
 }
 
@@ -2413,6 +2822,25 @@ void remote_emit_load_completion_locked(struct server_remote_impl* remote) {
 }
 
 bool remote_promotion_step_locked(struct server_remote_impl* remote) {
+	remote_actions_step_locked(remote);
+	remote_actions_report_locked(remote);
+	if(remote->stop_now)
+		return false;
+#ifdef PLATFORM_WII
+	/* A bounded census once per second, under the already-held remote lock. */
+	static uint32_t mp_fill_sample;
+	uint32_t mp_fill_now = hw_mp_fill_stamp();
+	if(mp_fill_now && mp_fill_now - mp_fill_sample >= 1000000u) {
+		mp_fill_sample = mp_fill_now;
+		unsigned retained = 0;
+		for(unsigned i = 0; i < REMOTE_CHUNK_ENTRY_CAPACITY; i++)
+			if(remote->chunks[i].state == REMOTE_CHUNK_RETAINED
+			   || remote->chunks[i].state == REMOTE_CHUNK_PROMOTING)
+				retained++;
+		hw_mp_fill_queue(0, retained);
+	}
+	if(mp_fill_now) hw_mp_fill_queue(1, remote->event_count);
+#endif
 	/* W2: ONE deferred-log compaction per pump, BEFORE promotion (design
 	 * section 2.5). Before, because a compaction is the cheap way to relieve
 	 * both pressures this pump can face -- log slots and backing bytes -- and
@@ -2439,62 +2867,97 @@ bool remote_promotion_step_locked(struct server_remote_impl* remote) {
 	struct remote_chunk* chunk = &remote->chunks[promotion->entry];
 	if(promotion->ready_to_publish)
 		return remote_finish_promotion_locked(remote);
-	if(promotion->stream.total_out > chunk->wire.inflated_length) {
-		remote_latch_protocol_end_locked(remote);
-		set_reason_locked(remote, "remote Packet51 inflated length overflow");
-		remote->stop_now = true;
-		close_socket_locked(remote);
-		thread_cond_broadcast(&remote->write_signal);
-		remote_promotion_cancel_locked(remote, false);
-		return false;
-	}
-	size_t remaining = chunk->wire.inflated_length
-		- (size_t)promotion->stream.total_out;
-	size_t budget = remaining < REMOTE_PROMOTION_OUTPUT_BUDGET
-		? remaining : REMOTE_PROMOTION_OUTPUT_BUDGET;
-	if(budget == 0) {
-		/* Consume the zlib trailer without granting room for another decoded
-		 * byte. Any write to this one-byte sentinel proves an oversized stream. */
-		promotion->stream.next_out = &promotion->overflow_byte;
-		promotion->stream.avail_out = 1;
-	} else {
-		promotion->stream.next_out
-			= promotion->inflated + promotion->stream.total_out;
-		promotion->stream.avail_out = (uInt)budget;
-	}
-	uLong before = promotion->stream.total_out;
-	int result = inflate(&promotion->stream, Z_NO_FLUSH);
-	remote->inflated_bytes_frame
-		+= (size_t)(promotion->stream.total_out - before);
-	if(result != Z_OK && result != Z_STREAM_END) {
-		remote_latch_protocol_end_locked(remote);
-		set_reason_locked(remote, "remote Packet51 zlib failure");
-		remote->stop_now = true;
-		close_socket_locked(remote);
-		thread_cond_broadcast(&remote->write_signal);
-		remote_promotion_cancel_locked(remote, false);
-		return false;
-	}
-	if(result == Z_STREAM_END) {
-		if(promotion->stream.total_out != chunk->wire.inflated_length
-		   || promotion->stream.avail_in != 0) {
+	bool scheduling = config_read_int(&gstate.config_user,
+		"experimental.mp_fill_scheduling_int", 0) == 1;
+	ptime_t frame_start = scheduling ? time_get() : (ptime_t){0};
+	unsigned slices = 0;
+	do {
+		slices++;
+		if(promotion->stream.total_out > chunk->wire.inflated_length) {
 			remote_latch_protocol_end_locked(remote);
-			set_reason_locked(remote, "remote Packet51 inflated length mismatch");
+			set_reason_locked(remote, "remote Packet51 inflated length overflow");
 			remote->stop_now = true;
 			close_socket_locked(remote);
 			thread_cond_broadcast(&remote->write_signal);
 			remote_promotion_cancel_locked(remote, false);
 			return false;
 		}
-		promotion->ready_to_publish = true;
-		return remote_finish_promotion_locked(remote);
-	}
-	if(promotion->stream.avail_out != 0 && promotion->stream.avail_in == 0) {
-		remote_latch_protocol_end_locked(remote);
-		kill_connection_locked(remote, "remote Packet51 truncated zlib stream");
-		remote_promotion_cancel_locked(remote, false);
-		return false;
-	}
+		size_t remaining = chunk->wire.inflated_length
+			- (size_t)promotion->stream.total_out;
+		size_t budget = remaining < REMOTE_PROMOTION_OUTPUT_BUDGET
+			? remaining : REMOTE_PROMOTION_OUTPUT_BUDGET;
+		if(budget == 0) {
+			/* Consume the zlib trailer without granting room for another decoded
+			 * byte. Any write to this one-byte sentinel proves an oversized stream. */
+			promotion->stream.next_out = &promotion->overflow_byte;
+			promotion->stream.avail_out = 1;
+		} else {
+			promotion->stream.next_out
+				= promotion->inflated + promotion->stream.total_out;
+			promotion->stream.avail_out = (uInt)budget;
+		}
+		uLong before = promotion->stream.total_out;
+#ifdef PLATFORM_WII
+		uint32_t mp_fill_begin = chunk->wire.mp_fill_arrived_us ? hw_mp_fill_stamp() : 0;
+#endif
+		int result = inflate(&promotion->stream, Z_NO_FLUSH);
+		if(hw_mp_trace_enabled())
+			hw_mp_trace_push((struct hw_mp_trace_record) {
+				.connection = remote->mp_trace_connection,
+				.epoch = chunk->epoch,
+				.packet = chunk->arrival >> 16,
+				.x = chunk->chunk_x,
+				.y = -1,
+				.z = chunk->chunk_z,
+				.stage = HW_MT_INFLATE_STEP,
+				.generation = (uint32_t)promotion->stream.total_out});
+#ifdef PLATFORM_WII
+		if(mp_fill_begin)
+			hw_mp_fill_note(HW_MF_INFLATE, hw_mp_fill_stamp() - mp_fill_begin);
+#endif
+		remote->inflated_bytes_frame
+			+= (size_t)(promotion->stream.total_out - before);
+		if(result != Z_OK && result != Z_STREAM_END) {
+			remote_latch_protocol_end_locked(remote);
+			set_reason_locked(remote, "remote Packet51 zlib failure");
+			remote->stop_now = true;
+			close_socket_locked(remote);
+			thread_cond_broadcast(&remote->write_signal);
+			remote_promotion_cancel_locked(remote, false);
+			return false;
+		}
+		if(result == Z_STREAM_END) {
+			if(promotion->stream.total_out != chunk->wire.inflated_length
+			   || promotion->stream.avail_in != 0) {
+				remote_latch_protocol_end_locked(remote);
+				set_reason_locked(remote, "remote Packet51 inflated length mismatch");
+				remote->stop_now = true;
+				close_socket_locked(remote);
+				thread_cond_broadcast(&remote->write_signal);
+				remote_promotion_cancel_locked(remote, false);
+				return false;
+			}
+#ifdef PLATFORM_WII
+			promotion->mp_fill_decoded_us = chunk->wire.mp_fill_arrived_us ? hw_mp_fill_stamp() : 0;
+			if(promotion->mp_fill_decoded_us)
+				hw_mp_fill_note(HW_MF_DECODE,
+					promotion->mp_fill_decoded_us - chunk->wire.mp_fill_arrived_us);
+#endif
+			remote_mp_trace(remote, chunk, HW_MT_INFLATED, HW_MR_NONE);
+			promotion->ready_to_publish = true;
+			return remote_finish_promotion_locked(remote);
+		}
+		if(promotion->stream.avail_out != 0 && promotion->stream.avail_in == 0) {
+			remote_latch_protocol_end_locked(remote);
+			kill_connection_locked(remote, "remote Packet51 truncated zlib stream");
+			remote_promotion_cancel_locked(remote, false);
+			return false;
+		}
+		/* Completion/publication veto returns above: never spend another
+		 * body's budget, bypass admission, or spin on a held publication. */
+	} while(scheduling
+	        && (s_promotion_test_slice_us ? slices * s_promotion_test_slice_us
+	            : time_diff_us(frame_start, time_get())) < REMOTE_PROMOTION_FRAME_US);
 	return true;
 }
 
@@ -3326,7 +3789,7 @@ static bool remote_compact_one_locked(struct server_remote_impl* remote,
 	for(size_t index = 0; index < REMOTE_CHUNK_ENTRY_CAPACITY; index++) {
 		struct remote_chunk* chunk = &remote->chunks[index];
 		uint16_t tally = chunk->edit_count;
-		if(!tally)
+		if(!tally || remote_action_between(remote, chunk, 0, UINT64_MAX))
 			continue;
 		/* BACKED, or bodyless (REL-MP-FIX2b: the pre-chunk base). An
 		 * installed column has no parked edits worth folding (they drain
@@ -3447,6 +3910,8 @@ void remote_residency_step_locked(struct server_remote_impl* remote) {
 		 * by prepending the re-encode ahead of it. */
 		if(!chunk->installed)
 			continue;
+		if(remote_action_between(remote, chunk, 0, UINT64_MAX))
+			continue; /* pin ALL queued actions' complete dependency squares */
 		if(chunk->state == REMOTE_CHUNK_PROMOTING)
 			continue; /* its own pending body is mid-decode */
 		if(chunk->unload_pending)

@@ -99,9 +99,17 @@ static void case_run(bool refuse) {
 	retry_server = refuse;
 	tape = fopen("split-offer-piston-pc.ndjson", "w"); assert(tape);
 	split_offer_piston_arm(&cfg, &hooks);
-	ptime_t start = time_get();
+	/* SOP-PLAYCLOCK: one driver frame per server update, so the driver's
+	 * clock is the frame count (50 ms per 20 Hz frame), not the wall clock.
+	 * The driver's 30 s play leg is then 600 updates whatever the PC load, and
+	 * its ">= 300 updates in the window" check (play_window_short) measures
+	 * the server, not this PC's load: with wall time, > 100 ms per iteration
+	 * gives < 300 updates (the reproduced mechanism of the 9003de969 -j8
+	 * gate's play_window_short, FLAKES.md SOP-PLAYCLOCK). The
+	 * probe's play_ms stays wall clock; 600 uninterrupted 50 ms sleeps keep
+	 * it >= 30 s. */
 	for(unsigned i = 0; i < 7000 && !split_offer_piston_finished(); i++) {
-		uint32_t ms = (uint32_t)time_diff_ms(start, time_get());
+		uint32_t ms = i * 50u;
 		struct vehicle_smoke_actions a;
 		split_offer_piston_frame(&(struct vehicle_smoke_ctx) {
 			.host = &gstate.players[0], .guest = &gstate.players[1],

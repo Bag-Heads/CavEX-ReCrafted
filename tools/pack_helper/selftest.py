@@ -76,10 +76,12 @@ def _write_wav(path):
 
 def _write_synthetic_source(folder):
     (folder / "gui").mkdir(parents=True)
+    (folder / "item").mkdir(parents=True)
     Image.new("RGBA", (512, 512), (173, 116, 42, 255)).save(folder / "terrain.png")
     Image.new("RGBA", (512, 512), (45, 67, 89, 255)).save(folder / "gui/gui.png")
     Image.new("RGBA", (512, 512), (210, 220, 230, 255)).save(folder / "gui/icons.png")
     Image.new("RGBA", (512, 512), (120, 80, 40, 255)).save(folder / "gui/items.png")
+    Image.new("RGBA", (64, 32), (120, 80, 40, 255)).save(folder / "item/boat.png")
 
 
 def run(report):
@@ -110,7 +112,7 @@ def run(report):
                 raise ValueError(str(prepared["errors"]))
             output = Path(prepared["path"])
             expected = {"terrain.png", "gui/gui.png", "gui/icons.png", "gui/items.png",
-                        "gui_2.png", "anim.png", "sound/step/grass1.wav",
+                        "gui_2.png", "anim.png", "item/boat.png", "sound/step/grass1.wav",
                         # The packaged smoke must prove the optional composer
                         # works, rather than silently taking its warning path.
                         "gui/nether-background.png", "gui/nether-background.md"}

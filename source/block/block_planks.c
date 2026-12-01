@@ -42,7 +42,7 @@ static uint8_t getTextureIndex(struct block_info* this, enum side side) {
 }
 
 struct block block_planks = {
-	.name = "Planks",
+	.name = "Wooden Planks",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,

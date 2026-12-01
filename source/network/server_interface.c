@@ -198,18 +198,34 @@ enum convert_phase {
 static unsigned convert_phase;
 static uint64_t convert_next_ticket;
 static struct svin_convert_result convert_result;
-static char convert_path[SVIN_CONVERT_PATH_MAX];
+static struct svin_convert_request convert_request;
 
-uint64_t svin_convert_request(const char* path) {
-	if(!svin_local_motion_on || !path || !path[0]
-	   || strlen(path) >= sizeof convert_path || convert_next_ticket == UINT64_MAX
+/* A request is admitted only whole: both paths NUL-terminated inside their
+ * fields, the world path non-empty, a backup path non-empty when named. */
+static bool svin_convert_request_valid(const struct svin_convert_request* req) {
+	return req && memchr(req->path, 0, sizeof req->path) && req->path[0]
+		&& (!req->has_backup
+			|| (memchr(req->backup_path, 0, sizeof req->backup_path)
+				&& req->backup_path[0]));
+}
+
+uint64_t svin_convert_request_typed(const struct svin_convert_request* req) {
+	if(!svin_local_motion_on || !svin_convert_request_valid(req)
+	   || convert_next_ticket == UINT64_MAX
 	   || __atomic_load_n(&convert_phase, __ATOMIC_ACQUIRE) != CONVERT_IDLE)
 		return 0;
-	strcpy(convert_path, path);
+	convert_request = *req;
 	convert_result = (struct svin_convert_result){
 		.ticket = ++convert_next_ticket, .outcome = SVIN_CONVERT_PENDING};
 	__atomic_store_n(&convert_phase, CONVERT_QUEUED, __ATOMIC_RELEASE);
 	return convert_result.ticket;
+}
+
+uint64_t svin_convert_request(const char* path) {
+	struct svin_convert_request req;
+	if(!svin_convert_request_encode(&req, path, NULL, 0, NULL))
+		return 0;
+	return svin_convert_request_typed(&req);
 }
 
 bool svin_convert_cancel(uint64_t ticket) {
@@ -229,7 +245,8 @@ bool svin_convert_cancel(uint64_t ticket) {
 	}
 }
 
-bool svin_convert_take(uint64_t* ticket, const char** path, bool* cancelled) {
+bool svin_convert_take_typed(uint64_t* ticket,
+	const struct svin_convert_request** req, bool* cancelled) {
 	unsigned phase = __atomic_load_n(&convert_phase, __ATOMIC_ACQUIRE);
 	for(;;) {
 		if(phase != CONVERT_QUEUED && phase != CONVERT_CANCEL_QUEUED)
@@ -239,11 +256,19 @@ bool svin_convert_take(uint64_t* ticket, const char** path, bool* cancelled) {
 		if(__atomic_compare_exchange_n(&convert_phase, &phase, desired, false,
 			__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 			*ticket = convert_result.ticket;
-			*path = convert_path;
+			*req = &convert_request;
 			*cancelled = cancel;
 			return true;
 		}
 	}
+}
+
+bool svin_convert_take(uint64_t* ticket, const char** path, bool* cancelled) {
+	const struct svin_convert_request* req;
+	if(!svin_convert_take_typed(ticket, &req, cancelled))
+		return false;
+	*path = req->path;
+	return true;
 }
 
 bool svin_convert_finish(uint64_t ticket, enum svin_convert_outcome outcome,
@@ -1095,6 +1120,11 @@ bool svin_rpc_send_from(struct server_rpc_source source, struct server_rpc* call
 					   && call->type != SRPC_BLOCK_PLACE
 					   && call->type != SRPC_ENTITY_ATTACK
 					   && call->type != SRPC_ENTITY_USE
+					   /* MINECART-P2: an admitted guest rides empty carts
+					    * (EntityMinecart.interact mounts any player); the
+					    * server re-validates the guest body and the cart. */
+					   && call->type != SRPC_MINECART_RIDE_INTENT
+					   && call->type != SRPC_MINECART_CONTROL
 					   && call->type != SRPC_PLAYER_STATE)))))) {
 		/* host_vehicle_smoke_8m: a slot-1 RPC refused at this closed mailbox
 		 * gate, observed on the calling (main) thread. Dormant: one load. */

@@ -52,6 +52,9 @@ void daytime_sky_colors_dimension(float time, int dimension, vec3 top_plane,
 // Same, plus Beta's lightning sky flash amount (0 = none; see daytime.c).
 void daytime_sky_colors_flash(float time, int dimension, float flash,
 							  vec3 top_plane, vec3 bottom_plane, vec3 atmosphere);
+/* Render-only ticks within a day, retaining sub-tick precision at large clocks.
+ * Gameplay skylight uses daytime_skylight_subtracted_at's integer clock. */
+float daytime_render_ticks(uint64_t world_time, float partial);
 float daytime_get_time(void);
 
 // Beta 1.7.3 World.calculateSkylightSubtracted() [decompile 740c583, World.java:999],

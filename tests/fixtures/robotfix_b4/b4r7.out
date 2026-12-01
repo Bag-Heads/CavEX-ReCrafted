@@ -1,0 +1,29 @@
+== snapshot
+rc=0
+{"entries": 199, "status": "PASS"}
+== corrupt dry-run
+{"chunk": [0, 0], "damaged_sha256": "5553ec17a53c00506d03a31eb4587c5e2378a04dd56e83c6ef061335dbefa464", "fixture_hashes": {"level.dat": "d7ca3f92cb604c3fadbdf97d1b3e85dc0de6e3b2d51c4df5c92b18005fd650ae", "region": null, "region/r.-1.-1.mcr": "91e2bd7093ce70b649fcdb5180c80389db558c2beadfef0ace0dcf56f
+== corrupt real
+                        ~~~~~~~~~^^^^^^
+  File "C:\tmp\cavex-jobs\fix012-1104\wii\b4clone\tools\new_player_fixtures.py", line 426, in line
+    byte = sock.recv(1)
+ConnectionResetError: [WinError 10054] An existing connection was forcibly closed by the remote host
+== journey
+== back to stage
+stage-open
+== verify-recovery
+    ~~~~^^
+  File "C:\tmp\cavex-jobs\fix012-1104\wii\b4clone\tools\new_player_card.py", line 404, in main
+    result = f.remote_verify_recovery(a.remote, a.backup, a.run_id, device=a.device, port=a.port)
+  File "C:\tmp\cavex-jobs\fix012-1104\wii\b4clone\tools\new_player_fixtures.py", line 858, in remote_verify_recovery
+    raise ValueError("remote fixture staging incomplete")
+ValueError: remote fixture staging incomplete
+== restore-fixture
+[stage-delete] ConnectionResetError: [WinError 10054] An existing connection was forcibly closed by the remote host; retry 1/4
+[stage-delete] ConnectionResetError: [WinError 10054] An existing connection was forcibly closed by the remote host; retry 1/4
+[stage-worlds] ConnectionResetError: [WinError 10054] An existing connection was forcibly closed by the remote host; retry 1/4
+{"absent_world": "sd:/apps/cavex-recrafted/saves/NPJ_R7_remote_1107", "removed": ["sd:/apps/cavex-recrafted/saves/NPJ_R7_remote_1107/level.dat", "sd:/apps/cavex-recrafted/saves/NPJ_R7_remote_1107/level.dat.tmp"], "run_id": "r7-remote", "status": "PASS"}
+== cleanup/compare
+extras top-level: |
+snapshot 199 live 199 nbad 0 [] extra 0 []
+R7_DONE

@@ -235,6 +235,41 @@ void server_transfer_column_inserted(struct server_world* w, w_coord_t x,
 void server_transfer_column_wait_reset(struct server_world* w);
 bool server_transfer_column_waiting(const struct server_world* w);
 
+/* ROLLBACK-RESTORE-STUCK (Sol R118 P1; maintainer 2026-11-15): RESTORING is
+ * bounded. After SERVER_TRANSFER_RESTORE_DEGRADE_TICKS steps with no progress,
+ * a stall on a source column OUTSIDE the actor's 3x3 core (its collision core
+ * is never drained) finishes the rollback with restore_radius 1 (Tier A: the
+ * ordinary near pass retries the rest). After SERVER_TRANSFER_RESTORE_TERMINAL_TICKS
+ * more, any stall ends the session behind the terminal load-failure barrier
+ * (Tier B: nothing further published or saved; a read-side stall first lets
+ * a running autosave sweep finish). 1200 ticks = 60 s each. */
+/* B32 size: the restore-stall tiers are a cold path (a stuck rollback);
+ * their helpers are kept out of line and size-optimised. */
+#if defined(__GNUC__)
+#define SERVER_TRANSFER_COLD __attribute__((noinline, optimize("Os")))
+#else
+#define SERVER_TRANSFER_COLD
+#endif
+#define SERVER_TRANSFER_RESTORE_DEGRADE_TICKS 1200u
+#define SERVER_TRANSFER_RESTORE_TERMINAL_TICKS 1200u
+#define SERVER_TRANSFER_RESTORE_TERMINAL_REASON \
+	"Portal travel could not finish: save card error"
+enum server_transfer_restore_stall {
+	SERVER_TRANSFER_STALL_NONE = 0,
+	SERVER_TRANSFER_STALL_DST_UNLOAD,	/* destination UNLOAD refused (inbox) */
+	SERVER_TRANSFER_STALL_DST_SAVE,		/* destination trim save failed (write) */
+	SERVER_TRANSFER_STALL_SRC_LOAD,		/* source column not loaded/populated */
+	SERVER_TRANSFER_STALL_SRC_SEND,		/* source column not accepted (inbox) */
+	SERVER_TRANSFER_STALL_DEPARTED,		/* departed owner's cursor (inbox) */
+	SERVER_TRANSFER_STALL_CORE = 0x80,	/* flag: inside the actor's 3x3 core */
+};
+/* Tier B's barrier (server_local.c): set load_failure_terminal and publish one
+ * CRPC_LOAD_FAILED carrying `reason`. Idempotent. */
+void server_local_transfer_terminal(struct server_local* s, const char* reason);
+/* Whether an autosave chunk sweep is still armed (Tier B waits for it on a
+ * read-side stall so level.dat is never left ahead of its chunks). */
+bool server_local_autosave_sweep_armed(const struct server_local* s);
+
 /* M4: the client shows a HUD notice for CLIENT_HUD_NOTICE_MS (3 s); the
  * travelling notice is re-sent every 2.5 s so it stays up for the whole wait
  * (PREPARE + the two client round trips, up to ~60 s) instead of silence. */
@@ -250,6 +285,12 @@ struct server_transfer_txn {
 	bool hold_end_restored; /* rollback END waits for source client terrain */
 	w_coord_t source_cx, source_cz;
 	uint8_t restore_radius; /* fixed at rollback; sent with restored-source END */
+	/* ROLLBACK-RESTORE-STUCK: consecutive RESTORING steps with no progress
+	 * (reset by any column trimmed or sent) and the last stall's cause
+	 * (enum server_transfer_restore_stall, | SERVER_TRANSFER_STALL_CORE when
+	 * the column is in the actor's 3x3 core). Both fill existing padding. */
+	uint8_t restore_stall_cause;
+	uint16_t restore_stall_ticks;
 	uint32_t id;
 	uint8_t actor_slot; /* ACTOR_SLOT_HOST / ACTOR_SLOT_GUEST */
 	uint64_t actor_generation;
@@ -337,6 +378,11 @@ server_transfer_outcome(const struct server_local* s, uint32_t request_id);
 /* Any transaction open in this session (C3 need #5: join / respawn / checkpoint
  * refuse while true, exactly like world_switch_phase != IDLE). */
 bool server_transfer_active(const struct server_local* s);
+/* C83: rolls back every open transaction not already RESTORING through the
+ * ordinary rollback path (as a session release does), so none can reach a
+ * travel checkpoint any more; returns how many. The autosave calls it when
+ * its travel hold expires (server_local.c). Server thread only. */
+unsigned server_transfer_abort_open(struct server_local* s);
 /* The client's answers (SRPC_CAPACITY_REPLY / SRPC_LANDING_READY, routed from
  * the server RPC switch). A reply that names no open transaction, or a
  * landing for another world instance, is ignored (stale). */
@@ -374,6 +420,9 @@ bool server_local_worlds_checkpoint_secondary(struct server_local* s);
  * source world, stamped WORLD_RESET for the destination, the destination's
  * sent claims dropped unless the host joins the guest's live world). */
 void server_local_host_transfer_publish(struct server_local* s, uint8_t src_slot);
+/* Profile-scoped S4 observation; never changes transfer or unload ownership. */
+void server_local_portal_quit_trace(struct server_local* s, const char* marker,
+	uint32_t input_ready_epoch);
 /* M2(d): a world slot the client was told to release (the vacated-world
  * drain's CRPC_WORLD_RELEASE) no longer needs its committed capacity
  * reservation: its ticket is released. */
@@ -466,6 +515,9 @@ void server_local_world_service_stats(const struct server_local* s, uint8_t slot
 uint64_t server_local_session_sleep_ticks(const struct server_local* s);
 
 #ifdef CAVEWII_SERVER_LOCAL_TEST
+struct server_chunk;
+bool server_transfer_test_spawner_column(struct server_local* s,
+	struct server_world* w, struct server_chunk* sc, int cx, int cz);
 enum server_transfer_fault {
 	SERVER_TRANSFER_FAULT_NONE = 0,
 	SERVER_TRANSFER_FAULT_ADMISSION,   /* destination admission fails */
@@ -479,6 +531,16 @@ void server_transfer_test_fault(enum server_transfer_fault f);
  * client inbox were full. */
 void server_transfer_test_refuse_capacity_sends(unsigned n);
 void server_transfer_test_set_carve_free(size_t bytes);
+/* ROLLBACK-RESTORE-STUCK test seam: the next `count` RESTORING attempts of
+ * `kind` fail as the production call would (UINT_MAX = persistent, 0 = off):
+ * SOURCE_LOAD = server_world_ensure_populated of a source ring column,
+ * DST_SAVE = the destination trim's server_world_save_chunk. */
+enum server_transfer_restore_fail {
+	SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD = 0,
+	SERVER_TRANSFER_RESTORE_FAIL_DST_SAVE = 1,
+};
+void server_transfer_test_fail_restore(enum server_transfer_restore_fail kind,
+									   unsigned count);
 #endif
 
 #endif

@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import socket
@@ -15,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -100,12 +104,18 @@ MENUS_DWELL_STEP_SPENT = {
           "(+2: STEP_NP_TEXPACKS_SCROLL / _SCROLL_DWELL, D-pad DOWN to the "
           "last pack row and a capture dwell there); a run graded against "
           "159 stops 2 steps short of the no-pointer leg's terminal ordinal"),
+    161: ("the hw1030i value, left behind by WALKER-CREATIVE (+12: the "
+          "Creative leg STEP_CPK_DWELL..STEP_CPK_WAIT_INGAME after the "
+          "inventory leg -- a Creative world's inventory button opens the "
+          "Creative picker); a run graded against 161 stops 12 steps short of "
+          "the no-pointer leg's terminal ordinal"),
 }
-# Hand-counted hw1030i: title/packs 0..23, Select/Create 24..48, world/sign
-# 49..58, inventory 59..76, containers 77..107, pause/quit 108..126,
-# no-pointer 127..161, STEP_DONE 162, STEP_COUNT 163. The gate is
-# STEP_NP_LEG_DONE, not DONE.
-MENUS_DWELL_STEP_CONTRACT = 161
+# Hand-counted WALKER-CREATIVE: title/packs 0..23, Select/Create 24..48,
+# world/sign 49..58, inventory 59..76, Creative picker leg 77..88 (a
+# target_creative run only; a survival run jumps 76 -> 89), containers
+# 89..119, pause/quit 120..138, no-pointer 139..173, STEP_DONE 174,
+# STEP_COUNT 175. The gate is STEP_NP_LEG_DONE, not DONE.
+MENUS_DWELL_STEP_CONTRACT = 173
 
 # ---- the WALKER PROOF fields (push-0921 A11, review A9-3) ----------------
 # min_map_step is a HIGH-WATER MARK: the no-pointer leg reaches its terminal
@@ -167,9 +177,22 @@ NP_FLAG_NAMES = {
 
 from split_offer_piston_evidence import SplitOfferPistonEvidence, PROFILE as OFFER_PISTON_PROFILE
 from save_reload_evidence import SaveReloadEvidence, PROFILE as SAVE_RELOAD_PROFILE
+from split_menus_perf_evidence import (SplitMenusPerfEvidence, PROFILE as SPLIT_MENUS_PERF_PROFILE,
+                                       EVENT as SPLIT_MENUS_PERF_EVENT)
+from pickup_reload_evidence import (PickupReloadEvidence, load_cut_result as pickup_load_cut_result,
+                                    PROFILE as PICKUP_RELOAD_PROFILE, CUT_HELPER as PICKUP_CUT_HELPER,
+                                    CUT_ACTION as PICKUP_CUT_ACTION)
+# After the hard-cycle command returns, lines already in the socket buffer may
+# still be read for this long; anything later means the console kept running.
+PICKUP_CUT_DRAIN_S = 2.0
+from leak_judge import LeakJudge
+from soak_distance import SoakDistance
+from new_player_evidence import NewPlayerEvidence, requested_config
 
 VEHICLE_SMOKE_PROFILE = "host_vehicle_smoke_8m"
 PROFILES = {
+    "new_player_journey": {"duration": 1830, "min_hb": 30, "expect_dump": False,
+                           "scenario": "new_player_journey"},
     OFFER_PISTON_PROFILE: {"duration": 120, "min_hb": 10, "expect_dump": False, "scenario": None},
     VEHICLE_SMOKE_PROFILE: {"duration": 480, "min_hb": 10,
                             "expect_dump": False, "scenario": None},
@@ -218,6 +241,29 @@ PROFILES = {
     # covers the connect-window lag like pool_selftest_3m.
     SAVE_RELOAD_PROFILE: {"duration": 210, "min_hb": 30, "expect_dump": False,
                           "scenario": "save_reload"},
+    # SPLITMENU-PERF (tools/split_menus_perf_evidence.py): the menu frame-time
+    # measurement robot -- full screen then split, six menus each, one
+    # frame-time row per menu. The driver completes the run (290 s cap in a
+    # 300 s device window); 330 covers the connect lag. NO frame-time budget
+    # is graded: the rows carry numbers, the threshold is the lead's.
+    SPLIT_MENUS_PERF_PROFILE: {"duration": 330, "min_hb": 60, "expect_dump": False,
+                               "scenario": "split_menus_perf"},
+    # PICKUP-WII-ROW (tools/pickup_reload_evidence.py): two collector runs.
+    # Cut leg (--pickup-cut): the collector runs the rig's fixed hard_cycle once
+    # the rows show the pickup chunk written after the pickup; the staged
+    # device cap is 360 s. Reload leg (--pickup-cut-result): ends at
+    # profile_done (staged 90 s).
+    PICKUP_RELOAD_PROFILE: {"duration": 400, "min_hb": 20, "expect_dump": False,
+                            "scenario": "pickup_reload"},
+    # NETHER-DEATH-PROFILE (NetherDeathEvidence below): the driver completes
+    # the run (170 s cap in a 180 s device window); 210 covers the connect lag
+    # like save_reload_3m.
+    "split_nether_death_3m": {"duration": 210, "min_hb": 30, "expect_dump": False,
+                              "scenario": "nether_death"},
+    # GUEST-RESPAWN-PROFILE (GuestRespawnEvidence below): the same shape --
+    # the driver completes the run (170 s cap in a 180 s device window).
+    "split_guest_respawn_3m": {"duration": 210, "min_hb": 30, "expect_dump": False,
+                               "scenario": "guest_respawn"},
     "menus_dwell": {"duration": 240, "min_hb": 200, "expect_dump": False,
                     "scenario": "menus",
                     "min_map_step": MENUS_DWELL_STEP_CONTRACT},
@@ -441,6 +487,12 @@ PROFILES = {
 SPLIT_PROFILES = ("split_anchor_6m", "split_play_2m", "split_play_8m",
                   "split_actions_6m", "split_recovery_6m",
                   "split_portal_quit_4m", "split_dims_6m", "split_regrow_8m")
+# PERF-STALL (2026-11-13): consecutive measured heartbeats (~1 Hz) with a
+# frozen LOCAL server_time before a run FAILs server_time_stalled. PASS tapes
+# top out at 10 (pause-menu save); b41_ps froze for 182. Only heartbeats that
+# carry "paused": false are judged. See Collector.note_server_time_stall.
+SERVER_TIME_STALL_BEATS = 30
+
 # The ANCHOR observer (two residency anchors, readiness latch, measured window,
 # per-frame evidence) is what the device emits for the split PERFORMANCE/
 # residency profiles. split_recovery_6m is a FUNCTIONAL profile: the device arms
@@ -508,14 +560,24 @@ SPLIT_RECOVERY_MARKERS = (
     ("p0", "guest_admitted", 1),
     ("p0", "block_placed", 3),
     ("p0", "baseline", 2),
+    # ROBOT-SPLITMENU (2026-11-22): the five markers of the three
+    # SPLITMENU-HUD-2 frames sit INSIDE P1's existing order -- the inventory
+    # opens before the loss, the lost card is photographed over it, the
+    # collapsed split's host opens and closes its Pause, and the inventory is
+    # closed again before the inventory comparison.
+    ("p1", "inventory_open", 1),
     ("p1", "loss_injected", 1),
+    ("p1", "lostcard_over_inventory", 1),
     ("p1", "no_leave", 1),
     ("p1", "ticks_advanced", 1),
     ("p1", "collapse_begin", 1),
     ("p1", "collapse_done", 1),
+    ("p1", "solo_pause", 1),
+    ("p1", "solo_pause_closed", 1),
     ("p1", "no_auto_resume", 1),
     ("p1", "resumed", 1),
     ("p1", "view_restored", 1),
+    ("p1", "inventory_closed", 1),
     ("p1", "inventory_match", 1),
     ("p2", "leave_requested", 1),
     ("p2", "leave_acked", 1),
@@ -546,6 +608,13 @@ SPLIT_RECOVERY_ORDINAL = {(p, m): i
 #                        title_entered observed, in that order"
 #   the rest          -- each phase's own request/observation pairing
 SPLIT_RECOVERY_PREREQ = {
+    ("p1", "loss_injected"): ("p1", "inventory_open"),
+    ("p1", "lostcard_over_inventory"): ("p1", "loss_injected"),
+    ("p1", "solo_pause"): ("p1", "collapse_done"),
+    ("p1", "solo_pause_closed"): ("p1", "solo_pause"),
+    ("p1", "no_auto_resume"): ("p1", "solo_pause_closed"),
+    ("p1", "inventory_closed"): ("p1", "view_restored"),
+    ("p1", "inventory_match"): ("p1", "inventory_closed"),
     ("p1", "resumed"): ("p1", "collapse_done"),
     ("p1", "view_restored"): ("p1", "resumed"),
     ("p2", "leave_acked"): ("p2", "leave_requested"),
@@ -569,6 +638,16 @@ SPLIT_RECOVERY_ANSWERS = {("p2", "leave_acked"): ("p2", "leave_requested"),
 # exact per-window frame time, the collector cannot see it on a passing marker.
 SPLIT_RECOVERY_GRACE_MS = (4950, 5500)
 SPLIT_RECOVERY_TRANSITION_MS = (300, 850)
+# ROBOT-SPLITMENU: the on-console frame each claim marker must name (the
+# driver publishes the marker only after main.c's writer reported the frame
+# written). On the Wii the file is sd:/apps/cavex-recrafted/<stem>.rgba.
+# r2: the longest one frame write may take (SPLIT_RECOVERY_SHOT_WRITE_MAX_MS).
+# The driver already fails a slower write by name; a PASSING marker that
+# reports one is contradictory.
+SPLIT_RECOVERY_SHOT_WRITE_MAX_MS = 2000
+SPLIT_RECOVERY_SHOTS = {("p1", "inventory_open"): "sr-c1-inv",
+                        ("p1", "lostcard_over_inventory"): "sr-c2-lostcard",
+                        ("p1", "solo_pause"): "sr-c3-solopause"}
 
 # --- mp_chat_login_3m: the OSK chat-login marker + receipt contract ----------
 # tmp/jobs/b1-chat-keyboard-0917/b1c-contract-v1-ruled.md, sections 3 (markers),
@@ -598,9 +677,10 @@ CHAT_LOGIN_SECRET_LEN = 8
 # and the result markers close their own legs, so trace batches INTERLEAVE with
 # them and are exempt from the marker-ORDER check -- their PHASE order is still
 # enforced, which is what keeps p3.trace inside P3 (section 9 ruling 6).
-# p4.key is 53: one marker per REQUESTED press in P4 -- 37 directional + 1
-# GUI_PAGE + 15 clicks (section 9 ruling 1 corrects section 5's "52"; the page
-# press is a press).
+# p4.key is 53 under contracts 1 and 2: one marker per REQUESTED press in P4 --
+# 37 directional + 1 GUI_PAGE + 15 clicks (section 9 ruling 1 corrects section
+# 5's "52"; the page press is a press). Contract 3 (below) is the 54-press
+# route; this table is contract 1's and is never edited again.
 CHAT_LOGIN_MARKERS = (
     ("p0", "session", 1),
     ("p1", "pad_bound", 1),
@@ -624,7 +704,6 @@ CHAT_LOGIN_MARKERS = (
 )
 CHAT_LOGIN_EXPECTED = {(p, m): n for p, m, n in CHAT_LOGIN_MARKERS}
 CHAT_LOGIN_ORDINAL = {(p, m): i for i, (p, m, _n) in enumerate(CHAT_LOGIN_MARKERS)}
-CHAT_LOGIN_KEY_PRESSES = CHAT_LOGIN_EXPECTED[("p4", "key")]
 # --- contract 2 (b1-chat-opener-0919, Astra ruling 2 D2) ---------------------
 # The opener moved off D-pad Up (maintainer console report 2026-09-19), so P1's
 # refusal leg no longer asks for the Up+Left CHORD: it holds the Wii opener
@@ -647,8 +726,9 @@ CHAT_LOGIN_KEY_PRESSES = CHAT_LOGIN_EXPECTED[("p4", "key")]
 # it rather than trusting the driver (review finding 2).
 CHAT_LOGIN_TAP_MS = 500
 CHAT_LOGIN_CONTRACT_DEFAULT = 1
-CHAT_LOGIN_CONTRACT_CURRENT = 2
-CHAT_LOGIN_REFUSAL_MARKER = {1: "chord_refused", 2: "hold_refused"}
+CHAT_LOGIN_CONTRACT_CURRENT = 3
+CHAT_LOGIN_REFUSAL_MARKER = {1: "chord_refused", 2: "hold_refused",
+                             3: "hold_refused"}
 CHAT_LOGIN_REFUSAL_MARKERS = frozenset(CHAT_LOGIN_REFUSAL_MARKER.values())
 CHAT_LOGIN_MARKERS_V2 = tuple(
     (p, CHAT_LOGIN_REFUSAL_MARKER[2], n) if (p, m) == ("p1", "chord_refused")
@@ -656,8 +736,32 @@ CHAT_LOGIN_MARKERS_V2 = tuple(
 CHAT_LOGIN_EXPECTED_V2 = {(p, m): n for p, m, n in CHAT_LOGIN_MARKERS_V2}
 CHAT_LOGIN_ORDINAL_V2 = {(p, m): i
                          for i, (p, m, _n) in enumerate(CHAT_LOGIN_MARKERS_V2)}
+# --- contract 3 (UI card 16, R-UI16a finding 1) ------------------------------
+# The composer's last row became ABC / Space / Backspace / Send / Cancel (five
+# cells), so the section 2 route costs one more directional press: Space is
+# DOWN + LEFT, no longer DOWN alone. 38 directional + 1 GUI_PAGE + 15 clicks =
+# 54 p4.key markers. That is a different ROUTE on a different keyboard, so it
+# is a NEW contract and contracts 1 and 2 keep their 53: a run directory
+# recorded before card 16 still grades exactly as it did, a build with the
+# five-cell row names contract 3, and a stream whose press count does not
+# belong to the contract it names fails on the count (the 54th marker is a
+# duplicate under 1/2; 53 markers are one short under 3). Everything else is
+# contract 2's, including the hold_refused leg and its observed hold_ms.
+CHAT_LOGIN_KEY_PRESSES_BY_CONTRACT = {1: 53, 2: 53, 3: 54}
+CHAT_LOGIN_MARKERS_V3 = tuple(
+    (p, m, CHAT_LOGIN_KEY_PRESSES_BY_CONTRACT[3]) if (p, m) == ("p4", "key")
+    else (p, m, n) for p, m, n in CHAT_LOGIN_MARKERS_V2)
+CHAT_LOGIN_EXPECTED_V3 = {(p, m): n for p, m, n in CHAT_LOGIN_MARKERS_V3}
+CHAT_LOGIN_ORDINAL_V3 = {(p, m): i
+                         for i, (p, m, _n) in enumerate(CHAT_LOGIN_MARKERS_V3)}
 CHAT_LOGIN_CONTRACTS = {1: (CHAT_LOGIN_EXPECTED, CHAT_LOGIN_ORDINAL),
-                        2: (CHAT_LOGIN_EXPECTED_V2, CHAT_LOGIN_ORDINAL_V2)}
+                        2: (CHAT_LOGIN_EXPECTED_V2, CHAT_LOGIN_ORDINAL_V2),
+                        3: (CHAT_LOGIN_EXPECTED_V3, CHAT_LOGIN_ORDINAL_V3)}
+assert all(CHAT_LOGIN_CONTRACTS[c][0][("p4", "key")] == n
+           for c, n in CHAT_LOGIN_KEY_PRESSES_BY_CONTRACT.items())
+# The press count of the contract THIS build's driver emits.
+CHAT_LOGIN_KEY_PRESSES = CHAT_LOGIN_KEY_PRESSES_BY_CONTRACT[
+    CHAT_LOGIN_CONTRACT_CURRENT]
 
 # --- mp_chat_chord_1m: the debug-chord marker contract -----------------------
 # Astra ruling 2 D2. Its OWN profile, event name and contract, because the
@@ -1137,6 +1241,8 @@ COLUMN_POOL_SLAB_SLOTS = 32
 COLUMN_POOL_EVENTS = ("column_pool_grow", "column_pool_shrink")
 # One column slab's carve request (mem2.c: lead + 32 * (82,176 + 256)).
 COLUMN_POOL_SLAB_BYTES = 256 + COLUMN_POOL_SLAB_SLOTS * (82176 + 256)
+# COLSEG: one lead plus eight guarded columns, mem2_pool.h.
+COLUMN_POOL_SEGMENT_BYTES = 256 + 8 * (82176 + 256)
 COLUMN_POOL_SLAB_REPORT_MAX = 16  # HW_POOL_SLAB_REPORT_MAX
 _POOL_HB_INTS = ("column_pool_used", "column_pool_peak", "column_pool_slabs",
                  "column_pool_overflow", "column_pool_carve_fail",
@@ -1177,6 +1283,237 @@ COLUMN_POOL_HISTORY_MAX = 4096
 
 
 OVERLAY_SPILL_KEYS = ("fallback_live", "fallback_total", "spill", "mem2_last_spill_bytes")
+
+DL_DIAG_GROUPS = {"columns": ("max_column_lists", "columns_over_twice_bound"),
+                  "orphan": ("orphan_lists", "orphan_bytes"),
+                  "old": ("old_lists", "old_bytes"),
+                  "scan": ("scanned", "scan_ms", "max_step_us", "census_us")}
+DL_DIAG_KEYS = ("seq", "bound", "gpu_pending")
+CARVE_FIRST_FAIL_KEYS = ("tag", "requester", "thread", "requested_bytes",
+                        "free_bytes", "largest_bytes")
+OVERLAY_DIAG_KEYS = ("ids_pages", "meta_pages", "sky_pages", "torch_pages",
+                     "page_takes", "page_returns", "private_allocs", "private_frees")
+
+
+MEMDIAG_TENANT_NAMES = frozenset((
+    "other", "column", "view", "overlay", "private", "voxel", "far", "list",
+    "populate", "residency", "texture", "slots", "mp_backing", "section",
+    "srv_tx", "srv_misc", "region", "nbt", "death_drop", "client", "portal",
+    "particle", "dl_extra", "map_fill", "settle", "telemetry", "ui", "audio",
+    "fx", "untagged", "pool_column", "pool_far", "pool_view"))
+
+
+def memdiag_owner_fields(event):
+    """C44 MEM2OWNER: the ungraded owner fields of a carve_extents row.
+
+    Returns None when the row carries none (a pre-C44 build), False when
+    they are malformed, else {"req_tenant", "omap", "live", "live_rest",
+    "owners"}. Tenant names come from the device's own tag table
+    (mem2_memdiag.h memdiag_tenant_name); "untagged" means no caller named
+    the block, never a guess. Diagnostic only: nothing here is graded."""
+    keys = ("owners", "req_tenant", "omap", "live")
+    if not any(k in event for k in keys + ("live_rest",)):
+        return None
+    if not all(k in event for k in keys):
+        return False
+    def name_ok(v):
+        return v is None or (isinstance(v, str) and v in MEMDIAG_TENANT_NAMES)
+    extents, owners = event.get("extents"), event["owners"]
+    omap, live, rest = event["omap"], event["live"], event.get("live_rest")
+    if (not isinstance(owners, list) or not isinstance(extents, list)
+            or len(owners) != len(extents)
+            or not all(isinstance(o, list) and len(o) == 2 and all(name_ok(v) for v in o)
+                       for o in owners)
+            or not name_ok(event["req_tenant"])
+            or not isinstance(omap, list) or len(omap) != 3 or not all(_u32(v) for v in omap)
+            or not isinstance(live, dict)
+            or not all(k in MEMDIAG_TENANT_NAMES and isinstance(v, list) and len(v) == 2
+                       and all(_u32(x) for x in v) for k, v in live.items())
+            or (rest is not None and (not isinstance(rest, list) or len(rest) != 3
+                                      or not all(type(x) is int and x >= 0 for x in rest)))):
+        return False
+    return {"req_tenant": event["req_tenant"], "omap": list(omap),
+            "live": {k: list(v) for k, v in live.items()}, "live_rest": rest,
+            "owners": [{"offset": e[0], "bytes": e[1], "below": o[0], "above": o[1]}
+                       for e, o in zip(extents, owners)]}
+
+
+def travel_present_verdict(event):
+    """TRAVEL-FIX: how the loading notice was presented in one travel checkpoint.
+
+    healthy: new notice frames kept arriving (every gap under 0.1 s), however
+    long the checkpoint took. frozen: the device was alive but the picture
+    stood still for 0.1 s or more. no_frame: no notice frame was ever latched.
+    Diagnostic only: it never grades a run and never refreshes liveness, and a
+    lost link produces no row at all (the socket-silence gate owns that)."""
+    frames, gap = event.get("frames"), event.get("gap_max_us")
+    if (event.get("v") != 1 or type(frames) is not int or type(gap) is not int
+            or frames < 0 or gap < 0):
+        return "malformed"
+    if frames == 0:
+        return "no_frame"
+    return "frozen" if gap >= 100000 else "healthy"
+
+
+def memdiag_neighbor_size_hint(physical_bytes):
+    """Physical boundary-tag size, not payload or ownership proof.
+
+    libogc alignment/used-header adds 8..40 B to these 32-aligned
+    reservations. Ordinary mem2 allocations also carry a 256-B guard.
+    """
+    classes = ((659712, "column_segment_candidate"),
+               (8448 * 256 + 256, "overlay_pool_candidate"),
+               (10240 + 256, "far_buffer_candidate"),
+               (81920 + 256, "overlay_private_candidate"))
+    for requested, name in classes:
+        if requested + 8 <= physical_bytes <= requested + 40:
+            return name
+    if 45000 <= physical_bytes <= 67000 + 256 + 40:
+        return "packed_mesh_candidate"
+    return "unknown"
+
+class SP8DiagnosticEvidence:
+    """Diagnostic only. Old meshes await dirty-generation rebuilds; they do
+    not establish duplicate generations. Orphans are installed shell owners
+    absent/replaced in their client sections, including ordinary GPU pins.
+    Registry samples span frames (scan_ms); no existing gate is changed."""
+
+    def __init__(self):
+        self.records = 0
+        self.malformed = 0
+        self.last = None
+        self.maximum = {}
+        self.first_failure = None
+        self.mem2_refusals = None
+        self.refusal_observation = None
+        self.overlay_last = None
+        self.overlay_max = {}
+        self.mem1_churn = {"records": 0, "malformed": 0, "first": None, "last": None}
+        self.memdiag = {kind: {"records": 0, "malformed": 0, "last": None}
+                        for kind in ("memdiag_pool", "carve_extents")}
+
+    def note(self, event):
+        kind = event.get("event")
+        if kind in self.memdiag:
+            state = self.memdiag[kind]
+            valid = (event.get("v") == 1 and type(event.get("up_ms")) is int
+                     and 0 <= event["up_ms"] < 2**64)
+            if kind == "memdiag_pool":
+                keys = ("slabs", "segments", "used", "reserved_bytes", "overflow", "carve_fail",
+                        "event_seq", "events_lost", "events_pending", "shrinks", "shrink_fail",
+                        "dl_lists", "dl_bytes", "far_reserved", "far_used", "far_bytes",
+                        "far_overflow", "view_reserved", "sample_us", "prior_emit_us_max")
+                occupancy = event.get("occupancy")
+                valid = (valid and all(_u32(event.get(k)) for k in keys)
+                         and isinstance(occupancy, list) and len(occupancy) <= 16
+                         and all(_u32(v) for v in occupancy))
+            else:
+                keys = ("requested_bytes", "tag", "free_bytes", "largest_bytes",
+                        "walk_us", "skipped", "extent_total")
+                extents = event.get("extents")
+                valid = (valid and event.get("trigger") in ("reserve_fail", "low_water")
+                         and type(event.get("valid")) is bool
+                         and all(_u32(event.get(k)) for k in keys)
+                         and isinstance(extents, list) and len(extents) <= 8
+                         and all(isinstance(e, list) and len(e) == 6
+                                 and all(_u32(v) for v in e) for e in extents))
+            if not valid:
+                state["malformed"] += 1
+            else:
+                state["records"] += 1
+                state["last"] = dict(event)
+                if kind == "carve_extents":
+                    state["neighbor_hints"] = [
+                        {"offset": e[0], "below_bytes": e[3],
+                         "below": memdiag_neighbor_size_hint(e[3]),
+                         "above_bytes": e[5], "above": memdiag_neighbor_size_hint(e[5])}
+                        for e in event["extents"]]
+                    owners = memdiag_owner_fields(event)
+                    if owners is False:
+                        state["owner_malformed"] = state.get("owner_malformed", 0) + 1
+                    elif owners is not None:
+                        state["owners"] = owners
+                        if (event["trigger"] == "reserve_fail"
+                                and "first_reserve_fail_owners" not in state):
+                            state["first_reserve_fail_owners"] = owners
+            return
+        if kind == "mem1_churn":
+            sites = event.get("sites")
+            names = ("chunk", "region", "publication", "entity_index", "record", "io", "mesh")
+            version = event.get("v")
+            extra_valid = True
+            if version == 2:
+                names += ("zlib", "mem2_libc", "region_file")
+                valid = event.get("heap_valid")
+                extra_valid = (_u32(event.get("nbt_tree_frees"))
+                               and type(valid) is int and valid in (0, 1))
+                if valid == 1:
+                    extra_valid = extra_valid and all(
+                        isinstance(event.get(k), list) and len(event[k]) == 5
+                        and all(_u32(v) for v in event[k])
+                        for k in ("holes", "hole_bytes"))
+                else:
+                    extra_valid = extra_valid and "holes" not in event and "hole_bytes" not in event
+            nbt = event.get("nbt_parse")
+            if (type(version) is not int or version not in (1, 2) or not extra_valid or type(event.get("up_ms")) is not int
+                    or not 0 <= event["up_ms"] < 2**64
+                    or not _u32(event.get("prior_emit_us_max"))
+                    or not isinstance(sites, dict) or set(sites) != set(names)
+                    or any(not isinstance(sites[k], list) or len(sites[k]) != 3
+                           or any(not _u32(v) for v in sites[k]) for k in names)
+                    or not isinstance(nbt, list) or len(nbt) != 2
+                    or any(not _u32(v) for v in nbt)):
+                self.mem1_churn["malformed"] += 1
+                return
+            self.mem1_churn["records"] += 1
+            if self.mem1_churn["first"] is None:
+                self.mem1_churn["first"] = dict(event)
+            self.mem1_churn["last"] = dict(event)
+            return  # Cumulative allocs/frees/requested bytes; diagnostic only.
+        if kind in ("heartbeat", "heap_probe", "mem2_census"):
+            count = event.get("mem2_refusals")
+            if _u32(count) and (self.mem2_refusals is None or count > self.mem2_refusals):
+                self.mem2_refusals = count
+                self.refusal_observation = {"event": kind, "up_ms": event.get("up_ms")}
+            return
+        if kind == "dl_diag":
+            event = dict(event)
+            for group, names in DL_DIAG_GROUPS.items():
+                values = event.get(group)
+                if (not isinstance(values, list) or len(values) != len(names)
+                        or any(not _u32(v) for v in values)):
+                    self.malformed += 1
+                    return
+                event.update(zip(names, values))
+        keys = DL_DIAG_KEYS if kind == "dl_diag" else CARVE_FIRST_FAIL_KEYS
+        if (event.get("v") != 1
+                or any(not _u32(event.get(k)) for k in keys)
+                or (kind == "dl_diag" and event.get("generation_basis") != "dirty")
+                or (kind == "dl_diag" and (not isinstance(event.get("ov"), list)
+                    or len(event["ov"]) != len(OVERLAY_DIAG_KEYS)
+                    or any(not _u32(v) for v in event["ov"])))
+                or (kind == "carve_first_fail" and type(event.get("valid")) is not bool)):
+            self.malformed += 1
+            return
+        self.records += 1
+        if kind == "carve_first_fail":
+            if self.first_failure is None:
+                self.first_failure = {k: event[k] for k in (*keys, "valid")}
+        else:
+            self.last = {k: event[k] for k in keys}
+            for names in DL_DIAG_GROUPS.values():
+                self.last.update({k: event[k] for k in names})
+            self.overlay_last = dict(zip(OVERLAY_DIAG_KEYS, event["ov"]))
+            for k, v in self.overlay_last.items():
+                self.overlay_max[k] = max(self.overlay_max.get(k, 0), v)
+            for k in self.last:
+                self.maximum[k] = max(self.maximum.get(k, 0), event[k])
+
+    def summary(self):
+        return {"graded": False, "records": self.records, "malformed": self.malformed,
+                "last": self.last, "max": self.maximum, "first_failure": self.first_failure,
+                "overlay_last": self.overlay_last, "overlay_max": self.overlay_max,
+                "mem1_churn": self.mem1_churn, "memdiag": self.memdiag}
 
 
 class OverlaySpillEvidence:
@@ -1247,9 +1584,9 @@ class ColumnPoolEvidence:
     the end = missing evidence).
 
     IDENTITY. Slabs are identified by the order they were carved (boot slabs
-    0..boot-1, then one id per successful grow). A hand-back removes the id
-    at its index, so per-slab minima stay attached to the same physical slab
-    across index shifts and regrowth.
+    0..boot-1, then one id per successful slab append). A hand-back removes the id
+    at its index on pre-COLSEG builds. COLSEG returns individual segments;
+    bitmap entries keep their identity until trailing empty entries detach.
 
     HISTORICAL. A tape recorded before the current schema (replay only) is
     graded for what it carries and labelled non-certifying; a live run, or
@@ -1263,6 +1600,13 @@ class ColumnPoolEvidence:
         self.gate = profile != "split_dims_6m"  # dims grades pool keys itself
         # events
         self.events = 0
+        # Optional storage diagnostics; never feed an acceptance gate. Old
+        # tapes retain their one-lead reservation and report new fields unknown.
+        self.max_physical_request_bytes = None
+        self.reservation_per_slab = COLUMN_POOL_SLAB_BYTES
+        self.segment_reservation_seen = False
+        self.colseg = None              # event layout; never mix within a run
+        self.segment_counts = None      # COLSEG carved segments per bitmap entry
         self.last_seq = None
         self.slabs = None
         self.ids = None
@@ -1325,6 +1669,55 @@ class ColumnPoolEvidence:
         ok = (kind in COLUMN_POOL_EVENTS and _u32(seq) and seq > 0
               and _u32(before) and _u32(after)
               and before <= COLUMN_POOL_SLABS_MAX and after <= COLUMN_POOL_SLABS_MAX)
+        colseg = ("segments_after" in ev
+                  or ev.get("requested_bytes") == COLUMN_POOL_SEGMENT_BYTES
+                  or ev.get("released_bytes") == COLUMN_POOL_SEGMENT_BYTES)
+        # Only release_idle, after the local world retires for remote play,
+        # marks these individual returns. Never leave a run-wide floor waiver
+        # armed: ordinary shrink must still preserve every boot segment.
+        handoff = ev.get("remote_handoff", False)
+        ok = (ok and type(handoff) is bool
+              and (not handoff or (colseg and kind == "column_pool_shrink")))
+        counts = None
+        if ok and colseg:
+            # Grow carries the absolute segment count; shrink carries only
+            # released_bytes. Reconstruct BOTH from the same boot baseline.
+            # Counts suffice: grow fills the lowest non-full bitmap entry,
+            # return names its entry, and only empty trailing entries detach.
+            counts = (list(self.segment_counts) if self.segment_counts is not None
+                      else [4] * COLUMN_POOL_BOOT_SLABS)
+            ok = before == len(counts)
+            if ok and kind == "column_pool_grow":
+                success = ev.get("success")
+                if success is True:
+                    slot = next((i for i, n in enumerate(counts) if n < 4), len(counts))
+                    if slot == len(counts):
+                        counts.append(1)
+                    else:
+                        counts[slot] += 1
+                segments = ev.get("segments_after")
+                ok = (_u32(segments) and segments == sum(counts)
+                      and ev.get("requested_bytes") == COLUMN_POOL_SEGMENT_BYTES
+                      and _u32(ev.get("max_physical_request_bytes"))
+                      and ev["max_physical_request_bytes"] == COLUMN_POOL_SEGMENT_BYTES
+                      and type(ev.get("total_reservation_bytes")) is int
+                      and ev["total_reservation_bytes"] == segments * COLUMN_POOL_SEGMENT_BYTES)
+            elif ok:
+                slab = ev.get("slab")
+                ok = (_u32(slab) and slab < before and counts[slab] > 0
+                      and ev.get("released_bytes") == COLUMN_POOL_SEGMENT_BYTES)
+                if ok:
+                    counts[slab] -= 1
+                    # R2 may detach the last entry and prune older trailing
+                    # phantom entries in one return. Only zero carved counts
+                    # may disappear; after must match this exact reconstruction.
+                    while counts and counts[-1] == 0:
+                        counts.pop()
+                    if "segments_after" in ev:
+                        ok = (_u32(ev["segments_after"])
+                              and ev["segments_after"] == sum(counts))
+            ok = ok and after == len(counts)
+        ok = ok and (self.colseg is None or self.colseg == colseg)
         if ok and kind == "column_pool_grow":
             free, largest = ev.get("free_bytes_before"), ev.get("largest_allocatable_bytes_before")
             valid, success = ev.get("before_valid"), ev.get("success")
@@ -1332,16 +1725,32 @@ class ColumnPoolEvidence:
                   and type(valid) is bool and type(success) is bool
                   and _u32(free) and _u32(largest) and largest <= free
                   and (valid or (free == 0 and largest == 0))
-                  and after == (before + 1 if success else before))
+                  and (after in (before, before + 1) if colseg and success
+                       else after == (before + 1 if success else before)))
         elif ok:
             slab = ev.get("slab")
             ok = (_u32(ev.get("released_bytes")) and ev["released_bytes"] > 0
                   and _u32(slab) and slab < before
-                  and slab >= COLUMN_POOL_BOOT_SLABS
-                  and after == before - 1 and after >= COLUMN_POOL_BOOT_SLABS)
+                  and (handoff or slab >= COLUMN_POOL_BOOT_SLABS)
+                  and (after <= before if colseg else after == before - 1)
+                  and (handoff or after >= COLUMN_POOL_BOOT_SLABS))
         if not ok:
             self.report("malformed column pool event")
             return
+        self.colseg = colseg
+        if kind == "column_pool_grow":
+            physical = ev.get("max_physical_request_bytes")
+            total = ev.get("total_reservation_bytes")
+            requested = ev["requested_bytes"]
+            if colseg:
+                self.max_physical_request_bytes = physical
+                self.segment_reservation_seen = True
+            elif (_u32(physical) and physical > 0 and requested == 4 * physical
+                    and type(total) is int and total == after * requested):
+                self.max_physical_request_bytes = max(
+                    self.max_physical_request_bytes or 0, physical)
+                self.reservation_per_slab = requested
+                self.segment_reservation_seen = True
         expected = (self.last_seq if self.last_seq is not None
                     else (None if self.historical else 0))
         if expected is not None:
@@ -1376,13 +1785,16 @@ class ColumnPoolEvidence:
             self.slabs = before
         self.events += 1
         if kind == "column_pool_shrink":
-            if ev["slab"] < len(self.ids):
+            if colseg:
+                self.ids = self.ids[:after]
+            elif ev["slab"] < len(self.ids):
                 del self.ids[ev["slab"]]
             self.shrinks += 1
             self.shrunk_bytes += ev["released_bytes"]
         elif ev["success"]:
-            self.ids.append(self.next_id)
-            self.next_id += 1
+            if not colseg or after > before:
+                self.ids.append(self.next_id)
+                self.next_id += 1
             self.grows_ok += 1
             if ev["before_valid"]:
                 largest = ev["largest_allocatable_bytes_before"]
@@ -1392,6 +1804,8 @@ class ColumnPoolEvidence:
             self.grows_failed += 1
             self.report("column pool slab carve failed (heap had no room for a slab)")
         self.slabs = after
+        if colseg:
+            self.segment_counts = counts
         self.high_water = max(self.high_water, before, after)
         if len(self.history) < COLUMN_POOL_HISTORY_MAX:
             self.history[seq] = (after, tuple(self.ids), self.shrinks)
@@ -1494,9 +1908,9 @@ class ColumnPoolEvidence:
                     return
                 if 0 not in self.history and self.slabs is None:
                     self.history[0] = (slabs, tuple(range(slabs)), 0)
-            if hb["budget_wii"] and slabs < COLUMN_POOL_BOOT_SLABS:
-                self.report("column pool below its %d boot slabs" % COLUMN_POOL_BOOT_SLABS)
-                return
+            # A remote hand-back can take the pool below boot. Its exact
+            # stamped event chain must prove that state in _resolve, including
+            # when this priority heartbeat overtakes those queued events.
             if len(self.pending) >= COLUMN_POOL_PENDING_MAX:
                 self.report("column pool snapshots outran their events (pending overflow)")
                 return
@@ -1577,6 +1991,9 @@ class ColumnPoolEvidence:
                 keep.append(sample)
                 continue
             self.resolved += 1
+            if slabs < COLUMN_POOL_BOOT_SLABS and state[0] != slabs:
+                self.report("column pool below its %d boot slabs" % COLUMN_POOL_BOOT_SLABS)
+                continue
             if state[0] != slabs or state[2] != shrinks:
                 self.report("heartbeat pool snapshot disagrees with the ordered events")
                 continue
@@ -1646,7 +2063,7 @@ class ColumnPoolEvidence:
                     self.occ_min.items(), key=lambda kv: (str(type(kv[0])), kv[0]))},
                 "empty_nonboot_slabs_max": self.occ_empty_nonboot_max,
                 "reclaimable_slabs_max": self.occ_reclaimable_max,
-                "reclaimable_bytes_max": self.occ_reclaimable_max * COLUMN_POOL_SLAB_BYTES,
+                "reclaimable_bytes_max": self.occ_reclaimable_max * self.reservation_per_slab,
                 "reclaimable_rule": "empty non-boot slab AND >= %d free slots after"
                                     % COLUMN_POOL_SHRINK_HEADROOM,
                 "heartbeats_reclaimable": self.occ_reclaimable_hb,
@@ -1655,8 +2072,26 @@ class ColumnPoolEvidence:
                 "dl_bytes_max": self.dl_bytes_max,
                 "dl_lists_max": self.dl_lists_max,
             }
+            if self.colseg:
+                # cps counts live columns per bitmap entry, not per segment.
+                # A partly live entry may contain free segments, and an empty
+                # entry may be entirely phantom: the slab-era estimate cannot
+                # certify reclaimable reservations on this wire format.
+                for key in ("reclaimable_slabs_max", "reclaimable_bytes_max",
+                            "heartbeats_reclaimable", "measured_heartbeats_reclaimable"):
+                    occ[key] = None
+                occ["reclaimable_rule"] = "unknown: COLSEG wire has no per-segment occupancy"
+                occ["slab_identity"] = "bitmap entry carve order (stable until trailing detach)"
+                if occ["at_measured_carve_min"] is not None:
+                    occ["at_measured_carve_min"] = dict(occ["at_measured_carve_min"],
+                                                        reclaimable=None)
         return {
             "events": self.events,
+            "max_physical_request_bytes": self.max_physical_request_bytes,
+            "total_reservation_bytes": (sum(self.segment_counts) * COLUMN_POOL_SEGMENT_BYTES
+                                        if self.colseg else
+                                        self.slabs * self.reservation_per_slab
+                                        if self.segment_reservation_seen else None),
             "evidence": ("historical (pre-cpv%d tape; NOT certifying)" % COLUMN_POOL_CPV
                          if self.historical else
                          "current (cpv %d, seq-reconciled)" % COLUMN_POOL_CPV
@@ -1664,6 +2099,7 @@ class ColumnPoolEvidence:
             "schemas_seen": sorted(self.hb_schema),
             "slabs_boot": self.boot,
             "slabs_reconstructed": self.slabs,
+            "segments_reconstructed": (sum(self.segment_counts) if self.colseg else None),
             "slabs_high_water": high or None,
             "grows_ok": self.grows_ok,
             "grows_failed": self.grows_failed,
@@ -2544,8 +2980,16 @@ class PortalQuitEvidence:
         names = [row["marker"] for row in self.rows]
         if "unload_replied_late" in names:
             return "unload_replied_late"
-        if any(r["marker"] == "unload_dropped_at_barrier"
-               for r in self.server_rows):
+        barrier_seen = any(r["marker"] == "unload_dropped_at_barrier"
+                           for r in self.server_rows)
+        # This historical marker now accompanies a RETURN_INGAME refusal.
+        # Require the driver's visible refusal and real retry, then keep all
+        # chronology/settlement/reload checks below. The marker alone is no ACK.
+        if barrier_seen and not (
+                any(r["marker"] == "save_refused" and r.get("retry_visible") is True
+                    for r in self.rows)
+                and any(r["marker"] == "retry_requested"
+                        and r.get("production_srpc") is True for r in self.rows)):
             return "unload_dropped_silently"
         if names[:2] != ["portal_lit", "dwell_trigger"]:
             return "missing or out-of-order portal/dwell/quit markers"
@@ -2875,6 +3319,71 @@ class RecoveryEvidence:
                               "contract window [%d, %d]"
                               % (phase, marker, field, value, *window))
                 return False
+        # ROBOT-SPLITMENU: a frame marker that is present and ok:true can still
+        # describe a picture that is not the claim.
+        shot = SPLIT_RECOVERY_SHOTS.get(key)
+        if shot is not None:
+            if event.get("shot") != shot:
+                self.error = ("contradictory evidence: %s.%s shot=%r, the "
+                              "contract names frame %r"
+                              % (phase, marker, event.get("shot"), shot))
+                return False
+            write_ms = event.get("write_ms")
+            if (type(write_ms) is not int
+                    or not 0 <= write_ms <= SPLIT_RECOVERY_SHOT_WRITE_MAX_MS):
+                self.error = ("contradictory evidence: %s.%s write_ms=%r, a "
+                              "frame write is bounded at %d ms"
+                              % (phase, marker, write_ms,
+                                 SPLIT_RECOVERY_SHOT_WRITE_MAX_MS))
+                return False
+            pane, screen = event.get("pane_h"), event.get("screen_h")
+            if type(pane) is not int or type(screen) is not int or screen < 1:
+                self.error = ("malformed split_recovery marker: %s.%s carries "
+                              "pane_h=%r screen_h=%r" % (phase, marker, pane,
+                                                         screen))
+                return False
+            if key == ("p1", "solo_pause"):
+                # Claim 3: the survivor of a COLLAPSED split -- still two
+                # views, its pane the whole screen, the Pause not a strip.
+                if (event.get("views") != 2 or pane != screen
+                        or event.get("strip") is not False):
+                    self.error = ("contradictory evidence: p1.solo_pause "
+                                  "views=%r pane_h=%r screen_h=%r strip=%r is "
+                                  "not a full-screen Pause in a collapsed "
+                                  "split" % (event.get("views"), pane, screen,
+                                             event.get("strip")))
+                    return False
+            else:
+                # Claims 1 and 2: the inventory (window 0, menu host up) in a
+                # real split pane -- 240 rows or more, shorter than the screen.
+                mode, window = event.get("mode"), event.get("window")
+                if (type(mode) is not int or mode < 1 or window != 0
+                        or not 240 <= pane < screen):
+                    self.error = ("contradictory evidence: %s.%s mode=%r "
+                                  "window=%r pane_h=%r screen_h=%r is not an "
+                                  "open inventory in a split pane"
+                                  % (phase, marker, mode, window, pane, screen))
+                    return False
+                if key == ("p1", "inventory_open") and event.get("views") != 2:
+                    self.error = ("contradictory evidence: p1.inventory_open "
+                                  "views=%r, a split pane needs 2"
+                                  % (event.get("views"),))
+                    return False
+                if key == ("p1", "lostcard_over_inventory"):
+                    rec = event.get("rec_phase")
+                    if type(rec) is not int or rec < 1:
+                        self.error = ("contradictory evidence: "
+                                      "p1.lostcard_over_inventory rec_phase=%r "
+                                      "-- no lost card was up" % (rec,))
+                        return False
+        if key == ("p1", "solo_pause_closed") and event.get("open") is not False:
+            self.error = ("contradictory evidence: p1.solo_pause_closed "
+                          "open=%r" % (event.get("open"),))
+            return False
+        if key == ("p1", "inventory_closed") and event.get("mode") != 0:
+            self.error = ("contradictory evidence: p1.inventory_closed mode=%r "
+                          "-- a menu is still up" % (event.get("mode"),))
+            return False
         if marker in ("inventory_match", "host_verified", "guest_verified"):
             got, want = event.get("inv_hash"), event.get("want")
             if type(got) is not int or got != want:
@@ -3400,8 +3909,10 @@ class ChatLoginEvidence:
     consequences. Section 5's rejections, each fatal on its own:
 
       * no `chat_login` markers at all, or `run.ok` absent;
-      * a missing marker: `p4.key` exactly 53 times (37 directional presses +
-        the GUI_PAGE press + 15 clicks, section 9 ruling 1), `p2.trace` and
+      * a missing marker: `p4.key` exactly 53 times under contracts 1 and 2
+        (37 directional presses + the GUI_PAGE press + 15 clicks, section 9
+        ruling 1) and exactly 54 under contract 3 (38 directional: UI card
+        16's five-cell last row), `p2.trace` and
         `p3.trace` at least once each, every other marker exactly once;
       * `seq` not a gapless 1..N (section 3 promises a refused emit retries the
         SAME seq, so a gap is lost evidence);
@@ -3604,8 +4115,9 @@ class ChatLoginEvidence:
         expected = self.expected[key]
         seen = self.count.get(key, 0) + 1
         if expected is not None and seen > expected:
-            self.error = ("duplicate marker %s.%s: seen %d times, the contract "
-                          "says %d" % (phase, marker, seen, expected))
+            self.error = ("duplicate marker %s.%s: seen %d times, contract %d "
+                          "says %d" % (phase, marker, seen, self.contract,
+                                       expected))
             return
         if not self._note_correlation(key, seq, corr):
             return
@@ -4206,8 +4718,9 @@ class ChatLoginEvidence:
             index = event.get("i")
             if index != self.key_index + 1:
                 self.error = ("reordered markers: p4.key i=%r, expected i=%d of "
-                              "%d" % (index, self.key_index + 1,
-                                      CHAT_LOGIN_KEY_PRESSES))
+                              "%d (contract %d)"
+                              % (index, self.key_index + 1,
+                                 self.expected[key], self.contract))
                 return False
             self.key_index = index
             got = (event.get("row"), event.get("col"), event.get("page"))
@@ -4326,8 +4839,9 @@ class ChatLoginEvidence:
                     return ("missing marker %s.%s: section 3 emits at least one "
                             "batch" % (phase, marker))
             elif seen < expected:
-                return ("missing marker %s.%s: %d of the %d the contract "
-                        "requires" % (phase, marker, seen, expected))
+                return ("missing marker %s.%s: %d of the %d contract %d "
+                        "requires" % (phase, marker, seen, expected,
+                                      self.contract))
         if self.leg_rows:
             return ("trace frames were never closed by a result marker: %s"
                     % ", ".join("leg %r (%d frames)" % (leg, len(rows))
@@ -6034,12 +6548,21 @@ class MpPlayEvidence:
             "receipt": self.receipt, "proof_scope": self.pass_label()}
 
 
+_BUILD_STAMP_RE = re.compile(r"^(.*)_[0-9]{2}\.[0-9]{2}((?:-[A-Za-z][A-Za-z0-9]*)*)$")
+
+
 def build_stamp_hash(stamp: str) -> str:
     """Comparable identity of a CW_BUILD_ID: the git-hash part (incl. the '+'
-    dirty marker) before the '_MM.dd' suffix. The date is baked at BUILD time
-    while the expected stamp is recomputed at COLLECT time, so full equality
-    spuriously FAILed any build that crossed midnight before its run."""
+    dirty marker) plus any variant suffix after the '_MM.dd' date, with only
+    the date dropped. The date is baked at BUILD time while the expected stamp
+    is recomputed at COLLECT time, so full equality spuriously FAILed any build
+    that crossed midnight before its run. The suffix (-dev, -testprof, ...) is
+    identity: MEM1-HEADROOM R126, a shipping and a -testprof .dol of the same
+    SHA must never compare equal."""
     stamp = stamp or ""
+    m = _BUILD_STAMP_RE.match(stamp)
+    if m:
+        return m.group(1) + m.group(2)
     i = stamp.rfind("_")
     return stamp[:i] if i > 0 else stamp
 
@@ -6051,7 +6574,8 @@ def build_stamps_match(actual: str, expected: str) -> bool:
     nogit .dol. Degraded stamps fall back to full equality."""
     a = build_stamp_hash(actual)
     e = build_stamp_hash(expected)
-    if a in ("", "nogit") or e in ("", "nogit"):
+    # the hash part alone decides "degraded" (a variant suffix does not)
+    if a.split("-", 1)[0] in ("", "nogit") or e.split("-", 1)[0] in ("", "nogit"):
         return (actual or "") == (expected or "")
     return a == e
 
@@ -6114,6 +6638,7 @@ WD_SRV_NAMES = [
     "FAR_SELECT",
     "TAIL",
     "EPILOGUE",
+    "TRAVEL",
 ]
 WD_WORKER_NAMES = ["IDLE", "RECV", "BUILD", "SEND"]
 # Telemetry-sender stages (2026-09-08 wedge lane). Mirrors
@@ -6190,6 +6715,13 @@ RELEASE_FRAME_PROFILES = ("keepup_walk_6m", "far_walk_6m")
 # first failure is sticky; a trailing partial segment is not graded.
 SOAK_IP_MIN_DURATION_MS = 10800 * 1000
 SOAK_IP_HB_MAX_GAP_MS = 5000          # existing heartbeat stale timeout
+# Dump causes that are DIAGNOSTIC TEXT, not faults: the game emits them
+# through hw_telemetry_emit_dump(cause, text, fault=false) because it has no
+# other free-text telemetry line. Exact match on cause AND only for
+# event "watchdog_dump" (fault=true dumps use event "fault" and still FAIL);
+# every other watchdog_dump cause (HANG, ...) still fails a run.
+INFORMATIONAL_DUMP_CAUSES = frozenset({"fly_soak"})
+
 SOAK_IP_LIMITS = ("idle_s", "play_s", "warmup_s", "min_play_blocks",
                   "min_play_chunks", "max_drop_kb")
 SOAK_IP_FIELDS = ("seq", "up_ms", "soak_process_id", "soak_world_id",
@@ -6248,6 +6780,8 @@ class SoakIdlePlayEvidence:
         if kind in ("fault", "crash_mailbox"):
             return self._set_fail("crash")
         if kind == "watchdog_dump":
+            if str(event.get("cause")) in INFORMATIONAL_DUMP_CAUSES:
+                return  # diagnostic text on the dump channel (fly_soak), not a fault
             return self._set_fail("watchdog")
         if kind != "heartbeat":
             return
@@ -6496,6 +7030,393 @@ def heartbeat_gap(prev: dict, hb: dict) -> dict | None:
             "tel_pmax_us": hb.get("tel_pmax_us")}
 
 
+# split_nether_death_3m (NETHER-DEATH-PROFILE): the host dies in the Nether
+# with a split-screen guest attached (source/game/split_nether_death_script.h).
+# The device driver sends one "nether_death" row per second and per step, and
+# a final row carrying "verdict"; profile_done carries the same status. A PASS
+# needs ALL of:
+#   * rows from this run, typed, device ms monotonic, a final row, verdict
+#     "ok" and profile_done "ok";
+#   * deaths == 2 and respawns == 2 (the Nether death and a second death near
+#     spawn), each death screen -> respawn within ND_RESPAWN_BOUND_MS;
+#   * the world clock (server sim ticks) never stood still for more than
+#     ND_FREEZE_MS once both bodies were in the Nether (the SDF freeze);
+#   * the guest's digs were never refused for more than ND_GUEST_GAP_FAIL_MS
+#     in a row and its movement samples never stopped for more than
+#     ND_MOVE_GAP_FAIL_MS. A gap up to ND_GUEST_GAP_KNOWN_MS is quoted as the
+#     known SDF-GUEST-PAUSE card (~1 s), never as "guest kept playing".
+#     R2 (Sol R119 P2): the device times EVERY attempt (posted, refused by the
+#     mailbox, or without a target) until a server-applied dig, and the
+#     collector grades each death window (kill -> respawn + 5 s) on its own:
+#     at least one attempt, ZERO attempts without a target (else insufficient
+#     evidence), at least one server-applied dig and one accepted movement
+#     sample. Lifetime totals prove nothing about the deaths.
+# Quoted, never graded: each death -> respawn time, and the worst-update
+# checkpoint span (update_worst rows, when the device sends them) between the
+# first kill row and the final row -- a proxy for the CKPT-DEATH save span.
+NETHER_DEATH_PROFILE = "split_nether_death_3m"
+ND_FREEZE_MS = 10000  # a whole-world death checkpoint on the Wii is unmeasured (Fable B24 cond. 7); SDF froze until P2 left
+ND_GUEST_GAP_FAIL_MS = 5000
+ND_GUEST_GAP_KNOWN_MS = 1500
+ND_MOVE_GAP_FAIL_MS = 5000
+ND_RESPAWN_BOUND_MS = 30000
+ND_STEPS = ("wait_nether", "settle1", "kill1", "death_ui1", "grace1", "hold1",
+            "respawn1", "settle2", "kill2", "death_ui2", "grace2", "hold2",
+            "respawn2", "tail", "done", "failed")
+_ND_INTS = ("ms", "deaths", "respawns", "sim", "g_pos_ok", "g_digs",
+            "g_dig_posts", "g_dig_none", "g_gap_ms", "g_gap_max_ms",
+            "g_move_gap_max_ms", "sim_stall_max_ms", "lethal", "g_dig_refused")
+# R2: per death window [death 1, death 2] counters
+_ND_PAIRS = ("w_attempts", "w_none", "w_digs", "w_pos")
+# R3 (b50_nd1/nd4): the portal legs never put both bodies in the Nether --
+# a transfer rolled back (reason = server_transfer_rollback_reason, e.g. 18
+# CLIENT_NO_MEM1; the admit_diag row has the bytes) or the 120 s wait ran out.
+ND_TRAVEL_PREFIXES = ("guest_cross_rolled_back_", "host_cross_rolled_back_",
+                      "nether_handoff_timeout", "nether_views_not_both")
+# driver verdict -> failure class (anything else: nether_death_failed)
+ND_VERDICT_CLASS = {
+    "host_never_respawned": "nether_death_no_respawn",
+    "second_death_stuck": "nether_death_second_stuck",
+    "respawn1_hold_not_accepted": "nether_death_no_respawn",
+    "respawn2_hold_not_accepted": "nether_death_second_stuck",
+}
+
+
+class NetherDeathEvidence:
+    def __init__(self, run_id=None):
+        self.run_id = run_id
+        self.rows = []
+        self.final = None
+        self.errors = []
+        self.done_status = None
+        self.first_kill_index = None
+        self.sim_prev = None          # (sim, ms) of the last change
+        self.sim_stall_max_ms = 0     # collector-side, rows after handoff
+        self.ckpt_us_max = None
+        self.ckpt_reason = None
+        self.update_worst_rows = 0
+
+    def _err(self, msg):
+        if msg not in self.errors:
+            self.errors.append(msg)
+
+    def note(self, ev):
+        if self.run_id is not None and ev.get("run_id") not in (None, self.run_id):
+            self._err("run_id mismatch on nether_death")
+            return
+        if self.final is not None:
+            self._err("nether_death row after the final verdict row")
+            return
+        if (ev.get("v") != 1 or ev.get("step") not in ND_STEPS
+                or not all(type(ev.get(k)) is int and ev.get(k) >= 0 for k in _ND_INTS)
+                or not isinstance(ev.get("d2r_ms"), list) or len(ev["d2r_ms"]) != 2
+                or not isinstance(ev.get("dim"), list) or len(ev["dim"]) != 2
+                or not all(isinstance(ev.get(k), list) and len(ev[k]) == 2
+                           and all(type(v) is int and v >= 0 for v in ev[k])
+                           for k in _ND_PAIRS)):
+            self._err("malformed nether_death row: %s" % ev.get("step"))
+            return
+        if self.rows and ev["ms"] < self.rows[-1]["ms"]:
+            self._err("nether_death device clock went backwards")
+        self.rows.append(ev)
+        if self.first_kill_index is None and ev["step"] == "kill1":
+            self.first_kill_index = len(self.rows) - 1
+        if ev["step"] != "wait_nether":
+            if self.sim_prev is None or ev["sim"] != self.sim_prev[0]:
+                self.sim_prev = (ev["sim"], ev["ms"])
+            else:
+                self.sim_stall_max_ms = max(self.sim_stall_max_ms,
+                                            ev["ms"] - self.sim_prev[1])
+        if "verdict" in ev:
+            self.final = ev
+
+    def note_update_worst(self, ev):
+        """Quote only: the worst update's exclusive checkpoint span while the
+        deaths run (after the first kill row, before the final row)."""
+        if self.first_kill_index is None or self.final is not None:
+            return
+        spans = ev.get("exclusive_us")
+        span = spans.get("checkpoint") if isinstance(spans, dict) else None
+        if type(span) is not int:
+            return
+        self.update_worst_rows += 1
+        if self.ckpt_us_max is None or span > self.ckpt_us_max:
+            self.ckpt_us_max = span
+            self.ckpt_reason = ev.get("reason")
+
+    def note_profile_done(self, status):
+        self.done_status = status if status else "ok"
+
+    def _stall_ms(self):
+        dev = self.final.get("sim_stall_max_ms", 0) if self.final else 0
+        return max(self.sim_stall_max_ms, dev)
+
+    def complete_error(self):
+        """None, or (message, failure_class)."""
+        if self.errors:
+            return (self.errors[0], "nether_death_evidence_invalid")
+        if not self.rows:
+            return ("no nether_death rows (driver never armed?)",
+                    "nether_death_evidence_invalid")
+        if self.final is None:
+            return ("no final nether_death verdict row (last step %s)"
+                    % self.rows[-1]["step"], "nether_death_evidence_invalid")
+        f = self.final
+        stall = self._stall_ms()
+        if stall > ND_FREEZE_MS:
+            return ("world clock frozen %d ms (> %d) after both were in the "
+                    "Nether; driver verdict %s, deaths %d respawns %d"
+                    % (stall, ND_FREEZE_MS, f["verdict"], f["deaths"],
+                       f["respawns"]), "nether_death_world_frozen")
+        if f["verdict"] != "ok":
+            return ("driver verdict %s at step %s (deaths %d, respawns %d)"
+                    % (f["verdict"], f["step"], f["deaths"], f["respawns"]),
+                    ND_VERDICT_CLASS.get(f["verdict"],
+                                         "nether_death_travel_refused"
+                                         if f["verdict"].startswith(ND_TRAVEL_PREFIXES)
+                                         else "nether_death_failed"))
+        if f["deaths"] != 2 or f["respawns"] != 2:
+            return ("deaths %d respawns %d, need 2 and 2"
+                    % (f["deaths"], f["respawns"]), "nether_death_failed")
+        for i, d in enumerate(f["d2r_ms"]):
+            if type(d) is not int or d < 0 or d > ND_RESPAWN_BOUND_MS:
+                return ("death %d -> respawn %r ms outside 0..%d"
+                        % (i + 1, d, ND_RESPAWN_BOUND_MS),
+                        "nether_death_no_respawn" if i == 0
+                        else "nether_death_second_stuck")
+        for k in (0, 1):
+            if f["w_attempts"][k] == 0 or f["w_none"][k] > 0:
+                return ("insufficient evidence in death %d window: %d dig "
+                        "attempts, %d without a target"
+                        % (k + 1, f["w_attempts"][k], f["w_none"][k]),
+                        "nether_death_guest_no_evidence")
+            if f["w_digs"][k] == 0:
+                return ("no guest dig accepted in death %d window (%d attempts, "
+                        "%d refused by the mailbox over the run)"
+                        % (k + 1, f["w_attempts"][k], f["g_dig_refused"]),
+                        "nether_death_guest_gap")
+            if f["w_pos"][k] == 0:
+                return ("no guest movement sample accepted in death %d window"
+                        % (k + 1), "nether_death_guest_gap")
+        if f["g_gap_max_ms"] > ND_GUEST_GAP_FAIL_MS:
+            return ("guest digs refused for %d ms in a row (> %d) at step %s"
+                    % (f["g_gap_max_ms"], ND_GUEST_GAP_FAIL_MS,
+                       f.get("g_gap_max_step")), "nether_death_guest_gap")
+        if f["g_move_gap_max_ms"] > ND_MOVE_GAP_FAIL_MS:
+            return ("guest movement samples refused for %d ms (> %d)"
+                    % (f["g_move_gap_max_ms"], ND_MOVE_GAP_FAIL_MS),
+                    "nether_death_guest_gap")
+        if self.done_status not in (None, "ok"):
+            return ("profile_done status=%s" % self.done_status,
+                    "nether_death_failed")
+        return None
+
+    def summary(self):
+        f = self.final or (self.rows[-1] if self.rows else {})
+        gap = f.get("g_gap_max_ms")
+        if gap is None:
+            label = None
+        elif gap <= ND_GUEST_GAP_KNOWN_MS:
+            label = "known SDF-GUEST-PAUSE (~1 s), not 'guest kept playing'"
+        else:
+            label = "LONGER than the known ~1 s SDF-GUEST-PAUSE"
+        return {
+            "rows": len(self.rows),
+            "verdict": f.get("verdict"),
+            "deaths": f.get("deaths"),
+            "respawns": f.get("respawns"),
+            "death_to_respawn_ms": f.get("d2r_ms"),
+            "kill_ms": f.get("kill_ms"),
+            "world_clock_stall_max_ms": self._stall_ms() if self.rows else None,
+            "guest_dig_gap_max_ms": gap,
+            "guest_dig_gap_step": f.get("g_gap_max_step"),
+            "guest_dig_gap_label": label,
+            "guest_move_gap_max_ms": f.get("g_move_gap_max_ms"),
+            "guest_digs_posted_applied_notarget_refused": [
+                f.get("g_dig_posts"), f.get("g_digs"), f.get("g_dig_none"),
+                f.get("g_dig_refused")],
+            "death_windows": {k: f.get(k) for k in _ND_PAIRS},
+            "ckpt_span_us_max": self.ckpt_us_max,
+            "ckpt_span_reason": self.ckpt_reason,
+            "ckpt_span_source": (
+                "update_worst exclusive checkpoint span, worst update only "
+                "(%d rows)" % self.update_worst_rows if self.update_worst_rows
+                else "not available: no update_worst rows during the deaths"),
+            "errors": list(self.errors),
+        }
+
+# split_guest_respawn_3m (GUEST-RESPAWN-PROFILE): the split-screen GUEST dies
+# in the Overworld and presses its real death-screen Respawn
+# (source/game/split_guest_respawn_script.h). The device driver sends one
+# "guest_respawn" row per second and per step, and a final row carrying
+# "verdict"; profile_done carries the same status. A PASS needs ALL of:
+#   * rows from this run, typed, device ms monotonic, a final row, verdict
+#     "ok" and profile_done "ok";
+#   * three committed Respawn presses (press 1; press 2, which is left with
+#     Leave game while LOADING; press 3 after the Join) and the guest alive
+#     and in gameplay within GR_RESPAWN_BOUND_MS of press 1 AND of press 3
+#     (t_alive), the Leave committed and the Join admitted.
+# The device never presses twice: a respawn that does not arrive is named
+# (respawnN_failed = the server's LOADING_FAILED, "Retry Respawn";
+# respawnN_stuck = no answer at all; respawnN_slow = alive after the bound).
+# Quoted, never graded: each press's milestones (LOADING reply, client
+# readiness, READY sent, server body alive, client alive), the last
+# respawn_target_ready inputs (ring missing / mesh pending / clearance) and
+# the server's guest respawn state.
+GUEST_RESPAWN_PROFILE = "split_guest_respawn_3m"
+GR_RESPAWN_BOUND_MS = 30000
+GR_STEPS = ("wait_ready", "settle1", "kill1", "death_ui1", "grace1", "hold1",
+            "respawn1", "settle2", "kill2", "death_ui2", "grace2", "hold2",
+            "loading2", "leave_select", "leave_hold", "left", "join",
+            "death_ui3", "grace3", "hold3", "respawn3", "tail", "done",
+            "failed")
+_GR_INTS = ("ms", "deaths", "presses", "respawns", "lethal")
+_GR_SIGNED = ("leave_ms", "left_ms", "join_ms")
+_GR_TRIPLES = ("press_ms", "t_loading", "t_client_ready", "t_ready_sent",
+               "t_srv_alive", "t_alive")
+_GR_G = ("phase", "session", "ready", "alive", "ui", "sel", "commit",
+         "loading", "ack_pending", "awaiting_commit", "failure_serial",
+         "failure", "rec", "resumes")
+_GR_SRV = ("actor", "health", "phase", "ready", "loading_ticks", "col_sent",
+           "cap", "exits_dead", "timeouts")
+
+
+def _gr_class(verdict):
+    if verdict in ("respawn1_failed", "respawn1_stuck", "respawn1_slow"):
+        return "guest_respawn_stuck"
+    if verdict in ("respawn3_failed", "respawn3_stuck", "respawn3_slow"):
+        return "guest_respawn_rejoin_stuck"
+    if verdict.startswith(("leave_", "respawn2_", "rejoin_")):
+        return "guest_respawn_leave_join_failed"
+    return "guest_respawn_setup_failed"
+
+
+def _gr_int(v):
+    return type(v) is int
+
+
+class GuestRespawnEvidence:
+    def __init__(self, run_id=None):
+        self.run_id = run_id
+        self.rows = []
+        self.final = None
+        self.errors = []
+        self.done_status = None
+
+    def _err(self, msg):
+        if msg not in self.errors:
+            self.errors.append(msg)
+
+    def _well_formed(self, ev):
+        if ev.get("v") != 1 or ev.get("step") not in GR_STEPS:
+            return False
+        if not all(_gr_int(ev.get(k)) and ev[k] >= 0 for k in _GR_INTS):
+            return False
+        if not all(_gr_int(ev.get(k)) and ev[k] >= -1 for k in _GR_SIGNED):
+            return False
+        for k in _GR_TRIPLES:
+            t = ev.get(k)
+            if not (isinstance(t, list) and len(t) == 3
+                    and all(_gr_int(x) and x >= -1 for x in t)):
+                return False
+        ring = ev.get("ring")
+        if not (isinstance(ring, list) and len(ring) == 3
+                and all(_gr_int(x) for x in ring)):
+            return False
+        g, srv = ev.get("g"), ev.get("srv")
+        if not (isinstance(g, dict) and all(_gr_int(g.get(k)) for k in _GR_G)):
+            return False
+        if not (isinstance(srv, dict)
+                and all(_gr_int(srv.get(k)) for k in _GR_SRV)):
+            return False
+        if "verdict" in ev and not isinstance(ev["verdict"], str):
+            return False
+        return True
+
+    def note(self, ev):
+        if self.run_id is not None and ev.get("run_id") not in (None, self.run_id):
+            self._err("run_id mismatch on guest_respawn")
+            return
+        if self.final is not None:
+            self._err("guest_respawn row after the final verdict row")
+            return
+        if not self._well_formed(ev):
+            self._err("malformed guest_respawn row: %s" % ev.get("step"))
+            return
+        if self.rows and ev["ms"] < self.rows[-1]["ms"]:
+            self._err("guest_respawn device clock went backwards")
+        self.rows.append(ev)
+        if "verdict" in ev:
+            self.final = ev
+
+    def note_profile_done(self, status):
+        self.done_status = status if status else "ok"
+
+    def complete_error(self):
+        """None, or (message, failure_class)."""
+        if self.errors:
+            return (self.errors[0], "guest_respawn_evidence_invalid")
+        if not self.rows:
+            return ("no guest_respawn rows (driver never armed?)",
+                    "guest_respawn_evidence_invalid")
+        if self.final is None:
+            return ("no final guest_respawn verdict row (last step %s)"
+                    % self.rows[-1]["step"], "guest_respawn_evidence_invalid")
+        f = self.final
+        if f["verdict"] != "ok":
+            return ("driver verdict %s at step %s (presses %d, respawns %d, "
+                    "press->alive ms %s, server LOADING timeouts %d)"
+                    % (f["verdict"], f["step"], f["presses"], f["respawns"],
+                       f["t_alive"], f["srv"]["timeouts"]),
+                    _gr_class(f["verdict"]))
+        if f["step"] != "done" or f["presses"] != 3 or f["respawns"] != 2:
+            return ("step %s, presses %d, respawns %d: need done, 3 and 2"
+                    % (f["step"], f["presses"], f["respawns"]),
+                    "guest_respawn_setup_failed")
+        for k, cls in ((0, "guest_respawn_stuck"),
+                       (2, "guest_respawn_rejoin_stuck")):
+            if f["press_ms"][k] < 0:
+                return ("press %d never committed" % (k + 1), cls)
+            d = f["t_alive"][k]
+            if d < 0 or d > GR_RESPAWN_BOUND_MS:
+                return ("press %d -> alive %d ms outside 0..%d"
+                        % (k + 1, d, GR_RESPAWN_BOUND_MS), cls)
+        if f["press_ms"][1] < 0 or f["leave_ms"] < 0 or f["join_ms"] < 0:
+            return ("the Leave-while-LOADING / Join leg is incomplete "
+                    "(press 2 %d, leave %d, join %d ms)"
+                    % (f["press_ms"][1], f["leave_ms"], f["join_ms"]),
+                    "guest_respawn_leave_join_failed")
+        # Astra r1: the driver owns completion; without its profile_done row
+        # (e.g. a duration-based end) the run is never a PASS.
+        if self.done_status is None:
+            return ("no profile_done row (the driver never completed the run)",
+                    "guest_respawn_evidence_invalid")
+        if self.done_status != "ok":
+            return ("profile_done status=%s" % self.done_status,
+                    "guest_respawn_setup_failed")
+        return None
+
+    def summary(self):
+        f = self.final or (self.rows[-1] if self.rows else {})
+        alive = f.get("t_alive") or [-1, -1, -1]
+        return {
+            "rows": len(self.rows),
+            "verdict": f.get("verdict"),
+            "step": f.get("step"),
+            "presses": f.get("presses"),
+            "respawns": f.get("respawns"),
+            "press_to_alive_s": [None if (type(v) is not int or v < 0)
+                                 else round(v / 1000.0, 3) for v in alive],
+            "milestones_ms_after_press": {k: f.get(k) for k in _GR_TRIPLES[1:]},
+            "leave_ms_after_press2": f.get("leave_ms"),
+            "join_ms": f.get("join_ms"),
+            "ring_missing_pending_clear": f.get("ring"),
+            "guest": f.get("g"),
+            "server": f.get("srv"),
+            "errors": list(self.errors),
+        }
+
+
 # split_dims_6m (lane B, splitdims-profile-0926): the semantic evidence for
 # independent split dimensions. The device (main.c split_dims_fill) publishes
 # what each split VIEW shows on every heartbeat: dim_v0 (player 0), dim_v1
@@ -6549,7 +7470,11 @@ SPLIT_COLUMN_CAP = 256
 SPLIT_MAX_SLABS = 8
 SPLIT_CARVE_FLOOR_KB = 2246   # both split_dims carve floors (Astra CC-R2 item 4)
 DIMS_PHASES = ("clear", "host_trip", "pane_wait", "seek", "hold", "across",
-               "timeout")
+               "timeout", "host_out", "guest_back")
+# P2FIRST "dims_order" (main.c, debug.split_dims_order): absent = 0, host
+# first; 1 = guest first (P2 enters, P1 follows, P2 home first, P1 home, P2
+# crosses again). Order 1 is graded by every order-0 rule PLUS the order.
+DIMS_ORDERS = (0, 1)
 DIMS_HOST_PHASES = ("wait", "away", "back", "done", "timeout")
 DIMS_HOST_TRIP = ("wait", "away")
 DIMS_MIN_HOST_COMMITS = 2
@@ -6597,6 +7522,13 @@ class SplitDimsEvidence:
         self.carve_largest_min = None      # min over run, valid snapshots only
         self.carve_largest_seen = False
         self.pool_grow_count = 0
+        # P2FIRST order evidence: heartbeat row numbers (all rows, server
+        # body dimensions) of each first event
+        self.order = None
+        self.guest_nether_row = None   # first guest body in the Nether
+        self.host_commit1_row = None   # first host COMMIT
+        self.guest_home_row = None     # guest body home after the Nether
+        self.host_back_row = None      # second host COMMIT
 
     def note_pool_grow(self, ev):
         self.pool_grow_count += 1
@@ -6693,6 +7625,18 @@ class SplitDimsEvidence:
             self._set(f"heartbeat tick {hb.get('tick')} lacks typed host-switch "
                       "fields", "split_dims_fields_missing")
             return
+        order = hb.get("dims_order", 0)
+        if type(order) is not int or order not in DIMS_ORDERS:
+            self._set(f"heartbeat tick {hb.get('tick')} has dims_order "
+                      f"{order!r}", "split_dims_fields_missing")
+            return
+        if self.order is None:
+            self.order = order
+        elif order != self.order:
+            self._set(f"heartbeat tick {hb.get('tick')}: dims_order {order} "
+                      f"after {self.order}", "split_dims_inconsistent")
+            return
+        self._note_order(hb)
         if hb["rel_rx"] > hb["rel_sent"]:
             self._set(f"heartbeat tick {hb.get('tick')}: client applied "
                       f"{hb['rel_rx']} world releases, server sent "
@@ -6763,6 +7707,37 @@ class SplitDimsEvidence:
                 sep = math.hypot(pos[0] - x, pos[1] - z)
                 self.max_same_dim_separation = max(self.max_same_dim_separation, sep)
 
+    def _note_order(self, hb: dict) -> None:
+        row, s1 = self.rows, hb["srv_dim_guest"]
+        if self.guest_nether_row is None and s1 == DIMS_NETHER:
+            self.guest_nether_row = row
+        if (self.guest_nether_row is not None and self.guest_home_row is None
+                and s1 == DIMS_OVERWORLD):
+            self.guest_home_row = row
+        if self.host_commit1_row is None and hb["host_commits"] >= 1:
+            self.host_commit1_row = row
+        if (self.host_back_row is None
+                and hb["host_commits"] >= DIMS_MIN_HOST_COMMITS):
+            self.host_back_row = row
+
+    def _order_verdict(self):
+        if self.order != 1:
+            return None
+        if (self.guest_nether_row is None or (
+                self.host_commit1_row is not None
+                and self.guest_nether_row >= self.host_commit1_row)):
+            return (f"guest-first run, but the guest body reached the Nether "
+                    f"at heartbeat {self.guest_nether_row} and the host "
+                    f"committed at {self.host_commit1_row}",
+                    "split_dims_order_not_guest_first")
+        if (self.guest_home_row is None or self.host_back_row is None
+                or self.guest_home_row >= self.host_back_row):
+            return (f"guest-first run, but the guest body was home at "
+                    f"heartbeat {self.guest_home_row} and the host came back "
+                    f"at {self.host_back_row}",
+                    "split_dims_order_guest_not_home_first")
+        return None
+
     def _note_host_switch(self, hb: dict) -> None:
         tick = hb.get("tick")
         self.last_host_phase = hb["host_phase"]
@@ -6807,6 +7782,9 @@ class SplitDimsEvidence:
                     f"{DIMS_MIN_HOST_COMMITS} (Nether and back; last host "
                     f"phase {self.last_host_phase})",
                     "split_dims_host_commits_short")
+        order_failure = self._order_verdict()
+        if order_failure is not None:
+            return order_failure
         if not self.budget_enforced or self.guest_commits < 1:
             return ("no enforced-budget guest COMMIT was recorded",
                     "split_dims_guest_commit_missing")
@@ -6867,11 +7845,14 @@ class SplitDimsEvidence:
                                     if self.max_same_dim_separation
                                     > DIMS_MAX_SEPARATION else None),
                 "last_phase": self.last_phase,
+                "dims_order": self.order or 0,
                 "error": verdict[0] if verdict else None,
                 "failure_class": verdict[1] if verdict else None}
 
 
-# Frozen CONTRACT-v1.2, vehicle-smoke-1004. These schemas are deliberately
+VEHICLE_CONTRACT = "CONTRACT-v1.3"
+
+# Governing CONTRACT-v1.3, docs/CONTRACT-v1.3.md; wire schema stays 1. These schemas are deliberately
 # closed: owner-specific records may not borrow fields from another owner.
 VS_KINDS = ("boat", "pig", "cart")
 VS_A = dict(slot="slot", generation="g64", wire_id="u32", input_epoch="u32")
@@ -6903,7 +7884,19 @@ VS_VC = {
 }
 VS_Q = dict(ticket="g64", generation="g64", world=VS_W)
 VS_ACTION = ("saddle", "mount", "dismount", "switch", "guest_ui", "guest_use",
-             "guest_cart_intent", "guest_cart_control")
+             "guest_cart_intent", "guest_cart_control", "guest_dismount")
+
+
+def vs_guest_mount_expected(kind, occupied, action):
+    # Maintainer ruling 2026-11-12 (merge/STATE.md; split riding 10-08, cart
+    # f725c78ec): P2's use on an EMPTY boat / saddled pig / minecart mounts it.
+    # On a cart the use is the ACTION2 frame (client ride intent) and the
+    # explicit RIDE_INTENT; ENTITY_USE and CONTROL never mount a cart.
+    if occupied:
+        return False
+    if kind == "cart":
+        return action in ("guest_ui", "guest_cart_intent")
+    return action in ("guest_ui", "guest_use")
 VS_ENVELOPE = dict(schema="u32", run_id="id", build_id="id", profile="id",
                    kind=VS_KINDS, seq="positive",
                    phase=("p0", "p1", "p2", "p3", "p4", "p5", "done", "failed"),
@@ -6936,13 +7929,18 @@ class VehicleSmokeEvidence:
     Capture times from different owners are not ordered by wire arrival. New
     authority serials are unique; comparisons use integers, never G64 strings.
     """
-    CEILINGS = (100000, 60000, 100000, 60000, 130000, 20000)
+    CEILINGS = (100000, 100000, 100000, 60000, 130000, 20000)  # p1 100 s: VEHICLE r11, measured
     SWITCHES = {"boat": ("boat", "pig", "cart", "boat"),
                 "pig": ("pig", "boat", "cart", "pig"),
                 "cart": ("cart", "boat", "pig", "cart")}
 
     def __init__(self, run_id: str, kind: str = "", build_id: str = "",
-                 transfer_mode: str = ""):
+                 transfer_mode: str = "", contract: str = VEHICLE_CONTRACT):
+        self.require(contract == VEHICLE_CONTRACT, "vehicle_manifest_contract")
+        self.contract = contract
+        self.fixture_hash = None
+        self.phase_durations_ms = {}
+        self.phase_duration_complete = {}
         self.run_id, self.kind, self.build_id = run_id, kind, build_id
         self.transfer_mode = transfer_mode
         self.error = None
@@ -7251,6 +8249,9 @@ class VehicleSmokeEvidence:
         self.require(all(row[f] < 0xffffffff for f in ("seq", "server_update", "active_update")), "vehicle_counter_wrap")
         self.require(row.get("overflow_count", 0) == 0, "vehicle_overflow")
         self.require(row.get("hook_mask", 0) == 0, "vehicle_hook_armed")
+        if self.phase_open:
+            key = f"p{self.phase}"
+            self.phase_durations_ms[key] = max(self.phase_durations_ms.get(key, 0), row["ms"] - self.phase_start)
         if row["event"] == "vehicle_smoke.fail":
             self.require(False, "vehicle_producer_fail: " + row["code"] + " phase=" + row["failed_phase"])
         self.require(row["ok"], "vehicle_terminal_false")
@@ -7268,12 +8269,14 @@ class VehicleSmokeEvidence:
                            else "production")
         self.require(row["origin"] == expected_origin, "vehicle_origin")
         self.require(name != "fail", "vehicle_producer_fail")
-        if name == "isolation":
+        if name == "isolation" and not (row["stage"] == "after" and self.guest_mount_bracket(row["attempt_op"])):
             self.require(row["unexpected_attach_count"] == row["guest_follow_count"] == 0
                          and 0 <= row["guest_pose_delta_max_m"] <= .05, "vehicle_isolation_violation")
             self.require(row.get("unexpected_route_count", 0) == 0, "vehicle_unexpected_route")
             self.require(row["stage"] != "before" or row["guest_pose_delta_max_m"] == 0,
                          "vehicle_isolation_reset")
+        elif name == "isolation":
+            self.guest_mount_census(row)
         if name == "ride_sample":
             # Missing + duplicate calls can cancel in the total. Both per-update
             # census counters remain mandatory, independently of follow_count.
@@ -7294,11 +8297,18 @@ class VehicleSmokeEvidence:
                          and row["phase"] == f"p{i}" and row["op_id"] == 0, "vehicle_phase_order")
             self.require(row["pending_markers"] == row["open_ops"] == 0, "vehicle_phase_undrained")
             self.phase, self.phase_open, self.phase_start = i, True, row["ms"]
+            self.phase_durations_ms[f"p{i}"] = 0
+            self.phase_duration_complete[f"p{i}"] = False
         elif name == "phase_end":
             self.require(self.phase_open and row["phase_index"] == self.phase
                          and row["phase"] == f"p{self.phase}" and row["op_id"] == 0, "vehicle_phase_order")
             self.require(row["pending_markers"] == row["open_ops"] == 0, "vehicle_phase_undrained")
-            self.require(0 <= row["ms"] - self.phase_start <= self.CEILINGS[self.phase], "vehicle_phase_deadline")
+            self.phase_durations_ms[f"p{self.phase}"] = row["ms"] - self.phase_start
+            self.phase_duration_complete[f"p{self.phase}"] = True
+            # PIGWIN: reserve both full 90 s waits alongside the existing
+            # phase allowance. Other kinds and the 480 s total stay fixed.
+            ceiling = 280000 if self.kind == "pig" and self.phase == 1 else self.CEILINGS[self.phase]
+            self.require(0 <= self.phase_durations_ms[f"p{self.phase}"] <= ceiling, "vehicle_phase_deadline")
             self.check_phase(self.phase)
             self.phase_open = False
         elif name == "run_ok":
@@ -7333,7 +8343,7 @@ class VehicleSmokeEvidence:
                 result = row if name == "action_result" else previous
                 released = previous if name == "action_result" else row
                 self.require(names == {"vehicle_smoke.dismount", "vehicle_smoke.action_result"}
-                             and result.get("site") == "authority" and result.get("action") == "dismount"
+                             and result.get("site") == "authority" and result.get("action") in ("dismount", "guest_dismount")
                              and previous["op_id"] == row["op_id"]
                              and released["old"]["target"] == result["target"], "vehicle_serial_duplicate")
             else:
@@ -7431,7 +8441,39 @@ class VehicleSmokeEvidence:
     def relation(v):
         return {k: v[k] for k in v if k != "pos"}
 
-    def isolation(self, op, phase, first, last, negative=False, lifecycle=False):
+    def guest_mount_bracket(self, op):
+        # Maintainer ruling 2026-11-12: the p1 bracket of an APPLIED P2 use on an
+        # EMPTY boat / saddled pig (the expected mount); graded in full by
+        # check_negatives -> isolation(..., guest_mount=True).
+        a = [r for r in self.rows_for("action_attempt", 1, op_id=op) if r["source"]["slot"] == 1]
+        applied = self.rows_for("action_result", 1, op_id=op, site="authority", status="applied")
+        before = self.rows_for("isolation", 1, owner="server", stage="before", attempt_op=op)
+        return (len(a) == 1 and len(before) == 1 and bool(applied)
+                and vs_guest_mount_expected(a[0]["target"]["kind"], before[0]["vehicle"]["occupied"], a[0]["action"]))
+
+    def guest_mount_census(self, r):
+        # R54 (Sol) fix 1: the AFTER row of an expected P2 mount bracket waives
+        # ONLY what that mount itself produces: the guest's own attach to the
+        # vehicle, its follow and its pose excursion. The client probe counts
+        # one route per applied RPC that attached the guest and one attach per
+        # relation gained (vehicle_smoke_probe.c vsp_client_witness_end), so a
+        # mount is exactly ONE route carrying exactly ONE attach. A host
+        # correction misrouted to P2 adds a route with no attach and still FAILS.
+        # C70: P2's own cart press predicts the mount, so the probe counts the
+        # answer CONFIRMING that prediction (same cart, echoed epoch/sequence,
+        # P2 as rider) as the route + attach; a rejected one counts 0 and fails.
+        self.require(r["guest_pose_delta_max_m"] >= 0, "vehicle_guest_mount_unobserved")
+        if r["owner"] == "client":
+            self.require(r["unexpected_route_count"] == 1, "vehicle_unexpected_route")
+            self.require(r["unexpected_attach_count"] == 1, "vehicle_guest_mount_unobserved")
+        else:
+            self.require(r["unexpected_attach_count"] >= 1, "vehicle_guest_mount_unobserved")
+
+    def isolation(self, op, phase, first, last, negative=False, lifecycle=False, guest_mount=False):
+        # guest_mount (maintainer ruling 2026-11-12): P2's use on an EMPTY boat /
+        # saddled pig mounts it, so inside this bracket the guest attaches,
+        # follows and moves by design; the server's AFTER census must show that
+        # attach, and P2 must be detached again at both ends (checked below).
         for owner in ("server", "client"):
             before = self.one("isolation", phase, owner=owner, stage="before", attempt_op=op)
             after = self.one("isolation", phase, owner=owner, stage="after", attempt_op=op)
@@ -7439,10 +8481,14 @@ class VehicleSmokeEvidence:
                          and after["seq"] > last, "vehicle_isolation_bracket")
             for r in (before, after):
                 g = r["guest"]
-                self.require(r["guest_follow_count"] == r["unexpected_attach_count"] == 0
-                             and 0 <= r["guest_pose_delta_max_m"] <= .05, "vehicle_isolation_violation")
+                if guest_mount and r["stage"] == "after":
+                    self.guest_mount_census(r)  # includes the client's route count
+                else:
+                    self.require(r["guest_follow_count"] == r["unexpected_attach_count"] == 0
+                                 and 0 <= r["guest_pose_delta_max_m"] <= .05, "vehicle_isolation_violation")
                 if owner == "client":
-                    self.require(r["unexpected_route_count"] == 0, "vehicle_unexpected_route")
+                    if not (guest_mount and r["stage"] == "after"):
+                        self.require(r["unexpected_route_count"] == 0, "vehicle_unexpected_route")
                     if g["present"]:
                         detached = self.client_detached(g)
                         if phase == 4 and r["stage"] == "before" and not negative:
@@ -7503,8 +8549,11 @@ class VehicleSmokeEvidence:
                          "vehicle_ride_cart_epoch")
             if minimum == 100:
                 for r in (s, c):
+                    steps = ("positive_steps" if r["vehicle"]["pos"][2] >= start["vehicle"]["pos"][2]
+                             else "negative_steps")
                     self.require(r["vehicle"]["control_seq"] > start["vehicle"]["control_seq"]
-                                 and r["vehicle"]["positive_steps"] > start["vehicle"]["positive_steps"], "vehicle_ride_cart_control")
+                                 and r["vehicle"][steps] > start["vehicle"][steps],
+                                 "vehicle_ride_cart_control")
 
     def check_phase(self, phase):
         # Every emitted operation/bracket is accounted for, including extras
@@ -7539,6 +8588,7 @@ class VehicleSmokeEvidence:
             self.require(opened is None, "vehicle_isolation_unclosed")
         if phase == 0:
             rig = self.one("rig_ready", 0)
+            self.require(self.fixture_hash is None or rig["fixture_hash"] == self.fixture_hash, "vehicle_rig_fixture_hash")
             self.require(all(rig[k] for k in ("water_ok", "support_ok", "rails_ok", "ray_ok", "saddle_consumed"))
                          and rig["pig_ai_updates"] > 0, "vehicle_rig_geometry")
             self.require([r["kind"] for r in rig["targets"]] == list(VS_KINDS)
@@ -7646,7 +8696,11 @@ class VehicleSmokeEvidence:
 
     def check_negatives(self):
         coverage = set()
-        for a in [r for r in self.rows_for("action_attempt", 1) if r["source"]["slot"] == 1]:
+        guest_offs = [r for r in self.rows_for("action_attempt", 1)
+                      if r["source"]["slot"] == 1 and r["action"] == "guest_dismount"]
+        mounts = []
+        for a in [r for r in self.rows_for("action_attempt", 1)
+                  if r["source"]["slot"] == 1 and r["action"] != "guest_dismount"]:
             a, results = self.operation(a["op_id"], 1)
             k = a["target"]["kind"]
             self.require(a["action"] in ("guest_ui", "guest_use", "guest_cart_intent", "guest_cart_control"), "vehicle_negative_action")
@@ -7659,21 +8713,43 @@ class VehicleSmokeEvidence:
             key = (k, occupied, a["action"])
             self.require(key not in coverage, "vehicle_negative_duplicate")
             coverage.add(key)
+            # Maintainer ruling 2026-11-12 (merge/STATE.md; split riding ruling
+            # 10-08): P2's use on an EMPTY boat or saddled pig is EXPECTED to
+            # mount (applied); occupied targets and the cart keep the refusal.
+            mount = vs_guest_mount_expected(k, occupied, a["action"])
+            if mount:
+                mounts.append(a)
             if a["action"] == "guest_ui":
                 self.require(a["channel"] == "guest_frame" and a["button"] == "IB_ACTION2", "vehicle_negative_guest_frame")
-                required = "client" if k == "cart" else "authority"
+                required = "client" if k == "cart" and not mount else "authority"
                 r = next((r for r in results if r["site"] == required), None)
-                self.require(r is not None and r["status"] == ("client_noop" if k == "cart" else "refused"), "vehicle_negative_refusal")
+                self.require(r is not None and r["status"] == ("applied" if mount else "client_noop" if k == "cart" else "refused"),
+                             "vehicle_guest_mount_missing" if mount else "vehicle_negative_refusal")
             else:
                 self.require(a["channel"] == "owned_rpc" and a["button"] == "none", "vehicle_negative_rpc")
-                site = "ingress" if a["action"] in ("guest_cart_intent", "guest_cart_control") else "authority"
+                # MINECART-P2 (2026-11-11): the guest's cart verbs pass the
+                # slot-1 mailbox. Empty cart RIDE_INTENT mounts; occupied intents
+                # and ENTITY_USE/CONTROL refuse at authority.
+                site = "authority"
                 r = next((r for r in results if r["site"] == site), None)
-                self.require(r is not None and r["status"] == "refused", "vehicle_negative_refusal")
+                self.require(r is not None and r["status"] == ("applied" if mount else "refused"),
+                             "vehicle_guest_mount_missing" if mount else "vehicle_negative_refusal")
                 rpc = {"guest_use": "ENTITY_USE", "guest_cart_intent": "MINECART_RIDE_INTENT", "guest_cart_control": "MINECART_CONTROL"}[a["action"]]
                 ingress = next((r for r in results if r["site"] == "ingress"), None)
                 self.require(ingress is not None and ingress["rpc"] == rpc, "vehicle_negative_ingress")
-            self.require(all(r["status"] in ("refused", "client_noop", "sent") for r in results), "vehicle_negative_applied")
-            self.isolation(a["op_id"], 1, a["seq"], max(r["seq"] for r in results), negative=True)
+            if mount:
+                # R54 (Sol) fix 2: "applied" alone is not a guest mount. The
+                # server's record must show THAT vehicle (operation() pins its
+                # target) occupied with PLAYER 2, this attempt's actor, as rider.
+                v = r["vehicle"]
+                self.require(v["alive"] and v["occupied"] and v["rider"]["slot"] == 1
+                             and self.actor_equal(v["rider"], a["source"])
+                             and v["target"]["world"] == before["guest"]["world"]
+                             and (k != "pig" or v["saddled"]), "vehicle_guest_mount_rider")
+            self.require(all(r["status"] in ("refused", "client_noop", "sent")
+                             or (mount and r["site"] == "authority" and r["status"] == "applied") for r in results),
+                         "vehicle_negative_applied")
+            self.isolation(a["op_id"], 1, a["seq"], max(r["seq"] for r in results), negative=True, guest_mount=mount)
             if occupied:
                 self.require(self.server_mounted(before["host"], before["vehicle"]), "vehicle_negative_occupied_control")
             else:
@@ -7683,6 +8759,35 @@ class VehicleSmokeEvidence:
                              and p["source"]["slot"] == 0]
                 self.require(bool(positives), "vehicle_negative_positive_missing")
                 self.positive(positives[0]["op_id"], 1, positives[0]["action"])
+        # r3 (lead): each expected mount is followed, inside its own bracket, by
+        # exactly one P2 get-off: its OWN operation with one applied authority
+        # guest_dismount of the same vehicle, from a real guest-frame press.
+        self.require(len(guest_offs) == len(mounts), "vehicle_guest_dismount_count")
+        for m in mounts:
+            before = self.one("isolation", 1, owner="server", stage="before", attempt_op=m["op_id"])
+            after = self.one("isolation", 1, owner="server", stage="after", attempt_op=m["op_id"])
+            offs = [g for g in guest_offs if before["seq"] < g["seq"] < after["seq"]]
+            self.require(len(offs) == 1, "vehicle_guest_dismount_missing")
+            g, rs = self.operation(offs[0]["op_id"], 1, "guest_dismount")
+            self.require(g["source"] == m["source"] and g["target"] == m["target"] and g["channel"] == "guest_frame"
+                         and g["button"] == ("IB_JUMP" if m["target"]["kind"] == "cart" else "IB_ACTION2")
+                         and not g["desired_occupied"], "vehicle_guest_dismount_input")
+            sr = [r for r in rs if r["site"] == "authority"]
+            self.require(len(sr) == 1 and sr[0]["status"] == "applied" and sr[0]["target"] == m["target"]
+                         and self.released(sr[0]["vehicle"])
+                         and all(r["seq"] < after["seq"] for r in rs), "vehicle_guest_dismount_result")
+            # R54 (Sol) fix 3: like the host's explicit dismount, P2's get-off
+            # needs the release witness: one dismount record on the same op that
+            # names P2 leaving THAT vehicle, detached, and whose serial is the
+            # one the applied authority result carries.
+            rel = self.rows_for("dismount", 1, op_id=g["op_id"])
+            self.require(len(rel) == 1 and int(rel[0]["serial"]) == int(sr[0]["serial"])
+                         and g["seq"] < rel[0]["seq"] < after["seq"]
+                         and rel[0]["old"]["target"] == m["target"]
+                         and rel[0]["host"]["actor"]["slot"] == 1
+                         and self.actor_equal(rel[0]["host"]["actor"], g["source"])
+                         and self.server_detached(rel[0]["host"], rel[0]["old"]),
+                         "vehicle_guest_dismount_release")
         expected = {(k, state, action) for k in VS_KINDS for state in (False, True)
                     for action in (("guest_ui", "guest_use", "guest_cart_intent", "guest_cart_control")
                                    if k == "cart" else ("guest_ui", "guest_use"))}
@@ -7917,7 +9022,9 @@ class VehicleSmokeEvidence:
         return None
 
     def summary(self):
-        return dict(contract="CONTRACT-v1.2", kind=self.kind, run_id=self.run_id,
+        return dict(contract=self.contract, kind=self.kind, run_id=self.run_id,
+                    phase_durations_ms=dict(self.phase_durations_ms), fixture_hash=self.fixture_hash,
+                    phase_duration_complete=dict(self.phase_duration_complete),
                     build_id=self.build_id, transfer_mode=self.transfer_mode,
                     claims=dict(self.claims), switch_pairs=self.switch_pairs,
                     complete=self.complete_error() is None, error=self.complete_error(),
@@ -7925,7 +9032,7 @@ class VehicleSmokeEvidence:
                     heartbeat_floor=self.heartbeat_floor(), unique_records=len(self.seen),
                     identical_retries=self.retries, profile_done_count=self.done_count,
                     certification="calibration_required", limits=["Peaceful functional fixture",
-                    "Normal survival, cargo, rollback, guest-positive riding, physical controllers unproven",
+                    "Limited scripted guest mount/release only; general guest riding/steering, Normal survival, cargo, rollback, physical controllers unproven",
                     "split_dims >=19 TPS remains required",
                     "portal contact/dwell unproven" if self.transfer_mode == "fixture_request" else "contact observed"])
 
@@ -7935,7 +9042,8 @@ def vehicle_manifest(path, kind, build_id="", dol_path=""):
     manifest = vehicle_json_loads(p.read_text(encoding="utf-8-sig"))
     need = VehicleSmokeEvidence.require
     need(type(manifest) is dict, "vehicle_manifest_schema")
-    need(manifest.get("contract") in ("CONTRACT-v1.2", "CONTRACT-v1.3"), "vehicle_manifest_contract")  # O18: v1.3 = v1.2 wire + fixture amendment
+    need(manifest.get("contract") == VEHICLE_CONTRACT, "vehicle_manifest_contract")
+    need(type(manifest.get("fixture_hash")) is int and 0 <= manifest["fixture_hash"] <= 4294967295, "vehicle_manifest_fixture_hash")
     need(bool(build_id) and manifest.get("build_id") == build_id, "vehicle_manifest_build")
     for field in ("release_sha256", "collector_sha256", "source_sha256"):
         need(isinstance(manifest.get(field), str) and re.fullmatch(r"[0-9a-f]{64}", manifest[field]), "vehicle_manifest_" + field)
@@ -7951,6 +9059,20 @@ def vehicle_manifest(path, kind, build_id="", dol_path=""):
         if not config_path.is_absolute():
             config_path = p.parent / config_path
         need(config_path.is_file() and hashlib.sha256(config_path.read_bytes()).hexdigest() == config["config_sha256"], "vehicle_manifest_config_changed")
+    need("geometry_receipt" in manifest, "vehicle_manifest_geometry_receipt")
+    if "geometry_receipt" in manifest:
+        receipt_path = vehicle_evidence_file(manifest["geometry_receipt"], p.parent, "vehicle_manifest_geometry_receipt")
+        receipt = vehicle_json_loads(receipt_path.read_text(encoding="utf-8"))
+        need(type(receipt) is dict and receipt.get("contract") == VEHICLE_CONTRACT
+             and receipt.get("source_sha256") == manifest["source_sha256"]
+             and type(receipt.get("fixture_hash")) is int and receipt["fixture_hash"] == manifest["fixture_hash"]
+             and type(receipt.get("kinds")) is dict and set(receipt["kinds"]) == set(VS_KINDS),
+             "vehicle_manifest_geometry_receipt")
+        for k in VS_KINDS:
+            proof = receipt["kinds"][k]
+            need(type(proof) is dict and proof.get("reviewed") is True
+                 and proof.get("transfer_mode") == manifest["kinds"][k]["transfer_mode"], "vehicle_manifest_geometry_receipt")
+            vehicle_evidence_file(proof, receipt_path.parent, "vehicle_manifest_geometry_evidence")
     need(kind in VS_KINDS, "vehicle_manifest_kind")
     if dol_path:
         need(hashlib.sha256(Path(dol_path).read_bytes()).hexdigest() == manifest["release_sha256"], "vehicle_manifest_release_changed")
@@ -7967,9 +9089,11 @@ def vehicle_calibration_error(manifest, base):
         c = manifest.get("calibration", {})
         need = VehicleSmokeEvidence.require
         need(type(c) is dict, "vehicle_calibration_required")
-        need(c.get("provenance") == "real_wii" and c.get("contract") == "CONTRACT-v1.2"
+        need(c.get("provenance") == "real_wii" and c.get("contract") == manifest.get("contract") == VEHICLE_CONTRACT
              and c.get("reviewed") is True, "vehicle_calibration_required")
         for name in ("tape", "negative_report"):
+            need(type(c.get(name + "_sha256")) is str
+                 and re.fullmatch(r"[0-9a-f]{64}", c[name + "_sha256"]), "vehicle_calibration_" + name)
             path = Path(c.get(name, ""))
             if not path.is_absolute():
                 path = Path(base) / path
@@ -7977,14 +9101,14 @@ def vehicle_calibration_error(manifest, base):
             if name == "negative_report":
                 report = vehicle_json_loads(path.read_text(encoding="utf-8-sig"))
                 need(type(report) is dict, "vehicle_calibration_negative_replay")
-                need(report.get("contract") == "CONTRACT-v1.2" and report.get("status") == "PASS"
+                need(report.get("contract") == manifest.get("contract") == VEHICLE_CONTRACT and report.get("status") == "PASS"
                      and report.get("parser") == "ingest_telemetry_line"
                      and report.get("provenance") == "independent_real_wii_negative_replay"
                      and report.get("tape_sha256") == c.get("tape_sha256")
                      and report.get("collector_sha256") == manifest["collector_sha256"]
-                     and type(report.get("cases")) is list and len(report["cases"]) > 0
-                     and all(type(case) is dict and case.get("rejected") is True and bool(case.get("reason")) for case in report["cases"]),
+                     and report.get("source_sha256") == manifest.get("source_sha256"),
                      "vehicle_calibration_negative_replay")
+                vehicle_negative_report_check(report, path.parent, c["tape_sha256"])
         return None
     except (ValueError, TypeError, OSError, KeyError) as exc:
         return str(exc)
@@ -7996,6 +9120,180 @@ VS_ACK_PROOF_CASES = ("exact_pending_non_retry", "larger_non_pending_rejected",
                       "stale_rejected", "zero_rejected", "retry_not_emitted",
                       "first_accepted_only", "wrong_transfer_rejected", "before_commit_not_emitted")
 
+# Fixed before qualification, from signed contract section 6.3. Schema leaf
+# removal/type cases are added from the authentic positive-control tapes below.
+VS_NEGATIVE_REQUIREMENTS = tuple("""
+schema.duplicate_keys schema.nonfinite schema.enums schema.unknown_fields
+schema.unknown_events schema.oversized schema.malformed schema.unterminated
+identity.run identity.build identity.kind identity.actor identity.generation
+identity.world identity.target identity.operation identity.request identity.epoch
+sequence.missing sequence.gap sequence.reorder sequence.conflict sequence.serial
+phases.missing phases.duplicate phases.reorder phases.open_operation
+phases.transition phases.deadline phases.global_deadline
+ride.owner ride.census ride.follow ride.motion ride.seat ride.missing_dispatch
+ride.duplicate_dispatch ride.cart_request ride.cart_epoch ride.cart_control
+switch.release_missing switch.release_late switch.actor switch.target switch.serial
+switch.mount_order switch.settled_follow switch.directed_coverage
+guest.outcome guest.rider guest.dismount_missing guest.dismount_wrong
+guest.unrelated_route guest.unrelated_attach guest.transient guest.host_state
+save.durability save.reopen save.fallback save.override save.pose save.inventory
+save.fixture save.ambiguity save.runtime_mount save.readiness
+respawn.gui respawn.hold respawn.epoch respawn.order respawn.release
+respawn.stale_ack respawn.health respawn.readiness
+transfer.identity transfer.world transfer.release transfer.commit transfer.ack_missing
+transfer.ack_stale transfer.ack_unequal transfer.precommit transfer.source transfer.destination
+progress.pause_missing progress.pause_counter progress.tuple progress.clear
+progress.premature_install progress.retention progress.first_barrier progress.delivery_order
+progress.counter_regression progress.15001ms
+heartbeat.identity heartbeat.malformed heartbeat.floor heartbeat.fault heartbeat.gap
+transport.termination completion.run_ok_missing completion.run_ok_duplicate
+completion.done_missing completion.done_duplicate completion.status completion.order
+completion.trailing_fault completion.trailing_corruption completion.trailing_completion
+metadata.calibration_missing metadata.calibration_version metadata.calibration_changed
+metadata.report metadata.checker metadata.source metadata.ack metadata.pc metadata.manifest
+""".split())
+
+
+def vehicle_evidence_file(binding, base, reason):
+    need = VehicleSmokeEvidence.require
+    need(type(binding) is dict and type(binding.get("path")) is str
+         and bool(binding["path"]) and type(binding.get("sha256")) is str
+         and re.fullmatch(r"[0-9a-f]{64}", binding["sha256"]), reason)
+    path = Path(binding["path"])
+    if not path.is_absolute():
+        path = Path(base) / path
+    need(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == binding["sha256"], reason)
+    return path
+
+
+def vehicle_negative_requirements(tapes):
+    """Decisive leaves are keyed by event/owner/target shape, not event count."""
+    required = set(VS_NEGATIVE_REQUIREMENTS)
+    def leaves(value, path=""):
+        if type(value) is dict:
+            for key, child in value.items():
+                yield from leaves(child, path + "/" + key)
+        elif type(value) is list:
+            for index, child in enumerate(value):
+                yield from leaves(child, path + "/" + str(index))
+        else:
+            yield path
+    for tape in tapes:
+        for line in tape.read_bytes().splitlines():
+            if not line.strip():
+                continue
+            row = vehicle_json_loads(line.decode("utf-8", "strict"))
+            VehicleSmokeEvidence.require(type(row) is dict, "vehicle_negative_source_schema")
+            if not str(row.get("event", "")).startswith("vehicle_smoke."):
+                continue
+            shape = ":".join(str(row.get(k, "")) for k in ("kind", "event", "stage", "site"))
+            for path in leaves(row):
+                for mutation in ("remove", "invalid"):
+                    required.add("schema." + mutation + ":" + shape + ":" + path)
+    return sorted(required)
+
+
+def vehicle_negative_report_check(report, base, tape_sha256):
+    need = VehicleSmokeEvidence.require
+    sources = report.get("sources")
+    need(type(sources) is list and bool(sources), "vehicle_negative_sources")
+    tapes = [vehicle_evidence_file(s, base, "vehicle_negative_source") for s in sources]
+    source_bytes = {s["sha256"]: p.read_bytes() for s, p in zip(sources, tapes)}
+    hashes = {s["sha256"] for s in sources}
+    need(len(hashes) == len(sources) and tape_sha256 in hashes, "vehicle_negative_sources")
+    inventory_path = vehicle_evidence_file(report.get("inventory"), base, "vehicle_negative_inventory")
+    inventory = vehicle_json_loads(inventory_path.read_text(encoding="utf-8"))
+    required = vehicle_negative_requirements(tapes)
+    need(type(inventory) is dict and inventory.get("contract") == VEHICLE_CONTRACT
+         and inventory.get("requirements") == required, "vehicle_negative_inventory")
+    cases = report.get("cases")
+    plan = inventory.get("cases")
+    need(type(cases) is list and bool(cases) and type(plan) is list and len(plan) == len(cases),
+         "vehicle_negative_cases")
+    seen, covered = set(), set()
+    for case, planned in zip(cases, plan):
+        need(type(case) is dict and type(planned) is dict and type(case.get("id")) is str
+             and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", case["id"])
+             and case["id"] not in seen, "vehicle_negative_case_id")
+        seen.add(case["id"])
+        for field in ("id", "requirements", "source_sha256", "mutation", "expected_reason", "grade_manifest"):
+            need(case.get(field) == planned.get(field), "vehicle_negative_plan_mismatch")
+        if "grade_manifest" in case:
+            retained_manifest = case.get("grade_manifest_receipt")
+            vehicle_evidence_file(retained_manifest, base, "vehicle_negative_grade_manifest")
+            need(type(case["grade_manifest"]) is dict
+                 and retained_manifest["sha256"] == case["grade_manifest"].get("sha256"), "vehicle_negative_grade_manifest")
+        requirements = case.get("requirements")
+        need(type(requirements) is list and len(requirements) == 1
+             and all(type(r) is str and r in required for r in requirements), "vehicle_negative_coverage")
+        covered.update(requirements)
+        reason = case.get("reason")
+        need(case.get("source_sha256") in hashes and case.get("rejected") is True
+             and type(case.get("mutation")) is list and bool(case["mutation"])
+             and type(reason) is str and bool(reason) and reason == case.get("expected_reason")
+             and (reason not in ("vehicle_calibration_required", "vehicle_transfer_ack_handler_proof_required")
+                  or all(r.startswith("metadata.") for r in requirements)),
+             "vehicle_negative_rejection")
+        derived = vehicle_evidence_file(case.get("input"), base, "vehicle_negative_input")
+        need(derived.read_bytes() == vehicle_negative_mutate(source_bytes[case["source_sha256"]], case["mutation"]),
+             "vehicle_negative_mutation")
+        requirement = requirements[0]
+        if requirement.startswith(("schema.remove:", "schema.invalid:")):
+            operation, kind, event, stage, site, field = requirement.split(":", 5)
+            working = source_bytes[case["source_sha256"]]
+            matched = False
+            for mutation in case["mutation"]:
+                if mutation.get("op") == ("remove" if operation == "schema.remove" else "set"):
+                    row = vehicle_json_loads(vehicle_pc_tape_lines(working)[mutation["line"]].decode("utf-8"))
+                    matched |= (type(row) is dict and row.get("kind", "") == kind and row.get("event", "") == event
+                        and row.get("stage", "") == stage and row.get("site", "") == site
+                        and "/" + "/".join(map(str, mutation.get("path", []))) == field)
+                working = vehicle_negative_mutate(working, [mutation])
+            need(matched and reason.startswith(("vehicle_schema", "vehicle_event")), "vehicle_negative_field_coverage")
+        log_path = vehicle_evidence_file(case.get("log"), base, "vehicle_negative_log")
+        log = vehicle_json_loads(log_path.read_text(encoding="utf-8"))
+        need(type(log) is dict and log.get("case_id") == case["id"] and log.get("reason") == reason
+             and log.get("input_sha256") == case["input"]["sha256"]
+             and log.get("collector_sha256") == report.get("collector_sha256")
+             and log.get("rejected") is True, "vehicle_negative_log")
+    need(covered == set(required), "vehicle_negative_coverage")
+
+
+def vehicle_negative_mutate(raw, mutations):
+    """Explicit recipes only; preserve every byte outside the declared edits."""
+    lines = vehicle_pc_tape_lines(raw)
+    need = VehicleSmokeEvidence.require
+    need(type(mutations) is list and bool(mutations), "vehicle_negative_mutation")
+    for mutation in mutations:
+        need(type(mutation) is dict and type(mutation.get("line")) is int
+             and 0 <= mutation["line"] < len(lines), "vehicle_negative_mutation")
+        index, op = mutation["line"], mutation.get("op")
+        if op in ("set", "remove"):
+            row = vehicle_json_loads(lines[index].decode("utf-8", "strict"))
+            path = mutation.get("path")
+            need(type(path) is list and bool(path)
+                 and all(type(k) is str or type(k) is int and k >= 0 for k in path), "vehicle_negative_mutation")
+            parent = row
+            for key in path[:-1]:
+                parent = parent[key]
+            if op == "remove":
+                del parent[path[-1]]
+            else:
+                parent[path[-1]] = mutation["value"]
+            lines[index] = (json.dumps(row, separators=(",", ":"), allow_nan=False)+"\n").encode("utf-8")
+        elif op == "delete_line":
+            del lines[index]
+        elif op in ("replace_line", "insert_line"):
+            need(type(mutation.get("text")) is str, "vehicle_negative_mutation")
+            value = mutation["text"].encode("utf-8")
+            if op == "replace_line":
+                lines[index] = value
+            else:
+                lines.insert(index, value)
+        else:
+            need(False, "vehicle_negative_mutation")
+    return b"".join(lines)
+
 
 def vehicle_transfer_ack_proof_error(manifest, base):
     """Require reviewed, hash/source-bound production-handler evidence per kind."""
@@ -8003,13 +9301,9 @@ def vehicle_transfer_ack_proof_error(manifest, base):
         need = VehicleSmokeEvidence.require
         binding = manifest.get("transfer_ack_proof", {})
         need(type(binding) is dict, "vehicle_transfer_ack_handler_proof_required")
-        path = Path(binding.get("path", ""))
-        if not path.is_absolute():
-            path = Path(base) / path
-        need(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == binding.get("sha256"),
-             "vehicle_transfer_ack_handler_proof_required")
+        path = vehicle_evidence_file(binding, base, "vehicle_transfer_ack_handler_proof_required")
         report = vehicle_json_loads(path.read_text(encoding="utf-8-sig"))
-        need(type(report) is dict and report.get("contract") == "CONTRACT-v1.2"
+        need(type(report) is dict and report.get("contract") == manifest.get("contract") == VEHICLE_CONTRACT
              and report.get("provenance") == "production_real_handler_tests"
              and report.get("reviewed") is True and report.get("status") == "PASS"
              and report.get("source_sha256") == manifest.get("source_sha256"),
@@ -8079,9 +9373,19 @@ def vehicle_validate_packet(pass_paths, manifest_path, kind="", build_id=""):
         need(not vehicle_is_pc_replay_artifact(recorded), "vehicle_packet_pc_replay")
         need(recorded.get("status") == "PASS" and recorded.get("profile") == VEHICLE_SMOKE_PROFILE, "vehicle_packet_pass")
         summary = recorded.get("vehicle_smoke", {})
+        need(recorded.get("contract") == summary.get("contract") == manifest["contract"] == VEHICLE_CONTRACT, "vehicle_packet_contract")
+        need(recorded.get("collector_sha256") == manifest["collector_sha256"]
+             and recorded.get("release_sha256") == manifest["release_sha256"]
+             and recorded.get("source_sha256") == manifest["source_sha256"], "vehicle_packet_release_binding")
         k = summary.get("kind")
         need(k in VS_KINDS and k not in summaries and (not kind or k == kind), "vehicle_packet_kind")
         need(recorded.get("vehicle_manifest_sha256") == digest, "vehicle_packet_manifest_mismatch")
+        if "vehicle_regrade" in recorded:
+            regrade = recorded["vehicle_regrade"]
+            need(type(regrade) is dict and regrade.get("build_id") == summary.get("build_id") == build_id
+                 and regrade.get("release_sha256") == manifest["release_sha256"]
+                 and regrade.get("source_tape_sha256") == recorded.get("vehicle_tape_sha256")
+                 and regrade.get("status_ceiling") == "proven-candidate", "vehicle_packet_regrade_identity")
         run_id = recorded.get("run_id")
         need(bool(run_id) and run_id not in run_ids, "vehicle_packet_run_id")
         tape = p.parent / "vehicle-wire.ndjson"
@@ -8091,8 +9395,8 @@ def vehicle_validate_packet(pass_paths, manifest_path, kind="", build_id=""):
         with tempfile.TemporaryDirectory() as td:
             c = Collector(_selftest_args(Path(td), run_id, VEHICLE_SMOKE_PROFILE,
                 expected_build=build_id, cw_vehicle_kind=k, vehicle_manifest=str(Path(manifest_path).resolve())))
-            for line in tape.read_text(encoding="utf-8").splitlines(keepends=True):
-                if ingest_telemetry_line(c, line):
+            for raw_line in vehicle_pc_tape_lines(tape.read_bytes()):
+                if ingest_telemetry_line(c, raw_line.decode("utf-8", "strict")):
                     break
             if not c.fail_reason:
                 c._finish_normal("validator vehicle replay")
@@ -8219,6 +9523,13 @@ def format_lqd_wait(event: dict) -> str:
 # exceeds the recorded 35.646 s IO completion latency by five times, while
 # bounding the disclosed permanent-IO-error join risk. Not a timing exclusion.
 CHECKPOINT_SHUTDOWN_WAIT_SECONDS = 180
+# These profiles previously sealed at host duration, before the device tail.
+# Reuse the measured checkpoint drain bound (>5x35.646s), anchored to the first
+# heartbeat to allow for boot offset. Missing evidence fails; time is not proof.
+CENSUS_COMPLETION_PROFILES = (
+    "heartbeat_selftest", "far_idle_2m", "far_walk_6m",
+    "perf_stress_5m", "redstone_clock_2m",
+)
 def parse_heartbeat_fps_window(event: dict) -> float | None:
     """Producer window rate (wf), absent on pre-L225 tapes.
 
@@ -8230,6 +9541,148 @@ def parse_heartbeat_fps_window(event: dict) -> float | None:
             or not math.isfinite(rate)):
         return None
     return rate
+
+
+COLLECTOR_WRITE_QUEUE_SIZE = 8192
+COLLECTOR_WRITE_CLOSE_SECONDS = 30.0
+
+
+class CollectorWriter:
+    """One disk owner; the receiver only submits immutable bytes/text.
+
+    Queue admission never waits for disk. Overflow invalidates the run at
+    verdict, but does not stop socket consumption. Batches amortize writes
+    while keeping each file's order; close is the verdict/exit barrier.
+    """
+
+    def __init__(self, out: Path):
+        self.out = out
+        self.queue = queue.Queue(maxsize=COLLECTOR_WRITE_QUEUE_SIZE)
+        self.overflow = 0
+        self.errors = 0
+        self.first_error = None
+        self.closed = False
+        self.timed_out = False
+        self.admission_lock = threading.Lock()
+        self.wire_buffers = {}
+        self.thread = threading.Thread(target=self._run, name="collector-writer", daemon=True)
+        self.thread.start()
+
+    def submit(self, name, data, mode="a", newline=None, errors=None):
+        with self.admission_lock:
+            if self.closed:
+                return False
+            if mode == "wb":
+                buf = self.wire_buffers.setdefault(name, bytearray())
+                buf.extend(data)
+                if len(buf) < 4096:
+                    return True
+                data = bytes(buf)
+                buf.clear()
+            try:
+                self.queue.put_nowait((name, data, mode, newline, errors))
+            except queue.Full:
+                self.overflow += 1
+            return True
+
+    def _error(self, exc):
+        self.errors += 1
+        if self.first_error is None:
+            self.first_error = f"{type(exc).__name__}: {exc}"
+
+    def _run(self):
+        streams = {}
+        latest = None
+        last_latest = time.perf_counter()
+        stopping = False
+        try:
+            while not stopping:
+                batch = []
+                try:
+                    item = self.queue.get(timeout=0.25)
+                    batch.append(item)
+                    # Bound the worker batch as well as the producer queue.
+                    for _ in range(1023):
+                        try:
+                            batch.append(self.queue.get_nowait())
+                        except queue.Empty:
+                            break
+                except queue.Empty:
+                    pass
+                # Admission and close share this lock: no row can land after
+                # the final drain. Partial wire fragments get a <=250ms drain.
+                with self.admission_lock:
+                    drained = self.queue.empty()
+                    if drained:
+                        for name, buf in self.wire_buffers.items():
+                            batch.append((name, bytes(buf), "wb", None, None))
+                        self.wire_buffers.clear()
+                    stopping = self.closed and drained
+                appends = {}
+                for name, data, mode, newline, errors in batch:
+                    if mode == "latest":
+                        latest = data
+                    elif mode in ("a", "wb", "stdout"):
+                        key = (name, mode, newline, errors)
+                        appends.setdefault(key, []).append(data)
+                    else:
+                        try:
+                            (self.out / name).write_text(data, encoding="utf-8", errors=errors)
+                        except Exception as exc:
+                            self._error(exc)
+                for key, parts in appends.items():
+                    name, mode, newline, errors = key
+                    try:
+                        if mode == "stdout":
+                            sys.stdout.write("".join(parts))
+                            sys.stdout.flush()
+                            continue
+                        if key not in streams:
+                            streams[key] = ((self.out / name).open(mode) if mode == "wb" else
+                                            (self.out / name).open(mode, encoding="utf-8",
+                                                                  newline=newline, errors=errors))
+                        streams[key].write((b"" if mode == "wb" else "").join(parts))
+                        streams[key].flush()
+                    except Exception as exc:
+                        self._error(exc)
+                now = time.perf_counter()
+                if latest is not None and (stopping or now - last_latest >= 1.0):
+                    try:
+                        # Reuse one sibling; no per-row temp-file creation storm.
+                        tmp = self.out / "latest.json.tmp"
+                        tmp.write_text(latest, encoding="utf-8")
+                        for attempt in range(6):
+                            try:
+                                os.replace(tmp, self.out / "latest.json")
+                                break
+                            except OSError as exc:
+                                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
+                                    raise
+                                time.sleep(0.02 * (2 ** attempt))
+                    except Exception as exc:
+                        self._error(exc)
+                    latest = None
+                    last_latest = time.perf_counter()
+        except Exception as exc:
+            self._error(exc)
+        finally:
+            for f in streams.values():
+                try:
+                    f.close()  # flush before any verdict can be published
+                except Exception as exc:
+                    self._error(exc)
+
+    def close(self):
+        with self.admission_lock:
+            already_closed = self.closed
+            self.closed = True
+        if not already_closed:
+            # No queue sentinel can overtake a concurrent watchdog submission.
+            # Disk/redirected stdout may never return; exit must still fail.
+            self.thread.join(timeout=COLLECTOR_WRITE_CLOSE_SECONDS)
+            if self.thread.is_alive():
+                self.timed_out = True
+                self._error(TimeoutError("collector writer drain timed out"))
 
 
 class Collector:
@@ -8259,6 +9712,20 @@ class Collector:
             with (target / "source-tape.ndjson").open("xb") as f:
                 f.write(source_bytes)
         self.profile = PROFILES.get(args.profile, PROFILES["far_idle_2m"])
+        self.soak_seconds = int(getattr(args, "soak_minutes", 0)) * 60
+        self.leak_judge = LeakJudge(self.soak_seconds) if self.soak_seconds else None
+        self.soak_distance = SoakDistance(args.profile, self.soak_seconds,
+            policy='fly-s8' if getattr(args, 'soak_fly', False) else None) if self.soak_seconds else None
+        self.completion_tail_required = args.profile in CENSUS_COMPLETION_PROFILES
+        self.completion_census = None
+        self.completion_done = None
+        self.completion_tail_reason = None
+        self.completion_tail_deadline = None
+        if self.soak_seconds:
+            # Copy: never mutate default profile timing or another collector.
+            self.profile = dict(self.profile)
+            self.profile["min_hb"] = math.ceil(self.profile["min_hb"] * self.soak_seconds / self.profile["duration"])
+            self.profile["duration"] = self.soak_seconds
         # Staged runs append this suffix before passing the RunId to the collector.
         # Older direct-run IDs put _sN before additional suffixes.
         seeds = [] if args.run_id.endswith("_unseeded") else re.findall(
@@ -8303,10 +9770,27 @@ class Collector:
         self.latest_path = self.out / "latest.json"
         self.summary_path = self.out / "summary.md"
         self.dump_path = self.out / "watchdog_dump.txt"
+        self.writer = None
         self.started = time.monotonic()
         self.first_hb: float | None = None
         self.last_hb: float | None = None
         self.hb_count = 0
+        # Resamples excluded by the measured split_play_8m progress gate.
+        self.same_frame_resamples = 0
+        self.consecutive_same_frame_resamples = 0
+        # PERF-STALL: local server sim-tick stall gate (note_server_time_stall).
+        self.stall_prev: tuple[int, int] | None = None
+        self.stall_armed = False
+        self.stall_run = 0
+        self.stall_run_start: dict | None = None
+        self.stall_max_run = 0
+        # TEL128 (2026-11-07): ONE TCP-pull reconnect after the link goes
+        # silent at the stale point (run_tcp_pull installs link_lost_hook).
+        # link_lost is evidence; once it is set this run can never PASS.
+        self.link_lost: dict | None = None
+        self.link_recovering = False
+        self.link_recover_deadline = 0.0
+        self.link_lost_hook = None
         # Heartbeat tick gaps with their device-side attribution (see
         # heartbeat_gap). Evidence only -- no verdict reads this list.
         self.telemetry_gaps: list[dict] = []
@@ -8570,6 +10054,8 @@ class Collector:
             try:
                 self.vehicle_manifest_data, self.vehicle_manifest_sha256 = vehicle_manifest(
                     self.vehicle_manifest_path, self.vehicle_smoke.kind, args.expected_build)
+                self.vehicle_smoke.contract = self.vehicle_manifest_data["contract"]
+                self.vehicle_smoke.fixture_hash = self.vehicle_manifest_data["fixture_hash"]
                 self.vehicle_smoke.transfer_mode = self.vehicle_manifest_data["kinds"][self.vehicle_smoke.kind]["transfer_mode"]
                 config = self.vehicle_manifest_data["kinds"][self.vehicle_smoke.kind]
                 path = Path(config["config_path"])
@@ -8582,6 +10068,7 @@ class Collector:
                 self.vehicle_smoke.death_hold_respawn_ms = max(0, min(10000, hold))
                 shutil.copyfile(self.vehicle_manifest_path, self.out / "vehicle-manifest.json")
             except (ValueError, OSError, TypeError, KeyError) as exc:
+                self.vehicle_smoke.contract = None
                 self.fail(str(exc), "vehicle_manifest_failed")
         self.portal_quit = PortalQuitEvidence(args.run_id)
         # Profile foundation: preserve future dimension/actor fields verbatim
@@ -8589,7 +10076,32 @@ class Collector:
         self.split_dims_rows: list[dict] = []
         self.split_dims = SplitDimsEvidence()
         self.pool_selftest = PoolSelftestEvidence()
-        self.save_reload = SaveReloadEvidence(args.run_id)
+        self.save_reload = SaveReloadEvidence(args.run_id, self.soak_seconds) if self.soak_seconds else SaveReloadEvidence(args.run_id)
+        self.nether_death = NetherDeathEvidence(args.run_id)
+        self.guest_respawn = GuestRespawnEvidence(args.run_id)
+        self.split_menus_perf = SplitMenusPerfEvidence(args.run_id)
+        _pk_cut = bool(getattr(args, "pickup_cut", False))
+        _pk_res = getattr(args, "pickup_cut_result", "") or ""
+        self.pickup_cut = _pk_cut
+        # R143: never a caller-supplied command and never a shell. The one
+        # thing the cut leg may run is this tree's own hard-cycle helper.
+        # R146: the helper also writes the Shelly receipt, the only thing
+        # that certifies the cut, to a path this collector owns.
+        self.pickup_cut_receipt_path = Path(args.out) / "pickup_cut_receipt.json"
+        self.pickup_cut_argv = [sys.executable,
+                                str(Path(__file__).resolve().parent / PICKUP_CUT_HELPER),
+                                PICKUP_CUT_ACTION,
+                                "--receipt", str(self.pickup_cut_receipt_path),
+                                "--run-id", str(args.run_id)]
+        self.pickup_cut_done_at = None   # monotonic: the command returned
+        self.pickup_last_event_at = 0.0  # monotonic: last line from the console
+        self.pickup_reload = PickupReloadEvidence(
+            args.run_id,
+            cut_result=pickup_load_cut_result(_pk_res) if _pk_res else None,
+            usage_error=("--pickup-cut and --pickup-cut-result are "
+                         "the two legs; give exactly one")
+            if _pk_cut and _pk_res else None)
+        self.new_player = NewPlayerEvidence(args.run_id, getattr(args, "cw_npj", None))
         self.regrow = RegrowEvidence()
         # mp_chat_login_3m's marker stream + server receipt (the B1c contract).
         # Constructed for every profile for the same reason as `recovery` above
@@ -8618,6 +10130,7 @@ class Collector:
         self.not_graded: list[str] = []
         self.storage = StorageEvidence()
         self.overlay_spill = OverlaySpillEvidence()  # SPLIT-SPILL: diagnostic only
+        self.sp8_diag = SP8DiagnosticEvidence()
         self.max_frame_counter = 0
         # T-c (2026-09-03, Round 3 (2)(a) MEM2 gauge fix): running MINIMUM
         # (the worst/lowest headroom observed), not max -- -1 (no carve, or
@@ -8630,12 +10143,65 @@ class Collector:
         self.walk_max_z: float | None = None
         self.dump_last_seen: float | None = None
         self.dumps: dict[tuple[str, str, int], list[str | None]] = defaultdict(list)
+        # Whitelisted informational dump text by cause (INFORMATIONAL_DUMP_CAUSES),
+        # e.g. the fly_soak progress/FAIL lines; never a run failure.
+        self.info_lines: dict[str, list[str]] = {}
+        # fly_soak grading (see _grade_fly_soak_line / write_result).
+        self.fly_soak_armed = False
+        self.fly_soak_done = False
+        self.fly_soak_fail_lines: list[str] = []
+
+    @contextlib.contextmanager
+    def collect_writes(self):
+        # Embedded/offline graders keep their synchronous API. All live
+        # transports and the replay runner use this same buffered path.
+        self.writer = CollectorWriter(self.out)
+        try:
+            yield
+        finally:
+            self.close_writes()
+
+    def journal(self, name, data, mode="a", newline=None, errors=None):
+        if self.writer is not None and self.writer.submit(name, data, mode, newline, errors):
+            return
+        if mode == "wb":
+            with (self.out / name).open(mode) as f:
+                f.write(data)
+        else:
+            with (self.out / name).open("w" if mode == "latest" else mode,
+                                        encoding="utf-8", newline=newline, errors=errors) as f:
+                f.write(data)
+
+    def write_wire(self, name, data):
+        self.journal(name, data, mode="wb")
+
+    def log(self, *args, **kwargs):
+        if self.writer is not None and self.writer.timed_out:
+            return  # a stuck stdout pipe must not block verdict/exit again
+        if self.writer is not None and not self.writer.closed:
+            # The runner redirects stdout to collector.stdout.log. Its writes
+            # and flushes must not block socket reception either.
+            text = io.StringIO()
+            print(*args, **{**kwargs, "file": text})
+            if self.writer.submit("", text.getvalue(), mode="stdout"):
+                return
+        print(*args, **kwargs)
+
+    def close_writes(self):
+        if self.writer is not None:
+            self.writer.close()
+            if self.writer.overflow or self.writer.errors:
+                self.pass_reason = None
+                if self.fail_reason is not None:
+                    return  # retain the first real fault; sidecar records writer faults
+                self.fail(f"collector writer overflow={self.writer.overflow} "
+                          f"errors={self.writer.errors}: {self.writer.first_error}",
+                          "collector_write_overflow" if self.writer.overflow else "collector_write_failed")
 
     def write_event(self, event: dict) -> None:
-        with self.telemetry_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(event, separators=(",", ":")) + "\n")
+        self.journal("telemetry.ndjson", json.dumps(event, separators=(",", ":")) + "\n")
         self.latest = event
-        self.latest_path.write_text(json.dumps(event, indent=2), encoding="utf-8")
+        self.journal("latest.json", json.dumps(event, indent=2), mode="latest")
 
     def note_light_queue(self, hb: dict) -> str | None:
         """G9 R6: record the light-queue maxima; return a FAIL reason on a
@@ -8672,8 +10238,21 @@ class Collector:
         bad = [f"{name}={lq[names.index(name)]}" for name in fails
                if lq[names.index(name)] != 0]
         if bad:
+            detail = ""
+            stop = hb.get("lfstop")
+            if (isinstance(stop, list) and len(stop) == 7
+                    and all(type(v) is int and 0 <= v <= 0xffffffff for v in stop[:6])
+                    and isinstance(stop[6], str)):
+                reason, line, requested, capacity, result, buffer, site = stop
+                reasons = {1: "RESERVE", 2: "OOM", 3: "CEILING", 4: "PUBLICATION",
+                           5: "storage-population", 6: "storage-journal"}
+                results = {0: "not-attempted/unknown", 1: "NULL", 2: "bound", 3: "injected"}
+                buffers = {0: "unknown", 1: "seeds", 2: "undo", 3: "pins"}
+                detail = (f" first_stop={reasons.get(reason, reason)} site={site}:{line}"
+                          f" requested_bytes={requested} capacity_bytes={capacity}"
+                          f" allocator={results.get(result, result)} buffer={buffers.get(buffer, buffer)}")
             return ("G9 light queue (server queue / process-wide counters): "
-                    + " ".join(bad) + f" at tick {hb.get('tick')}"
+                    + " ".join(bad) + detail + f" at tick {hb.get('tick')}"
                     " (post-drain debt, a light stop, drain ceiling/OOM, checkpoint"
                     " OOM, server flood ceiling or stack drop)")
         return None
@@ -8732,6 +10311,7 @@ class Collector:
         return (f"; walker ABANDONED at step {at} (menu_ap_fail: "
                 f"step={f.get('step')} sub={f.get('sub')} "
                 f"stalled={f.get('stalled')} "
+                f"blocked={f.get('blocked')} "
                 f"np_failed_step={f.get('np_failed_step')} "
                 f"np_failed_sub={f.get('np_failed_sub')} "
                 f"walk_failed_step={f.get('walk_failed_step')} "
@@ -8751,7 +10331,7 @@ class Collector:
                     f"sub={hb.get('save_fail_sub')} idx_fb={hb.get('save_idx_fb')}): "
                     "warning only; a chunk save failed during this run")
             self.save_fail_warnings.append(line)
-            print(f"[WARN] {line}", flush=True)
+            self.log(f"[WARN] {line}", flush=True)
         self.save_fail_seen = n
 
     def _note_tnt_evidence(self, beat: dict) -> str | None:
@@ -8864,9 +10444,8 @@ class Collector:
     def note_g9_drain(self, event: dict) -> None:
         records = g9_drain_records(event)
         if records:
-            with (self.out / "g9_drain_records.ndjson").open("a", encoding="utf-8") as f:
-                for record in records:
-                    f.write(json.dumps(record, separators=(",", ":")) + "\n")
+            self.journal("g9_drain_records.ndjson", "".join(
+                json.dumps(record, separators=(",", ":")) + "\n" for record in records))
 
     def note_service_observer(self, row):
         """Cumulative poll-drain observer; never grants a hardware gate."""
@@ -8933,7 +10512,7 @@ class Collector:
             for m in row["metrics"]:
                 mid, count = m[:2]
                 expected_lane = 2 if mid == 38 else 3 if mid == 7 else 1 if mid >= 8 else 0
-                if mid >= 39 or expected_lane != row["lane"] or sum(m[16:]) != count or m[4] > m[5]:
+                if mid >= 40 or expected_lane != row["lane"] or sum(m[16:]) != count or m[4] > m[5]:
                     raise ValueError("schema metric census")
                 old = self.service_metrics.get(mid)
                 if old and (count < old[1] or any(a < b for a, b in zip(m[16:], old[16:]))):
@@ -8980,7 +10559,7 @@ class Collector:
                  "poll_drain_presentation_age", "tick_us", "rt_us", "wt_us", "boost_us"]
         metrics = {}
         for mid, m in self.service_metrics.items():
-            name = names[mid] if mid < 12 else f"phase_{mid-12}" if mid < 35 else f"wait_{mid-35}" if mid < 38 else "boost_capped_us"
+            name = names[mid] if mid < 12 else f"phase_{mid-12}" if mid < 35 else f"wait_{mid-35}" if mid < 38 else "phase_23" if mid == 39 else "boost_capped_us"
             metrics[name] = {"count": m[1], "total_us": m[2] | (m[3] << 32),
                              "min_us": m[4], "max_us": m[5], "bins": m[16:],
                              "maximum": dict(zip(("at_lo", "at_hi", "frame", "tick", "sample",
@@ -9141,13 +10720,79 @@ class Collector:
 
     def write_g9_capture(self) -> None:
         report = self.g9_capture.report()
-        (self.out / "g9_capture.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-        (self.out / "g9_capture_table.md").write_text(render_g9_capture(report), encoding="utf-8")
+        self.journal("g9_capture.json", json.dumps(report, indent=2), mode="w")
+        self.journal("g9_capture_table.md", render_g9_capture(report), mode="w")
 
     def write_g9_cpu(self) -> None:
         report = self.g9_cpu.report()
-        (self.out / "g9_cpu.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-        (self.out / "g9_cpu_table.md").write_text(render_g9_cpu(report), encoding="utf-8")
+        self.journal("g9_cpu.json", json.dumps(report, indent=2), mode="w")
+        self.journal("g9_cpu_table.md", render_g9_cpu(report), mode="w")
+
+    def finish_tcp_close(self, pending: str, error: OSError | None = None) -> None:
+        """Classify transport termination separately from required profile proof."""
+        if self.done:
+            return
+        if self.args.profile == PICKUP_RELOAD_PROFILE and self.pickup_cut_done_at is not None:
+            # A console without mains sends nothing, not even a FIN: an orderly
+            # close is a process that exited. A socket ERROR ends the stream
+            # for good. It certifies nothing by itself: pickup_cut_done_at is
+            # only ever set after a VALID Shelly receipt (_note_pickup_row),
+            # and note_cut_certified refuses without one.
+            ev = self.pickup_reload
+            if error is None:
+                ev.note_cut_refuted("the console closed the telemetry socket in order "
+                                    "after the hard-cycle command (it exited, it did not lose power)")
+                self.fail("pickup reload: " + ev.complete_error(), "pickup_reload_failed")
+            else:
+                quiet = time.monotonic() - max(self.pickup_last_event_at, self.pickup_cut_done_at)
+                ev.note_cut_certified(quiet, f"socket error after the command ({error})")
+                if ev.complete_error():
+                    self.fail("pickup reload: " + ev.complete_error(), "pickup_reload_failed")
+                else:
+                    self.pass_("pickup_reload cut leg complete: hard cycle after the durable "
+                               "post-pickup sweep write, socket died (NOT the row verdict; "
+                               "run the reload leg with --pickup-cut-result)")
+            return
+        duration = self.args.duration or self.profile["duration"]
+        beat = self.last_heartbeat_event
+        # Tick zero is the first one-second heartbeat. Host elapsed time starts
+        # at connect and cannot decide whether the device finished its window.
+        complete = (self.hb_count >= duration and not self.tps_pending
+                    and type(beat.get("tick")) is int and beat["tick"] >= duration - 1)
+        clean = (error is None and not pending.strip() and self.link_lost is None
+                 and beat.get("tel_fail") == 0 and beat.get("tel_last_errno") == 0
+                 and beat.get("tel_quiesced") is False)
+        trace_fields = None
+        for trace in read_telemetry_traces(self.out, self.args.run_id):
+            if trace["this_run"]:
+                # A recovered trace may veto a healthy last heartbeat. Never
+                # borrow a previous boot's reason=2 from the stage mailbox.
+                trace_fields = dict(re.findall(r"(?:^|\s)(\w+)=([^\s]*)", trace["text"]))
+                clean = clean and all(trace_fields.get(k) == v for k, v in (
+                    ("reason", "2"), ("errno", "0"), ("net_send", "0"),
+                    ("pending", "0"), ("partial_unknown", "0")))
+        normal = complete and clean
+        self.telemetry_end = {
+            "classification": "normal_end" if normal else "link_failure",
+            "heartbeats": self.hb_count, "expected_heartbeats": duration,
+            "window_complete": complete, "trace": trace_fields,
+            "socket_error": str(error) if error is not None else None,
+            "partial_tail": bool(pending.strip()),
+        }
+        if normal:
+            self._finish_normal("normal telemetry end; expected heartbeat window complete")
+            if not self.done:
+                # A clean sender shutdown does not supply missing profile_done,
+                # census or checkpoint evidence. Keep that proof gap explicit.
+                missing = self.completion_tail_missing() if self.completion_tail_required else []
+                if self.shutdown_required and self.shutdown_error():
+                    missing.append(self.shutdown_error())
+                self.fail("normal telemetry end; missing completion evidence: " + ", ".join(missing),
+                          "completion_tail_incomplete")
+        else:
+            self.fail("TCP telemetry socket closed" + (f": {error}" if error else ""),
+                      "socket_closed_before_heartbeat" if self.first_hb is None
+                      else "socket_closed_after_heartbeat")
 
     def shutdown_error(self) -> str | None:
         missing = []
@@ -9168,6 +10813,24 @@ class Collector:
             else:
                 self._finish_normal("profile_done received; checkpoint shutdown drained")
 
+    def completion_tail_missing(self) -> list[str]:
+        census_ms = self.completion_census.get("up_ms") if self.completion_census else None
+        last_ms = self.last_heartbeat_event.get("up_ms")
+        return (["mem2_census after final heartbeat"] if census_ms is None or (
+            type(last_ms) is int and census_ms < last_ms) else []) + (
+            ["profile_done"] if self.completion_done is None else [])
+
+    def wait_for_completion_tail(self, reason: str) -> None:
+        if self.completion_tail_reason is None:
+            self.completion_tail_reason = reason
+            duration = self.args.duration or self.profile["duration"]
+            origin = self.first_hb if self.first_hb is not None else self.started
+            # An early explicit completion gets at most one grace window too.
+            self.completion_tail_deadline = origin + duration + CHECKPOINT_SHUTDOWN_WAIT_SECONDS
+            if self.completion_done is not None:
+                self.completion_tail_deadline = min(self.completion_tail_deadline,
+                    time.monotonic() + CHECKPOINT_SHUTDOWN_WAIT_SECONDS)
+
     def process(self, event: dict) -> None:
         # L225: wf is count / device-monotonic-window FPS. The two-character
         # wire key replaces fps to retain the fixed sender-slot spare floor.
@@ -9178,6 +10841,14 @@ class Collector:
             self.fail("vehicle_pc_replay_requires_verbatim_parser", "vehicle_smoke_evidence_failed")
             return
         self.bad_lines_consecutive = 0
+        if isinstance(event, dict) and self.args.profile == PICKUP_RELOAD_PROFILE:
+            self.pickup_last_event_at = time.monotonic()
+            if event.get("event") == "boot":
+                self.pickup_reload.note_boot(event)
+            elif event.get("event") == "heartbeat":
+                self.pickup_reload.note_heartbeat(event)
+            if self._pickup_cut_refuted_by_event():
+                return
         if (isinstance(event, dict) and self.args.profile == WORLD_COPY_PROFILE
                 and event.get("event") in WORLD_COPY_MARKERS):
             self.wcc_rows.append(dict(event))
@@ -9285,8 +10956,7 @@ class Collector:
         # Alive is diagnostic only: never refresh heartbeat deadlines or PASS.
         # Its 64-byte wire budget omits run_id; the TCP connection supplies scope.
         if event.get("event") == "alive":
-            with (self.out / "alive.ndjson").open("a", encoding="utf-8") as f:
-                f.write(json.dumps(event) + "\n")
+            self.journal("alive.ndjson", json.dumps(event) + "\n")
             return
         if (self.require_tnt_evidence and event.get("event") == "heartbeat"
                 and (not self.args.run_id or not self.args.expected_build
@@ -9300,6 +10970,15 @@ class Collector:
             self.fail("TNT heartbeat run/profile/build identity missing or mismatched",
                       "tnt_evidence_failed")
             return
+        # mem1_churn's v1 device formatter omits identity, like alive. Preserve
+        # these transport-scoped diagnostics verbatim, without inventing a run
+        # ID or letting them refresh liveness / satisfy any proof gate. An
+        # explicit run ID still goes through the normal stale-run rejection.
+        if (event.get("event") == "mem1_churn" and event.get("v") == 1
+                and "run_id" not in event):
+            self.write_event(event)
+            self.sp8_diag.note(event)
+            return
         if self.args.run_id and event.get("run_id") != self.args.run_id:
             if self.args.profile == "split_dims_6m":
                 self.fail("stale split dimensions run_id", "split_dims_stale_run")
@@ -9308,8 +10987,40 @@ class Collector:
             return  # A measured P2 death can never be overwritten by profile_done.
         self.write_event(event)
         kind = event.get("event")
+        if self.completion_tail_required and kind == "profile_done":
+            if event.get("profile") != self.args.profile or event.get("status") != "ok":
+                self.fail(f"profile_done profile/status invalid: {event.get('status')!r}",
+                          "profile_done_error")
+                return
+            self.completion_done = dict(event)
+        if kind == "robot_route":
+            if self.args.profile == "split_play_8m":
+                self.note_robot_route(event)
+            return
+        if kind == "map_overbudget":
+            return  # Journaled above; diagnostic only, no grading or liveness.
+        if kind == "mem1_holes":
+            return  # MEM1HOLES: journaled above; diagnostic only, never graded.
+        if kind == "travel_present":
+            # TRAVEL-FIX: journaled above; the verdict copy is diagnostic only,
+            # never graded, never refreshes liveness.
+            self.journal("travel_present.ndjson", json.dumps(
+                dict(event, verdict=travel_present_verdict(event))) + "\n")
+            return
+        if kind in ("admit_diag", "screen_diag", "ride_refuse", "vehicle_diag",
+                    "travel_checkpoint", "main_wait", "respawn_timing"):
+            # RESPAWN-TIMING: respawn_timing (press -> READY -> alive) too.
+            # C42: admission decisions / open screens; journaled above,
+            # diagnostic only: never graded, never refreshes liveness.
+            # VEH-ROBOT-B22: vehicle_diag (vehicle driver evidence rows) too.
+            return
         if kind == "overlay_spill":
             self.overlay_spill.note(event)  # never graded; falls through unchanged
+        if kind in ("memdiag_pool", "carve_extents"):
+            self.sp8_diag.note(event)
+            return  # Journaled above, diagnostic only; never refreshes a gate.
+        if kind in ("dl_diag", "carve_first_fail", "mem1_churn", "heap_probe", "mem2_census", "heartbeat"):
+            self.sp8_diag.note(event)
         if self.args.profile == "perf_stress_5m":
             if kind == "region_journal":
                 rio = event.get("rio")
@@ -9356,10 +11067,32 @@ class Collector:
             return
         if kind in COLUMN_POOL_EVENTS:
             return
+        if kind in ("npj_config", "npj", "npj_diff", "npj_cancel", "npj_checks"):
+            if self.args.profile == "new_player_journey":
+                self.new_player.note(event)
+            return
         if kind in ("save_reload", "save_reload_phase"):
             if self.args.profile == SAVE_RELOAD_PROFILE:
                 self.save_reload.note(event)
             return
+        if kind == "nether_death":
+            if self.args.profile == NETHER_DEATH_PROFILE:
+                self.nether_death.note(event)
+            return
+        if kind == "guest_respawn":
+            if self.args.profile == GUEST_RESPAWN_PROFILE:
+                self.guest_respawn.note(event)
+            return
+        if kind == "pickup_row":
+            if self.args.profile == PICKUP_RELOAD_PROFILE:
+                self._note_pickup_row(event)
+            return
+        if kind == SPLIT_MENUS_PERF_EVENT:
+            if self.args.profile == SPLIT_MENUS_PERF_PROFILE:
+                self.split_menus_perf.note(event)
+            return
+        if kind == "update_worst" and self.args.profile == NETHER_DEATH_PROFILE:
+            self.nether_death.note_update_worst(event)
         if kind in ("pool_selftest", "gx_scene_hash"):
             if self.args.profile == POOL_SELFTEST_PROFILE:
                 self.pool_selftest.note(event)
@@ -9391,8 +11124,7 @@ class Collector:
             if "g9p" in event or "g9p_v" in event:
                 record = g9_pacing_record(event)
                 if record is not None:
-                    with (self.out / "g9_pacing_records.ndjson").open("a", encoding="utf-8") as f:
-                        f.write(json.dumps(record) + "\n")
+                    self.journal("g9_pacing_records.ndjson", json.dumps(record) + "\n")
         if kind == "heartbeat":
             self.note_save_failures(event)
             # Recorded before any profile-specific early return so the live
@@ -9545,7 +11277,39 @@ class Collector:
             if problem:
                 self.fail(*problem)
             return
+        if kind in ("heap_probe", "mem2_census") and self.leak_judge:
+            if (event.get("profile") != self.args.profile
+                    or not self.args.expected_build
+                    or not build_stamps_match(str(event.get("build_id", "")), self.args.expected_build)):
+                self.fail("soak heap_probe/census identity missing/mismatched", "soak_identity")
+                return
+            self.leak_judge.note(event)
+        if self.completion_tail_required and kind == "mem2_census":
+            stamp = str(event.get("build_id", ""))
+            expected = self.args.expected_build or self.last_heartbeat_event.get("build_id", "")
+            if (event.get("profile") != self.args.profile or not expected
+                    or not build_stamps_match(stamp, expected)
+                    or type(event.get("up_ms")) is not int
+                    or not 0 <= event["up_ms"] < 2**64
+                    or type(event.get("mem2_refusals")) is not int
+                    or event["mem2_refusals"] != 0):
+                self.fail("invalid final mem2_census identity/time/refusal count",
+                          "completion_tail_invalid")
+                return
+            self.completion_census = dict(event)
+        if (kind == "mem2_census" and self.completion_tail_reason is not None
+                and not self.completion_tail_missing() and not self.tps_pending):
+            self._finish_normal(self.completion_tail_reason)
+            return
         if kind == "heartbeat":
+            if self.leak_judge:
+                if (event.get("profile") != self.args.profile
+                        or not self.args.expected_build
+                        or not build_stamps_match(str(event.get("build_id", "")), self.args.expected_build)):
+                    self.fail("soak heartbeat identity missing/mismatched", "soak_identity")
+                    return
+                self.leak_judge.note(event)
+                self.soak_distance.note(event)
             death_problem = self.note_death_telemetry(event)
             if death_problem:
                 self.fail(*death_problem)
@@ -9555,6 +11319,10 @@ class Collector:
                 self.fail(*guard_problem)
                 return
             self.note_service_exposure_heartbeat(event)
+            stall_problem = self.note_server_time_stall(event)
+            if stall_problem:
+                self.fail(*stall_problem)
+                return
             problem = self.note_light_queue(event)
             if problem:
                 self.fail(problem, "light_queue_fault")
@@ -9926,7 +11694,7 @@ class Collector:
                     self.walk_max_x = x if self.walk_max_x is None else max(self.walk_max_x, x)
                     self.walk_min_z = z if self.walk_min_z is None else min(self.walk_min_z, z)
                     self.walk_max_z = z if self.walk_max_z is None else max(self.walk_max_z, z)
-            print(
+            self.log(
                 f"[hb {self.hb_count:04d}] fps={event.get('fps')} "
                 f"rt={event.get('srv_rt_us')}us wt={event.get('srv_wt_us')}us "
                 f"mem1={event.get('mem1_free_kb')}K mem2={event.get('mem2_free_kb')}K "
@@ -9940,6 +11708,15 @@ class Collector:
 
         if kind == "crash_mailbox":
             self._append_dump_chunk(event)
+            return
+
+        if kind == "watchdog_dump" and str(event.get("cause")) in INFORMATIONAL_DUMP_CAUSES:
+            # Diagnostic text that rides the dump channel on purpose (the game
+            # has no other free-text telemetry line): fly_soak progress/FAIL
+            # lines. Recorded, printed, never a fault. Fail-closed: only the
+            # exact whitelisted causes, only on watchdog_dump -- a 'fault'
+            # with the same cause or any other cause is still a failure below.
+            self._record_info_dump(event)
             return
 
         if kind in ("watchdog_dump", "fault"):
@@ -9988,6 +11765,10 @@ class Collector:
 
         if kind == "profile_done" and not self.profile["expect_dump"]:
             status = event.get("status")
+            if self.args.profile == "new_player_journey" and status != "ok":
+                self.fail("journey profile_done requires explicit ok status",
+                          "new_player_journey_failed")
+                return
             if self.args.profile == SPLIT_RECOVERY_PROFILE:
                 # Recorded before the generic check below, which treats a
                 # MISSING status as "ok": the recovery contract (section 6)
@@ -9998,6 +11779,31 @@ class Collector:
                 self.portal_quit.note_profile_done(status)
             if self.args.profile == SAVE_RELOAD_PROFILE:
                 self.save_reload.note_profile_done(status)
+            if self.args.profile == PICKUP_RELOAD_PROFILE:
+                self.pickup_reload.note_save_fail(self.save_fail_seen)
+                self.pickup_reload.note_profile_done(status)
+            if self.args.profile == SPLIT_MENUS_PERF_PROFILE:
+                self.split_menus_perf.note_profile_done(status)
+                for row in self.split_menus_perf.table():
+                    self.log("[split_menus_perf] " + row, flush=True)
+            if self.args.profile == NETHER_DEATH_PROFILE:
+                # Before the generic profile_done_error below: the driver's
+                # status names a death failure the evidence classifies.
+                self.nether_death.note_profile_done(status)
+                if status and status != "ok":
+                    problem = self.nether_death.complete_error()
+                    if problem:
+                        self.fail("nether death: " + problem[0], problem[1])
+                        return
+            if self.args.profile == GUEST_RESPAWN_PROFILE:
+                # Same reason: the driver's status names a respawn failure
+                # the evidence classifies.
+                self.guest_respawn.note_profile_done(status)
+                if status and status != "ok":
+                    problem = self.guest_respawn.complete_error()
+                    if problem:
+                        self.fail("guest respawn: " + problem[0], problem[1])
+                        return
             if self.args.profile == CHAT_LOGIN_PROFILE:
                 # Same reason as the recovery hook above: the chat-login
                 # contract requires the literal "ok" AFTER run.ok, so its own
@@ -10031,6 +11837,42 @@ class Collector:
             else:
                 self._finish_normal("profile_done received")
 
+    def _record_info_dump(self, event: dict) -> None:
+        """Whitelisted informational dump (INFORMATIONAL_DUMP_CAUSES): reassemble
+        the chunks like a real dump, then append each complete text as one
+        line of <out>/<cause>.txt and keep it on self.info_lines[cause]. It
+        touches none of the fault state (dump_last_seen, fail, dumps files)."""
+        cause = str(event.get("cause") or "unknown")
+        key = ("info", cause, int(event.get("dump_id", 0) or 0))
+        seq = int(event.get("seq", 0) or 0)
+        parts = self.dumps[key]
+        while len(parts) <= seq:
+            parts.append(None)
+        parts[seq] = str(event.get("text", ""))
+        if event.get("last") is not True:
+            return
+        text = "".join(p or "" for p in parts)
+        self.info_lines.setdefault(cause, []).append(text)
+        self.journal(f"{cause}.txt", text + "\n", errors="replace")
+        self.log(f"[{cause}] {text}", flush=True)
+        if cause == "fly_soak":
+            self._grade_fly_soak_line(text)
+
+    def _grade_fly_soak_line(self, text: str) -> None:
+        """The soak lines are informational on the dump channel, but their
+        CONTENT is graded: any '[fly_soak] FAIL ...' (displacement, stalled,
+        chunk_wait) or '[fly_soak] REFUSED ...' fails the run by name; an
+        'armed' line obliges a 'done' line before the run can PASS
+        (write_result), so a soak that printed FAIL or never finished can not
+        leave a PASS.json behind (the b2_fly76 circle would have)."""
+        if text.startswith("[fly_soak] armed"):
+            self.fly_soak_armed = True
+        elif text.startswith("[fly_soak] done"):
+            self.fly_soak_done = True
+        elif text.startswith("[fly_soak] FAIL") or text.startswith("[fly_soak] REFUSED"):
+            self.fly_soak_fail_lines.append(text)
+            self.fail(text, "fly_soak")
+
     def _append_dump_chunk(self, event: dict) -> tuple[str, str, int]:
         kind = str(event.get("event"))
         cause = str(event.get("cause") or "unknown")
@@ -10042,16 +11884,16 @@ class Collector:
         parts[seq] = str(event.get("text", ""))
         text = "".join(p or "" for p in parts)
         path = self._dump_path_for(kind, cause)
-        path.write_text(text, encoding="utf-8", errors="replace")
-        print(f"[dump] {event.get('event')} {event.get('cause')} seq={seq}", flush=True)
+        self.journal(path.name, text, mode="w", errors="replace")
+        self.log(f"[dump] {event.get('event')} {event.get('cause')} seq={seq}", flush=True)
         return key
 
     def _dump_path_for(self, kind: str, cause: str) -> Path:
         if kind != "crash_mailbox":
             return self.dump_path
         # Two mailbox paths can share a BASENAME. The watchdog's app-dir FALLBACK report
-        # (sd:/apps/CavEX/hang_report.txt) carries the same file name as the primary
-        # (sd:/hang_report.txt), so a basename-only artifact name let one silently
+        # (sd:/apps/cavex-recrafted/diagnostics/hang_report.txt) carries the same file name as the primary
+        # (sd:/apps/cavex-recrafted/hang_report.txt), so a basename-only artifact name let one silently
         # overwrite the other -- and the fallback exists only on the boot where the
         # primary write FAILED, i.e. exactly when both matter. Qualify the name with its
         # parent directory; a device-root path has no parent name and therefore keeps the
@@ -10065,8 +11907,88 @@ class Collector:
         safe = safe.strip("._") or "unknown"
         return self.out / f"crash_mailbox_{safe}"
 
+    def _link_recovery_holds(self, now: float) -> bool:
+        """TEL128: True while a TCP link-loss reconnect owns the stale verdict.
+
+        Asked only at the moment the stale rule would FAIL, so a run that
+        previously passed is unaffected. The window is bounded; when it
+        closes without a resumed heartbeat the ordinary stale class stands."""
+        if self.link_recovering:
+            if now < self.link_recover_deadline:
+                return True
+            self.link_recovering = False
+            self.link_lost["resumed"] = False
+            return False
+        hook = self.link_lost_hook
+        if hook is None or self.link_lost is not None:
+            return False
+        return bool(hook(now))
+
+    def note_link_resumed(self) -> None:
+        """TEL128: the reconnected stream delivered a heartbeat. Still FAIL."""
+        lost = self.link_lost
+        self.link_recovering = False
+        tick = self.last_heartbeat_event.get("tick")
+        last = lost.get("last_tick")
+        advanced = type(tick) is int and type(last) is int and tick > last
+        lost.update(resumed=True, resumed_tick=tick, tick_advanced=advanced)
+        before, after = lost.get("last_up_ms"), self.last_heartbeat_event.get("up_ms")
+        rate = parse_heartbeat_fps_window(self.last_heartbeat_event)
+        gap = (after - before if type(before) is int and type(after) is int
+               and 0 <= before < after < 2**64 else None)
+        if self.fail_reason:
+            # A verdict raised while processing the resumed beat is a gap
+            # artifact; keep its text, never its class.
+            lost["masked_failure"] = {"class": self.failure_class,
+                                      "reason": self.fail_reason}
+        if (advanced and gap is not None and gap > self.args.stale_timeout * 1000
+                and rate is not None and rate < 10):
+            lost["device_gap_ms"] = gap
+            self.fail(
+                f"main loop freeze: device heartbeat gap {gap} ms after tick "
+                f"{last}, resumed at tick {tick} (wf={rate}); one reconnect "
+                f"proved the device alive; limit {self.args.stale_timeout}s "
+                f"unchanged, run remains FAIL",
+                "main_loop_freeze")
+        elif advanced:
+            self.fail(
+                f"telemetry link lost: no bytes for {lost['stall_s']}s after "
+                f"tick {last} ({lost['hb_count']} heartbeats, "
+                f"{lost['dropped_partial_bytes']} B partial tail dropped); one "
+                f"reconnect resumed the stream at tick {tick} -- the device was "
+                f"alive, but the run is a FAIL (evidence has a hole)",
+                "telemetry_link_lost")
+        else:
+            self.fail(
+                f"heartbeat stale for >{self.args.stale_timeout}s after "
+                f"{lost['hb_count']} heartbeats; the reconnected stream did not "
+                f"continue the tick (last {last}, resumed {tick})",
+                "heartbeat_stale_after_start")
+
     def tick(self) -> None:
         now = time.monotonic()
+        if self.done:
+            return
+        if self.args.profile == PICKUP_RELOAD_PROFILE and self._pickup_cut_tick(now):
+            return
+        duration = self.args.duration or self.profile["duration"]
+        if (self.completion_tail_required and self.first_hb is not None
+                and now-self.started >= duration):
+            self.wait_for_completion_tail(f"duration {duration}s reached")
+        if self.completion_tail_reason is not None:
+            missing = self.completion_tail_missing()
+            if self.tps_pending:
+                missing.append("tps_end")
+            shutdown_problem = self.shutdown_error() if self.shutdown_required else None
+            if shutdown_problem:
+                missing.append(shutdown_problem)
+            if not missing:
+                self._finish_normal(self.completion_tail_reason)
+                return
+            if now >= self.completion_tail_deadline:
+                self.fail("completion tail timeout: missing " + ", ".join(missing),
+                          "checkpoint_shutdown_timeout" if shutdown_problem else "completion_tail_timeout")
+            return
         if self.args.profile == OFFER_PISTON_PROFILE:
             if self.fail_reason:
                 return
@@ -10139,6 +12061,8 @@ class Collector:
                           "checkpoint_shutdown_timeout")
             return
         if self.last_hb is not None and now - self.last_hb > self.args.stale_timeout:
+            if self._link_recovery_holds(now):
+                return
             # T-a (2026-09-03, Round 3 (3) "walk wedge" fix): a stale
             # heartbeat used to be indistinguishable from a real main-thread
             # freeze -- exactly the failure the walk wedge produced (one
@@ -10178,10 +12102,14 @@ class Collector:
                           f"({MP_PAUSE_MENU_CAP_S}s after first heartbeat, no profile_done)",
                           "mp_pause_menu_deadline")
             return
+        if self.soak_seconds:
+            if now - self.started > self.soak_seconds + 840:
+                self.fail("soak device completion missing", "soak_incomplete")
+            return
         if self.args.profile in SPLIT_PROFILES:
             # Completion comes from profile_done after the device's readiness
             # clock. Loading time must never consume the measurement window.
-            if now - self.started > 1200:
+            if now - self.started > max(1200, self.soak_seconds + 840):
                 self.fail("anchor readiness/completion timeout", "anchor_incomplete")
             return
         duration = self.args.duration or self.profile["duration"]
@@ -10200,14 +12128,113 @@ class Collector:
                 self.fail("missing final frame evidence/profile_done",
                           "release_performance_incomplete")
 
+    def note_server_time_stall(self, beat: dict) -> tuple[str, str] | None:
+        """PERF-STALL: FAIL when the LOCAL server's sim tick (heartbeat
+        server_time = g_srv_sim_ticks) does not advance for
+        SERVER_TIME_STALL_BEATS consecutive measured heartbeats.
+
+        Evidence (FABLE-PERF16): b41_ps (#16 perf_stress_5m) kept drawing at
+        ~18 fps while server_time sat at 708/709 for 182 consecutive beats and
+        the run still reported profile_done ok. A measured beat is in-world
+        local play: world_loaded true, loading_screen false, mp_state 0 (the
+        local server owns the world; online server_time is not ours), carrying
+        the heartbeat's own "paused" bool and it is false, and a NEW frame (a same-frame resample neither counts nor resets). Anything
+        else ends the chain. The gate arms only after server_time advanced once
+        in the chain, so a world whose local server never ticked (MP menus,
+        zp_mp3) is not graded here. Calibration over 425 recorded tapes in
+        wii/: every PASS tape's longest flat chain is <= 10 beats (p6_s5
+        save_reload_3m, pause-menu save; most are 0-2); the limit is 3x that.
+
+        R68 (Sol BLOCK): a beat WITHOUT "paused" is never judged (it ends the
+        chain). No older heartbeat field shows the pause menu (only
+        loading_screen; np_focus is the map), and a paused local world
+        legitimately freezes server_time while frames continue, so a tape
+        recorded before the "paused" field (PERF-STALL part 2) -- b41_ps
+        included -- is not graded by this gate at all."""
+        st, frame = beat.get("server_time"), beat.get("frame_counter")
+        if not (beat.get("world_loaded") is True and beat.get("loading_screen") is False
+                and beat.get("mp_state") == 0 and beat.get("paused") is False
+                and type(st) is int and type(frame) is int):
+            self.stall_prev, self.stall_armed = None, False
+            self.stall_run, self.stall_run_start = 0, None
+            return None
+        prev = self.stall_prev
+        if prev is not None and frame == prev[1]:
+            return None
+        if prev is not None and st == prev[0]:
+            if self.stall_armed:
+                if self.stall_run == 0:
+                    self.stall_run_start = {"tick": beat.get("tick"), "server_time": st,
+                                            "frame_counter": frame}
+                self.stall_run += 1
+                self.stall_max_run = max(self.stall_max_run, self.stall_run)
+        else:
+            if prev is not None and st > prev[0]:
+                self.stall_armed = True
+            self.stall_run, self.stall_run_start = 0, None
+        self.stall_prev = (st, frame)
+        if self.stall_run >= SERVER_TIME_STALL_BEATS:
+            start = self.stall_run_start or {}
+            return ("local server_time stuck at %d for %d consecutive measured heartbeats "
+                    "(limit %d; from heartbeat tick %s frame %s to tick %s frame %s; "
+                    "srv_loop_it=%s srv_elapsed_ms=%s srv_ticks_pend=%s)"
+                    % (st, self.stall_run, SERVER_TIME_STALL_BEATS, start.get("tick"),
+                       start.get("frame_counter"), beat.get("tick"), frame,
+                       beat.get("srv_loop_it"), beat.get("srv_elapsed_ms"),
+                       beat.get("srv_ticks_pend")),
+                    "server_time_stalled")
+        return None
+
+    def note_robot_route(self, event: dict) -> None:
+        """Grade the robot's own stuck count, including across lost rows."""
+        ms, tick = event.get("up_ms"), event.get("tick")
+        stuck_ticks = event.get("stuck_ticks")
+        if (type(ms) is not int or ms < 0 or type(tick) is not int or tick < 0
+                or type(stuck_ticks) is not int or stuck_ticks < 0
+                or any(type(event.get(k)) is not bool
+                       for k in ("brake", "has_target", "capture"))):
+            self.fail("robot route requires nonnegative clocks/stuck_ticks and bool brake/target/capture",
+                      "robot_route_invalid")
+            return
+        if stuck_ticks >= 200 and tick > 20:
+            self.fail(f"robot brake=1 has_target=0 capture=1 for {stuck_ticks} robot ticks "
+                      f"(limit 200, robot tick {tick})",
+                      "robot_no_route_target")
+
     def note_guest_progress(self, beat: dict) -> None:
         """Grade each measured 60 s window by horizontal path length.
 
-        Missing/non-finite coordinates or time are missing evidence; a repeated
-        or decreasing tick is present but invalid evidence and is reported as
-        guest_progress_invalid.
+        Same-frame resamples are retained evidence, not progress samples.
+        Missing/non-finite coordinates or time are missing evidence; otherwise
+        non-advancing measurement clocks/ticks are guest_progress_invalid.
         """
         ms, tick = beat.get("anchor_ms"), beat.get("tick")
+        previous = self.last_heartbeat_event
+        up, previous_up = beat.get("up_ms"), previous.get("up_ms")
+        if type(up) is int and type(previous_up) is int and up < previous_up:
+            self.fail("guest progress uptime moved backwards", "guest_progress_invalid")
+            return
+        frame = beat.get("frame_counter")
+        if (type(ms) is int and type(frame) is int
+                and previous.get("anchor_measuring") is True
+                and type(previous.get("anchor_ms")) is int
+                and type(previous.get("frame_counter")) is int
+                and frame == previous.get("frame_counter")
+                and ms == previous.get("anchor_ms")):
+            if (type(up) is not int or type(previous_up) is not int
+                    or up < previous_up):
+                self.fail("guest progress uptime moved backwards or is invalid",
+                          "guest_progress_invalid")
+                return
+            # Periodic and terminal emitters can sample the same frame. This
+            # is evidence, but no new time/position for the 60-second window.
+            if self.consecutive_same_frame_resamples >= 1:
+                self.fail("more than one same-frame resample", "guest_progress_invalid")
+                return
+            self.consecutive_same_frame_resamples += 1
+            self.same_frame_resamples += 1
+            return
+        self.consecutive_same_frame_resamples = 0
         gx, gz = beat.get("gx"), beat.get("gz")
         if (type(ms) is not int or type(tick) is not int
                 or type(gx) not in (int, float) or not math.isfinite(gx)
@@ -10221,7 +12248,8 @@ class Collector:
             if ms <= previous_ms:
                 self.fail("guest progress clock did not advance", "guest_progress_invalid")
                 return
-            if tick <= previous_tick:
+            if (tick <= previous_tick or (type(previous.get("tick")) is int
+                                          and tick <= previous["tick"])):
                 self.fail("guest progress tick did not increase",
                           "guest_progress_invalid")
                 return
@@ -10288,6 +12316,16 @@ class Collector:
         return dead and login_over
 
     def _finish_normal(self, reason: str) -> None:
+        if self.done:
+            return
+        if self.link_lost is not None:
+            self.fail(f"telemetry link lost earlier in this run; normal finish "
+                      f"withheld ({reason})", "telemetry_link_lost")
+            return
+        if self.completion_tail_required and (self.completion_tail_missing()
+                or self.tps_pending or (self.shutdown_required and self.shutdown_error())):
+            self.wait_for_completion_tail(reason)
+            return
         if self.vehicle_pc_replay:
             if (self.vehicle_pc_source_cursor != len(self.vehicle_pc_source_lines)
                     or hashlib.sha256(self.vehicle_pc_source_path.read_bytes()).hexdigest() != self.vehicle_pc_source_sha256):
@@ -10329,14 +12367,6 @@ class Collector:
             min_hb = self.vehicle_smoke.heartbeat_floor()
             if not self.vehicle_manifest_data:
                 self.fail("vehicle_manifest_required", "vehicle_manifest_failed")
-                return
-            problem = vehicle_calibration_error(self.vehicle_manifest_data, Path(self.vehicle_manifest_path).parent)
-            if problem:
-                self.fail(problem, "vehicle_calibration_required")
-                return
-            problem = vehicle_transfer_ack_proof_error(self.vehicle_manifest_data, Path(self.vehicle_manifest_path).parent)
-            if problem:
-                self.fail(problem, "vehicle_transfer_ack_handler_proof_required")
                 return
         if self.args.profile == PORTAL_QUIT_PROFILE:
             min_hb = self.portal_quit.heartbeat_floor(min_hb)
@@ -10469,10 +12499,38 @@ class Collector:
             if problem:
                 self.fail("split regrow: " + problem, "split_regrow_failed")
                 return
+        if scenario == "new_player_journey":
+            problem = self.new_player.complete_error()
+            if reason != "profile_done received":
+                problem = problem or "journey requires profile_done"
+            if problem:
+                self.fail("new player journey: " + problem, "new_player_journey_failed")
+                return
         if scenario == "save_reload":
             problem = self.save_reload.complete_error()
             if problem:
                 self.fail("save/reload: " + problem, "save_reload_failed")
+                return
+        if scenario == "nether_death":
+            problem = self.nether_death.complete_error()
+            if problem:
+                self.fail("nether death: " + problem[0], problem[1])
+                return
+        if scenario == "guest_respawn":
+            problem = self.guest_respawn.complete_error()
+            if problem:
+                self.fail("guest respawn: " + problem[0], problem[1])
+                return
+        if scenario == "pickup_reload":
+            self.pickup_reload.note_save_fail(self.save_fail_seen)
+            problem = self.pickup_reload.complete_error()
+            if problem:
+                self.fail("pickup reload: " + problem, "pickup_reload_failed")
+                return
+        if scenario == "split_menus_perf":
+            problem = self.split_menus_perf.complete_error()
+            if problem:
+                self.fail("split menus perf: " + problem, "split_menus_perf_failed")
                 return
         if scenario == "pool_selftest":
             problem = self.pool_selftest.complete_error()
@@ -10962,7 +13020,7 @@ class Collector:
 
         self.bad_lines_consecutive = getattr(self, 'bad_lines_consecutive', 0) + 1
 
-        print(f"[collect] malformed telemetry line skipped ({self.bad_lines} total, "
+        self.log(f"[collect] malformed telemetry line skipped ({self.bad_lines} total, "
 
               f"{self.bad_lines_consecutive} consecutive): {exc}", flush=True)
 
@@ -11082,7 +13140,7 @@ class Collector:
         # fields can excuse it. v2 records the exact guard predicate's reasons.
         loading = event.get("loading_screen") is True or event.get("world_loaded") is False
         excluded = barriers & 0xff or loading
-        if requested and (not 1 <= minimum <= 160 or overflow or barriers & 0x300
+        if requested and (not 1 <= minimum <= 160 or overflow or (barriers & 0x300 and not loading)
                           or (barriers & 1 and self.perf_guard_coverage["effective_rows"])
                           or (not effective and not excluded)):
             return "requested guard unavailable, dead minimum or overflow", "survival_guard_invalid"
@@ -11211,7 +13269,92 @@ class Collector:
                 f"d_ticks={dt} d_samples={ds} d_rpcdrop={dr}",
                 "mp_move_cadence_failed")
 
+    def _note_pickup_row(self, event: dict) -> None:
+        """pickup_reload_3m: grade the row; in the cut leg, run the rig's fixed
+        hard_cycle the moment the contract's cut condition holds. The command
+        certifies nothing: tick() / finish_tcp_close() end the leg on what the
+        console does afterwards."""
+        ev = self.pickup_reload
+        ev.note_save_fail(self.save_fail_seen)
+        ev.note(event)
+        if ev.leg != "cut":
+            return
+        if ev.errors or ev.save_fail:
+            self.fail("pickup reload: " + ev.complete_error(), "pickup_reload_failed")
+            return
+        if not ev.cut_due():
+            return
+        if not self.pickup_cut:
+            ev.note_cut_refuted("cut condition met but --pickup-cut was not given")
+            self.fail("pickup reload: " + ev.complete_error(), "pickup_reload_failed")
+            return
+        self.log(f"[pickup_reload] cut condition met at world time {ev.ready.get('wt')}: "
+                 f"running {self.pickup_cut_argv}", flush=True)
+        # A receipt left by anything earlier must never be read as this cut's.
+        launched, helper_ok = True, False
+        try:
+            self.pickup_cut_receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            self.pickup_cut_receipt_path.unlink(missing_ok=True)
+            done = subprocess.run(self.pickup_cut_argv, shell=False, timeout=180,
+                                  capture_output=True, text=True)
+            tail = ((done.stdout or "") + (done.stderr or "")).strip()[-300:]
+            detail = f"exit {done.returncode}: {tail}"
+            helper_ok = done.returncode == 0
+        except (OSError, subprocess.SubprocessError) as exc:
+            launched = False
+            detail = f"{type(exc).__name__}: {exc}"
+        receipt = pickup_load_cut_result(self.pickup_cut_receipt_path)
+        # Launch failure, missing/malformed receipt or an OFF interval under
+        # 10 s: the evidence names it and the leg FAILS here. Nothing below
+        # (silence, a socket error) can certify a cut without the receipt.
+        ev.note_cut_started(detail, receipt=receipt, launched=launched, helper_ok=helper_ok)
+        if not ev.cut_pending():
+            self.fail("pickup reload: " + ev.complete_error(), "pickup_reload_failed")
+            return
+        self.pickup_cut_done_at = time.monotonic()
+        self.log(f"[pickup_reload] pickup_hard_cycle returned ({detail}); Shelly receipt valid; "
+                 f"the console must now stay silent", flush=True)
+
+    def _pickup_cut_refuted_by_event(self) -> bool:
+        """A line from the console after the drain window: it kept running."""
+        if (self.pickup_cut_done_at is None or self.done
+                or self.pickup_last_event_at <= self.pickup_cut_done_at + PICKUP_CUT_DRAIN_S):
+            return False
+        self.pickup_reload.note_cut_refuted(
+            "the console still sent telemetry %.1f s after the hard-cycle command returned"
+            % (self.pickup_last_event_at - self.pickup_cut_done_at))
+        self.fail("pickup reload: " + self.pickup_reload.complete_error(), "pickup_reload_failed")
+        return True
+
+    def _pickup_cut_tick(self, now: float) -> bool:
+        """Cut leg after the command: PASS the leg once the stream has been
+        silent for the stale window. True = this leg owns the tick."""
+        if self.pickup_cut_done_at is None:
+            return False
+        ev = self.pickup_reload
+        quiet = now - max(self.pickup_last_event_at, self.pickup_cut_done_at)
+        if quiet < self.args.stale_timeout:
+            return True
+        ev.note_cut_certified(quiet, "%.1f s of silence after the command" % quiet)
+        if ev.complete_error():
+            self.fail("pickup reload: " + ev.complete_error(), "pickup_reload_failed")
+        else:
+            self.pass_("pickup_reload cut leg complete: hard cycle after the durable "
+                       "post-pickup sweep write, console silent %.1f s (NOT the row "
+                       "verdict; run the reload leg with --pickup-cut-result)" % quiet)
+        return True
+
     def pass_(self, reason: str) -> None:
+        if self.leak_judge:
+            problem = self.leak_judge.complete_error() or self.soak_distance.complete_error()
+            if self.save_fail_warnings:
+                problem = problem or "save errors during soak: " + "; ".join(self.save_fail_warnings)
+            if self.args.profile in ("split_anchor_6m", "split_dims_6m"):
+                if self.last_heartbeat_event.get("anchor_ms", 0) < self.soak_seconds * 1000:
+                    problem = problem or "soak measured anchor duration incomplete"
+            if problem:
+                self.fail(problem, "soak_evidence_failed")
+                return
         # Both normal completion and expected watchdog dumps arrive here.
         if getattr(self.args, "require_service_exposure", False):
             exposure = self.service_exposure_report()
@@ -11235,6 +13378,27 @@ class Collector:
             self.fail("save/reload: " + self.save_reload.complete_error(),
                       "save_reload_failed")
             return
+        if (self.profile.get("scenario") == "nether_death"
+                and self.nether_death.complete_error()):
+            problem = self.nether_death.complete_error()
+            self.fail("nether death: " + problem[0], problem[1])
+            return
+        if (self.profile.get("scenario") == "guest_respawn"
+                and self.guest_respawn.complete_error()):
+            problem = self.guest_respawn.complete_error()
+            self.fail("guest respawn: " + problem[0], problem[1])
+            return
+        if self.profile.get("scenario") == "pickup_reload":
+            self.pickup_reload.note_save_fail(self.save_fail_seen)
+            if self.pickup_reload.complete_error():
+                self.fail("pickup reload: " + self.pickup_reload.complete_error(),
+                          "pickup_reload_failed")
+                return
+        if (self.profile.get("scenario") == "split_menus_perf"
+                and self.split_menus_perf.complete_error()):
+            self.fail("split menus perf: " + self.split_menus_perf.complete_error(),
+                      "split_menus_perf_failed")
+            return
         if (self.profile.get("scenario") == "pool_selftest"
                 and self.pool_selftest.complete_error()):
             self.fail("pool self-test: " + self.pool_selftest.complete_error(),
@@ -11255,6 +13419,15 @@ class Collector:
                     or payload != self.tnt_terminal):
                 self.fail("latest TNT heartbeat does not carry this run's terminal PASS",
                           "tnt_evidence_failed")
+                return
+        if self.args.profile == VEHICLE_SMOKE_PROFILE:
+            problem = vehicle_calibration_error(self.vehicle_manifest_data, Path(self.vehicle_manifest_path).parent)
+            if problem:
+                self.fail(problem, "vehicle_calibration_required")
+                return
+            problem = vehicle_transfer_ack_proof_error(self.vehicle_manifest_data, Path(self.vehicle_manifest_path).parent)
+            if problem:
+                self.fail(problem, "vehicle_transfer_ack_handler_proof_required")
                 return
         self.pass_reason = reason
         self.done = True
@@ -11389,6 +13562,14 @@ class Collector:
             self.residency_allow_induced, self.residency_expect_fault)
 
     def write_result(self) -> int:
+        self.close_writes()
+        if self.writer is not None:
+            if self.writer.overflow or self.writer.errors:
+                diagnostic = {"overflow": self.writer.overflow,
+                              "errors": self.writer.errors,
+                              "first_error": self.writer.first_error}
+                (self.out / "collector-writer.json").write_text(
+                    json.dumps(diagnostic, indent=2), encoding="utf-8")
         # Include trailing loss and incomplete spans even when the run FAILs.
         if self.g9_capture.windows or self.g9_capture.errors or self.g9_capture.seal:
             self.write_g9_capture()
@@ -11403,6 +13584,18 @@ class Collector:
             if hashlib.sha256(self.vehicle_pc_source_path.read_bytes()).hexdigest() != self.vehicle_pc_source_sha256:
                 self.pass_reason = None
                 self.fail("vehicle_pc_replay_source_tape_changed", "vehicle_smoke_evidence_failed")
+        # A fly soak that was armed must have reached its 'done' line (its
+        # wall-clock minutes ran out and the final report printed); a run
+        # that ended earlier -- reset, hang, early exit, or a soak that never
+        # finished -- can not certify the flight.
+        if self.pass_reason and self.fly_soak_armed and not self.fly_soak_done:
+            self.pass_reason = None
+            self.fail("fly_soak armed but no '[fly_soak] done' line before the run ended",
+                      "fly_soak")
+        if self.pass_reason and self.link_lost is not None:
+            self.pass_reason = None
+            self.fail("telemetry link lost earlier in this run; a PASS is never "
+                      "certified across a reconnect", "telemetry_link_lost")
         result = {
             "run_id": self.args.run_id,
             "profile": self.args.profile,
@@ -11413,9 +13606,22 @@ class Collector:
             "elapsed_seconds": round(
                 max(0.0, time.monotonic() - self.started), 3),
             "heartbeats": self.hb_count,
+            "same_frame_resamples": self.same_frame_resamples,
+            "server_time_stall": {"max_flat_beats": self.stall_max_run,
+                                  "limit": SERVER_TIME_STALL_BEATS},
             # H4 review fix (10): every rise of the heartbeat's chunk-save
             # failure counter, so a PASS states that saves failed during it.
             "save_fail_warnings": list(self.save_fail_warnings),
+            "soak_seconds": self.soak_seconds,
+            "soak_leak": self.leak_judge.report() if self.leak_judge else None,
+            "soak_distance": self.soak_distance.report() if self.soak_distance else None,
+            "completion_tail": ({"mem2_census": self.completion_census,
+                                 "profile_done": self.completion_done,
+                                 "missing": self.completion_tail_missing(),
+                                 "grace_seconds": CHECKPOINT_SHUTDOWN_WAIT_SECONDS}
+                                if self.completion_tail_required else None),
+            "soak_chunk_fill": ({"status": "unproven", "reason": "no per-coordinate missing age telemetry"}
+                                if self.soak_seconds else None),
             **({"join_ms": self.join_ms,
                 "join_ms_missing": self.join_ms is None,
                 **({"join_slow_warning": f"join {self.join_ms} ms over "
@@ -11432,6 +13638,7 @@ class Collector:
             "service_exposure": (self.service_exposure_report()
                                  if getattr(self.args, "require_service_exposure", False) else None),
             "telemetry_gaps": list(self.telemetry_gaps),
+            "telemetry_end": getattr(self, "telemetry_end", None),
             "max_rt_us": self.max_rt_us,
             "max_wt_us": self.max_wt_us,
             "max_oom": self.max_oom,
@@ -11522,6 +13729,12 @@ class Collector:
             "max_loading_suppressed": self.max_loading_suppressed,
             "storage": self.storage.summary(),
             "overlay_spill": self.overlay_spill.summary(),
+            "sp8_diag": self.sp8_diag.summary(),
+            # Neither a missing heartbeat field nor a non-soak run is zero.
+            # This is the maximum OBSERVED cumulative count; its source time
+            # remains visible when the last probe predates a hang.
+            "mem2_refusals": self.sp8_diag.mem2_refusals,
+            "mem2_refusals_observation": self.sp8_diag.refusal_observation,
             "vehicle_smoke": (self.vehicle_smoke.summary()
                               if self.args.profile == VEHICLE_SMOKE_PROFILE else None),
             "vehicle_manifest_sha256": self.vehicle_manifest_sha256,
@@ -11538,6 +13751,14 @@ class Collector:
                        if self.args.profile == REGROW_PROFILE else None),
             "save_reload": (self.save_reload.summary()
                             if self.args.profile == SAVE_RELOAD_PROFILE else None),
+            "nether_death": (self.nether_death.summary()
+                             if self.args.profile == NETHER_DEATH_PROFILE else None),
+            "guest_respawn": (self.guest_respawn.summary()
+                              if self.args.profile == GUEST_RESPAWN_PROFILE else None),
+            "pickup_reload": (self.pickup_reload.summary()
+                              if self.args.profile == PICKUP_RELOAD_PROFILE else None),
+            "split_menus_perf": (self.split_menus_perf.summary()
+                                 if self.args.profile == SPLIT_MENUS_PERF_PROFILE else None),
             "pool_selftest": (dict(self.pool_selftest.summary(),
                                    build_id=(self.last_heartbeat_event or {}).get("build_id"))
                               if self.args.profile == POOL_SELFTEST_PROFILE else None),
@@ -11636,12 +13857,21 @@ class Collector:
                 self.fail_reason = ("residency gate " + rz_gate["status"] + ": "
                                     + "; ".join(rz_gate["reasons"][:4]))
                 self.failure_class = "residency_gate_failed"
-        result["telemetry_traces"] = read_telemetry_traces(self.out)
+        result["telemetry_traces"] = read_telemetry_traces(self.out, self.args.run_id)
+        if self.link_lost is not None:
+            result["telemetry_link_lost"] = self.link_lost
         inconclusive = (self.args.profile == "split_play_8m" and self.pass_reason
                         and not self.fail_reason and self.anchor.coverage_gaps)
+        if self.args.profile == VEHICLE_SMOKE_PROFILE:
+            result["contract"] = self.vehicle_smoke.contract
+            if hasattr(self, "vehicle_regrade"):
+                result["vehicle_regrade"] = self.vehicle_regrade
+            result["collector_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+            result["release_sha256"] = (self.vehicle_manifest_data or {}).get("release_sha256")
+            result["source_sha256"] = (self.vehicle_manifest_data or {}).get("source_sha256")
         if self.vehicle_pc_replay:
             passed = bool(self.pass_reason and not self.fail_reason)
-            result["contract"] = "CONTRACT-v1.2"
+            result["contract"] = self.vehicle_smoke.contract
             result["source_tape_sha256"] = self.vehicle_pc_source_sha256
             result["source_tape"] = "source-tape.ndjson"
             result["evidence_provenance"] = "pc_diagnostic_replay"
@@ -11700,18 +13930,42 @@ class Collector:
             rc = 1
         self.summary_path.write_text(render_summary(result), encoding="utf-8")
         for trace in result["telemetry_traces"]:
-            print(f"[telemetry trace: {trace['path']}]\n{trace['text']}", flush=True)
-        print(f"[{result['status']}] {result['reason']}", flush=True)
+            self.log(f"[telemetry trace: {trace['path']}; {trace['scope']}]\n{trace['text']}",
+                  flush=True)
+        self.log(f"[{result['status']}] {result['reason']}", flush=True)
         return rc
 
 
-def read_telemetry_traces(out: Path) -> list[dict]:
+TRACE_RUN_RE = re.compile(r"(?:^|\s)run=(\S+)")
+
+
+def read_telemetry_traces(out: Path, run_id: str | None = None) -> list[dict]:
+    """Read the SD telemetry traces, each labelled with the run it belongs to.
+
+    TEL128 side bug: the stage mailbox is pulled BEFORE this run boots, so
+    previous_cw_tel_trace.txt is always an EARLIER boot's trace (c7_walk
+    showed c7_idle's reason=2 as if it were its own). A trace is this run's
+    only when it is not the mailbox copy AND its run= matches this run id."""
     traces = []
     for name in ("cw_tel_trace.txt", "stage_mailbox/previous_cw_tel_trace.txt"):
         path = out / name
         if path.is_file():
             with path.open("r", encoding="utf-8", errors="replace") as f:
-                traces.append({"path": name, "text": f.read(4096)})
+                text = f.read(4096)
+            ids = TRACE_RUN_RE.findall(text)
+            trace_run = ids[-1] if ids else None
+            mailbox = name.startswith("stage_mailbox/")
+            this_run = not mailbox and bool(run_id) and trace_run == run_id
+            if this_run:
+                scope = f"this run ({run_id})"
+            elif mailbox:
+                scope = (f"PREVIOUS boot, pulled before this run started "
+                         f"(run={trace_run or 'unknown'}); NOT this run's trace")
+            else:
+                scope = (f"run={trace_run or 'unknown'} does not match this run "
+                         f"({run_id or 'unknown'}); NOT this run's trace")
+            traces.append({"path": name, "text": text, "run_id": trace_run,
+                           "this_run": this_run, "scope": scope})
     return traces
 
 
@@ -11753,7 +14007,8 @@ RZ_SCHEMA_VERSION = 2
 # M3: retained pool/receipt and G9 drain/pacing payloads, measured together:
 # 13,795 bytes at the widest, plus the 200-byte spare floor. CW_TEL_LINE
 # and the C formatter must use the same capacity.
-HEARTBEAT_LINE_SIZE = 13995
+# PAYLOADS-TELEMETRY: +9 bytes for ungraded, always-present wpay=0/1.
+HEARTBEAT_LINE_SIZE = 14004
 (RZA_WORLD_SLOT, RZA_WORLD_GEN, RZA_BODY_EPOCH, RZA_ATTEMPT, RZA_STATE,
  RZA_STREAK_AGE, RZA_STATE_AGE, RZA_LAST_ATTEMPT_TICKS, RZA_LAST_ATTEMPT_RESULT,
  RZA_PENDING, RZA_OLDEST_REQ_AGE, RZA_REQUESTS, RZA_LOADED,
@@ -11804,7 +14059,10 @@ RZ_PROFILE_REQUIRED_LEGS = {
     "host_vehicle_smoke_8m": "host",
     "split_anchor_6m": "host",
     "split_play_8m": "host,guest",
+    "split_actions_6m": "host,guest",
     "split_recovery_6m": "host,guest",
+    # Stationary portal/quit/reload; retain safety gates for every present actor.
+    "split_portal_quit_4m": "none",
     "split_dims_6m": "host:0,host:1",
     "heartbeat_selftest": "none",
     "redstone_clock_2m": "none",
@@ -12520,7 +14778,8 @@ def residency_gate_tape(path: str, negatives: bool, profile: str = "far_idle_2m"
 
 def render_summary(result: dict) -> str:
     trace_text = "".join(
-        f"\nTelemetry trace ({t['path']}; check embedded run id):\n```text\n{t['text']}\n```\n"
+        f"\nTelemetry trace ({t['path']}; "
+        f"{t.get('scope', 'check embedded run id')}):\n```text\n{t['text']}\n```\n"
         for t in result.get("telemetry_traces", []))
     latest = result.get("latest") or {}
     last_hb = result.get("last_heartbeat") or {}
@@ -12537,6 +14796,9 @@ def render_summary(result: dict) -> str:
             f"intervals={anchor.get('coverage_gaps')}\n")
     failure_class = result.get("failure_class")
     failure_line = f"- Failure class: `{failure_class}`\n" if failure_class else ""
+    end = result.get("telemetry_end")
+    if end:
+        failure_line += f"- Telemetry end: `{end['classification']}` (window complete: {end['window_complete']})\n"
     ctx = result.get("failure_context") or {}
     phase_line = ""
     last_line = ""
@@ -12626,6 +14888,11 @@ def run(args: argparse.Namespace) -> int:
         return run_tcp_pull(args)
 
     c = Collector(args)
+    with c.collect_writes():
+        return _run_udp(args, c)
+
+
+def _run_udp(args: argparse.Namespace, c: Collector) -> int:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     # 2026-09-26: a loaded host (full ctest) dropped single heartbeat datagrams
     # in split_play runs (device tel_drop=0, anchor_frame_dropped=0; see
@@ -12635,10 +14902,10 @@ def run(args: argparse.Namespace) -> int:
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
     except OSError as exc:
-        print(f"[listen] SO_RCVBUF raise failed ({exc}); using OS default", flush=True)
+        c.log(f"[listen] SO_RCVBUF raise failed ({exc}); using OS default", flush=True)
     sock.bind((args.bind, args.port))
     sock.settimeout(0.25)
-    print(f"[listen] udp://{args.bind}:{args.port} -> {args.out}", flush=True)
+    c.log(f"[listen] udp://{args.bind}:{args.port} -> {args.out}", flush=True)
     try:
         while not c.done:
             try:
@@ -12661,7 +14928,7 @@ def run(args: argparse.Namespace) -> int:
                     break
                 continue
             c.process(event)
-            if c.shutdown_required and not c.done:
+            if (c.shutdown_required or c.completion_tail_required) and not c.done:
                 c.tick()  # Enforce the tail bound even on a busy UDP stream.
     finally:
         sock.close()
@@ -12677,11 +14944,9 @@ def ingest_telemetry_line(c: Collector, line: str) -> bool:
     # or malformed input, alongside the existing normalized event journal.
     # Replay source/historical receipts are never edited.
     if c.args.profile == "perf_stress_5m":
-        with (c.out / "death-wire.ndjson").open("a", encoding="utf-8", newline="") as f:
-            f.write(line if line.endswith("\n") else line + "\n")
+        c.journal("death-wire.ndjson", line if line.endswith("\n") else line + "\n", newline="")
     if c.args.profile == OFFER_PISTON_PROFILE:
-        with (c.out / "split-offer-piston-wire.ndjson").open("a", encoding="utf-8", newline="") as f:
-            f.write(line if line.endswith("\n") else line+"\n")
+        c.journal("split-offer-piston-wire.ndjson", line if line.endswith("\n") else line + "\n", newline="")
         if not line.strip() and c.offer_piston.done:
             return False
         try:
@@ -12702,8 +14967,7 @@ def ingest_telemetry_line(c: Collector, line: str) -> bool:
             if not line.endswith("\n"):
                 return c.note_bad_line(VehicleSmokeError("vehicle_replay_unterminated_line"))
         else:
-            with (c.out / "vehicle-wire.ndjson").open("a", encoding="utf-8", newline="") as f:
-                f.write(line if line.endswith("\n") else line + "\n")
+            c.journal("vehicle-wire.ndjson", line if line.endswith("\n") else line + "\n", newline="")
         if not line.strip():
             # HW7 (2026-10-05): the Wii stream ends with one bare newline
             # AFTER profile_done. Tolerate blank lines only once profile_done
@@ -12738,14 +15002,232 @@ def ingest_telemetry_line(c: Collector, line: str) -> bool:
     return False
 
 
+# TEL128: how long one link-loss reconnect may hold the stale verdict open.
+LINK_RECONNECT_WINDOW_S = 20.0
+# LINK-PROBE: peek bound for the one diagnostic read before the old socket closes.
+LINK_PROBE_PEEK_BYTES = 65536
+# LINK-PROBE r3: collector loop-stall watchdog (diagnostic only).
+LOOP_STALL_THRESHOLD_S = 2.0
+LOOP_STALL_MAX_DUMPS = 20
+LOOP_STALL_MAX_ROWS = 200
+
+
+class LoopStallWatch:
+    """LINK-PROBE r3/r4 (B40 W1c): the link-lost bytes were on the PC and the
+    collector loop did not call recv for 5.36 s. Find what blocks it.
+
+    returned() at every recv return starts the clock; entering() at the next
+    recv start (or the reconnect path) stops it. A dedicated daemon thread
+    (no process-wide faulthandler timer, so another user's watchdog is never
+    replaced or cancelled) checks every 0.1 s; once the loop has been outside
+    recv for more than the threshold it snapshots every other thread's stack
+    with sys._current_frames(). When the loop comes back, the stall length is
+    known: the stack goes to loop-stall-<n>.txt and one row to
+    loop-stalls.ndjson (and the console). The row's watchdog_late_s says how
+    late the watchdog woke past the threshold: a large value means the main
+    thread held the GIL (blocked in C code), a small one means it waited
+    with the GIL released (I/O, pipe, lock). Arming is a plain timestamp
+    under a lock; the caller registers close() (stop + join) on its
+    ExitStack before start(), so no exit path leaves the daemon thread
+    running. Uses perf_counter, not the collector's monotonic
+    clock. Never touches a verdict; errors are swallowed; output capped."""
+
+    POLL_S = 0.1
+
+    def __init__(self, out: Path, threshold_s: float | None = None):
+        import threading
+        self.out = out
+        self.threshold_s = LOOP_STALL_THRESHOLD_S if threshold_s is None else threshold_s
+        self.returned_at: float | None = None
+        self.stack: str | None = None
+        self.late_s: float | None = None
+        self.dumps = 0
+        self.rows = 0
+        self.worst_s = 0.0
+        self.journal = None
+        self.log = print
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name="collector-loop-stall-watch", daemon=True)
+
+    def start(self) -> None:
+        """Start the watchdog thread. The caller registers close() for
+        cleanup BEFORE calling this, so an interrupt anywhere in or after
+        Thread.start() still stops and joins it; a failure inside start()
+        stops and joins here too."""
+        try:
+            self._thread.start()
+        except BaseException:
+            self.close()
+            raise
+
+    def returned(self) -> None:
+        """recv just returned (data, timeout or error): start the clock."""
+        with self._lock:
+            self.returned_at = time.perf_counter()
+            self.stack = None
+            self.late_s = None
+
+    def entering(self) -> None:
+        """About to call recv (or leave the recv path): stop the clock."""
+        with self._lock:
+            ra, stack, late = self.returned_at, self.stack, self.late_s
+            self.returned_at = self.stack = self.late_s = None
+        if ra is None:
+            return
+        gap = time.perf_counter() - ra
+        self.worst_s = max(self.worst_s, gap)
+        if gap <= self.threshold_s and not stack:
+            return
+        self._record(gap, stack, late)
+
+    def _run(self) -> None:
+        import sys as _sys
+        import threading
+        import traceback
+        me = threading.get_ident()
+        while not self._stop.wait(self.POLL_S):
+            try:
+                with self._lock:
+                    ra = self.returned_at
+                    due = (ra is not None and self.stack is None
+                           and self.dumps < LOOP_STALL_MAX_DUMPS
+                           and time.perf_counter() - ra > self.threshold_s)
+                if not due:
+                    continue
+                late = time.perf_counter() - ra - self.threshold_s
+                names = {t.ident: t.name for t in threading.enumerate()}
+                parts = []
+                for ident, frame in _sys._current_frames().items():
+                    if ident == me:
+                        continue
+                    parts.append(f"Thread {names.get(ident, '?')} ({ident}):\n"
+                                 + "".join(traceback.format_stack(frame)))
+                text = "\n".join(parts)
+                with self._lock:
+                    if self.returned_at == ra:  # still the same stall
+                        self.stack = text
+                        self.late_s = late
+            except Exception:
+                pass
+
+    def _record(self, gap: float, stack: str | None, late: float | None) -> None:
+        if self.rows >= LOOP_STALL_MAX_ROWS:
+            return
+        self.rows += 1
+        row = {"event": "collector_loop_stall", "n": self.rows,
+               "stall_s": round(gap, 3), "threshold_s": self.threshold_s,
+               "watchdog_late_s": None if late is None else round(late, 3),
+               "stack_file": None}
+        try:
+            if stack and self.dumps < LOOP_STALL_MAX_DUMPS:
+                self.dumps += 1
+                name = f"loop-stall-{self.dumps}.txt"
+                text = (f"collector loop outside recv for {gap:.3f}s (threshold "
+                    f"{self.threshold_s}s; watchdog woke {row['watchdog_late_s']}s "
+                    f"late); all other threads:\n" + stack)
+                if self.journal:
+                    self.journal(name, text, mode="w")
+                else:
+                    (self.out / name).write_text(text, encoding="utf-8")
+                row["stack_file"] = name
+            text = json.dumps(row, separators=(",", ":")) + "\n"
+            if self.journal:
+                self.journal("loop-stalls.ndjson", text)
+            else:
+                with (self.out / "loop-stalls.ndjson").open("a", encoding="utf-8") as f:
+                    f.write(text)
+        except Exception:
+            pass
+        try:
+            self.log(f"[loop-stall] collector loop outside recv {row['stall_s']}s "
+                  f"(stack: {row['stack_file']})", flush=True)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            if self._thread.is_alive():
+                self._thread.join(timeout=2.0)
+        except Exception:
+            pass
+        try:
+            self.entering()
+        except Exception:
+            pass
+
+
+def link_probe(sock, now: float, last_rx: float, worst_gap_s: float,
+               worst_gap_since_rx_s: float, recv_polls_since_rx: int) -> dict:
+    """LINK-PROBE (diagnostic only; never changes a verdict).
+
+    Called once, just before the collector closes a socket it judged
+    link-lost. One non-blocking MSG_PEEK (bounded, consumes nothing) answers
+    the B40 question: 0 bytes = the network/IOS never delivered them to this
+    PC; >0 bytes = the PC kernel held them and the collector did not read
+    them. Also records the collector loop's own health over the silence: the
+    worst time spent outside recv() between two recv calls, and how many
+    0.25 s recv polls ran since the last byte (a healthy loop polls ~4/s).
+    Every field is best effort; a probe error is recorded, never raised."""
+    probe: dict = {
+        "bytes_available": None, "peek_capped": False, "eof": False,
+        "since_last_byte_s": round(now - last_rx, 3),
+        "worst_loop_gap_s": round(worst_gap_s, 3),
+        "worst_loop_gap_since_rx_s": round(worst_gap_since_rx_s, 3),
+        "recv_polls_since_rx": recv_polls_since_rx,
+        "so_rcvbuf": None, "head": None, "error": None,
+    }
+    # Diagnostic only: ANY probe failure (including a test double that lacks
+    # a method) is recorded and swallowed so it can never change a verdict.
+    try:
+        probe["so_rcvbuf"] = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+    except Exception as exc:
+        probe["so_rcvbuf_error"] = f"{type(exc).__name__}: {exc}"
+    restore = False
+    old_timeout = None
+    try:
+        old_timeout = sock.gettimeout()
+        sock.setblocking(False)
+        restore = True
+        try:
+            data = sock.recv(LINK_PROBE_PEEK_BYTES, socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError, socket.timeout):
+            data = None  # nothing pending: the PC never got the bytes
+        if data is None:
+            probe["bytes_available"] = 0
+        elif data == b"":
+            probe["bytes_available"] = 0
+            probe["eof"] = True  # the peer's FIN reached this PC
+        else:
+            probe["bytes_available"] = len(data)
+            probe["peek_capped"] = len(data) >= LINK_PROBE_PEEK_BYTES
+            probe["head"] = data[:96].decode("utf-8", "replace")
+    except Exception as exc:
+        probe["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if restore:
+            try:
+                sock.settimeout(old_timeout)
+            except Exception:
+                pass
+    return probe
+
+
 def run_tcp_pull(args: argparse.Namespace) -> int:
     if getattr(args, "vehicle_pc_replay", False):
         raise ValueError("vehicle_pc_replay forbids live/device collection")
     c = Collector(args)
+    with c.collect_writes():
+        return _run_tcp_pull(args, c)
+
+
+def _run_tcp_pull(args: argparse.Namespace, c: Collector) -> int:
     deadline = time.monotonic() + args.connect_timeout
     sock: socket.socket | None = None
     last_error: OSError | None = None
-    print(
+    c.log(
         f"[connect] tcp://{args.tcp_connect_host}:{args.tcp_connect_port} -> {args.out}",
         flush=True,
     )
@@ -12769,21 +15251,138 @@ def run_tcp_pull(args: argparse.Namespace) -> int:
             time.sleep(0.5)
 
     if sock is not None:
+        import contextlib
         pending = ""
-        with sock:
+        last_rx = time.monotonic()
+        reconnect_due = False
+        # LINK-PROBE: collector loop health (diagnostic only).
+        recv_returned_at = None
+        worst_loop_gap = 0.0
+        worst_loop_gap_since_rx = 0.0
+        recv_polls_since_rx = 0
+
+        def link_lost_hook(now: float) -> bool:
+            # TEL128 (c7_walk 2026-11-07): Collector.tick calls this at the
+            # exact moment the stale rule would FAIL. Only a SILENT SOCKET
+            # qualifies (bytes still flowing without heartbeats is a game
+            # freeze, not a link loss); expect_dump and the strict evidence
+            # profiles keep their own rules. Reconnect once, bounded.
+            nonlocal reconnect_due
+            if (c.profile.get("expect_dump")
+                    or args.profile in (VEHICLE_SMOKE_PROFILE, OFFER_PISTON_PROFILE)
+                    or now - last_rx < args.stale_timeout * 0.8):
+                return False
+            c.link_lost = {
+                "stall_s": round(now - last_rx, 3),
+                "last_tick": c.last_heartbeat_event.get("tick"),
+                "last_up_ms": c.last_heartbeat_event.get("up_ms"),
+                "hb_count": c.hb_count,
+                "dropped_partial_bytes": len(pending.encode("utf-8")),
+                "reconnected": False, "resumed": None, "resumed_tick": None,
+            }
+            c.link_recovering = True
+            c.link_recover_deadline = now + LINK_RECONNECT_WINDOW_S
+            reconnect_due = True
+            c.log(f"[connect] telemetry link silent {c.link_lost['stall_s']}s after "
+                  f"tick {c.link_lost['last_tick']}; reconnecting once "
+                  f"(run stays FAIL: telemetry_link_lost)", flush=True)
+            return True
+
+        c.link_lost_hook = link_lost_hook
+        # The normalized journal omits malformed input. Preserve the exact TCP
+        # bytes (including partial tails) so a future B4-style failure is
+        # reproducible without guessing the missing line or its sender.
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(sock)
+            wire_name = "telemetry-wire.bin"
+            c.write_wire(wire_name, b"")
+            stall = LoopStallWatch(c.out)
+            stall.journal = c.journal
+            stall.log = c.log
+            stack.callback(stall.close)  # registered BEFORE the thread starts
+            stall.start()
             while not c.done:
+                if reconnect_due:
+                    stall.entering()
+                    reconnect_due = False
+                    c.link_lost_hook = None  # one reconnect per run
+                    probe_now = time.monotonic()
+                    if recv_returned_at is not None:
+                        # The stale rule fires inside c.tick(), after recv
+                        # returned and before the next recv: count the gap
+                        # that is still open, or a pause there reads 0.0.
+                        gap = probe_now - recv_returned_at
+                        worst_loop_gap = max(worst_loop_gap, gap)
+                        worst_loop_gap_since_rx = max(worst_loop_gap_since_rx, gap)
+                    probe = link_probe(sock, probe_now, last_rx,
+                                       worst_loop_gap, worst_loop_gap_since_rx,
+                                       recv_polls_since_rx)
+                    if c.link_lost is not None:
+                        c.link_lost["probe"] = probe
+                    c.journal("link-probe.json", json.dumps(probe, indent=2), mode="w")
+                    c.log(f"[link-probe] bytes_available={probe['bytes_available']} "
+                          f"eof={probe['eof']} since_last_byte_s={probe['since_last_byte_s']} "
+                          f"worst_loop_gap_s={probe['worst_loop_gap_s']} "
+                          f"(since rx {probe['worst_loop_gap_since_rx_s']}) "
+                          f"recv_polls_since_rx={probe['recv_polls_since_rx']} "
+                          f"so_rcvbuf={probe['so_rcvbuf']} error={probe['error']}",
+                          flush=True)
+                    close = getattr(sock, "close", None)
+                    if close is not None:
+                        close()
+                    if pending:
+                        # The stalled line's tail never arrives: one bad line.
+                        c.note_bad_line(ValueError("partial line abandoned at telemetry link loss"))
+                        pending = ""
+                    sock = None
+                if sock is None:
+                    if not c.link_recovering:
+                        c.tick()  # window closed: the ordinary stale verdict
+                        if not c.done:
+                            c.fail("telemetry link lost; reconnect window closed",
+                                   "heartbeat_stale_after_start")
+                        break
+                    try:
+                        sock = socket.create_connection(
+                            (args.tcp_connect_host, args.tcp_connect_port), timeout=1.0)
+                    except OSError as exc:
+                        c.link_lost["reconnect_error"] = str(exc)
+                        c.tick()
+                        time.sleep(0.25)
+                        continue
+                    sock.settimeout(0.25)
+                    stack.enter_context(sock)
+                    # The first stream's bytes stay exact; the resumed one
+                    # is kept apart so the dropped tail is never spliced.
+                    wire_name = "telemetry-wire-reconnect.bin"
+                    c.write_wire(wire_name, b"")
+                    c.link_lost["reconnected"] = True
+                    last_rx = time.monotonic()
+                    c.log("[connect] telemetry reconnected", flush=True)
+                    continue
+                close_error = None
+                stall.entering()
+                recv_at = time.monotonic()
+                if recv_returned_at is not None:
+                    gap = recv_at - recv_returned_at
+                    worst_loop_gap = max(worst_loop_gap, gap)
+                    worst_loop_gap_since_rx = max(worst_loop_gap_since_rx, gap)
                 try:
                     data = sock.recv(4096)
                 except socket.timeout:
+                    recv_returned_at = time.monotonic()
+                    stall.returned()
+                    recv_polls_since_rx += 1
                     c.tick()
                     continue
-                except OSError:
+                except OSError as exc:
                     # Abrupt peer reset: the game aborts its telemetry socket
                     # at profile end (RST -> ConnectionResetError) while the
                     # console keeps running. Without this, the exception
                     # escaped past write_result() and the run ended
                     # verdict-less (observed 2026-08-08:
                     # staged_far_walk_6m_20260808_154025). Treat as close.
+                    close_error = exc
                     data = b""
                 if not data:
                     if c.args.profile == OFFER_PISTON_PROFILE and c.offer_piston_completion_at is not None and not c.fail_reason:
@@ -12796,14 +15395,14 @@ def run_tcp_pull(args: argparse.Namespace) -> int:
                             c.note_bad_line(VehicleSmokeError("unterminated trailing line"))
                         else:
                             c._finish_normal("profile_done received; vehicle socket quiesced")
-                    c.tick()
-                    if not c.done:
-                        if c.first_hb is None:
-                            cls = "socket_closed_before_heartbeat"
-                        else:
-                            cls = "socket_closed_after_heartbeat"
-                        c.fail("TCP telemetry socket closed", cls)
+                    c.finish_tcp_close(pending, close_error)
                     break
+                last_rx = time.monotonic()
+                recv_returned_at = last_rx
+                stall.returned()
+                worst_loop_gap_since_rx = 0.0
+                recv_polls_since_rx = 0
+                c.write_wire(wire_name, data)
                 try:
                     pending += data.decode("utf-8", "strict" if args.profile in (VEHICLE_SMOKE_PROFILE, OFFER_PISTON_PROFILE) else "replace")
                 except UnicodeDecodeError as exc:
@@ -12814,9 +15413,30 @@ def run_tcp_pull(args: argparse.Namespace) -> int:
                     break
                 while "\n" in pending:
                     line, pending = pending.split("\n", 1)
-                    if ingest_telemetry_line(c, line):
+                    if c.done and c.fail_reason:
+                        # This buffer is already on the wire journal. Retain
+                        # its complete valid rows too, without running gates
+                        # that could overwrite the decided FAIL. Do not recv
+                        # again or invent a record from an incomplete tail.
+                        try:
+                            event = (vehicle_json_loads(line) if args.profile in
+                                     (VEHICLE_SMOKE_PROFILE, OFFER_PISTON_PROFILE)
+                                     else json.loads(line))
+                        except (ValueError, TypeError):
+                            continue
+                        if isinstance(event, dict) and (
+                                not c.args.run_id or event.get("run_id") == c.args.run_id
+                                or (event.get("event") == "mem1_churn" and "run_id" not in event)):
+                            c.write_event(event)
+                        continue
+                    stop = ingest_telemetry_line(c, line)
+                    if c.link_recovering and c.hb_count > c.link_lost["hb_count"]:
+                        c.note_link_resumed()
+                        if not c.fail_reason:
+                            break
+                    if stop and not c.fail_reason:
                         break
-                if c.shutdown_required and not c.done:
+                if (c.shutdown_required or c.completion_tail_required) and not c.done:
                     c.tick()  # A busy/unterminated stream must not evade timeout.
     return c.write_result()
 
@@ -12845,8 +15465,12 @@ def replay_run_dir(args: argparse.Namespace) -> int:
             print("[replay] " + problem, flush=True)
             return 2
     tape = src / "telemetry.ndjson"
+    tcp_wire = not pc_replay and (src / "telemetry-wire.bin").is_file()
+    if tcp_wire:
+        tape = src / "telemetry-wire.bin"
     if not pc_replay and (src / "vehicle-wire.ndjson").is_file():
         tape = src / "vehicle-wire.ndjson"
+        tcp_wire = False
     if not tape.is_file():
         print(f"[replay] {tape} does not exist", flush=True)
         return 2
@@ -12869,8 +15493,10 @@ def replay_run_dir(args: argparse.Namespace) -> int:
         except UnicodeDecodeError as exc:
             decode_error = exc
     else:
-        with tape.open("r", encoding="utf-8", errors="replace") as f:
-            lines = list(f)
+        try:
+            lines = [line.decode("utf-8", "strict") for line in vehicle_pc_tape_lines(tape.read_bytes())]
+        except UnicodeDecodeError as exc:
+            decode_error = exc
     for line in lines:
         # Hints select identity only. The live parser consumes EVERY raw line;
         # malformed JSON is never dropped from grading or retained PC evidence.
@@ -12906,17 +15532,19 @@ def replay_run_dir(args: argparse.Namespace) -> int:
             return 2
     print(f"[replay] {src} profile={profile} run_id={run_id} "
           f"rows={len(rows)}", flush=True)
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as stack:
         out = Path(replay_out) if replay_out else Path(td) / "replay"
         if not pc_replay:
             out.mkdir(parents=True, exist_ok=True)
-        for name in (() if pc_replay else (CHAT_LOGIN_RECEIPT_NAME,)):
+        for name in (() if pc_replay else (CHAT_LOGIN_RECEIPT_NAME, "cw_tel_trace.txt")):
             if (src / name).is_file():
                 shutil.copyfile(src / name, out / name)
         collector = Collector(_selftest_args(
             out, run_id, profile,
             expected_build=((args.expected_build or (recorded.get("vehicle_smoke") or {}).get("build_id", ""))
                             if profile == VEHICLE_SMOKE_PROFILE else
+                            (args.expected_build or recorded.get("build_id") or "")
+                            if getattr(args, "soak_minutes", 0) else
                             (recorded.get("build_id") or args.expected_build)
                             if getattr(args, "require_tnt_evidence", False) else ""),
             require_tnt_evidence=getattr(args, "require_tnt_evidence", False),
@@ -12928,7 +15556,23 @@ def replay_run_dir(args: argparse.Namespace) -> int:
             vehicle_transfer_mode=getattr(args, "vehicle_transfer_mode", ""),
             vehicle_pc_replay=pc_replay, replay=str(src),
             vehicle_manifest=getattr(args, "vehicle_manifest", ""),
-            duration=0))
+            soak_minutes=getattr(args, "soak_minutes", 0),
+            soak_fly=getattr(args, "soak_fly", False),
+            duration=args.duration if getattr(args, "soak_minutes", 0) else 0))
+        stack.enter_context(collector.collect_writes())
+        if profile == VEHICLE_SMOKE_PROFILE and not pc_replay:
+            try:
+                original = vehicle_json_loads((src / "vehicle-manifest.json").read_text(encoding="utf-8-sig"))
+                current = collector.vehicle_manifest_data or {}
+                need = VehicleSmokeEvidence.require
+                need(type(original) is dict and type(original.get("kinds")) is dict, "vehicle_regrade_original_release")
+                need(all(original.get(k) == current.get(k) for k in
+                         ("build_id", "release_sha256", "source_sha256")), "vehicle_regrade_original_release")
+                k = collector.vehicle_smoke.kind
+                need(all(original["kinds"][k].get(f) == current["kinds"][k].get(f) for f in
+                         ("config_sha256", "transfer_mode")), "vehicle_regrade_original_config")
+            except (ValueError, TypeError, KeyError, OSError) as exc:
+                collector.fail(str(exc), "vehicle_regrade_original_identity")
         if profile in ANCHOR_PROFILES:
             # colcap-1006 (R4 point 9): a tape recorded before the current
             # pool schema is graded for what it carries and labelled
@@ -12941,6 +15585,9 @@ def replay_run_dir(args: argparse.Namespace) -> int:
         for line in lines:
             if collector.done and profile != VEHICLE_SMOKE_PROFILE:
                 break
+            if tcp_wire and not line.endswith("\n"):
+                collector.note_bad_line(ValueError("unterminated TCP telemetry tail"))
+                break
             if profile == VEHICLE_SMOKE_PROFILE and not line.endswith("\n"):
                 collector.note_bad_line(VehicleSmokeError("vehicle_replay_unterminated_line"))
                 break
@@ -12948,14 +15595,36 @@ def replay_run_dir(args: argparse.Namespace) -> int:
                 break
         if profile == VEHICLE_SMOKE_PROFILE and not collector.fail_reason:
             collector._finish_normal(f"offline vehicle replay of {src}")
+        if not collector.done and recorded.get("failure_class") in (
+                "socket_closed_before_heartbeat", "socket_closed_after_heartbeat"):
+            tail = lines[-1] if tcp_wire and lines and not lines[-1].endswith("\n") else ""
+            error = (recorded.get("telemetry_end") or {}).get("socket_error")
+            collector.finish_tcp_close(tail, OSError(error) if error else None)
         if not collector.done:
             # A tape whose profile_done never arrived: grade what there is
             # rather than reporting nothing, exactly as a live run that reached
             # its duration would.
             collector._finish_normal(f"offline replay of {src}")
+        if not collector.done and collector.completion_tail_required:
+            missing = collector.completion_tail_missing()
+            if collector.tps_pending:
+                missing.append("tps_end")
+            if collector.shutdown_required and collector.shutdown_error():
+                missing.append(collector.shutdown_error())
+            collector.fail("recorded tape ended before completion: " + ", ".join(missing),
+                           "completion_tail_incomplete")
         # Residency finalization is shared with live collection, including
         # required FAIL/UNPROVEN propagation. Output stays in the replay's
         # isolated directory; the original artifacts are never rewritten.
+        collector.close_writes()
+        if profile == VEHICLE_SMOKE_PROFILE and replay_out and not pc_replay:
+            # Keep even a failing unread suffix byte-for-byte; grading never
+            # repairs the source or rewrites its original verdict.
+            shutil.copyfile(tape, out / "vehicle-wire.ndjson")
+            collector.vehicle_regrade = dict(source_tape_sha256=hashlib.sha256(tape.read_bytes()).hexdigest(),
+                build_id=collector.vehicle_smoke.build_id,
+                release_sha256=(collector.vehicle_manifest_data or {}).get("release_sha256"),
+                status_ceiling="proven-candidate")
         if not pc_replay and (collector.require_residency or replay_out):
             collector.write_result()
         if collector.require_residency:
@@ -12974,6 +15643,8 @@ def replay_run_dir(args: argparse.Namespace) -> int:
                  + collector.anchor.pool_summary()["evidence"] + ")"
                  if verdict == "NONCERTIFYING_PASS" else verdict)
         print(f"[replay] {label}: {reason}", flush=True)
+        if getattr(collector, "telemetry_end", None):
+            print(f"[replay] telemetry end: {collector.telemetry_end['classification']}", flush=True)
         for note in collector.not_graded:
             print(f"[replay] {note}", flush=True)
         if collector.failure_class:
@@ -13059,6 +15730,13 @@ def _selftest_args(out: Path, run_id: str, profile: str, **overrides) -> argpars
     return argparse.Namespace(**base)
 
 
+def _selftest_census(c):
+    """Explicit synthetic final census for the embedded scenario fixtures."""
+    c.process(dict(event="mem2_census", run_id=c.args.run_id,
+                   profile=c.args.profile, build_id=c.args.expected_build,
+                   up_ms=c.last_heartbeat_event.get("up_ms", 0), mem2_refusals=0))
+
+
 def anchor_selftest():
     # Ingest the actual C formatter's combined worst-case record over UDP.
     exe_name = "test_hw_telemetry.exe" if os.name == "nt" else "test_hw_telemetry"
@@ -13112,7 +15790,8 @@ def anchor_selftest():
     assert phase_name(WD_SRV_NAMES, 20) == "FAR_SELECT"
     assert phase_name(WD_SRV_NAMES, 21) == "TAIL"
     assert phase_name(WD_SRV_NAMES, 22) == "EPILOGUE"
-    assert phase_name(WD_SRV_NAMES, 23) == "?"
+    assert phase_name(WD_SRV_NAMES, 23) == "TRAVEL"
+    assert phase_name(WD_SRV_NAMES, 24) == "?"
     with tempfile.TemporaryDirectory() as td:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind(("127.0.0.1", 0))
@@ -13425,14 +16104,22 @@ def split_recovery_selftest():
         for actor, inv in ((0, 0xaa), (1, 0xab)):
             emit("p0", "baseline", actor=actor, inv_hash=inv, inv_used=3,
                  x=8.5, y=65.6, z=8.5)
+        emit("p1", "inventory_open", mode=2, window=0, views=2, pane_h=240,
+             screen_h=480, shot="sr-c1-inv", write_ms=640)
         emit("p1", "loss_injected", reason=2, act=1)
+        emit("p1", "lostcard_over_inventory", rec_phase=1, mode=2, window=0,
+             pane_h=240, screen_h=480, shot="sr-c2-lostcard", write_ms=700)
         emit("p1", "no_leave", local_phase=4, gen=7, ready=True)
         emit("p1", "ticks_advanced", ticks=40)
         emit("p1", "collapse_begin", grace_ms=5040, frames=101, boundary=0.5)
         emit("p1", "collapse_done", transition_ms=400, frames=8, boundary=1.0)
+        emit("p1", "solo_pause", views=2, pane_h=480, screen_h=480,
+             strip=False, page=0, shot="sr-c3-solopause", write_ms=655)
+        emit("p1", "solo_pause_closed", open=False, presses=1)
         emit("p1", "no_auto_resume", frames=10, rec_phase=2)
         emit("p1", "resumed", act=3)
         emit("p1", "view_restored", boundary=0.5, restore_ms=360)
+        emit("p1", "inventory_closed", mode=0, presses=1)
         emit("p1", "inventory_match", actor=1, inv_hash=0xab, want=0xab)
         leave = emit("p2", "leave_requested", corr="self", gen=7, page=0,
                      selected=1)
@@ -13530,8 +16217,68 @@ def split_recovery_selftest():
                          diag="title before WORLD_RESET(0)"))),
         ("contradictory evidence: p3.title_entered before p3.world_reset",
          verdict(reordered(("p3", "world_reset"), ("p3", "title_entered")))),
-        ("contradictory evidence: p1.resumed before p1.collapse_done",
+        ("contradictory evidence: p1.solo_pause before p1.collapse_done",
          verdict(stream(skip={("p1", "collapse_done")}))),
+        # ROBOT-SPLITMENU: every new marker is mandatory, in order, and its
+        # values must describe the claimed picture.
+        ("contradictory evidence: p1.loss_injected before p1.inventory_open",
+         verdict(stream(skip={("p1", "inventory_open")}))),
+        ("missing marker p1.lostcard_over_inventory",
+         verdict(stream(skip={("p1", "lostcard_over_inventory")}))),
+        ("contradictory evidence: p1.solo_pause_closed before p1.solo_pause",
+         verdict(stream(skip={("p1", "solo_pause")}))),
+        ("contradictory evidence: p1.no_auto_resume before "
+         "p1.solo_pause_closed",
+         verdict(stream(skip={("p1", "solo_pause_closed")}))),
+        ("contradictory evidence: p1.inventory_match before "
+         "p1.inventory_closed",
+         verdict(stream(skip={("p1", "inventory_closed")}))),
+        ("contradictory evidence: p1.lostcard_over_inventory before "
+         "p1.loss_injected",
+         verdict(reordered(("p1", "loss_injected"),
+                           ("p1", "lostcard_over_inventory")))),
+        ("reordered markers: p1.lostcard_over_inventory arrived after "
+         "p1.no_leave",
+         verdict(reordered(("p1", "lostcard_over_inventory"),
+                           ("p1", "no_leave")))),
+        ("p1.inventory_open shot='sr-c2-lostcard', the contract names frame "
+         "'sr-c1-inv'",
+         verdict(patched(("p1", "inventory_open"), shot="sr-c2-lostcard"))),
+        ("p1.lostcard_over_inventory write_ms=2600, a frame write is bounded "
+         "at 2000 ms",
+         verdict(patched(("p1", "lostcard_over_inventory"), write_ms=2600))),
+        ("p1.inventory_open write_ms=None",
+         verdict(patched(("p1", "inventory_open"), write_ms=None))),
+        ("phase failure p1.lostcard_over_inventory: frame sr-c2-lostcard "
+         "write too slow 2600 ms",
+         verdict(patched(("p1", "lostcard_over_inventory"), ok=False,
+                         diag="frame sr-c2-lostcard write too slow 2600 ms"))),
+        ("p1.solo_pause shot=None",
+         verdict(patched(("p1", "solo_pause"), shot=None))),
+        ("p1.inventory_open mode=2 window=0 pane_h=480 screen_h=480 is not an "
+         "open inventory in a split pane",
+         verdict(patched(("p1", "inventory_open"), pane_h=480))),
+        ("p1.inventory_open mode=0",
+         verdict(patched(("p1", "inventory_open"), mode=0))),
+        ("p1.lostcard_over_inventory rec_phase=0 -- no lost card was up",
+         verdict(patched(("p1", "lostcard_over_inventory"), rec_phase=0))),
+        ("p1.lostcard_over_inventory mode=2 window=0 pane_h=120",
+         verdict(patched(("p1", "lostcard_over_inventory"), pane_h=120))),
+        ("p1.solo_pause views=2 pane_h=240 screen_h=480 strip=True is not a "
+         "full-screen Pause",
+         verdict(patched(("p1", "solo_pause"), pane_h=240, strip=True))),
+        ("p1.solo_pause views=1",
+         verdict(patched(("p1", "solo_pause"), views=1))),
+        ("p1.solo_pause_closed open=True",
+         verdict(patched(("p1", "solo_pause_closed"), open=True))),
+        ("p1.inventory_closed mode=2 -- a menu is still up",
+         verdict(patched(("p1", "inventory_closed"), mode=2))),
+        ("phase failure p1.inventory_open: inventory never observed open",
+         verdict(patched(("p1", "inventory_open"), ok=False,
+                         diag="inventory never observed open"))),
+        ("phase failure p1.solo_pause: frame sr-c3-solopause never written",
+         verdict(patched(("p1", "solo_pause"), ok=False,
+                         diag="frame sr-c3-solopause never written"))),
         ("contradictory evidence: p4.autoload_armed before p3.title_entered",
          verdict(stream(skip={("p3", "title_entered")}))),
         ("contradictory evidence: p1.collapse_begin grace_ms=6000 outside",
@@ -13810,6 +16557,11 @@ def tps_seal_selftest():
             c.process(dict(event="tps_summary", run_id=c.args.run_id,
                            seq=1, count=7))
 
+        def finish(c):
+            _selftest_census(c)
+            c.process(dict(event="profile_done", run_id=c.args.run_id,
+                           profile=c.args.profile, status="ok"))
+
         def seal(c, **changes):
             event = dict(event="tps_end", run_id=c.args.run_id, records=7,
                          measured_ns=1_000_000_000, stream_valid=True)
@@ -13819,6 +16571,7 @@ def tps_seal_selftest():
         start(c)
         c.tick()
         assert not c.done, "host duration must not close a pending TPS stream"
+        finish(c)
         seal(c)
         c.tick()
         assert c.done and c.pass_reason
@@ -13826,7 +16579,7 @@ def tps_seal_selftest():
 
         c = collector("done_first")
         start(c)
-        c.process(dict(event="profile_done", run_id=c.args.run_id, status="ok"))
+        finish(c)
         assert not c.done
         seal(c)
         assert c.done and c.pass_reason
@@ -13864,12 +16617,16 @@ def tps_seal_selftest():
 
         c = collector("no_seal")
         start(c)
-        c.started = time.monotonic() - 111
         c.tick()
-        assert c.done and c.failure_class == "tps_incomplete"
+        c.completion_tail_deadline = time.monotonic() - 1
+        c.tick()
+        assert c.done and c.failure_class == "completion_tail_timeout"
+        assert "tps_end" in c.fail_reason
 
         c = collector("no_observer")
         c.tick()
+        assert not c.done
+        finish(c)
         assert c.done and c.pass_reason
 
         # push-0921/C1: split_play_8m, the certifying guest-body profile. Its
@@ -14196,6 +16953,15 @@ def selftest() -> int:
                 assert r and f"{name}=1" in r, (name, r)
             else:
                 assert r is None, (name, r)
+        failed = list(ok2)
+        failed[LQ2_FIELDS.index("fault")] = 1
+        stop = [1, 11525, 262144, 131072, 1, 2, "server_world_explode"]
+        reason = c.note_light_queue({"tick": 3, "lq": failed, "lfstop": stop})
+        assert "first_stop=RESERVE" in reason and "requested_bytes=262144" in reason
+        assert "capacity_bytes=131072" in reason and "allocator=NULL buffer=undo" in reason
+        assert "site=server_world_explode:11525" in reason
+        assert c.note_light_queue({"tick": 3, "lq": ok2, "lfstop": stop}) is None
+        assert c.note_light_queue({"tick": 3, "lq": failed, "lfstop": "bad"})
         assert c.note_light_queue({"event": "heartbeat", "tick": 4, "lq": ok2[:25] + [65536]})
         assert c.note_light_queue({"event": "heartbeat", "tick": 5, "lq": ok2[:25] + [True]})
         assert c.note_light_queue({"event": "heartbeat", "tick": 6, "lq": ok2 + [0]})
@@ -14327,17 +17093,22 @@ def selftest() -> int:
             "event": "crash_mailbox",
             "run_id": "self",
             "profile": "heartbeat_selftest",
-            "cause": "sd:/apps/CavEX/hang_report.txt",
+            "cause": "sd:/apps/cavex-recrafted/diagnostics/hang_report.txt",
             "dump_id": 3,
             "seq": 0,
             "last": True,
             "text": "fallback",
         })
-        fallback = pass_dir / "crash_mailbox_CavEX_hang_report.txt"
+        fallback = pass_dir / "crash_mailbox_diagnostics_hang_report.txt"
         assert fallback.read_text(encoding="utf-8") == "fallback"
         assert mailbox.read_text(encoding="utf-8") == "old hang", (
             "the app-dir fallback report overwrote the primary mailbox artifact"
         )
+        c.process({"event": "crash_mailbox", "run_id": "self",
+                   "profile": "heartbeat_selftest", "cause": "sd:/apps/cavex-recrafted/hang_report.txt",
+                   "dump_id": 4, "seq": 0, "last": True, "text": "new primary"})
+        assert (pass_dir / "crash_mailbox_cavex-recrafted_hang_report.txt").read_text(encoding="utf-8") == "new primary"
+        assert fallback.read_text(encoding="utf-8") == "fallback"
         for i in range(50):
             c.process({
                 "event": "heartbeat",
@@ -14350,6 +17121,7 @@ def selftest() -> int:
                 "mesh_trunc": 0,
                 "fps": 60,
             })
+        _selftest_census(c)
         c.process({
             "event": "profile_done",
             "run_id": "self",
@@ -14436,6 +17208,13 @@ def selftest() -> int:
         # they must compare by FULL string (a stale nogit .dol must not pass).
         assert not build_stamps_match("nogit_06.20", "nogit_07.02")
         assert build_stamps_match("nogit_07.02", "nogit_07.02")
+        # MEM1-HEADROOM R126: the variant suffix is identity, only the date is not.
+        assert build_stamp_hash("abc+0123abcd_11.15-testprof") == "abc+0123abcd-testprof"
+        assert not build_stamps_match("abc_11.15-testprof", "abc_11.15")
+        assert not build_stamps_match("abc_11.15", "abc_11.15-testprof")
+        assert build_stamps_match("abc_11.16-testprof", "abc_11.15-testprof")
+        assert not build_stamps_match("abc_11.15-dev", "abc_11.15-dev-testprof")
+        assert not build_stamps_match("nogit_11.14-testprof", "nogit_11.15-testprof")
         mid = Collector(_selftest_args(Path(td) / "mid", "mid", "heartbeat_selftest"))
         mid.process({"event": "heartbeat", "run_id": "mid",
                      "profile": "heartbeat_selftest", "build_id": "abc_06.28",
@@ -14457,6 +17236,7 @@ def selftest() -> int:
                              "profile": "redstone_clock_2m",
                              "build_id": "abc_06.27", "world_loaded": True,
                              "ndisp": 50, "fps": 60})
+        _selftest_census(rs_idle)
         rs_idle.process({"event": "profile_done", "run_id": "rs_idle",
                          "profile": "redstone_clock_2m", "status": "ok"})
         assert rs_idle.write_result() == 1
@@ -14470,6 +17250,7 @@ def selftest() -> int:
                              "profile": "redstone_clock_2m",
                              "build_id": "abc_06.27", "world_loaded": True,
                              "ndisp": 100 + i * 60, "fps": 60})
+        _selftest_census(rs_live)
         rs_live.process({"event": "profile_done", "run_id": "rs_live",
                          "profile": "redstone_clock_2m", "status": "ok"})
         assert rs_live.write_result() == 0
@@ -14529,6 +17310,7 @@ def selftest() -> int:
                                 "build_id": "abc_06.27", "world_loaded": True,
                                 "far_view_distance": 6, "fring": 1,
                                 "x": 8.0, "y": 70.0, "z": 8.0, "fps": 60})
+        _selftest_census(walk_still)
         walk_still.process({"event": "profile_done", "run_id": "walk_still",
                             "profile": "far_walk_6m", "status": "ok"})
         assert walk_still.write_result() == 1
@@ -14544,6 +17326,7 @@ def selftest() -> int:
                                "far_view_distance": 6, "fring": 1,
                                "x": 8.0 + i * 0.5, "y": 70.0, "z": 8.0,
                                "fps": 60})
+        _selftest_census(walk_move)
         walk_move.process({"event": "profile_done", "run_id": "walk_move",
                            "profile": "far_walk_6m", "status": "ok"})
         assert walk_move.write_result() == 0
@@ -14720,6 +17503,7 @@ def selftest() -> int:
                               "profile": "far_idle_2m", "build_id": "abc_06.27",
                               "world_loaded": True, "far_view_distance": 5,
                               "fring": 0, "fps": 60})
+        _selftest_census(idle_off)
         idle_off.process({"event": "profile_done", "run_id": "idle_off",
                           "profile": "far_idle_2m", "status": "ok"})
         assert idle_off.write_result() == 1
@@ -14744,6 +17528,7 @@ def selftest() -> int:
                              "far_settle_ms": 4200 if i >= 5 else 0,
                              "srv_gen_us": 800 + i, "srv_gen_cols": 2,
                              "srv_gen_backlog": max(0, 12 - i)})
+        _selftest_census(idle_on)
         idle_on.process({"event": "profile_done", "run_id": "idle_on",
                          "profile": "far_idle_2m", "status": "ok"})
         assert idle_on.write_result() == 0
@@ -14907,6 +17692,18 @@ def selftest() -> int:
                            "mem2_carve_free_kb": -1})
         assert carve_min.min_mem2_carve_free_kb == 512, carve_min.min_mem2_carve_free_kb
 
+        # Payload policy is retained as evidence, never required or graded.
+        for policy in (None, 0, 1):
+            payloads = Collector(_selftest_args(
+                Path(td) / f"wpay_{policy}", "wp", "heartbeat_selftest"))
+            beat = dict(event="heartbeat", run_id="wp", profile="heartbeat_selftest",
+                        build_id="abc_06.27")
+            if policy is not None:
+                beat["wpay"] = policy
+            payloads.process(beat)
+            assert payloads.hb_count == 1 and payloads.fail_reason is None
+            assert payloads.last_heartbeat_event == beat
+
         # Fix round brief finding #3 (2026-09-07): tel_drop/staged_skipped
         # ride only on carve_census rows, invisible to write_result() before
         # this fix. Both are monotonic non-decreasing device-side counters,
@@ -15064,8 +17861,8 @@ def selftest() -> int:
             assert _menus_fail_class("menus_missing_" + key, partial) \
                 == "walker_proof_missing"
 
-        assert set(MENUS_DWELL_STEP_SPENT) == {39, 47, 48, 100, 138, 139, 159}
-        assert MENUS_DWELL_STEP_CONTRACT == 161
+        assert set(MENUS_DWELL_STEP_SPENT) == {39, 47, 48, 100, 138, 139, 159, 161}
+        assert MENUS_DWELL_STEP_CONTRACT == 173
         for ordinal in MENUS_DWELL_STEP_SPENT:
             name = "menus_spent_" + str(ordinal)
             spent_c = _menus_tape(name, CLEAN_PROOF, min_map_step=ordinal)
@@ -15700,7 +18497,7 @@ def world_copy_verdict(rows, card, variant: str, card_dir: Path = None,
         expect(row is not None and row >= 0,
                "fixture row absent from the list before the run")
         expect(field("wcc_list_pre", "needs_convert", bool) is True,
-               "fixture row did not carry Must be converted")
+               "fixture row did not carry Needs converting")
         expect(field("wcc_list_pre", "partial_visible", bool) is False,
                "a partial world was visible in the list before any press"
                + (" (recovery failed)" if variant == "recover" else ""))
@@ -16267,6 +19064,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # the residency tape CLI can tell an explicit --profile from the default.
     ap.add_argument("--profile", default=None, choices=sorted(PROFILES))
     ap.add_argument("--expected-build", default="")
+    ap.add_argument("--cw-npj", action="append", default=[], metavar="KEY=VALUE",
+                    help="requested journey option; cross-checked against Wii npj_config")
     ap.add_argument("--cw-vehicle-kind", default="", choices=[""] + list(VS_KINDS))
     ap.add_argument("--vehicle-transfer-mode", default="", choices=["", "contact", "fixture_request"])
     ap.add_argument("--vehicle-manifest", default="")
@@ -16282,6 +19081,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tcp-connect-port", type=int, default=39017)
     ap.add_argument("--connect-timeout", type=int, default=90)
     ap.add_argument("--duration", type=int, default=0)
+    ap.add_argument("--soak-minutes", type=int, default=0)
+    ap.add_argument("--soak-fly", action="store_true",
+                    help="S8 diagnostic one-way creative flight (far_walk_6m soak only)")
     ap.add_argument("--first-heartbeat-timeout", type=int, default=45)
     ap.add_argument("--stale-timeout", type=int, default=5)
     # expect_dump profiles: how long past the stale window to wait for the
@@ -16290,6 +19092,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-server-us", type=int, default=50000)
     ap.add_argument("--release-gate", action="store_true",
                     help="require cumulative gameplay frame and memory evidence; not visual/splitscreen certification")
+    ap.add_argument("--pickup-cut", action="store_true",
+                    help="pickup_reload_3m cut leg: when the cut condition is met run this tree's "
+                         "tools/wii_power_ble.py pickup_hard_cycle (fixed argv, no shell); the cut is "
+                         "certified by the console going silent, never by the exit code")
+    ap.add_argument("--pickup-cut-result", default="",
+                    help="pickup_reload_3m reload leg: the cut leg's PASS.json")
     ap.add_argument("--require-tnt-evidence", action="store_true",
                     help="require a run-bound terminal TNT chain PASS on the latest heartbeat")
     ap.add_argument("--require-wii-budget", action="store_true",
@@ -16366,6 +19174,23 @@ def parse_collector_args(argv=None) -> argparse.Namespace:
     args.profile_explicit = args.profile is not None
     if args.profile is None:
         args.profile = "far_idle_2m"
+    if args.soak_minutes:
+        supported = ("far_walk_6m", "split_anchor_6m", "split_dims_6m", "mp_lan_walk_10m", "perf_stress_5m", "save_reload_3m")
+        if (args.profile not in supported or not 11 <= args.soak_minutes <= 180
+                or (args.profile == "save_reload_3m" and args.soak_minutes < 60)
+                or (args.duration and args.duration != args.soak_minutes * 60)
+                or args.require_service_exposure):
+            build_arg_parser().error("unsupported/conflicting soak profile or duration")
+        args.duration = args.soak_minutes * 60
+    if args.soak_fly and (not args.soak_minutes or args.profile != "far_walk_6m"):
+        build_arg_parser().error("--soak-fly requires far_walk_6m with --soak-minutes")
+    if args.cw_npj:
+        try:
+            if args.profile != "new_player_journey":
+                raise ValueError("--cw-npj requires new_player_journey")
+            requested_config(args.cw_npj)
+        except ValueError as exc:
+            build_arg_parser().error(str(exc))
     if args.residency_expect_fault:
         args.require_residency = args.residency_allow_induced = True
     return args

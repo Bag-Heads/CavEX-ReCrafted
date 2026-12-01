@@ -11,6 +11,7 @@
 
 #include "buffer.h"
 #include "list.h"
+#include "nbt_pool.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -19,6 +20,36 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+
+static uint32_t mem1_parse_allocs, mem1_parse_bytes;
+static void note_parse_alloc(const void* p, size_t bytes)
+{
+#ifdef PLATFORM_WII
+    uintptr_t address = (uintptr_t)p;
+    if(address < UINT32_C(0x80000000) || address >= UINT32_C(0x81800000)) return;
+#else
+    if(!p) return;
+#endif
+    __atomic_fetch_add(&mem1_parse_allocs, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&mem1_parse_bytes, (uint32_t)bytes, __ATOMIC_RELAXED);
+}
+void nbt_mem1_parse_stats(uint32_t out[2])
+{
+    out[0] = __atomic_load_n(&mem1_parse_allocs, __ATOMIC_RELAXED);
+    out[1] = __atomic_load_n(&mem1_parse_bytes, __ATOMIC_RELAXED);
+}
+static void* parse_malloc(size_t bytes)
+{
+    void* p = malloc(bytes);
+    note_parse_alloc(p, bytes);
+    return p;
+}
+static void* parse_calloc(size_t bytes)
+{
+    void* p = calloc(1, bytes);
+    note_parse_alloc(p, bytes);
+    return p;
+}
 
 /* are we running on a little-endian system? */
 static int little_endian()
@@ -73,7 +104,7 @@ static const void* swapped_memscan(void* dest, const void* src, size_t n)
 }
 
 #define CHECKED_MALLOC(var, n, on_error) do { \
-    if((var = malloc(n)) == NULL)             \
+    if((var = parse_malloc(n)) == NULL)             \
     {                                         \
         errno = NBT_EMEM;                     \
         on_error;                             \
@@ -85,32 +116,39 @@ static const void* swapped_memscan(void* dest, const void* src, size_t n)
         return NBT_EMEM;                 \
 } while(0)
 
+struct parse_context { size_t depth, nodes, raw_bytes; };
+
 /* Parses a tag, given a name (may be NULL) and a type. Fills in the payload. */
-static nbt_node* parse_unnamed_tag(nbt_type type, char* name, const char** memory, size_t* length);
+static nbt_node* parse_unnamed_tag(nbt_type type, char* name, const char** memory, size_t* length, struct parse_context* ctx);
 
 /* A valid CaveWii chunk stays far below these limits. They bound recursive
- * stack use and aggregate heap nodes for hostile/corrupt NBT. Parsing is
- * single-thread owned by the archive layer. */
+ * stack use and aggregate heap nodes for hostile/corrupt NBT. Parse
+ * counters belong to each parse call, including concurrent archive readers. */
 #define NBT_PARSE_MAX_DEPTH 64
 #define NBT_PARSE_MAX_NODES 131072
-static size_t s_parse_depth;
-static size_t s_parse_nodes;
 /* Additional raw-retention heap is bounded independently of node count.
  * Exceeding this budget rejects the parse transaction, never a partial scope. */
 #define NBT_PARSE_RAW_BYTES_MAX (8u * 1024u * 1024u)
-static size_t s_parse_raw_bytes;
 
-static nbt_node* retain_raw(const void* bytes, size_t length, nbt_type marker) {
+static nbt_node* retain_raw(const void* bytes, size_t length, nbt_type marker, struct parse_context* ctx, bool copy) {
     if(length > INT32_MAX || length > NBT_PARSE_RAW_BYTES_MAX - sizeof(nbt_node)
-       || s_parse_raw_bytes > NBT_PARSE_RAW_BYTES_MAX - sizeof(nbt_node) - length)
+       || ctx->raw_bytes > NBT_PARSE_RAW_BYTES_MAX - sizeof(nbt_node) - length)
         { errno = NBT_EREFUSED; return NULL; }
-    nbt_node* raw = calloc(1, sizeof(*raw) + length);
-    if(!raw) { errno = NBT_EMEM; return NULL; }
+    nbt_node* raw = copy && marker == TAG_RAW_COMPOUND
+        ? nbt_scoped_alloc(sizeof(*raw) + length) : parse_calloc(sizeof(*raw) + (copy ? length : 0));
+    if(!raw) {
+        if(copy && marker == TAG_RAW_COMPOUND) HW_MEM2_REFUSAL();
+        fprintf(stderr, "[nbt] strict retained scope allocation refused (%zu bytes)\n", length);
+        errno = NBT_EMEM; return NULL;
+    }
+    if(copy && marker == TAG_RAW_COMPOUND) memset(raw, 0, sizeof(*raw));
     raw->type = marker;
     raw->payload.tag_byte_array.length = (int32_t)length;
-    raw->payload.tag_byte_array.data = (unsigned char*)(raw + 1);
-    memcpy(raw + 1, bytes, length);
-    s_parse_raw_bytes += sizeof(*raw) + length;
+    /* nbt_free_scope_sentinel frees only the node for a non-inline image.
+     * Its caller owns the borrowed source bytes, never the parsed tree. */
+    raw->payload.tag_byte_array.data = copy ? (unsigned char*)(raw + 1) : (unsigned char*)bytes;
+    if(copy) memcpy(raw + 1, bytes, length);
+    ctx->raw_bytes += sizeof(*raw) + length;
     return raw;
 }
 
@@ -171,11 +209,11 @@ parse_error:
     if(errno == NBT_OK)
         errno = NBT_ERR;
 
-    free(ret);
+    nbt_mem1_tree_free(ret);
     return NULL;
 }
 
-static nbt_node* parse_named_tag(const char** memory, size_t* length)
+static nbt_node* parse_named_tag(const char** memory, size_t* length, struct parse_context* ctx)
 {
   char* name = NULL;
 
@@ -185,7 +223,7 @@ static nbt_node* parse_named_tag(const char** memory, size_t* length)
   name = read_string(memory, length);
   if(name == NULL) goto parse_error;
 
-  nbt_node* ret = parse_unnamed_tag((nbt_type)type, name, memory, length);
+  nbt_node* ret = parse_unnamed_tag((nbt_type)type, name, memory, length, ctx);
   if(ret == NULL) goto parse_error;
 
   return ret;
@@ -194,7 +232,7 @@ parse_error:
   if(errno == NBT_OK)
     errno = NBT_ERR;
 
-  free(name);
+  nbt_mem1_tree_free(name);
   return NULL;
 }
 
@@ -208,7 +246,9 @@ static struct nbt_byte_array read_byte_array(const char** memory, size_t* length
 
     if(ret.length > 0)
     {
-        CHECKED_MALLOC(ret.data, (size_t)ret.length, goto parse_error);
+        ret.data = nbt_scratch_claim((size_t)ret.length);
+        if(!ret.data)
+            CHECKED_MALLOC(ret.data, (size_t)ret.length, goto parse_error);
         READ_GENERIC(ret.data, (size_t)ret.length, memscan, goto parse_error);
     }
 
@@ -218,7 +258,7 @@ parse_error:
     if(errno == NBT_OK)
         errno = NBT_ERR;
 
-    free(ret.data);
+    nbt_array_free(ret.data);
     ret.data = NULL;
     return ret;
 }
@@ -249,7 +289,7 @@ parse_error:
     if(errno == NBT_OK)
         errno = NBT_ERR;
 
-    free(ret.data);
+    nbt_mem1_tree_free(ret.data);
     ret.data = NULL;
     return ret;
 }
@@ -280,7 +320,7 @@ parse_error:
     if(errno == NBT_OK)
         errno = NBT_ERR;
 
-    free(ret.data);
+    nbt_mem1_tree_free(ret.data);
     ret.data = NULL;
     return ret;
 }
@@ -319,7 +359,7 @@ static nbt_type list_is_homogenous(const struct nbt_list* list)
     return type;
 }
 
-static struct nbt_list* read_list(const char** memory, size_t* length)
+static struct nbt_list* read_list(const char** memory, size_t* length, struct parse_context* ctx)
 {
     uint8_t type;
     int32_t elems;
@@ -338,6 +378,7 @@ static struct nbt_list* read_list(const char** memory, size_t* length)
      * sentinel element */
     CHECKED_MALLOC(ret->data, sizeof *ret->data, goto parse_error);
 
+    memset(ret->data, 0, sizeof *ret->data);
     READ_GENERIC(&type, sizeof type, swapped_memscan, goto parse_error);
     READ_GENERIC(&elems, sizeof elems, swapped_memscan, goto parse_error);
 
@@ -345,7 +386,12 @@ static struct nbt_list* read_list(const char** memory, size_t* length)
     if((size_t)elems > NBT_PARSE_MAX_NODES)
         { errno = NBT_EREFUSED; goto parse_error; }
 
-    ret->data->type = type == TAG_INVALID ? TAG_COMPOUND : (nbt_type)type;
+    /* SAVE-C: an EMPTY list typed TAG_End (MCEdit and other tools write it;
+     * Beta's NBTTagList.readTagContents reads any type byte, NBTTagList.java:
+     * 42-50) keeps that type in its sentinel, so the scope's retained byte
+     * image re-serialises identically (dump_list_binary writes it back).
+     * A non-empty TAG_End list still fails in parse_unnamed_tag below. */
+    ret->data->type = type == TAG_INVALID && elems != 0 ? TAG_COMPOUND : (nbt_type)type;
 
     for(int32_t i = 0; i < elems; i++)
     {
@@ -353,11 +399,11 @@ static struct nbt_list* read_list(const char** memory, size_t* length)
 
         CHECKED_MALLOC(new, sizeof *new, goto parse_error);
 
-        new->data = parse_unnamed_tag((nbt_type)type, NULL, memory, length);
+        new->data = parse_unnamed_tag((nbt_type)type, NULL, memory, length, ctx);
 
         if(new->data == NULL)
         {
-            free(new);
+            nbt_mem1_tree_free(new);
             goto parse_error;
         }
 
@@ -374,7 +420,7 @@ parse_error:
     return NULL;
 }
 
-static struct nbt_list* read_compound(const char** memory, size_t* length)
+static struct nbt_list* read_compound(const char** memory, size_t* length, struct parse_context* ctx)
 {
     struct nbt_list* ret = NULL;
 
@@ -397,16 +443,16 @@ static struct nbt_list* read_compound(const char** memory, size_t* length)
         if(name == NULL) goto parse_error;
 
         CHECKED_MALLOC(new_entry, sizeof *new_entry,
-            free(name);
+            nbt_mem1_tree_free(name);
             goto parse_error;
         );
 
-        new_entry->data = parse_unnamed_tag((nbt_type)type, name, memory, length);
+        new_entry->data = parse_unnamed_tag((nbt_type)type, name, memory, length, ctx);
 
         if(new_entry->data == NULL)
         {
-            free(new_entry);
-            free(name);
+            nbt_mem1_tree_free(new_entry);
+            nbt_mem1_tree_free(name);
             goto parse_error;
         }
 
@@ -426,21 +472,21 @@ parse_error:
 /*
  * Parses a tag, given a name (may be NULL) and a type. Fills in the payload.
  */
-static nbt_node* parse_unnamed_tag(nbt_type type, char* name, const char** memory, size_t* length)
+static nbt_node* parse_unnamed_tag(nbt_type type, char* name, const char** memory, size_t* length, struct parse_context* ctx)
 {
     const char* original_payload = *memory;
     bool nested = type == TAG_LIST || type == TAG_COMPOUND;
     bool entered_nested = false;
     nbt_node* node = NULL;
 
-    if(s_parse_nodes >= NBT_PARSE_MAX_NODES)
+    if(ctx->nodes >= NBT_PARSE_MAX_NODES)
         { errno = NBT_EREFUSED; goto parse_error; }
-    s_parse_nodes++;
+    ctx->nodes++;
     if(nested)
     {
-        if(s_parse_depth >= NBT_PARSE_MAX_DEPTH)
+        if(ctx->depth >= NBT_PARSE_MAX_DEPTH)
             { errno = NBT_EREFUSED; goto parse_error; }
-        s_parse_depth++;
+        ctx->depth++;
         entered_nested = true;
     }
 
@@ -485,10 +531,10 @@ static nbt_node* parse_unnamed_tag(nbt_type type, char* name, const char** memor
         node->payload.tag_string = read_string(memory, length);
         break;
     case TAG_LIST:
-        node->payload.tag_list = read_list(memory, length);
+        node->payload.tag_list = read_list(memory, length, ctx);
         break;
     case TAG_COMPOUND:
-        node->payload.tag_compound = read_compound(memory, length);
+        node->payload.tag_compound = read_compound(memory, length, ctx);
         break;
 
     default:
@@ -513,7 +559,7 @@ static nbt_node* parse_unnamed_tag(nbt_type type, char* name, const char** memor
         }
         if(item) {
             size_t bytes = (size_t)(*memory - original_payload);
-            nbt_node* raw = retain_raw(original_payload, bytes, TAG_BYTE_ARRAY);
+            nbt_node* raw = retain_raw(original_payload, bytes, TAG_BYTE_ARRAY, ctx, true);
             if(!raw) {
                 nbt_free_list(node->payload.tag_compound);
                 goto parse_error;
@@ -522,41 +568,55 @@ static nbt_node* parse_unnamed_tag(nbt_type type, char* name, const char** memor
         }
     }
 
-    if(entered_nested) s_parse_depth--;
+    if(entered_nested) ctx->depth--;
     return node;
 
 parse_error:
     if(errno == NBT_OK)
         errno = NBT_ERR;
 
-    if(entered_nested) s_parse_depth--;
-    free(node);
+    if(entered_nested) ctx->depth--;
+    nbt_mem1_tree_free(node);
     return NULL;
 }
 
-nbt_node* nbt_parse(const void* mem, size_t len)
+static nbt_node* parse_root(const void* mem, size_t len, bool retain_root, bool copy_root)
 {
     const void* original = mem;
     size_t original_length = len;
     errno = NBT_OK;
 
-    s_parse_depth = 0;
-    s_parse_nodes = 0;
-    s_parse_raw_bytes = 0;
+    struct parse_context context = {0};
+    struct parse_context* ctx = &context;
 
     const char** memory = (const char**)&mem;
     size_t* length = &len;
 
-    nbt_node* root = parse_named_tag(memory, length);
+    nbt_node* root = parse_named_tag(memory, length, ctx);
     /* Keep one full scope image for archive write preflight. Unlike item
      * snapshots (BYTE_ARRAY), RAW_COMPOUND sentinel metadata is never copied
      * into a replacement tree or emitted automatically. */
-    if(root && root->type == TAG_COMPOUND && !root->payload.tag_compound->data) {
-        nbt_node* raw = retain_raw(original, original_length, TAG_RAW_COMPOUND);
+    if(retain_root && root && root->type == TAG_COMPOUND && !root->payload.tag_compound->data) {
+        nbt_node* raw = retain_raw(original, original_length, TAG_RAW_COMPOUND, ctx, copy_root);
         if(!raw) { int status = errno; nbt_free(root); errno = status; return NULL; }
         root->payload.tag_compound->data = raw;
     }
     return root;
+}
+
+nbt_node* nbt_parse(const void* mem, size_t len)
+{
+    return parse_root(mem, len, false, false);
+}
+
+nbt_node* nbt_parse_retained(const void* mem, size_t len)
+{
+    return parse_root(mem, len, true, true);
+}
+
+nbt_node* nbt_parse_borrowed(const void* mem, size_t len)
+{
+    return parse_root(mem, len, true, false);
 }
 
 /* spaces, not tabs ;) */
@@ -813,9 +873,13 @@ static nbt_status dump_list_binary(const struct nbt_list* list, struct buffer* b
     if(len > 2147483647 /* INT_MAX */)
         return NBT_ERR;
 
-    assert(type != TAG_INVALID);
+    /* SAVE-C: an empty list read as TAG_End writes type 0 back (see read_list). */
+    bool end_typed = len == 0 && list->data != NULL
+        && list->data->type == TAG_INVALID;
 
-    if(type == TAG_INVALID)
+    assert(type != TAG_INVALID || end_typed);
+
+    if(type == TAG_INVALID && !end_typed)
         return NBT_ERR;
 
     {
@@ -970,6 +1034,17 @@ static struct buffer dump_binary_hint(const nbt_node* tree, size_t size_hint, bo
     errno = __dump_binary(tree, true, &ret, lossless);
     if(lossless && errno != NBT_OK) buffer_free(&ret);
 
+    return ret;
+}
+
+struct buffer nbt_dump_binary_pooled(const nbt_node* tree, size_t size_hint)
+{
+    errno = NBT_OK;
+    if(!tree) return BUFFER_INIT;
+    struct buffer ret = buffer_pool_acquire(size_hint);
+    if(!ret.data) return (errno = NBT_EMEM), BUFFER_INIT;
+    errno = __dump_binary(tree, true, &ret, false);
+    if(errno != NBT_OK) buffer_free(&ret);
     return ret;
 }
 

@@ -1,0 +1,571 @@
+{
+  "about": "Decoration layers for the in-game Beta 1.7.3 importer (SEASONAL-BETACOMPOSE). CC0-1.0, ours. The importer (source/platform/beta_import_season.c) combines them with the PLAYER'S OWN jar tiles on the player's card; the composites are player-derived and never shipped. No Mojang pixel is in this folder. Rules with no file (red/straw/chick tints) are computed from the player's tile at import.",
+  "rules": {
+    "RED": "chest tiles: every opaque pixel -> (200,45,40) x clamp(lum/median lum, 0.45, 1.25)",
+    "RED_CART": "items 151: brown pixels only ((max-min)/max > 0.3, lum > 60) -> same red rule",
+    "STRAW": "Easter chest tiles: (222,186,112) x clamp(lum/median, 0.45, 1.25) x weave (0.80 every 4th column shifted 2 px every 2 rows, else 1.06 even rows / 0.96 odd rows)",
+    "CHICK": "mob/chicken.png: white feathers (max-min < 40, lum > 110) and red wattle (r>120, g<80, b<80) -> (250,222,96) x clamp(lum/median, 0.45, 1.25)",
+    "MASK": "decorated sapling (terrain 63): layer pixel kept only where the jar's sapling pixel is solid (alpha > 128); every other pixel is the jar's",
+    "LIGHTS": "leaf light/blossom layers: layer pixel kept where the jar leaf pixel is solid (alpha > 128), else transparent; no jar colour is stored"
+  },
+  "also_used": [
+    {
+      "path": "../halloween/moon.png",
+      "maps_to": [
+        "seasonal/halloween/moon.png"
+      ],
+      "note": "part A's CC0 harvest moon (assets/earth-and-ash-manifest.json), copied byte for byte"
+    }
+  ],
+  "files": [
+    {
+      "path": "christmas/art_kz_santa_hats.png",
+      "size": [
+        256,
+        256
+      ],
+      "mode": "RGBA",
+      "sha256": "f44beeda0c3cf53eddceec08ff2b68129988cb3133cb7afea5cc3566a49cd88d",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/art/kz.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_63_sapling_star_baubles.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "4d9a1b41c7fa3df7940e5b1b757958dcc9b4d5085751c6245cecde8448f3c5a4",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/63.png"
+      ],
+      "raw_name": "christmas-sapling-layer.png"
+    },
+    {
+      "path": "christmas/items_151_minecart_present_ribbon.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "cf0f4955f2912038366ca2a4ffa75f366e7220bed72be0d16f40e5ca674ca543",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/items/151.png"
+      ]
+    },
+    {
+      "path": "christmas/items_41_gingerbread_FULL.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "7103278aefbec448cb1e93769d2d8fc03a6572b974464adf73081f5012b708a1",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. our own whole file; the importer copies it byte for byte (an explicit replacement, nothing from the jar)",
+      "maps_to": [
+        "seasonal/christmas/items/41.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_121_cake_holly.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "2918c9d4fdfc66d323eaff8cc12251353875fd01f3fb2fb889dd70e974bf52b0",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/121.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_132_leaf_lights.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "875fb5998d84bfea2d39c3cd72b5a0c2aa8d840fde610f92c79a5b35031f0e60",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain-lights/132.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_133_leaf_lights.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "875fb5998d84bfea2d39c3cd72b5a0c2aa8d840fde610f92c79a5b35031f0e60",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain-lights/133.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_25_chest_top_present_ribbon.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "1fcc8b74b70cf61dae87b989db7826d0464b1928be776fc521ed68cb256a9194",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/25.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_26_chest_side_present_ribbon.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "c76e4e92b46cd5b13e47733317969c3961c3e64646d9139e4496fc2d9ed5d2e1",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/26.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_27_chest_front_present_ribbon.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "44047f5aaeef62010e7a7b0ee0cc678c638d67ac25ca1bbe090089ecd57b8f1d",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/27.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_35_bookshelf_garland.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "091bf3281d4ff1b5be0162e8c6574405c355dd9b3a1e242bba2f4065692d15df",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/35.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_41_chest_double_front_left_present_ribbon.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "5d769ca0e73ccdb43f45a490752f84a4caaa247287704ce3bc9b58993395289a",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/41.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_42_chest_double_front_right_present_ribbon.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "4de97ce10dea2db5d345ef28a121e31086f81463107107d9757de9ad87748b72",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/42.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_49_glass_frost.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "6b7bcd8b2dc0b2a45cc5f720edf02d01c279f4de26c4996c85ba1fcc99e223b0",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/49.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_52_leaf_lights.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "43dbfbb42bad15a56da6a4f1d13dd6aec7cf1a399ff233bd6f1033f2a0d7e5ef",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain-lights/52.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_53_leaf_lights.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "43dbfbb42bad15a56da6a4f1d13dd6aec7cf1a399ff233bd6f1033f2a0d7e5ef",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain-lights/53.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_57_chest_double_back_left_present_ribbon.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "b337f97344e80da497ac4826aa87de56b238336e1d59613232e64ef4cb3aa919",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/57.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_58_chest_double_back_right_present_ribbon.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "b337f97344e80da497ac4826aa87de56b238336e1d59613232e64ef4cb3aa919",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/58.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_81_door_wreath.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "606f7d112372edc8fa61523916f3e9856ee98d545041c67935765e65f35cd4e6",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/81.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_82_iron_door_holly.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "dd01fd97f6c73e0949d49fa3e02376ddb68e6ab0a22ffc6bb74d48bb67377082",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/82.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_84_trapdoor_ribbon.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "240968bc9b9b13badeaaa6b439bdf346809b0ebac28400b1c500fe23e5c99025",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/84.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_8_tnt_side_ribbon.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "6c186716593809e3f4a9df007d55c91cad2103f5c97f4cb05219c300ae1a5160",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/8.png"
+      ]
+    },
+    {
+      "path": "christmas/terrain_9_tnt_top_ribbon.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "df366b577090f2b99d69065f74ca1e9e52238175dc33b93494e872221e01efc2",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_layers.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/christmas/terrain/9.png"
+      ]
+    },
+    {
+      "path": "easter/art_kz_bunny_and_tomb.png",
+      "size": [
+        256,
+        256
+      ],
+      "mode": "RGBA",
+      "sha256": "b74fac457539ca7292217db9e38302312181ba81d35b6325ee73e68eb808365f",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/easter/art/kz.png"
+      ]
+    },
+    {
+      "path": "easter/items_12_painted_egg_FULL.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "875804eb78068e7a196c34b10dcf9ce1bf4851c257f4839f22038167a6834717",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. our own whole file; the importer copies it byte for byte (an explicit replacement, nothing from the jar)",
+      "maps_to": [
+        "seasonal/easter/items/12.png"
+      ]
+    },
+    {
+      "path": "easter/items_41_hot_cross_bun_FULL.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "aee30d4ec6f7e20f3ab137e50cf70364b5518f4ac944b5ae520b54037aea4026",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. our own whole file; the importer copies it byte for byte (an explicit replacement, nothing from the jar)",
+      "maps_to": [
+        "seasonal/easter/items/41.png",
+        "seasonal/holyweek/items/41.png"
+      ]
+    },
+    {
+      "path": "easter/mob_sheep_fur_lamb_bow_bell.png",
+      "size": [
+        64,
+        32
+      ],
+      "mode": "RGBA",
+      "sha256": "a199a35f8b6228952507f3eff28e214fb05e15118539367d15b700a5738e93f8",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/easter/mob/sheep_fur.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_0_grass_flowers.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "86d7b9d2f026e5c2f990a95011d896977250935bc926d1bd739fb4e48a6dc2a6",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. our own whole file; the importer copies it byte for byte (an explicit replacement, nothing from the jar)",
+      "maps_to": [
+        "seasonal/easter/terrain-lights/0.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_12_easter_lily_FULL.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "2c1fd1e2e7af58cf9900635d7a040e38f17b7c34c8037c691ba9578177f2223d",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. our own whole file; the importer copies it byte for byte (an explicit replacement, nothing from the jar)",
+      "maps_to": [
+        "seasonal/easter/terrain/12.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_13_daffodil_FULL.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "5cceaf39302feed15ee54123976105406a4087b8f249a0e5c7a648b7fbbefd99",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. our own whole file; the importer copies it byte for byte (an explicit replacement, nothing from the jar)",
+      "maps_to": [
+        "seasonal/easter/terrain/13.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_25_chest_top_basket_eggs.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "4f6075b421b8fb069a54534d77cc547b57b565641f1fad7051194b9f080f0281",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/easter/terrain/25.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_27_chest_front_basket_bow.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "98d842e0b89f30513b75ea504ff30cd7a40fa0db3c5d4be4a064335567d2b3d5",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/easter/terrain/27.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_41_chest_double_front_left_basket_bow.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "4d214a4348db22a95c4cf1cfe9fd1f19b2c6a2421f7a9744b3f2f242a811a977",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/easter/terrain/41.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_42_chest_double_front_right_basket_bow.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "3d513931dddc22925844ab14bf14d3faaba45ddf5795d46e3d54649d28c8a8e8",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/easter/terrain/42.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_52_leaf_blossom.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "4497c61a1e5158a35b47e9a4b1817d7d9fc4a7d1ac1dbe645752d6530f33389f",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/easter/terrain-lights/52.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_53_leaf_blossom.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "0fe604ab3ae09955aa7e1385408dda7743e64b77e2a1fdae50bf946a05731c4b",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/easter/terrain-lights/53.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_80_torch_paschal_candle.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "e695ebc8556e707d24ed94eeb4b7140badf435bebd7c760de213f8a594b865e0",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/easter/terrain/80.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_81_door_palm_cross.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "1055cc7aa91c476941d903e07e919d0d08268db441fbf8cc722095085f418de5",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. decoration layer: transparent except our own decoration; the importer composites it over the player's own jar tile at import (integer source-over, 0/255 alpha)",
+      "maps_to": [
+        "seasonal/easter/terrain/81.png",
+        "seasonal/holyweek/terrain/81.png"
+      ]
+    },
+    {
+      "path": "easter/terrain_sun_sunrise_FULL.png",
+      "size": [
+        32,
+        32
+      ],
+      "mode": "RGBA",
+      "sha256": "d6555fddb16356735e79a7d66087a1f28ed5688673106eebfa384e964eed3046",
+      "license": "CC0-1.0",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT / SEASONAL-EASTER Beta layers, maintainer approval 2026-11-24): colours typed by hand in merge/seasonal-art/work/beta_easter.py; no jar or Mojang pixel was read into it. our own whole file; the importer copies it byte for byte (an explicit replacement, nothing from the jar)",
+      "maps_to": [
+        "seasonal/easter/sun.png"
+      ]
+    }
+  ]
+}

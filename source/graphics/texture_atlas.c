@@ -22,6 +22,7 @@
 #include <stdio.h>
 
 #include "../platform/texture.h"
+#include "../platform/texture_mip.h"
 #include "texture_atlas.h"
 
 static uint8_t global_block_atlas[TEXAT_MAX];
@@ -321,9 +322,256 @@ void tex_atlas_tables_export(uint8_t* block, uint8_t* particle) {
 	memcpy(particle, global_particle_atlas, sizeof(global_particle_atlas));
 }
 
+/* SEASONAL leaf lights (round 2): true only while the block atlas carries
+ * December leaf lights (tex_atlas_block). Read by the chunk mesher and the
+ * piston-moving renderer (block_leaves_lights_under). */
+static bool s_leaf_lights;
+/* SEASONAL-FANCY-OOM / SEASONAL-PERF-FIX (2026-11-26): the leaf lights are
+ * ONE quad per face now. The RAW oak cells carry the light texels themselves
+ * (opaque, the same colours as the baked cells), and this mask -- ONE BYTE
+ * per atlas pixel, 255 at every light texel of a RAW cell and its
+ * borders, 0 elsewhere -- tells the tinted draw which texels must NOT take the
+ * biome colour (gfx_tint_mask). Before, the RAW cells had cut-out holes there
+ * and the mesher drew a second, untinted quad under every raw oak face: half
+ * as many leaf quads again in display-list memory and fill, which exhausted
+ * the MEM2 carve in a December forest (real Wii, r5_ab_dec_fancy*). Built by
+ * leaf_lights_apply; handed to texture.c by tex_atlas_light_mask_take. */
+static uint8_t* s_light_mask;
+static size_t s_light_mask_w, s_light_mask_h;
+static bool s_grass_lights; /* EASTER-TEXTURES: grass-top flowers (layer 4) */
+static bool s_leaf_hold; /* an in-world pack reload: keep both flags */
+static struct tex_atlas_leaf_light* s_leaf_list[TEX_ATLAS_LEAF_LAYERS];
+static size_t s_leaf_count[TEX_ATLAS_LEAF_LAYERS];
+static size_t s_leaf_side;
+
+bool tex_atlas_leaf_lights(void) {
+	return s_leaf_lights;
+}
+
+bool tex_atlas_grass_lights(void) {
+	return s_grass_lights;
+}
+
+static tex_atlas_light_mask_sink_fn s_light_mask_sink;
+static size_t s_light_mask_limit; /* bytes; 0 = no limit */
+
+void tex_atlas_light_mask_limit(size_t bytes) {
+	s_light_mask_limit = bytes;
+}
+
+void tex_atlas_light_mask_sink(tex_atlas_light_mask_sink_fn fn) {
+	s_light_mask_sink = fn;
+}
+
+uint8_t* tex_atlas_light_mask_take(size_t* width, size_t* height) {
+	uint8_t* mask = s_light_mask;
+	if(width) *width = s_light_mask_w;
+	if(height) *height = s_light_mask_h;
+	s_light_mask = NULL;
+	return mask;
+}
+
+uint8_t tex_atlas_unholed(uint8_t cell) {
+	/* Off (both flags false, every load outside the seasons): identity. */
+	if(s_leaf_lights) {
+		if(cell == global_block_atlas[TEXAT_LEAVES_OAK_RAW])
+			return global_block_atlas[TEXAT_LEAVES_OAK];
+		if(cell == global_block_atlas[TEXAT_LEAVES_OAK_FAST_RAW])
+			return global_block_atlas[TEXAT_LEAVES_OAK_FAST];
+	}
+	if(s_grass_lights && cell == global_block_atlas[TEXAT_GRASS_TOP])
+		return global_block_atlas[TEXAT_GRASS_TOP_ITEM];
+	return cell;
+}
+
+void tex_atlas_leaf_lights_hold(bool on) {
+	s_leaf_hold = on;
+}
+
+void tex_atlas_leaf_layers_drop(void) {
+	for(size_t k = 0; k < TEX_ATLAS_LEAF_LAYERS; k++) {
+		free(s_leaf_list[k]);
+		s_leaf_list[k] = NULL;
+		s_leaf_count[k] = 0;
+	}
+	s_leaf_side = 0;
+}
+
+void tex_atlas_leaf_lights_give(unsigned layer, struct tex_atlas_leaf_light* lights,
+								size_t count, size_t tile_side) {
+	if(layer >= TEX_ATLAS_LEAF_LAYERS || (s_leaf_side && s_leaf_side != tile_side)
+	   || tile_side == 0 || tile_side > TEX_ATLAS_LEAF_MAX_SIDE) {
+		free(lights);
+		return;
+	}
+	free(s_leaf_list[layer]);
+	s_leaf_list[layer] = lights;
+	s_leaf_count[layer] = count;
+	s_leaf_side = tile_side;
+}
+
 void tex_atlas_tables_import(const uint8_t* block, const uint8_t* particle) {
 	memcpy(global_block_atlas, block, sizeof(global_block_atlas));
 	memcpy(global_particle_atlas, particle, sizeof(global_particle_atlas));
+	/* A restored (cached) atlas is never a seasonal one (seasonal loads are
+	 * never published), so it carries no lights -- unless an in-world reload
+	 * holds the meshes' state (then nothing restored has holes either: the
+	 * under-quads stay, harmless). */
+	if(!s_leaf_hold) {
+		s_leaf_lights = false;
+		s_grass_lights = false;
+	}
+}
+
+/* One leaf cell, content and borders (the borders are the clamped edge
+ * texels tex_atlas_compute wrote): every light becomes that light,
+ * untinted, opaque (`hole` false: the BAKED cells, drawn with no run-time
+ * tint; and, with `mask`, the RAW oak cells, drawn x biome colour EXCEPT at
+ * the texels the mask marks) or a cut-out hole (`hole` true: the RAW
+ * grass-top cell; the flower shows through from the baked quad the mesher
+ * puts under it). The mask and a hole are exact only under the NEAREST
+ * single-level sampler; under linear filtering a texel bleeds into its
+ * neighbours. So texture.c hands this module no lights when the atlas will
+ * be filtered (round 4: render.mipmaps -> normal leaves), and nothing here
+ * touches the mips. */
+static void leaf_lights_cell(uint8_t* out, size_t width,
+							 const struct tex_atlas_grid* g,
+							 enum tex_atlas_entry e,
+							 const struct tex_atlas_leaf_light* lights,
+							 size_t n, bool hole, uint8_t* mask) {
+	uint8_t cell = global_block_atlas[e];
+	int t = (int)g->content_pixels, b = (int)g->border_pixels;
+	size_t x0 = g->origin_x + g->border_pixels + TEXTURE_X(cell) * g->cell_pitch;
+	size_t y0 = g->origin_y + g->border_pixels + TEXTURE_Y(cell) * g->cell_pitch;
+	for(size_t i = 0; i < n; i++) {
+		const struct tex_atlas_leaf_light* l = &lights[i];
+		/* the texel and every border texel that clamps to it */
+		int xa = l->x == 0 ? -b : l->x, xb = l->x == t - 1 ? t - 1 + b : l->x;
+		int ya = l->y == 0 ? -b : l->y, yb = l->y == t - 1 ? t - 1 + b : l->y;
+		for(int y = ya; y <= yb; y++)
+			for(int x = xa; x <= xb; x++) {
+				uint8_t* o = out ? out + ((y0 + y) * width + (x0 + x)) * 4
+								 : NULL; /* NULL: the mask only */
+				if(!o) {
+				} else if(hole) {
+					o[3] = 0;
+				} else {
+					o[0] = l->r;
+					o[1] = l->g;
+					o[2] = l->b;
+					o[3] = 255;
+				}
+				if(mask)
+					mask[(y0 + y) * width + (x0 + x)] = 255;
+			}
+	}
+}
+
+/* lights per Beta tile 52, 53, 132, 133 (count 0 = none). A fast layer that
+ * is missing falls back to its fancy one, like the fast cell itself
+ * (opaque_from) when the pack has no fast tile. Returns whether the RAW
+ * oak cells got lights (then s_light_mask marks them for the tinted draw). */
+static bool leaf_lights_apply(uint8_t* out, size_t width, size_t height,
+							  bool* grass) {
+	*grass = false;
+	struct tex_atlas_grid g;
+	size_t side = s_leaf_side;
+	if(!out || !side || !tex_atlas_grid_init(&g, width, height)
+	   || g.content_pixels != side)
+		return false;
+	unsigned oak = 0, oak_fast = s_leaf_count[1] ? 1 : 0, spruce = 2,
+			 spruce_fast = s_leaf_count[3] ? 3 : 2;
+#define LIT(k) (s_leaf_count[k] > 0)
+#define CELL(e, k, hole) \
+	leaf_lights_cell(out, width, &g, e, s_leaf_list[k], s_leaf_count[k], hole, NULL)
+/* a RAW oak cell: the light texels (untinted through the mask), and its
+ * mask texels */
+#define CELL_RAW(e, k) \
+	leaf_lights_cell(out, width, &g, e, s_leaf_list[k], s_leaf_count[k], false, NULL)
+#define CELL_MASK(e, k) \
+	leaf_lights_cell(NULL, width, &g, e, s_leaf_list[k], s_leaf_count[k], false, mask)
+	/* The mask comes first, COMPLETE and (when texture.c registered a sink)
+	 * already uploaded, before any oak cell is touched: without a usable
+	 * mask a raw-oak light would take the biome colour. So a failed
+	 * allocation or a refused upload means NO oak lights at all (the baked
+	 * cells stay plain too: one look, never half of it) and an atlas that
+	 * needs no mask -- never a lit atlas without its mask, and never a
+	 * failed load because of a cosmetic texture. */
+	uint8_t* mask = NULL;
+	bool given = false;
+	/* The fit guard (maintainer 2026-11-26: the mask is approved "if it
+	 * fits"): a mask larger than the platform's known limit is not made at
+	 * all -- checked HERE, before any allocation, not found out by a failed
+	 * upload. The Wii's limit is the 256x256 atlas of a 16 px pack (65,536
+	 * bytes, measured headroom owed by the December Wii row); a bigger atlas
+	 * (a 64 px pack: 1 MiB plane in MEM1 + 1 MiB resident in MEM2) keeps
+	 * plain oak and birch leaves until a Wii row measures it. */
+	const bool over_limit = (LIT(oak) || LIT(oak_fast)) && s_light_mask_limit
+		&& width * height > s_light_mask_limit;
+	if(over_limit)
+		fprintf(stderr, "[seasonal] leaf light mask: %zu bytes is over this "
+				"platform's limit of %zu, oak leaves stay plain\n",
+				width * height, s_light_mask_limit);
+	if(!over_limit && (LIT(oak) || LIT(oak_fast))) {
+		mask = calloc(width * height, 1);
+		if(mask) {
+			if(LIT(oak))
+				CELL_MASK(TEXAT_LEAVES_OAK_RAW, oak);
+			if(LIT(oak_fast))
+				CELL_MASK(TEXAT_LEAVES_OAK_FAST_RAW, oak_fast);
+			if(s_light_mask_sink) {
+				/* the sink owns the plane from here, kept or not */
+				given = s_light_mask_sink(mask, width, height);
+				if(!given)
+					fprintf(stderr, "[seasonal] leaf light mask: upload "
+							"refused, oak leaves stay plain\n");
+				mask = NULL;
+			}
+		} else {
+			fprintf(stderr, "[seasonal] leaf light mask: out of memory, oak "
+					"leaves stay plain\n");
+		}
+	}
+	if((LIT(oak) || LIT(oak_fast)) && !mask && !given) {
+		s_leaf_count[oak] = 0;
+		s_leaf_count[1] = 0;
+		oak_fast = 0;
+	}
+	if(LIT(oak)) {
+		CELL(TEXAT_LEAVES_OAK, oak, false);
+		CELL(TEXAT_LEAVES_BIRCH, oak, false);
+		CELL_RAW(TEXAT_LEAVES_OAK_RAW, oak);
+	}
+	if(LIT(oak_fast)) {
+		CELL(TEXAT_LEAVES_OAK_FAST, oak_fast, false);
+		CELL(TEXAT_LEAVES_BIRCH_FAST, oak_fast, false);
+		CELL_RAW(TEXAT_LEAVES_OAK_FAST_RAW, oak_fast);
+	}
+	free(s_light_mask);
+	s_light_mask = (LIT(oak) || LIT(oak_fast)) ? mask : NULL;
+	if(!s_light_mask)
+		free(mask);
+	s_light_mask_w = width;
+	s_light_mask_h = height;
+	if(LIT(spruce))
+		CELL(TEXAT_LEAVES_SPRUCE, spruce, false);
+	if(LIT(spruce_fast))
+		CELL(TEXAT_LEAVES_SPRUCE_FAST, spruce_fast, false);
+	/* EASTER-TEXTURES: the grass-top flowers (Beta tile 0, layer
+	 * TEX_ATLAS_LIGHT_GRASS): untinted into the baked grass-top cell (the
+	 * item/icon cell, so an inventory or dropped grass block shows them too),
+	 * a hole in the raw grass-top cell drawn x biome colour; the mesher puts
+	 * the baked quad under every grass top while this is on. */
+	if(LIT(TEX_ATLAS_LIGHT_GRASS)) {
+		CELL(TEXAT_GRASS_TOP_ITEM, TEX_ATLAS_LIGHT_GRASS, false);
+		CELL(TEXAT_GRASS_TOP, TEX_ATLAS_LIGHT_GRASS, true);
+		*grass = true;
+	}
+#undef CELL
+#undef CELL_RAW
+#undef CELL_MASK
+	return LIT(oak) || LIT(oak_fast);
+#undef LIT
 }
 
 uint8_t tex_atlas_lookup(enum tex_atlas_entry name) {
@@ -580,11 +828,50 @@ void* tex_atlas_block(const char* filename, size_t* width, size_t* height) {
 
 	memset(global_block_atlas, 0, sizeof(global_block_atlas));
 
+	tex_atlas_leaf_layers_drop(); /* only layers from THIS read count */
 	uint8_t* image = tex_read_atlas(filename, width, height);
 	void* output = tex_atlas_compute(atlas, global_block_atlas, image,
 									 *width, *height);
 	dict_atlas_src_clear(atlas);
 	free(image);
+
+	/* SEASONAL leaf lights (round 2; docs "Seasonal looks"): only when the
+	 * December read of terrain.png loaded light layers -- otherwise nothing
+	 * here touches the atlas and the flag stays false, so the atlas and
+	 * every mesh are the parent's byte for byte. */
+	/* SEASONAL-PERF-FIX note: the leaf lights no longer depend on the meshes
+	 * (one quad per face in every season), but the B1 policy below is kept
+	 * as it was for them: an in-world reload that began without leaf lights
+	 * gets none until the next pack load outside a world. The grass flowers
+	 * (Easter) still need it for the reason given. */
+	/* Round 3 (B1): an in-game pack Apply (tex_atlas_leaf_lights_hold, set
+	 * by screen_texturepacks around the reload) never changes what the
+	 * loaded chunk meshes were built for. Meshes WITHOUT under-quads (flag
+	 * false): no holes and no lights in this atlas -- the lights wait for
+	 * the next pack load outside a world. Meshes WITH under-quads (flag
+	 * true): the flag stays true; holes only where this pack has lights,
+	 * otherwise the under-quads are hidden by the plain raw face. */
+	/* EASTER-TEXTURES: the same rule per kind (leaves, grass top): under a
+	 * hold, a kind whose meshes have no under-quads gets no holes. */
+	bool was = s_leaf_lights, was_grass = s_grass_lights;
+	bool lit = false, grass = false;
+	if(s_leaf_hold) {
+		if(!was)
+			for(size_t k = 0; k < TEX_ATLAS_LIGHT_GRASS; k++)
+				s_leaf_count[k] = 0;
+		if(!was_grass)
+			s_leaf_count[TEX_ATLAS_LIGHT_GRASS] = 0;
+		if(s_leaf_side && !was && !was_grass)
+			fprintf(stderr, "[seasonal] leaf lights wait for the next pack load "
+					"outside a world (in-world reload, meshes have none)\n");
+	}
+	free(s_light_mask); /* a mask nobody took belongs to the previous cut */
+	s_light_mask = NULL;
+	if(output)
+		lit = leaf_lights_apply(output, *width, *height, &grass);
+	s_leaf_lights = s_leaf_hold ? was : lit;
+	s_grass_lights = s_leaf_hold ? was_grass : grass;
+	tex_atlas_leaf_layers_drop();
 
 	return output;
 }

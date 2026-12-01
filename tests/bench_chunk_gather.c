@@ -340,12 +340,12 @@ static void preservation_ceiling(struct server_chunk* sc) {
 		}
 		column_view_set(target, i, b, false);
 	}
-	struct column_view* fillers[16];
+	struct column_view* fillers[(COLUMN_VIEW_POOL_PAGES + 511) / 512];
 	unsigned filled = 0;
 	while(true) {
 		struct column_view_stats st; column_view_get_stats(&st);
 		if(st.pages == COLUMN_VIEW_POOL_PAGES) break;
-		CHECK(filled < 16);
+		CHECK(filled < sizeof fillers / sizeof *fillers);
 		unsigned pages = COLUMN_VIEW_POOL_PAGES - st.pages;
 		if(pages > 512) pages = 512;
 		memcpy(exported, sc->ids, 32768); memcpy(exported+32768, sc->metadata, 16384);

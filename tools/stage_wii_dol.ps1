@@ -2,12 +2,23 @@ param(
     [Parameter(Mandatory=$true)]
     [string]$WiiHost,
     [string]$DolPath = "",
-    [string]$TargetPath = "sd:/apps/CavEX/boot.dol",
+    [string]$TargetPath = "sd:/apps/cavex-recrafted/boot.dol",
+    [ValidateSet("", "sd", "usb")]
+    [string]$TargetDevice = "",
+    # Stage-only launch metadata. Omitted: preserve the existing args bytes.
+    [ValidateScript({ $_ -cmatch '\A(boot\.dol|(sd|usb):/apps/(cavex-recrafted|CavEX)/boot\.dol)\z' })]
+    [string]$Argv0 = "",
+    # Request-local fresh IOS58 reload; no IOS RAM patch/AHB preservation.
+    [switch]$HbcParity,
     [int]$Port = 39019,
     [int]$TelemetryPort = 39017,
-    [ValidateSet("none","heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m")]
+    [ValidateSet("none","heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m")]
     [string]$Profile = "heartbeat_selftest",
     [switch]$ServiceDiagnostic,
+    [ValidateRange(0,180)]
+    [int]$SoakMinutes = 0,
+    # Local planned prefix; .p0.route and split-dimensions .p1.route are staged.
+    [string]$SoakRoutePrefix = "",
     [Alias("cw-vehicle-kind")]
     [ValidateSet("", "boat", "pig", "cart")]
     [string]$VehicleKind = "",
@@ -15,7 +26,7 @@ param(
     [ValidateRange(8,32)]
     [int]$SaveMigrateRegions = 8,
     # world_copy_convert (ui-build-1026/T16a): --cw-wcc-variant and the
-    # per-run worlds root id --cw-wcc-root (sd:/apps/CavEX/wcc_runs/<id>,
+    # per-run worlds root id --cw-wcc-root (sd:/apps/cavex-recrafted/wcc_runs/<id>,
     # where the fixture is staged; recover reuses the interrupt run's id).
     [ValidateSet("", "ok", "low_space", "write_error", "interrupt", "recover")]
     [string]$WccVariant = "",
@@ -172,10 +183,58 @@ param(
     # --cw-set branch), same as every other value validated game-side rather
     # than here (FarStorage's pattern). Empty array (default): byte-identical
     # to before this param existed.
-    [string[]]$Set = @()
+    [string[]]$Set = @(),
+    # --cw-npj key=value options, ephemeral and specific to the journey profile.
+    [string[]]$Journey = @()
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'soak_options.ps1')
+Assert-SoakOptions -Profile $Profile -Minutes $SoakMinutes -ServiceDiagnostic:$ServiceDiagnostic
+$soakRouteOptions = Get-SoakRouteOptions -Profile $Profile -Minutes $SoakMinutes -Prefix $SoakRoutePrefix -Seed $Seed -Overrides $Set
+if($soakRouteOptions.Enabled) {
+    if($NoRunArgs -or $BuildStageServerOnly) { throw 'Walking soak routes require normal DOL staging with run arguments' }
+    $Seed = $soakRouteOptions.Seed
+}
+# The rig's USB alias is backed by SD; argv0 remains USB for boot-path coverage.
+$pretendUsb = @((($Set -join ',').Split(',')) | Where-Object { $_.Trim() -cmatch '^rig\.pretend_usb=\+?0*1$' }).Count -gt 0
+# Keep DOL, run arguments and saves on the physical storage device.
+$selectedDevice = $TargetDevice
+$pathDevice = ''
+if($PSBoundParameters.ContainsKey('TargetPath')) {
+    if($TargetPath -cnotmatch '^(sd|usb):/') { throw '-TargetPath must start with sd:/ or usb:/' }
+    $pathDevice = $Matches[1]
+}
+$argvDevice = ''
+if($Argv0 -cmatch '^(sd|usb):/') { $argvDevice = $Matches[1] }
+if($pretendUsb) {
+    $argvDevice = 'sd'
+    if(($selectedDevice -and $selectedDevice -ne 'sd') -or ($pathDevice -and $pathDevice -ne 'sd')) {
+        throw 'pretend_usb requires SD TargetDevice and TargetPath'
+    }
+}
+foreach($deviceHint in @($pathDevice, $argvDevice)) {
+    if($deviceHint) {
+        if($selectedDevice -and $selectedDevice -ne $deviceHint) { throw 'Conflicting TargetDevice, TargetPath or Argv0 devices' }
+        $selectedDevice = $deviceHint
+    }
+}
+if(-not $selectedDevice) { $selectedDevice = 'sd' }
+$TargetDevice = $selectedDevice.ToLowerInvariant()
+if(-not $PSBoundParameters.ContainsKey('TargetPath')) { $TargetPath = "${TargetDevice}:/apps/cavex-recrafted/boot.dol" }
+$RunArgsPath = "${TargetDevice}:/apps/cavex-recrafted/cw_run_args.txt"
+if($TargetDevice -eq 'usb' -and (-not $Argv0 -or $Argv0 -eq 'boot.dol') -and -not $NoRunArgs) { $Argv0 = $TargetPath }
+
+if($Profile -eq 'new_player_journey' -or $Journey.Count -gt 0) {
+    . (Join-Path $PSScriptRoot 'new_player_card_step.ps1')
+    Assert-NpjJourneyOptions -Profile $Profile -Journey $Journey
+}
+if($Argv0 -and $NoRunArgs) {
+    throw "-Argv0 requires run args."
+}
+if($HbcParity -and $NoRunArgs) {
+    throw "HbcParity requires run preparation; omit -NoRunArgs."
+}
 if($ServiceDiagnostic -and ($Profile -ne "perf_stress_5m" -or $NoRunArgs)) {
     throw "-ServiceDiagnostic requires perf_stress_5m with run args."
 }
@@ -215,6 +274,8 @@ $ServerDol = Join-Path $ServerRoot "wii_stage_server.dol"
 if($TargetPath -match '[\s"]' -or $TargetPath -match '[^\x20-\x7e]') {
     throw "refusing -TargetPath '$TargetPath': a .dol target must be printable ASCII without spaces or quotes (use tools/put_wii_stage_file.ps1 for spaced paths)"
 }
+$soakRemotePrefix = $TargetPath.Substring(0, $TargetPath.LastIndexOf('/') + 1) + 'cw_soak_route'
+$soakRoutePlan = Get-SoakRoutePlan -Profile $Profile -Minutes $SoakMinutes -Prefix $SoakRoutePrefix -Seed $Seed -DolPath $DolPath -RemotePrefix $soakRemotePrefix -Overrides $Set -AutoloadName $AutoloadName
 
 function Convert-PrefixToNetmask {
     param([int]$PrefixLength)
@@ -312,7 +373,7 @@ function Connect-TcpWithTimeout {
 #      file's own CWFETCH1-sibling tooling doesn't hit that today (nothing
 #      here reads a binary reply body after using $reader), but an ad hoc
 #      script built by copying this exact Send-StageFile/Drain-StageLines
-#      pattern (scratchpad put_kz.ps1, staging sd:/apps/CavEX/assets/
+#      pattern (scratchpad put_kz.ps1, staging sd:/apps/cavex-recrafted/assets/
 #      art/kz.png) reproduced real byte-for-byte corruption on real Wii
 #      hardware: the SD-side file passed this server's own 3-way tmp/
 #      rename/expected sha256 verification, but a subsequent CWFETCH1 GET
@@ -422,7 +483,7 @@ function Invoke-StageAuth {
         throw "stage server returned invalid CWAUTH1 JSON: $reply"
     }
     if($json.status -ne "PASS") {
-        throw "stage auth failed: $reply (does -StageToken / `$env:CW_STAGE_TOKEN / tools\.stage_token match sd:/apps/CavEX/stage_token.txt on the card?)"
+        throw "stage auth failed: $reply (does -StageToken / `$env:CW_STAGE_TOKEN / tools\.stage_token match sd:/apps/cavex-recrafted/stage_token.txt on the card?)"
     }
     if($json.reason -eq "no_token_provisioned") {
         Write-Host "[stage-auth] server has no token provisioned (soft-launch) -- run:"
@@ -477,6 +538,9 @@ function Assert-RunPrepPass {
     }
     if($reply.status -ne "PASS" -or $reply.reason -ne $ExpectedReason) {
         throw "runprep failed: $Line"
+    }
+    if($HbcParity -and ($reply.ios_reload -ne 58 -or $reply.ahb_access -ne 'not-preserved')) {
+        throw "stage server did not acknowledge HbcParity IOS58 reload without AHB preservation; rebuild/relaunch it: $Line"
     }
     foreach($name in @(
         "dol_bytes","dol_sha256","args_bytes","args_sha256",
@@ -681,14 +745,25 @@ if([string]::IsNullOrWhiteSpace($Netmask)) {
     }
 }
 
-$bytes = [System.IO.File]::ReadAllBytes($DolPath)
+if($soakRoutePlan) {
+    $bytes = $soakRoutePlan.DolBytes
+} else {
+    $bytes = [System.IO.File]::ReadAllBytes($DolPath)
+}
 if($VehicleKind) {
     $vehiclePacket = Get-Content -Raw -LiteralPath $VehicleManifest | ConvertFrom-Json
-    if($vehiclePacket.contract -notin @("CONTRACT-v1.2", "CONTRACT-v1.3") -or
+    if($vehiclePacket.contract -ne "CONTRACT-v1.3" -or
        $vehiclePacket.release_sha256 -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $DolPath).Hash.ToLowerInvariant() -or
        $vehiclePacket.collector_sha256 -ne (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $RepoRoot "tools/wii_telemetry_server.py")).Hash.ToLowerInvariant()) {
         throw "vehicle frozen manifest/release/collector mismatch before staging."
     }
+    # Same checker as collection/packet validation; capture does not need
+    # calibration or ACK reports, but all source/config/fixture bindings apply.
+    $vehiclePython = (Get-Command python -ErrorAction Stop).Source
+    & $vehiclePython (Join-Path $RepoRoot "tools/wii_telemetry_server.py") `
+        --vehicle-check-manifest --vehicle-manifest $VehicleManifest --vehicle-dol $DolPath `
+        --cw-vehicle-kind $VehicleKind --expected-build $vehiclePacket.build_id
+    if($LASTEXITCODE -ne 0) { throw "vehicle frozen manifest checker refused staging." }
     if(-not [Text.Encoding]::ASCII.GetString($bytes).Contains("CaveWii (impl. B1.7.3) $($vehiclePacket.build_id)")) {
         throw "vehicle frozen manifest build stamp absent from staged DOL."
     }
@@ -805,14 +880,31 @@ if(-not $NoRunArgs) {
         # colcap-1006 R5 item 2: the self-test owns completion (170 s cap).
         "pool_selftest_3m" { 180 }
         # SPEC R12: the save/reload driver owns completion (170 s cap).
+        "new_player_journey" { 1800 }
         "save_reload_3m" { 180 }
+        # SPLITMENU-PERF: the measurement robot owns completion (290 s cap).
+        "split_menus_perf_5m" { 300 }
+        # GUEST-RESPAWN-PROFILE: the guest death driver owns completion (170 s cap).
+        "split_guest_respawn_3m" { 180 }
+        # PICKUP-WII-ROW: the profile's run length lives HERE only (hw_run.c
+        # gives it no code of its own). Cut leg (fresh world) 360 s cap, the
+        # collector cuts the mains before it; reload leg (-AutoloadName) 90 s.
+        "pickup_reload_3m" { if($AutoloadName) { 90 } else { 360 } }
         # colcap-1006 R5 item 3: six measured minutes on the readiness clock, like split_anchor_6m.
         "split_regrow_8m" { 360 }
         "keepup_walk_6m" { 360 }
         default { 60 }
     }
+    $duration = Get-SoakDuration -Minutes $SoakMinutes -DefaultSeconds $duration
     if($ServiceDiagnostic) { $duration = 600 }
-    $argText = "--cw-run-id $RunId --cw-tel-host pull --cw-tel-port $TelemetryPort --cw-tel-mode pull --cw-profile $Profile --cw-duration $duration"
+    # hw_run_parse_args sets telemetry_host=pull from --cw-tel-mode pull.
+    # Its initialized port is 39017 and anchor_sep is zero. Do not spend six
+    # loader tokens restating those defaults: B4's four settings + routes
+    # otherwise exceed the shared 32-argv limit (including argv[0]).
+    $argText = "--cw-run-id $RunId --cw-tel-mode pull --cw-profile $Profile --cw-duration $duration"
+    if($TelemetryPort -ne 39017) { $argText += " --cw-tel-port $TelemetryPort" }
+    if($SoakMinutes) { $argText += " --cw-soak-minutes $SoakMinutes" }
+    if($soakRoutePlan) { $argText += " --cw-soak-route $($soakRoutePlan.RemotePrefix)" }
     if($VehicleKind) {
         $argText += " --cw-vehicle-kind $VehicleKind --cw-vehicle-transfer $($vehicleConfig.transfer_mode)"
     }
@@ -869,7 +961,7 @@ if(-not $NoRunArgs) {
     if(-not [string]::IsNullOrWhiteSpace($MpUsername)) {
         $argText += " --cw-mp-username $MpUsername"
     }
-    $argText += " --cw-anchor-sep $AnchorSep"
+    if($AnchorSep -ne 0) { $argText += " --cw-anchor-sep $AnchorSep" }
     if(($Profile -eq "pool_selftest_3m") -ne (-not [string]::IsNullOrWhiteSpace($PoolPlacement))) {
         throw "-PoolPlacement rotating|lowest is required for (and only for) pool_selftest_3m."
     }
@@ -889,6 +981,13 @@ if(-not $NoRunArgs) {
     # joined token is the forwarding-safe shape. Splitting here handles both
     # calling styles identically; a lone element with no comma is a no-op.
     $setCount = 0
+    foreach($option in ($Journey -join ",").Split(",")) {
+        if(-not $option) { continue }
+        # Assert-NpjJourneyOptions already validates the complete option set,
+        # including world=open:<slot>. The file tokenizer has no quoting.
+        if($option -match '\s') { throw "Staged -Journey option cannot contain whitespace: $option" }
+        $argText += " --cw-npj $option"
+    }
     foreach($kv in $Set) {
         foreach($part in ($kv -split ',')) {
             if(-not [string]::IsNullOrWhiteSpace($part)) {
@@ -904,6 +1003,15 @@ if(-not $NoRunArgs) {
         }
     }
     $argText += "`n"
+    }
+    if($Argv0) {
+        # Keep the game tokens for checking that the remote loader consumed
+        # the metadata; an older stage server would pass it as argv[1].
+        $gameTokens = @([regex]::Matches($argText, '\S+') | ForEach-Object { $_.Value })
+        $expectedArgc = 1 + $gameTokens.Count
+        $expectedCommandBytes = $Argv0.Length + 2
+        foreach($token in $gameTokens) { $expectedCommandBytes += $token.Length + 1 }
+        $argText = "argv0=$Argv0`n$argText"
     }
     $argBytes = [System.Text.Encoding]::ASCII.GetBytes($argText)
     if([regex]::Matches($argText, '(?<!\S)--cw-set(?=\s|$)').Count -gt 6) {
@@ -1126,11 +1234,21 @@ try {
     $null = Assert-StagePass -Line $stageResult.Line -RemotePath $stageResult.RemotePath -ExpectedBytes $stageResult.Bytes -ExpectedSha256 $stageResult.Sha256
 
     if(-not $NoRunArgs) {
-        $argsResult = Send-StageFile -Stream $stream -Bytes $argBytes -RemotePath "sd:/apps/CavEX/cw_run_args.txt"
+        # Publish and verify the exact preflighted route bytes before arming.
+        if($soakRoutePlan) {
+            foreach($routeFile in $soakRoutePlan.Files) {
+                $routeResult = Send-StageFile -Stream $stream -Bytes $routeFile.Bytes -RemotePath $routeFile.RemotePath -ReplaceBeforeWrite
+                Write-Host "[soak-route-result] $($routeResult.Line)"
+                $null = Assert-StagePass -Line $routeResult.Line -RemotePath $routeResult.RemotePath -ExpectedBytes $routeResult.Bytes -ExpectedSha256 $routeResult.Sha256
+            }
+        }
+        $argsResult = Send-StageFile -Stream $stream -Bytes $argBytes -RemotePath $RunArgsPath
         Write-Host "[args-result] $($argsResult.Line)"
         $null = Assert-StagePass -Line $argsResult.Line -RemotePath $argsResult.RemotePath -ExpectedBytes $argsResult.Bytes -ExpectedSha256 $argsResult.Sha256
 
-        $runPrepHeader = "CWRUNPREP1 $TargetPath sd:/apps/CavEX/cw_run_args.txt`n"
+        $runMode = if($HbcParity) { 'ios_reload=58 ' } else { '' }
+        if($HbcParity) { Write-Warning 'HbcParity: fresh IOS58 reload; AHB access is NOT preserved (no IOS RAM patch).' }
+        $runPrepHeader = "CWRUNPREP1 $runMode$TargetPath $RunArgsPath`n"
         $runPrepBytes = [System.Text.Encoding]::ASCII.GetBytes($runPrepHeader)
         $stream.Write($runPrepBytes, 0, $runPrepBytes.Length)
         $stream.Flush()
@@ -1140,9 +1258,13 @@ try {
         }
         Write-Host "[runprep-result] $runPrepLine"
         $runPrep = Assert-RunPrepPass -Line $runPrepLine -ExpectedDolBytes $stageResult.Bytes -ExpectedDolSha256 $stageResult.Sha256 -ExpectedArgsBytes $argsResult.Bytes -ExpectedArgsSha256 $argsResult.Sha256
+        if($Argv0 -and ([int64]$runPrep.argv_count -ne $expectedArgc -or
+                       [int64]$runPrep.command_line_bytes -ne $expectedCommandBytes)) {
+            throw "stage server did not consume argv0 metadata; rebuild/relaunch the stage server."
+        }
         Write-Host "[RUNPREP] entry=$($runPrep.entry_point) mem=$($runPrep.min_address)..$($runPrep.max_address) argv=$($runPrep.argv_count) argv_struct=$($runPrep.argv_struct_address) cmd=$($runPrep.command_line_address):$($runPrep.command_line_bytes)"
         if($LaunchAfterStage) {
-            $runHeader = "CWRUN1 $TargetPath sd:/apps/CavEX/cw_run_args.txt`n"
+            $runHeader = "CWRUN1 $runMode$TargetPath $RunArgsPath`n"
             $runBytes = [System.Text.Encoding]::ASCII.GetBytes($runHeader)
             $stream.Write($runBytes, 0, $runBytes.Length)
             $stream.Flush()

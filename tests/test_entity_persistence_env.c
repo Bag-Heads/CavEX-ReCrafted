@@ -33,7 +33,6 @@
 #include "network/server_local_state.h" // full server state (split from server_local.h)
 #include "network/server_world.h"
 #include "platform/thread.h"
-#include "support/clin_drain.h"
 #include "support/drain_quiesce.h" /* quiesce-0926 */
 
 static char s_fixture_TMP_WORLD[128]; /* was #define TMP_WORLD='test_entity_persistence_tmp' (a literal) */
@@ -65,8 +64,10 @@ static void* drain_entry(void* arg) {
  * replaced a 500 x 2 ms retry whose success depended on host scheduling. */
 static bool save_and_retire_chunk(w_coord_t x, w_coord_t z) {
 	server_world_light_drain(&s.worlds[0]); /* G9: unload waits for the drain */
+	/* The background drain is the only inbox consumer; main only flushes. */
+	while(!clin_rpc_flush_pending())
+		test_drain_quiesce();
 	test_drain_quiesce();
-	test_clin_drain();
 	return server_world_save_chunk(&s.worlds[0], true, x, z);
 }
 
@@ -812,7 +813,9 @@ int main(void) {
 	free(off_resident_item);
 	dict_entity_erase(s.entities, 9005);
 	struct entity* invalid_tnt = add_primed_tnt(
-		9006, (vec3) {10.5f, 70.0f, 10.5f}, TNT_FUSE_DEFAULT + 1);
+		/* C35 r2: Beta stores the fuse as a byte (EntityTNTPrimed.java:
+		 * 89-92), so 81..127 now archive; 128 is still outside it. */
+		9006, (vec3) {10.5f, 70.0f, 10.5f}, INT8_MAX + 1);
 	assert(!server_local_test_checkpoint_entity_owners(&s, "invalid_tnt"));
 	free(invalid_tnt);
 	dict_entity_erase(s.entities, 9006);

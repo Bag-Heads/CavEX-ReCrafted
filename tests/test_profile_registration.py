@@ -22,6 +22,8 @@ not profiles and are ignored in both directions.
 import importlib.util
 import io
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -91,6 +93,35 @@ def tool_profiles(path):
 
 
 class ProfileRegistrationTest(unittest.TestCase):
+    def test_portal_quit_launch_default_and_explicit_legs(self):
+        """Bind only the real parameter declaration; never execute rig code."""
+        shell = shutil.which('pwsh') or shutil.which('powershell')
+        if not shell:
+            self.skipTest('PowerShell is required for parameter binding')
+        for name in ('run_wii_hardware', 'run_staged_wii_hardware',
+                     'stage_wii_dol', 'run_wii_profile_matrix'):
+            with self.subTest(tool=name):
+                path = str(ROOT / 'tools' / (name + '.ps1')).replace("'", "''")
+                script = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    '__PATH__', [ref]$tokens, [ref]$errors)
+if($errors.Count) { throw $errors[0] }
+$param = $ast.ParamBlock.Parameters | Where-Object {
+    $_.Name.VariablePath.UserPath -eq 'PortalRemainingTicks'
+}
+if(-not $param) { throw 'missing PortalRemainingTicks parameter' }
+$bind = [scriptblock]::Create('param(' + $param.Extent.Text + ') $PortalRemainingTicks')
+& $bind
+foreach($n in @(0,1,2,3,5)) { & $bind -PortalRemainingTicks $n }
+""".replace('__PATH__', path)
+                result = subprocess.run(
+                    [shell, '-NoProfile', '-NonInteractive', '-Command', script],
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.split(), ['2', '0', '1', '2', '3', '5'])
+
     def test_every_profile_is_registered_everywhere(self):
         profiles = hw_run_profiles()
         self.assertEqual(len(profiles), len(set(profiles)),

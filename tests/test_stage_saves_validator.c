@@ -1,4 +1,4 @@
-/* Stage-server saves LIST / HASH / MOVE verbs (push-0921/C8, design
+/* Stage-server recrafted LIST / HASH / MOVE verbs (push-0921/C8, design
  * tmp/jobs/push-0921/design-saves-archive.md v2 + astra-ruling-4).
  *
  * The stage server itself is Wii-only (gccore/wiiuse/network headers) and is
@@ -143,7 +143,7 @@ static void fake_add_named(struct fake_fs* fs, const char* parent,
 }
 
 /* FAT is case-INSENSITIVE, so the fake card must be too. With a
- * case-SENSITIVE (POSIX) lookup, "sd:/saves/World" and "sd:/saves/WORLD"
+ * case-SENSITIVE (POSIX) lookup, "sd:/apps/cavex-recrafted/saves/World" and "sd:/apps/cavex-recrafted/saves/WORLD"
  * are two nodes and the server's PRIMARY dest-exists guard -- the plain
  * stat(dst) -- can never fire on a case-differing collision, leaving only
  * the belt-and-braces CI scan under test. */
@@ -575,7 +575,7 @@ static void test_name_validator(void) {
 		{ "mixed separators", LIT("a/..\\b"), CW_SAVES_NAME_SEPARATOR },
 		{ "leading slash (absolute)", LIT("/saves"),
 		  CW_SAVES_NAME_SEPARATOR },
-		{ "device-absolute sd path", LIT("sd:/saves/x"),
+		{ "device-absolute sd path", LIT("sd:/apps/cavex-recrafted/saves/x"),
 		  CW_SAVES_NAME_SEPARATOR },
 		{ "drive-absolute windows path", LIT("C:\\saves"),
 		  CW_SAVES_NAME_SEPARATOR },
@@ -696,6 +696,12 @@ static void test_root_enum(void) {
 	assert(r.kind == CW_SAVES_ROOT_SAVES_APP);
 	assert(strcmp(r.abs, "sd:/apps/CavEX/saves") == 0);
 
+    assert(cw_saves_root_parse("saves", &r)); assert(!cw_saves_root_is_world(&r));
+    assert(cw_saves_root_parse("saves_app", &r)); assert(!cw_saves_root_is_world(&r));
+    assert(cw_saves_root_parse("recrafted", &r));
+    assert(r.kind == CW_SAVES_ROOT_RECRAFTED);
+    assert(!strcmp(r.abs, "sd:/apps/cavex-recrafted/saves"));
+    assert(cw_saves_root_is_world(&r));
 	assert(cw_saves_root_parse("archive", &r));
 	assert(r.kind == CW_SAVES_ROOT_ARCHIVE);
 	assert(strcmp(r.abs, "sd:/cw_saves_archive") == 0);
@@ -821,17 +827,17 @@ static void test_header_parse(void) {
 	struct cw_saves_move_req mq;
 	const char* reason = NULL;
 
-	assert(cw_saves_parse_list_header("CWSAVES1 saves 0 128", &lq, &reason));
-	assert(lq.root.kind == CW_SAVES_ROOT_SAVES);
+	assert(cw_saves_parse_list_header("CWSAVES1 recrafted 0 128", &lq, &reason));
+	assert(lq.root.kind == CW_SAVES_ROOT_RECRAFTED);
 	assert(lq.offset == 0 && lq.limit == 128);
 	assert(lq.mode == CW_SAVES_LIST_PLAIN);
 
-	assert(cw_saves_parse_list_header("CWSAVES1 saves 256 32 summary", &lq,
+	assert(cw_saves_parse_list_header("CWSAVES1 recrafted 256 32 summary", &lq,
 									  &reason));
 	assert(lq.mode == CW_SAVES_LIST_SUMMARY && lq.offset == 256);
 
 	assert(cw_saves_parse_list_header(
-		"CWSAVES1 saves 0 1 hash 4e657720576f726c64203135", &lq, &reason));
+		"CWSAVES1 recrafted 0 1 hash 4e657720576f726c64203135", &lq, &reason));
 	assert(lq.mode == CW_SAVES_LIST_HASH);
 	assert(lq.name_len == 12 && memcmp(lq.name, "New World 15", 12) == 0);
 
@@ -840,45 +846,45 @@ static void test_header_parse(void) {
 	assert(strcmp(reason, "bad_header") == 0);
 	assert(!cw_saves_parse_list_header("CWSAVES1 bogus 0 8", &lq, &reason));
 	assert(strcmp(reason, "bad_root") == 0);
-	assert(!cw_saves_parse_list_header("CWSAVES1 saves -1 8", &lq, &reason));
+	assert(!cw_saves_parse_list_header("CWSAVES1 recrafted -1 8", &lq, &reason));
 	assert(strcmp(reason, "bad_range") == 0);
-	assert(!cw_saves_parse_list_header("CWSAVES1 saves 0 0", &lq, &reason));
+	assert(!cw_saves_parse_list_header("CWSAVES1 recrafted 0 0", &lq, &reason));
 	assert(strcmp(reason, "bad_range") == 0);
-	assert(!cw_saves_parse_list_header("CWSAVES1 saves 0 257", &lq, &reason));
+	assert(!cw_saves_parse_list_header("CWSAVES1 recrafted 0 257", &lq, &reason));
 	assert(strcmp(reason, "bad_range") == 0);
-	assert(!cw_saves_parse_list_header("CWSAVES1 saves 0 33 summary", &lq,
+	assert(!cw_saves_parse_list_header("CWSAVES1 recrafted 0 33 summary", &lq,
 									   &reason));
 	assert(strcmp(reason, "bad_range") == 0); /* summary caps at 32 */
-	assert(!cw_saves_parse_list_header("CWSAVES1 saves x 8", &lq, &reason));
+	assert(!cw_saves_parse_list_header("CWSAVES1 recrafted x 8", &lq, &reason));
 	assert(strcmp(reason, "bad_range") == 0);
-	assert(!cw_saves_parse_list_header("CWSAVES1 saves 0 8 bogus", &lq,
+	assert(!cw_saves_parse_list_header("CWSAVES1 recrafted 0 8 bogus", &lq,
 									   &reason));
 	assert(strcmp(reason, "bad_mode") == 0);
-	assert(!cw_saves_parse_list_header("CWSAVES1 saves 0 1 hash", &lq,
+	assert(!cw_saves_parse_list_header("CWSAVES1 recrafted 0 1 hash", &lq,
 									   &reason));
 	assert(strcmp(reason, "bad_name") == 0);
-	assert(!cw_saves_parse_list_header("CWSAVES1 saves 0 1 hash zz", &lq,
+	assert(!cw_saves_parse_list_header("CWSAVES1 recrafted 0 1 hash zz", &lq,
 									   &reason));
 	assert(strcmp(reason, "bad_name") == 0);
 	/* 2e2e == "..", a name the validator refuses -- refused at PARSE time,
 	 * so no path is ever built from it. */
-	assert(!cw_saves_parse_list_header("CWSAVES1 saves 0 1 hash 2e2e", &lq,
+	assert(!cw_saves_parse_list_header("CWSAVES1 recrafted 0 1 hash 2e2e", &lq,
 									   &reason));
 	assert(strcmp(reason, "unsupported_name") == 0);
 
 	assert(cw_saves_parse_move_header(
-		"CWARCHIVE1 archive saves 20260921-151200 4e6577", &mq, &reason));
+		"CWARCHIVE1 archive recrafted 20260921-151200 4e6577", &mq, &reason));
 	assert(mq.restore == 0);
-	assert(mq.root.kind == CW_SAVES_ROOT_SAVES);
+	assert(mq.root.kind == CW_SAVES_ROOT_RECRAFTED);
 	assert(strcmp(mq.batch, "20260921-151200") == 0);
 	assert(mq.name_len == 3 && memcmp(mq.name, "New", 3) == 0);
 
 	assert(cw_saves_parse_move_header(
-		"CWARCHIVE1 restore saves_app 20260921-151200 4e6577", &mq, &reason));
+		"CWARCHIVE1 restore recrafted 20260921-151200 4e6577", &mq, &reason));
 	assert(mq.restore == 1);
-	assert(mq.root.kind == CW_SAVES_ROOT_SAVES_APP);
+	assert(mq.root.kind == CW_SAVES_ROOT_RECRAFTED);
 
-	assert(!cw_saves_parse_move_header("CWARCHIVE1 sideways saves b 41", &mq,
+	assert(!cw_saves_parse_move_header("CWARCHIVE1 sideways recrafted b 41", &mq,
 									   &reason));
 	assert(strcmp(reason, "bad_direction") == 0);
 	/* The archive roots are NOT valid as the world root of a move: the
@@ -890,20 +896,20 @@ static void test_header_parse(void) {
 	assert(!cw_saves_parse_move_header("CWARCHIVE1 archive archive/b b 41",
 									   &mq, &reason));
 	assert(strcmp(reason, "bad_root") == 0);
-	assert(!cw_saves_parse_move_header("CWARCHIVE1 archive saves ... 41", &mq,
+	assert(!cw_saves_parse_move_header("CWARCHIVE1 archive recrafted ... 41", &mq,
 									   &reason));
 	assert(strcmp(reason, "bad_batch") == 0);
-	assert(!cw_saves_parse_move_header("CWARCHIVE1 archive saves b 2f", &mq,
+	assert(!cw_saves_parse_move_header("CWARCHIVE1 archive recrafted b 2f", &mq,
 									   &reason)); /* '/' */
 	assert(strcmp(reason, "unsupported_name") == 0);
-	assert(!cw_saves_parse_move_header("CWARCHIVE1 archive saves b", &mq,
+	assert(!cw_saves_parse_move_header("CWARCHIVE1 archive recrafted b", &mq,
 									   &reason));
 	assert(strcmp(reason, "bad_header") == 0);
 	/* A 201-byte name (402 hex chars) is over the wire budget and is refused
 	 * rather than truncated. */
 	{
 		char hdr[1024];
-		int n = snprintf(hdr, sizeof(hdr), "CWARCHIVE1 archive saves b ");
+		int n = snprintf(hdr, sizeof(hdr), "CWARCHIVE1 archive recrafted b ");
 		size_t i;
 		for(i = 0; i < (CW_SAVES_NAME_MAX_BYTES + 1) * 2; ++i)
 			hdr[(size_t)n + i] = '4';
@@ -920,12 +926,12 @@ static void test_header_parse(void) {
 static void build_card(struct fake_fs* fs, int worlds) {
 	int i;
 	fake_reset(fs);
-	fake_add(fs, "sd:/saves", 1, 0, 0, NULL);
+	fake_add(fs, "sd:/apps/cavex-recrafted/saves", 1, 0, 0, NULL);
 	for(i = 0; i < worlds; ++i) {
 		char dir[CW_SAVES_PATH_MAX];
 		char lvl[CW_SAVES_PATH_MAX];
-		snprintf(dir, sizeof(dir), "sd:/saves/New World %d", i + 1);
-		snprintf(lvl, sizeof(lvl), "sd:/saves/New World %d/level.dat", i + 1);
+		snprintf(dir, sizeof(dir), "sd:/apps/cavex-recrafted/saves/New World %d", i + 1);
+		snprintf(lvl, sizeof(lvl), "sd:/apps/cavex-recrafted/saves/New World %d/level.dat", i + 1);
 		fake_add(fs, dir, 1, 0, 1757000000L + i, NULL);
 		fake_add(fs, lvl, 0, 400 + (unsigned long)i, 1757000000L + i, NULL);
 	}
@@ -971,14 +977,14 @@ static void test_readdir_error_is_not_end_of_list(void) {
 		build_card(&fs, 2);
 		fs.readdir_fails_after = n;
 		fs.readdir_errno = EIO;
-		assert(run_list(&fs, &cap, "CWSAVES1 saves 0 128 plain") == CW_SAVES_RC_OK);
+		assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 128 plain") == CW_SAVES_RC_OK);
 		assert(has(&cap, "\"trailer_status\":\"list_error\""));
 		assert(has(&cap, "\"errno\":5"));
 		assert(has(&cap, n == 0 ? "\"count\":0" : "\"count\":2"));
 		assert(!has(&cap, "\"trailer_status\":\"PASS\""));
 	}
 	build_card(&fs, 0);
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 128 plain") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 128 plain") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"count\":0"));
 	assert(has(&cap, "\"trailer_status\":\"PASS\""));
 	printf("PASS test_readdir_error_is_not_end_of_list\n");
@@ -989,7 +995,7 @@ static void test_closedir_error_is_not_end_of_list(void) {
 	struct capture cap;
 	build_card(&fs, 2);
 	fs.fail_closedir = 1;
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 128 plain") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 128 plain") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"trailer_status\":\"list_error\""));
 	assert(has(&cap, "\"errno\":5"));
 	assert(has(&cap, "\"count\":2"));
@@ -1026,20 +1032,23 @@ static void test_stale_token_temp_reprovisions_only_without_final(void) {
 static void test_stage_token_state_table(void) {
 	assert(cw_stage_token_state(1, 0, 0, 0, 32, 128) == CW_STAGE_TOKEN_PROVISIONED);
 	assert(cw_stage_token_state(1, 1, ENOENT, 0, 0, 128) == CW_STAGE_TOKEN_BOOTSTRAP);
+	assert(cw_stage_token_state(1, 1, ENOTDIR, 0, 0, 128) == CW_STAGE_TOKEN_BOOTSTRAP);
 	assert(cw_stage_token_state(1, 1, EIO, 0, 0, 128) == CW_STAGE_TOKEN_LOCKED);
 	assert(cw_stage_token_state(1, 0, 0, 1, 0, 128) == CW_STAGE_TOKEN_LOCKED);
 	assert(cw_stage_token_state(1, 0, 0, 0, 0, 128) == CW_STAGE_TOKEN_LOCKED);
 	assert(cw_stage_token_state(1, 0, 0, 0, 129, 128) == CW_STAGE_TOKEN_LOCKED);
 	assert(cw_stage_token_state(0, 1, ENOENT, 0, 0, 128) == CW_STAGE_TOKEN_SOFT_LAUNCH);
-	assert(cw_stage_token_state(0, 1, EIO, 0, 0, 128) == CW_STAGE_TOKEN_SOFT_LAUNCH);
-	assert(cw_stage_token_state(0, 0, 0, 1, 0, 128) == CW_STAGE_TOKEN_SOFT_LAUNCH);
+	assert(cw_stage_token_state(0, 1, ENOTDIR, 0, 0, 128) == CW_STAGE_TOKEN_SOFT_LAUNCH);
+	assert(cw_stage_token_state(0, 1, EIO, 0, 0, 128) == CW_STAGE_TOKEN_LOCKED);
+	assert(cw_stage_token_state(0, 1, EACCES, 0, 0, 128) == CW_STAGE_TOKEN_LOCKED);
+	assert(cw_stage_token_state(0, 0, 0, 1, 0, 128) == CW_STAGE_TOKEN_LOCKED);
 	assert(cw_stage_token_state(0, 0, 0, 0, 0, 128) == CW_STAGE_TOKEN_SOFT_LAUNCH);
 	assert(cw_stage_token_state(0, 0, 0, 0, 129, 128) == CW_STAGE_TOKEN_PROVISIONED);
 	printf("PASS test_stage_token_state_table\n");
 }
 
 /* ------------------------------------------------------------------ */
-/* 2b. CWSAVES1 meta -- the metadata read, INSIDE the saves protocol      */
+/* 2b. CWSAVES1 meta -- the metadata read, INSIDE the recrafted protocol      */
 /* ------------------------------------------------------------------ */
 
 static void test_meta_mode(void) {
@@ -1048,10 +1057,10 @@ static void test_meta_mode(void) {
 	static const unsigned char level[] = { 0x1f, 0x8b, 0x08, 0x00, 0x41, 0x42 };
 
 	fake_reset(&fs);
-	fake_add(&fs, "sd:/saves", 1, 0, 0, NULL);
-	fake_add(&fs, "sd:/saves/New World 152", 1, 0, 1757000000L, NULL);
-	fake_add(&fs, "sd:/saves/New World 152/level.dat", 0, 0, 1757000000L, NULL);
-	fake_set_file(&fs, "sd:/saves/New World 152/level.dat", level,
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/New World 152", 1, 0, 1757000000L, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/New World 152/level.dat", 0, 0, 1757000000L, NULL);
+	fake_set_file(&fs, "sd:/apps/cavex-recrafted/saves/New World 152/level.dat", level,
 				  sizeof(level));
 
 	/* The whole point: a name with SPACES, addressed by name_hex, answered
@@ -1061,7 +1070,7 @@ static void test_meta_mode(void) {
 	 * the caller had to open a second connection against a server that
 	 * accepts exactly one. */
 	assert(run_list(&fs, &cap,
-					"CWSAVES1 saves 0 1 meta 4e657720576f726c6420313532")
+					"CWSAVES1 recrafted 0 1 meta 4e657720576f726c6420313532")
 		   == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"reason\":\"saves_meta\""));
 	assert(has(&cap, "\"file\":\"level.dat\""));
@@ -1076,13 +1085,13 @@ static void test_meta_mode(void) {
 
 	/* Only the one allow-listed metadata file is reachable -- the request
 	 * carries a world NAME, never a path, so nothing else can be named. */
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 1 meta 6e6f7065")
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 1 meta 6e6f7065")
 		   == CW_SAVES_RC_FAIL);
 	assert(cap.len == 0);
 
 	/* A world with no level.dat is a clean refusal, not a half reply. */
-	fake_add(&fs, "sd:/saves/bare", 1, 0, 0, NULL);
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 1 meta 62617265")
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/bare", 1, 0, 0, NULL);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 1 meta 62617265")
 		   == CW_SAVES_RC_FAIL);
 	assert(cap.len == 0);
 
@@ -1092,10 +1101,10 @@ static void test_meta_mode(void) {
 		size_t i;
 		for(i = 0; i < sizeof(big); ++i)
 			big[i] = (unsigned char)i;
-		fake_add(&fs, "sd:/saves/huge", 1, 0, 0, NULL);
-		fake_add(&fs, "sd:/saves/huge/level.dat", 0, 0, 0, NULL);
-		fake_set_file(&fs, "sd:/saves/huge/level.dat", big, sizeof(big));
-		fake_set_virtual_len(&fs, "sd:/saves/huge/level.dat",
+		fake_add(&fs, "sd:/apps/cavex-recrafted/saves/huge", 1, 0, 0, NULL);
+		fake_add(&fs, "sd:/apps/cavex-recrafted/saves/huge/level.dat", 0, 0, 0, NULL);
+		fake_set_file(&fs, "sd:/apps/cavex-recrafted/saves/huge/level.dat", big, sizeof(big));
+		fake_set_virtual_len(&fs, "sd:/apps/cavex-recrafted/saves/huge/level.dat",
 							 CW_SAVES_META_MAX_BYTES + 1024u);
 		capture_reset(&cap);
 		cap.sink = 1;
@@ -1103,7 +1112,7 @@ static void test_meta_mode(void) {
 			struct cw_saves_list_req req;
 			const char* reason = NULL;
 			assert(cw_saves_parse_list_header(
-				"CWSAVES1 saves 0 1 meta 68756765", &req, &reason));
+				"CWSAVES1 recrafted 0 1 meta 68756765", &req, &reason));
 			assert(cw_saves_list_run(&fake_ops, &fs, &capture_ops, &cap, &req,
 									 &reason)
 				   == CW_SAVES_RC_OK);
@@ -1117,11 +1126,11 @@ static void test_list_basic_and_paging(void) {
 	struct capture cap;
 
 	build_card(&fs, 3);
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 128") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 128") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"status\":\"PASS\""));
 	assert(has(&cap, "\"reason\":\"saves_list\""));
-	assert(has(&cap, "\"root\":\"saves\""));
-	assert(has(&cap, "\"root_abs\":\"sd:/saves\""));
+	assert(has(&cap, "\"root\":\"recrafted\""));
+	assert(has(&cap, "\"root_abs\":\"sd:/apps/cavex-recrafted/saves\""));
 	/* Lossless name transport: hex is ALWAYS present, the readable name only
 	 * when every byte is printable ASCII. */
 	assert(has(&cap, "\"name_hex\":\"4e657720576f726c642031\"")); /* New World 1 */
@@ -1139,7 +1148,7 @@ static void test_list_basic_and_paging(void) {
 
 	/* Page 1 of 3. */
 	build_card(&fs, 5);
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 2") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 2") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"count\":2"));
 	assert(has(&cap, "\"next\":2"));
 	assert(has(&cap, "\"total\":5"));
@@ -1148,13 +1157,13 @@ static void test_list_basic_and_paging(void) {
 	assert(!has(&cap, "\"name\":\"New World 3\""));
 
 	/* Last page: next == -1. */
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 4 2") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 4 2") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"count\":1"));
 	assert(has(&cap, "\"next\":-1"));
 	assert(has(&cap, "\"name\":\"New World 5\""));
 
 	/* Past the end: an empty, well-formed page, not an error. */
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 99 2") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 99 2") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"count\":0"));
 	assert(has(&cap, "\"entries\":[]"));
 	assert(has(&cap, "\"next\":-1"));
@@ -1162,7 +1171,7 @@ static void test_list_basic_and_paging(void) {
 	/* A root that does not exist on the card fails cleanly, before any
 	 * partial reply is emitted (so the caller can still send one FAIL). */
 	fake_reset(&fs);
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 8") == CW_SAVES_RC_FAIL);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 8") == CW_SAVES_RC_FAIL);
 	assert(cap.len == 0);
 }
 
@@ -1173,13 +1182,13 @@ static void test_list_prefix_hash_detects_a_torn_directory(void) {
 	char tail_b[256];
 
 	build_card(&fs, 4);
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 2 2") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 2 2") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"total\":4"));
 	snprintf(tail_a, sizeof(tail_a), "%s", strstr(cap.buf, "\"prefix_fnv1a\""));
 
 	/* Unchanged directory -> byte-identical trailer, so the client's own
 	 * recomputation over the pages it holds agrees. */
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 2 2") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 2 2") == CW_SAVES_RC_OK);
 	snprintf(tail_b, sizeof(tail_b), "%s", strstr(cap.buf, "\"prefix_fnv1a\""));
 	assert(strcmp(tail_a, tail_b) == 0);
 
@@ -1187,8 +1196,8 @@ static void test_list_prefix_hash_detects_a_torn_directory(void) {
 	 * prefix hash over [0, offset+count) now covers a different set, and
 	 * `total` moved too. Either check alone lets the client reject the whole
 	 * inventory instead of executing against a torn list. */
-	fake_drop_tree(&fs, "sd:/saves/New World 1");
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 2 2") == CW_SAVES_RC_OK);
+	fake_drop_tree(&fs, "sd:/apps/cavex-recrafted/saves/New World 1");
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 2 2") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"total\":3"));
 	snprintf(tail_b, sizeof(tail_b), "%s", strstr(cap.buf, "\"prefix_fnv1a\""));
 	assert(strcmp(tail_a, tail_b) != 0);
@@ -1198,10 +1207,10 @@ static void test_list_prefix_hash_detects_a_torn_directory(void) {
 	 * by construction, so the hash alone is NOT sufficient -- both checks are
 	 * required, which is why the reply carries both). */
 	build_card(&fs, 4);
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 2") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 2") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"total\":4"));
-	fake_add(&fs, "sd:/saves/zzz new world", 1, 0, 1757000100L, NULL);
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 2 2") == CW_SAVES_RC_OK);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/zzz new world", 1, 0, 1757000100L, NULL);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 2 2") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"total\":5"));
 }
 
@@ -1212,10 +1221,10 @@ static void test_list_reports_unsupported_names_untouched(void) {
 	static const unsigned char trailing_dot[] = { 'b', 'a', 'd', '.' };
 
 	build_card(&fs, 1);
-	fake_add_named(&fs, "sd:/saves", weird, sizeof(weird), 1);
-	fake_add_named(&fs, "sd:/saves", trailing_dot, sizeof(trailing_dot), 1);
+	fake_add_named(&fs, "sd:/apps/cavex-recrafted/saves", weird, sizeof(weird), 1);
+	fake_add_named(&fs, "sd:/apps/cavex-recrafted/saves", trailing_dot, sizeof(trailing_dot), 1);
 
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 32") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 32") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"total\":3"));
 	/* Non-ASCII: hex present, readable name absent, but SUPPORTED -- opaque
 	 * bytes are fine, they just cannot be printed. */
@@ -1233,25 +1242,25 @@ static void test_list_summary_and_hash(void) {
 	struct capture cap;
 
 	fake_reset(&fs);
-	fake_add(&fs, "sd:/saves", 1, 0, 0, NULL);
-	fake_add(&fs, "sd:/saves/cworld1", 1, 0, 1757000000L, NULL);
-	fake_add(&fs, "sd:/saves/cworld1/level.dat", 0, 400, 1757000000L,
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1", 1, 0, 1757000000L, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/level.dat", 0, 400, 1757000000L,
 			 "aa11111111111111111111111111111111111111111111111111111111111111");
-	fake_add(&fs, "sd:/saves/cworld1/level.dat_old", 0, 380, 1756999000L,
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/level.dat_old", 0, 380, 1756999000L,
 			 "bb22222222222222222222222222222222222222222222222222222222222222");
-	fake_add(&fs, "sd:/saves/cworld1/region", 1, 0, 1757000500L, NULL);
-	fake_add(&fs, "sd:/saves/cworld1/region/r.0.0.mcr", 0, 8192, 1757000500L,
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/region", 1, 0, 1757000500L, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/region/r.0.0.mcr", 0, 8192, 1757000500L,
 			 "cc33333333333333333333333333333333333333333333333333333333333333");
-	fake_add(&fs, "sd:/saves/cworld1/DIM-1", 1, 0, 1757000400L, NULL);
-	fake_add(&fs, "sd:/saves/cworld1/DIM-1/region", 1, 0, 1757000400L, NULL);
-	fake_add(&fs, "sd:/saves/cworld1/DIM-1/region/r.-1.0.mcr", 0, 4096,
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/DIM-1", 1, 0, 1757000400L, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/DIM-1/region", 1, 0, 1757000400L, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/DIM-1/region/r.-1.0.mcr", 0, 4096,
 			 1757000400L,
 			 "dd44444444444444444444444444444444444444444444444444444444444444");
-	fake_add(&fs, "sd:/saves/cworld1/data", 1, 0, 1757000300L, NULL);
-	fake_add(&fs, "sd:/saves/cworld1/data/idcounts.dat", 0, 12, 1757000300L,
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/data", 1, 0, 1757000300L, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/data/idcounts.dat", 0, 12, 1757000300L,
 			 "ee55555555555555555555555555555555555555555555555555555555555555");
 
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 32 summary")
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 32 summary")
 		   == CW_SAVES_RC_OK);
 	/* 5 regular files over the four KNOWN subdirs -- never an unbounded
 	 * recursive walk (design S4). newest/oldest are over FILES only. */
@@ -1261,7 +1270,7 @@ static void test_list_summary_and_hash(void) {
 	assert(has(&cap, "\"oldest\":1756999000"));
 
 	/* HASH: the server-side content check that needs NO new readable path. */
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 1 hash 63776f726c6431")
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 1 hash 63776f726c6431")
 		   == CW_SAVES_RC_OK); /* cworld1 */
 	assert(has(&cap, "\"reason\":\"saves_hash\""));
 	assert(has(&cap, "\"rel_path\":\"level.dat\""));
@@ -1272,11 +1281,27 @@ static void test_list_summary_and_hash(void) {
 			   "\"sha256\":\"cc3333333333333333333333333333333333333333333333"
 			   "3333333333333333\""));
 	assert(has(&cap, "\"count\":5"));
+	/* T4 quarantine directories are READ-ONLY known subdirs, never recursion.
+	 * Both dimensions and the quarantine root participate in HASH. */
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/quarantine", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/quarantine/DIM0", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/quarantine/DIM-1", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/quarantine/DIM0/c.0.0.0.bin", 0, 4096, 0,
+			 "aa11111111111111111111111111111111111111111111111111111111111111");
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/quarantine/DIM-1/c.0.0.0.bin", 0, 4096, 0,
+			 "aa11111111111111111111111111111111111111111111111111111111111111");
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/cworld1/quarantine/note", 0, 1, 0,
+			 "aa11111111111111111111111111111111111111111111111111111111111111");
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 1 hash 63776f726c6431") == CW_SAVES_RC_OK);
+	assert(has(&cap, "\"count\":8"));
+	assert(has(&cap, "\"rel_path\":\"quarantine/DIM0/c.0.0.0.bin\""));
+	assert(has(&cap, "\"rel_path\":\"quarantine/DIM-1/c.0.0.0.bin\""));
+	assert(has(&cap, "\"rel_path\":\"quarantine/note\""));
 	/* Nothing was moved, created or removed by a read verb. */
 	assert(fs.renames == 0 && fs.mkdirs == 0 && fs.removes == 0);
 
 	/* A world that is not there fails before any output. */
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 1 hash 6e6f7065")
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 1 hash 6e6f7065")
 		   == CW_SAVES_RC_FAIL);
 	assert(cap.len == 0);
 }
@@ -1290,7 +1315,7 @@ static void test_list_emit_failure_is_an_abort_not_a_second_reply(void) {
 	build_card(&fs, 4);
 	capture_reset(&cap);
 	cap.fail_after = 2; /* die right after the streamed prefix */
-	assert(cw_saves_parse_list_header("CWSAVES1 saves 0 4", &req, &reason));
+	assert(cw_saves_parse_list_header("CWSAVES1 recrafted 0 4", &req, &reason));
 	/* Once ANY byte of a streamed reply is on the wire the stream cannot be
 	 * resynchronised (the stage_send.h contract), so the driver reports ABORT
 	 * and main.c closes the connection instead of appending a FAIL line. */
@@ -1321,10 +1346,10 @@ static void test_move_archive_and_restore(void) {
 	build_card(&fs, 3);
 	/* 4e657720576f726c642032 == "New World 2" */
 	assert(run_move(&fs,
-					"CWARCHIVE1 archive saves 20260921-151200 "
+					"CWARCHIVE1 archive recrafted 20260921-151200 "
 					"4e657720576f726c642032",
 					&reason, from, sizeof(from), to, sizeof(to)));
-	assert(strcmp(from, "sd:/saves/New World 2") == 0);
+	assert(strcmp(from, "sd:/apps/cavex-recrafted/saves/New World 2") == 0);
 	assert(strcmp(to, "sd:/cw_saves_archive/20260921-151200/New World 2") == 0);
 	/* EXACTLY one rename, no delete, no copy -- the whole safety claim. */
 	assert(fs.renames == 1);
@@ -1332,7 +1357,7 @@ static void test_move_archive_and_restore(void) {
 	/* The fake ALLOWS a clobbering rename, so this is a statement about
 	 * the server's own dest_exists check, not about the fake's kindness. */
 	assert(fs.overwrites == 0);
-	assert(fake_find(&fs, "sd:/saves/New World 2") == NULL);
+	assert(fake_find(&fs, "sd:/apps/cavex-recrafted/saves/New World 2") == NULL);
 	assert(fake_find(&fs, "sd:/cw_saves_archive/20260921-151200/New World 2")
 		   != NULL);
 	/* The world's CONTENTS came with it (a FAT directory rename re-parents
@@ -1347,15 +1372,15 @@ static void test_move_archive_and_restore(void) {
 	/* Restore puts it back into the root NAMED IN THE REQUEST (Astra 1) --
 	 * never a re-resolved default. */
 	assert(run_move(&fs,
-					"CWARCHIVE1 restore saves 20260921-151200 "
+					"CWARCHIVE1 restore recrafted 20260921-151200 "
 					"4e657720576f726c642032",
 					&reason, from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(from, "sd:/cw_saves_archive/20260921-151200/New World 2")
 		   == 0);
-	assert(strcmp(to, "sd:/saves/New World 2") == 0);
+	assert(strcmp(to, "sd:/apps/cavex-recrafted/saves/New World 2") == 0);
 	assert(fs.renames == 2);
 	assert(fs.removes == 0);
-	assert(fake_find(&fs, "sd:/saves/New World 2/level.dat") != NULL);
+	assert(fake_find(&fs, "sd:/apps/cavex-recrafted/saves/New World 2/level.dat") != NULL);
 }
 
 static void test_move_refusals(void) {
@@ -1366,14 +1391,14 @@ static void test_move_refusals(void) {
 
 	/* Source missing. */
 	build_card(&fs, 3);
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 6e6f7065", &reason, from,
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 6e6f7065", &reason, from,
 					 sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "src_missing") == 0);
 	assert(fs.renames == 0);
 
 	/* Source is a FILE, not a world directory. */
-	fake_add(&fs, "sd:/saves/notadir", 0, 10, 0, NULL);
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 6e6f7461646972", &reason,
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/notadir", 0, 10, 0, NULL);
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 6e6f7461646972", &reason,
 					 from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "src_not_dir") == 0);
 	assert(fs.renames == 0);
@@ -1385,31 +1410,31 @@ static void test_move_refusals(void) {
 	fake_add(&fs, "sd:/cw_saves_archive", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b/New World 2", 1, 0, 0, NULL);
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642032",
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642032",
 					 &reason, from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "dest_exists") == 0);
 	assert(fs.renames == 0);
 	assert(fs.overwrites == 0);
-	assert(fake_find(&fs, "sd:/saves/New World 2") != NULL); /* untouched */
+	assert(fake_find(&fs, "sd:/apps/cavex-recrafted/saves/New World 2") != NULL); /* untouched */
 
-	/* Never empty the saves root: the LAST world cannot be archived. */
+	/* Never empty the recrafted root: the LAST world cannot be archived. */
 	build_card(&fs, 1);
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642031",
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642031",
 					 &reason, from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "would_empty_saves") == 0);
 	assert(fs.renames == 0);
 	/* Two worlds -> the first may go. */
 	build_card(&fs, 2);
-	assert(run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642031",
+	assert(run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642031",
 					&reason, from, sizeof(from), to, sizeof(to)));
 
-	/* Restore into a saves root that does not exist: refuse rather than
+	/* Restore into a recrafted root that does not exist: refuse rather than
 	 * create anything under saves. */
 	fake_reset(&fs);
 	fake_add(&fs, "sd:/cw_saves_archive", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b/w", 1, 0, 0, NULL);
-	assert(!run_move(&fs, "CWARCHIVE1 restore saves b 77", &reason, from,
+	assert(!run_move(&fs, "CWARCHIVE1 restore recrafted b 77", &reason, from,
 					 sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "dst_root_missing") == 0);
 	assert(fs.mkdirs == 0);
@@ -1417,21 +1442,21 @@ static void test_move_refusals(void) {
 	/* Restore of a name a later "+new" run re-created: refused, never
 	 * overwritten (design S11 risk 5). */
 	fake_reset(&fs);
-	fake_add(&fs, "sd:/saves", 1, 0, 0, NULL);
-	fake_add(&fs, "sd:/saves/w", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/w", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b/w", 1, 0, 0, NULL);
-	assert(!run_move(&fs, "CWARCHIVE1 restore saves b 77", &reason, from,
+	assert(!run_move(&fs, "CWARCHIVE1 restore recrafted b 77", &reason, from,
 					 sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "dest_exists") == 0);
 	assert(fs.renames == 0);
 
 	/* A restore whose archived source is missing. */
 	fake_reset(&fs);
-	fake_add(&fs, "sd:/saves", 1, 0, 0, NULL);
-	fake_add(&fs, "sd:/saves/keep", 1, 0, 0, NULL);
-	assert(!run_move(&fs, "CWARCHIVE1 restore saves b 77", &reason, from,
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/keep", 1, 0, 0, NULL);
+	assert(!run_move(&fs, "CWARCHIVE1 restore recrafted b 77", &reason, from,
 					 sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "src_missing") == 0);
 
@@ -1439,16 +1464,16 @@ static void test_move_refusals(void) {
 	 * it -- no copy fallback, no delete. */
 	build_card(&fs, 3);
 	fs.fail_rename = 1;
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642032",
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642032",
 					 &reason, from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "rename_failed") == 0);
 	assert(fs.removes == 0);
-	assert(fake_find(&fs, "sd:/saves/New World 2") != NULL);
+	assert(fake_find(&fs, "sd:/apps/cavex-recrafted/saves/New World 2") != NULL);
 
 	/* A failed mkdir of the batch directory stops before the rename. */
 	build_card(&fs, 3);
 	fs.fail_mkdir = 1;
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642032",
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642032",
 					 &reason, from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "mkdir_failed") == 0);
 	assert(fs.renames == 0);
@@ -1468,7 +1493,7 @@ static void test_move_case_insensitive_collision(void) {
 	fake_add(&fs, "sd:/cw_saves_archive", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b/NEW WORLD 2", 1, 0, 0, NULL);
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642032",
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642032",
 					 &reason, from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "dest_exists") == 0);
 	assert(fs.renames == 0);
@@ -1484,8 +1509,8 @@ static void test_list_reports_a_failed_stat_as_such(void) {
 	 * cross-check silently under-counted against the game's own list. */
 	build_card(&fs, 3);
 	snprintf(fs.stat_fails, sizeof(fs.stat_fails), "%s",
-			 "sd:/saves/New World 2");
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 32") == CW_SAVES_RC_OK);
+			 "sd:/apps/cavex-recrafted/saves/New World 2");
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 32") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"stat_ok\":false"));
 	assert(has(&cap, "\"stat_failed\":1"));
 	assert(has(&cap, "\"total\":3"));
@@ -1516,9 +1541,9 @@ static void test_list_all_hash_detects_a_slot_reuse_past_the_page(void) {
 	 * inventory that had silently lost a world. The trailer now also
 	 * carries all_fnv1a over EVERY entry of the same walk. */
 	build_card(&fs, 4);
-	fake_add(&fs, "sd:/saves/Keeper", 1, 0, 1757000009L, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/Keeper", 1, 0, 1757000009L, NULL);
 
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 2") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 2") == CW_SAVES_RC_OK);
 	p = strstr(cap.buf, "\"all_fnv1a\":\"");
 	assert(p);
 	snprintf(page0_all, sizeof(page0_all), "%.21s", p);
@@ -1528,10 +1553,10 @@ static void test_list_all_hash_detects_a_slot_reuse_past_the_page(void) {
 	 * FAT does when a directory slot is freed and reused. The entry count is
 	 * unchanged, so `total` cannot see it, and page 0's delivered prefix is
 	 * unchanged, so prefix_fnv1a cannot either. */
-	fake_drop_tree(&fs, "sd:/saves/Keeper");
-	fake_add(&fs, "sd:/saves/New World 9", 1, 0, 1757000010L, NULL);
+	fake_drop_tree(&fs, "sd:/apps/cavex-recrafted/saves/Keeper");
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/New World 9", 1, 0, 1757000010L, NULL);
 
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 2 2") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 2 2") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"total\":5")); /* total is UNCHANGED -- the trap */
 	p = strstr(cap.buf, "\"all_fnv1a\":\"");
 	assert(p);
@@ -1553,7 +1578,7 @@ static void test_collision_check_failure_is_not_a_clean_bill(void) {
 	fake_add(&fs, "sd:/cw_saves_archive", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b", 1, 0, 0, NULL);
 	fs.fail_opendir = 1;
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642032",
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642032",
 					 &reason, from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "scan_failed") == 0
 		   || strcmp(reason, "collision_check_failed") == 0);
@@ -1572,14 +1597,14 @@ static void test_move_resolves_an_83_alias_to_the_same_entry(void) {
 	 * client may address a world by its alias -- and it must land on the
 	 * same directory, with the same refusals. */
 	build_card(&fs, 3);
-	fake_set_alias(&fs, "sd:/saves/New World 2", "sd:/saves/NEWWOR~1");
+	fake_set_alias(&fs, "sd:/apps/cavex-recrafted/saves/New World 2", "sd:/apps/cavex-recrafted/saves/NEWWOR~1");
 
 	/* 4e4557574f527e31 == "NEWWOR~1" */
-	assert(run_move(&fs, "CWARCHIVE1 archive saves b 4e4557574f527e31",
+	assert(run_move(&fs, "CWARCHIVE1 archive recrafted b 4e4557574f527e31",
 					&reason, from, sizeof(from), to, sizeof(to)));
 	assert(fs.renames == 1 && fs.overwrites == 0 && fs.removes == 0);
 	/* The entry the LONG name pointed at is the one that moved. */
-	assert(fake_find(&fs, "sd:/saves/New World 2") == NULL);
+	assert(fake_find(&fs, "sd:/apps/cavex-recrafted/saves/New World 2") == NULL);
 	assert(fake_find(&fs, "sd:/cw_saves_archive/b/NEWWOR~1") != NULL);
 
 	/* And the destination guard still sees an alias collision: archiving a
@@ -1591,7 +1616,7 @@ static void test_move_resolves_an_83_alias_to_the_same_entry(void) {
 	fake_add(&fs, "sd:/cw_saves_archive/b/Something Else", 1, 0, 0, NULL);
 	fake_set_alias(&fs, "sd:/cw_saves_archive/b/Something Else",
 				   "sd:/cw_saves_archive/b/New World 2");
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642032",
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642032",
 					 &reason, from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "dest_exists") == 0);
 	assert(fs.renames == 0 && fs.overwrites == 0);
@@ -1611,24 +1636,24 @@ static void test_meta_read_error_is_not_a_short_success(void) {
 	 * retracted (the stage_send.h contract), so the TRAILER has to carry the
 	 * error and the client has to honour it. */
 	fake_reset(&fs);
-	fake_add(&fs, "sd:/saves", 1, 0, 0, NULL);
-	fake_add(&fs, "sd:/saves/w", 1, 0, 0, NULL);
-	fake_add(&fs, "sd:/saves/w/level.dat", 0, 0, 0, NULL);
-	fake_set_file(&fs, "sd:/saves/w/level.dat", level, sizeof(level));
-	fake_set_read_error(&fs, "sd:/saves/w/level.dat", 4);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/w", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/w/level.dat", 0, 0, 0, NULL);
+	fake_set_file(&fs, "sd:/apps/cavex-recrafted/saves/w/level.dat", level, sizeof(level));
+	fake_set_read_error(&fs, "sd:/apps/cavex-recrafted/saves/w/level.dat", 4);
 
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 1 meta 77") == CW_SAVES_RC_OK);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 1 meta 77") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"read_error\":true"));
 	assert(has(&cap, "\"truncated\":false"));
 	/* A clean read says so just as explicitly, so the field is never absent
 	 * and the client never has to guess from a missing key. */
-	fake_set_read_error(&fs, "sd:/saves/w/level.dat", 0);
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 1 meta 77") == CW_SAVES_RC_OK);
+	fake_set_read_error(&fs, "sd:/apps/cavex-recrafted/saves/w/level.dat", 0);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 1 meta 77") == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"read_error\":false"));
 	assert(has(&cap, "\"bytes\":8"));
 }
 
-/* N8: the pieces of main.c's saves wiring that are DECISIONS rather than
+/* N8: the pieces of main.c's recrafted wiring that are DECISIONS rather than
  * plumbing now live here, where a test can reach them -- which is also what
  * makes the review's mutations (d) "skip auth for RESTORE" and (e) "skip
  * auth for meta" expressible at all. main.c calls these; it no longer picks
@@ -1658,7 +1683,7 @@ static void test_dispatch_decisions(void) {
 	assert(cw_saves_auth_check(cw_saves_move_auth_verb(1), 1, 0)
 		   == CW_SAVES_AUTH_TOKEN_REQUIRED);
 
-	/* The dispatch contract main.c implements: a saves verb is only ever
+	/* The dispatch contract main.c implements: a recrafted verb is only ever
 	 * reached with the connection's auth state already decided, and the
 	 * auth verdict is computed before any parse. */
 	assert(cw_saves_dispatch_is_saves_verb("CWSAVES1"));
@@ -1688,7 +1713,7 @@ static void run_destination_guard_scenarios(int case_sensitive) {
 	fake_add(&fs, "sd:/cw_saves_archive", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b/NEW WORLD 2", 1, 0, 0, NULL);
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642032",
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642032",
 					 &reason, from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "dest_exists") == 0);
 	assert(fs.renames == 0 && fs.overwrites == 0);
@@ -1699,7 +1724,7 @@ static void run_destination_guard_scenarios(int case_sensitive) {
 	fake_add(&fs, "sd:/cw_saves_archive", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b/New World 2", 1, 0, 0, NULL);
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642032",
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642032",
 					 &reason, from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "dest_exists") == 0);
 	assert(fs.renames == 0 && fs.overwrites == 0);
@@ -1712,7 +1737,7 @@ static void run_destination_guard_scenarios(int case_sensitive) {
 	fake_add(&fs, "sd:/cw_saves_archive/b/Something Else", 1, 0, 0, NULL);
 	fake_set_alias(&fs, "sd:/cw_saves_archive/b/Something Else",
 				   "sd:/cw_saves_archive/b/New World 2");
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642032",
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642032",
 					 &reason, from, sizeof(from), to, sizeof(to)));
 	assert(strcmp(reason, "dest_exists") == 0);
 	assert(fs.renames == 0 && fs.overwrites == 0);
@@ -1720,7 +1745,7 @@ static void run_destination_guard_scenarios(int case_sensitive) {
 	/* (4) a clear destination still moves, under both lookups */
 	build_card(&fs, 3);
 	fs.case_sensitive_lookup = case_sensitive;
-	assert(run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642032",
+	assert(run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642032",
 					&reason, from, sizeof(from), to, sizeof(to)));
 	assert(fs.renames == 1 && fs.overwrites == 0 && fs.removes == 0);
 }
@@ -1765,7 +1790,7 @@ static void test_hash_file_failure_never_gets_a_pass_trailer(void) {
 	build_card(&fs, 1);
 	fs.fail_hash_file = 1;
 	assert(run_list(&fs, &cap,
-			   "CWSAVES1 saves 0 1 hash 4e657720576f726c642031")
+			   "CWSAVES1 recrafted 0 1 hash 4e657720576f726c642031")
 		   == CW_SAVES_RC_ABORT);
 	assert(has(&cap, "\"status\":\"PASS\""));
 	assert(!has(&cap, "],\"count\":"));
@@ -1778,29 +1803,29 @@ static void test_trailing_tokens_are_a_parse_error(void) {
 	const char* reason = NULL;
 
 	/* the exact same request, plus bytes nothing ever looks at */
-	assert(!cw_saves_parse_list_header("CWSAVES1 saves 0 10 plain junk", &lreq,
+	assert(!cw_saves_parse_list_header("CWSAVES1 recrafted 0 10 plain junk", &lreq,
 									   &reason));
 	assert(strcmp(reason, "trailing_token") == 0);
-	assert(!cw_saves_parse_list_header("CWSAVES1 saves 0 10 summary junk",
+	assert(!cw_saves_parse_list_header("CWSAVES1 recrafted 0 10 summary junk",
 									   &lreq, &reason));
 	assert(strcmp(reason, "trailing_token") == 0);
 	assert(!cw_saves_parse_list_header(
-		"CWSAVES1 saves 0 1 meta 4e657720576f726c642032 junk", &lreq, &reason));
+		"CWSAVES1 recrafted 0 1 meta 4e657720576f726c642032 junk", &lreq, &reason));
 	assert(strcmp(reason, "trailing_token") == 0);
 	assert(!cw_saves_parse_move_header(
-		"CWARCHIVE1 archive saves b 4e657720576f726c642032 junk", &mreq,
+		"CWARCHIVE1 archive recrafted b 4e657720576f726c642032 junk", &mreq,
 		&reason));
 	assert(strcmp(reason, "trailing_token") == 0);
 
 	/* ...and the well-formed lines still parse, trailing spaces included */
-	assert(cw_saves_parse_list_header("CWSAVES1 saves 0 10", &lreq, &reason));
-	assert(cw_saves_parse_list_header("CWSAVES1 saves 0 10 plain  ", &lreq,
+	assert(cw_saves_parse_list_header("CWSAVES1 recrafted 0 10", &lreq, &reason));
+	assert(cw_saves_parse_list_header("CWSAVES1 recrafted 0 10 plain  ", &lreq,
 									  &reason));
 	assert(lreq.mode == CW_SAVES_LIST_PLAIN);
 	assert(cw_saves_parse_list_header(
-		"CWSAVES1 saves 0 1 meta 4e657720576f726c642032", &lreq, &reason));
+		"CWSAVES1 recrafted 0 1 meta 4e657720576f726c642032", &lreq, &reason));
 	assert(cw_saves_parse_move_header(
-		"CWARCHIVE1 archive saves b 4e657720576f726c642032 ", &mreq, &reason));
+		"CWARCHIVE1 archive recrafted b 4e657720576f726c642032 ", &mreq, &reason));
 	assert(mreq.restore == 0);
 }
 
@@ -1845,7 +1870,7 @@ static void test_collision_scan_truncated_is_not_a_clean_bill(void) {
 	fake_add(&fs, "sd:/cw_saves_archive", 1, 0, 0, NULL);
 	fake_add(&fs, "sd:/cw_saves_archive/b", 1, 0, 0, NULL);
 	fs.readdir_fails_after = 0;
-	assert(!run_move(&fs, "CWARCHIVE1 archive saves b 4e657720576f726c642032",
+	assert(!run_move(&fs, "CWARCHIVE1 archive recrafted b 4e657720576f726c642032",
 					 &reason, from, sizeof(from), to, sizeof(to)));
 	assert(fs.renames == 0 && fs.overwrites == 0 && fs.removes == 0);
 }
@@ -1860,16 +1885,16 @@ static void test_summary_walk_failure_is_reported_not_omitted(void) {
 	 * silently excluded it -- which is the number the archive tool checks
 	 * against its 262144-byte "rig leftover" bound before a MOVE. */
 	build_card(&fs, 1);
-	fake_add(&fs, "sd:/saves/New World 1/region", 1, 0, 1757000000L, NULL);
-	fake_add(&fs, "sd:/saves/New World 1/region/r.0.0.mcr", 0, 9000000,
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/New World 1/region", 1, 0, 1757000000L, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/New World 1/region/r.0.0.mcr", 0, 9000000,
 			 1757000000L, NULL);
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 10 summary")
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 10 summary")
 		   == CW_SAVES_RC_OK);
 	assert(has(&cap, "\"total_bytes\":9000400"));
 
 	snprintf(fs.stat_fails, sizeof(fs.stat_fails), "%s",
-			 "sd:/saves/New World 1/region");
-	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 10 summary")
+			 "sd:/apps/cavex-recrafted/saves/New World 1/region");
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 10 summary")
 		   == CW_SAVES_RC_OK);
 	assert(!has(&cap, "\"total_bytes\":400"));
 	assert(has(&cap, "\"total_bytes\":null"));
@@ -1904,7 +1929,7 @@ static void test_an_overlong_request_line_is_refused_and_drained(void) {
 
 	/* An ordinary line still reads, \r stripped, and the reader stops at
 	 * the newline with the NEXT line untouched. */
-	src.bytes = "CWHELLO1\r\nCWSAVES1 saves 0 1\n";
+	src.bytes = "CWHELLO1\r\nCWSAVES1 recrafted 0 1\n";
 	src.pos = 0;
 	src.len = strlen(src.bytes);
 	r = cw_stage_recv_line(fake_line_recv, &src, dst, sizeof(dst));
@@ -1914,7 +1939,7 @@ static void test_an_overlong_request_line_is_refused_and_drained(void) {
 	 * VALID request holding its truncated prefix, and its tail was then
 	 * read as the next request -- one line parsed as two, the second of
 	 * them entirely attacker-chosen. */
-	src.bytes = "CWARCHIVE1 archive saves b 4e65\nCWHELLO1\n";
+	src.bytes = "CWARCHIVE1 archive recrafted b 4e65\nCWHELLO1\n";
 	src.pos = 0;
 	src.len = strlen(src.bytes);
 	r = cw_stage_recv_line(fake_line_recv, &src, dst, sizeof(dst));
@@ -1953,15 +1978,295 @@ static void test_token_read_failure_locks_a_baked_build(void) {
 								32, cap) == CW_STAGE_TOKEN_LOCKED);
 	assert(cw_stage_token_state(1, 0, 0, cw_stage_token_read_failed(0, 0, 0),
 								32, cap) == CW_STAGE_TOKEN_PROVISIONED);
-	/* a non-baked staging build is still allowed its soft launch */
-	assert(cw_stage_token_state(0, 0, 0, cw_stage_token_read_failed(0, 1, 0),
-								32, cap) == CW_STAGE_TOKEN_SOFT_LAUNCH);
+	/* Non-baked builds also lock on every incomplete read, even if some
+	 * token bytes arrived. Empty, successfully read non-baked files retain
+	 * the existing provisioning policy. */
+	for(int kind = 0; kind < 3; kind++) {
+		int failed = cw_stage_token_read_failed(kind == 0, kind == 1, kind == 2);
+		assert(cw_stage_token_state(0, 0, 0, failed, 32, cap) == CW_STAGE_TOKEN_LOCKED);
+		assert(cw_stage_token_state(0, 0, 0, failed, 0, cap) == CW_STAGE_TOKEN_LOCKED);
+	}
+}
+
+static void test_complete_journey_tree(void) {
+	struct fake_fs fs;
+	struct capture cap;
+	struct cw_saves_tree_ctx ctx;
+	const char* base = CW_SAVES_RECRAFTED_ABS;
+	int failure;
+	fake_reset(&fs);
+	fake_add(&fs, base, 1, 0, 0, NULL);
+	fake_add(&fs, CW_SAVES_RECRAFTED_ABS "/.hidden", 0, 0, 0, NULL);
+	fake_add(&fs, CW_SAVES_RECRAFTED_ABS "/tutorial", 1, 0, 0, NULL);
+	fake_add(&fs, CW_SAVES_RECRAFTED_ABS "/tutorial/unknown", 1, 0, 0, NULL);
+	fake_add(&fs, CW_SAVES_RECRAFTED_ABS "/tutorial/unknown/data", 0, 42, 0, NULL);
+	fake_add(&fs, CW_SAVES_RECRAFTED_ABS "/tutorial/empty", 1, 0, 0, NULL);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 1 tree") == CW_SAVES_RC_OK);
+	assert(has(&cap, "\"count\":5,\"trailer_status\":\"PASS\""));
+	assert(has(&cap, "\"rel_path_hex\":\"2e68696464656e\""));
+	assert(has(&cap, "\"bytes\":42"));
+	assert(has(&cap, "\"sha256\":null"));
+	assert(fs.renames == 0 && fs.removes == 0 && fs.mkdirs == 0);
+	assert(run_list(&fs, &cap, "CWSAVES1 saves 0 1 tree") == CW_SAVES_RC_FAIL);
+	assert(cap.len == 0);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 2 tree") == -1);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 1 1 tree") == -1);
+	for(failure = 0; failure < 5; ++failure) {
+		fs.fail_opendir = failure == 0;
+		fs.fail_closedir = failure == 1;
+		fs.fail_hash_file = failure == 2;
+		fs.readdir_fails_after = failure == 3 ? 1 : -1;
+		snprintf(fs.stat_fails, sizeof(fs.stat_fails), "%s", failure == 4 ? CW_SAVES_RECRAFTED_ABS "/tutorial/unknown/data" : "");
+		assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 1 tree") == (failure == 0 ? CW_SAVES_RC_FAIL : CW_SAVES_RC_ABORT));
+		assert(!has(&cap, "\"trailer_status\":\"PASS\""));
+	}
+	fs.stat_fails[0] = 0;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.fs = &fake_ops; ctx.user = &fs; ctx.out = &capture_ops; ctx.out_user = &cap;
+	ctx.count = 4096;
+	assert(!cw_saves__tree_walk(&ctx, "", 0));
+	ctx.count = 0; ctx.bytes = 256u*1024u*1024u;
+	assert(!cw_saves__tree_walk(&ctx, "", 0));
+	ctx.bytes = 0;
+	assert(!cw_saves__tree_walk(&ctx, "", 8));
+	fs.nodes[4].bytes = 8u*1024u*1024u;
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted 0 1 tree") == CW_SAVES_RC_ABORT);
+	assert(!has(&cap, "\"trailer_status\":\"PASS\""));
+	printf("PASS test_complete_journey_tree\n");
+}
+
+static void test_usbread_roots(void) {
+    struct fake_fs fs;
+    struct capture cap;
+    struct cw_saves_list_req req;
+    struct cw_saves_move_req move;
+    const char* reason = NULL;
+    fake_reset(&fs);
+    capture_reset(&cap);
+    assert(cw_saves_parse_list_header("CWSAVES1 recrafted 0 1 tree", &req, &reason));
+    assert(cw_saves_list_run(&fake_ops, &fs, &capture_ops, &cap, &req, &reason) == CW_SAVES_RC_FAIL);
+    assert(!strcmp(reason, "root_missing") && cap.len == 0);
+    assert(cw_saves_parse_list_header("CWSAVES1 usb:/apps/cavex-recrafted/saves 0 1 tree", &req, &reason));
+    assert(cw_saves_list_run(&fake_ops, &fs, &capture_ops, &cap, &req, &reason) == CW_SAVES_RC_FAIL);
+    assert(!strcmp(reason, "device_missing") && cap.len == 0);
+    assert(run_list(&fs, &cap, "CWSAVES1 usb:/saves 0 1 plain") == CW_SAVES_RC_FAIL);
+    assert(has(&cap, "device_missing") || cap.len == 0);
+    assert(run_list(&fs, &cap, "CWSAVES1 usb:/apps/CavEX/saves 0 1 hash 576f726c64") == CW_SAVES_RC_FAIL);
+    assert(cap.len == 0);
+    fake_add(&fs, "usb:/", 1, 0, 0, NULL);
+    assert(cw_saves_list_run(&fake_ops, &fs, &capture_ops, &cap, &req, &reason) == CW_SAVES_RC_FAIL);
+    assert(!strcmp(reason, "root_missing") && cap.len == 0);
+    fake_add(&fs, "usb:/apps/cavex-recrafted/saves", 1, 0, 0, NULL);
+    fake_add(&fs, "usb:/apps/cavex-recrafted/saves/World", 1, 0, 0, NULL);
+    fake_add(&fs, "usb:/apps/cavex-recrafted/saves/World/level.dat", 0, 42, 0, NULL);
+    assert(cw_saves_list_run(&fake_ops, &fs, &capture_ops, &cap, &req, &reason) == CW_SAVES_RC_OK);
+    assert(has(&cap, "\"root_abs\":\"usb:/apps/cavex-recrafted/saves\""));
+    assert(has(&cap, "\"count\":2,\"trailer_status\":\"PASS\""));
+    assert(run_list(&fs, &cap, "CWSAVES1 usb:/apps/cavex-recrafted/saves 0 1 hash 576f726c64") == CW_SAVES_RC_OK);
+    assert(has(&cap, "\"bytes\":42"));
+    assert(run_list(&fs, &cap, "CWSAVES1 usb:/apps/cavex-recrafted/saves 0 256 plain") == CW_SAVES_RC_OK);
+    assert(has(&cap, "\"count\":1"));
+    assert(!cw_saves_parse_move_header("CWARCHIVE1 archive usb:/apps/cavex-recrafted/saves batch 576f726c64", &move, &reason));
+    assert(!strcmp(reason, "bad_target"));
+    assert(!cw_saves_parse_move_header("CWARCHIVE1 restore usb:/apps/cavex-recrafted/saves batch 576f726c64", &move, &reason));
+    assert(!strcmp(reason, "bad_target"));
+    assert(run_list(&fs, &cap, "CWSAVES1 usb:/apps/cavex-recrafted/saves 0 1 hash 574f524c7e31") == CW_SAVES_RC_FAIL);
+    assert(cap.len == 0);
+    fake_add(&fs, "usb:/apps/cavex-recrafted/saves/World/STAGE_~1.TXT", 0, 0, 0, NULL);
+    assert(run_list(&fs, &cap, "CWSAVES1 usb:/apps/cavex-recrafted/saves 0 1 tree") == CW_SAVES_RC_ABORT);
+    assert(!has(&cap, "trailer_status"));
+    assert(fs.renames == 0 && fs.mkdirs == 0 && fs.removes == 0);
+    puts("PASS USB tree/list/hash; device_missing/root_missing; archive/restore refused");
+}
+
+static void test_upstream_side_by_side_tree(void) {
+	struct fake_fs fs;
+	struct capture cap;
+	struct cw_saves_move_req move;
+	const char* reason = NULL;
+	fake_reset(&fs);
+	fake_add(&fs, "sd:/apps/cavex", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex/boot.dol", 0, 4, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex/saves", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex/saves/.hidden", 0, 1, 0, NULL);
+	assert(run_list(&fs, &cap, "CWSAVES1 upstream_app 0 1 tree") == CW_SAVES_RC_OK);
+	assert(has(&cap, "\"root_abs\":\"sd:/apps/cavex\""));
+	assert(has(&cap, "\"count\":3,\"trailer_status\":\"PASS\""));
+	assert(!cw_saves_parse_move_header("CWARCHIVE1 archive upstream_app b 7361766573", &move, &reason));
+	assert(!cw_recrafted_write_path("sd:/apps/cavex/boot.dol"));
+	assert(fs.renames == 0 && fs.removes == 0 && fs.mkdirs == 0);
+	puts("PASS upstream side-by-side complete read-only tree");
+}
+
+static void test_legacy_sd_tree(void) {
+	const struct { const char* selector; const char* root; } cases[] = {
+		{"saves", "sd:/saves"}, {"saves_app", "sd:/apps/CavEX/saves"},
+		{"assets", "sd:/assets"}, {"texturepacks", "sd:/texturepacks"},
+		{"stats", "sd:/stats"}
+	};
+	struct fake_fs fs;
+	struct capture cap;
+	struct cw_saves_list_req req;
+	struct cw_saves_move_req move;
+	const char* reason;
+	char header[100], path[100];
+	for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		fake_reset(&fs);
+		fake_add(&fs, cases[i].root, 1, 0, 0, NULL);
+		snprintf(path, sizeof(path), "%s/file.txt", cases[i].root);
+		fake_add(&fs, path, 0, 2, 0, NULL);
+		snprintf(header, sizeof(header), "CWSAVES1 %s 0 1 tree", cases[i].selector);
+		assert(run_list(&fs, &cap, header) == CW_SAVES_RC_OK);
+		assert(has(&cap, cases[i].root));
+		assert(has(&cap, "\"count\":1,\"trailer_status\":\"PASS\""));
+		snprintf(header, sizeof(header), "CWARCHIVE1 archive %s b 776f726c64", cases[i].selector);
+		assert(!cw_saves_parse_move_header(header, &move, &reason));
+	}
+	assert(!cw_saves_parse_list_header("CWSAVES1 ASSETS 0 1 tree", &req, &reason));
+	assert(!cw_saves_parse_list_header("CWSAVES1 assets 0 1", &req, &reason));
+	assert(!cw_saves_parse_list_header("CWSAVES1 assets 0 1 hash 666f6f", &req, &reason));
+	assert(!cw_saves_parse_list_header("CWSAVES1 sd:/apps/CaveWiiStage 0 1 tree", &req, &reason));
+	assert(!cw_saves_parse_list_header("CWSAVES1 ../assets 0 1 tree", &req, &reason));
+	assert(!cw_saves_parse_list_header("CWSAVES1 assets// 0 1 tree", &req, &reason));
+	assert(!cw_saves_parse_list_header("CWSAVES1 archive 0 1 tree", &req, &reason));
+	fake_add(&fs, "sd:/stats/STAGE_TOKEN.TXT", 0, 2, 0, NULL);
+	assert(run_list(&fs, &cap, "CWSAVES1 stats 0 1 tree") == CW_SAVES_RC_ABORT);
+	assert(!has(&cap, "trailer_status"));
+}
+
+/* STAGELIST-TP: recrafted_texturepacks is a fixed, tree-only, read-only
+ * selector for sd:/apps/cavex-recrafted/texturepacks. Hidden dot entries are
+ * listed; every other mode, any spelling variant, archive/restore and any
+ * child path outside the root are refused; a refused child aborts the walk
+ * (no PASS trailer), exactly like the legacy trees. */
+static void test_app_texturepacks_tree(void) {
+	const char* R = "sd:/apps/cavex-recrafted/texturepacks";
+	struct fake_fs fs;
+	struct capture cap;
+	struct cw_saves_list_req req;
+	struct cw_saves_move_req move;
+	struct cw_saves_root r;
+	const char* reason;
+	const char* refused[] = {
+		"CWSAVES1 recrafted_texturepacks 0 1",
+		"CWSAVES1 recrafted_texturepacks 0 1 plain",
+		"CWSAVES1 recrafted_texturepacks 0 1 summary",
+		"CWSAVES1 recrafted_texturepacks 0 1 hash 426574612d312e372e33",
+		"CWSAVES1 recrafted_texturepacks 0 1 meta 426574612d312e372e33",
+		"CWSAVES1 recrafted_texturepacks 0 2 tree",
+		"CWSAVES1 recrafted_texturepacks 1 1 tree",
+		"CWSAVES1 recrafted_texturepacks 0 1 tree extra",
+		"CWSAVES1 RECRAFTED_TEXTUREPACKS 0 1 tree",
+		"CWSAVES1 recrafted_texturepacks/ 0 1 tree",
+		"CWSAVES1 recrafted_texturepacks/.. 0 1 tree",
+		"CWSAVES1 recrafted_texturepacks/../saves 0 1 tree",
+		"CWSAVES1 recrafted_texturepacks/Beta-1.7.3 0 1 tree",
+		"CWSAVES1 sd:/apps/cavex-recrafted/texturepacks 0 1 tree",
+		"CWSAVES1 texturepacks_app 0 1 tree",
+		"CWSAVES1 recrafted/texturepacks 0 1 tree",
+	};
+	assert(cw_saves_root_parse("recrafted_texturepacks", &r));
+	assert(r.kind == CW_SAVES_ROOT_APP_TEXTUREPACKS);
+	assert(!strcmp(r.abs, R));
+	assert(!cw_saves_root_is_world(&r));
+	assert(cw_saves_root_allows_tree(&r));
+	assert(cw_saves_parse_list_header("CWSAVES1 recrafted_texturepacks 0 1 tree", &req, &reason));
+	assert(req.mode == CW_SAVES_LIST_TREE);
+	for(size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i)
+		assert(!cw_saves_parse_list_header(refused[i], &req, &reason));
+	assert(!cw_saves_parse_move_header("CWARCHIVE1 archive recrafted_texturepacks b 426574612d312e372e33", &move, &reason));
+	assert(!cw_saves_parse_move_header("CWARCHIVE1 restore recrafted_texturepacks b 426574612d312e372e33", &move, &reason));
+
+	/* Child guard: strictly below the root, canonical syntax only. */
+	assert(cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacks/Beta-1.7.3/terrain.png"));
+	assert(cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacks/.beta-import-swap"));
+	assert(cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacks/.beta-import-tmp-2/a.png"));
+	assert(!cw_saves_app_texturepacks_child(R));
+	assert(!cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacks/"));
+	assert(!cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacksX/a"));
+	assert(!cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacks/../saves/w/level.dat"));
+	assert(!cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacks/a/../../stage_token.txt"));
+	assert(!cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacks//a"));
+	assert(!cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacks/a\\b"));
+	assert(!cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacks/stage_token.txt"));
+	assert(!cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacks/BETA~1/a"));
+	assert(!cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/texturepacks/trailing."));
+	assert(!cw_saves_app_texturepacks_child("sd:/apps/cavex-recrafted/saves/w/level.dat"));
+	assert(!cw_saves_app_texturepacks_child("usb:/apps/cavex-recrafted/texturepacks/a"));
+	assert(!cw_saves_app_texturepacks_child(NULL));
+
+	/* Complete listing incl. hidden dot entries, old-N archive and sizes. */
+	fake_reset(&fs);
+	fake_add(&fs, R, 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/texturepacks/Beta-1.7.3", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/texturepacks/Beta-1.7.3/terrain.png", 0, 7, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/texturepacks/Beta-1.7.3/.cavewii-pack.json", 0, 3, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/texturepacks/Beta-1.7.3-old-1", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/texturepacks/Beta-1.7.3-old-1/.cavewii", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/texturepacks/Beta-1.7.3-old-1/.cavewii/menu-background.id", 0, 5, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/texturepacks/.beta-import-tmp-1", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/texturepacks/.beta-import-swap", 0, 2, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves", 1, 0, 0, NULL);
+	fake_add(&fs, "sd:/apps/cavex-recrafted/saves/w", 0, 9, 0, NULL);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted_texturepacks 0 1 tree") == CW_SAVES_RC_OK);
+	assert(has(&cap, "\"root_abs\":\"sd:/apps/cavex-recrafted/texturepacks\""));
+	assert(has(&cap, "\"count\":8,\"trailer_status\":\"PASS\""));
+	/* ".beta-import-swap" and ".beta-import-tmp-1" as hex rel paths */
+	assert(has(&cap, "\"rel_path_hex\":\"2e626574612d696d706f72742d73776170\",\"bytes\":2,"));
+	assert(has(&cap, "\"rel_path_hex\":\"2e626574612d696d706f72742d746d702d31\",\"bytes\":0,\"sha256\":null"));
+	/* "Beta-1.7.3/terrain.png" with its size */
+	assert(has(&cap, "\"rel_path_hex\":\"426574612d312e372e332f7465727261696e2e706e67\",\"bytes\":7,"));
+	assert(!has(&cap, "7361766573")); /* nothing from saves/ */
+	assert(fs.renames == 0 && fs.removes == 0 && fs.mkdirs == 0);
+
+	/* A refused child (trailing-dot alias / token name) aborts: no trailer. */
+	fake_add(&fs, "sd:/apps/cavex-recrafted/texturepacks/Beta-1.7.3/bad.", 0, 1, 0, NULL);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted_texturepacks 0 1 tree") == CW_SAVES_RC_ABORT);
+	assert(!has(&cap, "trailer_status"));
+	fake_drop_tree(&fs, "sd:/apps/cavex-recrafted/texturepacks/Beta-1.7.3/bad.");
+	fake_add(&fs, "sd:/apps/cavex-recrafted/texturepacks/STAGE_TOKEN.TXT", 0, 1, 0, NULL);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted_texturepacks 0 1 tree") == CW_SAVES_RC_ABORT);
+	assert(!has(&cap, "trailer_status"));
+
+	/* 240/241-byte boundary: root + "/" + rel of exactly 240 bytes is listed,
+	 * 241 aborts with no PASS trailer. */
+	{
+		char p240[CW_SAVES_PATH_MAX], p241[CW_SAVES_PATH_MAX];
+		size_t rl = strlen(R) + 1;
+		fake_reset(&fs);
+		fake_add(&fs, R, 1, 0, 0, NULL);
+		snprintf(p240, sizeof p240, "%s/", R);
+		memset(p240 + rl, 'a', 240 - rl);
+		p240[240] = 0;
+		assert(strlen(p240) == 240);
+		fake_add(&fs, p240, 0, 1, 0, NULL);
+		assert(run_list(&fs, &cap, "CWSAVES1 recrafted_texturepacks 0 1 tree") == CW_SAVES_RC_OK);
+		assert(has(&cap, "\"count\":1,\"trailer_status\":\"PASS\""));
+		memcpy(p241, p240, 240);
+		p241[240] = 'b';
+		p241[241] = 0;
+		assert(strlen(p241) == 241);
+		fake_add(&fs, p241, 0, 1, 0, NULL);
+		assert(run_list(&fs, &cap, "CWSAVES1 recrafted_texturepacks 0 1 tree") == CW_SAVES_RC_ABORT);
+		assert(!has(&cap, "trailer_status"));
+	}
+
+	/* Missing root is reported, never an empty PASS. */
+	fake_reset(&fs);
+	assert(run_list(&fs, &cap, "CWSAVES1 recrafted_texturepacks 0 1 tree") == CW_SAVES_RC_FAIL);
+	puts("PASS recrafted_texturepacks read-only tree (STAGELIST-TP)");
 }
 
 int main(void) {
-	/* The Wii loader only attempts the baked write after fopen's ENOENT.
+	test_app_texturepacks_tree();
+	test_legacy_sd_tree();
+	test_upstream_side_by_side_tree();
+	test_usbread_roots();
+	test_complete_journey_tree();
+	/* The Wii loader only attempts the baked write after a missing path.
 	 * An existing empty file opens successfully and remains untouched. */
 	assert(cw_stage_token_should_bootstrap(1, ENOENT));
+	assert(cw_stage_token_should_bootstrap(1, ENOTDIR));
 	assert(!cw_stage_token_should_bootstrap(1, EIO));
 	assert(!cw_stage_token_should_bootstrap(0, 0));
 	test_root_stat_error_is_not_missing();

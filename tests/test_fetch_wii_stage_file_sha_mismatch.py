@@ -2,7 +2,7 @@
 """Host-side regression for tools/fetch_wii_stage_file.ps1's sha256 check.
 
 2026-09-02 real-Wii bug: the stage server's CWFETCH1 reply for
-sd:/cw_boot_trace.txt declared sha256 31d4118... but the bytes it actually
+sd:/apps/cavex-recrafted/cw_boot_trace.txt declared sha256 31d4118... but the bytes it actually
 streamed hashed to 094e307e... (tools/wii_stage_server/source/main.c's
 fetch_file() used three independent disk reads -- file_size_bytes(),
 hash_file_hex(), and a third fopen() for the stream -- any two of which
@@ -34,7 +34,7 @@ from pathlib import Path
 GOOD_PAYLOAD = b"phase=wii_after_fat build=abc run_id=x profile=heartbeat_selftest\n"
 # Deliberately the wrong sha256 for GOOD_PAYLOAD -- reproduces the real-Wii
 # symptom of a header/body mismatch (declared sha != hash of streamed bytes).
-WRONG_SHA = "31d41180000000000000000000000000000000000000000000000000000000"
+WRONG_SHA = "31d4118" + "0" * 57
 
 
 def read_line(conn: socket.socket) -> str:
@@ -150,7 +150,7 @@ def main() -> int:
                 "-Port",
                 str(port),
                 "-RemotePath",
-                "sd:/cw_boot_trace.txt",
+                "sd:/apps/cavex-recrafted/cw_boot_trace.txt",
                 "-OutFile",
                 str(out_file),
                 "-ConnectTimeoutSeconds",
@@ -191,7 +191,7 @@ def main() -> int:
                 "-Port",
                 str(port),
                 "-RemotePath",
-                "sd:/cw_boot_trace.txt",
+                "sd:/apps/cavex-recrafted/cw_boot_trace.txt",
                 "-OutFile",
                 str(out_file),
                 "-ConnectTimeoutSeconds",

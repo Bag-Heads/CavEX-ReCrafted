@@ -210,6 +210,18 @@ enum loading_notice_boot_choice {
 };
 enum loading_notice_boot_choice loading_notice_boot_error_choice(bool a_edge,
 	bool b_edge, bool retry_allowed);
+/* BOOTGATE: the boot credits are a FRONT-END thing. A world-entry screen
+   (screen_load_world, screen_ingame, screen_death, or screen_sound_gate
+   holding a parked world load) means a world is loaded or loading -- an
+   hw_run profile or the config `autoload` key got there without the title.
+   The cards never own input or draw there; main.c closes them for this boot
+   (no "seen" marker written). NULL is not a world-entry screen. */
+bool loading_notice_boot_world_screen(const struct screen* cur);
+/* May the credits own player 0's input this frame? `gate_active`: the cards
+   are up; `a_blocked`: the A that ended them is still held. Never on a
+   world-entry screen. */
+bool loading_notice_boot_owns_input(bool gate_active, bool a_blocked,
+	const struct screen* cur);
 /* Paint one frame with `paint` (black GUI frame already set up) and REALLY
    present it, exactly like loading_notice_present_boot. -1 headless. */
 int loading_notice_present_custom(void (*paint)(void* user), void* user);

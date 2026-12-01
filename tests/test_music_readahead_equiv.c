@@ -841,7 +841,7 @@ int main(void) {
 	/* HEADLESS (audio.enabled=off): the real decode worker runs, the voice
 	   is never opened; the scripted device above stands in for it. */
 	audio_init(false, 100);
-	/* H: the hardware run's sd:/config.json {"debug":{"music_force":"on"}}
+	/* H: the hardware run's sd:/apps/cavex-recrafted/config.json {"debug":{"music_force":"on"}}
 	   is in place BEFORE init, so init's real seeding path takes it. */
 	assert(config_set_string(&gstate.config_user, "debug.music_force", "on"));
 	audio_music_init(100);

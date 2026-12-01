@@ -665,6 +665,38 @@ static void check_missing_saves_folder(void) {
 		   "Retry\n");
 }
 
+extern bool screen_sworld_test_delete_begin(const char* path);
+extern size_t screen_sworld_test_delete_step(size_t budget, bool* active, bool* failed);
+static void check_big_delete_yields(void) {
+	char root[256], path[512];
+	test_fixture_dir("sweep_delete", root, sizeof root);
+	assert(MKDIR(root) == 0);
+	for(unsigned d = 0; d < 32; d++) {
+		snprintf(path, sizeof path, "%s/d%u", root, d);
+		assert(MKDIR(path) == 0);
+		for(unsigned f = 0; f < 128; f++) {
+			snprintf(path, sizeof path, "%s/d%u/r.%u.mcr", root, d, f);
+			FILE* out = fopen(path, "wb");
+			assert(out && fputc(0xA5, out) != EOF && fclose(out) == 0);
+		}
+	}
+	assert(screen_sworld_test_delete_begin(root));
+	struct stat st;
+	assert(stat(root, &st) == 0 && "begin must return before deleting the tree");
+	bool active = true, failed = false;
+	size_t frames = 0, work = 0;
+	while(active && frames < 10000) {
+		size_t n = screen_sworld_test_delete_step(8, &active, &failed);
+		assert(n <= 8 && !failed);
+		work += n;
+		frames++;
+	}
+	assert(!active && frames > 512 && frames < 10000 && work >= 4096);
+	assert(stat(root, &st) != 0);
+	printf("PASS C2: 4096 files/32 directories; %zu frame slices, <=8 steps/frame\n", frames);
+	test_fixture_dir_cleanup(root);
+}
+
 int main(void) {
 	test_fixture_dir("test_world_list_tmp", s_fixture_SAVES, sizeof s_fixture_SAVES);
 	test_fixture_dir("test_world_create_tmp", s_fixture_CREATE_ROOT, sizeof s_fixture_CREATE_ROOT);
@@ -685,6 +717,7 @@ int main(void) {
 	check_creative_suffix();
 	check_tutorial_hidden();
 	check_missing_saves_folder();
+	check_big_delete_yields();
 
 	printf("test_world_list_incremental: PASS\n");
 	test_fixture_dir_cleanup(SAVES);

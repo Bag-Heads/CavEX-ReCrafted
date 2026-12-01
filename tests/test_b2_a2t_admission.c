@@ -39,6 +39,7 @@
 #include "network/client_interface.h"
 #include "network/client_world_payload.h"
 #include "network/server_interface.h"
+#include "network/server_transfer.h" /* C47: CLIN_CAP_SHELL_HOLDBACK */
 #include "world.h"
 
 static unsigned failures;
@@ -219,6 +220,33 @@ static void test_capacity(void) {
 	clin_capacity_set_budget_provider(NULL);
 }
 
+/* C43: the bytes of a world in exactly the classes its capacity need counts
+ * (world_local_shared_capacity_mem1_need, world.c: chunk shells, the section
+ * dictionary, the render-view pointer lists), as currently allocated. Light
+ * stacks, far skins, entities and the payload's fixed struct are NOT in it.
+ * Independent of client_admission.c: read from the public accessors. */
+static uint64_t c43_ring_bytes(unsigned slot) {
+	struct clin_world_payload_memory m;
+	struct clin_world_payload p;
+	assert(clin_world_payload_memory(slot, &m)
+		&& clin_world_payload_of_slot(slot, &p) && p.terrain);
+	size_t align = __alignof__(struct chunk);
+	if(align < sizeof(void*))
+		align = sizeof(void*);
+	uint64_t r = m.terrain.dict_bytes + (uint64_t)m.terrain.chunks
+		* (sizeof(struct chunk) + align + sizeof(void*) + CHUNK_GUARD);
+	for(unsigned v = 0; v < WORLD_RENDER_VIEWS; v++)
+		r += p.terrain->render_views[v].capacity * sizeof(struct chunk*);
+	assert(r <= m.terrain.mem1_bytes);
+	return r;
+}
+
+static void c43_ring(uint8_t index, uint32_t gen, int radius) {
+	for(w_coord_t dz = -radius; dz <= radius; dz++)
+		for(w_coord_t dx = -radius; dx <= radius; dx++)
+			column(dx, dz, index, gen);
+}
+
 static void test_return_to_guest_world_capacity(void) {
 	/* Wii split_dims: the guest still views OW slot 0 after the host moves to
 	 * Nether slot 1. The return landing is in an already installed OW column.
@@ -252,6 +280,14 @@ static void test_return_to_guest_world_capacity(void) {
 		&& ctx->server_generation == 100 && (ctx->bound_views & 2u)
 		&& clin_world_payload_ready(0) && held_is(need.mem1_bytes,
 			need.mem2_bytes, 1));
+	/* C43: the committed Nether ticket's world (slot 1) already holds its
+	 * dictionary/render storage; the decision charges need - that. */
+	uint64_t nether_res = c43_ring_bytes(1);
+	if(nether_res > need.mem1_bytes)
+		nether_res = need.mem1_bytes;
+	const uint64_t net = need.mem1_bytes - nether_res;
+	printf("C43 return fixture: Nether resident %llu B, net held %llu B\n",
+		(unsigned long long)nether_res, (unsigned long long)net);
 	check(clin_capacity_reserve_world(0, 100, &need, &returned) == CLIN_CAP_OK
 			&& returned && held_is(need.mem1_bytes, need.mem2_bytes, 1),
 		"return to guest-bound resident OW shares capacity at captured Wii budget");
@@ -273,14 +309,33 @@ static void test_return_to_guest_world_capacity(void) {
 			"return share commits and releases without stealing Nether ownership");
 	}
 	returned = 0;
+	/* C43: a share (need 0) fits margin + net here; a NEW reservation
+	 * (need + net) does not -- the same split the captured 6432 KiB made
+	 * under the gross rule (4096 KiB + 1,247,880 <= 6432 KiB < 4096 KiB +
+	 * 2 x 1,247,880). */
+	const uint64_t share_fits_new_not
+		= CLIN_CAP_MEM1_MARGIN + net + need.mem1_bytes - 1u;
+	s_mem1 = share_fits_new_not;
 	check(clin_capacity_reserve_world(0, 99, &need, &returned)
 			== CLIN_CAP_NO_MEM1 && returned == 0,
 		"wrong generation cannot reuse the resident OW context");
-	s_mem1 = CLIN_CAP_MEM1_MARGIN + need.mem1_bytes - 1u;
+	/* C45 E2: the host alone in its committed Nether returning to the
+	 * guest's OW gets its own departing remainder credited, so the margin is
+	 * the floor there; held capacity is still enforced whenever a second
+	 * actor names the Nether (a guest entering it: no credit). */
+	s_mem1 = CLIN_CAP_MEM1_MARGIN - 1u;
 	check(clin_capacity_reserve_world(0, 100, &need, &returned)
 			== CLIN_CAP_NO_MEM1 && returned == 0,
-		"resident-world share still enforces held capacity and safety margin");
-	s_mem1 = 6432u << 10;
+		"resident-world share still enforces the safety margin");
+	clin_capacity_ticket pin = 0;
+	s_mem1 = 64u << 20;
+	assert(clin_capacity_reserve_world(1, 200, &need, &pin) == CLIN_CAP_OK && pin);
+	s_mem1 = CLIN_CAP_MEM1_MARGIN + net - 1u;
+	check(clin_capacity_reserve_world(0, 100, &need, &returned)
+			== CLIN_CAP_NO_MEM1 && returned == 0,
+		"resident-world share still enforces held capacity (Nether shared: no credit)");
+	assert(clin_capacity_release(pin));
+	s_mem1 = share_fits_new_not;
 	ctx->quiescing = true;
 	check(clin_capacity_reserve_world(0, 100, &need, &returned)
 			== CLIN_CAP_NO_MEM1 && returned == 0,
@@ -302,6 +357,663 @@ static void test_return_to_guest_world_capacity(void) {
 	assert(clin_capacity_release(nether));
 	check(held_is(0, 0, 0), "last owner release leaves no capacity held");
 	clin_capacity_set_budget_provider(NULL);
+	flag(false);
+}
+
+static enum clin_capacity_result s_c43_res;
+static clin_capacity_ticket s_c43_ticket;
+static bool c43_reply(uint32_t id, enum clin_capacity_result res,
+					  clin_capacity_ticket t) {
+	(void)id;
+	s_c43_res = res;
+	s_c43_ticket = t;
+	return true;
+}
+
+
+/* C43 (FABLE-MEMPLAN C.1): a COMMITTED ticket is charged only for the bytes
+ * of its world not yet allocated. Wii-shaped numbers: B24 build #7 request 2
+ * (host Nether -> OW return) refused CLIENT_NO_MEM1 at 5,224-5,244 KiB Arena1
+ * free; the return shares the guest-bound OW (need 0) and the only ticket held
+ * is the host's committed Nether ticket at the frozen Wii 81-column bound
+ * (1,247,880 B): 5,228 KiB - 4 MiB = 1,159,168 < 1,247,880 -> refused although
+ * that Nether ring is already allocated (outside SYS_GetArena1Size). */
+static void test_c43_net_held(void) {
+	flag(true);
+	clin_capacity_set_budget_provider(budget);
+	s_mem2 = 32u << 20;
+	const uint64_t wii_free = 5228u << 10;
+	const struct clin_capacity_need need = {.mem1_bytes = 1247880u,
+		.mem2_bytes = 1u << 20};
+	host_reset(0, 100);
+	assert(clin_world_payload_bind_view(0, 1));
+	c43_ring(0, 100, 4); /* the OW ring the guest keeps viewing */
+	clin_capacity_ticket nether = 0, ret = 0;
+	s_mem1 = 6432u << 10; /* trip 1 committed above the line on the Wii */
+	assert(clin_capacity_reserve_world(1, 200, &need, &nether) == CLIN_CAP_OK);
+	assert(clin_capacity_commit(nether));
+	host_reset(1, 200);
+	assert(clin_world_payload_primary_slot() == 1
+		&& held_is(need.mem1_bytes, need.mem2_bytes, 1));
+	/* C45: a second ticket naming the Nether (the guest entering it) keeps
+	 * the C43 net floor in force; without it E2 credits the host's own
+	 * departing remainder (test_c45_departing_credit). */
+	clin_capacity_ticket pin = 0;
+	assert(clin_capacity_reserve_world(1, 200, &need, &pin) == CLIN_CAP_OK && pin);
+
+	/* (a) Only the arrival core is installed (what COMMIT waits for:
+	 * SERVER_TRANSFER_LANDING_CORE_COLUMNS 9): the net charge is the need
+	 * minus exactly those 9 columns' bytes -- the floor still protects. */
+	c43_ring(1, 200, 1);
+	uint64_t core = c43_ring_bytes(1);
+	uint64_t net_core = need.mem1_bytes - (core < need.mem1_bytes ? core : need.mem1_bytes);
+	printf("C43 core: 9-column resident %llu B, net held %llu B (need %u)\n",
+		(unsigned long long)core, (unsigned long long)net_core, need.mem1_bytes);
+	assert(core > 0 && net_core > need.mem1_bytes / 2u);
+	s_mem1 = CLIN_CAP_MEM1_MARGIN + net_core - 1u;
+	check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_NO_MEM1
+			&& ret == 0,
+		"C43 core only: one byte under margin + (need - core) still refuses");
+	s_mem1 = CLIN_CAP_MEM1_MARGIN + net_core;
+	check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_OK && ret,
+		"C43 core only: exactly margin + (need - core) admits (RED: gross charge refuses)");
+	if(ret)
+		assert(clin_capacity_release(ret));
+	ret = 0;
+
+	/* (b) The whole r=4 Nether ring resident (the B24 return state). */
+	c43_ring(1, 200, 4);
+	uint64_t full = c43_ring_bytes(1);
+	uint64_t net_full = need.mem1_bytes - (full < need.mem1_bytes ? full : need.mem1_bytes);
+	printf("C43 full: 81-column resident %llu B, net held %llu B\n",
+		(unsigned long long)full, (unsigned long long)net_full);
+	assert(full > core);
+	s_mem1 = wii_free;
+	check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_OK && ret,
+		"C43 Wii B24 return at 5,228 KiB with the Nether ring resident admits "
+		"(RED: old rule refuses, rollback 18)");
+	if(ret)
+		assert(clin_capacity_release(ret));
+	ret = 0;
+	/* admit_diag v2 over the wire (request 2 = B24's return): gross, net,
+	 * the resident bytes subtracted and what the old rule would decide. */
+	struct hw_admit_diag rec;
+	while(clin_admit_diag_pop(&rec)) {}
+	clin_capacity_set_reply_sender(c43_reply);
+	s_c43_res = CLIN_CAP_BUSY;
+	clin_process(&(struct client_rpc) {.type = CRPC_CAPACITY_REQUEST,
+		.world_generation = 100,
+		.payload.capacity_request = {.request_id = 2, .op = CLIN_CAP_OP_RESERVE,
+			.slot = 0, .mem1_bytes = need.mem1_bytes,
+			.mem2_bytes = (uint32_t)need.mem2_bytes}});
+	uint64_t want_res = full < need.mem1_bytes ? full : need.mem1_bytes;
+	check(s_c43_res == CLIN_CAP_OK && clin_admit_diag_pop(&rec)
+			&& rec.request_id == 2 && rec.result == CLIN_CAP_OK
+			&& rec.branch == HW_ADMIT_BRANCH_SHARE_RESIDENT && rec.budget_read
+			&& rec.arena1_free == wii_free && rec.held_mem1 == need.mem1_bytes
+			&& rec.held1_gross == need.mem1_bytes && rec.resident1 == want_res
+			&& rec.held1_net == need.mem1_bytes - want_res && rec.would_refuse_old,
+		"C43 admit_diag records gross/net/resident and would_refuse_old=true");
+	if(s_c43_ticket)
+		assert(clin_capacity_release(s_c43_ticket));
+	clin_capacity_set_reply_sender(NULL);
+	if(net_full > 0) {
+		s_mem1 = CLIN_CAP_MEM1_MARGIN + net_full - 1u;
+		check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_NO_MEM1,
+			"C43 full ring: one byte under margin + net still refuses");
+	}
+	/* Genuinely short: the 4 MiB margin itself is never eaten. */
+	s_mem1 = CLIN_CAP_MEM1_MARGIN - 1u;
+	check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_NO_MEM1
+			&& ret == 0,
+		"C43 below the margin refuses whatever is resident");
+	/* gross accounting is unchanged (net is a decision value only) */
+	check(held_is(need.mem1_bytes, need.mem2_bytes, 1),
+		"C43 clin_capacity_held still reports the gross reservation");
+	assert(clin_capacity_release(pin));
+
+	/* (c) Capped at the ticket's own amount: a ticket smaller than its
+	 * resident world charges 0, never a negative (no credit to others). */
+	assert(clin_capacity_release(nether));
+	const struct clin_capacity_need tiny = {.mem1_bytes = 4096u, .mem2_bytes = 0};
+	s_mem1 = 64u << 20;
+	host_reset(0, 100);
+	nether = 0;
+	assert(clin_capacity_reserve_world(1, 200, &tiny, &nether) == CLIN_CAP_OK);
+	assert(clin_capacity_commit(nether));
+	host_reset(1, 200);
+	s_mem1 = CLIN_CAP_MEM1_MARGIN;
+	check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_OK && ret,
+		"C43 a ticket smaller than its resident ring charges 0 (capped, RED: gross refuses)");
+	if(ret)
+		assert(clin_capacity_release(ret));
+	ret = 0;
+	s_mem1 = CLIN_CAP_MEM1_MARGIN - 1u;
+	check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_NO_MEM1,
+		"C43 the cap never turns into a credit below the margin");
+	assert(clin_capacity_release(nether));
+
+	/* (d) A RESERVED (uncommitted) ticket is charged in full even when its
+	 * landing core is already resident. */
+	s_mem1 = 64u << 20;
+	host_reset(0, 100);
+	nether = 0;
+	assert(clin_capacity_reserve_world(1, 200, &need, &nether) == CLIN_CAP_OK);
+	host_reset(1, 200);
+	s_mem1 = CLIN_CAP_MEM1_MARGIN + need.mem1_bytes - 1u;
+	check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_NO_MEM1,
+		"C43 a RESERVED ticket is charged in full");
+	assert(clin_capacity_release(nether));
+
+	/* (e) The slot holds ANOTHER world than the ticket's: nothing subtracted. */
+	s_mem1 = 64u << 20;
+	host_reset(0, 100);
+	nether = 0;
+	assert(clin_capacity_reserve_world(1, 201, &need, &nether) == CLIN_CAP_OK);
+	assert(clin_capacity_commit(nether));
+	host_reset(1, 200); /* slot 1 holds generation 200, the ticket is for 201 */
+	c43_ring(1, 200, 4);
+	assert(client_ctx_registry_current(reg, 1)
+		&& client_ctx_registry_current(reg, 1)->server_generation == 200);
+	s_mem1 = CLIN_CAP_MEM1_MARGIN + need.mem1_bytes - 1u;
+	check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_NO_MEM1,
+		"C43 another world's resident bytes never reduce a ticket");
+	assert(clin_capacity_release(nether));
+	check(held_is(0, 0, 0), "C43 fixture leaves no capacity held");
+	clin_capacity_set_budget_provider(NULL);
+	flag(false);
+}
+
+/* C45 E2 (build #8 admit_diag v2, b29_d6 + b29_s3 request 2): the host's
+ * return Nether -> OW to the guest-bound, resident OW (share_resident, need
+ * 0) refused no_mem1 because held1 still charged the host's OWN departing
+ * Nether ticket remainder (Wii: need 1,258,376, resident 156,208 = the 3x3
+ * core the source drain keeps, net 1,102,168) against 5,152,768 - 4 MiB =
+ * 958,464 B headroom. The departing world cannot grow for the host once the
+ * return is reserved (server_transfer.c source_drain_step /
+ * server_transfer_source_stream_allowed) and is retired after commit, so its
+ * remainder is not charged when the host views it alone, no other ticket
+ * names it, and the request is not a guest respawn. */
+static void c45_reserve_rpc(uint32_t id, uint32_t mem1) {
+	s_c43_res = CLIN_CAP_BUSY;
+	s_c43_ticket = 0;
+	clin_process(&(struct client_rpc) {.type = CRPC_CAPACITY_REQUEST,
+		.world_generation = 100,
+		.payload.capacity_request = {.request_id = id, .op = CLIN_CAP_OP_RESERVE,
+			.slot = 0, .mem1_bytes = mem1, .mem2_bytes = 2654208u}});
+}
+
+static void c45_setup(const struct clin_capacity_need* need,
+					  clin_capacity_ticket* nether) {
+	flag(true);
+	clin_capacity_set_budget_provider(budget);
+	s_mem1 = 64u << 20;
+	s_mem2 = 32u << 20;
+	host_reset(0, 100);
+	assert(clin_world_payload_bind_view(0, 1)); /* the guest stays in OW */
+	c43_ring(0, 100, 4);
+	*nether = 0;
+	assert(clin_capacity_reserve_world(1, 200, need, nether) == CLIN_CAP_OK);
+	assert(clin_capacity_commit(*nether));
+	host_reset(1, 200);
+	c43_ring(1, 200, 1); /* the drained source: the host's 3x3 core only */
+	assert(clin_world_payload_primary_slot() == 1);
+	const struct client_world_context* n = client_ctx_registry_current(reg, 1);
+	assert(n && n->bound_views == 1u);
+}
+
+static void test_c45_departing_credit(void) {
+	const uint64_t wii_free_d6 = 5152768u, wii_free_s3 = 5271552u;
+	const uint32_t wii_need = 1258376u;
+	const struct clin_capacity_need need = {.mem1_bytes = wii_need,
+		.mem2_bytes = 2654208u};
+	clin_capacity_ticket nether = 0, ret = 0;
+	struct hw_admit_diag rec;
+	c45_setup(&need, &nether);
+	uint64_t core = c43_ring_bytes(1);
+	uint64_t net = wii_need - (core < wii_need ? core : wii_need);
+	printf("C45 Wii arithmetic: %llu - %u - held1_net(Wii 1102168) < 0 -> old/C43 "
+		   "refuse; E2: headroom %llu vs need 0. PC core resident %llu B, net %llu B\n",
+		(unsigned long long)wii_free_d6, CLIN_CAP_MEM1_MARGIN,
+		(unsigned long long)(wii_free_d6 - CLIN_CAP_MEM1_MARGIN),
+		(unsigned long long)core, (unsigned long long)net);
+	assert(net > wii_free_d6 - CLIN_CAP_MEM1_MARGIN); /* C43 alone refuses */
+
+	/* (1) RED: the exact Wii request 2 (b29_d6) admits, with the diag row. */
+	s_mem1 = wii_free_d6;
+	while(clin_admit_diag_pop(&rec)) {}
+	clin_capacity_set_reply_sender(c43_reply);
+	c45_reserve_rpc(2, wii_need);
+	bool popped = clin_admit_diag_pop(&rec);
+	check(s_c43_res == CLIN_CAP_OK && s_c43_ticket,
+		"C45 Wii b29_d6 return at 5,152,768 B admits (RED: old and C43 rules refuse)");
+	check(popped && rec.branch == HW_ADMIT_BRANCH_SHARE_RESIDENT
+			&& rec.result == CLIN_CAP_OK && rec.would_refuse_old
+			&& rec.held1_gross == wii_need && rec.held1_net == net
+			&& rec.departing_credit == net
+			&& rec.credit_guard == HW_ADMIT_CREDIT_APPLIED,
+		"C45 admit_diag: departing_credit = the Nether remainder, guard applied");
+	if(s_c43_ticket)
+		assert(clin_capacity_release(s_c43_ticket));
+	s_mem1 = wii_free_s3;
+	c45_reserve_rpc(3, wii_need);
+	check(s_c43_res == CLIN_CAP_OK && s_c43_ticket,
+		"C45 Wii b29_s3 return at 5,271,552 B admits (RED: refuses)");
+	if(s_c43_ticket)
+		assert(clin_capacity_release(s_c43_ticket));
+
+	/* (2) Genuinely short: the margin is never eaten (need 0, credit all). */
+	s_mem1 = CLIN_CAP_MEM1_MARGIN - 1u;
+	check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_NO_MEM1
+			&& ret == 0,
+		"C45 one byte under the 4 MiB margin refuses");
+	s_mem1 = CLIN_CAP_MEM1_MARGIN;
+	check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_OK && ret,
+		"C45 exactly the margin admits the zero-need return");
+	if(ret)
+		assert(clin_capacity_release(ret));
+	ret = 0;
+
+	/* (3) Respawn: a guest respawn reaching share_resident is never
+	 * credited (it is not the host leaving the Nether). */
+	s_mem1 = wii_free_d6;
+	while(clin_admit_diag_pop(&rec)) {}
+	c45_reserve_rpc(CLIN_RESPAWN_CAP_ID_BIT | 1u, wii_need);
+	popped = clin_admit_diag_pop(&rec);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && popped && rec.respawn
+			&& rec.branch == HW_ADMIT_BRANCH_SHARE_RESIDENT
+			&& rec.departing_credit == 0
+			&& rec.credit_guard == HW_ADMIT_CREDIT_RESPAWN,
+		"C45 a guest respawn gets no departing credit (refuses at the Wii budget)");
+	clin_capacity_set_reply_sender(NULL);
+
+	/* (4) Rollback after admission: the credit is decision-local. The
+	 * admitted share is released (rollback), the Nether ticket stays held in
+	 * full, the source ring restores (RESTORING) into its own ticket, and the
+	 * next decision recomputes from live residency: the credit is never more
+	 * than the ticket's still-unallocated remainder. */
+	s_mem1 = wii_free_d6;
+	assert(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_OK && ret);
+	assert(clin_capacity_release(ret)); /* the transfer rolled back */
+	ret = 0;
+	check(held_is(need.mem1_bytes, need.mem2_bytes, 1),
+		"C45 rollback: the Nether ticket is still held in full (gross)");
+	clin_capacity_ticket pin = 0;
+	s_mem1 = 64u << 20;
+	assert(clin_capacity_reserve_world(1, 200, &need, &pin) == CLIN_CAP_OK && pin);
+	s_mem1 = wii_free_d6;
+	check(clin_capacity_reserve_world(0, 100, &need, &ret) == CLIN_CAP_NO_MEM1
+			&& ret == 0,
+		"C45 rollback: a later decision without the guards charges the remainder again");
+	assert(clin_capacity_release(pin));
+	c43_ring(1, 200, 4); /* RESTORING regrew the source ring */
+	uint64_t full = c43_ring_bytes(1);
+	uint64_t net_full = wii_need - (full < wii_need ? full : wii_need);
+	while(clin_admit_diag_pop(&rec)) {}
+	clin_capacity_set_reply_sender(c43_reply);
+	c45_reserve_rpc(4, wii_need);
+	popped = clin_admit_diag_pop(&rec);
+	check(s_c43_res == CLIN_CAP_OK && popped && rec.departing_credit == net_full
+			&& rec.departing_credit <= net && rec.held1_net == net_full,
+		"C45 retry after restore: credit = need - min(need, live resident) only");
+	if(s_c43_ticket)
+		assert(clin_capacity_release(s_c43_ticket));
+	clin_capacity_set_reply_sender(NULL);
+	assert(clin_capacity_release(nether));
+	check(held_is(0, 0, 0), "C45 (1-4) leave no capacity held");
+
+	/* (5) Guest in the Nether too: the host's return to OW has no
+	 * guest-bound OW to share (branch new) and nothing is credited. */
+	c45_setup(&need, &nether);
+	guest_move(1, 200);
+	const struct client_world_context* n = client_ctx_registry_current(reg, 1);
+	assert(n && (n->bound_views & 2u));
+	s_mem1 = wii_free_d6;
+	while(clin_admit_diag_pop(&rec)) {}
+	clin_capacity_set_reply_sender(c43_reply);
+	c45_reserve_rpc(5, wii_need);
+	popped = clin_admit_diag_pop(&rec);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && popped
+			&& rec.branch != HW_ADMIT_BRANCH_SHARE_RESIDENT
+			&& rec.departing_credit == 0,
+		"C45 guest in the Nether: no departing credit, the return refuses");
+	clin_capacity_set_reply_sender(NULL);
+	assert(clin_capacity_release(nether));
+
+	/* (6) Guest ENTERING the Nether (a second ticket names it) while still
+	 * viewing OW: share_resident, guard other_ticket, no credit. */
+	c45_setup(&need, &nether);
+	pin = 0;
+	assert(clin_capacity_reserve_world(1, 200, &need, &pin) == CLIN_CAP_OK && pin);
+	s_mem1 = wii_free_d6;
+	while(clin_admit_diag_pop(&rec)) {}
+	clin_capacity_set_reply_sender(c43_reply);
+	c45_reserve_rpc(6, wii_need);
+	popped = clin_admit_diag_pop(&rec);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && popped
+			&& rec.branch == HW_ADMIT_BRANCH_SHARE_RESIDENT
+			&& rec.departing_credit == 0
+			&& rec.credit_guard == HW_ADMIT_CREDIT_OTHER_TICKET,
+		"C45 a second ticket on the departing Nether: no credit, refuses");
+	clin_capacity_set_reply_sender(NULL);
+	assert(clin_capacity_release(pin));
+	assert(clin_capacity_release(nether));
+	check(held_is(0, 0, 0), "C45 fixture leaves no capacity held");
+	s_mem1 = 64u << 20; /* later wire tests budget from the default */
+	clin_capacity_set_budget_provider(NULL);
+	flag(false);
+}
+
+/* C47 ADMITREUSE (FABLE-ADMITREUSE; build #9 b31_d6 request 3): the guest's
+ * Nether entry after the host's return is a NEW-branch reserve with no held
+ * tickets: Arena1 5,152,768 - 4 MiB = 958,464 B headroom < need 1,258,376
+ * (81 columns; 656 shells) -> no_mem1, while the chunk shell pool had
+ * [slabs 41, live 648, free 664, fallback 0]. A free slot serves a shell with
+ * no malloc, so min(free - holdback 80 - other tickets' unfilled shells, need
+ * shells) x the slot stride (1,152 on the Wii) comes off the SHELL part:
+ * 584 x 1,152 = 672,768 -> charged 585,608 <= 958,464 -> admitted. */
+/* The Wii's view (PC's 64-bit struct chunk differs): slot stride 1,152, need
+ * charge 1,252 per shell (b31_d6; world_local_shared_capacity_shell_charge). */
+static struct clin_capacity_shell_view s_c47_view;
+static void c47_view(struct clin_capacity_shell_view* out) { *out = s_c47_view; }
+static void c47_pool_set(uint32_t slabs, uint32_t live, uint32_t free_slots,
+						 uint32_t fallback) {
+	s_c47_view.pool = (struct chunk_shell_pool_stats) {.slabs = slabs,
+		.live = live, .free_slots = free_slots, .fallback_live = fallback,
+		.slab_bytes = slabs * 36896u, .slot_stride = 1152u};
+	s_c47_view.shell_charge = 1252u;
+}
+
+static void c47_reserve_rpc(uint32_t id, uint8_t slot, uint32_t gen,
+							uint32_t mem1, uint32_t shells) {
+	s_c43_res = CLIN_CAP_BUSY;
+	s_c43_ticket = 0;
+	clin_process(&(struct client_rpc) {.type = CRPC_CAPACITY_REQUEST,
+		.world_generation = gen,
+		.payload.capacity_request = {.request_id = id, .op = CLIN_CAP_OP_RESERVE,
+			.slot = slot, .mem1_bytes = mem1, .mem2_bytes = 2654208u,
+			.mem1_shells = shells}});
+}
+
+/* One wire decision; returns its admit_diag record. */
+static struct hw_admit_diag c47_decide(uint32_t id, uint8_t slot, uint32_t gen,
+									   uint32_t mem1, uint32_t shells) {
+	struct hw_admit_diag rec;
+	while(clin_admit_diag_pop(&rec)) {}
+	memset(&rec, 0, sizeof rec);
+	c47_reserve_rpc(id, slot, gen, mem1, shells);
+	bool popped = clin_admit_diag_pop(&rec);
+	assert(popped);
+	return rec;
+}
+
+static void c47_release_reply(void) {
+	if(s_c43_res == CLIN_CAP_OK && s_c43_ticket)
+		assert(clin_capacity_release(s_c43_ticket));
+	s_c43_ticket = 0;
+}
+
+/* r2 (Sol R44): the view ring's centre is its player's column. */
+static struct entity s_c47_host;
+static void c47_host_at(uint8_t index, uint32_t gen, int ring) {
+	host_reset(index, gen);
+	memset(&s_c47_host, 0, sizeof s_c47_host);
+	s_c47_host.pos[0] = 8.5f; s_c47_host.pos[1] = 70.0f; s_c47_host.pos[2] = 8.5f;
+	gstate.players[0].local_player = &s_c47_host;
+	if(ring >= 0)
+		c43_ring(index, gen, ring);
+}
+
+static void test_c47_shell_credit(void) {
+	const uint64_t wii_free = 5152768u;
+	const uint32_t need1 = 1258376u, shells = 656u;
+	struct hw_admit_diag rec;
+	struct entity* saved_player = gstate.players[0].local_player;
+	flag(true);
+	clin_capacity_set_budget_provider(budget);
+	clin_capacity_set_shell_view_provider(c47_view);
+	clin_capacity_set_reply_sender(c43_reply);
+	s_mem1 = 64u << 20;
+	s_mem2 = 32u << 20;
+	/* host back in OW (primary slot 0), its 81-column ring complete (b31_d6:
+	 * the pool's 648 live shells are exactly one 81-column ring), no ticket */
+	c47_host_at(0, 100, 4);
+	check(held_is(0, 0, 0), "C47 fixture: no ticket held (b31_d6 held1 0)");
+
+	/* (0) plumbing: the shell count and the per-shell charge are the need's */
+	uint32_t n81 = 0;
+	assert(world_local_shared_capacity_mem1_need(81, &n81));
+	uint32_t charge = world_local_shared_capacity_shell_charge();
+	printf("C47 PC need(81) %u B, shells %u x charge %u B (Wii 1,258,376 = 656 x "
+		   "1,252 + 437,064)\n", n81, world_local_shared_capacity_shells(81), charge);
+	check(world_local_shared_capacity_shells(81) == shells
+			&& world_local_shared_capacity_shells(0) == 0
+			&& (uint64_t)shells * charge < n81
+			&& (uint64_t)shells * 1252u <= need1 && CLIN_CAP_SHELL_HOLDBACK == 80u,
+		"C47 shells(81) = 656 = (81+1) x 8, inside the need; holdback 80");
+
+	/* (1) RED: b31_d6 request 3 exactly. */
+	s_mem1 = wii_free;
+	c47_pool_set(41, 648, 664, 0);
+	rec = c47_decide(3, 1, 300, need1, shells);
+	check(s_c43_res == CLIN_CAP_OK && s_c43_ticket,
+		"C47 Wii b31_d6 guest Nether entry at 5,152,768 B admits (RED: no_mem1, short 299,912)");
+	check(rec.branch == HW_ADMIT_BRANCH_NEW && rec.would_refuse_old
+			&& rec.shell_read && rec.shell_guard == HW_ADMIT_SHELL_APPLIED
+			&& rec.shell_pool[0] == 41 && rec.shell_pool[1] == 648
+			&& rec.shell_pool[2] == 664 && rec.shell_pool[3] == 0
+			&& rec.need_shells == shells && rec.shell_promised == 0
+			&& rec.shell_holdback == 80 && rec.credit_shells == 584
+			&& rec.ring_read && rec.ring_outstanding == 0
+			&& rec.credit_bytes == 672768u && rec.charged_mem1 == 585608u
+			&& rec.held1_net == 0 && rec.req_mem1 == need1,
+		"C47 admit_diag v4: credit 584 shells = 672,768 B, charged 585,608, guard applied");
+	check(held_is(need1, 2654208u, 1),
+		"C47 the ticket stores the FULL need (the credit is never stored)");
+	c47_release_reply();
+
+	/* (2) Edge: free 341 -> 261 shells = 300,672 -> charged 957,704 admits;
+	 * free 340 -> 299,520 -> charged 958,856 > 958,464 refuses. */
+	c47_pool_set(41, 971, 341, 0);
+	rec = c47_decide(4, 1, 300, need1, shells);
+	check(s_c43_res == CLIN_CAP_OK && rec.credit_shells == 261
+			&& rec.charged_mem1 == 957704u,
+		"C47 edge: 341 free shells admit (charged 957,704 <= 958,464)");
+	c47_release_reply();
+	c47_pool_set(41, 972, 340, 0);
+	rec = c47_decide(5, 1, 300, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.credit_shells == 260
+			&& rec.charged_mem1 == 958856u && rec.shell_guard == HW_ADMIT_SHELL_APPLIED
+			&& held_is(0, 0, 0),
+		"C47 edge: 340 free shells refuse (charged 958,856 > 958,464), nothing held");
+	c47_release_reply();
+
+	/* (3) Guards: each gives no credit and today's rule (refuse at b31_d6). */
+	c47_pool_set(41, 648, 664, 1);
+	rec = c47_decide(6, 1, 300, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.credit_bytes == 0
+			&& rec.charged_mem1 == need1
+			&& rec.shell_guard == HW_ADMIT_SHELL_POOL_UNHEALTHY,
+		"C47 guard: a live fallback shell -> pool_unhealthy, no credit, refuses");
+	c47_release_reply();
+	c47_pool_set(0, 0, 664, 0);
+	rec = c47_decide(7, 1, 300, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.credit_bytes == 0
+			&& rec.shell_guard == HW_ADMIT_SHELL_POOL_UNHEALTHY,
+		"C47 guard: no slab -> pool_unhealthy, no credit, refuses");
+	c47_release_reply();
+	c47_pool_set(41, 648, 664, 0);
+	rec = c47_decide(8, 1, 300, need1, 0);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.credit_bytes == 0
+			&& rec.shell_guard == HW_ADMIT_SHELL_NO_SHELL_PART,
+		"C47 guard: a request with no shell count (legacy) -> no_shell_part, refuses");
+	c47_release_reply();
+	rec = c47_decide(9, 1, 300, need1, need1 / 1252u + 1u);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.credit_bytes == 0
+			&& rec.shell_guard == HW_ADMIT_SHELL_NO_SHELL_PART,
+		"C47 guard: shells x charge > need -> no_shell_part, refuses");
+	c47_release_reply();
+	rec = c47_decide(CLIN_RESPAWN_CAP_ID_BIT | 2u, 1, 300, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.respawn && rec.credit_bytes == 0
+			&& rec.branch == HW_ADMIT_BRANCH_NEW
+			&& rec.shell_guard == HW_ADMIT_SHELL_RESPAWN,
+		"C47 guard: a guest respawn reserve -> respawn, no credit, refuses");
+	c47_release_reply();
+	c47_pool_set(41, 1280, 16, 0); /* b31_d6:449, before the host's return */
+	rec = c47_decide(10, 1, 300, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.credit_bytes == 0
+			&& rec.shell_guard == HW_ADMIT_SHELL_ZERO_AVAIL,
+		"C47 guard: 16 free shells (< holdback) -> zero_avail, refuses");
+	c47_release_reply();
+
+	/* (4) Share branch: a second ticket for the held slot's world gets no
+	 * shell credit (guard branch, pool not read). */
+	c47_pool_set(41, 648, 664, 0);
+	s_mem1 = 64u << 20;
+	rec = c47_decide(11, 1, 300, need1, shells);
+	clin_capacity_ticket owner = s_c43_ticket;
+	assert(s_c43_res == CLIN_CAP_OK && owner);
+	rec = c47_decide(12, 1, 300, need1, shells);
+	check(s_c43_res == CLIN_CAP_OK && rec.branch == HW_ADMIT_BRANCH_SHARE_HELD
+			&& !rec.shell_read && rec.credit_bytes == 0
+			&& rec.shell_guard == HW_ADMIT_SHELL_BRANCH,
+		"C47 guard: a share decision -> branch, no shell credit");
+	c47_release_reply();
+
+	/* (5) Shells promised to another ticket come off first. The owner ticket
+	 * (656 shells, RESERVED, nothing resident) is in slot 1; the host moves
+	 * there (primary 1) and a NEW reserve names slot 0 at another world. */
+	c47_host_at(1, 300, 4); /* its ring complete: only the ticket's promise */
+	assert(clin_world_payload_primary_slot() == 1);
+	rec = c47_decide(13, 0, 400, need1, shells);
+	check(rec.branch == HW_ADMIT_BRANCH_NEW && rec.shell_promised == shells
+			&& rec.credit_shells == 0 && rec.shell_guard == HW_ADMIT_SHELL_ZERO_AVAIL,
+		"C47 guard: another RESERVED ticket's 656 unfilled shells -> avail 0, no credit");
+	c47_release_reply();
+	uint64_t held1 = rec.held1_net;
+	s_mem1 = CLIN_CAP_MEM1_MARGIN + held1 + need1 - 1u; /* fits only with credit */
+	rec = c47_decide(14, 0, 400, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.shell_guard == HW_ADMIT_SHELL_ZERO_AVAIL,
+		"C47 promised: 664 free - 80 - 656 promised refuses one byte under the full need");
+	c47_release_reply();
+	c47_pool_set(41, 648, 664 + shells, 0);
+	rec = c47_decide(15, 0, 400, need1, shells);
+	check(s_c43_res == CLIN_CAP_OK && rec.shell_promised == shells
+			&& rec.credit_shells == 584 && rec.credit_bytes == 672768u,
+		"C47 promised: 1,320 free - 80 - 656 promised = 584 credited, admits");
+	c47_release_reply();
+	/* The owner commits: its world's resident chunks leave the promise
+	 * (recomputed from live residency at every decision). */
+	assert(clin_capacity_commit(owner));
+	c47_pool_set(41, 648, 800, 0);
+	s_mem1 = 64u << 20;
+	rec = c47_decide(16, 0, 400, need1, shells);
+	struct clin_world_payload_memory m;
+	assert(clin_world_payload_memory(1, &m));
+	check(m.terrain.chunks == 648u && rec.shell_promised == shells - 648u
+			&& rec.ring_outstanding == 0 && rec.credit_shells == shells,
+		"C47 promised: a COMMITTED ticket's resident chunks are not promised again");
+	c47_release_reply();
+	assert(clin_capacity_release(owner));
+
+	/* (6) Rollback / retry: the credit is decision-local. An admitted ticket
+	 * released (rollback) leaves nothing; a retry with fewer free shells is
+	 * credited only what the pool holds now; an admitted ticket's own shells
+	 * are promised to every later decision. */
+	c47_host_at(0, 100, 4);
+	s_mem1 = wii_free;
+	c47_pool_set(41, 648, 664, 0);
+	rec = c47_decide(17, 1, 300, need1, shells);
+	clin_capacity_ticket first = s_c43_ticket;
+	assert(s_c43_res == CLIN_CAP_OK && first && rec.credit_shells == 584);
+	assert(clin_capacity_release(first)); /* the transfer rolled back */
+	check(held_is(0, 0, 0), "C47 rollback: nothing held after the release");
+	c47_pool_set(41, 971, 341, 0);
+	rec = c47_decide(18, 1, 300, need1, shells);
+	check(s_c43_res == CLIN_CAP_OK && rec.credit_shells == 261
+			&& rec.charged_mem1 == 957704u,
+		"C47 retry: credit recomputed from the pool now (261, not the earlier 584)");
+	c47_release_reply();
+	c47_pool_set(41, 648, 664, 0);
+	clin_capacity_ticket keep = 0;
+	s_mem1 = 64u << 20;
+	struct clin_capacity_need nd = {.mem1_bytes = need1, .mem2_bytes = 2654208u,
+		.mem1_shells = shells};
+	assert(clin_capacity_reserve_world(1, 300, &nd, &keep) == CLIN_CAP_OK && keep);
+	c47_host_at(1, 300, 4);
+	rec = c47_decide(19, 0, 400, need1, shells);
+	check(rec.shell_promised == shells && rec.credit_shells == 0,
+		"C47 an admitted (credited) ticket's own shells are promised to the next decision");
+	c47_release_reply();
+	assert(clin_capacity_release(keep));
+	check(held_is(0, 0, 0), "C47 fixture leaves no capacity held");
+
+	/* (7) r2, Sol R44 exactly: the host returned to a distant spot of the
+	 * resident OW with 25/81 columns installed (presentation needs radius 2;
+	 * the rest streams later, unticketed); the guest (its 72-shell source
+	 * core) then asks for the Nether. 27 slabs, 272 live, 592 free. Without
+	 * the ring demand: credit 512 -> charged 668,552 <= 958,464 -> admitted,
+	 * though the host still needs 448 shells. With it: 592 - 80 - 448 = 64
+	 * shells = 73,728 -> charged 1,184,648 -> refused. */
+	c47_host_at(0, 500, 2);
+	s_mem1 = wii_free;
+	c47_pool_set(27, 272, 592, 0);
+	rec = c47_decide(20, 1, 600, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.ring_read
+			&& rec.ring_outstanding == 448u && rec.credit_shells == 64u
+			&& rec.charged_mem1 == 1184648u && held_is(0, 0, 0),
+		"C47 r2 Sol R44: an unfinished host ring (25/81) takes 448 shells first -> refuses (RED: admits, charged 668,552)");
+	c47_release_reply();
+	/* The request's OWN actor leaving that world keeps only its arrival core
+	 * (source drain): the host's transfer hold with this request id. */
+	clin_process(&(struct client_rpc) {.type = CRPC_TRANSFER_HOLD,
+		.payload.transfer_hold = {.request_id = 21, .actor_slot = 0,
+			.actor_generation = 0, .begin = true}});
+	assert(clin_transfer_actor_held(0) && clin_transfer_actor_request_id(0) == 21u);
+	rec = c47_decide(22, 1, 600, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.ring_outstanding == 448u,
+		"C47 r2: another request's hold does not shrink the host's ring target");
+	c47_release_reply();
+	rec = c47_decide(21, 1, 600, need1, shells);
+	check(s_c43_res == CLIN_CAP_OK && rec.ring_outstanding == 0
+			&& rec.credit_shells == 512u && rec.charged_mem1 == 668552u,
+		"C47 r2: the requesting actor's own source view counts its 3x3 core only");
+	c47_release_reply();
+	clin_process(&(struct client_rpc) {.type = CRPC_TRANSFER_HOLD,
+		.payload.transfer_hold = {.request_id = 21, .actor_slot = 0,
+			.actor_generation = 0, .begin = false}});
+	assert(!clin_transfer_actor_held(0));
+	/* Unreadable ring: no credit (ring_unknown). A fresh OW generation with
+	 * its ring complete (the b31_d6 shape again). */
+	c47_host_at(0, 700, 4);
+	c47_pool_set(41, 648, 664, 0);
+	gstate.players[0].local_player = NULL;
+	rec = c47_decide(23, 1, 800, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.credit_bytes == 0
+			&& rec.shell_guard == HW_ADMIT_SHELL_RING_UNKNOWN,
+		"C47 r2 guard: a live view without a player -> ring_unknown, no credit, refuses");
+	c47_release_reply();
+	gstate.players[0].local_player = &s_c47_host;
+	rec = c47_decide(24, 1, 800, need1, shells + COLUMN_HEIGHT);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.credit_bytes == 0
+			&& rec.shell_guard == HW_ADMIT_SHELL_RING_UNKNOWN,
+		"C47 r2 guard: a shell count that is no square ring -> ring_unknown, refuses");
+	c47_release_reply();
+	rec = c47_decide(25, 1, 800, need1, shells);
+	if(s_c43_res != CLIN_CAP_OK)
+		printf("C47 r2 b31 recheck: res %u guard %u ring %u promised %u credit %u\n",
+			(unsigned)s_c43_res, rec.shell_guard, rec.ring_outstanding,
+			rec.shell_promised, rec.credit_shells);
+	check(s_c43_res == CLIN_CAP_OK && rec.credit_shells == 584u,
+		"C47 r2: b31_d6 (rings complete) still admits after the guards");
+	c47_release_reply();
+	check(held_is(0, 0, 0), "C47 r2 fixture leaves no capacity held");
+	gstate.players[0].local_player = saved_player;
+
+	clin_capacity_set_reply_sender(NULL);
+	clin_capacity_set_shell_view_provider(NULL);
+	clin_capacity_set_budget_provider(NULL);
+	s_mem1 = 64u << 20;
 	flag(false);
 }
 
@@ -438,10 +1150,38 @@ static void test_wire(void) {
 	cap_rpc(44, CLIN_CAP_OP_RELEASE, 0, 0, 0, t);
 	check(s_rep_id == 44 && s_rep_res == CLIN_CAP_BUSY,
 		  "W1 a stale ticket answers BUSY");
+	struct hw_admit_diag rec;
+	while(clin_admit_diag_pop(&rec)) {}
+	/* C42: the server's note names the actor and dimensions of request 45. */
+	clin_admit_diag_note_request(45, HW_ADMIT_ACTOR_HOST, -1, 0);
 	cap_rpc(45, CLIN_CAP_OP_RESERVE, 1, 200u << 20, 0, 0);
 	check(s_rep_id == 45 && s_rep_res == CLIN_CAP_NO_MEM1 && s_rep_ticket == 0
 			  && held_is(0, 0, 0),
 		  "W2 a refusal is replied with its reason, nothing held");
+	check(clin_admit_diag_pop(&rec) && rec.request_id == 45 && rec.op == CLIN_CAP_OP_RESERVE
+			  && rec.result == CLIN_CAP_NO_MEM1 && rec.branch == HW_ADMIT_BRANCH_NEW
+			  && rec.actor == HW_ADMIT_ACTOR_HOST && rec.from_dim == -1 && rec.to_dim == 0
+			  && rec.budget_read && rec.arena1_free == s_mem1 && rec.held_mem1 == 0
+			  && rec.margin_mem1 == CLIN_CAP_MEM1_MARGIN && rec.req_mem1 == (200u << 20)
+			  && rec.ctx_read && rec.ticket == 0 && !rec.respawn
+			  && !clin_admit_diag_pop(&rec),
+		  "C42 a NO_MEM1 refusal records request/actor/dims/branch/free/held/margin/need");
+	cap_rpc(48, CLIN_CAP_OP_RESERVE, 0, 1u << 20, 0, 0);
+	check(clin_admit_diag_pop(&rec) && rec.request_id == 48
+			  && rec.result == CLIN_CAP_BAD_SLOT && rec.branch == HW_ADMIT_BRANCH_NONE
+			  && !rec.budget_read && !rec.ctx_read && rec.actor == HW_ADMIT_ACTOR_UNKNOWN
+			  && rec.from_dim == HW_ADMIT_DIM_UNKNOWN,
+		  "C42 a refusal before the budget records no invented values");
+	cap_rpc(49, CLIN_CAP_OP_COMMIT, 0, 0, 0, 12345);
+	check(clin_admit_diag_pop(&rec) && rec.request_id == 49
+			  && rec.op == CLIN_CAP_OP_COMMIT && rec.result == CLIN_CAP_BUSY
+			  && rec.branch == HW_ADMIT_BRANCH_OP,
+		  "C42 a refused COMMIT (unknown ticket) is recorded");
+	for(uint32_t i = 0; i < CLIN_ADMIT_DIAG_RING + 2u; i++)
+		cap_rpc(60 + i, CLIN_CAP_OP_RESERVE, 0, 1u << 20, 0, 0);
+	check(clin_admit_diag_pop(&rec) && rec.request_id == 62 && rec.lost == 2,
+		  "C42 a full ring keeps the newest records and counts the lost");
+	while(clin_admit_diag_pop(&rec)) {}
 	s_rep_refuse = 1;
 	cap_rpc(46, CLIN_CAP_OP_RESERVE, 1, 1u << 20, 0, 0);
 	check(s_rep_id == 46 && s_rep_res == CLIN_CAP_OK && held_is(0, 0, 0),
@@ -591,6 +1331,9 @@ int main(void) {
 	reg = clin_world_contexts();
 	test_capacity();
 	test_return_to_guest_world_capacity();
+	test_c43_net_held();
+	test_c45_departing_credit();
+	test_c47_shell_credit();
 	test_landing();
 	test_wire();
 	test_final_contract();

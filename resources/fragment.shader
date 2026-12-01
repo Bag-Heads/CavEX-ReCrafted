@@ -33,7 +33,13 @@ uniform vec3 tint_modulate;
 
 varying vec3 v_pos;
 varying vec4 v_color;
+varying vec4 v_untinted;
 varying vec2 v_texcoord;
+
+// SEASONAL leaf lights (gfx_tint_mask): where the mask is non-zero the
+// fragment takes the light-only colour (no biome tint). Off by default.
+uniform sampler2D tint_mask;
+uniform bool enable_tint_mask;
 
 void main() {
 	vec4 tex_color = vec4(1.0);
@@ -52,7 +58,11 @@ void main() {
 	if(enable_fog)
 		v_fog = clamp((length(fog_delta + v_pos.xz) - fog_distance * 0.25) / (fog_distance * 0.75), 0.0, 1.0);
 
-	vec4 frag = v_color * tex_color;
+	vec4 lit = v_color;
+	if(enable_tint_mask && enable_texture
+	   && texture2D(tint_mask, v_texcoord).r > 0.5)
+		lit = v_untinted;
+	vec4 frag = lit * tex_color;
 	// Per-channel MULTIPLY (fleece colour): lit*tex*modulate. Identity (1,1,1) is a no-op.
 	// Applied BEFORE the lerp so a draw can be both modulated and flashed.
 	frag.rgb *= tint_modulate;

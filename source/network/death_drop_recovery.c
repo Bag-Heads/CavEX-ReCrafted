@@ -124,6 +124,26 @@ static bool item_equal(struct item_data a, struct item_data b) {
 		&& a.durability == b.durability;
 }
 
+/* C37 r2 (Sol R34): a journaled post-close container slot replaces the
+ * durable one unless both hold the same stack INCLUDING its tag. Two named
+ * swords with equal id/Count/Damage swapped between an open chest and the
+ * hotbar otherwise left the old sword in the chest while it also dropped
+ * (duplicated) and the other one's tag was lost. Handles are deduplicated by
+ * template (item_nbt_capture: same_template), so equal handles <=> equal
+ * template bytes. Pinned stacks (255) and v2/v3 journals keep the old
+ * id/Count/Damage rule: a pinned or untagged journal stack cannot prove the
+ * durable bytes wrong. */
+static bool container_item_equal(const struct death_drop_journal* journal,
+								 struct item_data disk,
+								 struct item_data recorded) {
+	if(!item_equal(disk, recorded))
+		return false;
+	if(!journal->tags_recorded || item_data_pinned(&disk)
+	   || item_data_pinned(&recorded))
+		return true;
+	return disk.nbt_record == recorded.nbt_record;
+}
+
 static bool region_path_status(string_t world_name,
 							   enum world_dim dimension, w_coord_t chunk_x,
 							   w_coord_t chunk_z, bool* exists) {
@@ -255,8 +275,8 @@ static bool clear_legacy_container_sources(
 		= (size_t)MAX_CHESTS * sizeof(struct complex_block_pos);
 	const size_t item_bytes = (size_t)MAX_CHESTS * MAX_CHEST_SLOTS
 		* sizeof(struct item_data);
-	struct complex_block_pos* positions = mem2_alloc(pos_bytes);
-	struct item_data* items = mem2_alloc(item_bytes);
+	struct complex_block_pos* positions = mem2_alloc_tagged(pos_bytes, MEM2_T_DEATH_DROP);
+	struct item_data* items = mem2_alloc_tagged(item_bytes, MEM2_T_DEATH_DROP);
 	if(!positions || !items) {
 		mem2_free_sized(positions, pos_bytes);
 		mem2_free_sized(items, item_bytes);
@@ -333,7 +353,7 @@ static bool apply_container_slots(
 				   || furnace->z != slot->owner_z)
 					continue;
 				found = true;
-				if(!item_equal(
+				if(!container_item_equal(journal,
 					   furnace->items[slot->owner_slot], slot->item)) {
 					furnace->items[slot->owner_slot] = slot->item;
 					*changed = true;
@@ -355,7 +375,7 @@ static bool apply_container_slots(
 				   || dispenser->z != slot->owner_z)
 					continue;
 				found = true;
-				if(!item_equal(
+				if(!container_item_equal(journal,
 					   dispenser->items[slot->owner_slot], slot->item)) {
 					dispenser->items[slot->owner_slot] = slot->item;
 					*changed = true;
@@ -373,7 +393,8 @@ static bool apply_container_slots(
 				   || chest->z != slot->owner_z)
 					continue;
 				found = true;
-				if(!item_equal(chest->items[slot->owner_slot], slot->item)) {
+				if(!container_item_equal(
+					   journal, chest->items[slot->owner_slot], slot->item)) {
 					chest->items[slot->owner_slot] = slot->item;
 					*changed = true;
 				}
@@ -638,7 +659,7 @@ bool death_drop_recover_if_needed(string_t world_name,
 		return false;
 	bool ok = false;
 	enum death_drop_journal_load_result loaded
-		= death_drop_journal_load(world_name, journal);
+		= death_drop_journal_load_tags(world_name, journal);
 	if(loaded == DEATH_DROP_JOURNAL_LOAD_NONE) {
 		ok = true;
 		goto done;
@@ -649,7 +670,7 @@ bool death_drop_recover_if_needed(string_t world_name,
 	const size_t chunk_capacity = DEATH_DROP_JOURNAL_MAX_RECORDS * 2
 		+ DEATH_DROP_JOURNAL_MAX_CONTAINER_SLOTS;
 	const size_t chunk_bytes = chunk_capacity * sizeof(struct recovery_chunk);
-	struct recovery_chunk* chunks = mem2_alloc(chunk_bytes);
+	struct recovery_chunk* chunks = mem2_alloc_tagged(chunk_bytes, MEM2_T_DEATH_DROP);
 	if(!chunks)
 		goto done;
 	size_t chunk_count = collect_chunks(journal, chunks);

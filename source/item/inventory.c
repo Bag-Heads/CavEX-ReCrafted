@@ -57,7 +57,9 @@ static bool inventory_init_common(struct inventory* inv,
 	inv->items = s_inventory_alloc(sizeof(struct item_data) * capacity);
 
 	if(!inv->items)
-		return false;
+		return false; /* before `invalidated` is written: guest_restore_window
+					   * (server_local_guest.c) tells this allocation failure
+					   * from an on_create refusal by that */
 	/* ZERO the slots: this is a plain malloc, and every reader treats the
 	 * array as authoritative item state. Uninitialised slots are heap garbage
 	 * that can read as REAL items -- caught 2026-08-04 when a fresh harness
@@ -311,7 +313,12 @@ static bool inventory_pick_item(struct inventory* inv, size_t slot) {
 
 static bool inventory_pick_item_split(struct inventory* inv, size_t slot) {
 	if(inv->picked_item.id == 0 && inv->items[slot].id != 0) {
-		if(inv->items[slot].count == 1)
+		/* PR-SAVE-B: a Count-0 stack (imported; Beta keeps it as an ordinary
+		 * stack) is taken WHOLE: Container.java:143-144 asks for
+		 * (0 + 1) / 2 = 0 and decrStackSize hands over the whole stack when
+		 * stackSize <= the request (InventoryPlayer.java:202-207,
+		 * TileEntityChest.java:35-40). Splitting it would copy the stack. */
+		if(inv->items[slot].count <= 1)
 			return inventory_pick_item(inv, slot);
 
 		int total = inv->items[slot].count;
@@ -337,6 +344,8 @@ static bool inventory_place_item(struct inventory* inv, size_t slot, bool right)
 	if(dest->id == cursor->id && dest->nbt_record == cursor->nbt_record && def
 	   && (!def->has_subtypes || dest->durability == cursor->durability)) {
 		int take = right ? 1 : cursor->count;
+		/* A Count-0 cursor (imported) has nothing to give one of. */
+		if(take > cursor->count) take = cursor->count;
 		int room = def->max_stack - dest->count;
 		if(take > room) take = room;
 		/* Invalid imported over-limit stacks must not wrap a negative split. */
@@ -344,10 +353,17 @@ static bool inventory_place_item(struct inventory* inv, size_t slot, bool right)
 		dest->count += take;
 		cursor->count -= take;
 		if(!cursor->count) inventory_clear_picked_item(inv);
-	} else if(!dest->id && right) {
+	} else if(!dest->id && right && cursor->count > 1) {
 		*dest = *cursor;
 		dest->count = 1;
-		if(!--cursor->count) inventory_clear_picked_item(inv);
+		cursor->count--;
+	} else if(!dest->id && right) {
+		/* PR-SAVE-B r2: a cursor of 1 or an imported Count 0 moves whole.
+		 * Placing "one" from Count 0 would wrap the uint8 cursor to 255
+		 * (Beta reaches -1 here, its negative-stack exploit; signed
+		 * difference pending): the stack moves as it is, no copy. */
+		*dest = *cursor;
+		inventory_clear_picked_item(inv);
 	} else {
 		struct item_data previous = *dest;
 		*dest = *cursor;
@@ -361,10 +377,14 @@ bool inventory_action(struct inventory* inv, struct server_player* player,
 	assert(inv && slot < inv->capacity);
 	assert(player || !inv->logic);
 
-	bool result = !item_data_pinned(&inv->items[slot])
-		&& !item_data_pinned(&inv->picked_item);
+	bool result = !inventory_click_pin_refused(inv, slot);
 
-	if(inv->logic && inv->logic->pre_action
+	/* N1STONE r2: a pinned slot or cursor refuses the whole click, the
+	 * window's own pre_action included: pre_action performs output takes
+	 * itself (inventory_click.c furnace/crafting output), so calling it on a
+	 * refused click cleared a pinned furnace output, and the unreadable
+	 * record it held was deleted on the next save. */
+	if(result && inv->logic && inv->logic->pre_action
 	   && !inv->logic->pre_action(inv, player, slot, right, changes))
 		result = false;
 

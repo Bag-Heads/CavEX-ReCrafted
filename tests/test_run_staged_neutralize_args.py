@@ -4,7 +4,7 @@ hardening (2026-09-02, cw_run_args.txt hardening lane).
 
 Background (see PROJECT_MEMORY.md / the lane task): a boot that dies before
 reaching hw_run_parse_file's post-FAT read (source/game/hw_run.c) never runs
-the consume-once delete of sd:/apps/CavEX/cw_run_args.txt, so a staged,
+the consume-once delete of sd:/apps/cavex-recrafted/cw_run_args.txt, so a staged,
 fully-valid-looking profile from an earlier, interrupted run can linger on
 the card and accidentally arm the NEXT boot. run_staged_wii_hardware.ps1 now
 wraps the stage+collect flow in a try/finally that neutralizes
@@ -25,7 +25,7 @@ Two scenarios, one mock stage server flavor each:
      picked port) -> collect_staged_wii.ps1's own first-heartbeat/connect
      timeout produces a FAIL (or no verdict file at all, if the collector
      errors out before writing one) -> the script must open a SECOND stage
-     connection and PUT "#\\n" over sd:/apps/CavEX/cw_run_args.txt.
+     connection and PUT "#\\n" over sd:/apps/cavex-recrafted/cw_run_args.txt.
   2. Same staging, but -NoCollect is passed -> the script must exit right
      after staging WITHOUT ever opening that second connection, leaving the
      originally staged (real, armed) content in place.
@@ -213,6 +213,7 @@ def run_staged(repo: Path, powershell: str, dol: Path, stage_port: int,
         [
             powershell, "-NoProfile", "-ExecutionPolicy", "Bypass",
             "-File", "tools/run_staged_wii_hardware.ps1",
+            "-ExpectedBuild", "abc1234_01.02",
             "-WiiHost", "127.0.0.1",
             "-StagePort", str(stage_port),
             "-TelemetryPort", str(telemetry_port),
@@ -266,16 +267,16 @@ def test_fail_before_launch_neutralizes(repo: Path, powershell: str) -> None:
 
     assert events == [
         "auth",
-        "stage sd:/apps/CavEX/boot.dol",
-        "stage sd:/apps/CavEX/cw_run_args.txt",
+        "stage sd:/apps/cavex-recrafted/boot.dol",
+        "stage sd:/apps/cavex-recrafted/cw_run_args.txt",
         "runprep",
         "run",
         "neutralize-auth",
-        "neutralize sd:/apps/CavEX/cw_run_args.txt",
+        "neutralize sd:/apps/cavex-recrafted/cw_run_args.txt",
     ], events
 
-    armed_content = writes["sd:/apps/CavEX/cw_run_args.txt"][0]
-    neutralized_content = writes["sd:/apps/CavEX/cw_run_args.txt"][1]
+    armed_content = writes["sd:/apps/cavex-recrafted/cw_run_args.txt"][0]
+    neutralized_content = writes["sd:/apps/cavex-recrafted/cw_run_args.txt"][1]
     assert b"--cw-run-id" in armed_content, armed_content
     assert neutralized_content == b"#\n", neutralized_content
     assert "[run-staged] cw_run_args.txt neutralized" in output, output
@@ -306,8 +307,8 @@ def test_nocollect_does_not_neutralize(repo: Path, powershell: str) -> None:
 
     assert events == [
         "auth",
-        "stage sd:/apps/CavEX/boot.dol",
-        "stage sd:/apps/CavEX/cw_run_args.txt",
+        "stage sd:/apps/cavex-recrafted/boot.dol",
+        "stage sd:/apps/cavex-recrafted/cw_run_args.txt",
         "runprep",
         "run",
     ], events
@@ -319,7 +320,7 @@ def test_nocollect_does_not_neutralize(repo: Path, powershell: str) -> None:
     # instead.
     assert "[run-staged] run did not reach normal completion" not in output, output
     assert "cw_run_args.txt neutralized" not in output, output
-    assert len(writes["sd:/apps/CavEX/cw_run_args.txt"]) == 1
+    assert len(writes["sd:/apps/cavex-recrafted/cw_run_args.txt"]) == 1
     print("PASS test_nocollect_does_not_neutralize")
 
 
@@ -349,7 +350,7 @@ def test_far_view_distance_forwarded(repo: Path, powershell: str) -> None:
         sys.stderr.write(output)
         raise AssertionError("-FarViewDistance run unexpectedly failed")
 
-    armed_content = writes["sd:/apps/CavEX/cw_run_args.txt"][0]
+    armed_content = writes["sd:/apps/cavex-recrafted/cw_run_args.txt"][0]
     assert b"--cw-far-view-distance 8" in armed_content, armed_content
     print("PASS test_far_view_distance_forwarded")
 
@@ -378,7 +379,7 @@ def test_far_view_distance_absent_by_default(repo: Path, powershell: str) -> Non
         sys.stderr.write(output)
         raise AssertionError("default (no -FarViewDistance) run unexpectedly failed")
 
-    armed_content = writes["sd:/apps/CavEX/cw_run_args.txt"][0]
+    armed_content = writes["sd:/apps/cavex-recrafted/cw_run_args.txt"][0]
     assert b"--cw-far-view-distance" not in armed_content, armed_content
     print("PASS test_far_view_distance_absent_by_default")
 
@@ -407,7 +408,7 @@ def test_far_storage_forwarded(repo: Path, powershell: str) -> None:
         sys.stderr.write(output)
         raise AssertionError("-FarStorage run unexpectedly failed")
 
-    armed_content = writes["sd:/apps/CavEX/cw_run_args.txt"][0]
+    armed_content = writes["sd:/apps/cavex-recrafted/cw_run_args.txt"][0]
     assert b"--cw-far-storage skin" in armed_content, armed_content
     print("PASS test_far_storage_forwarded")
 
@@ -435,7 +436,7 @@ def test_far_storage_absent_by_default(repo: Path, powershell: str) -> None:
         sys.stderr.write(output)
         raise AssertionError("default (no -FarStorage) run unexpectedly failed")
 
-    armed_content = writes["sd:/apps/CavEX/cw_run_args.txt"][0]
+    armed_content = writes["sd:/apps/cavex-recrafted/cw_run_args.txt"][0]
     assert b"--cw-far-storage" not in armed_content, armed_content
     print("PASS test_far_storage_absent_by_default")
 
@@ -461,7 +462,7 @@ def test_far_send_and_seed_forwarded(repo: Path, powershell: str) -> None:
         sys.stderr.write(proc.stdout)
         raise AssertionError("far-send/seed forwarding run unexpectedly failed")
 
-    armed_content = writes["sd:/apps/CavEX/cw_run_args.txt"][0]
+    armed_content = writes["sd:/apps/cavex-recrafted/cw_run_args.txt"][0]
     assert b"--cw-far-send-near-owed 16" in armed_content, armed_content
     assert b"--cw-seed 12345" in armed_content, armed_content
     print("PASS test_far_send_and_seed_forwarded")
@@ -493,7 +494,7 @@ def test_settle_and_carve_census_forwarded(repo: Path, powershell: str) -> None:
         sys.stderr.write(proc.stdout)
         raise AssertionError("-Settle/-CarveCensus run unexpectedly failed")
 
-    armed_content = writes["sd:/apps/CavEX/cw_run_args.txt"][0]
+    armed_content = writes["sd:/apps/cavex-recrafted/cw_run_args.txt"][0]
     assert b"--cw-settle" in armed_content, armed_content
     assert b"--cw-carve-census" in armed_content, armed_content
     assert b"--cw-tps-cpu" not in armed_content, armed_content
@@ -524,7 +525,7 @@ def test_settle_and_carve_census_absent_by_default(repo: Path,
         raise AssertionError(
             "default (no -Settle/-CarveCensus) run unexpectedly failed")
 
-    armed_content = writes["sd:/apps/CavEX/cw_run_args.txt"][0]
+    armed_content = writes["sd:/apps/cavex-recrafted/cw_run_args.txt"][0]
     assert b"--cw-settle" not in armed_content, armed_content
     assert b"--cw-carve-census" not in armed_content, armed_content
     print("PASS test_settle_and_carve_census_absent_by_default")
@@ -550,7 +551,7 @@ def test_none_stages_exact_noop(repo: Path, powershell: str) -> None:
         sys.stderr.write(proc.stdout)
         raise AssertionError("-Profile none run unexpectedly failed")
 
-    armed_content = writes["sd:/apps/CavEX/cw_run_args.txt"][0]
+    armed_content = writes["sd:/apps/cavex-recrafted/cw_run_args.txt"][0]
     assert armed_content == b"noop\n", armed_content
     assert "plain-play mode" in proc.stdout, proc.stdout
     print("PASS test_none_stages_exact_noop")

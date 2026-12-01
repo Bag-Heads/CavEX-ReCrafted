@@ -297,11 +297,19 @@ static bool chest_archive_write_impl(const struct te_store* st,
 									 struct item_data* items, string_t path,
 									 enum world_dim dim) {
 	assert(pos && items && path);
-	/* The legacy six-byte flat format cannot represent opaque NBT. */
-	for(size_t k=0;k<MAX_CHESTS*MAX_CHEST_SLOTS;k++)
-		if(items[k].nbt_record
-		   && !cba_foreign_row(st, TE_KIND_CHEST, pos, k / MAX_CHEST_SLOTS))
-			return false;
+	/* PRSAVE (2026-11-10): the flat six-byte row written below IS Beta's
+	 * three-scalar ItemStack form -- ItemStack.writeToNBT (ItemStack.java:95-100)
+	 * writes only id/Count/Damage into a compound holding just Slot, and every
+	 * other key is runtime-only. So a live chest row carrying an item tag
+	 * (nbt_record 1..254 template, or 255 pinned) is NOT a reason to refuse:
+	 * Beta would simply write the scalars and drop the tag on its next save.
+	 * Refusing here made a single such item block EVERY save of the world
+	 * forever. Write the scalars as held and the nbt_record byte as 0; the
+	 * lossless item copy lives in the region TileEntities written earlier in the
+	 * same checkpoint (server_local.c:18715 before :18736) and wins over
+	 * chests.dat at the same position on load (docs/chest_store_redesign.md:99,
+	 * :132). Existing chests.dat files all carry 0 in that byte, so canonical
+	 * worlds stay byte-identical (test_archive_write_preserves_input golden). */
 	if(!cba_test_write_allowed())
 		return false;
 
@@ -349,6 +357,13 @@ static bool chest_archive_write_impl(const struct te_store* st,
 			memset(row, 0, sizeof(row));
 		else
 			memcpy(row, items + i * MAX_CHEST_SLOTS, sizeof(row));
+		/* PRSAVE (2026-11-10): the handle byte is runtime-only: Beta's flat
+		 * ItemStack form is the three scalars (ItemStack.java:95-100), the
+		 * lossless item bytes live in the region TileEntities, and the read
+		 * path clears it anyway (chest_archive_read :439). Persist 0 so a
+		 * reload never sees a stale handle. */
+		for(size_t s = 0; s < MAX_CHEST_SLOTS; s++)
+			row[s].nbt_record = 0;
 		swap_endianness(NULL, 0, row, MAX_CHEST_SLOTS, true);
 		ok = fwrite(row, sizeof(row), 1, f) == 1;
 	}

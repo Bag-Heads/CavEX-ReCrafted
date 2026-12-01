@@ -37,8 +37,8 @@ enum {
 /* spaced-paths (2026-10-30): the SAME rules, for every path-carrying verb.
  *
  * The CWSTAGE4 put header "CWSTAGE4 <size> <sha> <path>" was parsed with
- * sscanf("%255s") too, so putting ".../saves/CaveWii Tutorial/level.dat"
- * wrote a stray FILE "sd:/apps/CavEX/saves/CaveWii". A path argument
+ * sscanf("%255s") too, so putting ".../saves/CavEX Tutorial/level.dat"
+ * wrote a stray FILE "sd:/apps/cavex-recrafted/saves/CavEX". A path argument
  * is now one of:
  *   - the LAST argument, unquoted: the rest of the line (inner spaces kept,
  *     trailing blanks trimmed) -- CWFETCH1, CWSTAGE*, CWDELETE1;

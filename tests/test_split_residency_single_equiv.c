@@ -143,6 +143,10 @@ static void bytes_at(const void* ptr, size_t n, const char* field,
 static void observe(const struct client_rpc* rpc, void* user) {
 	(void)user;
 	clin_drain_discard();
+	/* FIRE-OVERLAY (B48 bug 2): the solo host's presentation-only burning
+	 * flag (CRPC_LOCAL_PLAYER_FIRE, on change) is new to this stream; it stays
+	 * out of the digest so the pin still proves every other RPC unchanged. */
+	if(rpc->type == CRPC_LOCAL_PLAYER_FIRE) return;
 	calls++;
 	if(rpc->type == CRPC_UNLOAD_CHUNK) unloads++;
 	uint32_t type = rpc->type;
@@ -479,8 +483,11 @@ int main(void) {
 	 * parent-single-attr.log,moving-single-attr.log,head-single-attr.log}.
 	 * Native GDB: the old baseline assertion called UCRT abort (0xc0000409).
 	 */
+	/* Re-pin 2026-11-07 (SPAWNER-R2, TRIAGE-STAGED.md): the spawner tick loop adds 2 cosmetic
+	 * CRPC_SPAWNER RPCs (1228 -> 1230 records); with those removed the stream matches HEAD record
+	 * for record. Previous pin 0x30a9fe4e7e8885a3. */
 	const uint64_t baseline = getenv("CW_CAPTURE_SINGLE_GOLDEN") ? a
-		: UINT64_C(0x30a9fe4e7e8885a3);
+		: UINT64_C(0x54bf2b59373ed223);
 	if(!getenv("CW_CAPTURE_SINGLE_GOLDEN"))
 		assert(a == baseline);
 #ifndef CW_CAPTURE_PINNED_BASELINE

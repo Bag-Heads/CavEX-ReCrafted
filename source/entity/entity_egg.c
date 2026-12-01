@@ -29,10 +29,8 @@
 	  - on ANY hit (block or entity), server side: rand.nextInt(8)==0 -> 1
 	    chicken, NESTED rand.nextInt(32)==0 -> 4 (net 1/256); FULL-GROWN
 	    chickens (no babies in b1.7.3), spawned at the egg position. Then 8
-	    "snowballpoof" particles + setEntityDead. v2 particle substitution: no
-	    snowballpoof sprite exists, so ONE CRPC_SMOKE_PUFF (the nearest existing
-	    render-thread particle helper) marks the impact -- documented cosmetic
-	    stand-in, not simulation.
+	    "snowballpoof" particles + setEntityDead. The single world-scoped
+	    CRPC_SMOKE_PUFF requests all eight item-atlas fragments on the client.
 	  - Beta's onCollideWithPlayer arrow-pickup remnant is DEAD CODE (inGround is
 	    never set in play) -- deliberately not ported.
 
@@ -242,10 +240,11 @@ static void egg_impact_spawn(struct entity* e, struct server_local* s) {
 				s, server_local_entity_world(s, e),
 				(vec3) {e->pos[0], e->pos[1], e->pos[2]}, MONSTER_CHICKEN);
 	}
-	/* Beta: 8x "snowballpoof". v2: one render-thread smoke puff (documented
-	 * cosmetic substitution -- see the file header). */
+	/* EntitySnowball:157 / EntityEgg:170: eight snowball item fragments
+	 * on the render thread; impact/chick RNG and entity removal unchanged. */
 	server_local_send_entity(s, e, (struct client_rpc) {
 		.type = CRPC_SMOKE_PUFF,
+		.payload.smoke_puff.effect = CLIENT_PARTICLE_SNOWBALL,
 		.payload.smoke_puff.pos = {e->pos[0], e->pos[1], e->pos[2]},
 		.payload.smoke_puff.intensity = 1.0f,
 	});
@@ -259,12 +258,40 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 	assert(e && s);
 
 	glm_vec3_copy(e->pos, e->pos_old);
+	/* EntityEgg/EntitySnowball.java:91 -> Entity.java:168-198,543-545:
+	 * inherited water/flow/entry runs before movement and impact RNG. */
+	const bool in_water = server_local_splash_tick(s, e, &e->base_was_in_water);
 	if(e->pos[1] < -64.0F)
 		return true; // Entity.onEntityUpdate:222-224, before egg motion
-	glm_vec3_copy(e->vel, planned_travel);
-
-	if(e->data.egg.age < INT32_MAX)
+	/* C35 r2: EntitySnowball.onUpdate after super.onUpdate (EntitySnowball.
+	 * java:124-150): shake counts down; a stuck snowball stays put while its
+	 * tile still holds inTile and dies at 1200 ticks in the ground; once the
+	 * tile changes it falls free with motion scaled by rand.nextFloat()*0.2
+	 * and both tick counters restart. Only a loaded Beta record is ever
+	 * stuck (in_ground starts false). */
+	if(e->data.egg.shake > 0)
+		e->data.egg.shake--;
+	if(e->data.egg.in_ground) {
+		struct server_world* gw = server_local_entity_world(s, e);
+		struct block_data here = {0};
+		int tile = gw && server_world_get_block(gw, e->data.egg.x_tile,
+			e->data.egg.y_tile, e->data.egg.z_tile, &here) ? here.type : 0;
+		if(tile != e->data.egg.in_tile) {
+			e->data.egg.in_ground = false;
+			e->vel[0] *= jrand_next_float(&e->gameplay_rng) * 0.2F;
+			e->vel[1] *= jrand_next_float(&e->gameplay_rng) * 0.2F;
+			e->vel[2] *= jrand_next_float(&e->gameplay_rng) * 0.2F;
+			e->data.egg.ticks_in_ground = 0;
+			e->data.egg.age = 0;
+		} else {
+			if(++e->data.egg.ticks_in_ground == 1200)
+				return true;
+			return false;
+		}
+	} else if(e->data.egg.age < INT32_MAX)
 		e->data.egg.age++;
+
+	glm_vec3_copy(e->vel, planned_travel);
 
 	/* Substepped move + sweep (the arrow's anti-tunneling fix): at 1.5 launch
 	 * speed a single-tick move can skip a thin wall the Beta swept ray would
@@ -352,7 +379,15 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 						s, mob, e->data.egg.thrower_actor);
 				enum monster_damage_result result
 					= entity_monster_apply_damage(mob, 0, false);
-				if(result == MONSTER_DAMAGE_FRESH) {
+				/* C35 r3 (R33 P1): owner UINT32_MAX is Beta's null thrower
+				 * (an imported or reloaded snowball, whose thrower Beta never
+				 * saves, EntitySnowball.java:236-254; a dispensed one).
+				 * attackEntityFrom(null, 0) still hurts, but EntityLiving
+				 * applies no knockback without a source (EntityLiving.java:
+				 * 318-332) and EntityMob sets no target (riddenByEntity ==
+				 * null == entity returns first, EntityMob.java:55-67). */
+				if(result == MONSTER_DAMAGE_FRESH
+				   && e->data.egg.owner_id != UINT32_MAX) {
 					/* S1-a2: knockback points away from the THROWER, and the
 					 * retaliation latch names the thrower. Beta passes
 					 * `this.owner` as the damage source [740c583
@@ -400,19 +435,9 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 		}
 	}
 
-	/* Beta order: drag first, THEN gravity (motionY = motionY*drag - 0.03).
-	 * Water selects the 0.8 drag; the foot-cell probe is the engine's standard
-	 * body_in_water approximation of Beta's bbox isInWater (the mob-tick
-	 * precedent). [740c583: EntityEgg.onUpdate tail] */
-	float drag = EGG_AIR_DRAG;
-	{
-		struct block_data foot;
-		if(server_world_get_block(block_world(s), (w_coord_t)floorf(e->pos[0]),
-								  (w_coord_t)floorf(e->pos[1]),
-								  (w_coord_t)floorf(e->pos[2]), &foot)
-		   && (foot.type == BLOCK_WATER_FLOW || foot.type == BLOCK_WATER_STILL))
-			drag = EGG_WATER_DRAG;
-	}
+	/* Egg.java:201 / Snowball.java:188: isInWater reads the inherited
+	 * tick-start verdict, then drag precedes gravity. */
+	float drag = in_water ? EGG_WATER_DRAG : EGG_AIR_DRAG;
 	e->vel[0] *= drag;
 	e->vel[1] *= drag;
 	e->vel[2] *= drag;
@@ -466,6 +491,11 @@ static void entity_thrown_init(uint32_t id, struct entity* e, bool server,
 	/* S1-a2: stamped by the throw site; host zero value is the default. */
 	e->data.egg.thrower_actor = ACTOR_IDENT_HOST;
 	e->data.egg.age = 0;
+	e->data.egg.x_tile = e->data.egg.y_tile = e->data.egg.z_tile = -1;
+	e->data.egg.in_tile = 0;
+	e->data.egg.shake = 0;
+	e->data.egg.in_ground = false;
+	e->data.egg.ticks_in_ground = 0;
 	glm_vec3_copy(e->pos, e->network_pos);
 }
 

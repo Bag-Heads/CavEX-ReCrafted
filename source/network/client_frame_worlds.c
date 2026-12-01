@@ -221,12 +221,41 @@ size_t clin_frame_build(const struct clin_frame_worlds* f, size_t tokens,
 	 * second builder gets exactly tokens minus what the first consumed. One
 	 * payload (always the case with the flag OFF): the whole budget, as
 	 * before. */
+	/* GUEST-RESPAWN-STUCK: a respawn waiting in the SECOND world is served
+	 * first -- its arrival core's never-meshed chunks get the first pick of
+	 * the tokens and of the mesher's free entries, before player 0's world
+	 * builds. The reserve below does not cover it: pending[] counts lod 0
+	 * work only (the core's edge columns can be lod 1), and a reserve is
+	 * worth nothing when the first builder takes the entries that came back.
+	 * Only the core's chunks, while they have no mesh (an OOM retry or a
+	 * removed mesh brings one back): not a hard latency bound for player 0. */
+	/* At most half the tokens (rounded up): the respawn's disk is the whole
+	 * server-view ring (the full wait), so player 0's world keeps a share
+	 * while entries are plentiful; when they are scarce the respawn still has
+	 * the first pick. */
+	/* And by turns counted in dispatched jobs (world_respawn_priority_turn):
+	 * after three frames on which the pre-pass really sent a job, player 0's
+	 * world builds first until it has sent one itself, so it is served even
+	 * when a single mesher entry comes back per frame. */
+	const bool respawn_pair = f->n_live == 2 && build[1] && f->respawn_camera
+		&& f->respawn_live_index == 1;
+	const bool respawn_first = respawn_pair
+		&& world_respawn_priority_turn(f->live[1], true);
+	if(respawn_first) {
+		size_t share = tokens - tokens / 2;
+		size_t left = world_build_respawn_first_meshes(f->live[1], share);
+		world_respawn_priority_note(f->live[1], true, left < share, false);
+		tokens -= share - left;
+	}
 	size_t reserve = f->n_live == 2 && build[1] && pending[1] > 0
 		? tokens / 2 : 0;
 	size_t first_budget = tokens - reserve;
 	size_t first_remaining = world_build_chunks(
 		f->live[0], first_budget,
 		world_band2_allow_far(pending[0], f->live[0]->build_frame));
+	if(respawn_pair && !respawn_first)
+		world_respawn_priority_note(f->live[1], true, false,
+									first_remaining < first_budget);
 	if(f->n_live == 2 && build[1])
 		(void)world_build_chunks(
 			f->live[1], first_remaining + reserve,

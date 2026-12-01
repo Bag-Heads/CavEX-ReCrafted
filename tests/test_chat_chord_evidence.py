@@ -260,7 +260,7 @@ class ChatChordEvidenceTest(unittest.TestCase):
         named[0]['username'] = mod.chat_login_username('chord')
         # Even with a valid login username the number itself is out of the
         # login series -- that is what the 101 offset buys.
-        self.assertIn('contract=104 is not one of [1, 2]',
+        self.assertIn('contract=104 is not one of [1, 2, 3]',
                       login.verdict(named, run_id='chord'))
         # ... and with the number forced into the login series the chord
         # markers are still outside the login contract. Contract 104 moved the

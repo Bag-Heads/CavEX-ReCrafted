@@ -1,0 +1,9 @@
+Read-only migration fixtures: config-0.1.0.json from d476a7cb1:config_wii.json; config-0.1.1.json from 6900161ab:config_wii.json. They are the defaults at the corresponding VERSION bump commits, not reconstructed JSON.
+
+release-config-0.1.0.json reproduces e00ad0a10^:tools/make_release.sh:697-715 exactly: parse that commit's config_wii.json, set paths.texturepack=assets and paths.worlds=saves, serialize with json.dumps(indent=4) plus LF. That packager shipped the same config.json at the root and apps/CavEX. Tests also exercise byte-exact CRLF copies of each fixture.
+release-config-0.1.0-initial.json applies the same packager recipe to d476a7cb1:config_wii.json, covering the initial 0.1.0 defaults as well as the last snapshot before shipping config.json was removed.
+
+Shipped tutorial identities (UPGFIX, `shipped_world` in source/platform/storage_migrate.c): the SHA-256 of the copier's inventory text of the tutorial folder exactly as the public zip ships it. The text is `D ` + LF, then for each entry in byte order `F <size> <sha256> <relative path>` + LF, or `D <relative path>` + LF followed by that folder's entries. Both releases ship only `level.dat` and `region/r.0.0.mcr`, identical at the card root and under `apps/CavEX/`.
+- 0.1.0 (faad2a0, `saves/CaveWii Tutorial`): level.dat 360 B 3aeb81b0d60ed1dd996f5b6ed952a2d4a4ca7656559aa351707ba8c853967f09, region 4202496 B 55b3265ae218581f058db53fc6b63a22f79bd54aaaa47bd56758ce7f20762110, identity 7d4c1b294a7376d902ea268729e4f6dc65910a60be7f9da6d97665e0af34149d.
+- 0.1.1 (94b8ec6, `saves/CavEX Tutorial`): level.dat 360 B 3aeb81b0d60ed1dd996f5b6ed952a2d4a4ca7656559aa351707ba8c853967f09, region 4202496 B c3aab91c74384efb98e30fc298511f8de1ae470292ec71a3273b42ee2c289749, identity 0b17787e131a58ded1fdcd34d205a4b58d973032b1c494db3e507acce0772f58.
+A copy that differs from these in any byte, or has any extra file, is published as "(other copy)".

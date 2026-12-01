@@ -268,6 +268,7 @@ static void install_far(struct server_local* s) {
 
 struct census {
 	size_t sections, chunks, server_chunks, gpu, mem2;
+	size_t entity_index_vectors;
 	size_t view_count[2], view_capacity[2];
 #ifdef _WIN32
 	struct pc_heap_stats heap;
@@ -280,6 +281,21 @@ static struct census census(struct server_local* s) {
 		.server_chunks = dict_server_chunks_size(s->worlds[0].chunks),
 		.mem2 = mem2_stat_alloc_calls() - mem2_stat_free_calls(),
 	};
+	/* Section-index vectors follow current actor/entity membership, including
+	 * vertical section changes. Empty old sections are now reclaimed. Keep
+	 * exact equality for all other MEM2 owners instead of treating a freed
+	 * index vector as a resident-ring leak. The index has its own growth test. */
+	for(unsigned slot = 0; slot < SERVER_LOCAL_WORLD_SLOTS; slot++) {
+		if(!s->entity_sections_ready[slot]) continue;
+		dict_entity_sections_it_t si;
+		for(dict_entity_sections_it(si, s->entity_sections[slot]);
+			!dict_entity_sections_end_p(si); dict_entity_sections_next(si)) {
+			struct server_entity_section* sec = dict_entity_sections_ref(si)->value;
+			result.entity_index_vectors += sec && sec->ids;
+		}
+	}
+	assert(result.mem2 >= result.entity_index_vectors);
+	result.mem2 -= result.entity_index_vectors;
 	dict_wsection_it_t it;
 	for(dict_wsection_it(it, gstate.world.sections);
 		!dict_wsection_end_p(it); dict_wsection_next(it)) {
@@ -388,9 +404,9 @@ int main(void) {
 	install_far(s);
 	struct census baseline = census(s);
 	assert(baseline.sections > 0 && baseline.gpu > 0);
-	printf("baseline sections=%zu chunks=%zu server=%zu gpu=%zu mem2=%zu",
+	printf("baseline sections=%zu chunks=%zu server=%zu gpu=%zu mem2=%zu index_vectors=%zu",
 		baseline.sections, baseline.chunks, baseline.server_chunks,
-		baseline.gpu, baseline.mem2);
+		baseline.gpu, baseline.mem2, baseline.entity_index_vectors);
 #ifdef _WIN32
 	printf(" heap=%zu ws=%zu", baseline.heap.blocks, baseline.heap.working_set);
 #endif
@@ -429,9 +445,9 @@ int main(void) {
 		assert(dict_far_sent_size(s->worlds[0].far_sent) == 0);
 		install_far(s);
 		struct census after = census(s);
-		printf("respawn %u sections=%zu chunks=%zu server=%zu gpu=%zu mem2=%zu",
+		printf("respawn %u sections=%zu chunks=%zu server=%zu gpu=%zu mem2=%zu index_vectors=%zu",
 			death, after.sections, after.chunks, after.server_chunks,
-			after.gpu, after.mem2);
+			after.gpu, after.mem2, after.entity_index_vectors);
 #ifdef _WIN32
 		printf(" heap=%zu ws=%zu", after.heap.blocks, after.heap.working_set);
 #endif

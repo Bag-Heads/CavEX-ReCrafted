@@ -35,6 +35,7 @@
 #include "../game_state.h"
 #include "screen.h"
 #include "widget_osk.h"
+#include "screen_world_editor.h" /* UI card 04 */
 
 /* Beta GuiRenameWorld [740c583]: title "Rename World" at h/4-60+20
  * (0xFFFFFF), "Enter world name" label (0xA0A0A0) at (w/2-100, 47), ONE
@@ -46,10 +47,15 @@
  * FOLDER does not change (level.dat's LevelName is rewritten in place).
  * '\r' presses Rename; Cancel returns to the parent.
  *
- * ADAPTED (carve-out #2): the approved frontend keyboard supplies real
- * middle insertion and caret movement. OSK cells and physical typing share
- * the frontend mutator. Native length, trim, folder and save semantics stay
- * above; Cancel and physical ESC return without saving. */
+ * ADAPTED (carve-out #2): the on-screen keyboard. DESIGN-BUILD 11-22 wave 2:
+ * Rename is the SAME world-name editor as Create's (r21 "worldname", the r20
+ * keyboard: OSK_FRONT_PROFILE_NAME20) with the strip "Rename world" and the
+ * commit key "Rename". The name is edited at its end, as Beta's field is with
+ * a pad (no caret keys). OSK cells and physical typing share the frontend
+ * mutator. Native length, trim, folder and save semantics stay above; Cancel
+ * and physical ESC return without saving. Unlike Create there is no default
+ * name: a name that trims to nothing keeps the Rename key dark (Beta's
+ * Rename.enabled rule). */
 
 #define RWORLD_NAME_MAX 32 /* [740c583 GuiRenameWorld.initGui] */
 
@@ -109,6 +115,10 @@ static void screen_rworld_reset(struct screen* s, int width, int height) {
 
 	snprintf(name_buf, sizeof(name_buf), "%s", prefill_buf);
 	osk_frontend_reset(&osk, name_buf, sizeof(name_buf), RWORLD_NAME_MAX, 0, false);
+	/* The commit key reads "Rename" (bA-astra-rename.png; lead, R-UI04a
+	 * P2-4). Every other caller of the shared keyboard keeps "Done". */
+	osk_frontend_set_done_label(&osk, "Rename");
+	osk_frontend_set_profile(&osk, OSK_FRONT_PROFILE_NAME20);
 	rename_latch = false;
 	pointer_available = false;
 	rename_failed = false;
@@ -146,21 +156,24 @@ static void rworld_try_rename(void) {
  * this screen's real trim/save operation, Cancel changes neither name nor folder. */
 static void screen_rworld_update(struct screen* s, float dt) {
 	(void)s; (void)dt;
+	bool was_valid = osk.rest.valid;
 	pointer_available = input_pointer(&pointer_x,&pointer_y,&pointer_angle);
 	struct input_player_frame scratch;
 	enum osk_event ev=osk_frontend_update_owned(&osk,gfx_width(),gfx_height(),
 		osk_frontend_input_frame(&scratch),true,pointer_available,pointer_x,pointer_y,true,rworld_enabled());
+	/* THE POINTER RULE, case 4 (R-UI04a P2-2): the frame the pointer is LOST
+	 * ends the one highlight on the safe answer, Back (it writes nothing),
+	 * never on the Rename key that commits -- whatever else the frame
+	 * carried, a D-pad press included. The keyboard already refuses A on
+	 * that frame and on the frame the pointer comes back. */
+	if(was_valid && !osk.rest.valid) {
+		osk.target = OSK_FRONT_CANCEL;
+		osk.origin = GUTIL_MENU_ORIGIN_DEFAULT;
+	}
 	if(ev==OSK_EV_DONE) rworld_try_rename();
 	else if(ev==OSK_EV_CANCEL) rworld_leave(&screen_select_world);
 	else if(ev==OSK_EV_CHANGED) rename_failed=false;
 	/* OSK_EV_NEXT is inert: Rename has only one field. */
-}
-static int rw_d(int value,int height) {
-	return (int)((float)value*(height>0?height:480)/480.0F+.5F);
-}
-static int rw_x(int value,int width,int height) {
-	int ox=(width-rw_d(640,height))/2;
-	return (ox>0?ox:0)+rw_d(value,height);
 }
 /* A bare Remote cannot own gameplay input, so it has no player frame.
  * Keep this editor's presentation useful before assignment as well. Resolve
@@ -189,39 +202,23 @@ static void rworld_prompt_frame(struct input_player_frame* prompts) {
 
 static void screen_rworld_render2D(struct screen* s,int width,int height) {
 	(void)s;
-	if(!fep_backdrop(width,height,90)) gutil_bg();
-	struct fep_rect panel=fep_rect(rw_x(20,width,height),rw_d(16,height),rw_d(600,height),rw_d(448,height));
-	fep_paper(panel); fep_bevel(panel);
-	gutil_text_rgb(rw_x(32,width,height),rw_d(28,height),"Rename world",rw_d(27,height),false,53,53,53);
-	char count[32]; snprintf(count,sizeof(count),"%u / %u",(unsigned)strlen(name_buf),RWORLD_NAME_MAX);
-	int count_font=rw_d(14,height);
-	gutil_text_rgb(rw_x(608,width,height)-gutil_font_width(count,count_font),rw_d(37,height),count,count_font,false,53,53,53);
-	struct fep_rect field=fep_rect(rw_x(32,width,height),rw_d(76,height),rw_d(576,height),rw_d(52,height));
-	fep_fill(field,0x19,0x1A,0x17,255);
-	fep_outline(field,rw_d(1,height),85,85,85,255);
-	fep_fill(fep_rect(field.x,field.y+field.h-rw_d(2,height),field.w,rw_d(2,height)),184,188,178,255);
-	int pad=rw_d(16,height),font=rw_d(20,height),caret_w=rw_d(2,height);
-	size_t start=osk_frontend_reveal(&osk,font,field.w-2*pad-caret_w);
-	int text_x=field.x+pad,text_y=field.y+(field.h-font)/2;
-	gfx_scissor(true,(uint32_t)text_x,(uint32_t)field.y,(uint32_t)(field.w-2*pad),(uint32_t)field.h);
-	gutil_text_rgb(text_x,text_y,name_buf+start,font,false,244,244,237);
-	int caret_x=text_x;
-	for(size_t i=start;i<osk.caret;i++) { char ch[2]={name_buf[i],0}; caret_x+=gutil_font_width(ch,font); }
-	fep_fill(fep_rect(caret_x,text_y,caret_w,font),255,255,160,255);
-	gfx_scissor(false,0,0,0,0);
-	if(rename_failed)
-		gutil_text_rgb(rw_x(32,width,height),rw_d(136,height),"Could not rename this world. Try again.",rw_d(14,height),false,121,44,37);
+	if(!fep_backdrop(width,height,FEP_BACKDROP_WASH_MENU)) gutil_bg();
 	struct input_player_frame prompts; rworld_prompt_frame(&prompts);
-	static const enum input_button roles[] = {IB_GUI_PREVIOUS, IB_GUI_PAGE,
-		IB_GUI_CLICK_ALT, IB_INVENTORY, IB_GUI_QUICK_MOVE};
-	for(size_t k = 0; k < sizeof(roles) / sizeof(roles[0]); k++)
-		osk.prompt_glyphs[k] = prompts.glyphs[roles[k]];
-	osk_frontend_render(&osk,width,height,rworld_enabled());
-	osk_frontend_hint_row(&osk,&prompts,width,height);
+	/* Cancel (Back) changes neither the name nor the folder; a failed write
+	 * keeps the editor up and says so. */
+	screen_world_editor_draw20(&osk, width, height, "Rename world", NULL,
+		rworld_enabled(),
+		rename_failed ? "Could not rename this world. Try again." : NULL,
+		&prompts);
 	if(pointer_available) {
 		gfx_bind_texture(&texture_pointer);
 		gutil_texquad_rt_any(pointer_x,pointer_y,glm_rad(pointer_angle),0,0,256,256,48*GFX_GUI_SCALE,48*GFX_GUI_SCALE);
 	}
+}
+
+/* Test hook (test_ui_lock_world_forms): the live keyboard, read-only. */
+const struct osk_frontend* screen_rworld_test_osk(void) {
+	return &osk;
 }
 
 struct screen screen_rename_world = {

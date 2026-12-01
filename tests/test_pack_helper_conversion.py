@@ -46,7 +46,7 @@ class PackHelperConversionTests(unittest.TestCase):
     def test_map_is_versioned_and_explicit(self):
         conversion_map = load_map()
         self.assertEqual(conversion_map["schema_version"], 1)
-        self.assertEqual(conversion_map["release_version"], "0.1.1")
+        self.assertEqual(conversion_map["release_version"], "0.1.2")
         self.assertEqual(conversion_map["release_version"],
                          (Path(__file__).resolve().parents[1] / "VERSION")
                          .read_text(encoding="utf-8").strip())
@@ -64,7 +64,17 @@ class PackHelperConversionTests(unittest.TestCase):
         # colour maps accept HD packs' integer-scaled copies (NEAREST sample
         # back to 256x256), because an unconvertible pack file now stops the
         # import instead of silently falling back.
-        self.assertEqual(conversion_map["map_revision"], "1.4.0")
+        # 1.4.0 -> 1.5.0: BOAT adds the player's 64x32 boat model sheet.
+        # 1.5.0 -> 1.6.0 (2026-11-22, EA-BOAT): a pack without a boat sheet now
+        # falls back to the bundled Earth & Ash CC0 one (assets/item/boat.png)
+        # instead of the untextured model; before this no set had one.
+        # 1.6.0 -> 1.7.0 (2026-11-23, PARITY-HANDSON): misc/pumpkinblur.png,
+        # Beta's worn-pumpkin blur (GuiIngame.renderPumpkinBlur, 256x256 in
+        # the owned jar). No bundled set has one: fallback "none" = no blur.
+        # 1.7.0 -> 1.8.0 (2026-11-23, EA-PUMPKINBLUR): Earth & Ash now has its
+        # own CC0 worn-pumpkin view (assets/misc/pumpkinblur.png, 256x256), so
+        # a pack without the sheet falls back to it: fallback "bundled".
+        self.assertEqual(conversion_map["map_revision"], "1.8.0")
         for entry in conversion_map["assets"].values():
             for key in ("source_names", "required", "fallback", "strategy",
                         "canonical_size", "supported_scales"):
@@ -100,6 +110,9 @@ class PackHelperConversionTests(unittest.TestCase):
     def test_canonical_dimensions_match_every_tracked_runtime_asset(self):
         assets = Path(__file__).resolve().parents[1] / "assets"
         for path, entry in load_map()["assets"].items():
+            # A fallback-"none" asset has no bundled file and must stay absent
+            # here. None is left since EA-PUMPKINBLUR drew the worn-pumpkin view.
+            self.assertNotEqual(entry["fallback"], "none", path)
             with Image.open(assets / path) as image:
                 if path in self.CC0_DEFAULT_DIFFERS:
                     # Still a real assertion: the exception is pinned to the
@@ -170,6 +183,34 @@ class PackHelperConversionTests(unittest.TestCase):
         self.assertEqual(bundled.size, (32, 32))
         self.assertIsNotNone(bundled.convert("RGBA").crop((0, 0, 16, 5)).getbbox())
         self.assertIsNotNone(bundled.convert("RGBA").crop((0, 5, 5, 10)).getbbox())
+
+    def test_boat_is_a_beta_64x32_sheet_from_the_players_pack(self):
+        # Beta RenderBoat.func_157_a: /item/boat.png; TexturedQuad: UV /64,/32.
+        entry = load_map()["assets"]["item/boat.png"]
+        self.assertEqual(entry["source_names"], ["item/boat.png"])
+        self.assertFalse(entry["required"])  # partial texture packs are allowed
+        # EA-BOAT (2026-11-22): the bundled Earth & Ash boat sheet is the fallback.
+        self.assertEqual(entry["fallback"], "bundled")
+        self.assertEqual(entry["strategy"], "sheet")
+        self.assertEqual(entry["canonical_size"], [64, 32])
+        bundled = Image.open(Path(__file__).resolve().parents[1] / "assets/item/boat.png")
+        self.assertEqual((bundled.mode, bundled.size), ("RGBA", (64, 32)))
+        self.assertEqual(entry["supported_scales"], [1, 2, 4, 8])
+        # Generated asymmetric test art, never a Mojang texture.
+        image = Image.new("RGBA", (64, 32), (19, 73, 131, 255))
+        image.paste((211, 23, 47, 255), (1, 2, 13, 9))
+        image.paste((0, 0, 0, 0), (31, 17, 64, 32))
+        native = png(image)
+        self.assertIs(convert_image(native, "item/boat.png"), native)
+        for scale in (2, 4, 8):
+            hd = png(image.resize((64 * scale, 32 * scale), Image.Resampling.NEAREST))
+            for look in ("crisp", "smooth"):
+                with self.subTest(scale=scale, look=look):
+                    result = decoded(convert_image(hd, "item/boat.png", look))
+                    self.assertEqual(result.size, image.size)
+                    self.assertEqual(result.tobytes(), image.tobytes())
+        with self.assertRaises(ConversionError):
+            convert_image(png(Image.new("RGBA", (64, 64))), "item/boat.png")
 
     def test_non_square_canonical_takes_one_uniform_scale_only(self):
         """w/cw == h/ch, and that one factor must be a supported scale."""

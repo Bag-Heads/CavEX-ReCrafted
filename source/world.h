@@ -179,7 +179,9 @@ struct world_lease_owner {
 	void* user;
 };
 
+struct client_spawner;
 struct world {
+	struct client_spawner* spawners; /* main-thread tile presentation */
 	struct column_light_publication* settled_light; /* MAIN owns after ingress */
 	uint32_t settled_light_generation;
 	uint8_t settled_light_world_index;
@@ -261,6 +263,22 @@ struct world {
 	bool build_focus;
 	w_coord_t build_focus_cx, build_focus_cz; /* chunk coords */
 	int build_focus_radius;                   /* Chebyshev, >= 1 */
+	/* GUEST-RESPAWN-STUCK (2026-11-25): the second and only other user of
+	 * the focus, a LOCAL respawn's server-view ring while that respawn loads
+	 * (world_set_respawn_build_focus, main.c). true = inside the focus disk
+	 * the chunks with no installed mesh are offered first, because that is
+	 * what the respawn readiness waits for; nothing else is reordered.
+	 * build_focus_strict_radius is the arrival core inside it, where a
+	 * far-tier (lod 1) first mesh is not held back by the far gate. Cleared by
+	 * every world_set_build_focus, so the online loading order is unchanged. */
+	bool build_focus_first_mesh;
+	int build_focus_strict_radius;
+	/* First picks the respawn has TAKEN (frames on which its first-mesh pass
+	 * really dispatched a job) since the other side last dispatched one on
+	 * its own first pick: [0] against this world's own urgent work, [1]
+	 * against the other live world (clin_frame_build). See
+	 * world_respawn_priority_turn. */
+	uint8_t respawn_first_picks[2];
 };
 
 void world_create(struct world* w);
@@ -312,6 +330,10 @@ bool world_build_full_section_leased(struct world* w, w_coord_t x, w_coord_t z,
  * server already owns the packed terrain backing. Subsequent gameplay and
  * relighting remain protected by the separate admission safety margin. */
 bool world_local_shared_capacity_mem1_need(uint32_t columns, uint32_t* out);
+/* ADMITREUSE: the need's shell part is shells(columns) x shell_charge()
+ * ((columns + 1) x COLUMN_HEIGHT shells; 0 for 0 columns). */
+uint32_t world_local_shared_capacity_shells(uint32_t columns);
+uint32_t world_local_shared_capacity_shell_charge(void);
 bool world_build_full_section(struct world* w, w_coord_t x, w_coord_t z,
 							  const uint8_t* ids, const uint8_t* metadata,
 							  const uint8_t* lighting_sky,
@@ -341,6 +363,22 @@ size_t world_build_chunks(struct world* w, size_t tokens, bool allow_far);
 // world_build_focus_wanted(...) holds.
 void world_set_build_focus(struct world* w, bool enabled, w_coord_t cx,
 						   w_coord_t cz, int radius);
+// GUEST-RESPAWN-STUCK: the same focus band for a LOCAL respawn that is
+// loading: the arrival core (radius) around the respawn chunk, and inside it
+// the chunks that have no mesh installed yet go first. Pure build order.
+/* The respawn focus's never-meshed chunks, built ahead of every other
+ * world's work this frame (clin_frame_build). Returns the tokens left; a
+ * no-op (tokens unchanged) unless `w` holds a respawn build focus. */
+size_t world_build_respawn_first_meshes(struct world* w, size_t tokens);
+/* Whose turn it is to build first while a respawn loads in `w`: true = the
+ * respawn's first meshes, false = the playing pane. `other_world` false =
+ * against w's own urgent work, true = against the other live world. Turns are
+ * counted in jobs really dispatched, not in frames; see world.c. */
+bool world_respawn_priority_turn(const struct world* w, bool other_world);
+void world_respawn_priority_note(struct world* w, bool other_world,
+								 bool respawn_dispatched, bool other_dispatched);
+void world_set_respawn_build_focus(struct world* w, w_coord_t cx, w_coord_t cz,
+								   int radius, int strict_radius);
 // The one scope rule (maintainer 2026-10-22): a REMOTE (online) session whose
 // loading screen is up. Local single-player loading and all in-game frames
 // keep the original order.
@@ -410,6 +448,14 @@ int world_far_missing_count(struct world* w, w_coord_t center_cx,
 // and, in particular, for WHY the lod==0 filter on the pending term is
 // load-bearing rather than cosmetic (2026-09-04 RCA: without it the band-2
 // gate counted the very chunks it was refusing to build, and pinned).
+/* The same disk, counting only chunks with nothing to draw yet (a build owed
+ * or in flight and no mesh installed); re-meshes are not counted. `strict`
+ * false: lod 0 chunks only, as world_near_ring_status (the whole respawn
+ * ring). `strict` true (the arrival core): every drawn tier, and every lod 2
+ * chunk. See world.c. */
+void world_near_ring_unbuilt(struct world* w, w_coord_t center_cx,
+							 w_coord_t center_cz, int radius, bool strict,
+							 int* out_missing, int* out_unbuilt);
 void world_near_ring_status(struct world* w, w_coord_t center_cx,
 							w_coord_t center_cz, int radius, int* out_missing,
 							int* out_mesh_pending);
@@ -550,6 +596,7 @@ struct world_dl_census {
 	uint32_t installed_bytes, installed_lists, own_alloc_lists;
 	uint32_t age_bytes[3];
 	uint32_t pinned_bytes, pinned_lists;
+	uint32_t max_column_lists, columns_over_twice_bound;
 };
 void world_dl_census(struct world* w, uint32_t now_ms, struct world_dl_census* out);
 /* Split-dims B2: MEASURED resident storage of one world (a client world
@@ -597,6 +644,10 @@ void world_set_anchor_offset(int blocks);
  * the admitted guest body instead of the synthetic +X offset. Inactive
  * (false) restores the offset exactly. */
 void world_set_guest_anchor(bool active, double x, double z);
+/* JOIN-BOUND: a guest-body hw profile (split_play_*): the readiness
+ * observation applies the two-camera far-ring exclusion before admission too.
+ * Diagnostics only; residency and streaming policy are unchanged. */
+void world_set_anchor_guest_profile(bool on);
 void world_anchor_status(struct world* w, double x, double y, double z,
 						 int server_radius, int far_radius, int missing[2],
 						 int pending[2], int far[2], int far_pending[2],

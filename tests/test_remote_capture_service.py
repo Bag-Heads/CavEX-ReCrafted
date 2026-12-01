@@ -25,8 +25,14 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / "tmp/jobs/capture-fix-1003"
+# Host scheduling/I/O guards, separate from the production service deadlines.
+HOST_WAIT_SECONDS = 10
+HOST_CHILD_SECONDS = 3 * HOST_WAIT_SECONDS
 CASES = {
     "unarmed": b"secret",
+    "unarmed-absent-sd": b"secret",
+    "absent-sd": b"secret",
+    "sd-not-directory": b"secret",
     "nul": b"a\0remaining-secret",
     "nul-first": b"\0secret",
     "nul-last": b"secret\0",
@@ -77,7 +83,7 @@ def capture_worker(port, scenario):
     count = 6 if scenario.startswith("recreate-") else 2 if scenario == "replay" else 1
 
     def await_generation(generation):
-        deadline = time.monotonic() + 1
+        deadline = time.monotonic() + HOST_WAIT_SECONDS
         while not Path(f"generation-{generation}.ready").exists():
             assert time.monotonic() < deadline, "replacement listener never became ready"
             time.sleep(0.001)
@@ -86,7 +92,7 @@ def capture_worker(port, scenario):
     if scenario == "recreate-mixed":
         for ordinal, request in enumerate((b"", f"CWSHOT1 wrong {NONCE}\n".encode()), 1):
             await_generation(ordinal)
-            with socket.create_connection(("127.0.0.1", port), timeout=1) as rejected:
+            with socket.create_connection(("127.0.0.1", port), timeout=HOST_WAIT_SECONDS) as rejected:
                 if request:
                     rejected.sendall(request)
                 else:
@@ -122,8 +128,8 @@ def capture_worker(port, scenario):
 
 def peer_worker(port, name):
     scenario = name.removeprefix("probe-")
-    with socket.create_connection(("127.0.0.1", port), timeout=1) as sock:
-        sock.settimeout(1)
+    with socket.create_connection(("127.0.0.1", port), timeout=HOST_WAIT_SECONDS) as sock:
+        sock.settimeout(HOST_WAIT_SECONDS)
         if scenario != "deadline":
             sock.sendall(f"CWSHOT1 secret {NONCE}\n".encode())
         with sock.makefile("rb") as stream:
@@ -170,12 +176,12 @@ def paired_case(exe, work, env, name):
     failure = None
     try:
         ready = work / "port.txt"
-        end = time.monotonic() + 2
+        end = time.monotonic() + HOST_WAIT_SECONDS
         while not ready.exists() and service.poll() is None and time.monotonic() < end:
             time.sleep(0.01)
         assert ready.exists(), "service did not publish a listening port"
         # Closing the readiness file precedes client launch; it is outside counted SD I/O.
-        end = time.monotonic() + 2
+        end = time.monotonic() + HOST_WAIT_SECONDS
         while True:
             try:
                 value = ready.read_text()
@@ -190,23 +196,27 @@ def paired_case(exe, work, env, name):
         mode = "--capture" if name in CLIENT_CASES else "--peer"
         command = [sys.executable, str(Path(__file__).resolve()), mode, str(port), name]
         print("CHILD: " + subprocess.list2cmdline(command), flush=True)
-        result = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=2)
+        # Cover startup, connect and response waits. The C driver's matching
+        # host window is not a production request/credit deadline; deliberate
+        # deadline cases still advance the service clock at the same boundary.
+        result = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True,
+                                timeout=HOST_CHILD_SECONDS)
         print(result.stdout, end="", flush=True)
         print(result.stderr, end="", flush=True)
         if result.returncode:
             failure = f"peer/client exit {result.returncode}"
     except subprocess.TimeoutExpired as error:
         print((error.stdout or b"").decode() if isinstance(error.stdout, bytes) else error.stdout or "", end="", flush=True)
-        failure = "peer/client child timeout (2s)"
+        failure = f"peer/client child timeout ({HOST_CHILD_SECONDS}s)"
     except (AssertionError, ValueError) as error:
         failure = str(error)
     finally:
         try:
-            stdout, stderr = service.communicate(timeout=3)
+            stdout, stderr = service.communicate(timeout=HOST_WAIT_SECONDS)
         except subprocess.TimeoutExpired:
             service.kill()
-            stdout, stderr = service.communicate(timeout=1)
-            failure = "service child timeout (3s after client)"
+            stdout, stderr = service.communicate(timeout=HOST_WAIT_SECONDS)
+            failure = f"service child timeout ({HOST_WAIT_SECONDS}s after client)"
         print(stdout, end="", flush=True)
         print(stderr, end="", flush=True)
         if service.returncode:
@@ -266,10 +276,10 @@ def main():
             if name in LIFECYCLES:
                 try:
                     result = subprocess.run([str(lifecycle_exe), name], cwd=work, env=env,
-                                            capture_output=True, text=True, timeout=2)
+                                            capture_output=True, text=True, timeout=HOST_WAIT_SECONDS)
                 except subprocess.TimeoutExpired:
                     failed.append(name)
-                    print(f"FAIL lifecycle: {name}: child timeout (2s)", flush=True)
+                    print(f"FAIL lifecycle: {name}: child timeout ({HOST_WAIT_SECONDS}s)", flush=True)
                     continue
                 print(result.stdout, end="", flush=True)
                 print(result.stderr, end="", flush=True)
@@ -284,7 +294,7 @@ def main():
             (work / "token.bin").write_bytes(CASES[name])
             try:
                 result = subprocess.run([str(exe), name], cwd=work, env=env,
-                                        capture_output=True, text=True, timeout=5)
+                                        capture_output=True, text=True, timeout=HOST_WAIT_SECONDS)
                 print(result.stdout, end="", flush=True)
                 if result.stderr:
                     print(result.stderr, end="", flush=True)
@@ -293,7 +303,7 @@ def main():
                     print(f"FAIL: {name}: child exit {result.returncode}", flush=True)
             except subprocess.TimeoutExpired:
                 failed.append(name)
-                print(f"FAIL: {name}: child timeout (5s)", flush=True)
+                print(f"FAIL: {name}: child timeout ({HOST_WAIT_SECONDS}s)", flush=True)
         print(f"SUMMARY: {len(selected)-len(failed)}/{len(selected)} passed; failed={failed}", flush=True)
         return 1 if failed else 0
 

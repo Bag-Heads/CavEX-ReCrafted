@@ -334,7 +334,7 @@ function Assert-CwInventoryConsistent {
     config.json's paths.worlds is read with config_read_string, NOT
     config_read_path, so it stays CWD-relative on hardware (design S0/U1).
     The two roots this protocol knows are the SD root's "saves" and the app
-    directory's "apps/CavEX/saves"; anything else corroborates neither
+    directory's "apps/cavex-recrafted/saves"; anything else corroborates neither
     and is ambiguity, which the ruling says must STOP.
 #>
 function Test-CwConfigWorldsMatchesRoot {
@@ -349,7 +349,7 @@ function Test-CwConfigWorldsMatchesRoot {
         # a fetch failure that never happened. A config that could not be
         # READ is a different thing, and the caller STOPs on that before
         # reaching here.
-        return ($Root -eq 'saves')
+        return ($Root -eq 'recrafted')
     }
     if([string]::IsNullOrWhiteSpace($PathsWorlds)) { return $false }
     # T8: '\\' inside PowerShell single quotes is TWO literal backslashes,
@@ -361,7 +361,8 @@ function Test-CwConfigWorldsMatchesRoot {
     while($v.StartsWith('./')) { $v = $v.Substring(2).Trim('/') }
     switch($Root) {
         'saves'     { return ($v -ieq 'saves') }
-        'saves_app' { return ($v -ieq 'apps/CavEX/saves') }
+        'saves_app' { return ($v -ieq 'apps/cavex/saves') }
+        'recrafted' { return ($v -ieq 'saves' -or $v -ieq 'apps/cavex-recrafted/saves') }
         default     { return $false }
     }
 }
@@ -1253,10 +1254,10 @@ function Read-CwRootBinding {
     if(([string]$binding.bound_utc).StartsWith('unbound:', [StringComparison]::OrdinalIgnoreCase)) {
         throw "root binding $path has placeholder rather than card identity '$($binding.bound_utc)'"
     }
-    if(@('saves','saves_app') -notcontains [string]$binding.root) {
+    if(@('saves','saves_app','recrafted') -notcontains [string]$binding.root) {
         throw "root binding $path has unsupported root '$($binding.root)'"
     }
-    $expectedAbs = $(if([string]$binding.root -eq 'saves') { 'sd:/saves' } else { 'sd:/apps/CavEX/saves' })
+    $expectedAbs = $(if([string]$binding.root -eq 'saves') { 'sd:/saves' } elseif([string]$binding.root -eq 'saves_app') { 'sd:/apps/CavEX/saves' } else { 'sd:/apps/cavex-recrafted/saves' })
     if([string]$binding.root_abs -ne $expectedAbs) {
         throw "root binding $path root_abs '$($binding.root_abs)' does not match root '$($binding.root)' ($expectedAbs)"
     }
@@ -1745,7 +1746,7 @@ function Invoke-CwHandshake {
     $helloProtocol = Get-CwRequiredString -Object $hello -Field 'protocol' -Where 'hello reply'
     if($helloProtocol -ne 'CWSTAGE4') { throw "hello reply protocol='$helloProtocol', expected 'CWSTAGE4'" }
     $null = Get-CwRequiredBool -Object $hello -Field 'token_provisioned' -Where 'hello reply'
-    $recovery = "CW_STAGE_TOKEN_LOCKED: token_locked -- delete or fix sd:/apps/CavEX/stage_token.txt on the card, then reboot"
+    $recovery = "CW_STAGE_TOKEN_LOCKED: token_locked -- delete or fix sd:/apps/cavex-recrafted/stage_token.txt on the card, then reboot"
     if(($hello.PSObject.Properties.Name -contains 'token_locked')) {
         $null = Get-CwRequiredBool -Object $hello -Field 'token_locked' -Where 'hello reply'
     }
@@ -1802,7 +1803,7 @@ function Invoke-CwHandshake {
 
 <#
     Reads one allow-listed file through the EXISTING CWFETCH1 verb, on the
-    connection already open. Nothing is widened: sd:/config.json has been in
+    connection already open. Nothing is widened: sd:/apps/cavex-recrafted/config.json has been in
     CW_STAGE_MANIFEST_PATHS since 2026-09-17 and `fetch` is advertised. The
     body follows the status line as raw bytes, so it is read by length.
 #>
@@ -1816,7 +1817,7 @@ function Get-CwStageFetchBytes {
     $line = Read-CwLine -Stream $Stream
     $reply = Assert-CwPassJson -Line $line -Operation "fetch"
     # C32 (inventory :1543-1564): a reply with no 'bytes' read as ZERO bytes,
-    # i.e. an EMPTY FILE -- and an empty sd:/config.json is the input the
+    # i.e. an EMPTY FILE -- and an empty sd:/apps/cavex-recrafted/config.json is the input the
     # root bind reads as "the game uses its default 'saves'". The advertised
     # sha256 was never checked at all, so a body that did not match what the
     # server hashed was indistinguishable from one that did.
@@ -2557,7 +2558,7 @@ function Invoke-CwSavesSelfTest {
     # ambiguity."
     _CwAssert ((Test-CwConfigWorldsMatchesRoot -PathsWorlds 'saves' -Root 'saves')) "config paths.worlds 'saves' corroborates the saves root"
     _CwAssert (-not (Test-CwConfigWorldsMatchesRoot -PathsWorlds 'saves' -Root 'saves_app')) "the same value must NOT corroborate the app root"
-    _CwAssert ((Test-CwConfigWorldsMatchesRoot -PathsWorlds 'apps/CavEX/saves' -Root 'saves_app')) "an app-relative paths.worlds corroborates saves_app"
+    _CwAssert ((Test-CwConfigWorldsMatchesRoot -PathsWorlds 'apps/cavex/saves' -Root 'saves_app')) "an app-relative paths.worlds corroborates saves_app"
     _CwAssert (-not (Test-CwConfigWorldsMatchesRoot -PathsWorlds 'somewhere/else' -Root 'saves')) "an unrecognised paths.worlds corroborates nothing -- ambiguity STOPs"
     _CwAssert (-not (Test-CwConfigWorldsMatchesRoot -PathsWorlds '' -Root 'saves')) "a PRESENT but empty paths.worlds is ambiguity, not a pass"
 
@@ -2570,7 +2571,7 @@ function Invoke-CwSavesSelfTest {
     # the operator hunting a fetch failure that never happened. A config
     # that could not be READ is a different thing and STOPs before it ever
     # reaches this predicate.
-    _CwAssert (Test-CwConfigWorldsMatchesRoot -PathsWorlds '' -Root 'saves' -KeyPresent:$false) "an ABSENT paths.worlds is the game's own default 'saves'"
+    _CwAssert (Test-CwConfigWorldsMatchesRoot -PathsWorlds '' -Root 'recrafted' -KeyPresent:$false) "an ABSENT paths.worlds is the game's own default 'saves'"
     _CwAssert (-not (Test-CwConfigWorldsMatchesRoot -PathsWorlds '' -Root 'saves_app' -KeyPresent:$false)) "...and that default is never the app root"
 
     # --- T8: the path forms a Windows-side config actually carries --------
@@ -2582,8 +2583,8 @@ function Invoke-CwSavesSelfTest {
                        '.\saves', './saves', '.\saves\', 'sd:\saves')) {
         _CwAssert (Test-CwConfigWorldsMatchesRoot -PathsWorlds $form -Root 'saves') "paths.worlds '$form' corroborates the saves root"
     }
-    foreach($form in @('apps/CavEX/saves', 'apps\CavEX\saves',
-                       './apps/CavEX/saves', 'sd:/apps/CavEX/saves')) {
+    foreach($form in @('apps/cavex/saves', 'apps\cavex\saves',
+                       './apps/cavex/saves', 'sd:/apps/cavex/saves')) {
         _CwAssert (Test-CwConfigWorldsMatchesRoot -PathsWorlds $form -Root 'saves_app') "paths.worlds '$form' corroborates the app root"
     }
     foreach($form in @('sd:saves', 'somewhere/else', 'saves/deeper', '..\saves')) {
@@ -2817,8 +2818,8 @@ function Invoke-CwSavesSelfTest {
     _CwAssert ($r7.Status -eq 'ambiguous') "two blocks sharing a display name are ambiguous, never a guess"
 
     # --- spaced-paths (2026-10-30) ------------------------------------
-    _CwAssert ($null -eq (Get-CwStagePathProblem -Path 'sd:/apps/CavEX/saves/CavEX Tutorial/level.dat')) "a spaced world path is sendable"
-    _CwAssert ($null -eq (Get-CwStagePathProblem -Path 'sd:/apps/CavEX/saves/CaveWii Tutorial/level.dat')) "the legacy tutorial path is still sendable"
+    _CwAssert ($null -eq (Get-CwStagePathProblem -Path 'sd:/apps/cavex-recrafted/saves/CavEX Tutorial/level.dat')) "a spaced world path is sendable"
+    _CwAssert ($null -eq (Get-CwStagePathProblem -Path 'sd:/apps/cavex-recrafted/saves/CaveWii Tutorial/level.dat')) "the legacy tutorial path is still sendable"
     _CwAssert ($null -eq (Get-CwStagePathProblem -Path 'sd:/texturepacks/isabella-ii/About Isabella.txt')) "a spaced pack file is sendable"
     _CwAssert ($null -ne (Get-CwStagePathProblem -Path 'sd:/apps/a"b')) "a quote is refused"
     _CwAssert ($null -ne (Get-CwStagePathProblem -Path 'sd:/apps/../x')) "'..' is refused"

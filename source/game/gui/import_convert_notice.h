@@ -17,7 +17,7 @@
 #include "../../network/level_archive.h"
 
 /* convert-notice-1024 (maintainer Option B, 2026-10-23), reworked by
- * ui-build-1026/T09: which worlds get the "Must be converted" tag and the
+ * ui-build-1026/T09: which worlds get the "Needs converting" tag and the
  * backup question before a Minecraft Beta world is loaded and stamped.
  *
  * WHICH WORLDS: the same two facts the import path reads.
@@ -46,16 +46,20 @@ static inline bool import_convert_notice_needed(const struct level_archive* la) 
 
 /* ui-build-1026/T09 (approved convert set, tmp/jobs/design-round-1026b/
  * convert): the old three-line Option B notice is gone. A Beta world now
- * shows a red "Must be converted" tag in the Load list, and Play opens
+ * shows an orange "Needs converting" tag in the Load list, and Play opens
  * screen_convert_backup ("Back up this world?", Cancel focused). Player-
  * visible text says "CavEX" (maintainer name rule 2026-10-23). */
-#define IMPORT_CONVERT_TAG "Must be converted"
-#define CONVERT_BACKUP_TITLE "Back up this world?"
-#define CONVERT_BACKUP_COPYING_TITLE "Backing up world"
+/* Maintainer call 4 (2026-11-23, DESIGN-GAPS-2): the tag reads "Needs
+ * converting" (r20-fable-tabs.png), the same words as the convert screen's
+ * "This world needs converting before you can play." It was "Must be
+ * converted" (the 11-18 bA picture). */
+#define IMPORT_CONVERT_TAG "Needs converting"
+#define CONVERT_BACKUP_TITLE "Back up before converting?"
+#define CONVERT_BACKUP_COPYING_TITLE "Converting world"
 #define CONVERT_BACKUP_CLEANING_TITLE "Cleaning up..."
 #define CONVERT_BACKUP_ERROR_TITLE "Couldn't back up world"
 #define CONVERT_BACKUP_BUTTON_BACKUP "Back up & convert"
-#define CONVERT_BACKUP_BUTTON_NO_BACKUP "Convert without backup"
-#define CONVERT_BACKUP_BUTTON_CANCEL "Cancel"
+#define CONVERT_BACKUP_BUTTON_NO_BACKUP "Convert only"
+#define CONVERT_BACKUP_BUTTON_CANCEL "Back"
 
 #endif

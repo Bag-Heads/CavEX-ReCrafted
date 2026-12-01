@@ -23,6 +23,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 /*
 	FIXED-TENANT BITMAP-SLOT POOL, DEMAND-CARVED IN SLABS
@@ -63,7 +64,7 @@
 	churn that emptied it is still running -- reintroducing the interleaving
 	this module exists to remove -- so a pool is a high-water mark of the scene,
 	not a cache. (One exception since colcap-1006 R3 item 4: a WHOLLY EMPTY
-	column slab above the boot slabs, with hysteresis -- see SHRINK below.
+	column segment above the boot slabs, with hysteresis -- see SHRINK below.
 	The far and view pools never shrink.)
 
 	WHAT. The bitmap-slot shape column_view.c:123-158 already uses for its page
@@ -120,15 +121,20 @@
 /* One slab = one bitmap word. Slab index IS word index, so a slot never
  * straddles two slabs and the take path needs no division. */
 #define MEM2_POOL_SLAB_SLOTS 32u
-/* Cap on the cap: the shipped pools need 7 (far, 224 slots) and 9 (view, 288).
- * 16 keeps both plus headroom for a future bound at 64 B of bitmap and 128 B of
- * pointers per pool. */
+/* Cap on the cap: far needs 7 slabs, view and columns 9. */
 #define MEM2_POOL_MAX_SLABS 16u
+#define MEM2_POOL_COLUMN_SEGMENTS 4u
+#define MEM2_POOL_COLUMN_SEGMENT_SLOTS 8u
+#define MEM2_POOL_COLUMN_SEGMENT_GROW 1
 
 /* Carve one slab's raw bytes out of the owning allocator's heap. Called with
  * that allocator's lock already held (see CONTRACT above). NULL means the heap
  * could not spare the bytes, which is a normal, counted outcome. */
 typedef void* (*mem2_pool_carve_fn)(size_t bytes, void* ctx);
+
+/* Return a complete batch or refuse BEFORE freeing anything. Called under the
+ * same owning lock as carve. Fresh partial-growth reservations must be returnable. */
+typedef bool (*mem2_pool_return_fn)(void* const* blocks, unsigned count, void* ctx);
 
 struct mem2_pool {
 	/*
@@ -160,6 +166,12 @@ struct mem2_pool {
 	*/
 	uint8_t* block[MEM2_POOL_MAX_SLABS]; /* raw carve alloc; observer's key */
 	uint8_t* base[MEM2_POOL_MAX_SLABS];  /* block + lead; slot 0 of the slab */
+	/* Column-only extra physical bases; far/view keep their original one block.
+	 * Segment zero remains block/base above, preserving the single-block API. */
+	uint8_t* extra[MEM2_POOL_MAX_SLABS][MEM2_POOL_COLUMN_SEGMENTS - 1u];
+	unsigned segments; /* 1 normally, 4 only for columns */
+	unsigned carved_segments; /* physical reservations currently held */
+	mem2_pool_return_fn return_blocks;
 	uint32_t bits[MEM2_POOL_MAX_SLABS];  /* one word per slab, 32 slots each */
 	mem2_pool_carve_fn carve;
 	void* carve_ctx;
@@ -179,7 +191,7 @@ struct mem2_pool {
 	unsigned hint;	   /* rotating start word, as column_view.c's s_hint */
 	uint32_t overflow; /* cumulative TAGGED requests the pool could not serve */
 	uint32_t carve_fail; /* of those, the ones a FAILED slab carve caused */
-	uint32_t shrinks;	 /* wholly empty slabs handed back (mem2_pool_shrink) */
+	uint32_t shrinks;	 /* physical hand-backs: column segments, otherwise slabs */
 };
 
 /*
@@ -207,10 +219,23 @@ struct mem2_pool {
 	                The carve REQUEST is this plus `lead`; the lead is the
 	                slab's red-zone guard, which the observer accounts as the
 	                one guard every heap block carries.
-	mem2_pool_bytes carved total (slabs * slab bytes), i.e. what the census
+	mem2_pool_bytes carved total (column segments include their leads), what the census
 	                reports as pool_bytes. Zero for an empty or absent pool.
 	mem2_pool_slabs / mem2_pool_slabs_max / mem2_pool_slots / mem2_pool_slots_max
 	                slab and slot accounting for the census and the tests.
+
+	COLUMN SEGMENTS (COLSEG): a logical bitmap holds one to four independent
+	8-slot reservations. Demand growth publishes ONE segment after success;
+	a failed carve leaves the pool unchanged and needs no rollback. Un-carved
+	segments are phantom-set and excluded from capacity and occupancy. Boot
+	uses the full-slab transactional helper; demand and restore use grow_segment.
+	return_segment hands back any fully free carved segment; shrink_candidate
+	searches the highest slab first, including interior empty segments;
+	the caller checks the boot floor and headroom with shrink_candidate first.
+	The legacy shrink API detaches ONLY single-block far/view/test slabs.
+	segment_block/segment_bytes name each physical reservation; request_bytes
+	includes one lead, reservation_bytes describes a FULL logical slab, and
+	bytes reports actual carved column reservations including their leads.
 	mem2_pool_slab_block  slab i's own address, for replaying the reservations
 	                into a freshly armed observer.
 	mem2_pool_owns  true only for a slot BASE. An interior pointer is never
@@ -241,6 +266,7 @@ static inline void mem2_pool_init(struct mem2_pool* p, size_t lead,
 	if(!carve || !slabs_max || slabs_max > MEM2_POOL_MAX_SLABS || !object
 	   || stride < object)
 		return; /* absent pool: every take returns NULL, caller uses the heap */
+	p->segments = 1u;
 	p->carve = carve;
 	p->carve_ctx = carve_ctx;
 	p->lead = lead;
@@ -249,12 +275,90 @@ static inline void mem2_pool_init(struct mem2_pool* p, size_t lead,
 	p->slabs_max = slabs_max;
 }
 
+/* Select before the first grow; column logical bitmap/placement stays 32 slots. */
+static inline void mem2_pool_init_column(struct mem2_pool* p, size_t lead,
+		size_t object, size_t stride, unsigned slabs_max,
+		mem2_pool_carve_fn carve, mem2_pool_return_fn return_blocks, void* ctx) {
+	mem2_pool_init(p, lead, object, stride, slabs_max, carve, ctx);
+	if(!p->carve || !return_blocks) {
+		memset(p, 0, sizeof(*p));
+		return;
+	}
+	p->segments = MEM2_POOL_COLUMN_SEGMENTS;
+	p->return_blocks = return_blocks;
+}
+
+static inline unsigned mem2_pool_segments(const struct mem2_pool* p) {
+	return p->segments ? p->segments : 1u;
+}
+
+static inline unsigned mem2_pool_carved_segments(const struct mem2_pool* p) {
+	return p->carved_segments;
+}
+
+static inline size_t mem2_pool_segment_bytes(const struct mem2_pool* p) {
+	return p->stride * (MEM2_POOL_SLAB_SLOTS / mem2_pool_segments(p));
+}
+
+/* Physical request and complete logical reservation, both including leads. */
+static inline size_t mem2_pool_request_bytes(const struct mem2_pool* p) {
+	return p->lead + mem2_pool_segment_bytes(p);
+}
+static inline size_t mem2_pool_reservation_bytes(const struct mem2_pool* p) {
+	return mem2_pool_segments(p) * mem2_pool_request_bytes(p);
+}
+static inline const void* mem2_pool_segment_block(const struct mem2_pool* p,
+		unsigned slab, unsigned segment) {
+	if(slab >= p->slabs || slab >= MEM2_POOL_MAX_SLABS
+	   || segment >= mem2_pool_segments(p) || segment >= MEM2_POOL_COLUMN_SEGMENTS)
+		return NULL;
+	if(!segment) return p->block[slab];
+	return p->extra[slab][segment - 1u];
+}
+static inline uint8_t* mem2_pool_slot_at(const struct mem2_pool* p,
+		unsigned slab, unsigned slot) {
+	if(slab >= p->slabs || slot >= MEM2_POOL_SLAB_SLOTS) return NULL;
+	unsigned slots = MEM2_POOL_SLAB_SLOTS / mem2_pool_segments(p);
+	uint8_t* block = (uint8_t*)mem2_pool_segment_block(p, slab, slot / slots);
+	return block ? block + p->lead + p->stride * (slot % slots) : NULL;
+}
+
+/* Un-carved column segments are phantom-set, so neither take path sees them
+ * as free slots. They contribute neither occupancy nor capacity. */
+static inline uint32_t mem2_pool_carved_mask(const struct mem2_pool* p,
+		unsigned slab) {
+	if(mem2_pool_segments(p) == 1u)
+		return slab < p->slabs ? UINT32_MAX : 0u;
+	uint32_t mask = 0;
+	for(unsigned k = 0; k < MEM2_POOL_COLUMN_SEGMENTS; k++)
+		if(mem2_pool_segment_block(p, slab, k))
+			mask |= UINT32_C(0xff) << (k * MEM2_POOL_COLUMN_SEGMENT_SLOTS);
+	return mask;
+}
+/* Logical slot index, or -1. Integer ranges avoid subtracting unrelated bases. */
+static inline int mem2_pool_slot_of(const struct mem2_pool* p, unsigned slab,
+		const void* ptr) {
+	if(!ptr) return -1;
+	for(unsigned k = 0; k < mem2_pool_segments(p); k++) {
+		const void* block = mem2_pool_segment_block(p, slab, k);
+		if(!block) continue;
+		uintptr_t base = (uintptr_t)block + p->lead, q = (uintptr_t)ptr;
+		if(q < base || q - base >= mem2_pool_segment_bytes(p)) continue;
+		if((q - base) % p->stride) return -1;
+		return (int)(k * (MEM2_POOL_SLAB_SLOTS / mem2_pool_segments(p))
+			+ (q - base) / p->stride);
+	}
+	return -1;
+}
+
 static inline size_t mem2_pool_slab_bytes(const struct mem2_pool* p) {
 	return p->stride * (size_t)MEM2_POOL_SLAB_SLOTS;
 }
 
 static inline size_t mem2_pool_bytes(const struct mem2_pool* p) {
-	return mem2_pool_slab_bytes(p) * (size_t)p->slabs;
+	return mem2_pool_segments(p) == MEM2_POOL_COLUMN_SEGMENTS
+		? mem2_pool_request_bytes(p) * p->carved_segments
+		: mem2_pool_slab_bytes(p) * (size_t)p->slabs;
 }
 
 static inline unsigned mem2_pool_slabs(const struct mem2_pool* p) {
@@ -266,7 +370,7 @@ static inline unsigned mem2_pool_slabs_max(const struct mem2_pool* p) {
 }
 
 static inline unsigned mem2_pool_slots(const struct mem2_pool* p) {
-	return p->slabs * MEM2_POOL_SLAB_SLOTS;
+	return p->carved_segments * (MEM2_POOL_SLAB_SLOTS / mem2_pool_segments(p));
 }
 
 static inline unsigned mem2_pool_slots_max(const struct mem2_pool* p) {
@@ -286,56 +390,89 @@ static inline const void* mem2_pool_slab_block(const struct mem2_pool* p,
  *
  * COST OF A REFUSAL, stated rather than optimised away. At the cap this returns
  * without touching the heap at all, which is the steady state. Below the cap on
- * a heap with no room, every overflowing request pays one FAILED first-fit walk
- * before the caller pays the ordinary one for the object itself -- at most
- * double a walk that already happens on that path, in a state (heap exhausted,
+ * a heap with no room, every overflowing request pays up to four first-fit walks plus
+ * rollback of the successful partial column segments before the caller pays
+ * the ordinary walk for the object itself, in a state (heap exhausted,
  * pool not yet full) that is transient by definition. A retry back-off was
  * considered and rejected: it would need its own notion of "has the heap freed
  * anything since", which this module cannot see, and it would delay the carve
  * past the moment the heap recovers -- trading a bounded, visible cost for an
  * unbounded, invisible one. */
 static inline const void* mem2_pool_grow(struct mem2_pool* p) {
-	if(!p->carve || p->slabs >= p->slabs_max)
-		return NULL;
-	uint8_t* block
-		= (uint8_t*)p->carve(p->lead + mem2_pool_slab_bytes(p), p->carve_ctx);
-	if(!block)
-		return NULL;
+	if(!p->carve || p->slabs >= p->slabs_max
+	   || p->carved_segments != p->slabs * mem2_pool_segments(p))
+		return NULL; /* full-slab helper never skips a partially carved slab */
+	uint8_t* blocks[MEM2_POOL_COLUMN_SEGMENTS] = {0};
+	unsigned count = mem2_pool_segments(p);
+	for(unsigned k = 0; k < count; k++) {
+		blocks[k] = (uint8_t*)p->carve(mem2_pool_request_bytes(p), p->carve_ctx);
+		if(!blocks[k]) {
+			/* Nothing was published. A corrupt heap may refuse rollback: its
+			 * callback latches integrity failure and retains the partial blocks.
+			 * Keep the prior pool state; never abort or use that heap again. */
+			if(k) (void)p->return_blocks((void* const*)blocks, k, p->carve_ctx);
+			return NULL;
+		}
+	}
 	unsigned i = p->slabs;
-	p->block[i] = block;
-	p->base[i] = block + p->lead;
+	p->block[i] = blocks[0];
+	p->base[i] = blocks[0] + p->lead;
 	p->bits[i] = 0;
-	const uint8_t* end = p->base[i] + p->stride * (size_t)MEM2_POOL_SLAB_SLOTS;
-	if(!p->slabs || p->base[i] < p->lo)
-		p->lo = p->base[i];
-	if(!p->slabs || end > p->hi)
-		p->hi = end;
+	for(unsigned k = 0; k < count; k++) {
+		if(k) p->extra[i][k - 1u] = blocks[k];
+		const uint8_t* base = blocks[k] + p->lead;
+		const uint8_t* end = base + mem2_pool_segment_bytes(p);
+		if(!p->lo || (uintptr_t)base < (uintptr_t)p->lo) p->lo = base;
+		if(!p->hi || (uintptr_t)end > (uintptr_t)p->hi) p->hi = end;
+	}
 	p->slabs = i + 1;
+	p->carved_segments += count;
 	/* A fresh slab is where the next takes should look first; without this the
 	 * rotating hint would keep re-probing the full words that forced the grow. */
 	p->hint = i;
+	return blocks[0];
+}
+
+/* Column demand growth: publish exactly one physical reservation, only after
+ * carve succeeds. The legacy full-slab grow above is retained for boot and
+ * the existing transactional full-slab fixtures. Do not mix it with a partial
+ * slab; demand growth and boot restoration use this entry point. */
+static inline const void* mem2_pool_grow_segment(struct mem2_pool* p) {
+	if(mem2_pool_segments(p) != MEM2_POOL_COLUMN_SEGMENTS) return NULL;
+	unsigned s = 0, k = 0;
+	for(; s < p->slabs; s++) {
+		for(k = 0; k < MEM2_POOL_COLUMN_SEGMENTS; k++)
+			if(!mem2_pool_segment_block(p, s, k)) break;
+		if(k < MEM2_POOL_COLUMN_SEGMENTS) break;
+	}
+	if(!p->carve || s >= p->slabs_max) return NULL;
+	if(s == p->slabs) k = 0;
+	uint8_t* block = (uint8_t*)p->carve(mem2_pool_request_bytes(p), p->carve_ctx);
+	if(!block) return NULL;
+	if(s == p->slabs) {
+		p->slabs++;
+		p->bits[s] = UINT32_MAX;
+	}
+	if(k) p->extra[s][k - 1u] = block;
+	else { p->block[s] = block; p->base[s] = block + p->lead; }
+	p->bits[s] &= ~(UINT32_C(0xff) << (k * MEM2_POOL_COLUMN_SEGMENT_SLOTS));
+	p->carved_segments++;
+	const uint8_t* base = block + p->lead;
+	const uint8_t* end = base + mem2_pool_segment_bytes(p);
+	if(!p->lo || (uintptr_t)base < (uintptr_t)p->lo) p->lo = base;
+	if(!p->hi || (uintptr_t)end > (uintptr_t)p->hi) p->hi = end;
+	p->hint = s;
 	return block;
 }
 
 /* The slab index holding `ptr`, or -1. Linear over the carved slabs (at most
- * MEM2_POOL_MAX_SLABS pointer compares), behind a two-compare span reject. */
+ * MEM2_POOL_MAX_SLABS * segments ranges), behind a two-compare span reject. */
 static inline int mem2_pool_slab_of(const struct mem2_pool* p, const void* ptr) {
-	const uint8_t* q = (const uint8_t*)ptr;
-	if(!p->slabs || !q || q < p->lo || q >= p->hi)
+	uintptr_t q = (uintptr_t)ptr;
+	if(!p->slabs || !q || q < (uintptr_t)p->lo || q >= (uintptr_t)p->hi)
 		return -1;
-	for(unsigned i = 0; i < p->slabs; i++) {
-		if(q < p->base[i])
-			continue;
-		size_t off = (size_t)(q - p->base[i]);
-		if(off >= p->stride * (size_t)MEM2_POOL_SLAB_SLOTS)
-			continue;
-		/* Slot BASES only. An interior pointer is never handed out, so one
-		 * arriving here means a caller derived it -- freeing "its" slot would
-		 * release a neighbour that is still live. Refuse. */
-		if(off % p->stride)
-			return -1;
-		return (int)i;
-	}
+	for(unsigned i = 0; i < p->slabs; i++)
+		if(mem2_pool_slot_of(p, i, ptr) >= 0) return (int)i;
 	return -1;
 }
 
@@ -344,7 +481,8 @@ static inline int mem2_pool_slab_of(const struct mem2_pool* p, const void* ptr) 
  * which slabs are actually empty instead of inferring it from `used`. */
 static inline unsigned mem2_pool_slab_used(const struct mem2_pool* p,
 										   unsigned i) {
-	return i < p->slabs ? (unsigned)__builtin_popcount(p->bits[i]) : 0u;
+	return i < p->slabs
+		? (unsigned)__builtin_popcount(p->bits[i] & mem2_pool_carved_mask(p, i)) : 0u;
 }
 
 static inline bool mem2_pool_owns(const struct mem2_pool* p, const void* ptr) {
@@ -352,7 +490,7 @@ static inline bool mem2_pool_owns(const struct mem2_pool* p, const void* ptr) {
 }
 
 static inline void* mem2_pool_take(struct mem2_pool* p) {
-	if(!p->slabs || p->used >= p->slabs * MEM2_POOL_SLAB_SLOTS)
+	if(!p->slabs || p->used >= mem2_pool_slots(p))
 		return NULL;
 	/* Rotating start word (column_view.c's s_hint): consecutive takes spread
 	 * across the bitmap instead of all contending on word 0. One word IS one
@@ -367,7 +505,7 @@ static inline void* mem2_pool_take(struct mem2_pool* p) {
 		p->hint = w;
 		if(++p->used > p->peak)
 			p->peak = p->used;
-		return p->base[w] + p->stride * (size_t)bit;
+		return mem2_pool_slot_at(p, w, bit);
 	}
 	return NULL;
 }
@@ -382,7 +520,7 @@ static inline void* mem2_pool_take(struct mem2_pool* p) {
  * is never part of any output). Cost: the same <= slabs word scan as the
  * rotating take, starting at word 0 instead of the hint. */
 static inline void* mem2_pool_take_lowest(struct mem2_pool* p) {
-	if(!p->slabs || p->used >= p->slabs * MEM2_POOL_SLAB_SLOTS)
+	if(!p->slabs || p->used >= mem2_pool_slots(p))
 		return NULL;
 	for(unsigned w = 0; w < p->slabs && w < MEM2_POOL_MAX_SLABS; w++) {
 		uint32_t used = p->bits[w];
@@ -393,7 +531,7 @@ static inline void* mem2_pool_take_lowest(struct mem2_pool* p) {
 		p->hint = w;
 		if(++p->used > p->peak)
 			p->peak = p->used;
-		return p->base[w] + p->stride * (size_t)bit;
+		return mem2_pool_slot_at(p, w, bit);
 	}
 	return NULL;
 }
@@ -402,8 +540,7 @@ static inline bool mem2_pool_release(struct mem2_pool* p, void* ptr) {
 	int s = mem2_pool_slab_of(p, ptr);
 	if(s < 0)
 		return false;
-	unsigned bit = (unsigned)(((uint8_t*)ptr - p->base[s])
-							  / (ptrdiff_t)p->stride);
+	unsigned bit = (unsigned)mem2_pool_slot_of(p, (unsigned)s, ptr);
 	uint32_t mask = UINT32_C(1) << bit;
 	if(!(p->bits[s] & mask))
 		return false; /* already free: idempotent, never double-releases a slot */
@@ -431,8 +568,12 @@ static inline void mem2_pool_note_overflow(struct mem2_pool* p,
 	the churn that emptied it is still running; the hysteresis below keeps a
 	half-slab of free slots in the pool after the return, so a slab goes back
 	only once demand has fallen well below the remaining capacity, and the
-	boot slabs (carved from the virgin heap, the only contiguous 2.6 MB that is
-	guaranteed) are never returned.
+	boot slabs (carved from the virgin heap) are never returned.
+
+	For columns, shrink_candidate searches fully free carved segments, highest
+	slab first, against the same keep/headroom policy; cap_after counts carved
+	slots. An empty interior slab remains all-phantom; only empty trailing
+	slabs detach. No live slot moves. Far/view retain slab semantics.
 
 	mem2_pool_shrink_candidate  the index of a WHOLLY EMPTY slab at index >=
 	                `keep` (the boot slabs), chosen highest-index first (the
@@ -455,10 +596,26 @@ static inline void mem2_pool_note_overflow(struct mem2_pool* p,
 	instead of being refused here -- the same as a double free of any other
 	heap block.
 */
+/* Highest fully free carved segment in one column bitmap, or -1. */
+static inline int mem2_pool_empty_segment(const struct mem2_pool* p, unsigned s) {
+	for(unsigned k = MEM2_POOL_COLUMN_SEGMENTS; k-- > 0;)
+		if(mem2_pool_segment_block(p, s, k)
+		   && !(p->bits[s] & (UINT32_C(0xff) << (k * MEM2_POOL_COLUMN_SEGMENT_SLOTS))))
+			return (int)k;
+	return -1;
+}
+
 static inline int mem2_pool_shrink_candidate(const struct mem2_pool* p,
 											 unsigned keep, unsigned headroom) {
 	if(p->slabs <= keep)
 		return -1;
+	if(mem2_pool_segments(p) == MEM2_POOL_COLUMN_SEGMENTS) {
+		const unsigned cap_after = mem2_pool_slots(p) - MEM2_POOL_COLUMN_SEGMENT_SLOTS;
+		if(p->used > cap_after || cap_after - p->used < headroom) return -1;
+		for(unsigned s = p->slabs; s-- > keep;)
+			if(mem2_pool_empty_segment(p, s) >= 0) return (int)s;
+		return -1;
+	}
 	const unsigned cap_after = (p->slabs - 1u) * MEM2_POOL_SLAB_SLOTS;
 	if(p->used > cap_after || cap_after - p->used < headroom)
 		return -1;
@@ -468,29 +625,37 @@ static inline int mem2_pool_shrink_candidate(const struct mem2_pool* p,
 	return -1;
 }
 
-static inline void* mem2_pool_shrink(struct mem2_pool* p, unsigned s,
+static inline void* mem2_pool_detach(struct mem2_pool* p, unsigned s,
 									 unsigned keep) {
-	if(s < keep || s >= p->slabs || s >= MEM2_POOL_MAX_SLABS || p->bits[s])
+	if(s < keep || s >= p->slabs || s >= MEM2_POOL_MAX_SLABS
+	   || mem2_pool_slab_used(p, s))
 		return NULL;
 	uint8_t* block = p->block[s];
+	for(unsigned k = 0; k < mem2_pool_segments(p); k++)
+		if(mem2_pool_segment_block(p, s, k)) p->carved_segments--;
 	/* slabs <= MEM2_POOL_MAX_SLABS by construction; the second bound only
 	 * makes that visible to the compiler's array-bounds analysis. */
 	for(unsigned i = s; i + 1 < p->slabs && i + 1 < MEM2_POOL_MAX_SLABS; i++) {
 		p->block[i] = p->block[i + 1];
 		p->base[i] = p->base[i + 1];
 		p->bits[i] = p->bits[i + 1];
+		memcpy(p->extra[i], p->extra[i + 1], sizeof p->extra[i]);
 	}
 	p->slabs--;
 	p->block[p->slabs] = NULL;
 	p->base[p->slabs] = NULL;
 	p->bits[p->slabs] = 0;
+	memset(p->extra[p->slabs], 0, sizeof p->extra[p->slabs]);
 	p->lo = p->hi = NULL;
-	const size_t span = p->stride * (size_t)MEM2_POOL_SLAB_SLOTS;
 	for(unsigned i = 0; i < p->slabs; i++) {
-		if(!p->lo || p->base[i] < p->lo)
-			p->lo = p->base[i];
-		if(!p->hi || p->base[i] + span > p->hi)
-			p->hi = p->base[i] + span;
+		for(unsigned k = 0; k < mem2_pool_segments(p); k++) {
+			const uint8_t* block = mem2_pool_segment_block(p, i, k);
+			if(!block) continue;
+			const uint8_t* base = block + p->lead;
+			const uint8_t* end = base + mem2_pool_segment_bytes(p);
+			if(!p->lo || (uintptr_t)base < (uintptr_t)p->lo) p->lo = base;
+			if(!p->hi || (uintptr_t)end > (uintptr_t)p->hi) p->hi = end;
+		}
 	}
 	if(p->hint > s)
 		p->hint--;
@@ -500,6 +665,59 @@ static inline void* mem2_pool_shrink(struct mem2_pool* p, unsigned s,
 		p->hint = 0;
 	p->shrinks++;
 	return block;
+}
+
+/* Legacy single-block detach: never discard extra column bases. */
+static inline void* mem2_pool_shrink(struct mem2_pool* p, unsigned s, unsigned keep) {
+	return mem2_pool_segments(p) == 1u ? mem2_pool_detach(p, s, keep) : NULL;
+}
+
+/* Atomic physical handback. A refused batch leaves every base/bitmap intact. */
+static inline bool mem2_pool_return_slab(struct mem2_pool* p, unsigned s, unsigned keep) {
+	if(!p->return_blocks || s < keep || s >= p->slabs || p->bits[s]) return false;
+	void* blocks[MEM2_POOL_COLUMN_SEGMENTS];
+	unsigned count = mem2_pool_segments(p);
+	for(unsigned k = 0; k < count; k++)
+		blocks[k] = (void*)mem2_pool_segment_block(p, s, k);
+	if(!p->return_blocks(blocks, count, p->carve_ctx)) return false;
+	(void)mem2_pool_detach(p, s, keep);
+	return true;
+}
+
+/* Policy (boot floor and headroom) is checked by shrink_candidate under the
+ * same owning lock. Any fully free segment can return; no live address or
+ * bitmap index moves. A refused heap free publishes no change. */
+static inline bool mem2_pool_return_segment(struct mem2_pool* p, unsigned s,
+		unsigned k) {
+	if(!p->return_blocks || mem2_pool_segments(p) != MEM2_POOL_COLUMN_SEGMENTS
+	   || s >= p->slabs || k >= MEM2_POOL_COLUMN_SEGMENTS)
+		return false;
+	void* block = (void*)mem2_pool_segment_block(p, s, k);
+	if(!block) return false;
+	uint32_t mask = UINT32_C(0xff) << (k * MEM2_POOL_COLUMN_SEGMENT_SLOTS);
+	if(p->bits[s] & mask) return false;
+	if(!p->return_blocks(&block, 1u, p->carve_ctx)) return false;
+	if(k) p->extra[s][k - 1u] = NULL;
+	else { p->block[s] = NULL; p->base[s] = NULL; }
+	p->bits[s] |= mask;
+	p->carved_segments--;
+	/* Interior empty entries stay phantom-set. Prune only the trailing empty
+	 * entries, including older phantom entries exposed by this return. */
+	const uint32_t shrinks = p->shrinks;
+	while(p->slabs && !mem2_pool_carved_mask(p, p->slabs - 1u))
+		(void)mem2_pool_detach(p, p->slabs - 1u, 0u);
+	p->lo = p->hi = NULL;
+	for(unsigned i = 0; i < p->slabs; i++)
+		for(unsigned j = 0; j < MEM2_POOL_COLUMN_SEGMENTS; j++) {
+			const uint8_t* b = mem2_pool_segment_block(p, i, j);
+			if(!b) continue;
+			const uint8_t* base = b + p->lead;
+			const uint8_t* end = base + mem2_pool_segment_bytes(p);
+			if(!p->lo || (uintptr_t)base < (uintptr_t)p->lo) p->lo = base;
+			if(!p->hi || (uintptr_t)end > (uintptr_t)p->hi) p->hi = end;
+		}
+	p->shrinks = shrinks + 1u; /* physical returns, not phantom entries pruned */
+	return true;
 }
 
 #endif

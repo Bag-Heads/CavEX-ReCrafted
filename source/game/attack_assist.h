@@ -18,6 +18,10 @@
  * the assist Off it is Beta's EntityRenderer.getMouseOver (critique-1028):
  * the 4.0 block ray first, then the nearest canBeCollidedWith entity (grown
  * by its collision border) within min(block hit, 3.0); own body ignored.
+ * C56: the entity wins only when its entry distance is strictly below the
+ * first block hit on the ray (a tie keeps the block), both measured in
+ * double from the eye by a double cell walk (the float 4.0 walk stays the
+ * block selection only).
  * tests/test_attack_assist.c pins it. With Low/Normal it additionally, and ONLY
  * when that pick missed everything (no entity, no block), looks for one
  * eligible mob inside a 3/6 degree half-angle cone around the look ray:
@@ -38,10 +42,13 @@
 #define ATTACK_ASSIST_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "../entity/entity.h"
 #include "camera.h"
+
+struct AABB;
 
 enum attack_assist_level {
 	ATTACK_ASSIST_OFF = 0,
@@ -71,12 +78,32 @@ float attack_assist_half_angle_deg(int level, bool remote_session);
  * and id 0 are never eligible. */
 bool attack_assist_eligible(const struct entity* e);
 
+/* C56 (Beta getMouseOver distances): the ray boxes of the block in cell
+ * (x, y, z), in CELL-LOCAL coordinates (what blocks[]->getBoundingBox(info,
+ * false, ...) returns, before the cell translation world_block_intersection
+ * applies). Writes at most `cap` boxes and returns the block's full count
+ * (0 = no ray box). attack_pick turns them into the block's hit distance in
+ * double, eye-relative, so the block-vs-entity comparison does not depend on
+ * how far from the origin the player stands. Cells it never asks about need
+ * no answer; a count above `cap` makes the whole cell cube stand in. */
+typedef size_t (*attack_cell_boxes_fn)(void* user, w_coord_t x, w_coord_t y,
+									   w_coord_t z, struct AABB* out,
+									   size_t cap);
+/* Lets a test build against both this contract and the one before it. */
+#define ATTACK_PICK_HAS_CELL_BOXES 1
+
 struct attack_pick_input {
 	dict_entity_t* entities;	/* this pane's client entity view */
 	const struct entity* self;	/* this pane's own local player (ignored) */
 	const struct camera* camera; /* this pane's camera -- the only one read */
 	camera_ray_cell_fn cell;	/* block test (world_block_intersection) */
 	void* cell_user;
+	/* The same blocks' boxes (cell_user is passed). NULL = a cell whose
+	 * `cell` test says the ray hits it counts as its whole cell cube: exact
+	 * for full-cube fixtures, and never lets an entity win over a block it
+	 * could stand behind (the cube is entered no later than any box inside
+	 * it). attack_pick_world always sets it. */
+	attack_cell_boxes_fn cell_boxes;
 	int assist_level;			/* enum attack_assist_level */
 	bool remote_session;
 	/* Local split-screen only: the OTHER pane's local player body, or NULL.

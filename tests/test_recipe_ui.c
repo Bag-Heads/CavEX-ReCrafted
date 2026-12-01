@@ -496,19 +496,40 @@ static void clear_window(struct window_container* wc) {
 	inv->picked_item = (struct item_data){0};
 }
 
+/* UI card 13 (lead OK 2026-11-20): put the station highlight on `recipe`,
+ * showing its catalog category's tab. Presentation only. */
+static bool station_show(struct recipe_browser* b, uint16_t recipe) {
+	for(unsigned c = 0; c < RECIPE_CATALOG_CATEGORIES; c++)
+		for(unsigned f = 0; f < recipe_catalog_family_count(c); f++)
+			for(unsigned v = 0; v < recipe_catalog_variant_count(c, f); v++) {
+				struct recipe_catalog_entry entry;
+				assert(recipe_catalog_lookup(c, f, v, &entry));
+				if(entry.recipe != recipe) continue;
+				recipe_station_set_page(b, c + 1);
+				for(unsigned k = 0; k < b->station.list_count; k++) {
+					recipe_station_select(b, k);
+					if(recipe_station_recipe(b) == recipe)
+						return true;
+				}
+			}
+	return false;
+}
+
 static void test_console_workbench(void) {
 	clear_window(workbench);
 	px = py = -1;
 	screen_set(&screen_crafting);
 	struct recipe_browser* b = &gstate.players[0].recipes;
-	/* Single player at 640x480: the guide IS the crafting presentation, and it
-	 * is the workbench station (nine input cells). */
-	assert(b->active && b->grid == 3 && !b->details);
+	/* Single player at 640x480: the table IS the crafting station (card 13),
+	 * the 3x3 workbench (nine input cells), the recipe box focused. */
+	assert(b->active && b->grid == 3 && !b->details && b->station.open);
+	assert(recipe_station_recipes_focused(b));
 	assert(gfx_width() == 640 && gfx_height() == 480);
 
 	/* A crafts -- it must never be the Manual Grid entry. */
 	struct inventory* inv = windowc_get_latest(workbench);
 	struct recipe_browser_entry e;
+	assert(station_show(b, recipe_making(BLOCK_WORKBENCH)));
 	assert(recipe_browser_selected(b, 0, &e));
 	stock_for(inv, CRAFTING_SLOT_MAIN, &e);
 	press(&screen_crafting, " ");
@@ -517,26 +538,40 @@ static void test_console_workbench(void) {
 	assert(b->active && b->pending);
 	assert(c.last.payload.recipe_craft.window == WINDOWC_CRAFTING);
 	assert(c.last.payload.recipe_craft.recipe_index == recipe_browser_selected_index(b));
+	assert(c.last.payload.recipe_craft.recipe_index == recipe_station_recipe(b));
 
-	/* Pending locks THIS window's guide input only. */
-	uint8_t before = b->category;
+	/* Pending locks THIS window's guide input only (card 13: the tab). */
+	unsigned before = b->station.page;
 	press(&screen_crafting, "F");
-	assert(b->category == before && b->pending);
+	assert(b->station.page == before && b->pending);
 	recipe_browser_craft_reply(b, RECIPE_CRAFT_OK);
 	gstate.players[0].craft_pending = false;
 	press(&screen_crafting, "F");
-	assert(b->category == before + 1);
+	assert(b->station.page == (before + 1) % RECIPE_STATION_PAGES);
 
-	uint16_t saved_recipe=recipe_browser_selected_index(b);
-	press(&screen_crafting,"T");
-	assert(!b->active&&gstate.players[0].manual_grid.active&&gstate.players[0].manual_grid.grid==3);
-	press(&screen_crafting,"E");c=drain();
+	/* GC-X-MANUAL-CRAFTING (maintainer 2026-11-26 "B"; was: T opened the
+	 * Manual Grid popup 3x3): full screen, Quick Move (T) on the recipe box
+	 * opens NO popup -- the focus jumps to the REAL 3x3's first slot on this
+	 * screen (as the full-screen inventory does for its 2x2), and A there
+	 * clicks window slot CRAFTING_SLOT_INPUT. Close is then one Close. */
+	press(&screen_crafting,"T");c=drain();
+	assert(b->active&&!gstate.players[0].manual_grid.active);
+	assert(b->station.slots_focus&&b->station.menu.selected<b->station.slot_count
+		&&b->station.slots[b->station.menu.selected].slot==CRAFTING_SLOT_INPUT);
 	assert(!c.closes&&!c.clicks&&!c.drops&&!c.crafts);
-	assert(b->active&&!gstate.players[0].manual_grid.active&&recipe_browser_selected_index(b)==saved_recipe);
+	windowc_get_latest(workbench)->items[CRAFTING_SLOT_INPUT]=(struct item_data){.id=BLOCK_PLANKS,.count=1};
+	press(&screen_crafting," ");c=drain();
+	assert(c.clicks==1&&c.last.payload.window_click.slot==CRAFTING_SLOT_INPUT&&!c.closes);
+	windowc_discard_pending_actions(workbench);
+	windowc_get_latest(workbench)->items[CRAFTING_SLOT_INPUT]=(struct item_data){0};
+	inventory_set_picked_item(windowc_get_latest(workbench),(struct item_data){0});
 	press(&screen_crafting,"E");c=drain();
 	assert(c.closes==1&&!c.clicks&&!c.drops&&!c.crafts);
 	/* A blocked safe close must explain the held-stack failure and leave
-	 * Manual Grid available to make room, without submitting a close. */
+	 * the real grid reachable to make room (option B: Quick Move focuses
+	 * it, no popup), without submitting a close (card 13: the station's
+	 * window menu holds the blocked state; the right title shows its
+	 * label). */
 	clear_window(workbench);
 	screen_set(&screen_crafting);
 	inv = windowc_get_latest(workbench);
@@ -544,13 +579,60 @@ static void test_console_workbench(void) {
 		inv->items[k]=(struct item_data){.id=1,.count=64};
 	inv->picked_item=(struct item_data){.id=3,.count=3};
 	press(&screen_crafting,"E");c=drain();
-	assert(!c.closes && !c.clicks && b->active && b->close_status[0]);
+	assert(!c.closes && !c.clicks && b->active && b->station.menu.return_blocked);
 	assert(inv->picked_item.id==3 && inv->picked_item.count==3);
 	press(&screen_crafting,"T");c=drain();
-	assert(gstate.players[0].manual_grid.active && !b->close_status[0] && !c.closes);
-	puts("PASS test_console_workbench: full 640x480 guide is the workbench "
-		 "station, A crafts one batch through the transaction, pending locks "
-		 "the window, Manual Grid and Back use the existing owners");
+	assert(!gstate.players[0].manual_grid.active && !c.closes && b->station.slots_focus
+		&& b->station.slots[b->station.menu.selected].slot==CRAFTING_SLOT_INPUT);
+	/* the D-pad's A: screen_set re-centred the pointer, keep it off screen
+	 * (with the pointer on screen A acts only on the slot under it) */
+	px = py = -1;
+	frame(&screen_crafting, "", 0.016F);
+	press(&screen_crafting," ");c=drain(); /* the held stack goes into the real grid */
+	assert(c.clicks==1 && c.last.payload.window_click.slot==CRAFTING_SLOT_INPUT && !c.closes);
+	windowc_discard_pending_actions(workbench);
+	puts("PASS test_console_workbench: full 640x480 station is the workbench, "
+		 "A crafts one batch through the transaction, pending locks "
+		 "the window, Quick Move focuses the real 3x3 (no popup), Back closes");
+}
+
+/* GC-X-MANUAL-CRAFTING (maintainer 2026-11-26 "B"): full screen, Quick Move
+ * from the recipe box AND from Details never opens the Manual Grid popup at
+ * the crafting table; it focuses the real 3x3 (Details left first, so the
+ * grid takes A). With the focus on the slots Quick Move stays the slot's own
+ * Beta quick move (no focus change, no popup). */
+static void test_workbench_quick_move_focuses_grid(void) {
+	clear_window(workbench);
+	px = py = -1;
+	screen_set(&screen_crafting);
+	struct recipe_browser* b = &gstate.players[0].recipes;
+	assert(b->active && b->grid == 3 && recipe_station_recipes_focused(b));
+	struct inventory* inv = windowc_get_latest(workbench);
+	struct recipe_browser_entry e;
+	assert(station_show(b, recipe_making(BLOCK_WORKBENCH)));
+	assert(recipe_browser_selected(b, 0, &e));
+	stock_for(inv, CRAFTING_SLOT_MAIN, &e);
+	frame(&screen_crafting, "", 0.016F);
+	drain();
+	/* Details */
+	b->details = true;
+	press(&screen_crafting, "T");
+	struct capture c = drain();
+	assert(!gstate.players[0].manual_grid.active && b->active && !b->details);
+	assert(b->station.slots_focus
+		&& b->station.slots[b->station.menu.selected].slot == CRAFTING_SLOT_INPUT);
+	assert(!c.clicks && !c.closes && !c.drops && !c.crafts);
+	/* on the slots: T is the slot's quick move, never a popup / jump */
+	size_t on = b->station.menu.selected;
+	press(&screen_crafting, "T");
+	c = drain();
+	assert(!gstate.players[0].manual_grid.active && b->station.slots_focus
+		&& b->station.menu.selected == on && !c.closes);
+	windowc_discard_pending_actions(workbench);
+	/* the table stays open, as test_console_workbench leaves it (the next
+	 * case re-opens it in place; Close from the slots is pinned above) */
+	puts("PASS test_workbench_quick_move_focuses_grid: full-screen table, Quick "
+		 "Move from recipes / Details focuses the real 3x3, never the popup");
 }
 
 static void test_personal_2x2_ledger(void) {
@@ -559,18 +641,12 @@ static void test_personal_2x2_ledger(void) {
 	px = py = -1;
 	struct recipe_browser* b = &gstate.players[0].recipes;
 	screen_set(&screen_inventory);
-	assert(!b->active); /* the inventory is still the inventory */
-
-	/* T12: Inventory -> Crafting is a PAGE_SWAP tap (PC default C), fired on
-	 * release. Previous/Next stay plain section jumps on the Inventory page. */
-	px = py = -1; /* screen_set re-centres the cursor; keep it off-panel */
-	press(&screen_inventory, "F");
-	struct capture sect = drain();
-	assert(!sect.clicks && !b->active);
+	/* Card 13: the inventory is the station; its slots have the focus. */
+	assert(b->active && b->grid == 2 && b->station.open && !recipe_station_recipes_focused(b));
+	px = py = -1;
 	press(&screen_inventory, "C");
-	assert(!b->active);
 	frame(&screen_inventory, "", 0.016F);
-	assert(b->active && b->grid == 2);
+	assert(recipe_station_recipes_focused(b));
 
 	/* Personal station: a 3x3 recipe is browsable but not executable. */
 	struct recipe_browser_entry e;
@@ -581,33 +657,22 @@ static void test_personal_2x2_ledger(void) {
 			assert(recipe_catalog_lookup(c, f, 0, &entry));
 			assert(recipe_browser_entry_at(entry.recipe, &e));
 			if(recipe_browser_fits(&e, 2)) continue;
-			b->category = (uint8_t)c;
-			b->family[c] = (uint8_t)f;
+			assert(station_show(b, entry.recipe));
 			found_large = 1;
 			break;
 		}
 	assert(found_large);
+	assert(recipe_browser_selected(b, 0, &e) && !recipe_browser_fits(&e, 2));
+	stock_for(windowc_get_latest(inventory_window), INVENTORY_SLOT_MAIN, &e);
 	struct capture c2 = drain();
 	press(&screen_inventory, " ");
 	c2 = drain();
 	assert(!c2.crafts && !c2.clicks); /* "Needs crafting table", not a craft */
+	clear_window(inventory_window);
 
 	/* A crafting-table ITEM is correctly craftable in the personal grid. */
 	uint16_t table = recipe_making(BLOCK_WORKBENCH);
-	unsigned placed = 0;
-	for(unsigned c = 0; c < RECIPE_CATALOG_CATEGORIES && !placed; c++)
-		for(unsigned f = 0; f < recipe_catalog_family_count(c) && !placed; f++)
-			for(unsigned v = 0; v < recipe_catalog_variant_count(c, f); v++) {
-				struct recipe_catalog_entry entry;
-				assert(recipe_catalog_lookup(c, f, v, &entry));
-				if(entry.recipe != table) continue;
-				assert(v == 0); /* the workbench family has one variant */
-				b->category = (uint8_t)c;
-				b->family[c] = (uint8_t)f;
-				placed = 1;
-				break;
-			}
-	assert(placed);
+	assert(station_show(b, table));
 	assert(recipe_browser_selected(b, 0, &e) && recipe_browser_fits(&e, 2));
 	stock_for(windowc_get_latest(inventory_window), INVENTORY_SLOT_MAIN, &e);
 	press(&screen_inventory, " ");
@@ -618,21 +683,17 @@ static void test_personal_2x2_ledger(void) {
 	recipe_browser_craft_reply(b, RECIPE_CRAFT_OK);
 	gstate.players[0].craft_pending = false;
 
-	/* A second tap returns to Inventory; Close at the root of the Crafting
-	 * page closes the window (T12: Back one level, close at root). */
+	/* A tap moves the focus back to the slots (no RPC); Close closes. */
 	press(&screen_inventory, "C");
 	frame(&screen_inventory, "", 0.016F);
-	assert(!b->active);
+	assert(!recipe_station_recipes_focused(b));
 	c2 = drain();
 	assert(!c2.closes && !c2.clicks);
-	press(&screen_inventory, "C");
-	frame(&screen_inventory, "", 0.016F);
-	assert(b->active && b->grid == 2);
 	press(&screen_inventory, "E");
 	c2 = drain();
 	assert(c2.closes == 1);
-	puts("PASS test_personal_2x2_ledger: a page tap opens the personal 2x2 "
-		 "Crafting page, 3x3 recipes browse but cannot be executed, the crafting "
+	puts("PASS test_personal_2x2_ledger: the inventory station's recipe box (page tap), "
+		 "3x3 recipes browse but cannot be executed, the crafting "
 		 "table crafts from four planks, a tap returns and Close closes");
 }
 
@@ -641,24 +702,33 @@ static void test_personal_2x2_ledger(void) {
 static void test_recipe_craft_flow(void) {
 	clear_window(workbench);
 	px = py = -1;
+	/* Re-open the table the way clin_show_window does: an earlier case
+	 * CLOSED it, and since CONTAINER-REOPEN a sent close ends the visible
+	 * window (this case used to ride on the stale id). */
+	gstate.players[0].visible_window = WINDOWC_CRAFTING;
 	screen_set(&screen_crafting);
 	struct client_session* session = &gstate.players[0];
 	struct recipe_browser* b = &session->recipes;
 	assert(b->active && !b->pending);
 
-	/* Missing stock is inert. A valid mirror enables the request, but a
-	 * server-side race can still reject it authoritatively. */
+	/* Missing stock is inert and says why. A valid mirror enables the
+	 * request, but a server-side race can still reject it authoritatively.
+	 * (Card 13: Building tab; the reason is the re-check before sending.) */
+	recipe_station_set_page(b, 1);
 	press(&screen_crafting," ");
 	assert(!drain().crafts&&!b->pending);
-	assert(b->availability_reason==RECIPE_CRAFT_MISSING_INGREDIENTS);
+	assert(b->has_reason&&b->reason==RECIPE_CRAFT_MISSING_INGREDIENTS);
+	press(&screen_crafting, "F");
+	press(&screen_crafting, "G"); /* navigation clears the displayed reason */
+	assert(!b->has_reason);
 	struct recipe_browser_entry selected;assert(recipe_browser_selected(b,0,&selected));
 	stock_for(windowc_get_latest(workbench),CRAFTING_SLOT_MAIN,&selected);
 	press(&screen_crafting, " ");
 	struct capture c = drain();
 	assert(c.crafts == 1 && b->pending && session->craft_pending);
-	uint8_t was = b->category;
+	unsigned was = b->station.page;
 	press(&screen_crafting, "F");
-	assert(b->category == was); /* input locked for THIS window while pending */
+	assert(b->station.page == was); /* input locked for THIS window while pending */
 
 	struct client_rpc reply = {.type = CRPC_RECIPE_CRAFT};
 	reply.payload.recipe_craft.ticket = session->craft_pending_ticket;
@@ -671,7 +741,7 @@ static void test_recipe_craft_flow(void) {
 	assert(!b->pending && b->has_reason);
 	assert(b->reason == RECIPE_CRAFT_MISSING_INGREDIENTS);
 	press(&screen_crafting, "F");
-	assert(b->category == was + 1 && !b->has_reason);
+	assert(b->station.page == (was + 1) % RECIPE_STATION_PAGES && !b->has_reason);
 
 	/* A reply that does not echo all three ownership fields is inert, and the
 	 * stale/expired pending is retired locally instead of hanging forever. */
@@ -717,14 +787,15 @@ static void test_recipe_craft_flow(void) {
 /* --------------------------------------------------- 5. Have / Need ------ */
 
 static void test_recipe_have_need(void) {
-	/* Preserve the draft guide's exact metadata labels during integration. */
+	/* Exact metadata labels are Beta's en_US.lang names (PARITY-TEXT:
+	 * tile.cloth.yellow.name, item.dyePowder.white.name). */
 	char name[64];
 	recipe_browser_name((struct item_data){.id=BLOCK_WOOL,.durability=4},true,name,sizeof(name));
-	assert(strcmp(name,"Yellow wool")==0);
+	assert(strcmp(name,"Yellow Wool")==0);
 	recipe_browser_name((struct item_data){.id=BLOCK_WOOL,.durability=4},false,name,sizeof(name));
 	assert(strcmp(name,"Wool")==0);
 	recipe_browser_name((struct item_data){.id=ITEM_DYE,.durability=15},true,name,sizeof(name));
-	assert(strcmp(name,"Bone meal")==0);
+	assert(strcmp(name,"Bone Meal")==0);
 	recipe_browser_name((struct item_data){.id=ITEM_COAL,.durability=1},true,name,sizeof(name));
 	assert(strcmp(name,"Charcoal")==0);
 	/* Have/Need is read from the AUTHORITATIVE inventory every time, so it is
@@ -837,9 +908,20 @@ static void test_sign_real_transaction(void){
  screen_set(&screen_sign);
  for(int k=0;k<2;k++){struct menu_composition c;struct menu_rect face,keyboard;
  screen_sign_test_layout(640,k?240:480,&c,&face,&keyboard);
- assert(c.window.x==(k?32:44)&&c.window.y==(k?8:44)&&c.window.w==(k?576:552)&&c.window.h==(k?188:352));
- assert(face.x==(k?44:203)&&face.y==(k?76:112)&&face.w==(k?194:234)&&face.h==104);
- assert(keyboard.x==(k?266:44)&&keyboard.y==(k?47:232)&&keyboard.w==(k?330:552)&&keyboard.h==(k?133:156));
+ /* UI card 16 r2 (R-UI16a): full card rows 24..343 with the keyboard on
+  * 180..335; split window pane rows 24..111 with a 72-px board (four 18-px
+  * lines) -- both end above the owner's survival block (345 / 113). r3
+  * (maintainer 2026-11-20): the split keyboard is card 03's COMPACT_SMALL
+  * size (19-px rows, 88 px) on the same pane rows 24..111. */
+ /* DESIGN-BUILD 11-22 wave 2 (lane 2, DZ-KEYS W2-5): the FULL editor is the
+  * r20 card (42,24,556,332) with the board (56,70,234,76) and the r20
+  * keyboard in the chat frame (56,150,528,183); the split rows are unchanged. */
+ /* DZ-KEYS SPLITSIGN (maintainer ruling 2026-11-22, option B): the split
+  * editor is the board as before plus ONE light box with card 03's 26-px
+  * keys -- area (44,24,554,128), keyboard (262,30,330,116). */
+ assert(c.window.x==(k?44:42)&&c.window.y==24&&c.window.w==(k?554:556)&&c.window.h==(k?128:332));
+ assert(face.x==(k?44:56)&&face.y==(k?24:70)&&face.w==(k?208:234)&&face.h==(k?72:76));
+ assert(keyboard.x==(k?262:56)&&keyboard.y==(k?30:150)&&keyboard.w==(k?330:528)&&keyboard.h==(k?116:183));
  assert(menu_composition_notice_conflict(&c)==c.action_count);}
  /* A queued keyboard B wins over the same physical binding, and holding the
   * key cannot delete it on the following frame. A fresh B edge backspaces. */
@@ -850,11 +932,23 @@ static void test_sign_real_transaction(void){
  sign_ack(&wc,&c,true);press(&screen_sign,"B");c=sign_drain_all();
  assert(c.signs==1&&!c.closes&&c.last.payload.sign_set.ch==' ');
  assert(!screen_sign_test_discard_open());sign_ack(&wc,&c,true);
+ /* WALKER-REAL r2: the walker's sign observers (screen.h screen_sign_*) on
+  * this real transaction. One typed character = another text signature and
+  * one more cell; a save is counted only when the server accepted the write
+  * and the close went out, with the typed text; a rejected write is none. */
+ unsigned w_saves=screen_sign_saves();uint32_t w_sig=screen_sign_text_signature();int w_cells=screen_sign_text_cells();
+ assert(w_sig!=0&&w_cells>=0&&!screen_sign_prompt_open());
  sign_type('A');c=sign_drain_all();assert(c.signs==1&&!c.closes);
+ uint32_t w_sig_a=screen_sign_text_signature();
+ assert(w_sig_a!=0&&w_sig_a!=w_sig&&screen_sign_text_cells()==w_cells+1&&"the walker cannot see the typed character");
  sign_reset_cues();sign_special(GLFW_KEY_ENTER);assert(!sign_drain_all().closes&&gstate.players[0].current_screen==&screen_sign&&!sign_select_cues);
+ assert(screen_sign_saves()==w_saves&&"a save was counted before the server accepted the write");
  sign_ack(&wc,&c,true);frame(&screen_sign,"",.016F);assert(sign_drain_all().closes==1&&sign_select_cues==1&&gstate.players[0].current_screen==&screen_ingame);
+ assert(screen_sign_saves()==w_saves+1&&screen_sign_saved_signature()==w_sig_a&&"the accepted Done is not ONE save of the typed text");
+ assert(screen_sign_text_signature()==0&&screen_sign_text_cells()==-1&&"a closed editor still reports text");
  screen_set(&screen_sign);sign_type('B');c=sign_drain_all();assert(c.signs==1);sign_reset_cues();sign_special(GLFW_KEY_ENTER);
  sign_ack(&wc,&c,false);frame(&screen_sign,"",.016F);assert(!sign_drain_all().closes&&gstate.players[0].current_screen==&screen_sign&&!sign_select_cues);
+ assert(screen_sign_saves()==w_saves+1&&"a REJECTED write was counted as a save");
  /* Settle correction journal before a separate close-retry case. */
  windowc_discard_pending_actions(&wc);wc.correction_pending=false;
  screen_set(&screen_sign);sign_type('C');c=sign_drain_all();sign_ack(&wc,&c,true);
@@ -873,6 +967,7 @@ static void test_sign_real_transaction(void){
  local_menu_host_reset(&gstate.players[0]);screen_set(&screen_sign);
  assert(!memcmp(gstate.players[0].sign.opened_cells,opened,sizeof opened));
  sign_special(GLFW_KEY_ESCAPE);assert(screen_sign_test_discard_open());
+ assert(screen_sign_prompt_open()&&"WALKER-REAL r2: the walker cannot see the keep / discard prompt");
  sign_special(GLFW_KEY_TAB); /* keyboard selection moves to Discard */
  for(int k=0;k<79;k++)assert(svin_rpc_send(&filler)); /* one action-reserve slot remains */
  sign_reset_cues();sign_special(GLFW_KEY_ENTER);frame(&screen_sign,"",.016F);
@@ -881,7 +976,7 @@ static void test_sign_real_transaction(void){
  sign_ack(&wc,&second,true);frame(&screen_sign,"",.016F);assert(sign_drain_all().closes==1&&sign_back_cues==1&&!sign_select_cues);
  for(size_t k=0;k<SIGN_OSK_SIZE;k++)assert(windowc_get_latest(&wc)->items[k].count==opened[k]);
  /* A typed Space must not also click Q under a stationary pointer. */
- screen_set(&screen_sign);px=45;py=275;frame(&screen_sign,"",.016F);px=65;frame(&screen_sign,"",.016F);
+ screen_set(&screen_sign);px=45;py=223;frame(&screen_sign,"",.016F);px=65;frame(&screen_sign,"",.016F); /* UI card 16 r2: Q row at y212 */
  sign_char_callback(window,' ');frame(&screen_sign," ",.016F);c=sign_drain_all();
  assert(c.signs==0); /* trailing space matches the sign's blank cell, no extra Q */
  sign_special(GLFW_KEY_ESCAPE);frame(&screen_sign,"",.016F);(void)sign_drain_all();
@@ -906,6 +1001,10 @@ static void test_two_owner_menu_host(void) {
   container_compact_player_glyphs(&glyphs[k],&frame);
   assert(local_menu_host_open(&peers[k],k,1,640,240));
  }
+ /* UI card 13 (lead OK 2026-11-20): the table opens the crafting station on
+  * "Can make now", which is empty for these empty windows; both owners show
+  * the Building tab so there is a recipe to select and craft. */
+ for(unsigned k=0;k<2;k++){recipe_station_set_page(&peers[k].recipes,1);assert(recipe_station_recipes_focused(&peers[k].recipes));}
  struct client_session untouched;memcpy(&untouched,&peers[1],sizeof untouched);
  struct container_input right={.right=true};
  local_menu_host_update(&peers[0],&right,&glyphs[0],.016F,host_capture,&calls[0]);
@@ -928,7 +1027,7 @@ static void test_two_owner_menu_host(void) {
  struct container_input manual={.quick_move=true},next={.page=true},back={.close=true};
  local_menu_host_update(&peers[0],&manual,&glyphs[0],.016F,host_capture,&calls[0]);
  assert(peers[0].menu_host.mode==LOCAL_MENU_MANUAL&&peers[0].manual_grid.owner_index==0);
- local_menu_host_update(&peers[0],&next,&glyphs[0],.016F,host_capture,&calls[0]);assert(peers[0].manual_grid.page==1);
+ local_menu_host_update(&peers[0],&next,&glyphs[0],.016F,host_capture,&calls[0]);assert(peers[0].manual_grid.count==9+1+27+9&&!calls[0].clicks); /* card 13 r2: no pages (all 27 bag slots shown); + changes nothing */
  local_menu_host_update(&peers[0],&back,&glyphs[0],.016F,host_capture,&calls[0]);
  assert(peers[0].menu_host.mode==LOCAL_MENU_RECIPES&&recipe_browser_selected_index(&peers[0].recipes)==retained);
  assert(!memcmp(&untouched,&peers[1],sizeof untouched));
@@ -948,24 +1047,29 @@ static void test_two_owner_menu_host(void) {
  for(unsigned k=CRAFTING_SLOT_MAIN;k<CRAFTING_SIZE;k++)inv->items[k]=(struct item_data){.id=BLOCK_STONE,.count=64};
  inv->picked_item=(struct item_data){.id=BLOCK_DIRT,.count=3};
  local_menu_host_update(&peers[0],&back,&glyphs[0],.016F,host_capture,&calls[0]);
- assert(peers[0].container.menu.return_blocked&&!peers[0].container.menu.close_requested);
+ /* UI card 13: the station owns the window menu (same close/return rule). */
+ assert(peers[0].recipes.station.menu.return_blocked&&!peers[0].recipes.station.menu.close_requested);
  local_menu_host_update(&peers[0],&manual,&glyphs[0],.016F,host_capture,&calls[0]);
  assert(peers[0].menu_host.mode==LOCAL_MENU_MANUAL&&calls[0].closes==1);
- /* T12: Inventory <-> Crafting is a PAGE_SWAP tap only. A reconnect frame
-  * cannot swap, and -/+ or the header arrows stay section jumps. */
+ /* UI card 13 (lead OK 2026-11-20): the T12 pages are replaced by the
+  * station; PAGE_SWAP moves the focus between its boxes. A reconnect frame
+  * still cannot swap, -/+ are tabs, and a pointer press on the frame it
+  * arrives on a tab arrow acts on nothing (settled-pointer rule). */
  assert(local_menu_host_open(&peers[0],0,0,640,240));
+ assert(peers[0].menu_host.mode==LOCAL_MENU_RECIPES&&peers[0].recipes.station.slots_focus);
  struct container_input lost={.suspended=true,.page_swap=true},prev={.previous=true},swap={.page_swap=true};
  local_menu_host_update(&peers[0],&lost,&glyphs[0],.016F,host_capture,&calls[0]);
- local_menu_host_update(&peers[0],&swap,&glyphs[0],.016F,host_capture,&calls[0]);assert(peers[0].menu_host.mode==LOCAL_MENU_CONTAINER);
+ local_menu_host_update(&peers[0],&swap,&glyphs[0],.016F,host_capture,&calls[0]);assert(peers[0].recipes.station.slots_focus);
  local_menu_host_update(&peers[0],&idle,&glyphs[0],.016F,host_capture,&calls[0]);
- local_menu_host_update(&peers[0],&prev,&glyphs[0],.016F,host_capture,&calls[0]);assert(peers[0].menu_host.mode==LOCAL_MENU_CONTAINER);
- local_menu_host_update(&peers[0],&swap,&glyphs[0],.016F,host_capture,&calls[0]);assert(peers[0].menu_host.mode==LOCAL_MENU_RECIPES);
+ local_menu_host_update(&peers[0],&prev,&glyphs[0],.016F,host_capture,&calls[0]);
+ assert(peers[0].recipes.station.slots_focus&&peers[0].recipes.station.page==RECIPE_STATION_PAGES-1);
+ local_menu_host_update(&peers[0],&swap,&glyphs[0],.016F,host_capture,&calls[0]);assert(!peers[0].recipes.station.slots_focus);
  assert(local_menu_host_open(&peers[0],0,0,640,240));
  struct container_input pointer={.pointer_valid=true,.pointer_x=100,.pointer_y=28};
  local_menu_host_update(&peers[0],&pointer,&glyphs[0],.016F,host_capture,&calls[0]);
  pointer.pointer_x=54;pointer.pick=true;
  local_menu_host_update(&peers[0],&pointer,&glyphs[0],.016F,host_capture,&calls[0]);
- assert(peers[0].menu_host.mode==LOCAL_MENU_CONTAINER);
+ assert(peers[0].menu_host.mode==LOCAL_MENU_RECIPES&&peers[0].recipes.station.page==0);
  for(unsigned k=0;k<2;k++) {
   for(unsigned j=0;j<2;j++){peers[k].windows[j]=NULL;windowc_destroy(&wc[k][j]);}
   client_session_clear_windows(&peers[k]);assert(!local_menu_host_active(&peers[k]));
@@ -1055,6 +1159,22 @@ static void test_compact_notice_bounds(void) {
   struct window_container wc;assert(windowc_create(&wc,types[k],counts[k]));
   struct container_compact v;assert(container_compact_open(&v,types[k],counts[k],0,640,240));
   struct gutil_button_bounds r;container_compact_notice_bounds(&v,&wc,1000,&r);
+  /* UI card 15 (lead OK needed, the card 02 precedent): the split chest and
+   * furnace are the same two-box locked look, with the same notice row. */
+  if(types[k]==WINDOW_TYPE_DISPENSER||types[k]==WINDOW_TYPE_CHEST||types[k]==WINDOW_TYPE_FURNACE) {
+   /* UI card 02 (bD-fable-dispenser-split-hb2, maintainer 2026-11-19): the
+    * split dispenser is two boxes with no 16..40 header band; the notice
+    * composes into the bag box's 14 px title row, still above every slot.
+    * Round 2 (lead ruling on Sol R-UI02a P2-3): the pane keeps its outer
+    * margin, so the boxes are rows 24..128, slots from row 41, and the
+    * title row is rows 25..40. */
+   /* DESIGN-BUILD 11-22 (r20 / r21 split boxes, lower pane b = 12): the
+    * boxes start at row b+7 = 19, the 14 px title row is rows 24..37, the
+    * cells start at 39; the notice takes rows 22..37 of the Inventory box. */
+   assert(r.y==22&&r.height==16&&r.x>=44&&r.x+r.width<=598&&r.width>0); /* the Inventory box ends at 607: its title row at 598 */
+   for(size_t j=0;j<v.count;j++)assert(r.y+r.height<=v.slots[j].y);
+   windowc_destroy(&wc);continue;
+  }
   assert(r.y==16&&r.height==24&&r.x>=44&&r.x+r.width<=596&&r.width>0);
   for(size_t j=0;j<v.count;j++)assert(r.y+r.height<=v.slots[j].y);
   if(types[k]==WINDOW_TYPE_INVENTORY)assert(r.x>=container_compact_inventory_next_x(false)+24+8);
@@ -1086,11 +1206,14 @@ static bool owned_sign_keys(struct client_session* s,unsigned owner,struct owned
 static bool owned_sign_key(struct client_session* s,unsigned owner,struct owned_sign_capture* out,int key) {
  return owned_sign_keys(s,owner,out,key,-1);
 }
+void screen_sign_test_controls(unsigned player, const struct input_player_frame* frame,
+	int width, int height, struct gutil_button_bounds out[4]);
 static bool owned_sign_pointer_ab(struct client_session* s,unsigned owner,struct owned_sign_capture* out) {
  struct input_player_frame f={.connected=true,.category=INPUT_CAT_GAMECUBE,.pointer_valid=true};
- int dw=32+4+gutil_font_width("Done",16),cw=32+4+gutil_font_width("Cancel",16);
- int done_x=(640-dw-cw-18)/2;
- f.pointer_x=(float)(done_x-20);f.pointer_y=201;
+ /* UI card 16: Done is the keyboard's inline key, not a hint-row cell. */
+ struct gutil_button_bounds controls[4];screen_sign_test_controls(owner,&f,640,240,controls);
+ int done_x=controls[2].x;
+ f.pointer_x=(float)(done_x-20);f.pointer_y=controls[2].y+controls[2].height/2;
  (void)sign_editor_update(s,owner,&f,0,owner?240:0,640,240,.016F,owned_sign_send,out);
  f.pointer_x=(float)(done_x+1);
  f.down[IB_GUI_CLICK]=f.pressed[IB_GUI_CLICK]=true;
@@ -1173,8 +1296,11 @@ owned_sign_key(&peers[1],1,&out[1],IB_GUI_CLICK);
 static void test_sign_discard_reconciles_focus(void) {
 	static const struct { int sprite, ring; bool reappear; } rows[] = {
 		{0, 1, false}, {0, 1, true}, {1, 0, false}, {1, 0, true}};
-	const float bx[2] = {640 / 2 - 146 + 10, 640 / 2 - 146 + 152 + 10};
-	const float by = 240 / 2 + 10 + 10;
+	/* UI card 16 r2: the split prompt sits on pane rows 24..111 (inside the
+	 * safe area, above the survival block): buttons at x 174 / 326, y 72,
+	 * 140 x 34. */
+	const float bx[2] = {174 + 10, 326 + 10};
+	const float by = 72 + 10;
 	for(size_t k = 0; k < sizeof rows / sizeof rows[0]; k++) {
 		struct client_session s = {.local_generation = 1};
 		struct window_container wc;
@@ -1205,8 +1331,20 @@ static void test_sign_discard_reconciles_focus(void) {
 			sign_editor_update(&s, 0, &f, 0, 0, 640, 240, .016F, owned_sign_send, &out);
 			f.pointer_valid = true;
 			sign_editor_update(&s, 0, &f, 0, 0, 640, 240, .016F, owned_sign_send, &out);
-			assert(s.sign.discard_selected == y
-				   && "a reacquired stationary sprite took focus by itself");
+			/* UI card 16 (the settled-pointer rule, case 4): the frame the
+			 * pointer is LOST puts the highlight on Back, the safe answer;
+			 * the reacquired stationary sprite still takes nothing. */
+			assert(s.sign.discard_selected == 0
+				   && "the loss frame did not end on the safe answer");
+			y = 0;
+		}
+		if(x == y) {
+			/* sprite and highlight agree (Back): one settled fresh A answers */
+			f.down[IB_GUI_CLICK] = f.pressed[IB_GUI_CLICK] = true;
+			sign_editor_update(&s, 0, &f, 0, 0, 640, 240, .016F, owned_sign_send, &out);
+			assert(!s.sign.discard_prompt && s.sign.pending_exit == SIGN_EXIT_NONE);
+			windowc_destroy(&wc);
+			continue;
 		}
 		f.down[IB_GUI_CLICK] = f.pressed[IB_GUI_CLICK] = true;
 		sign_editor_update(&s, 0, &f, 0, 0, 640, 240, .016F, owned_sign_send, &out);
@@ -1256,24 +1394,39 @@ static void test_sign_pointer_activation_order(void) {
 	struct gutil_button_bounds controls[4];
 	screen_sign_test_controls(0,&f,640,240,controls);
 	assert(controls[2].width>0&&controls[3].width>0);
+	/* UI card 16: Done / Cancel are the keyboard's inline keys and follow the
+	 * pointer rule. The sprite rests on Done; moving it onto Cancel and
+	 * pressing A in the SAME frame does nothing (checklist case 2). */
 	f.pointer_x=controls[2].x+1;f.pointer_y=controls[2].y+controls[2].height/2;
+	sign_editor_update(&s,0,&f,0,0,640,240,.016F,owned_sign_send,&out);
+	f.pointer_x=controls[3].x+1;f.pointer_y=controls[3].y+controls[3].height/2;
+	f.pressed[IB_GUI_CLICK]=f.down[IB_GUI_CLICK]=true;
+	sign_editor_update(&s,0,&f,0,0,640,240,.016F,owned_sign_send,&out);
+	assert(!out.writes&&!out.closes&&!s.sign.discard_prompt&&s.sign.pending_exit==SIGN_EXIT_NONE);
+	f.pressed[IB_GUI_CLICK]=f.down[IB_GUI_CLICK]=false;
+	/* the highlight followed the sprite onto Cancel; Up moves the ring to a
+	 * character key above it */
+	f.pressed[IB_GUI_UP]=true;
+	sign_editor_update(&s,0,&f,0,0,640,240,.016F,owned_sign_send,&out);
+	f.pressed[IB_GUI_UP]=false;
+	assert(s.sign.osk.row==3);
+	/* with the pointer off screen for a full frame the ring's key types */
+	f.pointer_valid=false;
 	sign_editor_update(&s,0,&f,0,0,640,240,.016F,owned_sign_send,&out);
 	f.pressed[IB_GUI_CLICK]=true;
 	sign_editor_update(&s,0,&f,0,0,640,240,.016F,owned_sign_send,&out);
-	assert(!out.writes&&!s.sign.discard_prompt);
+	assert(out.writes==1&&out.last.payload.sign_set.ch!=' '&&!out.closes);
+	/* back on Cancel: the return frame is inert, the next fresh A is Cancel */
+	f.pointer_valid=true;
+	sign_editor_update(&s,0,&f,0,0,640,240,.016F,owned_sign_send,&out);
+	assert(!s.sign.discard_prompt&&"the pointer's return frame pressed Cancel");
 	f.pressed[IB_GUI_CLICK]=false;
-	f.pressed[IB_GUI_RIGHT]=true;
-	sign_editor_update(&s,0,&f,0,0,640,240,.016F,owned_sign_send,&out);
-	f.pressed[IB_GUI_RIGHT]=false;f.pressed[IB_GUI_CLICK]=true;
-	sign_editor_update(&s,0,&f,0,0,640,240,.016F,owned_sign_send,&out);
-	assert(out.writes==1&&out.last.payload.sign_set.ch=='W'&&!out.closes);
-	f.pressed[IB_GUI_CLICK]=false;f.pointer_x=controls[3].x+1;f.pointer_y=controls[3].y+controls[3].height/2;
 	sign_editor_update(&s,0,&f,0,0,640,240,.016F,owned_sign_send,&out);
 	f.pressed[IB_GUI_CLICK]=true;
 	sign_editor_update(&s,0,&f,0,0,640,240,.016F,owned_sign_send,&out);
 	assert(s.sign.discard_prompt&&out.writes==1);
 	windowc_destroy(&wc);
-	puts("PASS sign last input wins: ring key under resting Done; moved sprite Cancel");
+	puts("PASS sign inline Done/Cancel: arrival + A inert, pointer off types the ring key, settled Cancel asks");
 }
 
 /* Fable G4 review item 1: a sprite that owns focus over BLANK keeps the last
@@ -1341,6 +1494,7 @@ int main(void) {
 	screen_crafting_set_windowc(WINDOWC_CRAFTING);
 
 	test_console_workbench();
+	test_workbench_quick_move_focuses_grid();
 	test_recipe_craft_flow();
 	gstate.players[0].visible_window = -1;
 	test_personal_2x2_ledger();

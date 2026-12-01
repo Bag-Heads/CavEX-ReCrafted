@@ -82,6 +82,16 @@ bool tex_cache_try_restore(void);
 /* A load site ran for this slot (fresh load only; the order is checked
    against the slot table before anything is published). */
 void tex_cache_note_slot(struct tex_gfx* tex);
+/* BLUR-TOPUP r3: this fresh load took something from outside the recorded
+   roots (the pumpkin view from the player's jar, or would have if the jar
+   were there), which a later hit could not re-check. The load is used as it
+   is and nothing is published; the status stays "miss". */
+void tex_cache_refuse_publish(void);
+/* UI-HANDSON: the load in progress must not be published (it is complete for
+ * play, but a slot is empty that the pack's own files would fill -- a
+ * backdrop that could not be decoded beside a world). No-op unless a load is
+ * being recorded; cleared by the next recording. `why` goes to stderr. */
+void tex_cache_veto(const char* why);
 /* tex_init epilogue of a fresh load, before any FX touches a texture:
    publishes when the cache was on and missed and the load was complete. */
 void tex_cache_after_load(bool loaded_ok);

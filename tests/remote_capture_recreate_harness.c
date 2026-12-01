@@ -166,7 +166,7 @@ static int net_close(int fd) {
 static bool gfx_write_framebuffer_raw(const char* path) { (void)path; assert(!"Unexpected GX"); return false; }
 /* Status writes are remapped; no token or capture access is expected. */
 static FILE* fixture_open(const char* path,const char* mode) {
-    assert(!strcmp(path,"sd:/apps/CavEX/remote_capture_status.txt"));
+    assert(!strcmp(path,"sd:/apps/cavex-recrafted/remote_capture_status.txt"));
     status_writes++;
     return fopen("lifecycle-status.txt",mode);
 }

@@ -20,7 +20,7 @@
 /*
 	In-game "Import Beta 1.7.3", sound phase (coder B; contract
 	tmp/jobs/ingame-import-1030/CONTRACT.md). bi_sounds_import() turns the
-	player's own .minecraft "resources" folder (sd:/beta/resources/) into the
+	player's own .minecraft "resources" folder (<root>/beta/resources/) into the
 	one-shot pool files of the pack, byte-identical to what the PC Pack
 	Helper writes (tools/pack_helper/owned_importer.py process_sounds with
 	strict_transcode=True, each file through tools/sound_transcode).
@@ -71,6 +71,7 @@
 	from the Texture Packs screen only.
 */
 
+#include "../util.h"
 #include "beta_import.h"
 
 #include <ctype.h>
@@ -227,6 +228,7 @@ static bool files_equal(const char* a, const char* b, uint8_t* buf,
 
 /* "*.ogg" (the helper's Path.glob; case-insensitive like its Windows run). */
 static bool is_ogg_name(const char* name) {
+	if(!strncmp(name, "._", 2)) return false;
 	size_t n = strlen(name);
 	if(n < 5)
 		return false;
@@ -247,6 +249,7 @@ static bool scan_dir(const char* dir, const char* base, bi_cand_list* out,
 		return true; /* helper: `if d.is_dir()` -- absent means none */
 	struct dirent* e;
 	bool ok = true;
+	unsigned entries = 0;
 	while(ok) {
 		errno = 0;
 		e = readdir(d);
@@ -260,7 +263,14 @@ static bool scan_dir(const char* dir, const char* base, bi_cand_list* out,
 			}
 			break;
 		}
-		if(base ? !name_matches(e->d_name, base) : !is_ogg_name(e->d_name))
+		if(++entries > 2048) {
+			bi_progress_set(ctx, BI_FAILED, 0, 0,
+				"Sounds folder exceeds 2048 entries. Use the PC Pack Helper.");
+			ok = false;
+			break;
+		}
+		if(!strncmp(e->d_name, "._", 2)
+		   || (base ? !name_matches(e->d_name, base) : !is_ogg_name(e->d_name)))
 			continue;
 		bi_cand c;
 		memset(&c, 0, sizeof(c));
@@ -290,20 +300,28 @@ static bool scan_dir(const char* dir, const char* base, bi_cand_list* out,
 
 typedef enum { DEC_OK, DEC_BAD_FILE, DEC_OOM } dec_result;
 
-static bool grow_pcm(int16_t** pcm, uint32_t* cap, uint32_t need) {
-	if(need <= *cap)
-		return true;
-	uint32_t ncap = *cap ? *cap : 65536;
-	while(ncap < need) {
-		if(ncap > UINT32_MAX / 2)
-			return false;
-		ncap *= 2;
+/* The byte limit parameter also lets PC tests exercise PPC32 arithmetic. */
+bool bi_pcm_capacity(size_t cap, size_t need, size_t byte_limit, size_t* out) {
+	size_t limit = byte_limit / sizeof(int16_t);
+	if(limit > UINT32_MAX) limit = UINT32_MAX;
+	if(need > limit || cap > limit) return false;
+	size_t next = cap ? cap : (limit < 65536 ? limit : 65536);
+	while(next < need) {
+		if(next > limit / 2) { next = need; break; }
+		next *= 2;
 	}
-	int16_t* np = realloc(*pcm, (size_t)ncap * 2);
-	if(!np)
-		return false;
+	*out = next;
+	return true;
+}
+
+static bool grow_pcm(int16_t** pcm, size_t* cap, size_t need) {
+	if(need <= *cap) return true;
+	size_t next;
+	if(!bi_pcm_capacity(*cap, need, SIZE_MAX, &next)) return false;
+	int16_t* np = realloc(*pcm, next * sizeof(*np));
+	if(!np) return false;
 	*pcm = np;
-	*cap = ncap;
+	*cap = next;
 	return true;
 }
 
@@ -321,8 +339,10 @@ static dec_result decode_ogg(const char* path, int16_t** out_pcm,
 	}
 	/* Length hint only; the loop grows the buffer if the stream runs long. */
 	unsigned hint = stb_vorbis_stream_length_in_samples(v);
+	if(hint > 8u * 1024u * 1024u) hint = 8u * 1024u * 1024u;
 	int16_t* pcm = NULL;
-	uint32_t cap = 0, frames = 0;
+	size_t cap = 0;
+	uint32_t frames = 0;
 	if(hint && !grow_pcm(&pcm, &cap, hint)) {
 		stb_vorbis_close(v);
 		return DEC_OOM;
@@ -339,7 +359,9 @@ static dec_result decode_ogg(const char* path, int16_t** out_pcm,
 			v, channels, block, BI_DECODE_FRAMES * channels);
 		if(n <= 0)
 			break;
-		if(!grow_pcm(&pcm, &cap, frames + (uint32_t)n)) {
+		if((uint32_t)n > UINT32_MAX - frames
+		   || (size_t)n > SIZE_MAX - (size_t)frames
+		   || !grow_pcm(&pcm, &cap, (size_t)frames + (size_t)n)) {
 			free(block);
 			free(pcm);
 			stb_vorbis_close(v);
@@ -377,7 +399,11 @@ static dec_result decode_wav(const char* path, int16_t** out_pcm,
 		fclose(f);
 		return DEC_BAD_FILE; /* exactly what wavh_parse rejects */
 	}
-	int16_t* pcm = malloc((size_t)frames * 2);
+	if((uint64_t)frames * sizeof(int16_t) > SIZE_MAX) {
+		fclose(f);
+		return DEC_OOM;
+	}
+	int16_t* pcm = malloc((size_t)frames * sizeof(*pcm));
 	if(!pcm) {
 		fclose(f);
 		return DEC_OOM;
@@ -701,8 +727,11 @@ static bool copy_pass(const bi_cand_list* l, const char* staging_dir,
 								"Import cancelled");
 			} else {
 				snprintf(m, sizeof(m),
-						 "Could not copy %.12s/%.48s (SD card full or "
-						 "write-protected?)",
+						 storage_message(
+							 "Could not copy %.12s/%.48s (SD card full or "
+							 "write-protected?)",
+							 "Could not copy %.12s/%.48s (USB drive full or "
+							 "write-protected?)"),
 						 out_sub, out_name);
 				bi_progress_set(ctx, BI_FAILED, *done, total, m);
 			}
@@ -720,10 +749,13 @@ int bi_sounds_import(const char* resources_dir, const char* staging_dir,
 	if(!staging_dir || !ctx)
 		return -1;
 	if(!is_dir(resources_dir)) {
-		bi_progress_set(ctx, BI_SOUNDS, 0, 0,
-						"No sounds folder: textures only. To add sounds, copy "
-						"your .minecraft/resources folder to "
-						"sd:/beta/resources and import again.");
+		bi_progress_set(
+			ctx, BI_SOUNDS, 0, 0,
+			storage_message(
+				"Textures only. Copy .minecraft/resources to "
+				"sd:/apps/cavex-recrafted/beta/resources and import again.",
+				"Textures only. Copy .minecraft/resources to "
+				"usb:/apps/cavex-recrafted/beta/resources and import again."));
 		return 0;
 	}
 
@@ -761,9 +793,13 @@ int bi_sounds_import(const char* resources_dir, const char* staging_dir,
 		goto out;
 	total += count_kept(&music) + count_kept(&records);
 	if(total == 0) {
-		bi_progress_set(ctx, BI_SOUNDS, 0, 0,
-						"No Beta sounds or music found in sd:/beta/resources: "
-						"textures only.");
+		bi_progress_set(
+			ctx, BI_SOUNDS, 0, 0,
+			storage_message(
+				"No Beta sounds or music found in sd:/apps/cavex-recrafted/beta/resources: "
+				"textures only.",
+				"No Beta sounds or music found in usb:/apps/cavex-recrafted/beta/resources: "
+				"textures only."));
 		ret = 0;
 		goto out;
 	}
@@ -810,28 +846,21 @@ int bi_sounds_import(const char* resources_dir, const char* staging_dir,
 			int16_t* pcm = NULL;
 			uint32_t frames = 0, rate = 0;
 			dec_result dr = decode_source(c->path, &pcm, &frames, &rate);
-			if(dr == DEC_OOM) {
-				snprintf(m, sizeof(m), "Out of memory decoding %.90s",
-						 c->name);
-				bi_progress_set(ctx, BI_FAILED, done, total, m);
-				goto out;
-			}
-			if(dr == DEC_BAD_FILE) {
-				/* strict_transcode: skipped_transcode_failed, n consumed */
-				fprintf(stderr,
-						"[beta_import] %s: not a decodable ogg or PCM16 mono "
-						"WAV, skipped\n",
-						c->path);
+			if(dr != DEC_OK) {
+				if(dr == DEC_OOM) bi_progress_sound_skipped(ctx);
+				fprintf(stderr, "[beta_import] %s: %s, skipped\n", c->path,
+						dr == DEC_OOM ? "out of memory decoding sound" : "undecodable sound");
 				done++;
 				bi_progress_step(ctx, done);
 				continue;
 			}
 			if(!bi_st_sound_transcode_rate_cap(&pcm, &frames, &rate)) {
 				free(pcm);
-				snprintf(m, sizeof(m), "Out of memory converting %.90s",
-						 c->name);
-				bi_progress_set(ctx, BI_FAILED, done, total, m);
-				goto out;
+				bi_progress_sound_skipped(ctx);
+				fprintf(stderr, "[beta_import] %s: out of memory converting sound, skipped\n", c->path);
+				done++;
+				bi_progress_step(ctx, done);
+				continue;
 			}
 			if(!dir_ready) {
 				if(!pack_cache_ensure_dir(out_dir)) {
@@ -864,8 +893,11 @@ int bi_sounds_import(const char* resources_dir, const char* staging_dir,
 									"Import cancelled");
 				} else {
 					snprintf(m, sizeof(m),
-							 "Could not write %.60s (SD card full or "
-							 "write-protected?)",
+							 storage_message(
+								 "Could not write %.60s (SD card full or "
+								 "write-protected?)",
+								 "Could not write %.60s (USB drive full or "
+								 "write-protected?)"),
 							 out_path + strlen(staging_dir) + 1);
 					bi_progress_set(ctx, BI_FAILED, done, total, m);
 				}

@@ -804,17 +804,19 @@ static void rs_torch_burnout(void* c, int x, int y, int z) {
 		x, y, z, smoke);
 	server_local_emit_sound_w(world, SOUND_RANDOM_FIZZ,
 		(vec3) {x + 0.5F, y + 0.5F, z + 0.5F}, 0.5F, pitch);
-	// Existing client smoke puff: ceil(4*1.25) = five particles. It renders
-	// around the cell center with its own client jitter/motion/size/lifetime,
-	// NOT at the five Beta positions computed above (those are drawn for
-	// stream parity only); see docs/deviations.md.
+	/* Keep the one world-scoped event and the existing17 simulation
+	 * draws; send their five actual Beta origins to the client. */
 	if(!server_local_world_fx_ok(world))
 		return;
 	struct client_rpc puff = {
 		.type = CRPC_SMOKE_PUFF,
+		.payload.smoke_puff.effect = CLIENT_PARTICLE_BURNOUT,
 		.payload.smoke_puff.pos = {x + 0.5F, y + 0.5F, z + 0.5F},
 		.payload.smoke_puff.intensity = 1.25F,
 	};
+	for(int i=0;i<REDSTONE_TORCH_BURNOUT_SMOKE;i++)
+		for(int axis=0;axis<3;axis++)
+			puff.payload.smoke_puff.points[i][axis]=(float)smoke[i][axis];
 	clin_rpc_stamp(&puff, world->world_index, world->generation);
 	clin_rpc_send(&puff);
 }

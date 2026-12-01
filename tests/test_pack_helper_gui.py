@@ -70,6 +70,7 @@ class GuiTests(unittest.TestCase):
                 self.app.sd.set("game")
                 prepared = {"ok": True, "files": [{"category": "audio" if has_audio else "texture",
                                                     "status": "transcoded"},
+                                                   {"category": "audio", "status": "unused", "path": "sounds/ignored.ogg"},
                                                    {"category": "texture", "status": "unsupported", "path": "custom.png"},
                                                    {"category": "texture", "status": "fallback", "path": "optional.png"}],
                             "warnings": ["A skipped file"]}
@@ -90,6 +91,14 @@ class GuiTests(unittest.TestCase):
                 self.assertIn("A skipped file", done.call_args.args[0]["warnings"])
                 self.assertEqual(sum(done.call_args.args[0]["imported"].values()), 1)
                 self.assertTrue(any("custom.png" in warning for warning in done.call_args.args[0]["warnings"]))
+
+    def test_success_notes_show_replaced_and_unique_folder_messages(self):
+        for warning in ("Replaced the unchanged previous import in Faithful (same source content).",
+                        "An existing pack was kept. This import uses the unique folder Faithful-2."):
+            self.app.installed({"ok": True, "path": "game/texturepacks/Faithful-2", "selected": True,
+                                "imported": {"texture": 1, "audio": 0}, "warnings": [warning]})
+            self.assertIn(warning, self.app.notes.get("1.0", "end"))
+            self.find_button("Import again").invoke()
 
     def test_failed_preparation_does_not_install(self):
         self.app.source.set("bad.zip")

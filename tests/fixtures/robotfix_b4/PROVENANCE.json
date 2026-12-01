@@ -1,0 +1,392 @@
+{
+  "b4r7.sh": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4r7.sh",
+    "sha256": "d371ef666ed906f0a39f74390e59ee2d9d9e779563623ada7e230de2a626c833",
+    "bytes": 1656,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4r7.out": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4r7.out",
+    "sha256": "05a8950e0f3c0da0236fe1ea2628bf897618af917accc748d9a7767c9f6fce78",
+    "bytes": 1894,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4soak2.sh": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4soak2.sh",
+    "sha256": "5b4a0b48c9bdffcd8d550dd8ffda560d047aba8e33d9bac95da4767a79e0dbe1",
+    "bytes": 1661,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s2-run.log": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s2-run.log",
+    "sha256": "7bb44c4422d9cbd8c97ca6240edf5342a5c9e165053441a842cb7f091cae905c",
+    "bytes": 6667,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "2c97110404ae228cf9e53eb847f76c3f274a686f18a6ad3622fcc118dc585395",
+    "original_bytes": 6679,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s3-run.log": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s3-run.log",
+    "sha256": "d92f470f1960582d0abdd6dfafc6533f8f4ad52cde4adb56e3ef33d7e7fa7626",
+    "bytes": 647,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_rebind.log": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_rebind.log",
+    "sha256": "853f81565a700fbb32ffdc9ca4bb86f8d9170e1e8d1ff6fed5f0fe60dcdaf8ee",
+    "bytes": 1210,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "00b9a74c767eb937f206c3d8cfdb93d8ac2548ddc3aeb2a1ed6eff809b363abe",
+    "original_bytes": 1216,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_actions2-run.log": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_actions2-run.log",
+    "sha256": "6179cdc626e6b7f3aecc83f3a08467d3a5fd7847d7e132da56ac8cc444569036",
+    "bytes": 67156,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "8ca611f3216a8bc82735cd8fe51154452d366e1c09c3db2cf04687d83023dfc6",
+    "original_bytes": 67174,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_r7-run.log": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_r7-run.log",
+    "sha256": "94408af63a67981fd5f8031b1564b77e2dce88741a8c7a192bddc77d5f9c20ef",
+    "bytes": 6826,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "85204eccbc6b7494c34289d19467a97492674d1fa63ec04ee9588b120bf4235d",
+    "original_bytes": 6838,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_n0/telemetry.ndjson.gz": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n0\\telemetry.ndjson",
+    "sha256": "8c35b5b7c6aef71f40a1f2fefb76a52d7b01e9ca875072eb1fb2fb7465963df2",
+    "bytes": 243839,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "36804d79b53aa93b1d0d266fe7b61599fc65f065f3af9a0eb8b2701ac28e4369",
+    "original_bytes": 243842,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_n0/FAIL.json": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n0\\FAIL.json",
+    "sha256": "3889444c2d7e3ce309a36a73f4fcecca581dc3fde342d824fdeb65aa15a5d93f",
+    "bytes": 52983,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_n0/previous_cw_boot_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n0\\stage_mailbox\\previous_cw_boot_trace.txt",
+    "sha256": "1c11722d7bb928452150fbe33179a49836dffa02e3fe094e148bd199b0f243b9",
+    "bytes": 4979,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "e698ec55280a8762d7bad50cf80bc77cccf6501ce6ebf7d67982169f708f393c",
+    "original_bytes": 4982,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_n0/previous_cw_tel_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n0\\stage_mailbox\\previous_cw_tel_trace.txt",
+    "sha256": "b50d28fa2f76aa525e1148ac69af02c2ed04de655d22ad3aa590dfd1d1fb1177",
+    "bytes": 220,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_n1/telemetry.ndjson.gz": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n1\\telemetry.ndjson",
+    "sha256": "0900fdc78931e7747d02cec365692ade066eaaed3ac4cc1ca96c58403c43c058",
+    "bytes": 240178,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "1ba6ad37df8d87e4f2561fcdeef34a5fd222a306271f1616aeb8fae1a5aa6df9",
+    "original_bytes": 240181,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_n1/FAIL.json": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n1\\FAIL.json",
+    "sha256": "6aa61bb3202d16d9cdf6ab7e4cdd170b286ae97d612d203eec0b27407d9b8b06",
+    "bytes": 51625,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_n1/previous_cw_boot_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n1\\stage_mailbox\\previous_cw_boot_trace.txt",
+    "sha256": "67ef17bfdd29e78dc55c797c50859e6937d9f798a8bae7cf4d0780c08a4efaf4",
+    "bytes": 5104,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "26425b0eb0ec5a48c065b4568b822cc2d96bc9ae670358b65a69c9e037ffcf28",
+    "original_bytes": 5107,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_n1/previous_cw_tel_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n1\\stage_mailbox\\previous_cw_tel_trace.txt",
+    "sha256": "29c14f6dec1c84dd9515642ad466b84b2a5b1659ecd6e49403e61d3f408d3888",
+    "bytes": 214,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_n2/telemetry.ndjson.gz": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n2\\telemetry.ndjson",
+    "sha256": "b146d9a5254fc1b0d2075cb845b425f8bc37f49133421a1fe228b595b83061cc",
+    "bytes": 239466,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "f35c27c6cab0bb920f9511b9cc796478de294066ca1dccb9cbff004131f4ed28",
+    "original_bytes": 239469,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_n2/FAIL.json": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n2\\FAIL.json",
+    "sha256": "2b4ffe8a1fd760769671f0c83c3bfad79a91edbfe07dbebc33ce4f77e60af3e4",
+    "bytes": 51672,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_n2/previous_cw_boot_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n2\\stage_mailbox\\previous_cw_boot_trace.txt",
+    "sha256": "15fa56cd58dc1d8052b65b9a32c1fedc278a14b749c802b5f82b5a11c38caa73",
+    "bytes": 5258,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "69d6e14720b915ac92911a606a89236448f51ea7027e93d89d1d906c225f3aa7",
+    "original_bytes": 5261,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_n2/previous_cw_tel_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n2\\stage_mailbox\\previous_cw_tel_trace.txt",
+    "sha256": "9731a403e04549bfe0b3af5522a99ad82aa03689723746ca663c471ae628290e",
+    "bytes": 214,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_n3/telemetry.ndjson.gz": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n3\\telemetry.ndjson",
+    "sha256": "99b7e4b906aeb852352638f7778cfe1c89a42e7a881b2795a17d4558025c5dca",
+    "bytes": 246115,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "23c0c3ccea15b282f870db8a874726c3e63358088104c667ed14832927143d6d",
+    "original_bytes": 246118,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_n3/FAIL.json": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n3\\FAIL.json",
+    "sha256": "8c418d6f56503254e9aa144e5519faf9fd59791d3b9226d5efb38d90671a34fc",
+    "bytes": 51251,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_n3/previous_cw_boot_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n3\\stage_mailbox\\previous_cw_boot_trace.txt",
+    "sha256": "eb752e42e51195ef165fc858beee420765980e571fefd26b86b6f20ebff9b5cb",
+    "bytes": 5258,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "782d158c436ce4415c1110cf6ecfe5961ecf0dc127023ba3ca98555a2c2f0bfd",
+    "original_bytes": 5261,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_n3/previous_cw_tel_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n3\\stage_mailbox\\previous_cw_tel_trace.txt",
+    "sha256": "73c59ba3ec516642b48af1eaf07891b4cfc5525206020dbc30c5230224f63290",
+    "bytes": 214,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_n5/telemetry.ndjson.gz": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n5\\telemetry.ndjson",
+    "sha256": "509204cb6e52c14f15e610ded0d750857457fc729752a6dd28a62ef95a86bacb",
+    "bytes": 184187,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "96fffa708a902602dba3981271e358fcaf8d31b64faf8a4bd599825da2ee08ff",
+    "original_bytes": 184190,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_n5/FAIL.json": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n5\\FAIL.json",
+    "sha256": "809593d5f600834b1f148508428cd925d49f70d60bb61875f67b8c286e220cec",
+    "bytes": 44348,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_n5/previous_cw_boot_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n5\\stage_mailbox\\previous_cw_boot_trace.txt",
+    "sha256": "9acd99912ea4c333f82adbe8dcd0f1ae1a8f0837a2843720156a38b489691769",
+    "bytes": 5104,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "6b5fbee0259073601f66e4dd5821636894bdfd513f432a47a25874116bef04a7",
+    "original_bytes": 5107,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_n5/previous_cw_tel_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_n5\\stage_mailbox\\previous_cw_tel_trace.txt",
+    "sha256": "c86701e2bc8ed3c07bdbaf6872a70f9a77186356d8a38eeaaa2c1e5508c62564",
+    "bytes": 214,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_actions/telemetry.ndjson.gz": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_actions\\telemetry.ndjson",
+    "sha256": "8e621190b19738d0e33ea0a2e2cac24e01150f50141efc03d4aa9891141e43de",
+    "bytes": 3309546,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "4a0a3d846e026e0c5dcdcf9d37c02e92418ab8fc635c07e802d65285ee81f13e",
+    "original_bytes": 3309549,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_actions/FAIL.json": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_actions\\FAIL.json",
+    "sha256": "9cbf8e84a41d11e3f388b63208532c51af5214fa6908d726d6ce01466b81f46d",
+    "bytes": 290166,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_actions/previous_cw_boot_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_actions\\stage_mailbox\\previous_cw_boot_trace.txt",
+    "sha256": "a561e8cfef87aafe4db4eb3cfdb6883ab2cb009c1fdee7bbdd030b2a4116a5de",
+    "bytes": 4830,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "921f8201646e67523b84c04448641bd46332bc749da2c0940faaaa0eeb6d7ba1",
+    "original_bytes": 4833,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_actions/previous_cw_tel_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_actions\\stage_mailbox\\previous_cw_tel_trace.txt",
+    "sha256": "e42b7708d2b4d214890b9bd4d6b2cefea2d0462bfe12bfaf220d904f08c5dc2b",
+    "bytes": 217,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_actions2/telemetry.ndjson.gz": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_actions2\\telemetry.ndjson",
+    "sha256": "6835d51e60d0cd245c3458d4b8f06e7b7a36b39ba7e4d46640dede2fa19e7b72",
+    "bytes": 3330582,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "445d7b3112f7db94326cb231cd183a6e6b4e056aea5e385fc87d62a8c4039942",
+    "original_bytes": 3330585,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_actions2/FAIL.json": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_actions2\\FAIL.json",
+    "sha256": "10392a30622bed4a322fe6b36d9cdfe82b4bbf4d836fc5f148d09a704d1c800b",
+    "bytes": 291794,
+    "note": "verbatim B4 retained artifact"
+  },
+  "b4_s4_actions2/previous_cw_boot_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_actions2\\stage_mailbox\\previous_cw_boot_trace.txt",
+    "sha256": "17a7fc649426b5061de51d16e51daa99713786b58faf5ae23263ddadd5bd0d02",
+    "bytes": 4950,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "bc3e6edc0c6dc9c28bdc9f8650889418fa957e7d572da173e9035768b374dcaf",
+    "original_bytes": 4953,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "b4_s4_actions2/previous_cw_tel_trace.txt": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s4_actions2\\stage_mailbox\\previous_cw_tel_trace.txt",
+    "sha256": "aeb4ea2944c8d8fc66e5255ab4219983e7693f46b4f447e9e73752c7fd4b347c",
+    "bytes": 214,
+    "note": "verbatim B4 retained artifact"
+  },
+  "r7/source/level.dat": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_r7\\fixture\\source\\level.dat",
+    "sha256": "d7ca3f92cb604c3fadbdf97d1b3e85dc0de6e3b2d51c4df5c92b18005fd650ae",
+    "bytes": 347,
+    "note": "verbatim B4 retained artifact"
+  },
+  "r7/source/region/r.-1.-1.mcr": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_r7\\fixture\\source\\region\\r.-1.-1.mcr",
+    "sha256": "91e2bd7093ce70b649fcdb5180c80389db558c2beadfef0ace0dcf56faca8d43",
+    "bytes": 12288,
+    "note": "verbatim B4 retained artifact"
+  },
+  "r7/source/region/r.-1.0.mcr": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_r7\\fixture\\source\\region\\r.-1.0.mcr",
+    "sha256": "502984dbdd06207f5bce2c8665e529e53cd5de88468bd5333947c2079e17aa3f",
+    "bytes": 16384,
+    "note": "verbatim B4 retained artifact"
+  },
+  "r7/source/region/r.0.-1.mcr": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_r7\\fixture\\source\\region\\r.0.-1.mcr",
+    "sha256": "8a163eb52d25602c12be4b24ee90a11991756d2cb8581965c0056852404562ed",
+    "bytes": 16384,
+    "note": "verbatim B4 retained artifact"
+  },
+  "r7/source/region/r.0.0.mcr": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_r7\\fixture\\source\\region\\r.0.0.mcr",
+    "sha256": "f22cf26abf903fa14d7d416e27fff60d316eedecdcb87417d0a24d83145c8d0d",
+    "bytes": 24576,
+    "note": "verbatim B4 retained artifact"
+  },
+  "r7/fixture.json": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_r7\\fixture\\fixture.json",
+    "sha256": "4cd54ff9d30cc5e6d10e7195f5af55d7b62126ec376a828b532951595bf68bc4",
+    "bytes": 2167,
+    "note": "Privacy-redacted derivative of retained B4 artifact; original identity below.",
+    "original_sha256": "90d79ca1df631618b38e333340c72ca5f9df6736d98ca86b1226b34a4ee3a4d1",
+    "original_bytes": 2170,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "s2/planned.p0.route": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s2\\admitted-soak\\planned.p0.route",
+    "sha256": "75d061659d93ec4a3243392a1ebcb6534ea5ad5fc72f941ab611ba056cd53061",
+    "bytes": 61471,
+    "note": "verbatim B4 retained artifact"
+  },
+  "s2/planned.p1.route": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s2\\admitted-soak\\planned.p1.route",
+    "sha256": "24c1082314bc8c562ddfeab095ea4ca0aec0bafdf931956e0a448793f303e295",
+    "bytes": 15614,
+    "note": "verbatim B4 retained artifact"
+  },
+  "s2/planned.world": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_s2\\admitted-soak\\planned.world",
+    "sha256": "ffa264b5d5ce79e21489439031acb37678b0e17221a3047f64ae53c455f481f4",
+    "bytes": 285,
+    "note": "verbatim B4 retained artifact"
+  },
+  "s3-frozen/planned.p0.route": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\walkerfix\\r5-frozen\\s3-42\\r5-s3-route07\\planned.p0.route",
+    "sha256": "717d44d1857829aaa24f992d6f0260b857193ed2c766cd29d4dd1f9c9bed16b5",
+    "bytes": 62096,
+    "note": "Immutable input to B4 rebind; exact B4 rebound directory unreadable (protected DACL). Test changes only header stamp to recorded B4 stamp, preserving full body."
+  },
+  "s3-frozen/planned.p1.route": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\walkerfix\\r5-frozen\\s3-42\\r5-s3-route07\\planned.p1.route",
+    "sha256": "27595154c2db94ae1516b73d03abf64a1bfc89fdf5bcfc8b9c8ced2470b180af",
+    "bytes": 4893,
+    "note": "Immutable input to B4 rebind; exact B4 rebound directory unreadable (protected DACL). Test changes only header stamp to recorded B4 stamp, preserving full body."
+  },
+  "rebind-current.json": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\walkerfix\\rebind-current.json",
+    "sha256": "af1e4a19116ec663ca129ca1fe0a6debee7fa3f67f0c5eafadaae633fa4222ee",
+    "bytes": 656,
+    "note": "verbatim B4 retained artifact"
+  },
+  "r7/saves-manifest.json": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\wii\\b4_r7\\journey_saves\\manifest.json",
+    "sha256": "14ea7b92ec70eb908156c625e2323e88b003a93a4b971970ce224b9a7a797bd0",
+    "bytes": 26610,
+    "note": "verbatim B4 baseline snapshot metadata; loopback peer cannot FETCH baseline payloads",
+    "original_sha256": "4c8b55addd7d4febca1bfc024e8ebc7b30a6315eeb90c5f4c311c87ec7a05b41",
+    "original_bytes": 26613,
+    "derivation": "Privacy redaction: private rig addresses mapped consistently to TEST-NET-1; user home paths replaced by neutral fixture paths. No gameplay values, verdicts, argument settings, route bodies or world bytes changed."
+  },
+  "arguments/s2-tps0.args": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\robotfix\\removed\\stage_wii_dol.ps1\\s2-tps0.args",
+    "bytes": 431,
+    "sha256": "2309424ba7fa6db318d785a89893d69bb2141c7957ae6c7d367bf17b8ba8a738",
+    "note": "Actual HEAD stager output generated from b4soak2.sh parameters by AST execution; B4 original temporary cw_run_args file was not retained. No input setting changed."
+  },
+  "arguments/s2-tps1.args": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\robotfix\\removed\\stage_wii_dol.ps1\\s2-tps1.args",
+    "bytes": 444,
+    "sha256": "1b699347536055a7df42e0cfcedd4735f4239bdf02e3d5e90df19ae149e67909",
+    "note": "Actual HEAD stager output generated from b4soak2.sh parameters by AST execution; B4 original temporary cw_run_args file was not retained. No input setting changed."
+  },
+  "arguments/s3-tps0.args": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\robotfix\\removed\\stage_wii_dol.ps1\\s3-tps0.args",
+    "bytes": 461,
+    "sha256": "21f04859217c948e1a136013c10f19e48c990920cf800c47edc9355d3513e21e",
+    "note": "Actual HEAD stager output generated from b4soak2.sh parameters by AST execution; B4 original temporary cw_run_args file was not retained. No input setting changed."
+  },
+  "arguments/s3-tps1.args": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\robotfix\\removed\\stage_wii_dol.ps1\\s3-tps1.args",
+    "bytes": 474,
+    "sha256": "591fc75f73da5d00000a34cfada88a2635bdb662e1774b9c2113e4619f85ec6b",
+    "note": "Actual HEAD stager output generated from b4soak2.sh parameters by AST execution; B4 original temporary cw_run_args file was not retained. No input setting changed."
+  },
+  "s3-frozen/manifest.json": {
+    "source": "C:\\tmp\\cavex-jobs\\fix012-1104\\walkerfix\\r5-frozen\\s3-42\\manifest.json",
+    "sha256": "7f9410b2b84dd5a35b8f990ee9d7465c4923b7b8a85a6ab13e72ecabfb49c2ef",
+    "bytes": 11032,
+    "note": "Immutable source manifest consumed by B4 soak_rebind_s3.py, companion reproduced from these records and unchanged routes"
+  },
+  "B4-BINARY.json": {
+    "source": "recorded B4 artifact identity; binary intentionally excluded",
+    "sha256": "0dd644a1c2d7742cb55b299afe3f991eb354a633641fc0f82c3a6771d7da6ef9",
+    "bytes": 458,
+    "note": "Derived identity metadata only; default launch probe is generated locally, not the historical B4 image."
+  }
+}

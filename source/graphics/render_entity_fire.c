@@ -80,14 +80,9 @@ void render_entity_fire_draw(const struct entity* e, const struct camera* c,
 	render_entity_fire_build(true, e->width, e->height, origin_y,
 		c->rx, q, n);
 
-	/* The block fire pass scrolls the same two 28-frame anim.png strips
-	 * (world.c:2300-2307): Beta's fire cell = cols 3 & 10, its fire+16 cell =
-	 * cols 6 & 13 (flame_fx.h). Render.java:49-64 picks fire+16 for the odd
-	 * layers; flame_fx_entity_layer_cell encodes exactly that. */
-	const struct world* w = e->world;
-	int frame = w ? (int)((int64_t)time_diff_ms(w->anim_timer, time_get()) * 7
-		/ 800 % 28) : 0;
-	if(frame < 0) frame += 28;
+	/* Beta fire/fire+16 states are uploaded to fixed cells once per tick. */
+	int frame = 0;
+	dynamic_fx_anim_prepare();
 	float base_u[2], base_v[2];
 	for(int cell = 0; cell < 2; cell++)
 		fire_anim_cell_origin(frame, cell, &base_u[cell], &base_v[cell]);

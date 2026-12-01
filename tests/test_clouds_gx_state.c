@@ -143,23 +143,53 @@ void tex_gfx_lookup(struct tex_gfx* tex, int x, int y, uint8_t* color) {
 
 static void test_owned_cloud_bytes(void) {
 	const float coords[] = {-511.75F, -12.0F, -.5F, 0, 12.0F, 241.5F};
-	ptime_t now = time_get();
+	float partial = 0.5F;
 	for(unsigned x = 0; x < 6; x++) for(unsigned z = 0; z < 6; z++) {
 		struct camera camera = {.x=coords[x],.y=70,.z=coords[z]};
 		mat4 view;
 		glm_translate_make(view, (vec3){-coords[x], -70, -coords[z]});
 		gstate.players[0].camera = camera;
 		log_reset();
-		clouds_reference(view, .625F, now);
+		clouds_reference(view, .625F, partial);
 		size_t expected_size = command_size;
 		memcpy(expected_bytes, command_bytes, expected_size);
 		gstate.players[0].camera = (struct camera){.x=9999,.y=-9999,.z=9999};
 		log_reset();
-		gutil_clouds_owned(view, .625F, &camera, now);
+		gutil_clouds_owned(view, .625F, &camera, partial);
 		assert(command_size == expected_size);
 		assert(!memcmp(command_bytes, expected_bytes, command_size));
 	}
 	puts("Cloud draw byte equivalence: 36 camera pairs, vertices/UVs/colors/matrices/fog/state match frozen renderer");
+}
+
+static void test_session_cloud_clock(void) {
+	/* RetroMCP RenderGlobal:29,598,753: session counter, then float partial
+	 * and 0.03F. Keep the frozen geometry reference; replace only its clock. */
+	const uint64_t clocks[] = {0, (UINT64_C(1) << 24) + 7,
+		UINT64_C(1000000007), UINT64_C(4000000007)};
+	struct camera camera = {0};
+	mat4 view;
+	glm_mat4_identity(view);
+	gstate.players[0].camera = camera;
+	for(unsigned tick = 0; tick < 4; tick++) {
+		for(unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
+			gstate.world_time = clocks[i];
+			for(unsigned quarter = 0; quarter < 4; quarter++) {
+				float partial = quarter * .25F;
+				log_reset();
+				clouds_reference(view, .625F, partial);
+				size_t expected_size = command_size;
+				memcpy(expected_bytes, command_bytes, expected_size);
+				log_reset();
+				gutil_clouds_owned(view, .625F, &camera, partial);
+				assert(command_size == expected_size);
+				assert(!memcmp(command_bytes, expected_bytes, command_size));
+			}
+		}
+		gutil_cloud_tick();
+		cloud_reference_ticks++;
+	}
+	puts("PASS clouds: four large world clocks, four session ticks x four partials match Beta session offset and frozen geometry");
 }
 
 int main(void) {
@@ -175,7 +205,7 @@ int main(void) {
 	mat4 view;
 	glm_mat4_identity(view);
 
-	gutil_clouds(view, 1.0f);
+	gutil_clouds(view, 1.0f, 0.0F);
 
 	// The scene must actually draw, or the bracket check below is vacuous.
 	size_t first_draw = s_log_n, last_draw = 0, draws = 0;
@@ -219,12 +249,13 @@ int main(void) {
 	// Calling twice (as main.c's per-frame loop does) must not accumulate
 	// an unbalanced bracket -- each call is fully self-contained.
 	log_reset();
-	gutil_clouds(view, 0.5f);
+	gutil_clouds(view, 0.5f, 0.0F);
 	assert(log_count(EV_LIGHT_OFF) == 1);
 	assert(log_count(EV_LIGHT_ON) == 1);
 	assert(log_count(EV_DRAW) == draws);
 
 	test_owned_cloud_bytes();
+	test_session_cloud_clock();
 	printf("PASS: test_clouds_gx_state (gutil_clouds gfx_lighting bracket)\n");
 	return 0;
 }

@@ -1,3 +1,7 @@
+#ifndef CW_TEST_PROFILES
+#include "../game/test_profiles.h"
+#endif
+#line 1
 /*
 	Copyright (c) 2026 CaveWii_v2 contributors
 
@@ -148,10 +152,43 @@ enum wd_phase_srv { // SERVER thread (prio 64) -- the chunk gen/stream/evict pip
 	WDS_EPILOGUE,   // server_local_thread after server_local_update returns:
 					// the carve-observer boundary hook (walks s->world.chunks),
 					// the TPS boundary hook, tick timing -- until IDLE_SLEEP.
+#if CW_TEST_PROFILES
+#line 151
+	WDS_TRAVEL,     // server_transfer_step, including synchronous travel checkpoint
+#else
+#line 151
+#endif
+#if CW_TEST_PROFILES
+#line 149
+#else
+#line 150
+#endif
 	WDS_MAX
+#if CW_TEST_PROFILES
+#line 153
+	// HEADROOM: WDS_MAX is 24 and the heartbeat's
+#else
+#line 152
 	// HEADROOM (H2 review fix (9)): WDS_MAX is 23 and the heartbeat's
+#endif
+#if CW_TEST_PROFILES
+#line 151
+#else
+#line 152
+#endif
 	// per-phase profiler array is hw_heartbeat.srv_ph[24] (hw_telemetry.h);
+#if CW_TEST_PROFILES
+#line 155
+	// the next phase must widen srv_ph and the
+#else
+#line 154
 	// ONE more phase fits, the next after that must widen srv_ph and the
+#endif
+#if CW_TEST_PROFILES
+#line 153
+#else
+#line 154
+#endif
 	// "srv_ph" wire array together (and the collector's reader of it).
 	// NOTE: WDS_MAX is both the cell-bar CAP and the SRV_NM bound in
 	// wii/watchdog.c -- a new enumerator needs its label appended there too.

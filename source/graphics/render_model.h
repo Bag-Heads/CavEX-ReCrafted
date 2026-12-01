@@ -30,6 +30,7 @@ void render_model_player(mat4 mv, float head_pitch, float head_yaw,
 						 float foot_angle, float arm_angle,
 						 struct item_data* held_item, struct item_data* helmet,
 						 struct item_data* chestplate,
-						 struct item_data* leggings, struct item_data* boots);
+						 struct item_data* leggings, struct item_data* boots,
+						 struct tex_gfx* skin); /* tex_player_skin(slot) */
 
 #endif

@@ -166,6 +166,16 @@ void thread_cond_destroy(struct thread_cond* c);
 // Atomically releases m and waits; m is re-held on return (pthread/LWP
 // condvar contract on both platforms).
 void thread_cond_wait(struct thread_cond* c, struct thread_mutex* m);
+#ifndef CW_TEST_PROFILES
+#define CW_TEST_PROFILES 1
+#endif
+#if CW_TEST_PROFILES
+/* Optional MAIN-only observer of completed waits >=100 ms. Startup/teardown
+ * registration only; callback must not acquire locks or change scheduling. */
+void thread_main_wait_observer(void (*note)(const char* call, const void* object,
+	const char* mutex_name, uint32_t holder, uint32_t elapsed_us));
+#endif
+#line 169
 // Bounded variant of thread_cond_wait: atomically releases m and waits for at
 // most timeout_ms, re-holding m on return. Returns true when the wait ended in
 // a SIGNAL, false when it ended in the timeout (or the object was unusable).
@@ -218,6 +228,11 @@ bool thread_main_context_snapshot(struct thread_saved_context* out);
 bool thread_saved_context_snapshot_raw(lwp_t native, const void* stack,
 									  size_t stack_bytes,
 									  struct thread_saved_context* out);
+#endif
+#if CW_TEST_PROFILES
+/* TRAVEL-FIX diagnostic (test builds): 12 scheduler words for travel_present.
+ * Wii: display retrace interrupt only. PC: zeros, main_state 255. */
+void thread_travel_sample(uint32_t out[12]);
 #endif
 void thread_msleep(size_t ms);
 
@@ -384,6 +399,8 @@ void thread_g9_tick_boost_local(bool present, uint8_t base_priority);
 void thread_g9_tick_boost_begin(void);
 void thread_g9_tick_boost_end(void);
 void thread_g9_tick_boost_snapshot(struct g9_tick_boost_stats* out, bool* boosted);
+/* MAPSNAP: no lock, no priority change, no allocation (diagnostic read). */
+void thread_g9_tick_boost_instant(struct g9_tick_boost_instant* out);
 
 /* MAIN-owned service cursor. Capabilities describe the current safe seam.
  * INPUT/AUDIO credit comes from the real once-per-frame operations, never

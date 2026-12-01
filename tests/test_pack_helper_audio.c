@@ -926,24 +926,42 @@ static size_t read_all(const char* path, char* out, size_t size) {
  * audio_music_init/audio_music_registry_reload share ONE resolver each
  * (audio_effective_pack / audio_music_select_pack), so driving the reload
  * drives the load path's resolution by construction. */
+static bool tel_capture(const char* line);
+static void tel_reset(void);
+static const char* tel_line(const char* event);
+static void tel_assert_string_member(const char* line, const char* key,
+									 const char* value);
 static void test_missing_audio_root_falls_back(const char* path,
 											   const char* legacy,
 											   const char* gone) {
 	uint32_t frames = 0, rate = 0;
 	char before[4096], after[4096];
 
-	/* Fallback 1: a deleted audio pack falls back to the texture pack. */
+	/* SNDSTICK (maintainer 2026-11-18): a selected audio pack that is gone
+	 * plays the BUILT-IN sounds for this session -- never some other pack's
+	 * (here the texture pack ships its own sounds and music, and must NOT be
+	 * heard) -- and the player's choice stays on disk untouched, so the pack
+	 * plays again once it is back. */
+	(void)frames;
+	(void)rate;
 	assert(config_set_string(&gstate.config_user, "paths.texturepack", legacy));
 	assert(config_set_string(&gstate.config_user, "paths.audiopack", gone));
 	assert(config_save(&gstate.config_user, path));
+	tel_reset();
+	audio_registry_test_set_observer(tel_capture);
 	audio_music_registry_reload();
 	audio_registry_reload();
-	assert(strcmp(audio_music_test_effective_pack(), legacy) == 0);
-	assert(audio_music_track_count() == 1);
-	assert(audio_registry_variant_info(SOUND_STEP_GRASS, 0, &frames, &rate));
-	assert(frames == 3 && rate == 11025);
+	audio_registry_test_set_observer(NULL);
+	assert(strcmp(audio_music_test_effective_pack(), "assets") == 0
+		   && "a missing Beta audio pack fell back to another pack, not built-in");
+	assert(audio_music_track_count() == 0); /* built-in ships no music */
+	const char* reload = tel_line("audio_reload");
+	tel_assert_string_member(reload, "root", "assets");
+	tel_assert_string_member(reload, "fallback", "default");
 	/* Nothing was written back: a launch must not rewrite settings. */
 	assert_disk_selection(path, legacy, gone);
+	assert(strcmp(config_read_string(&gstate.config_user, "paths.audiopack",
+									 ""), gone) == 0);
 
 	/* Fallback 2: with the texture pack gone too, the bundled default. */
 	assert(config_set_string(&gstate.config_user, "paths.texturepack", gone));

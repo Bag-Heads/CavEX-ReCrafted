@@ -41,9 +41,10 @@ size_t recipe_browser_footer_probe(const struct recipe_browser* b,
 #include "platform/time.h"
 #include "lodepng/lodepng.h"
 #include "platform/input_inventory.h"
+#include "support/beta_font_widths.h"
 
 /* ---- recording harness (mirrors test_sort_presentation.c) ---------------- */
-static char calls[131072];
+static char calls[1 << 20]; /* SPLITHUD-S: a whole split HUD frame */
 static size_t used;
 static bool recording, texture_enabled = true;
 static struct tex_gfx* bound_texture;
@@ -94,25 +95,31 @@ void __wrap_gutil_text_rgb(int x, int y, const char* s, int size, bool shadow,
 	 * FIXED 416-px clip that ends at x=480, not against Send.left
 	 * (docs/ui_design/chat-keyboard/SPEC.md: "fixed 416-pixel draft clip
 	 * ending 480; suffix scroll includes underscore budget"). */
-	if(chat_recording && x == 64 && y == 172) {
-		assert(strncmp(s, "> ", 2) == 0);
-		assert(x + gutil_font_width(s, size) <= 64 + 416);
+	/* DESIGN-BUILD 11-22 (lane 2, r20-fable-keyboard.png): the field is rows
+	 * 108..143, the draft starts at (68,118), white, with no "> " prompt, and
+	 * may use the field's inner width (504): the counter is in the title
+	 * strip. */
+	if(chat_recording && x == 68 && y == 118) {
+		assert(strncmp(s, "> ", 2) != 0);
+		assert(x + gutil_font_width(s, size) <= 68 + 504);
 		assert(size == 16);
-		assert(r == 224 && g == 224 && b == 224);
+		assert(r == 255 && g == 255 && b == 255);
 		chat_drafts++;
 	}
 	/* The counter is right-aligned to x=576 inside its reserved 88-px box and
 	 * always reads n/100. */
-	if(chat_recording && y == 172 && x != 64 && strchr(s, '/')) {
-		assert(x >= 488 && x + gutil_font_width(s, size) == 576);
+	/* r20: right in the title strip (rows 70..99), "n / 100", ending 12 px
+	 * inside the strip's right edge (586). */
+	if(chat_recording && y == 78 && x != 64 && strchr(s, '/')) {
+		assert(x >= 440 && x + gutil_font_width(s, size) == 574);
 		assert(size == 16);
 		chat_counters++;
 	}
 	/* SPEC "Error/refused enqueue": `Retry` REPLACES the counter inside that
 	 * same 88-px allocation, so it is right-aligned to 576 too and no n/100 is
 	 * drawn on the frames it shows. */
-	if(chat_recording && y == 172 && strcmp(s, "Retry") == 0) {
-		assert(x >= 488 && x + gutil_font_width(s, size) == 576);
+	if(chat_recording && y == 78 && strcmp(s, "Retry") == 0) {
+		assert(x >= 440 && x + gutil_font_width(s, size) == 574);
 		assert(size == 16);
 		chat_retry_labels++;
 	}
@@ -176,8 +183,9 @@ void __wrap_gfx_draw_quads(size_t n, const int16_t* v, const uint8_t* c, const u
 		 * own opaque chrome (tab underline, pressed inset, focus border) is
 		 * drawn untextured too and legitimately runs with blending off. */
 		if(v[0] == 0 && v[1] == 0) {
+			/* r20: the world is dimmed (150) behind the full composer */
 			assert(blend_mode == MODE_BLEND && !alpha_test_enabled);
-			assert(c[3] == 140); chat_backdrops++;
+			assert(c[3] == 150); chat_backdrops++;
 		} else if(c[0] == 255 && c[1] == 255 && c[2] == 224 && c[3] == 255) {
 			/* SPEC's refused-enqueue INPUT OUTLINE: four opaque focus-yellow
 			 * 2-px edges on the draft inset's own rect. Opaque and untextured,
@@ -186,10 +194,10 @@ void __wrap_gfx_draw_quads(size_t n, const int16_t* v, const uint8_t* c, const u
 			 * border and the tab underline are pure white). */
 			assert(chat_history_strip_w(v) == 528 || chat_history_strip_w(v) == 2);
 			chat_retry_outline_quads++;
-		} else if(v[0] == 56 && v[1] == 164) {
-			/* the SPEC draft inset (56,164,528,32) */
-			assert(blend_mode == MODE_BLEND && !alpha_test_enabled);
-			assert(c[3] == 128); chat_strips++;
+		} else if(v[0] == 56 && v[1] == 108) {
+			/* r20: the field (56,108,528,36), opaque on the light card (its
+			 * 2-px edge quad; the black face is the quad inside it) */
+			assert(c[3] == 255); chat_strips++;
 		} else if(c[3] == 127) {
 			assert(blend_mode == MODE_BLEND && !alpha_test_enabled);
 			/* open history band: x=44, strips 552 wide, never 640 */
@@ -205,6 +213,10 @@ void __wrap_gfx_draw_quads(size_t n, const int16_t* v, const uint8_t* c, const u
 }
 void __wrap_gutil_draw_item(struct item_data* item, int x, int y, int layer) {
 	record("item %u %u %u %d %d %d\n", item->id, item->count, item->durability, x, y, layer);
+}
+/* UI card 14: the sized icon draw (cells under 36 px, tab icons), recorded. */
+void __wrap_gutil_draw_item_sized(struct item_data* item, int x, int y, int size, int layer) {
+	record("sized %u %u %u %d %d %d %d\n", item->id, item->count, item->durability, x, y, size, layer);
 }
 int __wrap_gfx_width(void) { return 640; }
 int __wrap_gfx_height(void) { return 480; }
@@ -250,8 +262,10 @@ static char* read_source(const char* path) {
 /* Pin each production anchor, then exercise every sheet cell in those slots. */
 static void check_controller_picture_slots(void) {
  const struct {const char* file;const char* anchor;const char* draw;const char* label;int x,y,h,gap;} sites[]={
-  {"screen_pause.c","int sx=width/2-(full?146:105);","sx+(full?120-pw:0)","sx+128,status.y+25",174,348,64,8},
-  {"screen_pause.c","int sx=width/2-(full?146:105);","sx+(full?120-pw:0)","sx+46,status.y+5",215,176,24,6},
+  /* UI card 10: the Pause picture is the badge (local_pause.h); the two
+   * slot models below still pin the large and the mini sheet cells. */
+  {"screen_pause.c","pause_lock_badge_draw(pause_lock_badge(0, 0, width, height),","controller_picture_of(device, f.category)","pause_badge_glow(&badge, now)",174,348,64,8},
+  {"local_pause.c","pause_lock_badge_draw(pause_lock_badge_pane(x,y,w,h,pane),","controller_picture_of((struct input_device){0},cat)","pause_badge_glow(&p->badge,time_get())",215,176,24,6},
   /* local_pause.c: picture + name centred as ONE group since abea2e610
    * (maintainer 10-31); the fixed-slot model below no longer applies and
    * test_local_pause / pause_approved pin that layout. */
@@ -333,7 +347,7 @@ static void check_compact_inventory(void) {
 	assert(strstr(src, "add_slot(v,44,46+(int)k*26,INVENTORY_SLOT_ARMOR+k);v->slots[v->count-1].extent=26;"));
 	assert(strstr(src, "add_slot(v,138+(int)(k%2)*26,64+(int)(k/2)*26,INVENTORY_SLOT_CRAFTING+k);v->slots[v->count-1].extent=26;"));
 	assert(strstr(src, "add_slot(v,220,76,INVENTORY_SLOT_OUTPUT);v->slots[v->count-1].extent=26;"));
-	assert(strstr(src, "else inventory_portrait(v,inv,ox+74,oy+46,58,104);"));
+	assert(strstr(src, "else inventory_portrait(v,wc,inv,ox+74,oy+46,58,104);"));
 	assert(strstr(src, "else gutil_texquad(ox+194,oy+80,90,35,22,15,22,16);"));
 	assert(strstr(src, "if(full)container_page_header(ox+320-container_page_header_width(true)/2,oy+container_page_header_y(true),false,true);"));
 	assert(strstr(src, "else container_page_header(ox+44,oy+container_page_header_y(false),false,false);"));
@@ -348,15 +362,26 @@ static void check_compact_inventory(void) {
 		int hearts_y = screen_ingame_hotbar_top(480, GFX_GUI_SCALE) - 10 * GFX_GUI_SCALE;
 		assert(hearts_y == 363);
 		assert(panel_y + panel_h + border <= hearts_y && "inventory panel border touches the hearts");
-		assert(strstr(src, "machine_panel(px,py,full?372:576,full?331:188);"));
-		assert(30 + 331 + 2 <= hearts_y && "machine panel border touches the hearts");
+		/* UI card 15: the furnace left machine_panel for the locked light box
+		 * (rows 24..343, container_compact_boxes); only the inventory's
+		 * machine_panel above remains. */
+		assert(!strstr(src, "machine_panel(px,py,full?372:576,full?331:188);"));
 		for(int machine = 0; machine < 2; machine++) {
 			struct container_compact panel;
 			assert(container_compact_open(&panel,
 				machine ? WINDOW_TYPE_DISPENSER : WINDOW_TYPE_FURNACE,
 				machine ? 45 : 39, 0, 640, 480));
-			for(size_t k = 0; k < panel.count; k++)
-				assert(panel.slots[k].y + 36 <= 30 + 331);
+			/* UI card 02: the dispenser is the locked light box (rows
+			 * 24..337, 40 px cells); its hotbar descriptors are the live
+			 * HUD cells below the box, not panel slots. */
+			/* UI card 15: the furnace is the same locked look, its box 6
+			 * rows taller (24..343) for the whole round 4 art. */
+			int box_bottom = machine ? 24 + 314 : 24 + 320;
+			for(size_t k = 0; k < panel.count; k++) {
+				if(container_menu_live_index(&panel.menu, k) >= 0) continue;
+				assert(panel.slots[k].y + container_slot_extent(&panel.menu, &panel.slots[k]) <= box_bottom);
+			}
+			assert(box_bottom <= hearts_y && "dispenser / furnace box touches the hearts");
 		}
 		/* the inventory hotbar slot row (off_y 30 + 288 .. +36) stays inside */
 		assert(30 + 288 + 36 <= panel_y + panel_h);
@@ -463,28 +488,72 @@ static void check_compact_inventory(void) {
 static void check_pause_composition(void) {
 	struct menu_composition c;
 	for(int width = 640; width <= 854; width += 214) {
+		/* two rows: the Options page, unchanged by UI card 10 (card 06) */
 		int pw = width == 640 ? 576 : 720;
-		for(int rows = 2; rows <= 4; rows += 2) {
-			local_pause_compose(&c, 0, 0, width, 240, 80, rows);
-			assert(c.window.x == (width - pw) / 2 && c.window.y == 12
-				&& c.window.w == pw && c.window.h == 216);
-			assert(c.action_count == (size_t)rows && c.notice_in_header);
-			for(size_t k = 0; k < c.action_count; k++)
-				assert(menu_rect_contains(&c.view, &c.actions[k]));
-			assert(176 + 25 + 14 <= c.window.y + c.window.h);
-			assert(c.window.y + c.window.h <= c.view.y + c.view.h);
-			assert(208 + 32 <= c.view.y + c.view.h);
+		local_pause_compose(&c, 0, 0, width, 240, 80, 2);
+		assert(c.window.x == (width - pw) / 2 && c.window.y == 12
+			&& c.window.w == pw && c.window.h == 216);
+		assert(c.action_count == 2 && c.notice_in_header);
+				/* STATS-SCREEN (option-B.png), five actions = the Game menu in the TOP
+		 * pane (pane base b = 24): three rows of 38, 8 apart, from pane row
+		 * b+42 (under the badge): Back to game (400 px) / Achievements |
+		 * Statistics (the LAST action) / Options | exit; the title band (b+4,
+		 * 20 px) is the header and ends 8 px before the badge (510,b,96,40 in
+		 * the 640 frame); the status line is drawn only while a leave is
+		 * pending or failed, in the title's place. A split menu hides the
+		 * hearts and the hotbar (SPLITMENU-HUD), so the rows use the pane's
+		 * box rows b..b+171. */
+		local_pause_compose(&c, 0, 0, width, 240, 80, LOCAL_PAUSE_MENU_ROWS);
+		assert(c.action_count == 5 && c.notice_in_header);
+		int side = (width * 5 + 99) / 100, x0 = (width - 408) / 2;
+		const struct menu_rect want[5] = {{x0 + 4, 66, 400, 38}, {x0, 112, 200, 38},
+			{x0, 158, 200, 38}, {x0 + 208, 158, 200, 38}, {x0 + 208, 112, 200, 38}};
+		struct menu_rect badge = pause_lock_badge(0, 0, width, 240);
+		assert(badge.x == (width - 640) / 2 + 510 && badge.y == 24 && badge.w == 96 && badge.h == 40);
+				for(size_t k = 0; k < 5; k++) {
+			assert(!memcmp(&c.actions[k], &want[k], sizeof want[k]));
+			assert(menu_rect_contains(&c.window, &c.actions[k]));
+			assert(!menu_rect_overlap(&c.actions[k], &badge));
+			assert(c.actions[k].y >= 24 && c.actions[k].x >= side
+				&& c.actions[k].x + c.actions[k].w <= width - side);
 		}
+		assert(c.header.y == 28 && c.header.y + c.header.h <= c.actions[0].y);
+		assert(c.header.x + c.header.w + 8 == badge.x);
+		assert(!menu_rect_overlap(&c.notice, &badge) && c.notice.w <= 80);
+		/* the notice slot never reaches the centred title */
+		assert(c.notice.x >= (width + gutil_font_width("Game menu", 16)) / 2);
+				struct menu_rect st = pause_lock_stats_status_pane(0, 0, width, 240, MENU_PANE_TOP);
+		assert(st.y >= c.header.y && st.y + st.h <= c.actions[0].y
+			&& c.actions[3].y + c.actions[3].h <= 24 + 172);
+		struct gutil_button_bounds hs = pause_lock_hint_safe(0, 0, width, 240);
+		assert(hs.y + hs.height == 240 - GUTIL_HINT_BOTTOM_SPLIT);
 	}
-	local_pause_compose(&c, 0, 0, 640, 480, 80, 4);
-	assert(c.window.w == 360 && c.window.h == 332);
-	assert(c.header.y == 56 && c.header.h == 40);
-	assert(c.header.y + c.header.h + 8 <= c.actions[0].y);
-	struct menu_rect status = menu_pause_status(&c, 4);
-	assert(status.h == 64 && status.y + status.h <= c.window.y + c.window.h);
-	for(size_t k = 0; k < c.action_count; k++)
-		assert(menu_rect_contains(&c.view, &c.actions[k]));
-	puts("PASS pause composition: approved four-cell grid, two-row children, expanded recovery status");
+	/* full screen (r10-pause-spacing.png at half size): 292x38 rows 46
+	 * apart from y 115, title at 62, badge 62x38 top-right of the safe area */
+	for(int rows = 4; rows <= 5; rows++) {
+		pause_lock_compose(&c, 0, 0, 640, 480, rows, 80, gutil_font_width("Game menu", 26));
+		assert(c.action_count == (size_t)rows && !c.notice_in_header);
+		for(int k = 0; k < rows; k++) {
+			const struct menu_rect want = {174, 115 + 46 * k, 292, 38};
+			assert(!memcmp(&c.actions[k], &want, sizeof want));
+			assert(menu_rect_contains(&c.window, &c.actions[k]));
+		}
+		assert(c.header.y == 62 && c.header.h == 26);
+		assert(c.header.y + c.header.h + 8 <= c.actions[0].y);
+		struct menu_rect st = pause_lock_status(0, 0, 640, 480);
+		int hearts = screen_ingame_hotbar_top(480, GFX_GUI_SCALE) - 10 * GFX_GUI_SCALE;
+		assert(hearts == 363 && st.y >= c.actions[rows - 1].y + c.actions[rows - 1].h
+			&& st.y + st.h <= hearts);
+	}
+		local_pause_compose(&c, 0, 0, 640, 480, 80, LOCAL_PAUSE_MENU_ROWS);
+	assert(c.action_count == 5 && c.actions[3].y == 115 + 3 * 46);
+	struct menu_rect badge = pause_lock_badge(0, 0, 640, 480);
+	/* DESIGN-GAPS-2: the picture's box (r10-pause-wii-hb.png: 64 x 40 at
+	 * 606 - 64, 25); it was 62 x 38 at (546,26) */
+	assert(badge.x == 542 && badge.y == 25 && badge.w == 64 && badge.h == 40);
+	assert(badge.x + badge.w == 606 && badge.y >= 24);
+	puts("PASS pause composition: locked column / three pane rows (Statistics right of Achievements) clear of hearts and "
+		 "hotbar, badge in the safe area, two-row Options page unchanged");
 }
 
 
@@ -637,19 +706,75 @@ static void check_menu_hud_clearance(void) {
 	/* full-screen machine panels (compact full layout): every slot ends
 	 * above the hearts row (bar - 20); the full single chest is the legacy
 	 * 24 + 332 = 356 panel, pinned in screen_chest.c below */
-	static const enum window_type types[2] = {WINDOW_TYPE_FURNACE,
-		WINDOW_TYPE_DISPENSER};
-	static const size_t counts[2] = {39, 45};
+	/* UI card 15: + the single chest and the Large Chest, full AND split,
+	 * and the hotbar-descriptor case: the 9 live descriptors ARE the HUD's
+	 * hotbar cells, every other cell and its highlight frame and every box
+	 * end above the hearts. */
+	static const enum window_type types[4] = {WINDOW_TYPE_FURNACE,
+		WINDOW_TYPE_DISPENSER, WINDOW_TYPE_CHEST, WINDOW_TYPE_CHEST};
+	static const size_t counts[4] = {39, 45, 63, 90};
 	for(int W = 640; W <= 802; W += 162)
-		for(int t = 0; t < 2; t++) {
+		for(int H = 240; H <= 480; H += 240)
+		for(int t = 0; t < 4; t++) {
 			struct container_compact v;
-			assert(container_compact_open(&v, types[t], counts[t], 0, W, 480));
-			int hearts_y = screen_ingame_hotbar_top(480, GFX_GUI_SCALE) - 10 * GFX_GUI_SCALE;
-			for(size_t k = 0; k < v.count; k++)
-				assert(v.slots[k].y + 36 <= hearts_y && "a panel slot under the hearts");
+			assert(container_compact_open(&v, types[t], counts[t], 0, W, H));
+			struct screen_ingame_hud_layout L;
+			screen_ingame_hud_layout(W, H, &L);
+			/* the hearts row itself: the band's top 9 units are the air
+			 * bubbles, which no menu draws (card 02's split rule) */
+			int hearts_y = L.hearts.y + 9 * GFX_GUI_SCALE;
+			/* UI card 02: the dispenser's 9 hotbar descriptors are the live
+			 * HUD cells themselves (one hotbar), not panel slots. */
+			int live = 0;
+			for(size_t k = 0; k < v.count; k++) {
+				int e = container_slot_extent(&v.menu, &v.slots[k]);
+				int cell = container_menu_live_index(&v.menu, k);
+				if(cell >= 0 && H < 480) {
+					/* DESIGN-BUILD 11-22 (lane 1 handoff; r20 / r21 split containers, lower pane b = 12): a split
+					 * pane's hotbar row is the Inventory box's own 4th row
+					 * (30 px, row b+121), the same 9 wire slots; no HUD
+					 * hotbar is drawn there */
+					live++;
+					assert(e == 30 && v.slots[k].y == 12 + 121
+						&& v.slots[k].slot == v.main_base + 27 + (size_t)cell
+						&& "a split hotbar descriptor is not the box's own row");
+					continue;
+				}
+				if(H < 480) {
+					/* a split box may use rows b .. b+171 */
+					struct gutil_button_bounds f = gutil_slot_frame_bounds(v.slots[k].x, v.slots[k].y, e);
+					assert(v.slots[k].y >= 12 + 27 && v.slots[k].y + e <= 12 + 172
+						&& f.y >= 12 && f.y + f.height <= 12 + 172 && "a split cell off the pane's safe rows");
+					continue;
+				}
+				if(cell >= 0) {
+					live++;
+					assert(v.slots[k].x == L.hotbar.x + 2 * GFX_GUI_SCALE + 20 * GFX_GUI_SCALE * cell
+						&& v.slots[k].y == L.hotbar.y + 2 * GFX_GUI_SCALE && e == 20 * GFX_GUI_SCALE
+						&& v.slots[k].slot == v.main_base + 27 + (size_t)cell
+						&& "a hotbar descriptor is not the HUD's own hotbar cell");
+					continue;
+				}
+				struct gutil_button_bounds f = gutil_slot_frame_bounds(v.slots[k].x, v.slots[k].y, e);
+				assert(v.slots[k].y + e <= hearts_y && f.y + f.height <= hearts_y
+					&& "a panel slot under the hearts");
+				assert(!rects_overlap(f.x, f.y, f.width, f.height, L.hotbar.x, L.hotbar.y,
+					L.hotbar.width, L.hotbar.height) && "a panel slot on the hotbar");
+			}
+			assert(live == 9 && "not exactly one hotbar row of descriptors");
+			struct gutil_button_bounds box[2];
+			int n = container_compact_boxes(&v, box);
+			assert(n == (H >= 480 ? 1 : 2));
+			for(int b = 0; b < n; b++)
+				assert((H < 480 ? box[b].y >= 12 && box[b].y + box[b].height <= 12 + 172
+								: box[b].y + box[b].height <= hearts_y)
+					&& "a box under the hearts / off a split pane's safe rows");
 		}
 	char* src = read_source("source/game/gui/screen_inventory.c");
-	assert(strstr(src, "(height-480)/2+30") && !strstr(src, "height-36"));
+	/* UI card 13 (lead OK 2026-11-20): the personal inventory is the
+	 * crafting station; its boxes' clearance of the hearts block and the
+	 * hotbar is pinned in test_ui_lock_craft_catalog (section G). */
+	assert(strstr(src, "recipe_station_render(") && !strstr(src, "height-36"));
 	free(src);
 	src = read_source("source/game/gui/screen_chest.c");
 	assert(!strstr(src, "chest_external_hud") && strstr(src, "hud_menu_draw_owned("));
@@ -833,12 +958,25 @@ extern size_t manual_grid_footer_probe(const struct manual_grid* v,
 	struct gutil_button_bounds bounds[4], int symbols[4],
 	const char* labels[4]);
 
+static int manual_role_of(const char* label) {
+	if(!strcmp(label, "Pick") || !strcmp(label, "Place")) return IB_GUI_CLICK;
+	if(!strcmp(label, "Split") || !strcmp(label, "One")) return IB_GUI_SPLIT;
+	if(!strcmp(label, "Quick move")) return IB_GUI_QUICK_MOVE;
+	if(!strcmp(label, "Drop")) return IB_GUI_DROP;
+	if(!strcmp(label, "Recipes")) return IB_INVENTORY;
+	return -1;
+}
+/* UI card 13 r2 (R-UI13a H1, re-pinned): the Manual Grid row is card 02's
+ * LOCKED container row (kind MANUAL) in the pane's gameplay hint strip,
+ * under the live hotbar: Move legend + Pick | Split | Quick move (Drop while
+ * holding) | Recipes; at most 4 hints in a split pane (the lowest priority
+ * action leaves, Recipes is kept). Was: the legacy bottom-left row. */
 static void check_manual_grid_footer(void) {
 	struct config cfg;
 	assert(config_create(&cfg, "config_wii.json"));
 	static const enum input_category families[3] = {INPUT_CAT_NUNCHUK,
 		INPUT_CAT_CLASSIC_CONTROLLER, INPUT_CAT_GAMECUBE};
-	static const char* const empty_copy[4] = {"Pick", "Split", "Quick Move", "Recipes"};
+	static const char* const empty_copy[4] = {"Pick", "Split", "Quick move", "Recipes"};
 	static const char* const held_copy[4] = {"Place", "One", "Drop", "Recipes"};
 	for(int f = 0; f < 3; f++) {
 		struct input_player_frame frame;
@@ -847,25 +985,32 @@ static void check_manual_grid_footer(void) {
 		container_compact_player_glyphs(&glyphs, &frame);
 		for(int split = 0; split < 2; split++) for(int width = 640; width <= 802; width += 162) {
 			int height = split ? 240 : 480;
-			int bottom = height - (split ? GUTIL_HINT_BOTTOM_SPLIT : GUTIL_HINT_BOTTOM_FULL);
+			struct gutil_button_bounds band = screen_ingame_row_band(width, height);
 			struct manual_grid v;
-			manual_grid_open(&v, 3, width, height);
+			manual_grid_open(&v, &gstate.players[0], 3, width, height);
 			struct gutil_button_bounds b[4];
 			int symbols[4];
 			const char* labels[4];
 			for(int held = 0; held < 2; held++) {
-				assert(manual_grid_footer_probe(&v, &glyphs, held != 0, b, symbols, labels) == 4);
-				for(int k = 0; k < 4; k++) {
-					assert(!strcmp(labels[k], held ? held_copy[k] : empty_copy[k]));
-					assert(b[k].y + b[k].height == bottom && b[k].height == GUTIL_HINT_STRIP_H);
+				size_t n = manual_grid_footer_probe(&v, &glyphs, held != 0, b, symbols, labels);
+				const char* const* copy = held ? held_copy : empty_copy;
+				if(!split) {
+					assert(n == 4);
+					for(size_t k = 0; k < 4; k++) assert(!strcmp(labels[k], copy[k]));
+				} else {
+					assert(n >= 3 && !strcmp(labels[n - 1], "Recipes"));
+					bool third = false;
+					for(size_t k = 0; k < n; k++) third |= !strcmp(labels[k], copy[2]);
+					assert(third && "the split row lost Quick move / Drop");
+				}
+				for(size_t k = 0; k < n; k++) {
+					assert(b[k].y >= band.y && b[k].y + b[k].height <= band.y + band.height);
 					if(k) assert(b[k].x >= b[k - 1].x + b[k - 1].width);
+					int role = manual_role_of(labels[k]);
+					assert(role >= 0 && symbols[k] == frame.glyphs[role]);
 				}
 				assert(b[0].x >= gutil_hint_row_margin(width));
-				assert(b[3].x + b[3].width <= width - gutil_hint_row_margin(width));
-				assert(symbols[0] == frame.glyphs[IB_GUI_CLICK]);
-				assert(symbols[1] == frame.glyphs[IB_GUI_SPLIT]);
-				assert(symbols[3] == frame.glyphs[IB_INVENTORY]);
-				assert(symbols[2] == frame.glyphs[held ? IB_GUI_DROP : IB_GUI_QUICK_MOVE]);
+				assert(b[n - 1].x + b[n - 1].width <= width - gutil_hint_row_margin(width));
 			}
 		}
 		/* A REMAP moves the Drop prompt's glyph with the binding. */
@@ -876,16 +1021,17 @@ static void check_manual_grid_footer(void) {
 		struct container_glyphs remap_glyphs;
 		container_compact_player_glyphs(&remap_glyphs, &frame);
 		struct manual_grid rv;
-		manual_grid_open(&rv, 3, 640, 480);
+		manual_grid_open(&rv, &gstate.players[0], 3, 640, 480);
 		struct gutil_button_bounds rb[4];
 		int rsymbols[4];
 		const char* rlabels[4];
 		assert(manual_grid_footer_probe(&rv, &remap_glyphs, true, rb, rsymbols, rlabels) == 4);
-		assert(rsymbols[2] == remapped && "the Manual Grid Drop prompt kept a stale glyph");
+		assert(!strcmp(rlabels[2], "Drop") && rsymbols[2] == remapped
+			&& "the Manual Grid Drop prompt kept a stale glyph");
 	}
 	config_destroy(&cfg);
-	puts("PASS Manual Grid row: empty Pick|Split|Quick Move|Recipes, holding swaps in a "
-		 "binding-resolved Drop, bottom-left inside the safe edges on all three families");
+	puts("PASS Manual Grid row: the locked row in the gameplay hint strip, Pick|Split|Quick move|Recipes "
+		 "(split: at most 4 hints), holding swaps in a binding-resolved Drop, on all three families");
 }
 
 /* ---- 3d. H-S1, the SNEAK TOP RAIL (Astra build spec 15 A.2/A.3/A.4;
@@ -1399,19 +1545,8 @@ static bool hint_load_font(const char* path, uint8_t widths[256]) {
 	assert(lodepng_decode32_file(&px, &w, &h, path) == 0);
 	assert(w >= 128 && h >= 128 && w % 16 == 0 && h % 16 == 0);
 	unsigned cw = w / 16, ch = h / 16;
+	beta_font_widths_rgba(px, w, h, widths); /* gutil_reset_font's rule */
 	for(unsigned cell = 0; cell < 256; cell++) {
-		unsigned ink = 0;
-		for(unsigned x = 0; x < cw; x++) {
-			bool present = false;
-			for(unsigned y = 0; y < ch && !present; y++) {
-				const unsigned char* p = px + 4 * ((cell / 16 * ch + y) * w
-												   + cell % 16 * cw + x);
-				present = p[0] || p[1] || p[2];
-			}
-			if(!present) break;
-			ink++;
-		}
-		widths[cell] = (uint8_t)(ink * 8 / cw);
 		font_ink_top[cell] = 8; font_ink_bottom[cell] = -1;
 		for(unsigned y = 0; y < ch; y++)
 			for(unsigned x = 0; x < cw; x++) {
@@ -1424,7 +1559,6 @@ static bool hint_load_font(const char* path, uint8_t widths[256]) {
 				}
 			}
 	}
-	widths[' '] = 4;
 	free(px);
 	return true;
 }
@@ -1441,8 +1575,10 @@ static void hint_row_invariants(const struct gutil_hint_row* r,
 	if(align == GUTIL_HINT_ALIGN_LEFT) assert(r->strip.x == x + margin);
 	else assert(abs((r->strip.x - x) - (x + width - r->strip.x - r->strip.width)) <= 1);
 	assert(r->gap == 14 || r->gap == 8);
-	/* one centre line: glyph centre == text centre (7-row letters, 16 px) */
-	assert(r->glyph_y + 12 == r->text_y + 7);
+	/* one centre line: glyph centre == text centre (7-row letters, 16 px);
+	 * KIT (DESIGN-BUILD 11-22, hint style B): a split pane's words sit one
+	 * row higher (pane base + 182), over the 2 px drop shadow */
+	assert(r->glyph_y + 12 == r->text_y + 7 + (split ? 1 : 0));
 	assert(r->glyph_y + 12 == r->strip.y + 14);
 	int at = r->strip.x + 8;
 	for(int k = 0; k < r->count; k++) {
@@ -1906,8 +2042,14 @@ static void check_disconnect_card(void) {
 	/* both paths call the one layout; the old fixed recovery buttons are gone */
 	char* a = read_source("source/game/gui/screen.c");
 	char* b = read_source("source/game/gui/local_menu_host.c");
-	assert(strstr(a, "recovery_card_layout(0,0,width,height,false,"));
-	assert(strstr(b, "recovery_card_layout(0,0,width,height,true,"));
+	/* UI card 10: both paths call the ONE locked card (local_pause.h), which
+	 * centres its Resume row on this layout's button (test_ui_lock_pause_events). */
+	assert(strstr(a, "recovery_lock_layout(0,0,width,height,false,")
+		   && !strstr(a, "recovery_card_layout("));
+	/* DESIGN-GAPS-2: the split pane names its pane (player 2 = the lower
+	 * one: the card's top row is the picture's b + 12 there, 24 above) */
+	assert(strstr(b, "recovery_lock_layout_in(0,0,width,height,true,host->player>0,")
+		   && !strstr(b, "recovery_card_layout("));
 	assert(!strstr(a, "width/2-70,height/2+39") && !strstr(b, "width/2-70,height/2+52"));
 	free(a); free(b);
 	puts("PASS disconnect card A: one centred layout (92 px lost card full screen), "
@@ -2324,7 +2466,8 @@ static void check_hud_source_pin(void) {
 	assert(strstr(menu, "gutil_texquad(hud_left, bar_y, 0, 0, 182, 22, 182 * GFX_GUI_SCALE,"));
 	assert(strstr(menu, "bar_y + 3 * GFX_GUI_SCALE, 0);"));
 	assert(strstr(menu, "bar_y - GFX_GUI_SCALE, 0, 22, 24, 24,"));
-	assert(strstr(menu, "if(!gstate.config_creative)"));
+	/* SPLITMENU-HUD-2: + `!split` (a split container draws no hearts) */
+	assert(strstr(menu, "if(!gstate.config_creative && !split)"));
 	/* SOL-REVIEW item 4 (10-31): the menu row never draws oxygen bubbles. */
 	assert(strstr(menu, "bar_y - 10 * GFX_GUI_SCALE, false);"));
 	free(hud);
@@ -3083,6 +3226,228 @@ static void check_hud_blend_state(void) {
 		 "screen as without it");
 }
 
+/* ---- SPLITHUD-S: split PLAY HUD = design S (r23 NOTES.md, HAND-CROSSHAIR F3)
+ * The PRODUCTION screen_ingame_render2D_owned is drawn into one 640x240 half
+ * with a recorded trace, and every piece of design S is found in it by
+ * texture + rectangle: hotbar 182x22 at (229,171), items 16x16 at
+ * (232+20k,174) with Beta's count offset, the selection frame 24x24 at
+ * (228+20k,170), hearts 9x9 at (229+8k,161), the hint row (24 px glyph cells
+ * from x 32 at y 194, 8 px white words at y 202, 2 px after the glyph, 14 px
+ * apart, hard black (+1,+1) shadow under glyphs and words), the crosshair
+ * 16x16 at Beta's (w/2-7, h/2-7) = (313,113), and NO coordinates/FPS line.
+ * The literals are the design's, never recomputed from the code under test.
+ * A 640x480 frame of the same state is digested and pinned to its value on
+ * ab1c9854f: full screen draws exactly the quads it drew before. */
+static bool trace_quad_ex(const char* tex, int x, int y, int w, int h,
+						  int u, int v, int r) {
+	char bound[32] = "none";
+	for(const char* line = calls; line && *line;) {
+		const char* eol = strchr(line, '\n');
+		char name[32];
+		if(sscanf(line, "bind %31s", name) == 1) {
+			memcpy(bound, name, sizeof bound);
+		} else if(!strncmp(line, "quads 4 |", 9)) {
+			int vx[4], vy[4], vz, cr[4], cg, cb, ca, uu[4], vv[4];
+			const char* q = line;
+			bool ok = true;
+			for(int i = 0; i < 4 && ok; i++) {
+				q = strchr(q, '|');
+				ok = q && (!eol || q < eol)
+					&& sscanf(q, "| %d,%d,%d %d,%d,%d,%d %d,%d", &vx[i], &vy[i],
+							  &vz, &cr[i], &cg, &cb, &ca, &uu[i], &vv[i]) == 9;
+				if(q) q++;
+			}
+			if(ok) {
+				int x0 = vx[0], y0 = vy[0], x1 = vx[0], y1 = vy[0];
+				int u0 = uu[0], v0 = vv[0];
+				for(int i = 1; i < 4; i++) {
+					if(vx[i] < x0) x0 = vx[i];
+					if(vy[i] < y0) y0 = vy[i];
+					if(vx[i] > x1) x1 = vx[i];
+					if(vy[i] > y1) y1 = vy[i];
+					if(uu[i] < u0) u0 = uu[i];
+					if(vv[i] < v0) v0 = vv[i];
+				}
+				if(x0 == x && y0 == y && x1 - x0 == w && y1 - y0 == h
+				   && (!tex || !strcmp(bound, tex))
+				   && (u < 0 || u0 == u) && (v < 0 || v0 == v)
+				   && (r < 0 || cr[0] == r))
+					return true;
+			}
+		}
+		line = eol ? eol + 1 : NULL;
+	}
+	return false;
+}
+static bool trace_quad(const char* tex, int x, int y, int w, int h) {
+	return trace_quad_ex(tex, x, y, w, h, -1, -1, -1);
+}
+static uint64_t trace_digest(void) {
+	uint64_t h = 1469598103934665603ull;
+	for(size_t i = 0; i < used; i++) {
+		h ^= (uint8_t)calls[i];
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+static void split_hud_frame(int height) {
+	used = 0;
+	calls[0] = 0;
+	gfx_blending(MODE_BLEND);
+	gfx_alpha_test(true);
+	recording = true;
+	screen_ingame_render2D_owned(&gstate.players[0], &hud_input, 640, height);
+	recording = false;
+}
+/* The digest of the 640x480 frame below, measured on ab1c9854f (before
+ * SPLITHUD-S). Full screen must keep drawing exactly this.
+ * DESIGN-BUILD 11-22 kit digest update (lane 3, plan R2.2): the full-screen
+ * hint row is now painted in style B (black twins at +2,+2 under words and
+ * glyphs, no grey font shadow); nothing else in the frame moved.
+ * 0x6ed109e488e2f821 -> 0x87a5392c3ac95def as measured on 24d5447ca.
+ * PARITY-TEXT: the frame's coords/FPS line and hint words are measured
+ * and laid out with the Beta space advance 4 (FontRenderer.java:55-59, was
+ * 5). 0x87a5392c3ac95def -> 0x79935351f9933227 as measured on parity-text. */
+#define SPLITHUD_S_FULL_DIGEST 0x79935351f9933227ull
+
+static void check_split_play_hud_s(void) {
+	hud_rig_init();
+	struct inventory* inv = windowc_get_latest(&hud_inventory);
+	inventory_set_slot(inv, INVENTORY_SLOT_HOTBAR + 0,
+					   (struct item_data) {.id = BLOCK_DIRT, .count = 5});
+	inventory_set_slot(inv, INVENTORY_SLOT_HOTBAR + 3,
+					   (struct item_data) {.id = ITEM_STICK, .count = 1});
+	inventory_set_hotbar(inv, 2);
+	/* the play row's roles bound on this Remote + Nunchuk (production
+	 * resolver): A, B, Z, C, Home; the rig frame only binds Chat */
+	struct input_player_frame saved_input = hud_input;
+	hud_input.glyphs[IB_OPEN_INVENTORY] = input_glyph_key(INPUT_CAT_NUNCHUK, 4);
+	hud_input.glyphs[IB_JUMP] = input_glyph_key(INPUT_CAT_NUNCHUK, 5);
+	hud_input.glyphs[IB_ACTION1] = input_glyph_key(INPUT_CAT_NUNCHUK, 100);
+	hud_input.glyphs[IB_ACTION2] = input_glyph_key(INPUT_CAT_NUNCHUK, 101);
+	hud_input.glyphs[IB_HOME] = input_glyph_key(INPUT_CAT_NUNCHUK, 10);
+	gstate.remote_session = false;
+	gstate.players[0].sleep_timer = 0;
+	gstate.config_creative = false;
+	bool saved_loaded = gstate.world_loaded;
+	gstate.world_loaded = true; /* the coords/FPS line would draw */
+	struct screen* saved_screen = gstate.players[0].current_screen;
+	gstate.players[0].current_screen = &screen_ingame;
+
+	/* Full screen first: the same state, digested and pinned. */
+	split_hud_frame(480);
+	uint64_t full = trace_digest();
+	size_t full_used = used;
+	split_hud_frame(480);
+	assert(trace_digest() == full && "the full-screen frame is not deterministic");
+	printf("  MEASURE splithud-s full-screen 640x480 digest 0x%016llxull (%zu B)\n",
+		   (unsigned long long)full, full_used);
+	fflush(stdout);
+	if(SPLITHUD_S_FULL_DIGEST)
+		assert(full == SPLITHUD_S_FULL_DIGEST
+			   && "SPLITHUD-S: the full-screen HUD changed");
+	/* a full-screen scale-2 hotbar is still where it was */
+	assert(trace_quad_ex("widgets", 138, 383, 364, 44, 0, 0, -1));
+	assert(trace_quad("icons", 304, 224, 32, 32)); /* full-screen crosshair */
+
+	split_hud_frame(240);
+	unsigned fails = 0, checks = 0;
+#define S_CHECK(cond, what) do { checks++; if(!(cond)) { \
+	printf("  FAIL splithud-s: %s\n", what); fails++; } } while(0)
+	S_CHECK(trace_quad_ex("widgets", 229, 171, 182, 22, 0, 0, -1),
+			"hotbar 182x22 at (229,171)");
+	S_CHECK(trace_quad_ex("widgets", 228 + 20 * 2, 170, 24, 24, 0, 22, -1),
+			"selection frame 24x24 at (228+20k,170), slot 2");
+	char needle[96];
+	snprintf(needle, sizeof needle, "sized %u 1 0 %d %d 16 0\n",
+			 (unsigned)BLOCK_DIRT, 232, 174);
+	S_CHECK(strstr(calls, needle) != NULL, "slot 0 icon 16x16 at (232,174)");
+	snprintf(needle, sizeof needle, "sized %u 1 0 %d %d 16 0\n",
+			 (unsigned)ITEM_STICK, 232 + 20 * 3, 174);
+	S_CHECK(strstr(calls, needle) != NULL, "slot 3 icon 16x16 at (292,174)");
+	/* Beta's count: right edge x+17 (x + 19 - 2 - width), top y+9, 8 px */
+	int cw = gutil_font_width("5", 8);
+	S_CHECK(trace_quad("font", 232 + 17 - cw, 174 + 9, 8, 8),
+			"stack count 8 px at (x+17-w, y+9)");
+	S_CHECK(!strstr(calls, "\nitem "), "no scale-2 item icon in split play");
+	for(int k = 0; k < 10; k += 9)
+		S_CHECK(trace_quad("icons", 229 + 8 * k, 161, 9, 9),
+				"hearts 9x9 at (229+8k,161)");
+	S_CHECK(trace_quad_ex("icons", 313, 113, 16, 16, 0, 0, -1),
+			"crosshair 16x16 at (313,113)");
+	S_CHECK(!trace_quad("icons", 304, 104, 32, 32),
+			"no 32x32 crosshair in split play");
+	/* the sneak rail rides the scale-1 bar (capture lever on in the rig) */
+	S_CHECK(trace_quad_ex("widgets", 231, 171, 178, 2, 1, 23, -1),
+			"sneak rail on the scale-1 bar");
+	/* hint row: Inventory, Jump, Punch, Pause (4 = the split cap) */
+	const char* words[4] = {"Inventory", "Jump", "Punch", "Pause"};
+	int at = 32;
+	for(int k = 0; k < 4; k++) {
+		char what[128];
+		snprintf(what, sizeof what,
+				 "hint %d glyph 24x24 at (%d,194) + (+1,+1) black shadow", k, at);
+		S_CHECK(trace_quad_ex("controls", at, 194, 24, 24, -1, -1, 255)
+				&& trace_quad_ex("controls", at + 1, 195, 24, 24, -1, -1, 0),
+				what);
+		int wx = at + 24 + 2;
+		snprintf(what, sizeof what,
+				 "hint %d word 8 px white at (%d,202) + black shadow", k, wx);
+		S_CHECK(trace_quad_ex("font", wx, 202, 8, 8, -1, -1, 255)
+				&& trace_quad_ex("font", wx + 1, 203, 8, 8, -1, -1, 0), what);
+		at = wx + gutil_font_width(words[k], 8) + 14;
+	}
+	S_CHECK(!trace_quad("font", 24, 52, 16, 16),
+			"no coordinates line at (24,52) in split play");
+	S_CHECK(!trace_quad("widgets", 138, 151, 364, 44),
+			"no scale-2 hotbar in split play");
+	/* r2 (Fable N2): mid-slide (the 0.35 s join/leave ease) the pane is
+	 * between 240 and the full 480 rows; it already draws design S,
+	 * bottom-anchored (hotbar top = height - 69), never the scale-2 HUD. */
+	split_hud_frame(360);
+	S_CHECK(trace_quad_ex("widgets", 229, 360 - 69, 182, 22, 0, 0, -1),
+			"mid-slide 640x360 pane: S hotbar at (229,291)");
+	S_CHECK(trace_quad_ex("icons", 313, 180 - 7, 16, 16, 0, 0, -1),
+			"mid-slide 640x360 pane: 16x16 crosshair at (313,173)");
+	S_CHECK(!trace_quad("widgets", 138, 360 - 97, 364, 44),
+			"mid-slide pane: no scale-2 hotbar");
+	split_hud_frame(240);
+	/* r2 item 1 -- WHY the rig's P1 showed no hint row: a player that owns
+	 * no controller has a prompt frame with every glyph -1
+	 * (input_prompt_frame), and a hint item with no drawable glyph is left
+	 * out ("a label naming no button would be a lie", gui_util.h). Pinned:
+	 * the same pane with the rig frame (Chat only) draws no hint glyph and
+	 * no hint word, while hearts and hotbar stay. */
+	{
+		struct input_player_frame bound = hud_input;
+		for(int b = 0; b < IB_COUNT; b++) hud_input.glyphs[b] = -1;
+		split_hud_frame(240);
+		S_CHECK(!trace_quad("controls", 32, 194, 24, 24)
+				&& !trace_quad_ex("font", 58, 202, 8, 8, -1, -1, 255),
+				"no controller glyphs -> no hint row (by design)");
+		S_CHECK(trace_quad_ex("widgets", 229, 171, 182, 22, 0, 0, -1),
+				"no controller glyphs -> hotbar still drawn");
+		hud_input = bound;
+		split_hud_frame(240);
+	}
+	printf("  MEASURE splithud-s split frame: %u of %u design-S checks failed "
+		   "(%zu B trace)\n", fails, checks, used);
+#undef S_CHECK
+	if(fails && getenv("SPLITHUD_DUMP"))
+		fputs(calls, stdout);
+	fflush(stdout);
+	assert(!fails && "SPLITHUD-S: split play is not design S");
+	gstate.world_loaded = saved_loaded;
+	hud_input = saved_input;
+	gstate.players[0].current_screen = saved_screen;
+	inventory_set_slot(inv, INVENTORY_SLOT_HOTBAR + 0, (struct item_data) {0});
+	inventory_set_slot(inv, INVENTORY_SLOT_HOTBAR + 3, (struct item_data) {0});
+	inventory_set_hotbar(inv, 0);
+	puts("PASS SPLITHUD-S split play HUD = design S (hotbar, items, counts, "
+		 "selection, hearts, hint row + shadow, crosshair, no coords/FPS); "
+		 "full screen digest pinned");
+}
+
 /* ---- 4b-iv. M2: the socket-capture cache must read the config ONCE -------
  * `debug.chat_hint_capture`'s value domain includes negatives (the lever's
  * own off-table is {0, -1, 4, 99, 2026}), so "-1 = not read yet" was a
@@ -3285,6 +3650,67 @@ static int trace_lowest_y(void) {
 	return lowest;
 }
 
+/* DESIGN-BUILD 11-22 wave 2 (lane 2; DESIGN-LOCK "Chat while playing",
+ * tmp/jobs/ui-overhaul-1117/bD/fable/out/bD-fable-chat-feed.png, numbers from
+ * render_bD.py feed()): the closed feed starts 34 px into the 640 frame, each
+ * line's band is max(330, text + 10) px wide, the text starts 4 px inside it.
+ * RED on 8c14f1301 (Beta's fixed 640 px strip at x 4). */
+extern int chat_hud_feed_x(const struct chat_ring_state* ring, int width,
+						   int max_lines) __attribute__((weak));
+static void trace_x_range(int* lo, int* hi) {
+	*lo = 100000;
+	*hi = -1;
+	for(const char* p = calls; (p = strstr(p, " | ")); p += 3) {
+		int x, y, z;
+		if(sscanf(p + 3, "%d,%d,%d", &x, &y, &z) == 3) {
+			if(x < *lo) *lo = x;
+			if(x > *hi) *hi = x;
+		}
+	}
+}
+static void check_chat_feed(void) {
+	struct chat_ring_state ring;
+	int lo, hi;
+	memset(&ring, 0, sizeof(ring));
+	chat_ring_push(&ring, "Chat");
+	texture_gui_widgets.width = texture_gui_widgets.height = 256;
+	recording = true;
+	used = 0;
+	chat_hud_render(&ring, 34, 300, false, 10);
+	recording = false;
+	trace_x_range(&lo, &hi);
+	assert(lo == 34 && hi == 34 + 330
+		   && "chat feed: the band is not 330 px from the feed's x (bD-fable-chat-feed not built)");
+	assert(chat_hud_feed_x && chat_hud_feed_x(&ring, 640, 10) == 34
+		   && chat_hud_feed_x(&ring, 802, 10) == 81 + 34);
+	/* a long line: its band is the text + 10, and the block moves left only
+	 * as far as that line needs to end on screen */
+	char longline[120];
+	memset(longline, 'W', 52);
+	longline[52] = 0;
+	chat_ring_push(&ring, longline);
+	int tw = gutil_font_width(longline, 8 * GFX_GUI_SCALE);
+	assert(tw > 330 && tw <= 640);
+	int x640 = chat_hud_feed_x(&ring, 640, 10);
+	assert(x640 == (34 + 4 + tw > 640 ? 640 - tw - 4 : 34) && x640 >= 0);
+	assert(chat_hud_feed_x(&ring, 802, 10) == (115 + 4 + tw > 802 ? 802 - tw - 4 : 115));
+	recording = true;
+	used = 0;
+	chat_hud_render(&ring, x640, 300, false, 10);
+	recording = false;
+	trace_x_range(&lo, &hi);
+	assert(lo == x640 && hi == x640 + tw + 10 && "chat feed: a long line's band is text + 10");
+	/* the open composer's history keeps Beta's fixed strip */
+	recording = true;
+	used = 0;
+	chat_hud_render(&ring, 4, 300, true, 10);
+	recording = false;
+	trace_x_range(&lo, &hi);
+	assert(lo == 4 && hi == 4 + 320 * GFX_GUI_SCALE);
+	puts("PASS chat feed (wave 2): x 34 in the 640 frame, band max(330, text + 10), "
+		 "text 4 px in, long lines stay on screen, the composer keeps Beta's strip");
+}
+
 static void check_chat_history_clamp(void) {
 	/* chat_hud_bottom, measured against the real closed-HUD renderer. */
 	static const int heights[2] = {480, 240};
@@ -3445,26 +3871,35 @@ static void check_chat_renderer(void) {
 		/* The reserved notice may not cover a declared control (the header
 		 * Send/Cancel targets are declared for exactly this check). */
 		assert(menu_composition_notice_conflict(&comp) == comp.action_count);
-		assert(keys.x == 56 && keys.y == 204 && keys.w == 528 && keys.h == 216);
-		assert(keys.y + keys.h == 420 && "last utility row ends 36 px clear of the 456 title-safe bottom");
-		assert(input.x == keys.x && input.y == 164 && input.w == keys.w && input.h == 32);
-		assert(lines == 3);
+		/* DESIGN-BUILD 11-22 (lane 2, r20-fable-keyboard.png): the box
+		 * (42,58,556,298) with the r20 183-px keyboard on rows 150..332, the
+		 * field on 108..143, one chat line above the box. The box ends at row
+		 * 355: above the hearts ROW (363); the menu HUD draws no air bubbles,
+		 * so the bubble row of the survival block (345..362) is empty while
+		 * the composer is up -- the r20 pictures' rule (lane 2 NOTES 2). */
+		assert(comp.window.x == 42 && comp.window.y == 58 && comp.window.w == 556
+			   && comp.window.h == 298);
+		assert(comp.window.y + comp.window.h <= 363 && "the box ends above the hearts row");
+		assert(keys.x == 56 && keys.y == 150 && keys.w == 528 && keys.h == 183);
+		assert(keys.y + keys.h == 333 && keys.y + keys.h <= 345
+			   && "the last key row ends above the survival block");
+		assert(input.x == keys.x && input.y == 108 && input.w == keys.w && input.h == 36);
+		assert(lines == 1);
 		struct chat_geometry geo; struct gutil_button_bounds send, cancel, type_hint;
 		bool type_shown;
 		screen_chat_test_hints(640, 480, &geo, &send, &cancel, &type_hint, &type_shown);
-		/* 1653f0c74 (WIRING-PLAN Q1/Q6, maintainer picks 10-31): Send and
-		 * Cancel are cells of the CENTRED bottom hint row -- the 28 px strip
-		 * ending 24 px above the 480 frame (y 428..456), inside the 5 % side
-		 * margins -- Send left of Cancel, one row gap (14, or 8 on overflow)
-		 * apart. The header Send/Cancel at y132 and the "Type" hint at
-		 * (152,132) are retired: no glyph is drawn inside the panel. */
+		/* UI card 16: Send and Cancel are KEYS of the keyboard's one bottom
+		 * row (card 03's inline cells: ABC | Space | Backspace | Send |
+		 * Cancel), drawn == hit, Send left of Cancel, ending the row at the
+		 * grid's right edge. The hint-row cells are no pointer targets. */
 		assert(send.width > 24 && cancel.width > 24 && "Send/Cancel never omitted");
-		assert(send.y == 428 && cancel.y == 428 && send.height == 28 && cancel.height == 28);
-		assert(cancel.x == send.x + send.width + 14 || cancel.x == send.x + send.width + 8);
-		assert(send.x >= 32 + 8 && cancel.x + cancel.width <= 608 - 8);
+		assert(send.y == 297 && cancel.y == 297 && send.height == 36 && cancel.height == 36);
+		assert(send.width == 78 && cancel.width == 90);
+		assert(cancel.x == send.x + send.width + 3);
+		assert(send.x >= 56 && cancel.x + cancel.width == 583);
 		assert(!type_shown && type_hint.width == 0 && type_hint.height == 0
 			   && "the in-panel Type hint is retired");
-		assert(geo.panel.y + geo.panel.h == 432);
+		assert(geo.panel.y + geo.panel.h == 356);
 		for(int history = 0; history < 2; history++) for(int length = 0; length <= 100; length += 100) {
 			memset(&gstate.chat_ring, 0, sizeof(gstate.chat_ring));
 			if(history) chat_ring_push(&gstate.chat_ring, "History present");
@@ -3476,6 +3911,8 @@ static void check_chat_renderer(void) {
 				screen_chat.render2D(&screen_chat, 640, 480);
 				assert(blend_mode == MODE_OFF && alpha_test_enabled && texture_enabled);
 			}
+			/* r20: ONE dim per frame behind the composer (the hearts and the
+			 * hotbar are drawn after it and stay lit) */
 			assert(chat_backdrops == 2 && chat_strips == 2 && chat_drafts == 2);
 			assert(chat_counters == 2);
 			assert(chat_history_strips == (unsigned)history * 2);
@@ -3518,7 +3955,7 @@ static void check_chat_renderer(void) {
 	chat_recording = false;
 	puts("PASS chat screen rules pinned: one cue per update (Type/Section > Focus), "
 		 "owner-frame input with the merged-mask fallback, controller mode sampled once");
-	puts("PASS actual chat renderer: 40 frames, SPEC panel 44,120,552,312 / keyboard 56,204,528,216, counter and draft clip, empty/populated history, 0/100 chars, 5 glyph sets, blend state");
+	puts("PASS actual chat renderer: 40 frames, card 44,76,552,268 / keyboard 56,180,528,156, counter and draft clip, empty/populated history, 0/100 chars, 5 glyph sets, blend state");
 }
 
 /* ---- 5. refused enqueue, at the SCREEN level (Astra ruling 3, items 12-13) -
@@ -3645,7 +4082,7 @@ static void check_chat_pointer_focus(void) {
 	struct chat_composer* c = &gstate.players[0].chat;
 	for(const char* p = "safe"; *p; p++) osk_feed_char(&c->osk, *p);
 	chat_pointer_valid = true;
-	chat_pointer_x = 240; chat_pointer_y = 264; /* resting over r */
+	chat_pointer_x = 240; chat_pointer_y = 230; /* resting over r (UI card 16 row y216..243) */
 	chat_frame((enum input_button)IB_COUNT, .016F);
 	assert(c->osk.col == 0 && !c->focus.pointer_owner);
 	chat_frame(IB_GUI_RIGHT, .016F);
@@ -3691,24 +4128,22 @@ static void check_chat_header_activation_order(void) {
 	chat_pointer_valid=true;
 	chat_pointer_x=send.x+send.width/2;
 	chat_pointer_y=send.y+send.height/2;
-	chat_frame((enum input_button)IB_COUNT,.016F);
-	chat_frame(IB_GUI_CLICK,.016F);
-	assert(!c->closed&&c->buf[0]=='\0'); /* first mismatch only focuses Send */
-	chat_frame((enum input_button)IB_COUNT,.016F);
-	chat_frame(IB_GUI_RIGHT,.016F);
-	chat_frame((enum input_button)IB_COUNT,.016F);
-	chat_frame(IB_GUI_CLICK,.016F);
-	assert(!c->closed&&strcmp(c->buf,"w")==0);
+	/* UI card 16: Send / Cancel are the keyboard's inline keys and follow the
+	 * pointer rule. The sprite rests on Send; moving it onto Cancel with A in
+	 * the SAME frame does nothing (checklist case 2); once it has rested on
+	 * Cancel a fresh A cancels. */
 	chat_frame((enum input_button)IB_COUNT,.016F);
 	chat_pointer_x=cancel.x+cancel.width/2;
 	chat_pointer_y=cancel.y+cancel.height/2;
+	chat_frame(IB_GUI_CLICK,.016F);
+	assert(!c->closed&&c->buf[0]==0);
 	chat_frame((enum input_button)IB_COUNT,.016F);
 	chat_frame(IB_GUI_CLICK,.016F);
 	assert(c->closed);
 	chat_pointer_valid=false;
 	chat_recording=chat_driving=false;
 	gstate.remote_session=false;
-	puts("PASS chat last input wins: ring key under resting Send; moved sprite Cancel");
+	puts("PASS chat inline Send/Cancel: arrival + A inert, a settled Cancel key cancels");
 }
 
 
@@ -3770,7 +4205,8 @@ static void check_weather_overlay_row(void) {
 	const int wx_width = gutil_font_width(weather, size);
 	printf("  F3 row 11 maximal width %d\n", wx_width);
 	fflush(stdout); /* c54 */
-	assert(wx_width == 468 && "weather row maximum changed; re-audit 640px fit");
+	/* PARITY-TEXT: 9 spaces x 2 px narrower (Beta space advance 4): 468 -> 450 */
+	assert(wx_width == 450 && "weather row maximum changed; re-audit 640px fit");
 	assert(4 + wx_width <= 636 && "maximal spawner and wx values must fit 640px");
 	for(size_t i = 0; i < sizeof(hud) / sizeof(hud[0]); ++i)
 		assert(!rects_overlap(4, 4 + pitch * wx_row, wx_width, size,
@@ -3798,45 +4234,76 @@ static void check_weather_overlay_row(void) {
 	free(src);
 }
 
-/* Record the old single-player composition before exercising split menus. */
+/* UI card 14 re-pin (r11-creative-wii-hb2.png, r15-blocks-wii-hb2.png): the
+ * full-screen catalogue is 9 x 5 cells of 40 px on the live hotbar's columns
+ * inside box rows 58..321; a split pane draws inside its own pane, with ONE
+ * hotbar -- the owner's live HUD -- and the notice above the tabs. */
 static void check_creative_picker_geometry(void) {
+	gstate.config_creative = true;
+	screen_creative_picker.reset(&screen_creative_picker, 640, 480);
 	used = 0; calls[0] = 0; recording = true;
 	screen_creative_picker.render2D(&screen_creative_picker, 640, 480);
 	recording = false;
-	uint64_t hash = UINT64_C(14695981039346656037);
-	for(size_t i = 0; i < used; i++) {
-		hash ^= (unsigned char)calls[i];
-		hash *= UINT64_C(1099511628211);
-	}
-	/* Captured before ci-1101/35 production edits (12169-byte draw tape). */
-	assert(used == 12169 && hash == UINT64_C(1212067025779354361));
-	printf("creative SP trace: %llu bytes, hash %llu\n",
-		(unsigned long long)used, (unsigned long long)hash);
-	struct client_session host = {0}, guest = {0};
-	struct container_glyphs glyphs = {0};
-	gstate.config_creative = true;
-	assert(local_menu_host_open_creative(&guest, 1, 640, 240));
-	used = 0; calls[0] = 0; recording = true;
-	local_menu_host_render(&host, &glyphs);
-	assert(used == 0); /* P1 retains main's world/HUD branch. */
-	hud_recording = true; hud_hotbar_quads = 0;
-	local_menu_host_render(&guest, &glyphs);
-	hud_recording = false; recording = false;
-	assert(used > 0 && hud_hotbar_quads == 0);
 	unsigned entries = 0;
 	for(const char* at = calls; (at = strstr(at, "item ")); at += 5) {
 		unsigned id, count, damage; int x, y, layer;
 		assert(sscanf(at, "item %u %u %u %d %d %d", &id, &count,
 			&damage, &x, &y, &layer) == 6);
-		assert(x >= 0 && x + 32 <= 640 && y >= 32 && y + 32 <= 112);
+		/* a 32 px icon centred in a 40 px cell at 140 + 40 c, 106 + 40 r */
+		assert(x >= 144 && x <= 144 + 8 * 40 && (x - 144) % 40 == 0);
+		assert(y >= 110 && y <= 110 + 4 * 40 && (y - 110) % 40 == 0);
+		assert(y + 32 <= 322 && "a catalogue icon outside box rows 58..321");
 		entries++;
 	}
-	assert(entries == 18); /* readable 9x2 composition, not a squeezed 9x5 */
+	assert(entries == 45); /* the visible page only */
+	for(const char* at = calls; (at = strstr(at, " | ")); at += 3) {
+		int x, y, z;
+		assert(sscanf(at + 3, "%d,%d,%d", &x, &y, &z) == 3);
+		assert(x >= 0 && x <= 640 && y >= 0 && y <= 480);
+	}
+	printf("creative SP trace: %llu bytes, 45 icons at 40 px\n", (unsigned long long)used);
+	struct client_session host = {0}, guest = {0};
+	struct container_glyphs glyphs = {0};
+	static struct entity guest_body;
+	struct window_container guest_window;
+	assert(windowc_create(&guest_window, WINDOW_TYPE_INVENTORY, INVENTORY_SIZE));
+	guest.local_player = &guest_body;
+	guest.windows[WINDOWC_INVENTORY] = &guest_window;
+	assert(local_menu_host_open_creative(&guest, 1, 640, 240));
+	used = 0; calls[0] = 0; recording = true;
+	local_menu_host_render(&host, &glyphs);
+	assert(used == 0); /* P1 retains main's world/HUD branch. */
+	local_menu_host_render(&guest, &glyphs);
+	recording = false;
+	assert(used > 0);
+	/* DESIGN-BUILD 11-22 (lane 1 handoff; r24 opt-notab, the guest's LOWER
+	 * half, b = 12): 9 x 3 catalogue cells of 28 px from 42,b+34 -- a 24 px
+	 * icon 2 px inside each cell -- and 18 px tab icons; everything on the
+	 * pane's rows b..b+203 */
+	unsigned cells = 0;
+	for(const char* at = calls; (at = strstr(at, "sized ")); at += 6) {
+		unsigned id, count, damage; int x, y, size, layer;
+		assert(sscanf(at, "sized %u %u %u %d %d %d %d", &id, &count,
+			&damage, &x, &y, &size, &layer) == 7);
+		assert(x >= 32 && x + size <= 608 && y >= 12 && y + size <= 12 + 204);
+		if(size == 24) {
+			assert(x >= 44 && (x - 44) % 28 == 0 && x <= 44 + 8 * 28);
+			assert(y >= 48 && (y - 48) % 28 == 0 && y <= 48 + 2 * 28);
+			assert(count == 1 && "a catalogue cell shows no stack count");
+			cells++;
+		}
+	}
+	assert(cells == 27);
 	for(const char* at = calls; (at = strstr(at, " | ")); at += 3) {
 		int x, y, z;
 		assert(sscanf(at + 3, "%d,%d,%d", &x, &y, &z) == 3);
 		assert(x >= 0 && x <= 640 && y >= 0 && y <= 240);
 	}
+	/* r24: a split pane draws NO HUD hotbar; the Inventory box has its own row. */
+	hud_recording = true; hud_hotbar_quads = 0;
+	local_menu_host_render(&guest, &glyphs);
+	hud_recording = false;
+	assert(hud_hotbar_quads == 0);
 	struct input_inventory notices = {0};
 	notices.notices[0] = (struct input_connection_notice){
 		.expires = time_add_ms(time_get(), 60000), .kind = INPUT_DEVICE_WPAD,
@@ -3845,13 +4312,16 @@ static void check_creative_picker_geometry(void) {
 	gutil_join_inventory_override(&notices);
 	memset(&gutil_test_last_notice, 0, sizeof gutil_test_last_notice);
 	local_menu_host_render(&guest, &glyphs);
-	assert(gutil_test_last_notice.w > 0 && gutil_test_last_notice.x >= 140);
-	assert(gutil_test_last_notice.y >= 8
-		&& gutil_test_last_notice.y + gutil_test_last_notice.h <= 32);
+	/* the mini notice strip of the split menus (as the crafting station):
+	 * above the tabs, which start at pane row 24 */
+	assert(gutil_test_last_notice.w > 0 && gutil_test_last_notice.x >= 24);
+	assert(gutil_test_last_notice.y >= 0
+		&& gutil_test_last_notice.y + gutil_test_last_notice.h <= 24);
 	gutil_join_inventory_override(NULL);
 	local_menu_host_reset(&guest);
+	windowc_destroy(&guest_window);
 	gstate.config_creative = false;
-	puts("PASS creative picker: SP tape unchanged; P2 compact drawing stays inside its pane without HUD");
+	puts("PASS creative picker: full 9 x 5 at 40 px; P2 pane (r24 two boxes) inside its pane, no HUD hotbar");
 
 }
 
@@ -3894,8 +4364,10 @@ int main(void) {
 	check_chat_socket_capture();
 	check_hud_blend_state();
 	check_hud_modal_suppression();
+	check_split_play_hud_s();
 	check_socket_capture_cache();
 	check_chat_history_clamp();
+	check_chat_feed();
 	check_chat_renderer();
 	check_chat_refused_send();
 	check_chat_pointer_focus();

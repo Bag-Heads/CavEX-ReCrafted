@@ -23,7 +23,8 @@
  *
  * Semantics: validate the requested id/durability against the item registry,
  * then place a full stack (max_stack, server-chosen) into the first empty
- * hotbar slot, else the first empty main-inventory slot, and push the
+ * hotbar slot, else the first empty main-inventory slot (payload
+ * to_inventory, DESIGN-BUILD 11-22: the bag first, else the hotbar), and push the
  * authoritative slot to the client (the debug.give kit's exact CRPC shape).
  * A full inventory is a silent no-op -- predictable, no partial merges. */
 void server_creative_handle_give(struct server_local* s,

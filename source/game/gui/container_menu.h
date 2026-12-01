@@ -7,6 +7,13 @@
 
 #include "../../graphics/menu_focus.h"
 
+/* Size pass (DESIGN-BUILD 11-22, plan R2.5): a menu helper with several call
+ * sites stays ONE copy. At -O3 the compiler pasted each of these bodies into
+ * every caller (the menu painters and steps call the same small helpers 3 to
+ * 15 times). No behaviour: the same code runs, through a call. Menu code
+ * only -- never put this on a hot world / mesher path. */
+#define MENU_ONE_COPY __attribute__((noinline))
+
 struct window_container;
 struct client_session;
 
@@ -91,7 +98,116 @@ struct container_menu {
 	 * section jump and hit-tests NO header rect (the unpaged chest draws
 	 * none). */
 	unsigned page, page_count;
+	/* UI card 02 (maintainer 2026-11-19, "one hotbar everywhere"): when
+	 * live_count is nonzero, slots[live_first .. live_first + live_count) are
+	 * the LIVE HUD hotbar cells (container_live_hotbar_slots): the panel
+	 * draws nothing for them, the HUD does, and the D-pad follows the
+	 * one-hotbar rule (container_menu_live_step). live_return is 1 + the
+	 * index of the box slot the highlight last came down from (0 = none).
+	 * All zero = every screen before card 02, unchanged. */
+	size_t live_first, live_return;
+	uint8_t live_count;
+	/* DESIGN-BUILD 11-22 (r20 split containers): the live row is drawn
+	 * INSIDE the Inventory box, under the bag (container_compact.h), not on
+	 * the HUD under everything. Up/Down then stay in the column: a box cell
+	 * counts as above/below only when its columns overlap the selected
+	 * cell's (as Left/Right already stay on the row), so the bag's bottom
+	 * row goes down to the hotbar row under it and never sideways into a
+	 * lower cell of the box beside it. Everything else is the rule above.
+	 * false = every screen before, unchanged. */
+	bool live_in_box;
+	/* UI card 02 round 2 -- the pointer rule's memory (see "THE POINTER RULE"
+	 * below). What the pointer was on at the END of the previous step:
+	 * settle_valid / settle_hit for slots (container_menu_step keeps them),
+	 * settle_control_valid / settle_control for the screen's other controls
+	 * (container_menu_control_press keeps them). All zero = "no pointer last
+	 * frame". Read only by a menu with a live hotbar row. */
+	bool settle_valid, settle_control_valid;
+	int settle_hit, settle_control;
 };
+
+/* ---- UI card 02 round 2: THE POINTER RULE of a locked container ----------
+ * (The maintainer's card 01 rule, applied to slots by the lead on Sol
+ * R-UI02a P1-1.) It applies to every menu that has a live hotbar row
+ * (live_count != 0) -- the dispenser now, every container that moves to the
+ * locked look later -- and to nothing else: a menu with live_count == 0
+ * keeps the shared activation rule (gutil_menu_activate_decide) unchanged.
+ *
+ * With the pointer ON SCREEN (pointer_valid in this pane):
+ *   - Pick, Split and Quick move act ONLY on the slot the pointer has
+ *     rested on for one full frame: it was on that same slot at the end of
+ *     the previous frame, and this frame carries the fresh press edge. The
+ *     highlight goes to that slot. The D-pad's highlight is never clicked
+ *     while the pointer is on screen.
+ *   - a press with the pointer on a hint cell, the Move legend, a tab, a
+ *     box border or the dimmed world never clicks a slot;
+ *   - the frame the pointer COMES BACK (valid now, not valid last frame)
+ *     ignores the press, wherever the pointer lands.
+ * The frame the pointer is LOST (valid last frame, not now) ignores the
+ * press too. With the pointer off screen for a full frame or more, the
+ * D-pad's highlight + the button act as before. A frame that also carries a
+ * direction never clicks (R-B). Drop and Close are not slot clicks and are
+ * not gated here.
+ *
+ * The screen's OTHER pointer targets (hint cells, tabs, arrows) follow the
+ * same rule through container_menu_control_press: the caller says which of
+ * its controls the pointer is on this frame (any id >= 0, or
+ * CONTAINER_CONTROL_NONE) and gets that id back only when the pointer was
+ * on the same control at the previous call and this frame's Pick is fresh,
+ * with no direction held. Call it once per step, every step, before
+ * container_menu_step. container_row_apply_locked then turns a pressed row
+ * action into input: Close / Drop / Tab / page swap become that action;
+ * the Pick / Split / Quick move cells are words for the pointer -- the
+ * press is consumed and no slot is clicked (the buttons themselves still
+ * work on the slot under the pointer). The pointer is consumed for the rest
+ * of the frame either way. */
+#define CONTAINER_CONTROL_NONE (-1)
+struct container_input;
+int container_menu_control_press(struct container_menu* menu,
+	const struct container_input* input, int control);
+
+/* ---- UI card 02: the live hotbar as the hotbar row ------------------------
+ * FROZEN after card 02 (cards 13/14/15 call these; none of them edits
+ * screen_ingame.c). Owner/pane: everything is pane-local -- pass the pane's
+ * own width x height (640x480, or the owner's 640x240 half) and step/draw
+ * with that owner's input, window and glyphs, as the compact views already do.
+ *
+ * container_live_hotbar_cell: HUD hotbar cell k (0..8) of a width x height
+ * pane -- 20 GUI units square on the hotbar's own pitch, 1 unit inside the
+ * bar (x 140 + 40 k, y 385 of 480 / 153 of 240 at 640 wide). The gameplay
+ * selector frame is this rectangle grown by 2 units.
+ * container_live_hotbar_slots: the 9 descriptors for a window whose hotbar
+ * starts at wire slot `hotbar_base` -- the ACTIVE window's own ids
+ * (inventory 36, workbench 37, furnace 30, dispenser 36, chest 54, large
+ * chest 81): out[k] = {cell k, slot hotbar_base + k, extent 40}. The caller
+ * appends them to its slot list and sets menu.live_first / live_count; the
+ * pointer then hit-tests them like any slot and a click sends that wire slot.
+ * container_menu_live_index: 0..8 when slots[index] is a live cell, else -1.
+ * container_menu_live_step: the D-pad under the one-hotbar rule, used by
+ * container_menu_focus_step whenever live_count is set:
+ *   - inside the boxes: one cell per press; Left/Right only along the row
+ *     (a facing box on the same row is crossed, nothing jumps diagonally);
+ *     Up/Down to the nearest cell above/below, crossing boxes;
+ *   - Down from a row with no box cell under it: the live cell with that
+ *     cell's COLUMN NUMBER in its box row (clamped to 8);
+ *   - on the live row: Left/Right one cell, Down stays, Up goes back to the
+ *     box row it came from, at the live cell's column number (clamped to
+ *     that row's width);
+ *   - round 2 (Sol R-UI02a P2-2): Up from a live cell the D-pad did NOT walk
+ *     down to -- the opening focus, or a cell the pointer chose (a pointer
+ *     selection clears live_return) -- goes to the bag slot straight above
+ *     it in Beta's slot order: wire slot (live cell's slot - 9), the same
+ *     column of the last main row, in every window. If that slot is not on
+ *     screen: the nearest box cell above.
+ * Returns the new index; no wrap; never changes a wire slot. */
+struct gutil_button_bounds container_live_hotbar_cell(int width, int height,
+	int k);
+void container_live_hotbar_slots(struct container_slot out[9], int width,
+	int height, size_t hotbar_base);
+int container_menu_live_index(const struct container_menu* menu, size_t index);
+size_t container_menu_live_step(struct container_menu* menu,
+	const struct container_slot* slots, size_t count, size_t selected,
+	int direction);
 
 /* Parked 2026-10-25 (maintainer): always false in release, so no screen draws
  * or focuses Sort. See container_menu.c (CONTAINER_MENU_SORT_UI). */
@@ -184,6 +300,7 @@ enum container_row_action {
 	CONTAINER_ROW_PICK, CONTAINER_ROW_SPLIT, CONTAINER_ROW_QUICK,
 	CONTAINER_ROW_DROP, CONTAINER_ROW_CLOSE, CONTAINER_ROW_PAGE_SWAP,
 	CONTAINER_ROW_SECTION,
+	CONTAINER_ROW_MOVE, /* UI card 02: the D-pad legend; never an action */
 };
 #define CONTAINER_ROW_ITEMS 6
 enum container_row_kind container_row_kind_for(const struct window_container* wc);
@@ -202,6 +319,50 @@ void container_row_draw(enum container_row_kind kind, bool held, bool paged,
 int container_row_click(enum container_row_kind kind, bool held, bool paged,
 	const struct input_player_frame* frame, int x, int y, int width, int height,
 	struct container_input* input);
+
+/* UI card 02 -- the LOCKED container row (DESIGN-LOCK: Move legend shown,
+ * Close always, max 5 hints full / 4 split, glyphs only here). OPT-IN: a
+ * screen moves to it with its own card; the three functions above stay
+ * byte-identical for the others. Differences from them: "Move" (the owner's
+ * D-pad) is the first cell and a LEGEND (drawn, never hit); the row is laid
+ * out by gutil_hint_row_layout_locked, centred, inside the pane's GAMEPLAY
+ * hint strip (screen_ingame_row_band: rows 428..455 of 480, 196..223 of a
+ * 240 pane), so it sits under the live hotbar exactly where the HUD row
+ * was; the paged pair reads "Tab". The painter and the pointer use the same
+ * layout, so a hit rectangle is exactly what is drawn. FROZEN after card 02. */
+#define CONTAINER_ROW_LOCKED_ITEMS 8
+int container_row_layout_locked(enum container_row_kind kind, bool held,
+	bool paged, const struct input_player_frame* frame, int x, int y, int width,
+	int height, struct gutil_hint_row* row,
+	enum container_row_action actions[CONTAINER_ROW_LOCKED_ITEMS]);
+void container_row_draw_locked(enum container_row_kind kind, bool held,
+	bool paged, const struct input_player_frame* frame, int x, int y, int width,
+	int height);
+/* Round 2: the drawn row as a pointer target. container_row_hit_locked is
+ * the row item under (px, py) -- an index into `actions`, never the Move
+ * legend -- or -1; pure, from the same layout the painter draws. The press
+ * itself goes through container_menu_control_press (the pointer rule above)
+ * and container_row_apply_locked. (Round 1's container_row_click_locked,
+ * which acted on the press frame without the settle rule, is gone.) */
+int container_row_hit_locked(enum container_row_kind kind, bool held,
+	bool paged, const struct input_player_frame* frame, int x, int y, int width,
+	int height, float px, float py,
+	enum container_row_action actions[CONTAINER_ROW_LOCKED_ITEMS]);
+void container_row_apply_locked(enum container_row_action action,
+	struct container_input* input);
+/* DESIGN-BUILD 11-22 (r20 split containers): the SAME locked row -- items,
+ * priorities, cap, legend -- laid out in the caller's `band` (absolute; the
+ * strip's bottom edge is the band's, glyphs start 2 rows under its top)
+ * instead of the pane's gameplay hint strip, and with the paged pair's word
+ * given by the caller (`paged_label`, NULL = "Tab"; the Large Chest says
+ * "Chest 1 / 2"). container_row_layout_locked is this with the gameplay
+ * strip and "Tab". The painter draws the returned row (gutil_hint_row_draw)
+ * and the pointer hit-tests it (gutil_hint_row_hit; a hit on
+ * CONTAINER_ROW_MOVE is the legend, never an action). */
+int container_row_layout_band(enum container_row_kind kind, bool held,
+	bool paged, const char* paged_label, const struct input_player_frame* frame,
+	struct gutil_button_bounds band, bool split, struct gutil_hint_row* row,
+	enum container_row_action actions[CONTAINER_ROW_LOCKED_ITEMS]);
 
 // Directions: -1 up, +1 down, -2 left, +2 right. No wrap; empty slots count.
 size_t container_menu_neighbor(const struct container_slot* slots, size_t count,

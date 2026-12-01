@@ -313,6 +313,14 @@ static inline bool fep_backdrop_at(int width, int height, uint8_t wash_alpha,
 	return true;
 }
 
+/* Wave 2 (AUDIT-A, front-end common 1: "the approved pictures dim the
+ * background; the Wii frames show the title panorama at full brightness"):
+ * the wash a MENU page lays over its backdrop. The locked pictures dim the
+ * scene with black at alpha 150 (render_ui.py base(): R.dim(.., 150)); the
+ * pages used 90. The title screen (logo only, no box) and the loading column
+ * keep their own, lighter washes. */
+#define FEP_BACKDROP_WASH_MENU 150
+
 /* Still pages retain their original centered crop. Moving pages explicitly
  * supply their presentation clock; this helper owns no hidden state. */
 static inline bool fep_backdrop(int width, int height, uint8_t wash_alpha) {

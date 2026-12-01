@@ -52,6 +52,7 @@ tps_callback client_tps_observe;
 #include "../game/gui/chat_hud.h"
 #include "../game/gui/loading_tips.h"
 #include "../game/sign_text_store.h"
+#include "../game/client_spawner.h"
 #include "../particle.h"
 #include "../graphics/texture_atlas.h"
 #include "../graphics/render_lightning.h" // CRPC_LIGHTNING_BOLT
@@ -193,7 +194,7 @@ static void cw_reset_trace_budgeted(unsigned* budget, const char* label) {
 	if(*budget == 0 || CW_SD_TRACE_OFF())
 		return;
 	(*budget)--;
-	FILE* f = fopen("sd:/cw_boot_trace.txt", "a");
+	FILE* f = fopen(storage_file(STORAGE_BOOT_TRACE), "a");
 	if(!f)
 		return;
 	fprintf(f, "world_reset_%s\n", label);
@@ -211,7 +212,7 @@ static void cw_world_reset_trace(const char* label) {
  *
  * Round 2 bracketed the retire with two of these writes. That was backwards:
  * cw_reset_trace_budgeted is a synchronous fopen/fprintf/fflush/fclose to
- * sd:/ on the main thread, so the bracket made libfat -- not the ~1 ms memset
+ * <root>/ on the main thread, so the bracket made libfat -- not the ~1 ms memset
  * it was measuring -- the worst case of the path, and a stall inside the end
  * marker's own SD write would have read as a stall inside the retire.
  *
@@ -656,9 +657,9 @@ void clin_test_fail_remote_relight_alloc(bool fail); /* the test declares it */
 void clin_test_fail_remote_relight_alloc(bool fail) {
 	s_test_relight_alloc_fail = fail;
 }
-#define CLIN_RELIGHT_ALLOC(n) (s_test_relight_alloc_fail ? NULL : mem2_alloc_strict(n))
+#define CLIN_RELIGHT_ALLOC(n) (s_test_relight_alloc_fail ? NULL : mem2_alloc_strict_tagged(n, MEM2_T_CLIENT))
 #else
-#define CLIN_RELIGHT_ALLOC(n) mem2_alloc_strict(n)
+#define CLIN_RELIGHT_ALLOC(n) mem2_alloc_strict_tagged(n, MEM2_T_CLIENT)
 #endif
 static bool clin_remote_relight_attach(struct world* w) {
 	if(!gstate.remote_session) { /* local mode: no reservation, as before */
@@ -1199,10 +1200,21 @@ static void clin_reset_input_handoff(
 		/* Overworld death does not WORLD_RESET the client entity dictionary. Clear
 		 * every cart which still names the dead local entity as rider; stopping at
 		 * the first would let a second stale claim snap the fresh body from spawn. */
+		/* R26 (Sol) 1 / MINECART-P2: a cart the live split GUEST rides is
+		 * the guest's input session, not the dead host body's -- leave its
+		 * occupancy and control state alone (snapshots never restore
+		 * control_ready). Without a guest this is the original loop. */
+		const struct entity* live_guest = gstate.players[1].local_player;
 		dict_entity_it_t it;
 		dict_entity_it(it, CW_ENTITIES);
 		while(!dict_entity_end_p(it)) {
 			struct entity* cart = dict_entity_ref(it)->value;
+			if(cart && cart->type == ENTITY_MINECART && live_guest
+			   && cart->data.minecart.occupied
+			   && cart->data.minecart.occupant_id == live_guest->id) {
+				dict_entity_next(it);
+				continue;
+			}
 			if(cart && cart->type == ENTITY_MINECART) {
 				if(cart->data.minecart.occupied
 				   && cart->data.minecart.occupant_id
@@ -1630,6 +1642,57 @@ void clin_apply_position_only_correction(struct entity* player,
 		player->on_ground = (flags & PLAYER_CORRECTION_ON_GROUND) != 0;
 }
 
+/* DISMOUNT-POS (local play only): the client half of Beta's toggle-off
+ * dismount. The local server writes the Beta spot (vehicle x/z, box top +
+ * 1.62 [Entity.java:1047-1052, :681-685]) into the owner's correction and
+ * names the vehicle left; the position comes ONLY from that correction. Here
+ * the body's seat relation on that vehicle ends locally, exactly as the
+ * vehicle's own release will set it, so the seat tether
+ * (entity_local_player.c) cannot re-seat the corrected body while that
+ * release is still queued. Only a relation naming THIS body is ended; a mount
+ * switch sends no such correction, so it never relocates. Online, Packet39
+ * owns this (clin_apply_attach).
+ * The vehicle is looked up in the CORRECTED SESSION's world, the store its
+ * seat tether reads (entity_local_player.c local_player_follow_mounted:
+ * the view's bound payload), never CW_ENTITIES: a guest correction is
+ * dequeued outside world-scoped dispatch (clin_process_queued), where
+ * CW_ENTITIES is the host's payload, so with the host in another dimension
+ * the guest's pig would keep its rider and re-seat it (R52b). */
+static void clin_local_dismount_release(const struct client_session* session,
+	const struct entity* body, uint32_t vehicle_id) {
+	if(gstate.remote_session || !session || !body)
+		return;
+	struct dict_entity_s* entities = gstate.entities; /* single payload */
+	if(clin_world_payloads_enabled()) {
+		const int slot = clin_world_view_slot(
+			session == &gstate.players[1] ? 1u : 0u);
+		if(slot < 0)
+			return; /* no bound world: no vehicle to release */
+		entities = clin_entities_of_slot((unsigned)slot);
+	}
+	if(!entities)
+		return;
+	struct entity** pp = dict_entity_get(entities, vehicle_id);
+	struct entity* v = pp ? *pp : NULL;
+	if(!v)
+		return;
+	if(v->type == ENTITY_BOAT && v->data.boat.occupied
+	   && v->data.boat.occupant_id == body->id) {
+		v->data.boat.occupied = false;
+		v->data.boat.occupant_id = 0;
+		v->rightClickText = "Ride";
+	} else if(v->type == ENTITY_MONSTER && v->data.monster.pig_ridden
+			  && v->data.monster.pig_rider_id == body->id) {
+		v->data.monster.pig_ridden = false;
+		v->data.monster.pig_rider_id = 0;
+	} else if(v->type == ENTITY_MINECART && v->data.minecart.occupied
+			  && v->data.minecart.occupant_id == body->id) {
+		v->data.minecart.occupied = false;
+		v->data.minecart.occupant_id = 0;
+		v->rightClickText = "Ride";
+	}
+}
+
 /* Apply only the named body's position and correction token. The caller must
  * establish body/terrain ownership first and owns clocks, screens and ACKs. */
 bool clin_apply_player_position(struct client_session* session,
@@ -1641,6 +1704,9 @@ bool clin_apply_player_position(struct client_session* session,
 	if(call->payload.player_pos.correction_flags & PLAYER_CORRECTION_POSITION_ONLY) {
 		clin_apply_position_only_correction(session->local_player, &session->camera,
 			call->payload.player_pos.position, call->payload.player_pos.correction_flags);
+		if(call->payload.player_pos.dismount)
+			clin_local_dismount_release(session, session->local_player,
+				call->payload.player_pos.dismount_vehicle_id);
 		if(call->payload.player_pos.correction_flags
 		   & PLAYER_CORRECTION_SET_ROTATION) {
 			session->camera.rx = glm_rad(
@@ -2237,11 +2303,16 @@ void clin_process_direct(struct client_rpc* call) {
 /* Beta's MP position apply for NON-LIVING entities: the base
  * Entity.setPositionAndRotation2 SNAPS to the wire position immediately,
  * then pops the entity up out of any colliding box (lift the feet to the
- * tallest colliding top); only EntityLiving overrides it with the
- * 3-increment approach the monster/remote-player ticks consume via
- * entity_network_approach_tick. [740c583
- * Entity.setPositionAndRotation2:1010-1027] [740c583
- * EntityLiving.setPositionAndRotation2:193-201]
+ * tallest colliding top). EntityLiving overrides it with the 3-increment
+ * approach the monster/remote-player ticks consume via
+ * entity_network_approach_tick, and EntityMinecart / EntityBoat override
+ * it with their own eased approach (3+2 / 3+4 increments; see the
+ * CRPC_ENTITY_MOVE switch), so this snap serves item/arrow/sand/TNT and
+ * any local-server (approach 0) move. [740c583
+ * Entity.setPositionAndRotation2:969-990] [740c583
+ * EntityLiving.setPositionAndRotation2:193-201] [740c583
+ * EntityMinecart.setPositionAndRotation2:793-803] [740c583
+ * EntityBoat.setPositionAndRotation2:102-112]
  *
  * The colliding-box sweep mirrors entity_intersection's cell enumeration
  * (floor/ceil bounds, the fence -1 Y rim, per-cell multi-box
@@ -2384,6 +2455,11 @@ static void clin_entity_destroy_one(uint32_t destroyed_id) {
 	 * presentation vector out of the stored camera before clearing it. */
 	if(destroyed_id == gstate.players[0].ride.target_id)
 		minecart_ride_client_state_reset(&gstate.players[0].ride, &gstate.players[0].camera, true);
+	/* C77 GUEST-STALE-RIDE: the destroyed cart ends the split guest's seat
+	 * and transaction too; its ride state must not name a dead cart id. */
+	if(gstate.players[1].ride.target_id != 0
+	   && destroyed_id == gstate.players[1].ride.target_id)
+		minecart_ride_client_state_reset(&gstate.players[1].ride, &gstate.players[1].camera, true);
 	/* O07 / R04 D1-1: a pending host ride action dies with its cart. */
 	if(gstate.players[0].ride.action_latched
 	   && destroyed_id == gstate.players[0].ride.action_cart_id)
@@ -2422,6 +2498,11 @@ static void clin_entity_destroy_one(uint32_t destroyed_id) {
 		   && (*pp)->data.item.pickup_flight_active) {
 			/* deferred: entity_client_tick reaps it. */
 		} else {
+			/* EntityLiving.onEntityUpdate: deathTime>20 -> twenty explode.
+			 * An ordinary despawn/unload with deathTime0 emits nothing. */
+			if(((*pp)->type==ENTITY_MONSTER && (*pp)->data.monster.death_time>0)
+				|| ((*pp)->type==ENTITY_REMOTE_PLAYER && (*pp)->data.remote_player.death_time>0))
+				particle_generate_beta_death((*pp)->pos,(*pp)->width,(*pp)->height);
 			free(*pp);
 			dict_entity_erase(CW_ENTITIES, destroyed_id);
 		}
@@ -2491,6 +2572,7 @@ static bool clin_rpc_world_scoped(enum client_rpc_type type) {
 		case CRPC_CHUNK: case CRPC_FAR_CHUNK: case CRPC_UNLOAD_CHUNK:
 		case CRPC_SET_BLOCK: case CRPC_PISTON_MOVING:
 		case CRPC_LOCAL_SETTLED_LIGHT:
+		case CRPC_SPAWNER:
 		case CRPC_SIGN_TEXT: case CRPC_SIGN_TEXT_REMOVED:
 			return true;
 		default: return false;
@@ -3387,6 +3469,16 @@ bool clin_world_payload_memory(unsigned slot,
 		: 0;
 	out->mem1_bytes = out->fixed_mem1 + out->terrain.mem1_bytes + out->entity_mem1;
 	out->mem2_bytes = out->terrain.mem2_bytes + out->particle_mem2;
+	/* C43: need classes only (client_world_payload.h); the shell size is
+	 * world_memory_usage's (world.c), without the need's +128 headroom. */
+	size_t align = __alignof__(struct chunk);
+	if(align < sizeof(void*))
+		align = sizeof(void*);
+	const struct world* w = clin_world_of_slot(slot);
+	out->need_class_mem1 = out->terrain.dict_bytes + out->terrain.chunks
+		* (sizeof(struct chunk) + align + sizeof(void*) + CHUNK_GUARD);
+	for(unsigned v = 0; v < WORLD_RENDER_VIEWS; v++)
+		out->need_class_mem1 += w->render_views[v].capacity * sizeof(struct chunk*);
 	return true;
 }
 
@@ -3843,7 +3935,6 @@ static void clin_local_guest_status(struct client_rpc* call) {
 			client_session_local_admit_refused(guest, CLIENT_GUEST_ADMIT_INVALID);
 	}
 	const bool bound_before = guest->local_bound;
-	const uint64_t generation_before = guest->local_generation;
 	client_session_local_status(guest, call);
 	/* A queued READY is not an accepted body: context reinstall and entity
 	 * allocation may refuse it transiently. Publish the new movement token
@@ -3856,24 +3947,15 @@ static void clin_local_guest_status(struct client_rpc* call) {
 	   && call->payload.local_guest.generation == guest->local_generation)
 		guest->player_sync.correction_seq
 			= call->payload.local_guest.correction_seq;
-	/* lava-aabb-0924/B4 (Fable R4 N2): the host body's on_fire is drawn only
-	 * in a guest viewport and is written only while a guest is admitted
-	 * (CRPC_LOCAL_PLAYER_FIRE) or by the input handoff, so after a split OFF
-	 * it may still hold a burn from the previous partner. A new guest route
-	 * generation starts it cleared; the server's first publish of that
-	 * generation force-resends the host's real state
-	 * (server_local_publish_split_fire), so a stale flame is never drawn.
-	 * split-dimensions-plan-0924/C2b: the clear rides the OFFER that binds
-	 * the generation (client_session_bind_local), not the body install. The
-	 * server cannot have published anything for a generation the client has
-	 * not bound yet, whereas the install may be a RETRY after a refused one --
-	 * by then the host's publish has already been applied and recorded as
-	 * sent, and clearing it there lost the host's flame until its next real
-	 * change. */
-	if(guest->local_bound
-	   && (!bound_before || guest->local_generation != generation_before)
-	   && gstate.players[0].local_player)
-		gstate.players[0].local_player->on_fire = false;
+	/* FIRE-OVERLAY r2: the host body's on_fire is NOT touched when a guest
+	 * OFFER binds. It used to be cleared here (lava-aabb-0924/B4 N2, when the
+	 * host copy was published only while a guest was admitted and could hold
+	 * a previous partner's stale burn). The server now publishes the host's
+	 * burning state in single player too (server_local_publish_split_fire,
+	 * on change, solo key generation 0), so the copy is always current; the
+	 * clear hid a burning host for the whole join and, when the join was
+	 * cancelled or refused before admission (no key edge, no resend), for the
+	 * rest of the burn. Admission still force-resends (generation edge). */
 	/* A matching LEFT/CANCEL settles this guest generation. The body is
 	 * released below, and its view must leave the old context too: otherwise
 	 * a later Join after player 0 switches worlds finds that stale view and
@@ -3960,6 +4042,7 @@ static void clin_host_respawn_status(const struct client_rpc* call) {
 		host->host_respawn_awaiting_commit=false;
 		host->host_respawn_render_camera_frozen=false;
 		host->respawn_failure=RESPAWN_FAILURE_NONE;
+		client_session_respawn_timing_alive(host); /* RESPAWN-TIMING */
 	}
 }
 
@@ -4426,6 +4509,8 @@ static void clin_process_observed(struct client_rpc* call) {
 			 * render_world check below would route the pause screen into the
 			 * load screen. */
 			if(call->payload.world_reset.local_entity == 0) {
+				if(call->payload.world_reset.world_generation == 0)
+					screen_pause_quit_report(POWER_QUIT_SAVED);
 				/* A stamped split-world transfer also carries local_entity 0;
 				 * only the unstamped session teardown discards hold tokens. */
 				if(!b2_stamped) {
@@ -4453,6 +4538,7 @@ static void clin_process_observed(struct client_rpc* call) {
 			/* A stamped handoff replaces windows/body, but cannot settle a
 			 * Save and quit already queued behind it. Keep that menu owner. */
 			const struct death_ui retained_death_exit=gstate.players[0].death;
+			const struct local_pause retained_pause = gstate.players[0].pause;
 			client_session_host_respawn_world_reset(&gstate.players[0]);
 			column_view_recovery_reset();
 			clin_clear_map_data();
@@ -4479,6 +4565,7 @@ static void clin_process_observed(struct client_rpc* call) {
 			s_world_stream_install_failed = false;
 			gstate.world_load_failed = false;
 			gstate.world_load_failed_reason[0] = 0; /* G6 L1: no stale reason on the next card */
+			gstate.world_load_failed_in_world = false;
 			// A world reset supersedes any in-flight respawn terrain hold
 			// (dim change or reconnect teardown); never let it outlive the
 			// world it was gating.
@@ -4561,6 +4648,12 @@ static void clin_process_observed(struct client_rpc* call) {
 			// the store must not keep signs from the world being left.
 			sign_text_store_clear();
 			} /* !b2_host_join */
+			/* An A2 transfer can refuse quit before its destination reset.
+			 * Keep that visible Retry until the player answers it. An
+			 * unstamped unload/new session still clears the old failure. */
+			if(b2_stamped && retained_pause.open && retained_pause.host
+			   && retained_pause.exit_failed)
+				gstate.players[0].pause = retained_pause;
 			/* Split-dims B1: a new server world is a new client world context
 			 * (bound once to the payload's server identity, or to the unstamped
 			 * stream while the producer is unconverted). The predecessor retires
@@ -4796,6 +4889,7 @@ static void clin_process_observed(struct client_rpc* call) {
 			gstate.world_switch_pending = true;
 			gstate.world_load_failed = false;
 			gstate.world_load_failed_reason[0] = 0; /* G6 L1: no stale reason on the next card */
+			gstate.world_load_failed_in_world = false;
 			screen_set(&screen_load_world);
 			break;
 		case CRPC_WINDOW_CLOSE_REMOTE: {
@@ -5002,6 +5096,7 @@ static void clin_process_observed(struct client_rpc* call) {
 					call->payload.return_ingame.count);
 			else
 				screen_pause_exit_settled(false);
+			screen_pause_quit_report(POWER_QUIT_REFUSED);
 			/* Split-screen host pause: refused Save and quit -> exit_failed with
 			 * the server's toast as the status line; a no-op unless a host exit
 			 * is pending (unrelated RETURNs leave the pause untouched). */
@@ -5045,6 +5140,7 @@ static void clin_process_observed(struct client_rpc* call) {
 			minecart_ride_client_state_reset(&gstate.players[0].ride, &gstate.players[0].camera, false);
 			s_world_stream_install_failed = false;
 			gstate.players[0].deferred_reopen_window = -1;
+			gstate.world_load_failed_in_world = gstate.world_loaded;
 			gstate.world_load_failed = true;
 			/* Bounded read: the payload array need not be NUL-terminated,
 			 * so copy at most its size - 1 bytes (G6 lane B ack). */
@@ -5157,6 +5253,18 @@ static void clin_process_observed(struct client_rpc* call) {
 		case CRPC_SET_BLOCK:
 			if(!clin_terrain_gate_open())
 				break;
+			if(!gstate.remote_session) {
+				/* Beta ChunkProviderClient.provideChunk returns EmptyChunk for
+				 * an unloaded column; its setters store nothing and seed no light.
+				 * A local delta before CHUNK must not create a partial column with
+				 * height zero, or relight from a synthetic far skin. The complete
+				 * snapshot carries this edit when the column is admitted. */
+				struct world_section* section = dict_wsection_get(CW_WORLD->sections,
+					SECTION_TO_ID(WCOORD_CHUNK_OFFSET(call->payload.set_block.x),
+						WCOORD_CHUNK_OFFSET(call->payload.set_block.z)));
+				if(!section || section->is_far_lod)
+					break;
+			}
 			/* REL-MP-FIX3b: Beta drops an edit whose id+meta are unchanged with
 			 * no write and no relight (Chunk.java:240-241); the predicate cites
 			 * it. Remote only: local mode stays byte-identical. Drained parked
@@ -5222,10 +5330,27 @@ static void clin_process_observed(struct client_rpc* call) {
 		case CRPC_PISTON_MOVING: {
 			if(!clin_terrain_gate_open())
 				break;
+			/* Validate before the residency drop: malformed terrain still owes
+			 * the owning world's recovery marker, even without a column. */
 			struct piston_moving_state moving;
-			if(!piston_moving_wire_decode(
-				   &call->payload.piston_moving.state, &moving)
-			   || !client_piston_moving_upsert(
+			if(call->payload.piston_moving.y < 0
+			   || call->payload.piston_moving.y >= WORLD_HEIGHT
+			   || !piston_moving_wire_decode(
+				   &call->payload.piston_moving.state, &moving)) {
+				clin_terrain_install_failed();
+				break;
+			}
+			if(!gstate.remote_session) {
+				/* Beta ChunkProviderClient.provideChunk / EmptyChunk setters:
+				 * no unloaded-column write or light seed. Full local CHUNKs
+				 * include piston_moving_server_snapshot, including this owner. */
+				struct world_section* section = dict_wsection_get(CW_WORLD->sections,
+					SECTION_TO_ID(WCOORD_CHUNK_OFFSET(call->payload.piston_moving.x),
+						WCOORD_CHUNK_OFFSET(call->payload.piston_moving.z)));
+				if(!section || section->is_far_lod)
+					break;
+			}
+			if(!client_piston_moving_upsert(
 				   call->payload.piston_moving.x,
 				   call->payload.piston_moving.y,
 				   call->payload.piston_moving.z, &moving)) {
@@ -5426,11 +5551,8 @@ static void clin_process_observed(struct client_rpc* call) {
 			}
 		} break;
 		case CRPC_ENTITY_LOOK: {
-			// Same gate as CRPC_ENTITY_EQUIPMENT: only ENTITY_REMOTE_PLAYER and
-			// ENTITY_MONSTER currently consume an orientation update this way
-			// (2026-08-26 residual item 2 removed the players-only gate).
-			// Every other type has no orientation consumer at all -- gate
-			// those out explicitly rather than leave a silent dead store.
+			// Players/mobs consume engine-frame degrees; boats convert to
+			// their Beta-frame radians at this boundary.
 			struct entity** pp = dict_entity_get(
 				CW_ENTITIES, call->payload.entity_look.entity_id);
 			if(!pp || !*pp)
@@ -5452,6 +5574,17 @@ static void clin_process_observed(struct client_rpc* call) {
 					e->orient[1] = call->payload.entity_look.pitch;
 					glm_vec2_copy(e->orient, e->orient_old);
 				}
+			} else if(e->type == ENTITY_BOAT && gstate.remote_session) {
+				/* The LOOK RPC is mirrored yaw / pitch+90 in degrees. Boats
+				 * store Beta yaw/pitch in radians (RenderBoat:180-yaw).
+				 * EntityBoat.setPositionAndRotation2:102-112 stores the target,
+				 * arms increments+4 and reinstalls the last Packet28 velocity. */
+				e->network_orient[0] = -glm_rad(call->payload.entity_look.yaw);
+				e->network_orient[1]
+					= glm_rad(call->payload.entity_look.pitch - 90.0F);
+				e->network_increments
+					= call->payload.entity_look.approach_ticks + 4;
+				glm_vec3_copy(e->data.boat.net_vel, e->vel);
 			} else if(e->type == ENTITY_MONSTER) {
 				/* A mob's head yaw is a SEPARATE dedicated pair from
 				 * network_orient/network_increments above -- those stay
@@ -5474,6 +5607,13 @@ static void clin_process_observed(struct client_rpc* call) {
 			}
 		} break;
 
+		case CRPC_SPAWNER:
+			client_spawner_apply(
+				clin_world_of_slot(clin_apply_slot()), call->payload.spawner.x,
+				call->payload.spawner.y, call->payload.spawner.z,
+				call->payload.spawner.mob_id, call->payload.spawner.delay,
+				call->payload.spawner.bursts);
+			break;
 		case CRPC_SIGN_TEXT:
 			sign_text_store_set(call->payload.sign_text.x,
 								call->payload.sign_text.y,
@@ -5498,35 +5638,48 @@ static void clin_process_observed(struct client_rpc* call) {
 			uint32_t in_entity_id
 				= call->payload.minecart_occupancy.entity_id;
 
+			/* MINECART-P2: the reply correlates against the ride
+			 * transaction of the session that authored it -- the host's
+			 * players[0] or the split guest's players[1] (whose pending
+			 * state is all-zero when there is no guest, so single player
+			 * runs exactly the host leg). */
+			bool ride_stale = false;
+			for(unsigned rk = 0; rk < 2; rk++) {
+			struct client_session* rs = &gstate.players[rk];
+			/* R26b: a guest that has left (unbound) owns no ride
+			 * transaction; an orphaned intent of it must never mark
+			 * another session's reply stale. */
+			if(rk == 1 && !rs->local_bound)
+				continue;
 			/* Retire the pending intent only on exact correlation match
 			 * AND target cart match. The entity_id check prevents
 			 * same-epoch sequence reuse after a target-destroy reset
 			 * from retiring the wrong request. */
-			if(gstate.players[0].ride.pending
-			   && in_entity_id == gstate.players[0].ride.target_id
-			   && in_epoch == gstate.players[0].ride.input_epoch
-			   && in_seq == gstate.players[0].ride.pending_request_seq) {
+			if(rs->ride.pending
+			   && in_entity_id == rs->ride.target_id
+			   && in_epoch == rs->ride.input_epoch
+			   && in_seq == rs->ride.pending_request_seq) {
 				/* Matching empty response: clear pending state and ensure
 				 * the exit floor is respected exactly once. */
 				if(!call->payload.minecart_occupancy.occupied
-				   && gstate.players[0].ride.exit_lift_pending
-				   && gstate.players[0].ride.exit_repin_eligible
-				   && gstate.players[0].local_player) {
+				   && rs->ride.exit_lift_pending
+				   && rs->ride.exit_repin_eligible
+				   && rs->local_player) {
 					/* Lifecycle criterion 12:
 					 * raise the player only on an observed local
 					 * re-pin, not on natural fall below the floor. */
-					if(gstate.players[0].local_player->pos[1]
-					   < gstate.players[0].ride.exit_floor_y) {
-						gstate.players[0].local_player->pos[1]
-							= gstate.players[0].ride.exit_floor_y;
-						gstate.players[0].local_player->pos_old[1]
-							= gstate.players[0].ride.exit_floor_y;
+					if(rs->local_player->pos[1]
+					   < rs->ride.exit_floor_y) {
+						rs->local_player->pos[1]
+							= rs->ride.exit_floor_y;
+						rs->local_player->pos_old[1]
+							= rs->ride.exit_floor_y;
 					}
 				}
-				gstate.players[0].ride.pending = false;
-				gstate.players[0].ride.exit_lift_pending = false;
-				gstate.players[0].ride.exit_repin_eligible = false;
-				gstate.players[0].ride.send_dirty = false;
+				rs->ride.pending = false;
+				rs->ride.exit_lift_pending = false;
+				rs->ride.exit_repin_eligible = false;
+				rs->ride.send_dirty = false;
 			}
 
 			/* An unmatched reply for the SAME target cart while a newer
@@ -5534,10 +5687,14 @@ static void clin_process_observed(struct client_rpc* call) {
 			 * reverse the prediction. An unmatched reply for a DIFFERENT
 			 * cart (e.g. cart A's zero/zero release while cart B's mount
 			 * is pending) must still apply normally. */
-			if(gstate.players[0].ride.pending
-			   && in_entity_id == gstate.players[0].ride.target_id
-			   && (in_epoch != gstate.players[0].ride.input_epoch
-			   || in_seq != gstate.players[0].ride.pending_request_seq))
+			if(rs->ride.pending
+			   && in_entity_id == rs->ride.target_id
+			   && (in_epoch != rs->ride.input_epoch
+			   || in_seq != rs->ride.pending_request_seq))
+				ride_stale = true;
+
+			}
+			if(ride_stale)
 				break;
 
 			/* AUTHORITY WINS over the local prediction. The server may have
@@ -5558,6 +5715,18 @@ static void clin_process_observed(struct client_rpc* call) {
 			 * epoch change) hard-snap and clear the camera presentation
 			 * offset so a stale correction cannot carry into the walking
 			 * or new-session camera (design section 6). */
+			/* MINECART-P2: a transition of the GUEST's ride (its local
+			 * player is the old or new occupant) belongs to the guest's
+			 * camera; every other one keeps the host's original rule. */
+			const struct entity* ride_guest = gstate.players[1].local_player;
+			const bool guest_ride = ride_guest
+				&& ((cart->data.minecart.occupied
+					 && cart->data.minecart.occupant_id == ride_guest->id)
+					|| (occupied
+						&& call->payload.minecart_occupancy.occupant_id
+							== ride_guest->id));
+			struct client_session* cam = guest_ride ? &gstate.players[1]
+													: &gstate.players[0];
 			if(epoch != cart->data.minecart.ride_epoch
 			   || occupied != cart->data.minecart.occupied) {
 				/* F4 invariant 8: ownership/session transition
@@ -5566,23 +5735,24 @@ static void clin_process_observed(struct client_rpc* call) {
 				 * the pre-attach wire sample is the walking/new-session
 				 * position, not the old riding position with offset baked
 				 * in. */
-				gstate.players[0].camera.x -= gstate.players[0].ride.camera_correction[0];
-				gstate.players[0].camera.y -= gstate.players[0].ride.camera_correction[1];
-				gstate.players[0].camera.z -= gstate.players[0].ride.camera_correction[2];
-				glm_vec3_zero(gstate.players[0].ride.camera_correction);
-				gstate.players[0].ride.camera_correction_active = false;
+				cam->camera.x -= cam->ride.camera_correction[0];
+				cam->camera.y -= cam->ride.camera_correction[1];
+				cam->camera.z -= cam->ride.camera_correction[2];
+				glm_vec3_zero(cam->ride.camera_correction);
+				cam->ride.camera_correction_active = false;
 			}
 			/* O07 / R04 D1-1: an authoritative END of the latched cart's
 			 * ride, or its REPLACEMENT by another ride (a nonzero epoch
 			 * changing), retires a pending host ride action taken in it. The
 			 * optimistic mount's confirmation (epoch 0 -> N, still occupied)
 			 * is the same ride and keeps it. */
-			if(gstate.players[0].ride.action_latched
-			   && gstate.players[0].ride.action_cart_id == cart->id
-			   && (!occupied
-				   || (cart->data.minecart.ride_epoch != 0
-					   && epoch != cart->data.minecart.ride_epoch)))
-				gstate.players[0].ride.action_latched = false;
+			for(unsigned rk = 0; rk < 2; rk++)
+				if(gstate.players[rk].ride.action_latched
+				   && gstate.players[rk].ride.action_cart_id == cart->id
+				   && (!occupied
+					   || (cart->data.minecart.ride_epoch != 0
+						   && epoch != cart->data.minecart.ride_epoch)))
+					gstate.players[rk].ride.action_latched = false;
 			if(epoch != cart->data.minecart.ride_epoch) {
 				cart->data.minecart.ride_epoch = epoch;
 				cart->data.minecart.control_seq = 0;
@@ -5602,6 +5772,31 @@ static void clin_process_observed(struct client_rpc* call) {
 			cart->data.minecart.control_ready = occupied && epoch != 0;
 			cart->rightClickText
 				= cart->data.minecart.occupied ? "Dismount" : "Ride";
+			/* C70 (R69b): the ONE point every consumer check above has
+			 * passed and this occupancy answer was written; the armed vehicle
+			 * smoke witness counts a confirmed P2 cart prediction only from
+			 * here. Observe-only, dormant unless the probe is armed. */
+			if(vsp_cw_on)
+				vsp_client_occupancy_applied(call);
+			/* C77 GUEST-STALE-RIDE: once the authority has answered the
+			 * guest's last ride transaction for this cart (nothing pending)
+			 * and the guest's body is NOT this cart's rider -- its own
+			 * dismount confirmed, a refused or redirected mount, or any
+			 * correction that ends its seat -- the guest no longer names this
+			 * cart. A stale target_id re-admitted the guest to the O03
+			 * control retry (entity_local_player.c), so after P2 had ridden
+			 * the cart once it resent the HOST's control tuple as slot-1
+			 * MINECART_CONTROL every tick of the host's later ride (FV11:
+			 * guest_cart_refused under the host's op). Beta: only the rider
+			 * sends vehicle control. The host's own state is untouched. */
+			{
+				struct client_session* gs = &gstate.players[1];
+				if(gs->ride.target_id == cart->id && !gs->ride.pending
+				   && !(occupied && gs->local_player
+						&& cart->data.minecart.occupant_id
+							== gs->local_player->id))
+					gs->ride.target_id = 0;
+			}
 			break;
 		}
 		case CRPC_SPAWN_MINECART: {
@@ -5642,9 +5837,16 @@ static void clin_process_observed(struct client_rpc* call) {
 			if(!e)
 				break;
 			entity_arrow(call->payload.spawn_arrow.entity_id, e, false,
-						 CW_WORLD, 0, call->payload.spawn_arrow.item_id, 0,
+						 CW_WORLD, call->payload.spawn_arrow.owner_id,
+						 call->payload.spawn_arrow.item_id, 0,
 						 false);
 			e->data.arrow.fireball = call->payload.spawn_arrow.fireball;
+			/* ARROW-BUBBLE: an arrow published while already stuck is
+			 * inGround on the client copy too, so it never emits flight
+			 * bubbles (EntityArrow.java:144-163 returns before :253-258).
+			 * Local provider only; remote copies keep the settle latch. */
+			if(!gstate.remote_session && call->payload.spawn_arrow.in_ground)
+				e->data.arrow.in_ground = true;
 			e->teleport(e, call->payload.spawn_arrow.pos);
 			glm_vec3_copy(call->payload.spawn_arrow.vel, e->vel);
 			if((!e->data.arrow.item_id || e->data.arrow.item_id == ITEM_ARROW)
@@ -5857,6 +6059,24 @@ static void clin_process_observed(struct client_rpc* call) {
 					e->data.arrow.visual = call->payload.entity_move.arrow_visual;
 					e->data.arrow.visual_pending = true;
 				}
+				/* ARROW-BUBBLE: mirror the local server arrow's inGround.
+				 * The server sends a MOVE only from EntityArrow's air branch,
+				 * so arrow_in_ground is true only on the impact tick, whose
+				 * own bubbles Beta still emits: the copy latches in_ground
+				 * after that tick's visual pass (entity.c). A later air-tick
+				 * MOVE (stuck block removed, EntityArrow.java:146-155) clears
+				 * it. Remote copies keep the arrow_client_settled latch. */
+				if(e->type == ENTITY_ARROW && !gstate.remote_session
+				   && !e->data.arrow.fireball
+				   && (!e->data.arrow.item_id || e->data.arrow.item_id == ITEM_ARROW)) {
+					if(call->payload.entity_move.arrow_in_ground) {
+						if(!e->data.arrow.in_ground)
+							e->data.arrow.client_stick_pending = true;
+					} else {
+						e->data.arrow.in_ground = false;
+						e->data.arrow.client_stick_pending = false;
+					}
+				}
 				/* Base (non-living) entities: Beta SNAPS these at packet
 				 * time and lets their local physics run between packets --
 				 * see remote_base_entity_snap's header. Their client ticks
@@ -5870,10 +6090,35 @@ static void clin_process_observed(struct client_rpc* call) {
 				 * already follow network_pos; painting is static;
 				 * monster/remote-player are the EntityLiving approach
 				 * consumers.) */
+				/* Minecart and boat OVERRIDE the base snap with an eased
+				 * approach: the target is stored, the increments are the
+				 * wire's 3 PLUS 2 (cart) / PLUS 4 (boat), and the last
+				 * Packet28 velocity is reinstalled as motion; their ticks
+				 * then approach by (target - pos) / k per tick while k > 0
+				 * (entity_minecart.c / entity_boat.c client ticks). A local-
+				 * server move (approach_ticks == 0) keeps the snap.
+				 * [740c583 EntityMinecart.setPositionAndRotation2:793-803]
+				 * [740c583 EntityBoat.setPositionAndRotation2:102-112]
+				 * [740c583 NetClientHandler.handleEntity:212 (3)] */
+				uint8_t approach = call->payload.entity_move.approach_ticks;
 				switch(e->type) {
-					case ENTITY_ITEM:
-					case ENTITY_BOAT:
 					case ENTITY_MINECART:
+						if(approach > 0) {
+							approach = (uint8_t)(approach + 2);
+							glm_vec3_copy(e->data.minecart.net_vel, e->vel);
+							break;
+						}
+						remote_base_entity_snap(e);
+						break;
+					case ENTITY_BOAT:
+						if(approach > 0) {
+							approach = (uint8_t)(approach + 4);
+							glm_vec3_copy(e->data.boat.net_vel, e->vel);
+							break;
+						}
+						remote_base_entity_snap(e);
+						break;
+					case ENTITY_ITEM:
 					case ENTITY_ARROW:
 					case ENTITY_FALLING_SAND:
 					case ENTITY_PRIMED_TNT:
@@ -5888,10 +6133,9 @@ static void clin_process_observed(struct client_rpc* call) {
 				 * right after this call overwrites it with the wire look.
 				 * approach_ticks==0 (server_local) leaves the same-tick snap
 				 * model untouched. [740c583 NetClientHandler.handleEntity] */
-				if(call->payload.entity_move.approach_ticks > 0) {
+				if(approach > 0) {
 					glm_vec2_copy(e->orient, e->network_orient);
-					e->network_increments
-						= call->payload.entity_move.approach_ticks;
+					e->network_increments = approach;
 				}
 				/* Remote mob fire comes from Packet40 metadata. Its MOVE RPC
 				 * carries no fire bit, so retain the last watched flag. Local
@@ -6001,9 +6245,21 @@ static void clin_process_observed(struct client_rpc* call) {
 			struct entity* e = pp ? *pp : NULL;
 			if(e) {
 				switch(e->type) {
-					case ENTITY_ITEM:
-					case ENTITY_BOAT:
 					case ENTITY_MINECART:
+						/* EntityMinecart.setVelocity also REMEMBERS it: every
+						 * later move packet reinstalls it as motion [740c583
+						 * EntityMinecart.setVelocity:813-816]. */
+						glm_vec3_copy(call->payload.entity_velocity.vel,
+									  e->data.minecart.net_vel);
+						glm_vec3_copy(call->payload.entity_velocity.vel, e->vel);
+						break;
+					case ENTITY_BOAT:
+						/* [740c583 EntityBoat.setVelocity:114-118] */
+						glm_vec3_copy(call->payload.entity_velocity.vel,
+									  e->data.boat.net_vel);
+						glm_vec3_copy(call->payload.entity_velocity.vel, e->vel);
+						break;
+					case ENTITY_ITEM:
 					case ENTITY_ARROW:
 					case ENTITY_FALLING_SAND:
 					case ENTITY_PRIMED_TNT:
@@ -6032,16 +6288,52 @@ static void clin_process_observed(struct client_rpc* call) {
 											   call->payload.entity_explode.power);
 		} break;
 		case CRPC_SMOKE_PUFF:
-			// Render-thread emit for server-signalled cosmetic smoke (TNT fuse
-			// trail) -- same boundary rule as ENTITY_EXPLODE above.
 			if(clin_payload_apply_ready()) {
-				float intensity = call->payload.smoke_puff.intensity;
-				if(intensity < 0.0f)
-					clin_dispenser_smoke(call->payload.smoke_puff.pos,
-										  -(int)intensity - 1);
-				else
-					particle_generate_smoke(call->payload.smoke_puff.pos,
-											intensity);
+				vec3* at=&call->payload.smoke_puff.pos;
+				float intensity=call->payload.smoke_puff.intensity;
+				switch(call->payload.smoke_puff.effect) {
+				case CLIENT_PARTICLE_SMOKE:
+				case CLIENT_PARTICLE_LARGE_SMOKE:
+					particle_generate_beta_smoke(*at,call->payload.smoke_puff.velocity,
+						call->payload.smoke_puff.effect==CLIENT_PARTICLE_SMOKE?1.0F:2.5F);
+					break;
+				case CLIENT_PARTICLE_BUBBLE:
+					particle_generate_beta_bubble(*at,call->payload.smoke_puff.velocity); break;
+				case CLIENT_PARTICLE_SPLASH:
+					particle_generate_beta_splash(*at,call->payload.smoke_puff.velocity); break;
+				case CLIENT_PARTICLE_SLIME:
+					particle_generate_beta_slime(*at,(int)intensity); break;
+				case CLIENT_PARTICLE_LAVA_FIZZ:
+					/* BlockFluid.triggerLavaMixEffects:268-275: eight
+					 * largesmoke, x/z=Math.random, Y=blockY+1.2. */
+					for(int i=0;i<8;i++) {
+						vec3 p={floorf((*at)[0])+rand_gen_flt(&gstate.rand_src),
+							floorf((*at)[1])+1.2F,
+							floorf((*at)[2])+rand_gen_flt(&gstate.rand_src)};
+						particle_generate_beta_smoke(p,(vec3){0},2.5F);
+					}
+					break;
+				case CLIENT_PARTICLE_BURNOUT:
+					/* BlockRedstoneTorch:98-106: retain World.rand's
+					 * five precomputed coordinates, no new sim draw. */
+					for(int i=0;i<5;i++) particle_generate_beta_smoke(
+						call->payload.smoke_puff.points[i],(vec3){0},1.0F);
+					break;
+				case CLIENT_PARTICLE_SNOWBALL:
+					/* EntitySnowball:157 / EntityEgg:170, Item:84. */
+					for(int i=0;i<8;i++) particle_generate_beta_fragment(*at,14);
+					break;
+				case CLIENT_PARTICLE_FISH_BITE:
+					for(int i=0;i<6;i++) particle_generate_beta_bubble(
+						call->payload.smoke_puff.points[i],call->payload.smoke_puff.bubble_velocity[i]);
+					for(int i=6;i<12;i++) particle_generate_beta_splash(
+						call->payload.smoke_puff.points[i],call->payload.smoke_puff.velocity);
+					break;
+				default:
+					if(intensity<0.0F) clin_dispenser_smoke(*at,-(int)intensity-1);
+					else particle_generate_smoke(*at,intensity);
+					break;
+				}
 			}
 			break;
 		case CRPC_WOLF_FX:
@@ -6095,6 +6387,16 @@ static void clin_process_observed(struct client_rpc* call) {
 					audio_play_ui(call->payload.sound.sound_id,
 								  call->payload.sound.vol,
 								  call->payload.sound.pitch);
+				else if(audio_split_listeners_active())
+					/* SPLIT-SOUND: one listener per pane, tagged by world:
+					 * the sound plays at its REAL position in the world it
+					 * was applied into, heard by that world's pane(s) with
+					 * their own distance and pan (no camera re-expression). */
+					audio_play3d_world(clin_world_of_slot(clin_apply_slot()),
+									   call->payload.sound.sound_id,
+									   call->payload.sound.pos,
+									   call->payload.sound.vol,
+									   call->payload.sound.pitch);
 				else if(!s_world_payloads_enabled)
 					audio_play3d(call->payload.sound.sound_id,
 								 call->payload.sound.pos,
@@ -6173,6 +6475,7 @@ bool clin_init() {
 	gstate.world_switch_pending = false;
 	gstate.world_load_failed = false;
 	gstate.world_load_failed_reason[0] = 0; /* G6 L1: no stale reason on the next card */
+	gstate.world_load_failed_in_world = false;
 	chat_ring_reset(&gstate.chat_ring);
 	if(!tchannel_init(&clin_inbox, RPC_INBOX_SIZE))
 		return false;
@@ -6235,11 +6538,11 @@ void clin_canary_scan(const char* label) {
 #ifdef PLATFORM_WII
 	char tag[64];
 	snprintf(tag, sizeof(tag), "clin_channel_lead@%s", label ? label : "?");
-	cw_canary_scan("sd:/cw_boot_trace.txt", tag, &clin_channel_canary_lead,
-				   &cw_clin_canary_budget_lead);
+	cw_canary_scan(storage_file(STORAGE_BOOT_TRACE), tag,
+				   &clin_channel_canary_lead, &cw_clin_canary_budget_lead);
 	snprintf(tag, sizeof(tag), "clin_channel_trail@%s", label ? label : "?");
-	cw_canary_scan("sd:/cw_boot_trace.txt", tag, &clin_channel_canary_trail,
-				   &cw_clin_canary_budget_trail);
+	cw_canary_scan(storage_file(STORAGE_BOOT_TRACE), tag,
+				   &clin_channel_canary_trail, &cw_clin_canary_budget_trail);
 #else
 	(void)label;
 #endif
@@ -6976,6 +7279,29 @@ void clin_update() {
 		if(svin_rpc_send(&intent))
 			gstate.players[0].ride.send_dirty = false;
 	}
+	/* MINECART-P2: the split guest's own ride intent, on its slot-1 route.
+	 * The guest has no input-handoff epoch; its lifetime generation is the
+	 * correlation epoch the server checks (server_local_guest_minecart_ride_
+	 * intent). Never in a remote session (there is no local guest). */
+	if(gstate.players[1].ride.send_dirty && !gstate.remote_session
+	   && gstate.players[1].local_bound
+	   && gstate.players[1].local_generation != 0) {
+		gstate.players[1].ride.input_epoch
+			= (uint32_t)gstate.players[1].local_generation
+			| SRPC_GUEST_RIDE_EPOCH_BIT;
+		struct server_rpc intent = {
+			.type = SRPC_MINECART_RIDE_INTENT,
+			.payload.minecart_ride_intent = {
+				.entity_id = gstate.players[1].ride.target_id,
+				.input_epoch = gstate.players[1].ride.input_epoch,
+				.request_seq = gstate.players[1].ride.pending_request_seq,
+				.desired_occupied = gstate.players[1].ride.desired_occupied,
+			},
+		};
+		if(svin_rpc_send_from((struct server_rpc_source) {.slot = 1,
+				.generation = gstate.players[1].local_generation}, &intent))
+			gstate.players[1].ride.send_dirty = false;
+	}
 	if(s_stream_recover_retry_epoch != 0) {
 		uint32_t epoch = s_stream_recover_retry_epoch;
 		clin_submit_stream_recovery(epoch);
@@ -7278,16 +7604,109 @@ void clin_rpc_wait_take(uint32_t* sum_us, uint32_t* max_us, uint32_t* n) {
  *     ring's entries the way it drops a new send (released, counted).
  * The settle/column observers see ENQUEUE / publish / SEND_END at DELIVERY
  * (entry into the inbox), SEND_BEGIN at the send, as their names say. */
-#define RPC_PENDING_SIZE CLIN_RPC_PENDING_CAPACITY
+/* Storage and modulus: the CLIN_RPC_PENDING_CAPACITY entries ordinary output
+ * may fill, plus the SPARE entries that back a held guest batch reservation
+ * (JOIN-BOUND-RESERVE-STALL, see s_rpc_batch_reserved). */
+#define RPC_PENDING_SPARE CLIN_RPC_LOCAL_BATCH_MAX
+#define RPC_PENDING_SIZE (CLIN_RPC_PENDING_CAPACITY + RPC_PENDING_SPARE)
 struct clin_rpc_pending_entry {
 	struct client_rpc call;
 	uint64_t generation;
+	bool spare; /* admitted against a reservation: counted in s_rpc_spare_n */
 };
 static struct clin_rpc_pending_entry* s_rpc_pending; /* ring, lazy */
-/* Admission limit (== RPC_PENDING_SIZE outside tests; storage and modulus
- * stay RPC_PENDING_SIZE, so a lower limit is exactly a smaller FIFO). */
-static unsigned s_rpc_pending_cap = RPC_PENDING_SIZE;
+/* Admission limit of ORDINARY entries (== CLIN_RPC_PENDING_CAPACITY outside
+ * tests; storage and modulus stay RPC_PENDING_SIZE, so a lower limit is
+ * exactly a smaller FIFO). */
+static unsigned s_rpc_pending_cap = CLIN_RPC_PENDING_CAPACITY;
 static unsigned s_rpc_pending_head, s_rpc_pending_n;
+/* JOIN-BOUND (2026-11-25): a local guest batch that did not fit the ring
+ * (clin_rpc_send_local_batch) holds a reservation of its size, so it finds
+ * its room on its next attempt however busy the server is.
+ * JOIN-BOUND-RESERVE-STALL (2026-11-25): the reservation is backed by the
+ * ring's RPC_PENDING_SPARE entries, never by ordinary output's room. The
+ * first version withheld `reserved` of the cap entries from ordinary sends
+ * and sent them down the exhaustion path instead: with the ring at 251/256
+ * and a 6-entry reservation an ordinary send parked the server thread on the
+ * token pool (up to RPC_EXHAUSTION_TIMEOUT_MS per wait) although five entries
+ * were free. Now ordinary output is admitted exactly as without any
+ * reservation (below cap ordinary entries, else ONE token wait: deliver the
+ * head, append), and the held batch is admitted on its next attempt as SPARE
+ * entries: s_rpc_spare_n of the ring's entries, at most RPC_PENDING_SPARE, at
+ * their place in the one FIFO order and not counted against cap. When the
+ * head delivered by an exhausted send was a spare entry, the new envelope
+ * takes over the spare entry it vacated (still one wait), so the spare room
+ * stays in use while the server stays exhausted. A batch is refused a second
+ * time only while the spare room is in use (an earlier batch's undelivered
+ * entries, or output that took them over at exhaustion) or the ring could not
+ * be allocated; the caller retries every update. A batch waiting like that is
+ * never starved: while its reservation is held, an exhausted send that
+ * delivers a spare head delivers one more entry before it appends (ONE extra
+ * token wait in that send; see clin_rpc_send_tagged for why nothing cheaper
+ * can free the room), so the spare room in use falls until the batch fits.
+ * Nothing is dropped or reordered. Server thread only, local only. */
+static unsigned s_rpc_batch_reserved;
+static unsigned s_rpc_spare_n;
+/* Ring entries counted against the admission limit. */
+static unsigned clin_rpc_pending_ordinary(void) {
+	return s_rpc_pending_n - s_rpc_spare_n;
+}
+/* JOIN-BOUND (Fable escalation, 2026-11-25): the STATUS LANE. A local guest
+ * lifecycle status (OFFER, REJECTED, LEFT, LEAVE_FAILED, ATTACHED, INSTALLED
+ * re-reply, GAMEPLAY_DENIED) must never park the server thread and must never
+ * be overtaken by later output. A status that cannot be delivered at once is
+ * therefore parked HERE, inside the one ordered output path, never in a
+ * producer-side queue: each entry records how many ring entries were pending
+ * when it was posted (`ahead`), every ring pop counts that down, and delivery
+ * (clin_rpc_flush_pending, the exhaustion path) hands out a parked status
+ * exactly when the ring entries that preceded it are gone -- before every
+ * entry appended after it. The lane needs no ring room and no token, so a
+ * post can never fail and never waits.
+ *   Bound, by construction: per Join ticket the lane holds at most TWO
+ * statuses -- one GAMEPLAY_READY (the admission, with the body's pose and
+ * world) and one of any other kind. A status is level state for its ticket
+ * (contract amendment 2026-11-25 (4)): a newer status REPLACES the parked one
+ * of its kind, wherever that sits in the lane, and is ordered by ITS OWN post
+ * time against all other output (it takes the newest position), so the
+ * client ends on the true latest state. A parked READY is replaced ONLY by
+ * another READY of that ticket (the current pose and world), never by a
+ * DENIED or any other status: those park behind it. A repeat of the parked
+ * status (same ticket, generation, result and reason; for READY the same
+ * whole payload) keeps the parked one and its earlier place. The producer names the tickets
+ * that are still LIVE (at most CLIN_RPC_STATUS_LIVE_MAX: the client's current
+ * ticket and the tickets the server still holds a Join for). When a status of
+ * a further ticket arrives at a full lane, the oldest parked status of a
+ * ticket that is NOT live is retired: the client replaced that ticket itself
+ * (it holds one ticket at a time, client_session.c local_ticket) and ignores
+ * every status of it (client_session_local_status's ticket test). With
+ * LANE > 2 x LIVE_MAX such an entry always exists, so a live ticket's status is
+ * never retired and the lane cannot overflow. Server thread, local only. */
+struct clin_rpc_status_entry {
+	/* the whole CRPC_LOCAL_GUEST payload (GAMEPLAY_READY carries the pose) */
+	__typeof__(((struct client_rpc*)0)->payload.local_guest) lg;
+	uint16_t ahead; /* ring entries still to be delivered before this one */
+};
+_Static_assert(CLIN_RPC_STATUS_LANE > 2u * CLIN_RPC_STATUS_LIVE_MAX,
+	"a full lane (two entries per ticket) must hold a ticket that is not live");
+_Static_assert(RPC_PENDING_SIZE <= UINT16_MAX, "ahead fits 16 bits");
+static struct clin_rpc_status_entry s_rpc_status[CLIN_RPC_STATUS_LANE];
+static unsigned s_rpc_status_n;
+static uint32_t s_rpc_status_parked_total, s_rpc_status_superseded,
+	s_rpc_status_retired;
+/* Invariant violations of the lane, checked in RELEASE builds too: each is
+ * logged and counted (heartbeat "join_fault"), and handled so that nothing
+ * stalls -- never an assert-only invariant. Atomic: MAIN reads it. */
+static uint32_t s_rpc_status_faults;
+static void clin_rpc_status_fault(const char* what) {
+	const uint32_t n = __atomic_add_fetch(&s_rpc_status_faults, 1u, __ATOMIC_RELAXED);
+	if(n <= 8u || (n & 0xFFu) == 0)
+		fprintf(stderr, "[client_interface] JOIN STATUS LANE FAULT #%u: %s "
+			"(parked %u, ring %u)\n", (unsigned)n, what,
+			(unsigned)s_rpc_status_n, (unsigned)s_rpc_pending_n);
+}
+uint32_t clin_rpc_status_faults(void) {
+	return __atomic_load_n(&s_rpc_status_faults, __ATOMIC_RELAXED);
+}
 /* G9 R21 packing (server thread): the tail entry may take more records. */
 static bool s_rpc_pack_enabled = true;
 /* G9 startup: CRPC_SPAWN_ITEM records join packs too (a blast's drop rolls
@@ -7359,6 +7778,7 @@ void clin_test_set_rpc_blocking(bool blocking) {
 	s_test_rpc_blocking = blocking;
 }
 void clin_test_fail_pending_alloc(bool fail) {
+	assert(!fail || s_rpc_pending_n == 0);
 	/* A reused test process must reach the actual allocation path too. */
 	if(fail && s_rpc_pending && s_rpc_pending_n == 0) {
 #ifdef PLATFORM_WII
@@ -7371,8 +7791,8 @@ void clin_test_fail_pending_alloc(bool fail) {
 	s_test_pending_alloc_fail = fail;
 }
 void clin_test_set_pending_capacity(unsigned cap) {
-	assert(s_rpc_pending_n == 0 && cap <= RPC_PENDING_SIZE);
-	s_rpc_pending_cap = cap ? cap : RPC_PENDING_SIZE;
+	assert(s_rpc_pending_n == 0 && cap <= CLIN_RPC_PENDING_CAPACITY);
+	s_rpc_pending_cap = cap ? cap : CLIN_RPC_PENDING_CAPACITY;
 }
 void clin_test_set_rpc_exhaustion_timeout_ms(uint32_t ms) {
 	s_rpc_exhaustion_timeout_ms = ms ? ms : RPC_EXHAUSTION_TIMEOUT_MS;
@@ -7421,6 +7841,10 @@ static void clin_rpc_unpack_record(const struct client_rpc* pack, unsigned i,
 
 static void clin_rpc_pending_reset(void) {
 	s_rpc_pending_head = s_rpc_pending_n = 0;
+	s_rpc_batch_reserved = 0;
+	s_rpc_spare_n = 0;
+	s_rpc_status_n = 0;
+	s_rpc_status_parked_total = s_rpc_status_superseded = s_rpc_status_retired = 0;
 	s_rpc_pending_peak = s_rpc_deferred = s_rpc_exhausted = s_rpc_cancelled = 0;
 	s_rpc_pack_tail_open = false;
 	s_rpc_packs = s_rpc_packed_records = 0;
@@ -7441,7 +7865,7 @@ static bool clin_rpc_pending_ring(void) {
 		return false;
 #endif
 #ifdef PLATFORM_WII
-	s_rpc_pending = mem2_alloc(sizeof *s_rpc_pending * RPC_PENDING_SIZE);
+	s_rpc_pending = mem2_alloc_tagged(sizeof *s_rpc_pending * RPC_PENDING_SIZE, MEM2_T_CLIENT);
 #else
 	s_rpc_pending = malloc(sizeof *s_rpc_pending * RPC_PENDING_SIZE);
 #endif
@@ -7499,13 +7923,22 @@ static void clin_rpc_deliver(const struct client_rpc* call,
 }
 
 /* The exhaustion wait is timed, phase-nested and bounded (NULL on
- * shutdown or the one-second deadline). The
+ * shutdown or the RPC_EXHAUSTION_TIMEOUT_MS dead-consumer deadline). The
  * wait polls the pool once a millisecond so the cancel is seen; a token
  * that appears is taken at once. */
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+static uint32_t s_test_token_waits_begun; /* atomic: read by a test thread */
+uint32_t clin_test_rpc_token_waits_begun(void) {
+	return __atomic_load_n(&s_test_token_waits_begun, __ATOMIC_ACQUIRE);
+}
+#endif
 static struct client_rpc* clin_rpc_token_wait(void) {
 	struct client_rpc* empty = NULL;
 	const uint32_t prev_phase = watchdog_phase_srv_current();
 	watchdog_phase_srv(WDS_RPC_SEND);
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	__atomic_add_fetch(&s_test_token_waits_begun, 1, __ATOMIC_RELEASE);
+#endif
 	const ptime_t wait_t0 = time_get();
 	g9_probe_rpc(1, NULL);
 	for(;;) {
@@ -7559,25 +7992,91 @@ static bool clin_rpc_terminal(const struct client_rpc* call) {
 	return call->type == CRPC_LOAD_FAILED;
 }
 
+/* Deliver the ring head. Only when no parked status precedes it. */
 static void clin_rpc_pending_pop_into(struct client_rpc* empty) {
+	/* Release-build check: every caller hands out a due status first. If one
+	 * ever does not, that status is one place late -- reported, counted, and
+	 * delivered by the very next token; nothing stalls and nothing is lost. */
+	if(s_rpc_status_n && s_rpc_status[0].ahead == 0)
+		clin_rpc_status_fault("a ring entry left ahead of a due status");
 	struct clin_rpc_pending_entry* e = &s_rpc_pending[s_rpc_pending_head];
 	clin_rpc_deliver(&e->call, e->generation, empty);
+	if(e->spare) {
+		assert(s_rpc_spare_n);
+		s_rpc_spare_n--;
+	}
 	s_rpc_pending_head = (s_rpc_pending_head + 1) % RPC_PENDING_SIZE;
 	s_rpc_pending_n--;
 	if(s_rpc_pending_n == 0)
 		s_rpc_pack_tail_open = false; /* the open tail was just delivered */
+	/* one fewer ring entry ahead of every parked status (`ahead` never
+	 * decreases along the lane, so all are > 0 when the head is; a zero is
+	 * the fault reported above and stays zero) */
+	for(unsigned i = 0; i < s_rpc_status_n; i++)
+		if(s_rpc_status[i].ahead)
+			s_rpc_status[i].ahead--;
+}
+
+/* ---- JOIN-BOUND status lane (see s_rpc_status) ---- */
+static void clin_rpc_status_call(const struct clin_rpc_status_entry* st,
+								 struct client_rpc* out) {
+	*out = (struct client_rpc){.type = CRPC_LOCAL_GUEST};
+	out->payload.local_guest = st->lg;
+}
+static void clin_rpc_status_remove(unsigned i) {
+	assert(i < s_rpc_status_n);
+	memmove(&s_rpc_status[i], &s_rpc_status[i + 1],
+		sizeof s_rpc_status[0] * (s_rpc_status_n - i - 1));
+	s_rpc_status_n--;
+}
+/* Is the lane head next in the one output order (nothing in the ring
+ * precedes it)? */
+static bool clin_rpc_status_due(void) {
+	return s_rpc_status_n && s_rpc_status[0].ahead == 0;
+}
+static void clin_rpc_status_deliver_head(struct client_rpc* empty) {
+	struct client_rpc call;
+	clin_rpc_status_call(&s_rpc_status[0], &call);
+	clin_rpc_status_remove(0);
+	clin_rpc_deliver(&call, 0, empty);
+}
+/* Exhaustion only: a token for the RING HEAD. Parked statuses that precede
+ * the head are delivered first, each into its own awaited token (at most
+ * CLIN_RPC_STATUS_LANE more waits, each timed and bounded like the first).
+ * NULL = cancelled or the dead-consumer deadline. */
+static struct client_rpc* clin_rpc_exhaust_token(void) {
+	struct client_rpc* empty = clin_rpc_token_wait();
+	while(empty && clin_rpc_status_due()) {
+		clin_rpc_status_deliver_head(empty);
+		empty = clin_rpc_token_wait();
+	}
+	return empty;
+}
+unsigned clin_rpc_status_parked(void) {
+	return s_rpc_status_n;
+}
+void clin_rpc_status_stats(uint32_t* parked_total, uint32_t* superseded,
+						   uint32_t* retired) {
+	if(parked_total) *parked_total = s_rpc_status_parked_total;
+	if(superseded) *superseded = s_rpc_status_superseded;
+	if(retired) *retired = s_rpc_status_retired;
 }
 
 bool clin_rpc_flush_pending(void) {
-	if(s_rpc_pending_n == 0 && !s_rpc_overflow_owned)
+	if(s_rpc_pending_n == 0 && !s_rpc_overflow_owned && !s_rpc_status_n)
 		return true;
 	if(clin_server_publication_stopped())
 		clin_rpc_pending_discard(); /* keeps the terminal entries */
-	while(s_rpc_pending_n) {
+	/* ONE order: a parked status goes out exactly when the ring entries that
+	 * preceded it are gone, before every entry appended after it */
+	while(s_rpc_pending_n || s_rpc_status_n) {
 		struct client_rpc* empty;
 		if(!tchannel_receive(&clin_empty_msg, (void**)&empty, false))
 			return false;
-		clin_rpc_pending_pop_into(empty);
+		if(clin_rpc_status_due())
+			clin_rpc_status_deliver_head(empty);
+		else
+			clin_rpc_pending_pop_into(empty);
 	}
 	if(s_rpc_overflow_owned) {
 		struct client_rpc* empty;
@@ -7591,6 +8090,12 @@ bool clin_rpc_flush_pending(void) {
 
 void clin_rpc_pending_discard(void) {
 	const bool stopped = clin_server_publication_stopped();
+	if(s_rpc_status_n) { /* parked statuses go with the output they sit in */
+		if(stopped)
+			__atomic_add_fetch(&s_server_publication_dropped, s_rpc_status_n,
+							   __ATOMIC_RELAXED);
+		s_rpc_status_n = 0;
+	}
 	if(s_rpc_overflow_owned && !(stopped && clin_rpc_terminal(&s_rpc_overflow.call))) {
 		clin_rpc_release_pooled(&s_rpc_overflow.call);
 		s_rpc_overflow_owned = false;
@@ -7599,7 +8104,7 @@ void clin_rpc_pending_discard(void) {
 	}
 	/* compact in place: drop the non-terminal entries, keep the terminal
 	 * ones in their order (a publication stop keeps CRPC_LOAD_FAILED) */
-	unsigned kept = 0;
+	unsigned kept = 0, kept_spare = 0;
 	const unsigned n = s_rpc_pending_n;
 	for(unsigned i = 0; i < n; i++) {
 		struct clin_rpc_pending_entry* e
@@ -7610,6 +8115,7 @@ void clin_rpc_pending_discard(void) {
 			if(dst != e)
 				*dst = *e;
 			kept++;
+			kept_spare += e->spare ? 1u : 0u;
 			continue;
 		}
 		const bool packed = e->call.type == CRPC_SET_BLOCK_PACK;
@@ -7629,6 +8135,7 @@ void clin_rpc_pending_discard(void) {
 	}
 	s_rpc_pack_tail_open = false;
 	s_rpc_pending_n = kept;
+	s_rpc_spare_n = kept_spare;
 	if(kept == 0)
 		s_rpc_pending_head = 0;
 }
@@ -7755,13 +8262,16 @@ static void clin_rpc_send_tagged(struct client_rpc* call, uint64_t generation) {
 		g9_worst_tick_pending(s_rpc_pending_n);
 		return;
 	}
-	/* defer: append to the owned ring, no wait */
-	if(clin_rpc_pending_ring() && s_rpc_pending_n < s_rpc_pending_cap) {
+	/* defer: append to the owned ring, no wait. A held batch reservation
+	 * takes nothing from this room (it is backed by the spare entries). */
+	if(clin_rpc_pending_ring()
+	   && clin_rpc_pending_ordinary() < s_rpc_pending_cap) {
 		struct clin_rpc_pending_entry* e
 			= &s_rpc_pending[(s_rpc_pending_head + s_rpc_pending_n)
 							 % RPC_PENDING_SIZE];
 		e->call = *call;
 		e->generation = generation;
+		e->spare = false;
 		s_rpc_pending_n++;
 		s_rpc_pack_tail_open = clin_rpc_pack_candidate(call, generation);
 		s_rpc_deferred++;
@@ -7773,7 +8283,7 @@ static void clin_rpc_send_tagged(struct client_rpc* call, uint64_t generation) {
 	/* exhaustion (ring full or unavailable): retain everything, stop safely
 	 * on ONE token wait (measured), keep the order */
 	s_rpc_exhausted++;
-	empty = clin_rpc_token_wait();
+	empty = clin_rpc_exhaust_token(); /* parked statuses ahead go first */
 	if(!empty) {
 		/* The triggering envelope stays owned until explicit stopped-session
 		 * cleanup. Stop further mutations/publication/saves through the same
@@ -7789,11 +8299,49 @@ static void clin_rpc_send_tagged(struct client_rpc* call, uint64_t generation) {
 	}
 	if(s_rpc_pending_n) {
 		clin_rpc_pending_pop_into(empty);
+		/* ONE token wait, whatever sat at the head. If it was a spare entry
+		 * (an admitted guest batch; not counted against cap) the ordinary
+		 * entries are still at their limit: the new envelope then takes over
+		 * the spare entry just vacated instead of waiting for another token.
+		 * A reservation that is merely HELD never brings a send here.
+		 *
+		 * The one exception keeps a WAITING batch alive. Every exhausted
+		 * send removes one entry and adds one, so while the server stays
+		 * exhausted the ring's occupancy cannot fall and the take-over above
+		 * would keep the spare room in use for ever: a later batch (a
+		 * respawn completion has no deadline) would starve although the
+		 * client keeps consuming. Room for it can only come from delivering
+		 * one entry more than is appended. So while a refused batch holds
+		 * its reservation, a send that has just delivered a spare head
+		 * delivers ONE more entry (one more token wait, measured and bounded
+		 * like the first) before it appends: the spare room in use falls by
+		 * exactly one per such send, at most RPC_PENDING_SPARE times, until
+		 * the held batch fits. No reservation held: no second wait. */
+		bool takeover = clin_rpc_pending_ordinary() >= s_rpc_pending_cap;
+		if(takeover && s_rpc_batch_reserved) {
+			struct client_rpc* more = clin_rpc_exhaust_token();
+			if(!more) {
+				s_rpc_overflow = (struct clin_rpc_pending_entry){*call, generation};
+				s_rpc_overflow_owned = true;
+				if(clin_rpc_cancelled())
+					s_rpc_cancelled++;
+				else
+					__atomic_store_n(&s_rpc_publication_fault, true, __ATOMIC_RELEASE);
+				clin_server_publication_stop(true);
+				return;
+			}
+			clin_rpc_pending_pop_into(more);
+			takeover = clin_rpc_pending_ordinary() >= s_rpc_pending_cap;
+		}
+		assert(!takeover || s_rpc_spare_n < RPC_PENDING_SPARE);
 		struct clin_rpc_pending_entry* e
 			= &s_rpc_pending[(s_rpc_pending_head + s_rpc_pending_n)
 							 % RPC_PENDING_SIZE];
 		e->call = *call;
 		e->generation = generation;
+		e->spare = takeover;
+		if(takeover)
+			s_rpc_spare_n++;
 		s_rpc_pending_n++;
 		s_rpc_pack_tail_open = clin_rpc_pack_candidate(call, generation);
 		g9_worst_tick_pending(s_rpc_pending_n);
@@ -7885,6 +8433,235 @@ bool clin_try_rpc_send_local(const struct client_rpc* call, unsigned recipient,
 	return true;
 }
 
+/* JOIN-BOUND (2026-11-25): the local guest snapshot / status batches as ONE
+ * ordered admission. The old route (clin_rpc_headroom + n try-sends) asked for
+ * an EMPTY ring plus n free inbox tokens at the same instant; under steady
+ * server output that instant never came (PC r4pumpkin: 404 ticks; real Wii:
+ * never in 120 s), so a Join stalled before CONFIRM with nothing bounding it.
+ * Here the batch joins the same FIFO every other server message uses:
+ *   - nothing pending and n tokens free: delivered now, exactly as before;
+ *   - otherwise appended to the pending ring behind what is already queued,
+ *     all n or none (room = cap - ordinary entries >= n), delivered in order
+ *     by the ordinary flush as the client drains;
+ *   - no room: false, and a RESERVATION of n is held (see
+ *     s_rpc_batch_reserved) until a batch is admitted or
+ *     clin_rpc_batch_release is called. JOIN-BOUND-RESERVE-STALL: the retry is
+ *     admitted into the ring's spare entries; ordinary output is never held
+ *     back for a reservation. Before that card, ordinary output drained the ring
+ *     down to cap - n before it appends, so the retry finds its room.
+ * Nothing is dropped, merged or reordered; the batch is never split. Same
+ * types and validation as clin_try_rpc_send_local. Server thread, LOCAL ONLY
+ * (the remote path never reaches the ring). */
+static bool clin_try_local_valid(const struct client_rpc* call, unsigned recipient,
+	uint64_t generation) {
+	if(!call || recipient != 1 || !generation)
+		return false;
+	switch(call->type) {
+	case CRPC_LOCAL_GUEST:
+		return call->payload.local_guest.owner == 1
+			&& call->payload.local_guest.generation == generation;
+	case CRPC_WINDOW_ITEMS:
+		return call->payload.window_items.count <= CRPC_WINDOW_ITEMS_MAX_SLOTS;
+	case CRPC_OPEN_WINDOW:
+		return call->payload.window_open.slot_count <= CRPC_WINDOW_ITEMS_MAX_SLOTS;
+	case CRPC_PLAYER_HOTBAR_SLOT:
+		return call->payload.player_hotbar_slot.slot < INVENTORY_SIZE_HOTBAR;
+	case CRPC_INVENTORY_SLOT:
+	case CRPC_PLAYER_SET_HEALTH:
+		return true;
+	default: return false; /* Pointer-bearing/pooled payloads stay excluded. */
+	}
+}
+
+static bool clin_rpc_batch_admit(const struct client_rpc* calls, unsigned n,
+	uint64_t generation);
+bool clin_rpc_send_local_batch(const struct client_rpc* calls, unsigned n,
+	uint64_t generation) {
+	if(!calls || !n || n > CLIN_RPC_LOCAL_BATCH_MAX)
+		return false;
+	for(unsigned i = 0; i < n; i++)
+		if(!clin_try_local_valid(&calls[i], 1, generation))
+			return false;
+	return clin_rpc_batch_admit(calls, n, generation);
+}
+
+/* JOIN-BOUND (Fable escalation): post one local guest lifecycle status. It
+ * NEVER waits and NEVER fails: delivered now when nothing is queued and a
+ * token is free, else parked in the status lane at its place in the one
+ * output order (see s_rpc_status for the order and the bound). `live` names
+ * the tickets whose parked status may never be retired. Untagged (tag 0), as
+ * the blocking clin_rpc_send it replaces. Server thread, local only. */
+void clin_rpc_post_status_call(const struct client_rpc* status,
+							   const uint64_t* live, unsigned live_n) {
+	if(!status || status->type != CRPC_LOCAL_GUEST)
+		return;
+	if(live_n > CLIN_RPC_STATUS_LIVE_MAX || (!live && live_n)) {
+		clin_rpc_status_fault("more live tickets named than the lane protects");
+		live_n = live ? CLIN_RPC_STATUS_LIVE_MAX : 0;
+	}
+	struct clin_rpc_status_entry st = {.lg = status->payload.local_guest};
+	struct client_rpc call;
+	clin_rpc_status_call(&st, &call);
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	if(s_test_rpc_blocking) { /* the pre-d42f parity transport has no queue */
+		clin_rpc_send_tagged(&call, 0);
+		return;
+	}
+#endif
+	if(clin_server_publication_gate(&call))
+		return; /* publication stopped: dropped and counted, like any send */
+	const bool clear = clin_rpc_flush_pending();
+	/* the admission reply is its own kind: see the bound above */
+	const bool ready = st.lg.result == LOCAL_GUEST_GAMEPLAY_READY;
+	if(!clear)
+		for(unsigned i = 0; i < s_rpc_status_n; i++)
+			if(s_rpc_status[i].lg.ticket == st.lg.ticket
+			   && s_rpc_status[i].lg.generation == st.lg.generation
+			   && s_rpc_status[i].lg.result == st.lg.result
+			   && (ready ? !memcmp(&s_rpc_status[i].lg, &st.lg, sizeof st.lg)
+						 : s_rpc_status[i].lg.join_reason == st.lg.join_reason))
+				return; /* a repeat of this ticket's parked status: the
+				         * parked one stays, at its (earlier) place */
+	if(client_settle_observe)
+		clin_settle_rpc(SET_SEND_BEGIN, &call, NULL);
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	if(s_test_rpc_observer)
+		s_test_rpc_observer(&call, s_test_rpc_observer_user);
+#endif
+	struct client_rpc* empty;
+	if(clear && tchannel_receive(&clin_empty_msg, (void**)&empty, false)) {
+		clin_rpc_deliver(&call, 0, empty); /* nothing queued: directly */
+		return;
+	}
+	/* Park. The pack tail closes: a later block update may not join an entry
+	 * that sits ahead of this status. */
+	s_rpc_pack_tail_open = false;
+	for(unsigned i = 0; i < s_rpc_status_n; i++)
+		if(s_rpc_status[i].lg.ticket == st.lg.ticket
+		   && (s_rpc_status[i].lg.result == LOCAL_GUEST_GAMEPLAY_READY) == ready) {
+			/* Level state (amendment (4)): this ticket's parked status OF
+			 * THE SAME KIND, wherever it sits, is replaced by the newer one,
+			 * which is ordered by its own post time (the newest position
+			 * below). A parked READY is therefore replaced only by a READY
+			 * (the current pose and world); a DENIED never removes it. */
+			clin_rpc_status_remove(i);
+			s_rpc_status_superseded++;
+			break;
+		}
+	if(s_rpc_status_n >= CLIN_RPC_STATUS_LANE) {
+		/* full: retire the oldest status whose ticket is not live (the
+		 * client replaced that ticket and ignores it). One exists: at most
+		 * two entries per ticket and LANE > 2 x LIVE_MAX. */
+		unsigned victim = CLIN_RPC_STATUS_LANE;
+		for(unsigned i = 0; i < s_rpc_status_n && victim == CLIN_RPC_STATUS_LANE; i++) {
+			bool is_live = false;
+			for(unsigned k = 0; k < live_n; k++)
+				is_live |= live[k] && live[k] == s_rpc_status[i].lg.ticket;
+			if(!is_live)
+				victim = i;
+		}
+		if(victim >= CLIN_RPC_STATUS_LANE) {
+			/* cannot happen (static assert LANE > LIVE_MAX); in a release
+			 * build it is reported and counted, and the oldest goes */
+			clin_rpc_status_fault("a full lane held only live tickets");
+			victim = 0;
+		}
+		clin_rpc_status_remove(victim);
+		s_rpc_status_retired++;
+	}
+	st.ahead = (uint16_t)s_rpc_pending_n;
+	s_rpc_status[s_rpc_status_n++] = st;
+	s_rpc_status_parked_total++;
+}
+void clin_rpc_post_status(uint64_t ticket, uint64_t generation, int result,
+						  uint8_t reason, const uint64_t* live, unsigned live_n) {
+	const struct client_rpc call = {.type = CRPC_LOCAL_GUEST,
+		.payload.local_guest = {.ticket = ticket, .generation = generation,
+			.result = result, .join_reason = reason}};
+	clin_rpc_post_status_call(&call, live, live_n);
+}
+
+static bool clin_rpc_batch_admit(const struct client_rpc* calls, unsigned n,
+	uint64_t generation) {
+	if(clin_server_publication_stopped()) { /* G9 R3: pointer-free, dropped */
+		__atomic_add_fetch(&s_server_publication_dropped, n, __ATOMIC_RELAXED);
+		s_rpc_batch_reserved = 0;
+		return true;
+	}
+	(void)clin_rpc_flush_pending();
+	if(s_rpc_pending_n == 0 && !s_rpc_overflow_owned && !s_rpc_status_n) {
+		struct client_rpc* taken[RPC_INBOX_SIZE];
+		unsigned got = 0;
+		while(got < n && tchannel_receive(&clin_empty_msg, (void**)&taken[got], false))
+			got++;
+		/* Availability is known; hand the tokens back and send token by
+		 * token exactly like n clin_try_rpc_send_local calls (one producer:
+		 * nothing can take them in between). */
+		for(unsigned k = 0; k < got; k++)
+			tchannel_send(&clin_empty_msg, taken[k], true);
+		if(got == n) {
+			for(unsigned i = 0; i < n; i++) {
+				if(client_settle_observe)
+					clin_settle_rpc(SET_SEND_BEGIN, &calls[i], NULL);
+				struct client_rpc* empty;
+				bool own = tchannel_receive(&clin_empty_msg, (void**)&empty, false);
+				assert(own);
+				(void)own;
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+				if(s_test_rpc_observer)
+					s_test_rpc_observer(&calls[i], s_test_rpc_observer_user);
+#endif
+				clin_rpc_deliver(&calls[i], generation, empty);
+			}
+			s_rpc_batch_reserved = 0;
+			return true;
+		}
+	}
+	/* Room among the ordinary entries, as for n single sends; else, for a
+	 * batch that already holds its reservation (its next attempt), the
+	 * spare entries. Ordinary output is never asked to make the room. */
+	const bool fits = clin_rpc_pending_ordinary() + n <= s_rpc_pending_cap;
+	const bool spare = !fits && s_rpc_batch_reserved >= n
+		&& s_rpc_spare_n + n <= RPC_PENDING_SPARE;
+	if(clin_rpc_pending_ring() && (fits || spare)) {
+		for(unsigned i = 0; i < n; i++) {
+			if(client_settle_observe)
+				clin_settle_rpc(SET_SEND_BEGIN, &calls[i], NULL);
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+			if(s_test_rpc_observer)
+				s_test_rpc_observer(&calls[i], s_test_rpc_observer_user);
+#endif
+			struct clin_rpc_pending_entry* e
+				= &s_rpc_pending[(s_rpc_pending_head + s_rpc_pending_n)
+								 % RPC_PENDING_SIZE];
+			e->call = calls[i];
+			e->generation = generation;
+			e->spare = spare;
+			s_rpc_pending_n++;
+			s_rpc_deferred++;
+		}
+		if(spare)
+			s_rpc_spare_n += n;
+		s_rpc_pack_tail_open = false; /* guest replies are never pack records */
+		if(s_rpc_pending_n > s_rpc_pending_peak)
+			s_rpc_pending_peak = s_rpc_pending_n;
+		g9_worst_tick_pending(s_rpc_pending_n);
+		s_rpc_batch_reserved = 0;
+		return true;
+	}
+	if(n > s_rpc_batch_reserved)
+		s_rpc_batch_reserved = n;
+	return false;
+}
+
+void clin_rpc_batch_release(void) {
+	s_rpc_batch_reserved = 0;
+}
+
+unsigned clin_rpc_batch_reserved(void) {
+	return s_rpc_batch_reserved;
+}
+
 // Non-blocking variant of clin_rpc_send: enqueue one RPC, or return false if the token pool is
 // exhausted (the render thread fell behind draining clin_inbox). The far-ring evict/send paths use
 // this to DEFER to next tick rather than BLOCK. Blocking the SERVER thread here while a busy main
@@ -7911,7 +8688,7 @@ static void cw_clin_trace(const char* label) {
 	if(budget == 0 || CW_SD_TRACE_OFF())
 		return;
 	budget--;
-	FILE* f = fopen("sd:/cw_boot_trace.txt", "a");
+	FILE* f = fopen(storage_file(STORAGE_BOOT_TRACE), "a");
 	if(!f)
 		return;
 	fprintf(f, "clin=%s who=%08lx\n", label, (unsigned long)LWP_GetSelf());
@@ -8207,6 +8984,41 @@ enum clin_block_event_result clin_remote_block_event(
 		return CLIN_BLOCK_EVENT_PISTON_IN;
 	}
 	return CLIN_BLOCK_EVENT_NONE; /* playBlock ignores other event ids */
+}
+
+/* Beta RetroMCP b1.7.3 NetClientHandler.func_9448_a -> Minecraft.respawn
+ * :1437-1457 replaces EntityPlayerSP and therefore EntityPlayer's inventory
+ * and ContainerPlayer (:7,41-43). Reuse the inventory allocation, but retain
+ * no items/cursor/predictions from the dead body. Never invoke an ordinary
+ * container close/drop: Packet9 already replaced the server-side owner. */
+void clin_remote_respawn_windows(void) {
+	struct client_session* session = &gstate.players[0];
+	bool visible = session->visible_window >= 0
+		|| session->current_screen == &screen_inventory;
+	session->visible_window = session->deferred_reopen_window = -1;
+	s_pending_window_close_retry = -1;
+	s_stream_restore_window = -1;
+	local_menu_host_reset(session);
+	session->menu_host = (struct local_menu_host){0};
+	session->container = (struct container_compact){0};
+	session->recipes = (struct recipe_browser){0};
+	session->manual_grid = (struct manual_grid){0};
+	session->sign = (struct sign_editor){0};
+	for(size_t i = 1; i < 256; i++) {
+		if(!session->windows[i]) continue;
+		windowc_destroy(session->windows[i]);
+		free(session->windows[i]);
+		session->windows[i] = NULL;
+	}
+	struct window_container* wc = session->windows[WINDOWC_INVENTORY];
+	if(wc) {
+		windowc_discard_pending_actions(wc);
+		inventory_clear(windowc_get_latest(wc));
+		wc->sort = (struct window_sort_session){0};
+		wc->reply_deadline_armed = false;
+	}
+	client_session_recipe_craft_tick(session, time_get());
+	if(visible) screen_set(&screen_ingame);
 }
 
 int clin_selected_hotbar_slot(void) {

@@ -86,11 +86,47 @@ struct hw_run_config;
  * run reports "run:total timeout" rather than a phase timeout. Every run still
  * reports. */
 #define SPLIT_RECOVERY_P0_MS 120000u
+/* P1 is 40 s for every profile that arms this driver (split_portal_quit_4m
+ * runs its P0..P2) EXCEPT split_recovery_6m, whose P1 is 60 s since it took
+ * on the three SPLITMENU-HUD-2 frames (ROBOT-SPLITMENU, 2026-11-22): seven
+ * new bounded waits -- inventory open 5 s, three frame writes 3 s each, host
+ * Pause open 5 s and close 5 s, inventory close 5 s, 29 s worst case -- on
+ * top of the ~10 s the loss and recovery already needed. For split_recovery_6m
+ * the budgets now sum to 390 s against the same 355 s total, so the TOTAL is
+ * still the binding cap and every run still reports. An honest run spends a
+ * few frames per new step. split_portal_quit_4m keeps 40 s exactly (r2). */
 #define SPLIT_RECOVERY_P1_MS 40000u
+#define SPLIT_RECOVERY_P1_SPLITMENU_MS 60000u
+/* The longest ONE on-demand frame write may take (ROBOT-SPLITMENU r2). main.c
+ * times every write attempt and declares this much stall grace to the
+ * watchdog around it; the driver refuses a frame whose write took longer --
+ * written or not -- with "frame <name> write too slow <ms> ms". The write is
+ * synchronous on the main thread, so no driver timeout can run WHILE it
+ * blocks: past 3000 ms + this grace the watchdog's own HANG report is the
+ * bound. Not yet measured on a console (the 1.2 MB banded dump). */
+#define SPLIT_RECOVERY_SHOT_WRITE_MAX_MS 2000u
 #define SPLIT_RECOVERY_P2_MS 60000u
 #define SPLIT_RECOVERY_P3_MS 60000u
 #define SPLIT_RECOVERY_P4_MS 90000u
 #define SPLIT_RECOVERY_TOTAL_MS 355000u
+
+/* The three on-demand frames of P1 (ROBOT-SPLITMENU): one per SPLITMENU-HUD-2
+ * claim. The driver asks for a frame through split_recovery_actions.shot on
+ * the frame AFTER it observed the claimed state and while it sends no input,
+ * so the frame that is written is the state the marker names. main.c writes
+ * it with the existing debug.auto_screenshot writer and reports it back in
+ * split_recovery_ctx.shots_written; the marker goes out only then. */
+enum split_recovery_shot {
+	SPLIT_RECOVERY_SHOT_NONE = 0,
+	SPLIT_RECOVERY_SHOT_INVENTORY, /* claim 1: split container, no hearts row */
+	SPLIT_RECOVERY_SHOT_LOSTCARD,  /* claim 2: lost card over that container */
+	SPLIT_RECOVERY_SHOT_SOLOPAUSE, /* claim 3: full-screen Pause, full pane */
+	SPLIT_RECOVERY_SHOT_COUNT,
+};
+/* The file stem of a frame ("sr-c1-inv", "sr-c2-lostcard",
+ * "sr-c3-solopause"), or NULL for NONE / out of range. main.c appends the
+ * directory and the writer's own extension (.rgba on the Wii, .png on PC). */
+const char* split_recovery_shot_name(unsigned shot);
 
 enum split_recovery_phase {
 	SPLIT_RECOVERY_IDLE = 0,
@@ -106,6 +142,19 @@ enum split_recovery_phase {
 /* The four things the driver cannot do itself, supplied by main.c. Each one is
  * a seam a test replaces with a recorder, which is what makes the whole phase
  * machine drivable off-console. */
+/* SR-KIT-PICKUP: an inventory summary, client view or server: used slots,
+ * total item count, the FNV-1a slot hash the baselines use, and hotbar 0
+ * (wire slot 36) as id << 8 | count (0 = empty). */
+#define SPLIT_RECOVERY_INV_WORDS 4
+/* host_server_inventory / split_recovery_inv_box_get results. BUSY: the
+ * server thread held the snapshot lock at that instant (the main thread never
+ * blocks on it); the row then says "server":"busy". */
+enum split_recovery_inv_status {
+	SPLIT_RECOVERY_INV_NONE = 0, /* nothing published yet */
+	SPLIT_RECOVERY_INV_OK = 1,
+	SPLIT_RECOVERY_INV_BUSY = 2,
+};
+
 struct split_recovery_hooks {
 	/* svin_rpc_send_from({slot 1, guest generation}, call) -- the existing
 	 * guest action mailbox, never a new transport. */
@@ -135,6 +184,26 @@ struct split_recovery_hooks {
 	 * false when the cell is not resident yet (the caller waits). */
 	bool (*block_at)(void* user, int x, int y, int z, uint32_t* id,
 					 uint32_t* meta);
+	/* ROBOT-R12KIT r2: server_local_sr_r12_kit_arm(on). The driver opens the
+	 * server's kit window (true) only once the rig world IT created is
+	 * loaded, and closes it (false) when the kit is seen, on every failure
+	 * and on reset. Never called unless debug.sr_r12_kit=1 on an armed run.
+	 * May be NULL. */
+	void (*r12_kit_server)(void* user, bool on);
+	/* SR-KIT-PICKUP (2026-11-24, diagnostic only): a SEPARATE observer line
+	 * for the pickup diagnostic rows ("event":"sr_pickup_diag"), so the
+	 * split_recovery marker stream -- its gapless seq, every graded row --
+	 * stays byte-identical. NULL (every test that does not ask for them):
+	 * no row is built at all. main.c: hw_telemetry_emit_observer. May refuse;
+	 * the driver retries the same row on the next frame. */
+	bool (*diag_emit)(void* user, const char* line);
+	/* SR-KIT-PICKUP: the HOST's SERVER inventory, summarised by the server
+	 * thread itself and copied into a mutex-guarded snapshot
+	 * (split_recovery_inv_box_get) -- never an unsynchronised read of
+	 * server_local from the main thread. Returns an enum
+	 * split_recovery_inv_status; out is written only on OK. May be NULL. */
+	int (*host_server_inventory)(void* user,
+								 uint32_t out[SPLIT_RECOVERY_INV_WORDS]);
 	void* user;
 };
 
@@ -159,6 +228,17 @@ struct split_recovery_ctx {
 	 * for its whole 40 s budget in the real PC app. */
 	uint32_t sim_ticks;
 	uint32_t epoch;	 /* clin_input_epoch() */
+	/* gfx_height(): with `layout` it gives each owner's pane height, the same
+	 * split_layout_rect main.c draws and hits with. */
+	int screen_h;
+	/* Bit k set = main.c's screenshot writer has WRITTEN frame k (enum
+	 * split_recovery_shot): the file was written in full and closed without
+	 * error. An observation, like everything else here. */
+	uint32_t shots_written;
+	/* The longest write ATTEMPT main.c has made for frame k, in ms, whether it
+	 * succeeded or not (0 = none yet). Judged against
+	 * SPLIT_RECOVERY_SHOT_WRITE_MAX_MS before shots_written is believed. */
+	uint32_t shot_write_ms[SPLIT_RECOVERY_SHOT_COUNT];
 	uint32_t now_ms; /* any monotonic ms source; the driver rebases it itself */
 };
 
@@ -190,6 +270,10 @@ struct split_recovery_actions {
 	bool drive_host_walk;
 	bool guest_frame_valid;
 	bool host_frame_valid;
+	/* enum split_recovery_shot: write THIS frame (after its 2D pass) under
+	 * split_recovery_shot_name(), once. 0 -- which is all an unarmed driver
+	 * ever writes -- asks for nothing. */
+	uint8_t shot;
 	struct input_player_frame guest_frame;
 	struct input_player_frame host_frame;
 };
@@ -197,6 +281,65 @@ struct split_recovery_actions {
 void split_recovery_arm(const struct hw_run_config* cfg,
 						const struct split_recovery_hooks* hooks);
 bool split_recovery_armed(void);
+
+/* ROBOT-R12KIT (2026-11-22), items re-read for SPLITINV-MATCH (2026-11-23):
+ * the approved r20 split-inventory picture's stacks
+ * (tmp/jobs/ui-overhaul-1117/r20/fable/out/r20-fable-inventory-split.png,
+ * player 2's pane; render_r20_fable.py craft_split `bag` + HOT), as
+ * X(wire slot, id, count); durability 0 throughout. Main row 1 is slots
+ * 9..13: log 3, planks 8, stick 16, coal 4, STONE 64 (the picture draws
+ * terrain tile 1, smooth stone, not cobblestone). The hotbar is 36..42:
+ * stone, planks 12, glass, torch, iron pickaxe (items tile 98), bucket,
+ * bread; hotbar 7 and 8 (slots 43, 44) are EMPTY as in the picture.
+ * The robot's dug dirt therefore lands in hotbar 7 (slot 43): a pickup
+ * takes the first empty hotbar slot (inventory_crafting.c inv_on_collect,
+ * hotbar before main; Beta InventoryPlayer.getFirstEmptyStack).
+ * Test harness only: the server half hands these to the GUEST once, the
+ * driver waits to see exactly these. Expand where blocks_data.h and
+ * item_types.h are included. (The old r12 list had diamond ore for the
+ * glass, no planks, hotbar 0 empty, one dirt in 43 and a fishing rod.) */
+#define SPLIT_RECOVERY_R12_KIT(X) 	X(9, BLOCK_LOG, 3) 	X(10, BLOCK_PLANKS, 8) 	X(11, ITEM_STICK, 16) 	X(12, ITEM_COAL, 4) 	X(13, BLOCK_STONE, 64) 	X(36, BLOCK_STONE, 1) 	X(37, BLOCK_PLANKS, 12) 	X(38, BLOCK_GLASS, 1) 	X(39, BLOCK_TORCH, 1) 	X(40, ITEM_IRON_PICKAXE, 1) 	X(41, ITEM_BUCKET, 1) 	X(42, ITEM_BREAD, 1)
+/* The hotbar index (and wire slot) the kitted guest's dug dirt lands in. */
+#define SPLIT_RECOVERY_R12_KIT_DIRT_HOTBAR 7
+#define SPLIT_RECOVERY_R12_KIT_DIRT_SLOT 43
+/* debug.sr_r12_kit=1 on an armed run (main.c reads the setting and hands it
+ * to split_recovery_r12_kit after split_recovery_arm; it never arms the
+ * server half itself -- r2: the DRIVER does, through hooks.r12_kit_server,
+ * and only while the rig world it created is loaded and the kit is not yet
+ * seen; split_recovery_r12_kit_on() is true only for an ARMED driver that was
+ * told 1). Default off: nothing below runs and every
+ * step, frame and telemetry row is what it was.
+ *  - driver half: P0 waits (5 s, "r12 kit never observed") for the kit in the
+ *    guest's client inventory before anything is counted or snapshotted; the
+ *    guest holds the hotbar slot its dirt is in (the pickup takes the first
+ *    empty hotbar slot, 7; hotbar 0 holds the kit's stone); and the c1 frame waits for the recipe
+ *    list's first cold sweep, at most 3000 ms (p1.inventory_open then carries
+ *    "sweep":"done"|"cap_3000ms" and "sweep_ms"). No effect unless armed.
+ *  - server half (defined in source/network/server_local.c): one-shot. On
+ *    the first stable update with an admitted guest it sets the kit through
+ *    the ordinary guest inventory + owner-stamped slot echo, only if that
+ *    inventory is completely empty (a rejoin or reload is never re-kitted)
+ *    AND the loaded world's directory is SPLIT_RECOVERY_RIG_WORLD; an update
+ *    that finds any other world loaded cancels the pending kit (r2). */
+void split_recovery_r12_kit(bool on);
+bool split_recovery_r12_kit_on(void);
+void server_local_sr_r12_kit_arm(bool on);
+/* SR-KIT-PICKUP (diagnostic only; defined in server_local.c): while armed,
+ * the server thread summarises the HOST's inventory once per update and
+ * publishes it with split_recovery_inv_box_publish; main.c arms it for an
+ * armed split_recovery run only. Unarmed: one relaxed load per server
+ * update, nothing else. */
+void server_local_sr_host_inv_arm(bool on);
+/* SR-KIT-PICKUP r2: the snapshot box both threads share, guarded by one
+ * platform mutex (Astra r1: no hand-rolled seqlock). _init once on the main
+ * thread before the server arm (idempotent; false if the mutex could not be
+ * made, and then publish/get stay inert). _publish (server thread) locks and
+ * copies all words in. _get (main) TRIES the lock and copies all words out
+ * under it: OK, NONE before the first publish, BUSY while the writer holds
+ * it -- the main thread never blocks here. */
+bool split_recovery_inv_box_init(void);
+void split_recovery_inv_box_publish(const uint32_t w[SPLIT_RECOVERY_INV_WORDS]);
+int split_recovery_inv_box_get(uint32_t out[SPLIT_RECOVERY_INV_WORDS]);
 void split_recovery_frame(const struct split_recovery_ctx* ctx,
 						  struct split_recovery_actions* out);
 

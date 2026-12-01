@@ -62,7 +62,10 @@ static void check(int type, uint64_t time, int torch, int eligible) {
 	server_world_light_drain(&s.worlds[0]); /* G9: World.tick's light drain */
 	struct block_data above = at(x, Y + 1, z);
 	assert(above.sky_light == 15);
-	if(torch) assert(above.torch_light >= 9);
+	/* 2026-11-05 approved re-pin: tests/oracle/lighting/lightceil/r3-admission.json SHA256 b3ddbeccaa1e96c5d4282cd0f94f3079c91f7369485d2b26fecaa567e6eb863c;
+	 * actual JAR crop_above=13, sapling_above=3. The x15 torch is not
+	 * admitted without chunk(1,0); the earlier interior crop torch remains. */
+	if(torch) assert(above.torch_light == (type == BLOCK_CROPS ? 13 : 3));
 	s.world_time = time;
 	int sky = (int)above.sky_light - server_local_sky_subtract(time);
 	int light = above.torch_light > sky ? above.torch_light : sky;
@@ -113,7 +116,7 @@ int main(void) {
 		int type = types[i];
 		check(type, 6000, 0, 1);
 		check(type, 18000, 0, 0);
-		check(type, 18000, 1, 1);
+		check(type, 18000, 1, type == BLOCK_CROPS);
 	}
 	draining = 0;
 	thread_join(&drain);

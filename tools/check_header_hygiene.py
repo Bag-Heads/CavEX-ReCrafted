@@ -365,6 +365,10 @@ STRATA = {
         "source/network/client_interface.h",
     },
     "source/platform/": _CLIENT_EDGES | {"source/graphics/", "source/game/",
+        # T15: startup migration validates bounded NBT provenance and JSON
+        # manifests read-only. Recovering archive/config loaders must not
+        # mutate legacy sources; these are downward vendor-parser edges.
+        "source/cNBT/nbt.h", "source/parson/parson.h",
         "source/network/region_archive.h",  # 3c6bedef: Wii watchdog reports archive state.
         "source/settle_observer.h", # worker allocation wait + existing sender drain; leaf API
         "source/tps_observer.h",

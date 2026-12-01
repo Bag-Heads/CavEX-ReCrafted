@@ -250,12 +250,11 @@ static int pop_floor(double x) {
 // getDungeonLootItem (an eleven-way roll then per-category draws) AND returning the
 // resulting item. `present` is whether the roll occupies a slot (the caller
 // draws a slot uniformly below 27 iff present, exactly as Beta calls
-// setInventorySlotContents only for a non-null roll). A zero item id with
-// a true presence flag means the roll is real but unrepresentable here -- only the
-// music-disc case (Beta item 2256/2257, beyond the fork's ITEMS_MAX): Beta would
-// drop a disc into the slot; we occupy/overwrite the slot but leave it empty, so
-// the RNG (which the later ore passes depend on) and every other item stay
-// byte-exact.
+// setInventorySlotContents only for a non-null roll). Every roll that Beta
+// stores is stored here too, the music discs included (ITEM_RECORD_13 /
+// ITEM_RECORD_CAT, registered items since the jukebox slice; the old
+// "unrepresentable, slot left empty" exception was a Bucket A world
+// difference found by the real-Beta map trace on 2026-11-06).
 struct dungeon_loot {
 	bool present;
 	struct item_data item;
@@ -303,11 +302,18 @@ static struct dungeon_loot dungeon_loot_roll(struct java_random* rand) {
 					{ITEM_REDSTONE, 0,
 					 (uint8_t)(jrand_next_int_bound(rand, 4) + 1)}};
 			break;
-		case 9: // music disc (1 in 10) -- unrepresentable, slot left empty
-			if(jrand_next_int_bound(rand, 10) == 0) {
-				jrand_next_int_bound(rand, 2); // record13 vs recordCat
-				r.present = true;			   // occupy the slot, item stays empty
-			}
+		case 9: // music disc (1 in 10): record "13" or "cat", stack of 1
+			/* WorldGenDungeons.java:109: on roll 9, a 1-in-10 draw gives one
+			 * disc, record13's item id plus a 0..1 draw (13 or cat);
+			 * Item.java:112-113 record13 = 2000 + 256 =
+			 * 2256, recordCat 2257; ItemRecord.java:9 maxStackSize 1, damage 0.
+			 * Until 2026-11-06 the slot was occupied but left EMPTY
+			 * ("unrepresentable"): the real-Beta map trace (seed 12345, chest
+			 * (29,33,-2) slot 9) showed Beta storing 2256 there. Same draws. */
+			if(jrand_next_int_bound(rand, 10) == 0)
+				r = (struct dungeon_loot) {
+					true,
+					{(uint16_t)(ITEM_RECORD_13 + jrand_next_int_bound(rand, 2)), 0, 1}};
 			break;
 		case 10: // cocoa beans (dye, damage 3)
 			r = (struct dungeon_loot) {true, {ITEM_DYE, 3, 1}};

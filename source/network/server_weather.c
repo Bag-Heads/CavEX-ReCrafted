@@ -640,6 +640,7 @@ void world_lightning_bolt_spawn_w(struct server_local* s,
 		.lightning_state = 2,
 		.bolt_living_time = bolt_living_time,
 		.gameplay_rng = rng,
+		.was_in_water = true, /* Entity.isFirstUpdate, no spawn-in-water splash */
 		.world_slot = w->world_index,
 		.world_generation = w->generation,
 	});
@@ -695,6 +696,25 @@ void server_weather_tick_lightning_bolts_w(struct server_local* s,
 				s->weather.active_bolts[write++] = *b;
 			continue;
 		}
+
+		/* EntityLightningBolt.java:37 -> Entity.java:543-545,168-198:
+		 * inherited water and flow precede all bolt-owned RNG. WeatherEffect
+		 * keeps Entity's .6F x 1.8F box and zero yOffset (Entity.java:36-38).
+		 * The bolt never moves, but flow accumulates into its motion fields. */
+		const double half = (double)(0.6F / 2.0F);
+		double flow[3];
+		bool wet = entity_server_water_flow_impulse(w,
+			b->x - half + 0.001, b->y - (double)-0.4F + 0.001,
+			b->z - half + 0.001, b->x + half - 0.001,
+			b->y + (double)1.8F + (double)-0.4F - 0.001,
+			b->z + half - 0.001, flow);
+		for(int axis = 0; axis < 3; axis++) b->motion[axis] += flow[axis];
+		if(wet && !b->was_in_water) {
+			vec3 at = {(float)b->x, (float)b->y, (float)b->z};
+			server_local_water_entry(s, w, &b->gameplay_rng, at, 0.6F,
+				(float)b->motion[0], (float)b->motion[1], (float)b->motion[2]);
+		}
+		b->was_in_water = wet;
 
 		// State 2 triggers the initial sound pair, which fires on
 		// exactly the bolt's first onUpdate call (state is only ever 2 at

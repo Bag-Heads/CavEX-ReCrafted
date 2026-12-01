@@ -81,7 +81,12 @@ static bool onUseOnBlock(struct server_local* s, struct server_player* actor, st
 		return true; // allocation/join failure: click consumed, nothing
 					 // spawns, stack untouched (droppable per CODESTYLE 1.7)
 
-	it->count--; // [740c583] `--var1.stackSize;`
+	/* [740c583: ItemPainting.onItemUse] consume one; Beta server
+	 * NetServerHandler.handlePlace:342-343 clears the slot at stackSize 0. */
+	if(it->count > 0 && --it->count == 0) {
+		it->id = 0;
+		it->durability = 0;
+	}
 	return true;
 }
 

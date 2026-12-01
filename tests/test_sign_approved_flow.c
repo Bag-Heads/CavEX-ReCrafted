@@ -190,9 +190,16 @@ static void test_layout(void){
  for(int p=0;p<4;p++)for(int row=1;row<=3;row++)for(int col=0;col<10;col++){char ch=osk_sign_page_char(p,row,col);if(ch)seen[(unsigned char)ch]=true;}
  for(int ch=32;ch<127;ch++)assert(seen[ch]);
  for(int compact=0;compact<2;compact++){
-  int x=compact?266:44,y=compact?47:232,w=compact?330:552;struct gutil_button_bounds q,last;
-  assert(osk_sign_key_bounds(x,y,w,compact,0,0,&q));assert(q.width==(compact?81:135)&&q.height==(compact?25:28));
-  assert(osk_sign_key_bounds(x,y,w,compact,4,1,&last));assert(last.x+last.width==596&&last.y==(compact?155:360));
+  /* UI card 16 r2: the sign editor's keyboard boxes -- full rows 180..335 of
+   * the card on rows 24..343. The compact frame below is card 03's 116-px
+   * COMPACT size, which the split sign no longer uses (r3: COMPACT_SMALL on
+   * pane rows 24..111, tests/test_ui_lock_text_routes.c section T); its
+   * rectangles stay pinned here because the size is unchanged. */
+  int x=compact?266:44,y=compact?12:180,w=compact?330:552;struct gutil_button_bounds q,last;
+  /* UI card 03: the shared keyboard -- full tabs are two of the ten 528-px
+   * grid columns, compact tabs a 37-px side column; Backspace ends the grid. */
+  assert(osk_sign_key_bounds(x,y,w,compact,0,0,&q));assert(q.width==(compact?37:102)&&q.height==(compact?26:28));
+  assert(osk_sign_key_bounds(x,y,w,compact,4,1,&last));assert(last.x+last.width==(compact?555:584)&&last.y==(compact?102:308));
   key_click=true;osk_sign_update(&o,x,y,w,compact,true,q.x+q.width+.5F,q.y+1,true,NULL);assert(!buf[0]);
   assert(osk_sign_key_bounds(x,y,w,compact,1,0,&q));osk_sign_update(&o,x,y,w,compact,true,q.x+1,q.y+1,true,NULL);assert(!strcmp(buf,"Q"));
   osk_sign_update(&o,x,y,w,compact,true,last.x+1,last.y+1,true,NULL);assert(!buf[0]);key_click=false;

@@ -1,17 +1,24 @@
 param(
     [Parameter(Mandatory=$true)]
     [string]$WiiHost,
-    [ValidateSet("none","heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m")]
+    [ValidateSet("none","heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m")]
     [string]$Profile = "heartbeat_selftest",
     [switch]$ServiceDiagnostic,
+    [ValidateRange(0,180)]
+    [int]$SoakMinutes = 0,
+    # Local planned route prefix forwarded to stage_wii_dol.ps1.
+    [string]$SoakRoutePrefix = "",
     [Alias("cw-vehicle-kind")]
     [ValidateSet("", "boat", "pig", "cart")]
     [string]$VehicleKind = "",
     [string]$VehicleManifest = "",
     [ValidateRange(8,32)]
     [int]$SaveMigrateRegions = 8,
+    # B5: explicit, data-only upstream fixture; omitted leaves CavEX untouched.
+    [string]$UpstreamSideBySide = "",
+    [string]$UpstreamManifest = "",
     # world_copy_convert (ui-build-1026/T16a): --cw-wcc-variant and the
-    # per-run worlds root id --cw-wcc-root (sd:/apps/CavEX/wcc_runs/<id>,
+    # per-run worlds root id --cw-wcc-root (sd:/apps/cavex-recrafted/wcc_runs/<id>,
     # where the fixture is staged; recover reuses the interrupt run's id).
     [ValidateSet("", "ok", "low_space", "write_error", "interrupt", "recover")]
     [string]$WccVariant = "",
@@ -30,7 +37,14 @@ param(
     [string]$RunId = "",
     [string]$OutRoot = "",
     [string]$DolPath = "",
-    [string]$TargetPath = "sd:/apps/CavEX/boot.dol",
+    [string]$TargetPath = "sd:/apps/cavex-recrafted/boot.dol",
+    [ValidateSet("", "sd", "usb")]
+    [string]$TargetDevice = "",
+    [string]$StageToken = "",
+    # Forwarded to the stage loader; omitted keeps argv[0] = boot.dol.
+    [ValidateScript({ $_ -cmatch '\A(boot\.dol|(sd|usb):/apps/(cavex-recrafted|CavEX)/boot\.dol)\z' })]
+    [string]$Argv0 = "",
+    [switch]$HbcParity,
     [int]$StageConnectTimeoutSeconds = 600,
     [int]$TelemetryConnectTimeoutSeconds = 600,
     [int]$FirstHeartbeatTimeoutSeconds = 45,
@@ -46,6 +60,13 @@ param(
     [string]$ResidencyFault = "",
     [switch]$ReleaseGate,
     [switch]$RequireTntEvidence,
+    # pickup_reload_3m (PICKUP-WII-ROW), forwarded to collect_staged_wii.ps1.
+    # Cut leg: -PickupCut on a fresh world (the collector runs this tree's
+    # fixed tools/wii_power_ble.py hard_cycle; no command is passed in).
+    # Reload leg: -PickupCutResult <cut leg PASS.json> together with
+    # -AutoloadName <the world folder that PASS.json names>.
+    [switch]$PickupCut,
+    [string]$PickupCutResult = "",
     [switch]$LaunchAfterStage,
     [switch]$SkipStageMailboxFetch,
     [switch]$AllowDirty,
@@ -60,8 +81,7 @@ param(
     [int]$PowerCycleTimeoutSeconds = 10,
     # Forwarded to stage_wii_dol.ps1: post-profile_done linger before auto-exit.
     [int]$ExitGraceSeconds = 0,
-    # Forwarded to collect_staged_wii.ps1: override the git-derived build stamp
-    # (needed when tool-only commits move HEAD past the commit baked in the DOL).
+    # Collection identity: explicit, or derived from the exact -DolPath staged below.
     [string]$ExpectedBuild = "",
     # Abort/cleanup hardening (2026-09-02, see Invoke-NeutralizeRunArgs below):
     # how long the neutralize-cw_run_args.txt PUT retries connecting to the
@@ -119,10 +139,61 @@ param(
     # -- e.g. -Set "memory.displaylist_compact=1" for a paired compact-0-vs-1
     # A/B on the same build/seed. Empty array (default): byte-identical to
     # before this param existed.
-    [string[]]$Set = @()
+    [string[]]$Set = @(),
+    # --cw-npj key=value options, ephemeral and specific to the journey profile.
+    [string[]]$Journey = @(),
+    [ValidateSet('run','snapshot','restore')]
+    [string]$JourneyCardStep = 'run',
+    [string]$JourneySavesPath = '',
+    [switch]$RemoteSaves
 )
 
 $ErrorActionPreference = "Stop"
+if($UpstreamSideBySide -or $UpstreamManifest) {
+    if(-not $UpstreamSideBySide -or -not $UpstreamManifest -or
+       $Profile -ne 'save_migrate' -or $NoCollect) {
+        throw 'UpstreamSideBySide and UpstreamManifest require save_migrate with collection enabled'
+    }
+}
+# The TPS census is one world lifetime. This profile deliberately unloads and
+# reloads; keep its journey/heartbeat gates, and use separate profiles for TPS.
+if($Profile -eq 'new_player_journey' -and $TpsCpu) {
+    throw 'new_player_journey runs without -TpsCpu: the TPS observer cannot span its save/quit/reload. Omit -TpsCpu; use far_walk_6m for TPS proof.'
+}
+
+. (Join-Path $PSScriptRoot 'soak_options.ps1')
+Assert-SoakOptions -Profile $Profile -Minutes $SoakMinutes -ServiceDiagnostic:$ServiceDiagnostic
+$soakRouteOptions = Get-SoakRouteOptions -Profile $Profile -Minutes $SoakMinutes -Prefix $SoakRoutePrefix -Seed $Seed -Overrides $Set
+if($soakRouteOptions.Enabled) { $Seed = $soakRouteOptions.Seed }
+# The rig's USB alias is backed by SD; argv0 remains USB for boot-path coverage.
+$pretendUsb = @((($Set -join ',').Split(',')) | Where-Object { $_.Trim() -cmatch '^rig\.pretend_usb=\+?0*1$' }).Count -gt 0
+# Keep DOL, run arguments and saves on the physical storage device.
+$selectedDevice = $TargetDevice
+$pathDevice = ''
+if($PSBoundParameters.ContainsKey('TargetPath')) {
+    if($TargetPath -cnotmatch '^(sd|usb):/') { throw '-TargetPath must start with sd:/ or usb:/' }
+    $pathDevice = $Matches[1]
+}
+$argvDevice = ''
+if($Argv0 -cmatch '^(sd|usb):/') { $argvDevice = $Matches[1] }
+if($pretendUsb) {
+    $argvDevice = 'sd'
+    if(($selectedDevice -and $selectedDevice -ne 'sd') -or ($pathDevice -and $pathDevice -ne 'sd')) {
+        throw 'pretend_usb requires SD TargetDevice and TargetPath'
+    }
+}
+foreach($deviceHint in @($pathDevice, $argvDevice)) {
+    if($deviceHint) {
+        if($selectedDevice -and $selectedDevice -ne $deviceHint) { throw 'Conflicting TargetDevice, TargetPath or Argv0 devices' }
+        $selectedDevice = $deviceHint
+    }
+}
+if(-not $selectedDevice) { $selectedDevice = 'sd' }
+$TargetDevice = $selectedDevice.ToLowerInvariant()
+if(-not $PSBoundParameters.ContainsKey('TargetPath')) { $TargetPath = "${TargetDevice}:/apps/cavex-recrafted/boot.dol" }
+$RunArgsPath = "${TargetDevice}:/apps/cavex-recrafted/cw_run_args.txt"
+if($TargetDevice -eq 'usb' -and (-not $Argv0 -or $Argv0 -eq 'boot.dol')) { $Argv0 = $TargetPath }
+
 if($ServiceDiagnostic -and $Profile -ne "perf_stress_5m") {
     throw "-ServiceDiagnostic requires perf_stress_5m."
 }
@@ -142,6 +213,17 @@ if($ResidencyFault) {
 }
 if($NoCollect -and $RequireResidency) {
     throw "-NoCollect cannot certify required residency or a residency fault."
+}
+if($Profile -eq "pickup_reload_3m") {
+    # Fail before staging, not after a wasted console slot.
+    if([bool]$PickupCut -eq [bool]$PickupCutResult) {
+        throw "pickup_reload_3m needs exactly one of -PickupCut (cut leg, fresh world) or -PickupCutResult (reload leg)."
+    }
+    if([bool]$PickupCutResult -ne [bool]$AutoloadName) {
+        throw "pickup_reload_3m: the reload leg needs -PickupCutResult AND -AutoloadName (the world the cut leg's PASS.json names); the cut leg takes neither."
+    }
+} elseif($PickupCut -or $PickupCutResult) {
+    throw "-PickupCut/-PickupCutResult are allowed only for pickup_reload_3m."
 }
 if($Profile -eq "none" -and $RequireResidency) {
     throw "Profile none cannot certify required residency."
@@ -168,7 +250,7 @@ $profilePinnedSeedProfiles = @(
     "far_walk_6m", "keepup_walk_6m", "split_anchor_6m",
     "far_idle_2m", "perf_stress_5m", "split_play_8m", "redstone_clock_2m",
     "split_recovery_6m", "split_portal_quit_4m", "split_dims_6m", "mob_motion_2m", "host_vehicle_smoke_8m",
-    "pool_selftest_3m", "split_regrow_8m", "split_offer_piston_2m", "save_reload_3m"
+    "pool_selftest_3m", "split_regrow_8m", "split_offer_piston_2m", "save_reload_3m", "split_menus_perf_5m"
 )
 $hasSeed = -not [string]::IsNullOrWhiteSpace($Seed)
 if($Profile -in $measurementProfiles -and -not $hasSeed -and -not $AllowUnseeded) {
@@ -192,6 +274,24 @@ $RunId += $seedSuffix
 if([string]::IsNullOrWhiteSpace($DolPath)) {
     $DolPath = Join-Path $RepoRoot "CaveWii_v2.dol"
 }
+# This local-only admission precedes journey/card helpers and any Wii contact.
+$soakRoutePlan = Get-SoakRoutePlan -Profile $Profile -Minutes $SoakMinutes -Prefix $SoakRoutePrefix -Seed $Seed -DolPath $DolPath -RemotePrefix 'unused' -Overrides $Set -AutoloadName $AutoloadName
+if(-not $NoCollect -and $JourneyCardStep -eq 'run' -and
+   [string]::IsNullOrWhiteSpace($ExpectedBuild)) {
+    $buildIds = @()
+    if($soakRoutePlan -or (Test-Path -LiteralPath $DolPath -PathType Leaf)) {
+        $buildBytes = if($soakRoutePlan) { $soakRoutePlan.DolBytes } else { [System.IO.File]::ReadAllBytes($DolPath) }
+        $dolText = [System.Text.Encoding]::ASCII.GetString($buildBytes)
+        $buildIds = @([regex]::Matches($dolText,
+            'CaveWii \(impl\. B1\.7\.3\) ([0-9a-f]+(?:\+[0-9a-f]+)?_[0-9]{2}\.[0-9]{2})(?=\x00|\r|\n|$)') |
+            ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    }
+    if($buildIds.Count -ne 1) {
+        throw "-ExpectedBuild is required: staged -DolPath must contain exactly one distinct embedded build ID."
+    }
+    $ExpectedBuild = $buildIds[0]
+    Write-Host "[run-staged] expected_build=$ExpectedBuild from staged artifact $DolPath"
+}
 if($StageMailboxConnectTimeoutSeconds -le 0) {
     $StageMailboxConnectTimeoutSeconds = $StageConnectTimeoutSeconds
 }
@@ -200,6 +300,38 @@ if([string]::IsNullOrWhiteSpace($OutRoot)) {
     $OutRoot = Join-Path $RepoRoot "tmp\wii_runs\$RunId"
 }
 New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
+if($soakRoutePlan) {
+    $snapshot = Save-SoakRouteSnapshot -Plan $soakRoutePlan -Directory (Join-Path $OutRoot 'admitted-soak')
+    $SoakRoutePrefix = $snapshot.Prefix
+    $DolPath = $snapshot.DolPath
+}
+if($Profile -eq 'new_player_journey' -or $Journey.Count -gt 0 -or
+   $JourneyCardStep -ne 'run' -or $JourneySavesPath -or $RemoteSaves) {
+    . (Join-Path $PSScriptRoot 'new_player_card_step.ps1')
+    if($RemoteSaves) {
+        if($Profile -ne 'new_player_journey' -or $JourneySavesPath) { throw 'RemoteSaves requires new_player_journey and excludes JourneySavesPath' }
+        $cardPython = if($Python) { $Python } else { (Get-Command python -ErrorAction Stop).Source }
+        $cardPhase = if($JourneyCardStep -eq 'run') { 'check' } else { $JourneyCardStep }
+        $cardArgs = @((Join-Path $PSScriptRoot 'new_player_card.py'), $cardPhase,
+            '--backup', (Join-Path $OutRoot 'journey_saves'), '--run-id', $RunId,
+            '--remote', $WiiHost, '--device', $TargetDevice, '--port', "$StagePort")
+        if($JourneyCardStep -eq 'restore') { $cardArgs += @('--tape', (Join-Path $OutRoot 'telemetry.ndjson')) }
+        $previousToken = $env:CW_STAGE_TOKEN
+        try {
+            if($StageToken) { $env:CW_STAGE_TOKEN = $StageToken }
+            & $cardPython @cardArgs
+            $cardExit = $LASTEXITCODE
+        } finally {
+            $env:CW_STAGE_TOKEN = $previousToken
+        }
+        if($cardExit -ne 0) { throw "Journey card $cardPhase failed; preserve the snapshot" }
+    } else {
+        Invoke-NpjCardStep -Step $JourneyCardStep -SavesPath $JourneySavesPath -RunId $RunId -OutRoot $OutRoot -Python $Python -Profile $Profile -RemoteSaves:$RemoteSaves -WiiHost $WiiHost
+    }
+    if($JourneyCardStep -ne 'run') { exit 0 }
+    Assert-NpjJourneyOptions -Profile $Profile -Journey $Journey
+}
+
 
 Write-Host "[run-staged] run_id=$RunId profile=$Profile"
 Write-Host "[run-staged] requirement: launch 'DOL Stage Server' on the Wii first"
@@ -259,28 +391,30 @@ Assert-PowerCycleConfigured
 
 function Get-StageMailboxOutName {
     param([string]$RemotePath)
+    # Preserve established local report names for either device.
+    if($RemotePath.StartsWith("usb:/")) { $RemotePath = "sd:/" + $RemotePath.Substring(5) }
     # SEQ-SUFFIXED hang reports (source/platform/watchdog.h wd_report_path_for_seq).
     # wd_write_report opens with fopen("w"), which truncates, so before 2026-07-29 report N
     # destroyed report N-1 -- the 2026-07-29 card read seq=6, five reports lost. Reports
     # 2..WD_REPORT_SEQ_MAX now carry the suffix; report 1 keeps the canonical name handled
     # by the switch below. Matched by pattern rather than 14 more switch arms, and BEFORE
     # the switch so the generic default cannot claim them.
-    if($RemotePath -match '^sd:/(apps/CavEX/)?hang_report_(\d+)\.txt$') {
+    if($RemotePath -match '^sd:/apps/cavex-recrafted/(diagnostics/)?hang_report_(\d+)\.txt$') {
         $fallbackTag = ""
         if($matches[1]) { $fallbackTag = "_fallback" }
         return "previous_hang_report_$($matches[2])$fallbackTag.txt"
     }
     switch($RemotePath) {
-        "sd:/cw_boot_trace.txt" { return "previous_cw_boot_trace.txt" }
-        "sd:/cw_tel_trace.txt" { return "previous_cw_tel_trace.txt" }
-        "sd:/hang_report.txt" { return "previous_hang_report.txt" }
-        "sd:/fbguard_report.txt" { return "previous_fbguard_report.txt" }
+        "sd:/apps/cavex-recrafted/cw_boot_trace.txt" { return "previous_cw_boot_trace.txt" }
+        "sd:/apps/cavex-recrafted/cw_tel_trace.txt" { return "previous_cw_tel_trace.txt" }
+        "sd:/apps/cavex-recrafted/hang_report.txt" { return "previous_hang_report.txt" }
+        "sd:/apps/cavex-recrafted/fbguard_report.txt" { return "previous_fbguard_report.txt" }
         # App-dir FALLBACK reports, written when the sd:/ root open fails (see
         # source/platform/hw_telemetry.h HW_TELEMETRY_*_REPORT_FALLBACK_PATH). Named apart
         # from the primaries so a run that produced both does not overwrite one with the
         # other -- the report's own "id build=... boot=..." line says which boot wrote it.
-        "sd:/apps/CavEX/hang_report.txt" { return "previous_hang_report_fallback.txt" }
-        "sd:/apps/CavEX/fbguard_report.txt" { return "previous_fbguard_report_fallback.txt" }
+        "sd:/apps/cavex-recrafted/diagnostics/hang_report.txt" { return "previous_hang_report_fallback.txt" }
+        "sd:/apps/cavex-recrafted/diagnostics/fbguard_report.txt" { return "previous_fbguard_report_fallback.txt" }
         "sd:/lighting_bench.txt" { return "previous_lighting_bench.txt" }
         default {
             return $RemotePath.Replace("sd:/", "sd_").Replace("/", "_").Replace("\", "_").Replace(":", "")
@@ -300,8 +434,10 @@ function Collect-StageMailbox {
         "-WiiHost", $WiiHost,
         "-Port", "$StagePort",
         "-ConnectTimeoutSeconds", "$StageMailboxConnectTimeoutSeconds",
-        "-OutFile", $manifestFile
+        "-OutFile", $manifestFile,
+        "-Device", $TargetDevice
     )
+    if($StageToken) { $manifestArgs += @("-StageToken", $StageToken) }
     & (Get-Command powershell, pwsh -ErrorAction SilentlyContinue | Select-Object -First 1) @manifestArgs
     if($LASTEXITCODE -ne 0) {
         throw "get_wii_stage_manifest.ps1 failed with exit code $LASTEXITCODE"
@@ -322,16 +458,18 @@ function Collect-StageMailbox {
     $reportSeqMax = 8 # KEEP IN STEP with WD_REPORT_SEQ_MAX
     $seqReports = @()
     foreach($seq in 2..$reportSeqMax) {
-        $seqReports += "sd:/hang_report_$seq.txt"
-        $seqReports += "sd:/apps/CavEX/hang_report_$seq.txt"
+        $seqReports += "sd:/apps/cavex-recrafted/hang_report_$seq.txt"
+        $seqReports += "sd:/apps/cavex-recrafted/diagnostics/hang_report_$seq.txt"
     }
-    foreach($remote in (@(
-        "sd:/cw_boot_trace.txt",
-        "sd:/cw_tel_trace.txt",
-        "sd:/hang_report.txt",
-        "sd:/fbguard_report.txt",
-        "sd:/apps/CavEX/hang_report.txt",
-        "sd:/apps/CavEX/fbguard_report.txt",
+    $mailboxPaths = @(
+        "sd:/apps/cavex-recrafted/cw_boot_trace.txt",
+        "sd:/apps/cavex-recrafted/cw_tel_trace.txt",
+        "sd:/apps/cavex-recrafted/hang_report.txt",
+        "sd:/apps/cavex-recrafted/fbguard_report.txt",
+        "sd:/apps/cavex-recrafted/fault_report.txt",
+        "sd:/apps/cavex-recrafted/diagnostics/fault_report.txt",
+        "sd:/apps/cavex-recrafted/diagnostics/hang_report.txt",
+        "sd:/apps/cavex-recrafted/diagnostics/fbguard_report.txt",
         "sd:/lighting_bench.txt",
         # The stage server's OWN previous-boot trace (main.c boot_trace_rotate(),
         # tools/wii_stage_server/source/stage_manifest_paths.h
@@ -341,16 +479,20 @@ function Collect-StageMailbox {
         # the same reason -- pulled BEFORE this run stages/relaunches anything,
         # so a card holding an older stage server's copy is still collected.
         "sd:/previous_cw_stage_boot.txt"
-    ) + $seqReports)) {
+    ) + $seqReports
+    if($TargetDevice -eq "usb") {
+        $mailboxPaths = @($mailboxPaths | Where-Object { $_.StartsWith("sd:/apps/cavex-recrafted/") } | ForEach-Object { "usb:/" + $_.Substring(4) })
+    }
+    foreach($remote in $mailboxPaths) {
         # The seq-suffixed reports are OPTIONAL for the same reason the app-dir fallbacks
         # are: a stage server built before they joined stage_manifest_paths.h cannot list
         # them, and a missing one must not fail an otherwise-collectable hardware run. The
         # stage server's own previous-boot trace is OPTIONAL for the identical reason: a
         # stage server built before it joined stage_manifest_paths.h cannot list it either.
-        $optional = $remote.StartsWith("sd:/apps/CavEX/") -or
+        $optional = $remote -match "^(sd|usb):/apps/cavex-recrafted/" -or
             ($remote -match 'hang_report_\d+\.txt$') -or
             ($remote -eq "sd:/previous_cw_stage_boot.txt") -or
-            ($remote -eq "sd:/cw_tel_trace.txt")
+            ($remote -eq "sd:/apps/cavex-recrafted/cw_tel_trace.txt")
         $entry = @($manifest.files | Where-Object { $_.path -eq $remote }) | Select-Object -First 1
         if($null -eq $entry) {
             if($optional) {
@@ -374,9 +516,19 @@ function Collect-StageMailbox {
             "-RemotePath", $remote,
             "-OutFile", $outFile
         )
+        if($StageToken) { $fetchArgs += @("-StageToken", $StageToken) }
         & (Get-Command powershell, pwsh -ErrorAction SilentlyContinue | Select-Object -First 1) @fetchArgs
         if($LASTEXITCODE -ne 0) {
             throw "fetch_wii_stage_file.ps1 failed for ${remote} with exit code $LASTEXITCODE"
+        }
+        if((Split-Path -Leaf $outFile) -eq "previous_cw_tel_trace.txt") {
+            try {
+                $tracePython = if($Python) { $Python } else { (Get-Command python -ErrorAction Stop).Source }
+                & $tracePython (Join-Path $RepoRoot "tools\file_previous_tel_trace.py") --trace $outFile --runs-root (Split-Path -Parent $OutRoot) --current-out $OutRoot
+                if($LASTEXITCODE -ne 0) { Write-Warning "previous telemetry trace filing exited $LASTEXITCODE" }
+            } catch {
+                Write-Warning "previous telemetry trace filing failed: $_"
+            }
         }
         $fetched++
     }
@@ -424,7 +576,7 @@ if($SkipStageMailboxFetch) {
 # CWSTAGE4R temp+rename write does not require the target to pre-exist
 # (tools/wii_stage_server/source/main.c's `remove(target)` before the
 # rename tolerates a missing file -- confirmed by reading that handler: it
-# always writes a fresh sd:/apps/CavEX/cw_run_args.txt.tmp, verifies
+# always writes a fresh sd:/apps/cavex-recrafted/cw_run_args.txt.tmp, verifies
 # its sha256, then does `remove(target); rename(tmp, target)` unconditionally,
 # the SAME truncate-then-atomic-replace path for every CWSTAGE4/CWSTAGE4R
 # write -- never an append), so a spurious neutralize on an already-clean
@@ -438,14 +590,60 @@ if($SkipStageMailboxFetch) {
 # unwinding this parent's `try` -- in that case, neutralize by hand:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\put_wii_stage_file.ps1 `
 #     -WiiHost <host> -LocalPath <a file containing just "#"> `
-#     -RemotePath sd:/apps/CavEX/cw_run_args.txt -Replace $true
+#     -RemotePath sd:/apps/cavex-recrafted/cw_run_args.txt -Replace $true
 # or simply rerun this script, which stages a fresh, valid cw_run_args.txt
 # over the stale one.
 $script:runArmed = $false
 $script:skipNeutralize = $false
+$script:upstreamPending = $false
+
+function Invoke-UpstreamFixture {
+    param([string]$Phase)
+    $fixturePython = if($Python) { $Python } else { (Get-Command python -ErrorAction Stop).Source }
+    $fixtureArgs = @((Join-Path $PSScriptRoot 'upstream_side_by_side.py'), $Phase,
+        '--remote', $WiiHost, '--device', $TargetDevice, '--port', "$StagePort",
+        '--receipt', (Join-Path $OutRoot 'upstream-side-by-side'), '--run-id', $RunId)
+    if($Phase -eq 'prepare') { $fixtureArgs += @('--source', $UpstreamSideBySide, '--manifest', $UpstreamManifest) }
+    if($Phase -eq 'wait') { $fixtureArgs += @('--wait-seconds', "$StageConnectTimeoutSeconds") }
+    $previousToken = $env:CW_STAGE_TOKEN
+    try {
+        if($StageToken) { $env:CW_STAGE_TOKEN = $StageToken }
+        & $fixturePython @fixtureArgs
+        if($LASTEXITCODE -ne 0) { throw "Upstream fixture $Phase failed (exit $LASTEXITCODE)" }
+    } finally {
+        $env:CW_STAGE_TOKEN = $previousToken
+    }
+}
+
+function Complete-UpstreamFixture {
+    if(-not $script:upstreamPending) { return }
+    $script:upstreamPending = $false
+    if(-not (Test-Path -LiteralPath (Join-Path $OutRoot 'upstream-side-by-side/before.json'))) { return }
+    $fixtureErrors = @()
+    try { Invoke-UpstreamFixture 'wait' } catch { $fixtureErrors += "$_" }
+    if($fixtureErrors.Count -eq 0) {
+        try { Invoke-UpstreamFixture 'verify' } catch { $fixtureErrors += "$_" }
+        try { Invoke-UpstreamFixture 'cleanup' } catch { $fixtureErrors += "$_" }
+    }
+    if($fixtureErrors.Count -gt 0) {
+        $telemetryVerdict = $null
+        $telemetryPass = Join-Path $OutRoot 'PASS.json'
+        $telemetryFail = Join-Path $OutRoot 'FAIL.json'
+        if(Test-Path -LiteralPath $telemetryPass) {
+            $telemetryVerdict = Get-Content -Raw -LiteralPath $telemetryPass | ConvertFrom-Json
+            Move-Item -LiteralPath $telemetryPass -Destination (Join-Path $OutRoot 'upstream-telemetry-PASS.json')
+        } elseif(Test-Path -LiteralPath $telemetryFail) {
+            $telemetryVerdict = Get-Content -Raw -LiteralPath $telemetryFail | ConvertFrom-Json
+        }
+        @{status='FAIL'; reason='upstream_side_by_side'; run_id=$RunId;
+          errors=$fixtureErrors; telemetry=$telemetryVerdict} | ConvertTo-Json -Depth 20 |
+            Set-Content -LiteralPath $telemetryFail -Encoding UTF8
+        throw ($fixtureErrors -join '; ')
+    }
+}
 
 function Invoke-NeutralizeRunArgs {
-    Write-Warning "[run-staged] run did not reach normal completion -- neutralizing sd:/apps/CavEX/cw_run_args.txt via the stage server so no stale profile arms the next boot"
+    Write-Warning "[run-staged] run did not reach normal completion -- neutralizing $RunArgsPath via the stage server so no stale profile arms the next boot"
     $neutralFile = [System.IO.Path]::GetTempFileName()
     try {
         [System.IO.File]::WriteAllText($neutralFile, "#`n", [System.Text.Encoding]::ASCII)
@@ -457,7 +655,7 @@ function Invoke-NeutralizeRunArgs {
             "-Port", "$StagePort",
             "-ConnectTimeoutSeconds", "$NeutralizeConnectTimeoutSeconds",
             "-LocalPath", $neutralFile,
-            "-RemotePath", "sd:/apps/CavEX/cw_run_args.txt"
+            "-RemotePath", $RunArgsPath
             # No -Replace: put_wii_stage_file.ps1's own [bool]$Replace already
             # defaults to $true (CWSTAGE4R, replace-existing), which is what we
             # want here. Passing a string like "True" through a -File CLI
@@ -468,6 +666,7 @@ function Invoke-NeutralizeRunArgs {
             # while writing this, so the default is relied on deliberately,
             # not by oversight.
         )
+        if($StageToken) { $putArgs += @("-StageToken", $StageToken) }
         & (Get-Command powershell, pwsh -ErrorAction SilentlyContinue | Select-Object -First 1) @putArgs
         if($LASTEXITCODE -ne 0) {
             Write-Warning "[run-staged] neutralize PUT failed (exit $LASTEXITCODE) -- cw_run_args.txt may still be armed; clear it by hand (or rerun this script) before the next boot"
@@ -483,6 +682,14 @@ function Invoke-NeutralizeRunArgs {
 
 try {
 
+if($UpstreamSideBySide) {
+    if(Test-Path -LiteralPath (Join-Path $OutRoot 'upstream-side-by-side')) {
+        throw 'Upstream fixture requires a fresh receipt; preserve any unfinished receipt for recovery'
+    }
+    $script:upstreamPending = $true
+    Invoke-UpstreamFixture 'prepare'
+}
+
 $stageArgs = @(
     "-NoProfile",
     "-ExecutionPolicy", "Bypass",
@@ -490,6 +697,7 @@ $stageArgs = @(
     "-WiiHost", $WiiHost,
     "-DolPath", $DolPath,
     "-TargetPath", $TargetPath,
+    "-TargetDevice", $TargetDevice,
     "-Profile", $Profile,
     "-SaveMigrateRegions", "$SaveMigrateRegions",
     "-PortalRemainingTicks", "$PortalRemainingTicks",
@@ -502,7 +710,11 @@ $stageArgs = @(
     "-ChunkDelayMs", "$ChunkDelayMs",
     "-AssumeServerRunning"
 )
+if($SoakMinutes) { $stageArgs += @("-SoakMinutes", "$SoakMinutes") }
+if($SoakRoutePrefix) { $stageArgs += @("-SoakRoutePrefix", $SoakRoutePrefix) }
 if($VehicleKind) { $stageArgs += @("-VehicleKind", $VehicleKind, "-VehicleManifest", $VehicleManifest) }
+if($Argv0) { $stageArgs += @("-Argv0", $Argv0) }
+if($HbcParity) { $stageArgs += "-HbcParity" }
 if($ServiceDiagnostic) { $stageArgs += "-ServiceDiagnostic" }
 if($PoolPlacement) { $stageArgs += @("-PoolPlacement", $PoolPlacement) }
 # T16a: only when set -- an empty string through -File is a MissingArgument.
@@ -543,6 +755,7 @@ if($TpsCpu) { $stageArgs += "-TpsCpu" }
 if($Settle) { $stageArgs += "-Settle" }
 if($CarveCensus) { $stageArgs += "-CarveCensus" }
 if($TelemetryNonBlock) { $stageArgs += "-TelemetryNonBlock" }
+if($Journey.Count -gt 0) { $stageArgs += @("-Journey", ($Journey -join ",")) }
 if($Set.Count -gt 0) {
     # ONE "-Set" token, comma-joined (never repeated "-Set ... -Set ..."):
     # $stageArgs crosses into a CHILD powershell.exe's raw argv (line ~447's
@@ -560,6 +773,7 @@ Write-Host "[run-staged] staging DOL and cw_run_args.txt via ${WiiHost}:$StagePo
 # $script:runArmed comment above (a failed/partial stage attempt is exactly
 # one of the "fails before launch" cases the neutralize path exists for).
 $script:runArmed = $true
+if($StageToken) { $stageArgs += @("-StageToken", $StageToken) }
 & (Get-Command powershell, pwsh -ErrorAction SilentlyContinue | Select-Object -First 1) @stageArgs
 if($LASTEXITCODE -ne 0) {
     throw "stage_wii_dol.ps1 failed with exit code $LASTEXITCODE"
@@ -594,15 +808,24 @@ $collectArgs = @(
     "-RunId", $RunId,
     "-Profile", $Profile,
     "-TelemetryPort", "$TelemetryPort",
+    "-StagePort", "$StagePort",
+    "-Device", $TargetDevice,
     "-ConnectTimeout", "$TelemetryConnectTimeoutSeconds",
     "-FirstHeartbeatTimeoutSeconds", "$FirstHeartbeatTimeoutSeconds",
     "-StaleTimeoutSeconds", "$StaleTimeoutSeconds",
     "-OutRoot", $OutRoot
 )
+# Collection resolves physical report paths, while staging preserves launch argv0.
+$collectArgv0 = if($pretendUsb) { $Argv0 -creplace '^usb:/', 'sd:/' } else { $Argv0 }
+if($collectArgv0) { $collectArgs += @("-Argv0", $collectArgv0) }
+if($Journey.Count -gt 0) { $collectArgs += @("-Journey", ($Journey -join ",")) }
+if($SoakMinutes) { $collectArgs += @("-SoakMinutes", "$SoakMinutes") }
 if($VehicleKind) { $collectArgs += @("-VehicleKind", $VehicleKind, "-VehicleManifest", $VehicleManifest) }
 if($ServiceDiagnostic) { $collectArgs += "-ServiceDiagnostic" }
 if($ReleaseGate) { $collectArgs += "-ReleaseGate" }
 if($RequireTntEvidence) { $collectArgs += "-RequireTntEvidence" }
+if($PickupCut) { $collectArgs += "-PickupCut" }
+if($PickupCutResult) { $collectArgs += @("-PickupCutResult", $PickupCutResult) }
 if($RequireResidency) { $collectArgs += "-RequireResidency" }
 if($ResidencyRequireMoving.Count -gt 0) {
     $collectArgs += @("-ResidencyRequireMoving", ($ResidencyRequireMoving -join ","))
@@ -616,12 +839,14 @@ if(-not [string]::IsNullOrWhiteSpace($ExpectedBuild)) {
     $collectArgs += @("-ExpectedBuild", $ExpectedBuild)
 }
 
+if($StageToken) { $collectArgs += @("-StageToken", $StageToken) }
 & (Get-Command powershell, pwsh -ErrorAction SilentlyContinue | Select-Object -First 1) @collectArgs
 $collectExit = $LASTEXITCODE
 if($PowerCycleOnFailure -and $collectExit -ne 0) {
     Write-Warning "[run-staged] collection failed; invoking configured Wii power-cycle hook"
     Invoke-ConfiguredPowerCycle
 }
+Complete-UpstreamFixture
 
 # Heartbeat-evidence check (see the $script:skipNeutralize comment above): a
 # PASS verdict requires profile_done, unreachable without at least one
@@ -650,7 +875,11 @@ if(Test-Path $passPath) {
 exit $collectExit
 
 } finally {
-    if($script:runArmed -and -not $script:skipNeutralize) {
-        Invoke-NeutralizeRunArgs
+    try {
+        Complete-UpstreamFixture
+    } finally {
+        if($script:runArmed -and -not $script:skipNeutralize) {
+            Invoke-NeutralizeRunArgs
+        }
     }
 }

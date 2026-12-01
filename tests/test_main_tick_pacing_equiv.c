@@ -274,13 +274,17 @@ static void obs_world(uint64_t* h, const struct server_world* w) {
 	OBS(2, w->light_seed_n); OBS(2, w->light_undo_n); OBS(2, w->light_pin_n);
 	OBS(2, w->light_frontier_live); OBS(2, w->light_fault); OBS(2, w->light_fault_reason);
 	for(size_t k = 0; k < w->light_seed_n; k++) {
-		OBS(2, w->light_seeds[k].x); OBS(2, w->light_seeds[k].y); OBS(2, w->light_seeds[k].z);
+		const struct world_modification_entry* sk = server_world_light_seed_at(w, k);
+		OBS(2, sk->x); OBS(2, sk->y); OBS(2, sk->z);
 	}
 	for(size_t k = 0; k < w->light_undo_n; k++) {
-		OBS(2, w->light_undo[k].x); OBS(2, w->light_undo[k].z);
-		h[2] = g9io_fnv(h[2], w->light_undo[k].sky, WORLD_HEIGHT / 2);
+		const struct server_light_undo* uk = server_world_light_undo_at(w, k);
+		OBS(2, uk->x); OBS(2, uk->z);
+		h[2] = g9io_fnv(h[2], uk->sky, WORLD_HEIGHT / 2);
 	}
-	h[2] = g9io_fnv(h[2], w->light_pins, w->light_pin_n * sizeof *w->light_pins);
+	/* byte-sequential FNV: the same digest as over the old contiguous array */
+	for(size_t k = 0; k < w->light_pin_n; k++)
+		h[2] = g9io_fnv(h[2], server_world_light_pin_at(w, k), sizeof(int64_t));
 	dict_server_chunks_it_t it;
 	for(dict_server_chunks_it(it, w->chunks); !dict_server_chunks_end_p(it);
 		dict_server_chunks_next(it)) {

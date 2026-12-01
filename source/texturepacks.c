@@ -23,39 +23,96 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
-#include "util.h" /* path_from_sd_root: launcher-independent pack compare */
+#include "util.h" /* path_from_root: launcher-independent pack compare */
 #include "parson/parson.h"
 #include "platform/tex_beta_layout.h" /* the raw-jar layout rule */
 
-size_t texturepacks_list(const char* dir, string_t* out, size_t max) {
-	if(!dir || !out || max == 0)
-		return 0;
-
-	DIR* d = opendir(dir);
-	if(!d)
-		return 0;
-
-	size_t n = 0;
-	struct dirent* e;
-	while(n < max && (e = readdir(d))) {
-		if(e->d_name[0] == '.') // skip ".", "..", and hidden entries
-			continue;
-
+/* A pack may be partial; any one of the three familiar roots identifies it. */
+static bool pack_has_art(const char* dir) {
+	static const char* const roots[] = {"terrain.png", "pack.png", "gui"};
+	for(size_t i = 0; i < 3; i++) {
 		string_t path;
-		string_init_printf(path, "%s/%s", dir, e->d_name);
+		string_init_printf(path, "%s/%s", dir, roots[i]);
 		struct stat st;
-		bool is_dir
-			= stat(string_get_cstr(path), &st) == 0 && S_ISDIR(st.st_mode);
+		bool found = stat(string_get_cstr(path), &st) == 0
+			&& (i == 2 ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
 		string_clear(path);
-
-		if(is_dir) {
-			string_init_set_str(out[n], e->d_name);
-			n++;
-		}
+		if(found) return true;
 	}
+	return false;
+}
 
+static bool pack_zip_name(const char* name) {
+	const char* ext = strrchr(name, '.');
+	return ext && !strcasecmp(ext, ".zip");
+}
+
+size_t texturepacks_list(const char* dir, string_t* out, size_t max) {
+	if(!dir || !out || max == 0) return 0;
+	DIR* d = opendir(dir);
+	if(!d) return 0;
+	size_t n = 0;
+	bool overflow = false;
+	struct dirent* e;
+	while((e = readdir(d))) {
+		if(e->d_name[0] == '.' || !strcmp(e->d_name, "__MACOSX")) continue;
+		string_t path, name;
+		string_init_printf(path, "%s/%s", dir, e->d_name);
+		string_init_set_str(name, e->d_name);
+		struct stat st;
+		bool exists = stat(string_get_cstr(path), &st) == 0;
+		bool is_dir = exists && S_ISDIR(st.st_mode);
+		if(is_dir && !pack_has_art(string_get_cstr(path))) {
+			DIR* children = opendir(string_get_cstr(path));
+			string_t child_name;
+			string_init(child_name);
+			size_t matches = 0;
+			struct dirent* c;
+			while(children && (c = readdir(children))) {
+				if(c->d_name[0] == '.' || !strcmp(c->d_name, "__MACOSX")) continue;
+				string_t child;
+				string_init_printf(child, "%s/%s", string_get_cstr(path), c->d_name);
+				struct stat cs;
+				if(stat(string_get_cstr(child), &cs) == 0 && S_ISDIR(cs.st_mode)
+				   && pack_has_art(string_get_cstr(child))) {
+					matches++;
+					string_set_str(child_name, c->d_name);
+				}
+				string_clear(child);
+			}
+			if(children) closedir(children);
+			if(matches == 1) string_cat_printf(name, "/%s", string_get_cstr(child_name));
+			string_clear(child_name);
+		}
+		if(is_dir || (exists && S_ISREG(st.st_mode) && pack_zip_name(e->d_name))) {
+			/* Keep the first max names in sorted order even if readdir is unordered. */
+			size_t at = n;
+			if(n == max) {
+				overflow = true;
+				at = max - 1;
+				if(strcmp(string_get_cstr(name), string_get_cstr(out[at])) >= 0)
+					goto next;
+				string_set(out[at], name);
+			} else {
+				string_init_set(out[n++], name);
+			}
+			while(at > 0 && strcmp(string_get_cstr(out[at - 1]), string_get_cstr(out[at])) > 0) {
+				string_swap(out[at - 1], out[at]);
+				at--;
+			}
+		}
+next:
+		string_clear(name);
+		string_clear(path);
+	}
 	closedir(d);
+	if(overflow) {
+		/* Reserved disabled row: a finite menu must never hide overflow silently. */
+		string_set_str(out[max - 1], ".pack-list-full");
+		fprintf(stderr, "[texturepacks] list limit reached (%zu); overflow row shown\n", max);
+	}
 	return n;
 }
 
@@ -169,13 +226,13 @@ static bool texturepacks_carries_audio(const char* directory) {
 
 /* The config may hold either the relative form the screen writes
  * ("texturepacks/<name>") or the absolute field-mitigation form
- * ("sd:/texturepacks/<name>") -- both name the same pack. Same normalisation
+ * ("<root>/texturepacks/<name>") -- both name the same pack. Same normalisation
  * the screen's active-row highlight uses (screen_texturepacks.c), so "is this
  * already my selection?" cannot answer differently in the two places.
  * Unconditional: both sides get the same treatment, so equality is unaffected
  * on PC. */
 /* The anchored form of `value` WITHOUT a buffer: the only thing
- * path_from_sd_root adds is a literal "sd:/" prefix in front of a relative
+ * path_from_root adds is a literal "<root>/" prefix in front of a relative
  * value, so two values are equal after anchoring exactly when they are equal
  * with that prefix removed from whichever side carries it.
  *
@@ -185,16 +242,14 @@ static bool texturepacks_carries_audio(const char* directory) {
  * answered NO_CHANGE for a real change -- the player's pick silently ignored.
  * Comparing the complete roots has no length limit at all.
  *
- * "sd:/" is stripped only when what follows is itself relative -- i.e. only
- * when path_from_sd_root could have PRODUCED it. "sd:/usb:/x" or "sd://x"
+ * "<root>/" is stripped only when what follows is itself relative -- i.e. only
+ * when path_from_root could have PRODUCED it. "<root>/usb:/x" or "<root>//x"
  * compare verbatim, which is what the anchoring comparison did. */
 static const char* pack_value_unanchored(const char* value) {
-	if(strncmp(value, "sd:/", 4) != 0)
-		return value;
-	const char* rest = value + 4;
-	if(strchr(rest, ':') || rest[0] == '/')
-		return value;
-	return rest;
+    size_t n = strlen(storage_home());
+    if(strncmp(value, storage_home(), n) || value[n] != '/') return value;
+    const char* rest = value + n + 1;
+    return storage_relative_path(rest) ? rest : value;
 }
 
 bool texturepacks_value_eq(const char* a, const char* b) {
@@ -205,7 +260,7 @@ bool texturepacks_value_eq(const char* a, const char* b) {
 
 #define pack_value_eq texturepacks_value_eq
 
-/* The SD-anchored directory a pack value names, or NULL when it is unusable.
+/* The selected-root directory a pack value names, or NULL when it is unusable.
  * A partial pack may omit files, but the pack directory itself must exist --
  * otherwise the fallback loader can falsely report success. */
 static const char* pack_directory(const char* pack, char* buf, size_t size) {
@@ -213,15 +268,13 @@ static const char* pack_directory(const char* pack, char* buf, size_t size) {
 		return NULL;
 	const char* directory = pack;
 #ifdef PLATFORM_WII
-	if(strlen(pack) + sizeof("sd:/") > size)
-		return NULL;
-	directory = path_from_sd_root(pack, buf, size);
+	directory = path_from_root(pack, buf, size);
 #else
 	(void)buf;
 	(void)size;
 #endif
 	struct stat st;
-	if(stat(directory, &st) != 0 || !S_ISDIR(st.st_mode))
+	if(!directory || stat(directory, &st) != 0 || !S_ISDIR(st.st_mode))
 		return NULL;
 	return directory;
 }
@@ -301,6 +354,24 @@ struct pack_write {
 	const char* fallback;
 };
 
+/* RELOADBEAT r2: a failed Apply re-runs the loader once more (the rollback
+ * below), back to back with the failed one, under the same WDM_PACK_RELOAD.
+ * main.c registers its loaders' service (extern-declared there); the
+ * rollback pumps it around that second reload so main's heartbeat keeps its
+ * cadence across the hand-over. NULL (tests, other callers) = no-op. Nothing
+ * restored, reloaded or saved changes. */
+void texturepacks_set_service(void (*fn)(void*), void* ctx);
+static void (*s_txn_service)(void*);
+static void* s_txn_service_ctx;
+void texturepacks_set_service(void (*fn)(void*), void* ctx) {
+	s_txn_service = fn;
+	s_txn_service_ctx = ctx;
+}
+static void texturepacks_service_pump(void) {
+	if(s_txn_service)
+		s_txn_service(s_txn_service_ctx);
+}
+
 static enum texturepacks_result pack_transaction(struct config* config,
 												 const char* config_path,
 												 texturepack_reload_fn reload,
@@ -334,7 +405,10 @@ static enum texturepacks_result pack_transaction(struct config* config,
 	bool prepared = true;
 	for(size_t i = 0; i < count && prepared; i++) {
 		attempted = i + 1;
-		prepared = config_set_string(config, writes[i].key, writes[i].value);
+		/* Persist the portable choice, including legacy callers which pass
+		 * an anchored home path and implicit audio pinning from old configs. */
+		prepared = config_set_string(config, writes[i].key,
+			pack_value_unanchored(writes[i].value));
 	}
 	bool reloaded = prepared && reload();
 	bool saved = reloaded && config_save(config, config_path);
@@ -381,7 +455,9 @@ static enum texturepacks_result pack_transaction(struct config* config,
 						forced = config_set_string(config, writes[i].key,
 												   writes[i].fallback)
 							|| forced;
+			texturepacks_service_pump();
 			(void)reload();
+			texturepacks_service_pump();
 			/* Persist only a config we actually put back; never write out a
 			 * half-restored tree. */
 			if(restored || forced)
@@ -399,7 +475,7 @@ bool texturepacks_apply(struct config* config, const char* pack,
 						texturepack_reload_fn reload) {
 	if(!config || !pack || !config_path || !reload)
 		return false;
-	char anchored[256]; /* Match config_read_path's SD-root buffer. */
+	char anchored[256]; /* Match config_read_path's selected-root buffer. */
 	const char* directory = pack_directory(pack, anchored, sizeof(anchored));
 	if(!directory)
 		return false;

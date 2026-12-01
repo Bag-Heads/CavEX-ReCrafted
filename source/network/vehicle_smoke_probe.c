@@ -1156,6 +1156,64 @@ void vsp_srv_guest_edge_census(struct server_local* s) {
 	S.guest_rel_prev = mask;
 }
 
+/* r11: where a fixture entity of `kind` can be after a reload, relative to
+ * the anchor cell (dx, dz = pos - anchor), on the r10 layout (server_local.c
+ * vsp_sl_plan): the boat in the basin (cells x -2..-1, z -1..0), the pig in
+ * the pen (x -2..-1, z 2), the cart on its track (x 0, z 0..1, resting
+ * against either stop), each with 0.5 m of slack. The old rule took ANY pig,
+ * boat or rideable cart within 12 m: a naturally spawned pig 9.7 m away
+ * (FV10 vs_pc_cart_20261113_054242, save file: Pig (-4.81, 4, -8.36) Saddle 0
+ * beside the fixture's Pig (-0.50, 4, 2.55) Saddle 1) made ambiguous_matches 1
+ * and saddle false (vehicle_reload_fixture) with an unchanged fixture_hash.
+ * A duplicated fixture entity still lands inside its footprint and counts. */
+bool vsp_fixture_footprint(uint8_t kind, float dx, float dz) {
+#if defined(VSP_CART_OPEN_END) && VSP_CART_OPEN_END
+	(void)kind;
+	return dx * dx + dz * dz <= 12.0F * 12.0F; /* the old layout: old rule */
+#else
+	switch(kind) {
+		case VSP_BOAT: return dx >= -2.5F && dx <= 0.5F && dz >= -1.5F && dz <= 1.5F;
+		/* r11b (Sol R75): the pen's two interior cells exactly, no slack. A
+		 * pig is 0.9 wide, so the fixture pig's centre stays 0.45 m inside
+		 * them; the 0.5 m slack reached the track corner outside the pen
+		 * (a wild pig at (0.49, 1.51) matched). */
+		case VSP_PIG: return dx >= -2.0F && dx <= 0.0F && dz >= 2.0F && dz <= 3.0F;
+		case VSP_CART: return dx >= -0.5F && dx <= 1.5F && dz >= -0.5F && dz <= 2.5F;
+		default: return false;
+	}
+#endif
+}
+
+/* r11b (Sol R75): which pig is the fixture pig after a reload. Beta b1.7.3
+ * keeps no entity identity across a save: a pig's NBT is the Entity base
+ * (Pos, Motion, Rotation, FallDistance, Fire, Air, OnGround), EntityLiving
+ * (Health, HurtTime, DeathTime, AttackTime) and EntityPig's one own field,
+ * "Saddle" (the FV10 save file shows exactly Pos / Health / Saddle; ids are
+ * reassigned on load). So what only the fixture pig has is: inside the pen
+ * AND saddled. `in_pen` / `saddled` describe every pig near the fixture.
+ * Returns how many pigs the rematch must count and the one it reports:
+ *   - saddled pigs inside the pen, if there is any (2 = a real duplicate,
+ *     still ambiguous); unsaddled pigs do not compete with it;
+ *   - else every pig inside the pen (the fixture pig lost its saddle: the
+ *     row reports saddle false and the reload still fails);
+ *   - a pig outside the pen is never the fixture pig. */
+unsigned vsp_fixture_pig_pick(unsigned n, const bool* in_pen,
+							  const bool* saddled, int* pick) {
+	unsigned with = 0, without = 0;
+	int first_with = -1, first_without = -1;
+	for(unsigned i = 0; i < n; i++) {
+		if(!in_pen[i])
+			continue;
+		if(saddled[i]) {
+			if(!with++)
+				first_with = (int)i;
+		} else if(!without++)
+			first_without = (int)i;
+	}
+	*pick = with ? first_with : first_without;
+	return with ? with : without;
+}
+
 static void vsp_srv_reload_entities(struct server_local* s) {
 	if(!LOAD(s_expect_reload) || S.reload_entities_done
 	   || !S.reload_disk_done || !S.reload_inv_done || !vsp_guest_present(s))
@@ -1165,6 +1223,10 @@ static void vsp_srv_reload_entities(struct server_local* s) {
 	struct vsp_r found[3] = {0};
 	unsigned count[3] = {0};
 	bool saddle = false;
+	enum { VSP_RELOAD_PIGS = 8 };
+	const struct entity* pig_ent[VSP_RELOAD_PIGS];
+	bool pig_in[VSP_RELOAD_PIGS], pig_sad[VSP_RELOAD_PIGS];
+	unsigned n_pig = 0;
 	dict_entity_it_t it;
 	dict_entity_it(it, s->entities);
 	while(!dict_entity_end_p(it)) {
@@ -1177,14 +1239,36 @@ static void vsp_srv_reload_entities(struct server_local* s) {
 			continue;
 		float dx = e->pos[0] - (float)s_fixture_anchor[0];
 		float dz = e->pos[2] - (float)s_fixture_anchor[2];
-		if(dx * dx + dz * dz > 12.0F * 12.0F)
+		if(!vsp_fixture_footprint(k, dx, dz))
 			continue;
+		if(k == VSP_PIG) {
+			/* r11b: decided after the walk (vsp_fixture_pig_pick) */
+			if(n_pig < VSP_RELOAD_PIGS) {
+				pig_ent[n_pig] = e;
+				pig_in[n_pig] = true;
+				pig_sad[n_pig] = e->data.monster.saddled;
+			}
+			n_pig++;
+			continue;
+		}
 		count[k]++;
 		found[k].id = e->id;
 		found[k].kind = k;
 		found[k].world = vsp_w_of(server_local_entity_world(s, e));
-		if(k == VSP_PIG)
-			saddle = e->data.monster.saddled;
+	}
+	if(n_pig) {
+		int pick = -1;
+		unsigned held = n_pig < VSP_RELOAD_PIGS ? n_pig : VSP_RELOAD_PIGS;
+		count[VSP_PIG] = vsp_fixture_pig_pick(held, pig_in, pig_sad, &pick);
+		if(n_pig > VSP_RELOAD_PIGS) /* more than the table holds: ambiguous */
+			count[VSP_PIG] += n_pig - VSP_RELOAD_PIGS;
+		if(pick >= 0) {
+			found[VSP_PIG].id = pig_ent[pick]->id;
+			found[VSP_PIG].kind = VSP_PIG;
+			found[VSP_PIG].world
+				= vsp_w_of(server_local_entity_world(s, pig_ent[pick]));
+			saddle = pig_sad[pick];
+		}
 	}
 	if(!count[0] || !count[1] || !count[2])
 		return; /* not all restored yet; the script's deadline bounds it */
@@ -1444,17 +1528,45 @@ void vsp_srv_use_post(struct server_local* s, struct server_player* actor,
 		 * actually created a relation (which the isolation census also
 		 * counts as an unexpected attach). */
 		vsp_srv_guest_edge_census(s);
+		if(pre->old_id && !now_id) {
+			/* C52 r3: P2 got off the vehicle it rode (the expected-mount
+			 * probes, maintainer ruling 2026-11-12): an applied guest
+			 * dismount under the driver's own get-off operation, naming the
+			 * vehicle it left (the RPC may carry no target), with the
+			 * release witness's serial as the host's dismount does. */
+			struct vsp_use_pre left = *pre;
+			left.target_id = pre->old_id;
+			uint64_t serial = release_witness;
+			if(release_count == 0) {
+				serial = vsp_next_serial();
+				struct vsp_record r;
+				vsp_rec_init(&r, VSP_EV_DISMOUNT, VSP_PRODUCTION);
+				r.u.dismount.host = vsp_s_srv(s, actor);
+				r.u.dismount.old = vsp_v_srv(s, pre->old_id);
+				r.u.dismount.serial = serial;
+				(void)vsp_srv_push(&r);
+			}
+			vsp_result_push(s, actor, &left, rpc,
+							vsp_op_action_or(VSP_ACT_GUEST_DISMOUNT),
+							VSP_ST_APPLIED,
+							release_count > 1 ? "multiple_release_witnesses"
+											  : "guest_relation_released",
+							serial);
+			return;
+		}
 		bool applied = now_id && now_id != pre->old_id;
+		/* the operation names its action (a guest_ui press on a cart
+		 * reaches the authority as a RIDE_INTENT) */
 		vsp_result_push(s, actor, pre, rpc,
 						rpc == VSP_RPC_MINECART_RIDE_INTENT
-							? VSP_ACT_GUEST_CART_INTENT
+							? vsp_op_action_or(VSP_ACT_GUEST_CART_INTENT)
 							: vsp_op_action_or(VSP_ACT_GUEST_USE),
 						applied ? VSP_ST_APPLIED : VSP_ST_REFUSED,
 						applied ? "guest_relation_created"
 								: rpc == VSP_RPC_ENTITY_USE
 								&& vsp_kind_of_entity(t) == VSP_CART
 								? "cart_use_unchanged_authority"
-								: "guest_mount_fail_closed",
+								: "guest_cart_refused",
 						0);
 		return;
 	}
@@ -1971,6 +2083,34 @@ static uint32_t vsp_client_relations(unsigned view, uint32_t body_id,
 	return mask;
 }
 
+/* C70: the view's copy of cart `cart_id` is occupied by `body_id` under
+ * the nonzero ride epoch `ride_epoch`. The consumer writes the answer's epoch
+ * only after clin_minecart_epoch_acceptable accepts it, while the pending
+ * intent is retired BEFORE that check (client_interface.c), so the epoch is
+ * the evidence the occupancy itself was ACCEPTED (R69): a zero or stale epoch
+ * is rejected, leaves the prediction's epoch in place and is not counted. */
+static bool vsp_client_cart_held(unsigned view, uint32_t cart_id,
+								 uint32_t body_id, uint32_t ride_epoch) {
+	struct dict_entity_s* ents = vsp_view_entities(view);
+	if(!ents)
+		return false;
+	struct entity** e = dict_entity_get(ents, cart_id);
+	return e && *e && (*e)->type == ENTITY_MINECART
+		&& (*e)->data.minecart.occupied
+		&& (*e)->data.minecart.occupant_id == body_id
+		&& ride_epoch != 0 && (*e)->data.minecart.ride_epoch == ride_epoch;
+}
+
+/* C70 (R69b): serial of CRPC_MINECART_OCCUPANCY answers the consumer itself
+ * APPLIED (main/owner thread, the same thread as the witness). Acceptance is
+ * never inferred from state: a rejected or early-exited answer (stale epoch,
+ * another session's stale request, missing cart) never reaches the hook. */
+static uint32_t s_cw_occ_applied;
+void vsp_client_occupancy_applied(const struct client_rpc* call) {
+	if(call && call->type == CRPC_MINECART_OCCUPANCY)
+		s_cw_occ_applied++;
+}
+
 void vsp_client_witness_begin(const struct client_rpc* call,
 							  struct vsp_cw_pre* pre) {
 	memset(pre, 0, sizeof(*pre));
@@ -1983,6 +2123,12 @@ void vsp_client_witness_begin(const struct client_rpc* call,
 	pre->guest_rel = vsp_client_relations(1, g->local_player->id, NULL);
 	memcpy(pre->guest_pos, g->local_player->pos, sizeof(pre->guest_pos));
 	pre->guest_pred = g->ride.pending && g->ride.desired_occupied;
+	pre->occ_applied = s_cw_occ_applied;
+	if(pre->guest_pred) {
+		pre->pred_target = g->ride.target_id;
+		pre->pred_epoch = g->ride.input_epoch;
+		pre->pred_seq = g->ride.pending_request_seq;
+	}
 }
 
 void vsp_client_witness_end(const struct client_rpc* call,
@@ -2002,8 +2148,48 @@ void vsp_client_witness_end(const struct client_rpc* call,
 	 * when its application attached the guest (one per applied RPC). */
 	bool host_pos = call->type == CRPC_PLAYER_POS
 		&& call->payload.player_pos.input_epoch == 0;
+	/* C70: P2's OWN press predicts its cart mount before the server answers
+	 * (entity_minecart_ride_intent_for: relation and ride.pending already set),
+	 * so the answer gains no relation (r9 witness: rel 4->4 gained=0
+	 * pre_pred=1). The answer that CONFIRMS exactly that prediction -- the
+	 * same cart, the echoed epoch/sequence of the pending request, occupied
+	 * with P2's own body, the pending intent retired and P2 still holding
+	 * that cart under the answer's ride epoch, and the CONSUMER reporting it
+	 * applied this answer (vsp_client_occupancy_applied, R69b) -- is that mount's one route carrying one attach, as the
+	 * owned-RPC mount (rel 0->4) is. A rejected or redirected prediction
+	 * rolls the relation back (or names another rider / cart / request) and
+	 * is never counted here, so its bracket still fails the census. */
+	bool confirmed = call->type == CRPC_MINECART_OCCUPANCY
+		&& s_cw_occ_applied == pre->occ_applied + 1u
+		&& pre->guest_pred && !pred
+		&& call->payload.minecart_occupancy.occupied
+		&& call->payload.minecart_occupancy.occupant_id == g->local_player->id
+		&& call->payload.minecart_occupancy.entity_id == pre->pred_target
+		&& call->payload.minecart_occupancy.input_epoch == pre->pred_epoch
+		&& call->payload.minecart_occupancy.request_seq == pre->pred_seq
+		&& (pre->guest_rel & 4u) && (rel & 4u) && !gained
+		&& vsp_client_cart_held(1, pre->pred_target, g->local_player->id,
+								call->payload.minecart_occupancy.ride_epoch);
 	bool misapplied = gained || (pred && !pre->guest_pred)
-		|| (host_pos && moved);
+		|| (host_pos && moved) || confirmed;
+	/* r9 census witness (stderr only, never the tape): every cart occupancy
+	 * answer applied while the guest view exists, with what this function
+	 * saw. FV7/FV8: P2's OWN-PRESS cart mount reads route 0 / attach 0 in the
+	 * client AFTER row while the same mount by owned RPC reads 1 / 1; this
+	 * line names which term was already true before the apply. */
+	if(call->type == CRPC_MINECART_OCCUPANCY)
+		fprintf(stderr, "[vehicle_smoke] r9 witness op=%u cart=%u epoch=%u "
+				"seq=%u: rel %u->%u gained=%u pre_pred=%d pred=%d "
+				"ride(pending=%d desired=%d target=%u) moved=%d confirmed=%d "
+				"counted=%d\n",
+				(unsigned)LOAD(s_op),
+				(unsigned)call->payload.minecart_occupancy.entity_id,
+				(unsigned)call->payload.minecart_occupancy.input_epoch,
+				(unsigned)call->payload.minecart_occupancy.request_seq,
+				(unsigned)pre->guest_rel, (unsigned)rel, (unsigned)gained,
+				(int)pre->guest_pred, (int)pred, (int)g->ride.pending,
+				(int)g->ride.desired_occupied, (unsigned)g->ride.target_id,
+				(int)moved, (int)confirmed, (int)misapplied);
 	if(!misapplied)
 		return;
 	C.unexpected_route_count++;
@@ -2011,6 +2197,8 @@ void vsp_client_witness_end(const struct client_rpc* call,
 		if(gained & (1u << b))
 			C.unexpected_attach_count++;
 	if(pred && !pre->guest_pred)
+		C.unexpected_attach_count++;
+	if(confirmed)
 		C.unexpected_attach_count++;
 	C.route_violation_sticky = true;
 }
@@ -2206,7 +2394,11 @@ void vsp_ingress_refused(const struct server_rpc* call, uint8_t slot,
 			return; /* not a vehicle-smoke target: not this probe's row */
 	} else if(call->type == SRPC_MINECART_RIDE_INTENT) {
 		rpc = VSP_RPC_MINECART_RIDE_INTENT;
-		action = VSP_ACT_GUEST_CART_INTENT;
+		/* r11: the operation names its action here too, as at the authority
+		 * (a guest_ui press or guest_dismount JUMP on a cart reaches the
+		 * mailbox as a RIDE_INTENT; FV10 cart tape ops 9/10: ingress said
+		 * guest_cart_intent under a guest_ui attempt) */
+		action = (enum vsp_action)vsp_op_action_or(VSP_ACT_GUEST_CART_INTENT);
 		target = call->payload.minecart_ride_intent.entity_id;
 		request_seq = call->payload.minecart_ride_intent.request_seq;
 	} else if(call->type == SRPC_MINECART_CONTROL) {
@@ -2682,7 +2874,7 @@ static const char* const k_phase[] = {"p0", "p1", "p2", "p3", "p4",
 static const char* const k_origin[] = {"production", "fixture", "synthetic"};
 static const char* const k_action[] = {
 	"saddle", "mount", "dismount", "switch", "guest_ui", "guest_use",
-	"guest_cart_intent", "guest_cart_control"};
+	"guest_cart_intent", "guest_cart_control", "guest_dismount"};
 static const char* const k_channel[] = {"host_buttons", "guest_frame",
 										"owned_rpc"};
 static const char* const k_button[] = {

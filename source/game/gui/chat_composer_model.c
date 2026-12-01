@@ -99,26 +99,34 @@ void chat_geometry(struct chat_geometry* g, int ox) {
 		return;
 	g->safe = (struct chat_rect) {ox + CHAT_SAFE_X, CHAT_SAFE_Y, CHAT_SAFE_W,
 								  CHAT_SAFE_H};
-	g->panel = (struct chat_rect) {ox + 44, 120, 552, 312};
-	g->header = (struct chat_rect) {ox + 56, 132, 528, 24};
-	g->input = (struct chat_rect) {ox + 56, 164, 528, 32};
-	g->keyboard = (struct chat_rect) {ox + 56, 204, 528, 216};
-	g->tabs = (struct chat_rect) {ox + 56, 204, 528, 32};
-	g->grid = (struct chat_rect) {ox + 56, 244, 528, 128};
-	g->utility = (struct chat_rect) {ox + 56, 380, 528, 40};
+	/* DESIGN-BUILD 11-22: the r20 "keyboard" picture (r20-fable-keyboard.png,
+	 * numbers from render_r20_fable.py keyboard()). The box is rows 58..355,
+	 * so the owner's hearts (363..) and hotbar stay visible under it. */
+	g->panel = (struct chat_rect) {ox + 42, 58, 556, 298};
+	g->header = (struct chat_rect) {ox + 54, 70, 532, 30};
+	g->input = (struct chat_rect) {ox + 56, 108, 528, 36};
+	g->keyboard = (struct chat_rect) {ox + 56, 150, 528, 183};
+	g->tabs = (struct chat_rect) {ox + 56, 150, 528, 26};
+	g->grid = (struct chat_rect) {ox + 56, 182, 528, 108};
+	g->utility = (struct chat_rect) {ox + 56, 297, 528, 36};
 	g->notice = (struct chat_rect) {ox + 44, 24, 552, 28};
-	g->history = (struct chat_rect) {ox + 44, 60, 552, 54};
-	g->draft = (struct chat_rect) {ox + 64, 172, 416, CHAT_FONT_LABEL};
-	g->counter = (struct chat_rect) {ox + 488, 172, CHAT_COUNTER_RESERVE,
+	/* One history line fits between the safe top (24) and the box (58). */
+	g->history = (struct chat_rect) {ox + 44, 36, 552, 18};
+	g->draft = (struct chat_rect) {ox + 68, 118, 504, CHAT_FONT_LABEL};
+	/* The counter sits at the right of the title strip (ends 12 px inside). */
+	g->counter = (struct chat_rect) {ox + 486, 78, CHAT_COUNTER_RESERVE,
 									 CHAT_FONT_LABEL};
-	g->title_x = ox + 56;
-	g->title_y = 136;
+	g->title_x = ox + 64;
+	g->title_y = 78;
+	/* The in-header Type / Send / Cancel hints were retired by UI card 16
+	 * (every action is a key or a hint-row cell); the fields keep the header's
+	 * row for the model's tests and are not drawn. */
 	g->type_hint_x = ox + 152;
-	g->type_hint_y = 132;
-	g->hint_y = 132;
-	g->hint_right = ox + 584;
+	g->type_hint_y = 70;
+	g->hint_y = 70;
+	g->hint_right = ox + 586;
 	g->hint_gap = 16;
-	g->history_newest_y = 98;
+	g->history_newest_y = 36;
 }
 
 bool chat_rect_inside(const struct chat_rect* outer, const struct chat_rect* r) {

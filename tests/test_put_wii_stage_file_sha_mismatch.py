@@ -263,9 +263,9 @@ def check_spaced_and_delete(powershell: str, repo: Path, td: str) -> None:
     local_file.write_bytes(LOCAL_PAYLOAD)
     lock_dir = Path(td) / "rig-lock"
 
-    for remote in ("sd:/apps/CavEX/saves/CavEX Tutorial/level.dat",
+    for remote in ("sd:/apps/cavex-recrafted/saves/CavEX Tutorial/level.dat",
                    "sd:/texturepacks/isabella-ii/About Isabella.txt",
-                   "sd:/apps/CavEX/LICENSES/Isabella-II/About Isabella.txt"):
+                   "sd:/apps/cavex-recrafted/LICENSES/Isabella-II/About Isabella.txt"):
         # A server WITH spaced-paths gets the whole path as the line's tail.
         seen: list = []
         port, thread, errors = start_one_shot_server(payload_sha, NEW_CAPS, seen)
@@ -280,7 +280,7 @@ def check_spaced_and_delete(powershell: str, repo: Path, td: str) -> None:
     seen = []
     port, thread, errors = start_one_shot_server(payload_sha, BASE_CAPS, seen)
     proc = run_put(powershell, repo, port, local_file,
-                   "sd:/apps/CavEX/saves/CavEX Tutorial/level.dat")
+                   "sd:/apps/cavex-recrafted/saves/CavEX Tutorial/level.dat")
     _join(thread, errors)
     if proc.returncode == 0 or "spaced-paths" not in proc.stdout:
         raise AssertionError(f"spaced put to an old server was not refused:\n{proc.stdout}")
@@ -295,7 +295,7 @@ def check_spaced_and_delete(powershell: str, repo: Path, td: str) -> None:
         r"starts or ends.*with a space", proc.stdout, re.S), proc.stdout
 
     # delete: PASS (tree, spaced); the line on the wire is whole.
-    target = "sd:/apps/CavEX/saves/CavEX Tutorial"
+    target = "sd:/apps/cavex-recrafted/saves/CavEX Tutorial"
     seen = []
     port, thread, errors = start_delete_server(
         {"status": "PASS", "reason": "deleted", "bytes": 5}, NEW_CAPS, seen)
@@ -311,16 +311,16 @@ def check_spaced_and_delete(powershell: str, repo: Path, td: str) -> None:
     port, thread, errors = start_delete_server(
         {"status": "PASS", "reason": "deleted", "bytes": 1}, NEW_CAPS, seen)
     proc = run_delete(powershell, repo, port, "file",
-                      "sd:/apps/CavEX/saves/CaveWii", lock_dir)
+                      "sd:/apps/cavex-recrafted/saves/CaveWii", lock_dir)
     _join(thread, errors)
     assert proc.returncode == 0 and seen == [
-        "CWDELETE1 file sd:/apps/CavEX/saves/CaveWii"], (seen, proc.stdout)
+        "CWDELETE1 file sd:/apps/cavex-recrafted/saves/CaveWii"], (seen, proc.stdout)
 
     # delete: the server refuses a path outside its scope -> exit 7, named
     seen = []
     port, thread, errors = start_delete_server(
         {"status": "FAIL", "reason": "bad_target", "bytes": 0}, NEW_CAPS, seen)
-    proc = run_delete(powershell, repo, port, "tree", "sd:/apps/CavEX/saves",
+    proc = run_delete(powershell, repo, port, "tree", "sd:/apps/cavex-recrafted/saves",
                       lock_dir)
     _join(thread, errors)
     assert proc.returncode == 7 and "bad_target" in proc.stdout, proc.stdout

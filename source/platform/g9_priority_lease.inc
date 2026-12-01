@@ -762,6 +762,19 @@ void thread_g9_tick_boost_end(void) {
 	if(tb_owner()) tb_drop(lease_now(), false);
 	g9_unlock(lock);
 }
+/* MAPSNAP: the owner's own view of its boost, without g9_lock (the caller may
+ * be inside the map unit). start is written by this thread in begin; boosted,
+ * cap_at and cap_seq use the same atomic publication g9_worst_tick reads. */
+void thread_g9_tick_boost_instant(struct g9_tick_boost_instant* out) {
+	out->now_us = lease_now();
+	out->enabled = s_tb.enabled;
+	out->owner = tb_owner();
+	out->boosted = __atomic_load_n(&s_tb.boosted, __ATOMIC_RELAXED);
+	out->start_us = s_tb.start;
+	out->cap_us = s_tb.cap_us;
+	out->cap_seq = __atomic_load_n(&s_tb.cap_seq, __ATOMIC_ACQUIRE);
+	out->cap_at_us = __atomic_load_n(&s_tb.cap_at, __ATOMIC_RELAXED);
+}
 void thread_g9_tick_boost_snapshot(struct g9_tick_boost_stats* out, bool* boosted) {
 	g9_lock_t lock = g9_lock();
 	*out = s_tb.stats;

@@ -8,6 +8,8 @@
  * selector is white, colour list +16 = the /4 shadow shade); [:183-202]
  * getStringWidth skips the 167 and its selector. */
 #include <assert.h>
+#include "support/test_source_path.h" /* CCACHE-FILEPATH: fixtures via CW_SOURCE_DIR */
+#include "support/beta_font_widths.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,10 +69,7 @@ static void check_glyph(size_t q, char ch, int x, uint8_t r, uint8_t g,
  * scale(s,-s,-s), text y in [-22.5,22.5]. */
 static bool load_pack_widths(const char* rel, uint8_t widths[256]) {
 	char path[1024];
-	snprintf(path, sizeof path, "%s", __FILE__);
-	char* base = strstr(path, "tests");
-	assert(base);
-	strcpy(base, rel);
+	TEST_SOURCE_PATH_OPTIONAL(path, rel); /* a missing pack returns false */
 	FILE* probe = fopen(path, "rb");
 	if(!probe)
 		return false;
@@ -79,23 +78,7 @@ static bool load_pack_widths(const char* rel, uint8_t widths[256]) {
 	unsigned w = 0, h = 0;
 	assert(!lodepng_decode32_file(&px, &w, &h, path));
 	assert(w >= 128 && h >= 128 && w % 16 == 0 && h % 16 == 0);
-	unsigned cw = w / 16, ch = h / 16;
-	for(unsigned cell = 0; cell < 256; cell++) {
-		unsigned ink = 0;
-		for(unsigned x = 0; x < cw; x++) {
-			bool present = false;
-			for(unsigned y = 0; y < ch && !present; y++) {
-				const unsigned char* p
-					= px + 4 * ((cell / 16 * ch + y) * w + cell % 16 * cw + x);
-				present = p[0] || p[1] || p[2];
-			}
-			if(!present)
-				break;
-			ink++;
-		}
-		widths[cell] = (uint8_t)(ink * 8 / cw);
-	}
-	widths[' '] = 4;
+	beta_font_widths_rgba(px, w, h, widths); /* gutil_reset_font's rule */
 	free(px);
 	return true;
 }
@@ -186,7 +169,7 @@ static int width8(const char* s) {
 static void check_chat_pairs(void) {
 	uint8_t widths[256];
 	memset(widths, 6, sizeof widths); /* 7 units per char */
-	widths[' '] = 4;
+	widths[' '] = 3; /* gutil_reset_font: Beta space advance 4 (PARITY-TEXT) */
 	gutil_test_set_font_widths(widths);
 
 	/* 45 chars = 315 fit 320; the 46th visible char would not. The code
@@ -244,12 +227,12 @@ int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0); /* per-pack lines survive an assert */
 	uint8_t widths[256];
 	memset(widths, 6, sizeof widths);
-	widths[' '] = 4;
+	widths[' '] = 3; /* gutil_reset_font: Beta space advance 4 (PARITY-TEXT) */
 	gutil_test_set_font_widths(widths);
 
 	/* The reported line: glyphs for "Red White" only. */
 	const char* line = "\247cRed \247fWhite";
-	assert(gutil_font_width(line, 8) == 61); /* 8*7 + 5, codes add 0 */
+	assert(gutil_font_width(line, 8) == 60); /* 8*7 + 4 (Beta space), codes add 0 */
 	quad_count = 0;
 	gutil_text_rgba(0, 0, line, 8, true, 0xFF, 0xFF, 0xFF, 0xFF);
 	assert(quad_count == 9 * 2); /* shadow + face per drawn glyph */
@@ -262,7 +245,7 @@ int main(void) {
 		check_glyph(i * 2, drawn[i], x + 1, fr / 4, fg / 4, fb / 4);
 		check_glyph(i * 2 + 1, drawn[i], x, fr, fg, fb);
 		assert(quads[i * 2].a == 0xFF && quads[i * 2 + 1].a == 0xFF);
-		x += drawn[i] == ' ' ? 5 : 7;
+		x += drawn[i] == ' ' ? 4 : 7; /* Beta space advance 4 (PARITY-TEXT) */
 	}
 
 	/* Upper-case selector, unknown 1.4+ selector (-> white), the 167 that is

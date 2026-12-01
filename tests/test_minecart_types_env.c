@@ -89,7 +89,6 @@
 #include "platform/mem2.h"
 #include "platform/thread.h"
 #include "worldgen/java_random.h"
-#include "support/clin_drain.h"
 #include "support/drain_quiesce.h" /* quiesce-0926 */
 
 static char s_fixture_TMP_WORLD[128]; /* was #define TMP_WORLD='test_minecart_types_env_tmp' (a literal) */
@@ -395,6 +394,12 @@ static void test_chest_cart_gui_and_persistence(void) {
 	s.player.active_inventory->items[CHEST_SLOT_STORAGE + 26]
 		= (struct item_data) {.id = ITEM_DIAMOND, .count = 3, .durability = 0};
 
+	/* Storage is write-through on accepted actions, never deferred to close. */
+	set_inv_slot_t changes; set_inv_slot_init(changes);
+	set_inv_slot_push(changes, 0); set_inv_slot_push(changes, 26);
+	s.player.active_inventory->logic->post_action(s.player.active_inventory,
+		&s.player, 0, false, true, changes);
+	set_inv_slot_clear(changes);
 	close_window(WINDOWC_MINECART_CHEST);
 	assert(s.player.active_inventory == &s.player.inventory); /* closed */
 	assert(cart->data.minecart.inventory[0].id == ITEM_COAL);
@@ -475,8 +480,10 @@ static void test_chest_cart_evict_reload(void) {
 	                                   Beta itself never populates it for type 1 */
 
 	server_world_light_drain(&s.worlds[0]); /* G9: unload waits for the drain */
+	/* The background drain is the only inbox consumer; main only flushes. */
+	while(!clin_rpc_flush_pending())
+		test_drain_quiesce();
 	test_drain_quiesce();
-	test_clin_drain();
 	assert(server_world_save_chunk(&s.worlds[0], true, 0, 0));
 	assert(!server_world_is_chunk_loaded(&s.worlds[0], 0, 0));
 	assert(!dict_entity_get(s.entities, 9102)); /* evicted */
@@ -1061,6 +1068,12 @@ static void test_nether_death_with_minecart_chest_open(void) {
 	inventory_set_picked_item(
 		win,
 		(struct item_data) {.id = ITEM_APPLE, .count = 1, .durability = 0});
+
+	/* The fixture models accepted storage actions before death. */
+	set_inv_slot_t changes; set_inv_slot_init(changes);
+	set_inv_slot_push(changes, 0); set_inv_slot_push(changes, 26);
+	win->logic->post_action(win, &server.player, 0, false, true, changes);
+	set_inv_slot_clear(changes);
 
 	/* THE M1 assertion. Pre-fix the RESPAWN transaction returned false
 	   forever: the window never closed, so every retry hit the identical

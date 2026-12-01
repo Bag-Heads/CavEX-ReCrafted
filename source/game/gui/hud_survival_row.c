@@ -51,6 +51,15 @@ void hud_survival_row_draw_owned(const struct client_session* session,
 
 void hud_survival_row_draw_owned_ex(const struct client_session* session,
 	int hud_left, int heart_row_y, bool with_air) {
+	hud_survival_row_draw_owned_scaled(session, hud_left, heart_row_y,
+		with_air, GFX_GUI_SCALE);
+}
+
+/* SPLITHUD-S: the same row at an explicit GUI scale (every Beta offset and
+ * size below is multiplied by `scale`; the _ex path passes GFX_GUI_SCALE, so
+ * full screen and the menus draw exactly the quads they drew before). */
+void hud_survival_row_draw_owned_scaled(const struct client_session* session,
+	int hud_left, int heart_row_y, bool with_air, int scale) {
 	assert(session && session->local_player);
 	gfx_bind_texture(&texture_icons);
 
@@ -68,32 +77,32 @@ void hud_survival_row_draw_owned_ex(const struct client_session* session,
 		= session->local_player->health <= 2 * HEALTH_PER_HEART;
 
 	for(int k = 0; k < MAX_PLAYER_HEALTH / HEALTH_PER_HEART; k++) {
-		int hx = hud_left + k * 8 * GFX_GUI_SCALE;
+		int hx = hud_left + k * 8 * scale;
 		int hy = heart_row_y;
 		if(heart_jitter)
-			hy += jrand_next_int_bound(&hud_rand, 2) * GFX_GUI_SCALE;
+			hy += jrand_next_int_bound(&hud_rand, 2) * scale;
 		// container first (white variant on blink frames, u = 16 + 9
 		// [740c583 GuiIngame:99-101]), then overlays in Beta order:
 		// prev-health ghost on blink frames [:102-109], current on top.
 		gutil_texquad(hx, hy, hurt_blink ? 25 : 16, 0, 9, 9,
-					  9 * GFX_GUI_SCALE, 9 * GFX_GUI_SCALE);
+					  9 * scale, 9 * scale);
 		if(hurt_blink) {
 			int prev_hp
 				= session->camera.hurt.prev_health - k * HEALTH_PER_HEART;
 			if(prev_hp >= HEALTH_PER_HEART)
-				gutil_texquad(hx, hy, 70, 0, 9, 9, 9 * GFX_GUI_SCALE,
-							  9 * GFX_GUI_SCALE);
+				gutil_texquad(hx, hy, 70, 0, 9, 9, 9 * scale,
+							  9 * scale);
 			else if(prev_hp >= HEALTH_PER_HEART / 2)
-				gutil_texquad(hx, hy, 79, 0, 9, 9, 9 * GFX_GUI_SCALE,
-							  9 * GFX_GUI_SCALE);
+				gutil_texquad(hx, hy, 79, 0, 9, 9, 9 * scale,
+							  9 * scale);
 		}
 		int heart_hp = session->local_player->health - k * HEALTH_PER_HEART;
 		if(heart_hp >= HEALTH_PER_HEART)
-			gutil_texquad(hx, hy, 52, 0, 9, 9, 9 * GFX_GUI_SCALE,
-						  9 * GFX_GUI_SCALE);
+			gutil_texquad(hx, hy, 52, 0, 9, 9, 9 * scale,
+						  9 * scale);
 		else if(heart_hp >= HEALTH_PER_HEART / 2)
-			gutil_texquad(hx, hy, 61, 0, 9, 9, 9 * GFX_GUI_SCALE,
-						  9 * GFX_GUI_SCALE);
+			gutil_texquad(hx, hy, 61, 0, 9, 9, 9 * scale,
+						  9 * scale);
 	}
 
 	// Batch J armor row [740c583 GuiIngame:75-93]: right-aligned at the
@@ -106,12 +115,12 @@ void hud_survival_row_draw_owned_ex(const struct client_session* session,
 			windowc_get_latest(session->windows[WINDOWC_INVENTORY]));
 		if(armor > 0) {
 			for(int k = 0; k < 10; k++) {
-				int ax = hud_left + 182 * GFX_GUI_SCALE
-					- (9 + k * 8) * GFX_GUI_SCALE;
+				int ax = hud_left + 182 * scale
+					- (9 + k * 8) * scale;
 				int au = (k * 2 + 1 < armor) ? 34
 					: ((k * 2 + 1 == armor) ? 25 : 16);
 				gutil_texquad(ax, heart_row_y, au, 9, 9, 9,
-							  9 * GFX_GUI_SCALE, 9 * GFX_GUI_SCALE);
+							  9 * scale, 9 * scale);
 			}
 		}
 	}
@@ -133,9 +142,9 @@ void hud_survival_row_draw_owned_ex(const struct client_session* session,
 		int total
 			= session->oxygen > 0 ? (session->oxygen * 10 + 299) / 300 : 0;
 		for(int k = 0; k < total; k++) {
-			gutil_texquad(hud_left + k * 8 * GFX_GUI_SCALE,
-						  heart_row_y - 9 * GFX_GUI_SCALE, (k < full) ? 16 : 25,
-						  18, 9, 9, 9 * GFX_GUI_SCALE, 9 * GFX_GUI_SCALE);
+			gutil_texquad(hud_left + k * 8 * scale,
+						  heart_row_y - 9 * scale, (k < full) ? 16 : 25,
+						  18, 9, 9, 9 * scale, 9 * scale);
 		}
 	}
 }

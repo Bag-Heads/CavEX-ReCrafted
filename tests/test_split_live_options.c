@@ -1473,6 +1473,20 @@ static void v_compact_host_route(void) {
 	compact_press(host, IB_GUI_DOWN, 240);
 	compact_press(host, IB_GUI_DOWN, 240);
 	compact_press(host, IB_GUI_CLICK, 240);
+	/* UI card 06: the Options row opens Player 1's own page first; the
+	 * Split-screen row of its Game options (-/+ switches to it) is the way
+	 * to this host page. The page itself and its turn-off flow are unchanged. */
+	assert(host->pause.page == LOCAL_PAUSE_OWNER_OPTIONS
+		&& screen_owner_options_page(0) == OWNER_OPTIONS_MINE);
+	compact_press(host, IB_GUI_PAGE, 240);
+	assert(screen_owner_options_page(0) == OWNER_OPTIONS_GAME);
+	compact_press(host, IB_GUI_DOWN, 240);
+	compact_press(host, IB_GUI_DOWN, 240);
+	/* UI-HANDSON 3: Down, Down from Music now rests on "Texture packs..."
+	 * (Player 1's, it opens the pane list); Split-screen is the cell to its
+	 * right. */
+	compact_press(host, IB_GUI_RIGHT, 240);
+	compact_press(host, IB_GUI_CLICK, 240);
 	assert(host->pause.page == LOCAL_PAUSE_OPTIONS && host->pause.selected == 0);
 
 	/* A direction and click on one frame only moves the highlight. */

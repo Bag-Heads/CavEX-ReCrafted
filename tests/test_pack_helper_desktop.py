@@ -42,7 +42,7 @@ def _file_info(name, mode=0o100644, *, stored=False):
 
 def _make_game_zip(path, extra=None):
     game = {
-        "apps/CavEX/boot.dol": b"synthetic game paths.audiopack\x00",
+        "apps/cavex-recrafted/boot.dol": b"CavEX: ReCrafted synthetic game paths.audiopack\x00",
         "provenance.json": b'{"certification_status":"UNCERTIFIED"}',
     }
     game.update(extra or {})
@@ -50,7 +50,7 @@ def _make_game_zip(path, extra=None):
                    for name, value in game.items()).encode()
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr(_file_info("apps/", stat.S_IFDIR | 0o755), b"")
-        archive.writestr(_file_info("apps/CavEX/", stat.S_IFDIR | 0o755), b"")
+        archive.writestr(_file_info("apps/cavex-recrafted/", stat.S_IFDIR | 0o755), b"")
         for index, (name, value) in enumerate(game.items()):
             archive.writestr(_file_info(name, stat.S_IFREG | (0o755 if index == 0 else 0o644),
                                         stored=index == 0), value)

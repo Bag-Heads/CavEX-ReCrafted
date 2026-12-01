@@ -131,7 +131,7 @@ struct block block_gold = {
 };
 
 struct block block_diamond = {
-	.name = "Diamond Block",
+	.name = "Block of Diamond",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,
@@ -165,7 +165,7 @@ struct block block_diamond = {
 };
 
 struct block block_lapis = {
-	.name = "Lapis Block",
+	.name = "Lapis Lazuli Block",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,

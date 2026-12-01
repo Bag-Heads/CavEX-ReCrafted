@@ -72,6 +72,40 @@ enum osk_event {
 #define OSK_PAGE_SYMBOLS 2
 #define OSK_PAGE_NUM 3
 
+/* ---- UI card 03 round 2: THE POINTER RULE for keyboard keys --------------
+ * (The maintainer's card 01 / 02 rule; Sol R-UI03a P1-1.) With the pointer ON
+ * SCREEN, A types ONLY the key the pointer has rested on for one full frame:
+ * the pointer was on that same key at the end of the previous frame, and this
+ * frame carries a fresh A edge. The D-pad's highlight is never typed while the
+ * pointer is on screen; A with the pointer on no key types nothing; the frame
+ * the pointer comes back (valid now, not last frame) and the frame it is lost
+ * (valid last frame, not now) ignore A. With the pointer off screen for a full
+ * frame or more, the D-pad focus + A types as before. A frame that also
+ * carries a direction never types (R-B).
+ *
+ * osk_pointer_rest_step is the rule's memory, called ONCE PER FRAME by every
+ * keyboard (frontend, sign, chat): `valid` = the pointer is on screen this
+ * frame, `key` = the key under it (>= 0) or -1. It returns the rested key
+ * (>= 0), OSK_REST_DPAD (pointer off screen for a full frame: the D-pad focus
+ * may be typed) or OSK_REST_NONE (A types nothing this frame). */
+#define OSK_REST_NONE (-1)
+#define OSK_REST_DPAD (-2)
+struct osk_pointer_rest {
+	bool valid; /* the pointer was on screen at the end of the last frame */
+	int key;	/* ... over this key, or -1 */
+};
+int osk_pointer_rest_step(struct osk_pointer_rest* r, bool valid, int key);
+
+/* In-world editors' INLINE action cells (UI card 03 r2 -> card 16; amended
+ * card 16 contract: the -hb pictures put Done / Cancel, Send / Cancel INTO the
+ * Space / Backspace row). Off by default: every keyboard keeps its old row
+ * until its caller sets osk_state.inline_actions AFTER its reset. */
+enum osk_inline_actions {
+	OSK_INLINE_OFF = 0,
+	OSK_INLINE_SIGN, /* Done | Cancel */
+	OSK_INLINE_CHAT, /* Send | Cancel */
+};
+
 struct osk_state {
 	char* buf;      /* caller-owned, NUL-terminated */
 	size_t buf_cap; /* total capacity incl. NUL */
@@ -79,6 +113,15 @@ struct osk_state {
 	int page;       /* 0 lower, 1 upper (Shift), 2 symbols */
 	int row;        /* 0..OSK_ROWS-1 = grid, OSK_ROWS = function row */
 	int col;        /* grid: 0..OSK_COLS-1; function row: 0..OSK_FN_KEYS-1 */
+	/* UI card 03 r2 (sign / chat profiles): the pointer rule's memory and the
+	 * in-world inline action cells (enum osk_inline_actions). Every reset
+	 * clears both; a caller turns inline_actions on after its reset. */
+	struct osk_pointer_rest rest;
+	int inline_actions;
+	/* DESIGN-BUILD 11-22 wave 2: the FULL sign editor on the r20 keyboard
+	 * (OSK_SIGN20_* below). 0 = card 03's keyboard, as before. Every reset
+	 * clears it; the sign screen sets it after its reset. */
+	int kb20;
 };
 
 void osk_reset(struct osk_state* o, char* buf, size_t buf_cap, int beta_max);
@@ -158,6 +201,11 @@ enum {
 	OSK_CHAT_UTIL_CASE = 0,
 	OSK_CHAT_UTIL_SPACE,
 	OSK_CHAT_UTIL_BACK,
+	/* UI card 03 r2: present only with osk_state.inline_actions ==
+	 * OSK_INLINE_CHAT. A on Send returns OSK_EV_DONE, on Cancel OSK_EV_CANCEL
+	 * (the events the chat screen already maps to send / cancel). */
+	OSK_CHAT_UTIL_SEND,
+	OSK_CHAT_UTIL_CANCEL,
 };
 
 /* Chat-only view state: where the 640-wide composition sits in the raster and
@@ -259,11 +307,22 @@ int osk_chat_row_count(int page, int row);
 /* Can the cursor land here? Absent cells and the disabled case key cannot. */
 bool osk_chat_selectable(int page, int row, int col);
 
-/* The SPEC key rects, offset by `ox`: tabs 172x32 at 56/234/412 y204; the
- * 49/50x40 character cells (left = 56 + 4c + floor(492c/10)) on rows y244/288/
- * 332; the 84/220/216x40 utilities at 56/144/368 y380. */
+/* The key rects, offset by `ox` (UI card 03: the shared FULL keyboard of
+ * osk_kb_*, frame (ox+56, 204, 528)): tabs two columns each at y204 (28 high);
+ * the 49/50x28 character cells (left = 56 + 4c + floor(492c/10)) on rows
+ * y236/268/300; the utility row at y332: case = column 0, Space = columns 1..4,
+ * Backspace = columns 5..9. Was the 10-17 SPEC table (40-px keys, y204..420). */
 bool osk_chat_key_bounds(int ox, int row, int col,
 						 struct gutil_button_bounds* out);
+/* The same three for THIS keyboard: with o->inline_actions == OSK_INLINE_CHAT
+ * the utility row has five cells -- case (column 0), Space (1..3), Backspace
+ * (4..5), Send (6..7), Cancel (8..9), as bD-astra-chat-hb.png; otherwise they
+ * equal the stateless versions. The widget's D-pad, pointer and A use these;
+ * the screen draws with them. */
+int osk_chat_row_count_for(const struct osk_state* o, int row);
+bool osk_chat_selectable_for(const struct osk_state* o, int row, int col);
+bool osk_chat_key_bounds_for(const struct osk_state* o, int ox, int row,
+							 int col, struct gutil_button_bounds* out);
 
 /* Open the composer's input state: every currently-held chat button is blocked
  * until it has been seen neutral, and the repeat timer is cleared. Call from
@@ -286,6 +345,18 @@ void osk_chat_input_tick(struct osk_chat_view* view,
 void osk_chat_update_owned(struct osk_state* o, struct osk_chat_view* view,
 						   float dt, bool ptr, float px, float py,
 						   bool allow_click,
+						   const struct input_player_frame* owner,
+						   bool keyboard, struct osk_chat_result* out);
+/* UI card 03 r2: the same frame under THE POINTER RULE (above). `ptr_valid`:
+ * the pointer is on screen; `ptr_owner`: it owns the highlight this frame
+ * (gutil_menu_pointer_focus). The highlight follows the pointer only while it
+ * owns it; A types only the key the pointer rested on, or -- pointer off
+ * screen for a full frame -- the D-pad focus. osk_chat_update_owned stays the
+ * caller-ROUTED path: its `ptr` press acts at once, for a hint cell the screen
+ * already resolved to a key. Both keep the rule's memory. */
+void osk_chat_update_ruled(struct osk_state* o, struct osk_chat_view* view,
+						   float dt, bool ptr_valid, bool ptr_owner, float px,
+						   float py, bool allow_click,
 						   const struct input_player_frame* owner,
 						   bool keyboard, struct osk_chat_result* out);
 
@@ -313,20 +384,133 @@ bool osk_chat_back_edge(struct osk_chat_view* view,
  * gutil_menu_focus_border, because the frozen sign test links widget_osk.c on
  * its own with a minimal set of boundary doubles.
  *
- * "Previous-page glyph (24 pixels) is at (60,208); next-page glyph at
- * (556,208). These live inside the first/last tabs as shortcut hints, NOT extra
- * click targets"; "Active tab has a 2-pixel white underline inset 8 pixels, at
- * y232"; and the widget-sheet rows from "Art, typography and states". */
-#define OSK_CHAT_PAGE_HINT_Y 208
+ * "Previous-page glyph (24 pixels) ... inside the first/last tabs as shortcut
+ * hints, NOT extra click targets" -- since UI card 03 the tabs are the shared
+ * keyboard's (28 high, columns 0..5), so the glyphs sit at (60,206) and
+ * (343,206) and the active tab's 2-px underline at y228, inside the tab. Plus
+ * the widget-sheet rows from "Art, typography and states". */
+#define OSK_CHAT_PAGE_HINT_Y 206
 #define OSK_CHAT_PREV_HINT_X 60
-#define OSK_CHAT_NEXT_HINT_X 556
-#define OSK_CHAT_TAB_UNDERLINE_Y 232
+#define OSK_CHAT_NEXT_HINT_X 343
+#define OSK_CHAT_TAB_UNDERLINE_Y 228
 #define OSK_CHAT_TAB_UNDERLINE_INSET 8
 #define OSK_CHAT_TAB_UNDERLINE_H 2
 #define OSK_CHAT_TEX_DISABLED 46
 #define OSK_CHAT_TEX_NORMAL 66
 #define OSK_CHAT_TEX_SELECTED 86
 #define OSK_CHAT_BORDER 2
+
+/* ---- UI card 03: ONE keyboard in two sizes (DESIGN-LOCK "Keyboard (shared)
+ * = Astra full + Fable split"; bD-astra-keyboard*.png, bD-fable-keyboard-
+ * split.png) ------------------------------------------------------------------
+ *
+ * Every key rectangle of the name/address (frontend), sign and chat editors
+ * comes from these few functions, so the editors put the same key in the same
+ * place and the pointer hits exactly what is drawn. Only PIXELS are shared:
+ * each editor keeps its own focus topology (row/col indices, target values,
+ * characters per page, opening focus) and its own text rules and events.
+ *
+ * The frame is the keyboard's box: (x, y) its top-left, w its width, in the
+ * caller's pixels. One backbone of ten key columns, 4 px apart:
+ *     left(c)  = gx + 4c + floor(span * c / 10)
+ *     right(c) = gx + 4c + floor(span * (c + 1) / 10),   span = gw - 36
+ * and every other key (tab, utility, Done/Cancel) spans whole columns, so all
+ * key edges sit on the same lines in every editor.
+ *   FULL: the grid is 528 wide (span 492, the chat SPEC's table) centred in
+ *     the frame; rows are 28 high, 4 apart: the key-set tabs (two columns
+ *     each), three character rows, the utility row -- 156 px in all.
+ *   COMPACT (a 640x240 split half): rows 26 high, 4 apart: three character
+ *     rows and the utility row (116 px); the key sets are a SIDE column at the
+ *     right, one tab beside each row; the grid fills the rest of the frame.
+ *     The split sign editor uses it in a 330-px frame inside its light box
+ *     (maintainer ruling 2026-11-22, option B). The 19-px COMPACT_SMALL size
+ *     of UI card 16 r3 (2026-11-20, "keys ~75% so the pane's hearts stay
+ *     visible") is gone: a split menu hides the pane's hearts and hotbar
+ *     (2026-11-20 late), so nothing uses it.
+ */
+#define OSK_KB_COLUMNS 10
+#define OSK_KB_GAP 4
+#define OSK_KB_FULL_GRID_W 528
+#define OSK_KB_FULL_KEY_H 28
+#define OSK_KB_COMPACT_KEY_H 26
+#define OSK_KB_TABS_MAX 4
+#define OSK_KB_ACTION_GAP 28 /* keyboard bottom -> Done/Cancel row (full) */
+#define OSK_KB_ACTION_H 40
+/* DESIGN-BUILD 11-22 (r20 "keyboard", r21 "worldname"): the r20 FULL keyboard,
+ * OSK_KB_FULL20, used by the chat composer and the Create world-name editor.
+ * Frame (x, y, w): the grid is 527 wide (10 keys of 50, 3 apart) centred in w.
+ *   key-set tabs  104 x 26 at gx + 108k, y            (boxed wells, 4 apart)
+ *   characters    50 x 34 at gx + 53c, y + 32 + 37r   (r 0..2)
+ *   utility row   y + 147, 36 high, 3 apart, sized by its WORDS, not columns:
+ *                 ABC 62 | Space 153 | Backspace 132 | Send/Done 78 | Cancel 90
+ *                 (without the case key Space takes its place: 218)
+ * 183 px in all. In the 640x480 frame at (56,150,528): tabs y150, keys from
+ * (56,182), utility y297..332. The sign editor and the other name/address
+ * editors keep OSK_KB_FULL until their wave-2 cards. */
+#define OSK_KB20_GRID_W 527
+#define OSK_KB20_KEY_W 50
+#define OSK_KB20_KEY_H 34
+#define OSK_KB20_KEY_GAP 3
+#define OSK_KB20_ROW_STEP 37
+#define OSK_KB20_TAB_W 104
+#define OSK_KB20_TAB_H 26
+#define OSK_KB20_TAB_PITCH 108
+#define OSK_KB20_ROWS_DY 32
+#define OSK_KB20_UTIL_DY 147
+#define OSK_KB20_UTIL_H 36
+#define OSK_KB20_CASE_W 62
+#define OSK_KB20_BACK_W 132
+#define OSK_KB20_ACCEPT_W 78
+#define OSK_KB20_CANCEL_W 90
+enum osk_kb_size { OSK_KB_FULL, OSK_KB_COMPACT, OSK_KB_FULL20 };
+struct osk_kb_frame {
+	int x, y, w;
+	int size; /* enum osk_kb_size */
+};
+/* Height of the keyboard box: 156 full, 116 compact, 88 compact small, 183
+ * full20. */
+int osk_kb_height(int size);
+/* The grid's own box inside the frame (full: centred 528; compact: the frame
+ * less the side column). */
+void osk_kb_grid_box(const struct osk_kb_frame* f, int* gx, int* gw);
+/* Key spanning columns c0..c1 (inclusive) of band row `band`: 0..2 = the
+ * character rows, 3 = the utility row. */
+bool osk_kb_span_bounds(const struct osk_kb_frame* f, int band, int c0, int c1,
+						struct gutil_button_bounds* out);
+/* Key-set tab k (0..OSK_KB_TABS_MAX-1): full = columns 2k..2k+1 of the tab
+ * row above the grid; compact = the side column beside band row k. */
+bool osk_kb_tab_bounds(const struct osk_kb_frame* f, int k,
+					   struct gutil_button_bounds* out);
+/* The Done / Back row UNDER a FULL keyboard, for the editors outside a world
+ * (Rename, Multiplayer; bD-astra-keyboard.png): side 0 = columns 0..4 (Done),
+ * side 1 = columns 5..9 (Back). Compact has none. The in-world keyboards put
+ * their actions INSIDE the utility row instead (osk_kb_inline_bounds). */
+bool osk_kb_action_bounds(const struct osk_kb_frame* f, int side,
+						  struct gutil_button_bounds* out);
+/* UI card 03 r2 -> card 16: the IN-WORLD keyboards' utility row with its
+ * INLINE action cells (amended card 16 contract; bD-astra-sign-hb.png,
+ * bD-astra-chat-hb.png; compact = the same row in the split keyboard), on the
+ * utility band of the same frame, whole columns:
+ *   with_case (full chat):  ABC 0 | Space 1-3 | Backspace 4-5 | Send 6-7 |
+ *                           Cancel 8-9
+ *   otherwise (sign full and compact; compact chat, whose ABC is a side tab):
+ *                           Space 0-2 | Backspace 3-5 | Done/Send 6-7 |
+ *                           Cancel 8-9
+ * `cell` is an OSK_KB_CELL_*; CASE exists only with with_case on a FULL frame.
+ * The keyboards draw and hit-test these when osk_state.inline_actions is on;
+ * card 16 wires its screens to them. */
+enum {
+	OSK_KB_CELL_CASE,
+	OSK_KB_CELL_SPACE,
+	OSK_KB_CELL_BACK,
+	OSK_KB_CELL_ACCEPT, /* Done (sign) / Send (chat) */
+	OSK_KB_CELL_CANCEL,
+	OSK_KB_CELL_COUNT
+};
+bool osk_kb_inline_bounds(const struct osk_kb_frame* f, bool with_case,
+						  int cell, struct gutil_button_bounds* out);
+/* The cell's word for an OSK_INLINE_* kind: "Done" / "Send" / "Cancel" ... */
+const char* osk_kb_inline_label(int kind, int cell);
 
 /* Approved sign profile; other text editors retain the legacy keyboard. */
 struct gutil_button_bounds;
@@ -337,6 +521,67 @@ enum osk_event osk_sign_update(struct osk_state*,int x,int y,int width,bool comp
 struct input_player_frame;
 enum osk_event osk_sign_update_owned(struct osk_state*,int,int,int,bool,bool,float,float,bool,bool*,const struct input_player_frame*,bool keyboard);
 void osk_sign_render(const struct osk_state*,int x,int y,int width,bool compact);
+/* UI card 03 -> card 16: the in-world editors' (sign, compact chat) layout.
+ * Rows (unchanged topology): 0 = the four key sets ABC/abc/123/#+= (full:
+ * tabs above the grid; compact: the side column), 1..3 = characters, 4 = the
+ * UTILITY ROW: col 0 Space (columns 0..4), col 1 Backspace (columns 5..9).
+ * D-pad: full keeps the wrapping row/col walk; compact moves to the nearest
+ * key in the pressed direction (the side column sits beside the rows).
+ *
+ * KEY-SET ROUTING (-/+, Classic/GC L/R): one key set per press, stopping at
+ * the ends, in the tab order. osk_sign_keyset_step always changes the set (and
+ * keeps the highlight on the set's tab when focus is on the tab row);
+ * osk_sign_route_keyset changes it ONLY while focus is on the key-set tabs and
+ * otherwise returns false so the caller keeps the press (the sign's line
+ * group). Both return true when they consumed the press. */
+bool osk_sign_keyset_step(struct osk_state*, int dir);
+bool osk_sign_route_keyset(struct osk_state*, int dir);
+/* UI card 03 r2: with o->inline_actions on, row 4 has four cells -- Space,
+ * Backspace, Done (Send for OSK_INLINE_CHAT), Cancel (osk_kb_inline_bounds);
+ * A on Done/Send returns OSK_EV_DONE, on Cancel OSK_EV_CANCEL. Bounds of THIS
+ * keyboard (inline-aware; otherwise osk_sign_key_bounds): */
+bool osk_sign_key_bounds_for(const struct osk_state*, int x, int y, int width,
+							 bool compact, int row, int col,
+							 struct gutil_button_bounds*);
+/* One frame under THE POINTER RULE (osk_pointer_rest_step): ptr_valid = the
+ * pointer is on screen, ptr_owner = it owns the highlight this frame. The
+ * other arguments are osk_sign_update_owned's; that function stays the
+ * caller-ROUTED path (its pointer press acts at once). Both keep the memory. */
+enum osk_event osk_sign_update_ruled(struct osk_state*, int x, int y,
+	int width, bool compact, bool ptr_valid, bool ptr_owner, float px,
+	float py, bool allow_click, bool* text_queued,
+	const struct input_player_frame*, bool keyboard);
+/* The key-set tab index (0..3) that shows `page`. */
+int osk_sign_keyset_of_page(int page);
+/* DESIGN-BUILD 11-22 wave 2 (r20 "keyboard" for the FULL sign editor;
+ * bD-astra-sign.png: three tabs, "Tab" hint). osk_state.kb20 with
+ * OSK_SIGN20_ON turns the sign profile's FULL layout into the r20 keyboard
+ * (OSK_KB_FULL20, the chat composer's rects in the same frame):
+ *   row 0     three boxed tabs: Letters | Numbers | Symbols
+ *   rows 1..3 the same characters (50x34 keys)
+ *   row 4     col 0 Space, 1 Backspace, 2 Done/Send, 3 Cancel (the indices the
+ *             inline row always had) and col 4 = the ABC / abc case key, which
+ *             is DRAWN FIRST: ABC 62 | Space 153 | Backspace 132 | Done 78 |
+ *             Cancel 90. It exists only on Letters (dark and stepped over on
+ *             Numbers / Symbols, as in chat).
+ * OSK_SIGN20_UPPER is the case Letters remembers. The D-pad moves to the
+ * nearest key in the pressed direction and stops at the edges (the compact
+ * rule), so the caller can put its own targets above the tab row. A caller
+ * sets kb20 only for a FULL layout and calls osk_sign20_set() when the layout
+ * changes. The widget does not draw this keyboard (r20_paint.h belongs to the
+ * screens): the caller draws each key from the accessors below. */
+#define OSK_SIGN20_ON 1
+#define OSK_SIGN20_UPPER 2
+/* Turn the r20 full keyboard on or off, keeping the page and moving the
+ * highlight to the same key (or the nearest one that exists). Idempotent. */
+void osk_sign20_set(struct osk_state*, bool on);
+int osk_sign_row_count_for(const struct osk_state*, int row);
+bool osk_sign_key_enabled_for(const struct osk_state*, int row, int col);
+/* The key's word; a character key's is written into `one`. */
+const char* osk_sign_key_label_for(const struct osk_state*, int row, int col,
+								   char one[2]);
+/* The open tab (0..2) of an r20 sign keyboard. */
+int osk_sign20_tab(const struct osk_state*);
 
 /* Opt-in FRONTEND editor only (approved front-end-refined/editor.js).
  * Existing append-only, sign and chat profiles remain unchanged. Mid-string
@@ -356,8 +601,23 @@ enum osk_frontend_target {
 enum osk_frontend_profile {
 	OSK_FRONT_PROFILE_DEFAULT,     /* every existing screen, unchanged */
 	OSK_FRONT_PROFILE_CREATE_NAME, /* opus-B name OSK: digit row + letters */
-	OSK_FRONT_PROFILE_CREATE_SEED  /* opus-B seed keypad: 1-9 - 0 abc Random */
+	OSK_FRONT_PROFILE_CREATE_SEED, /* opus-B seed keypad: 1-9 - 0 abc Random */
+	/* DESIGN-BUILD 11-22 (r21 "worldname"): the picked chat keyboard for a
+	 * NAME -- OSK_KB_FULL20 at (56,150,528), the utility row ABC | Space |
+	 * Backspace | Done | Cancel, no caret keys and no second button row (the
+	 * text is edited at its end, as Beta's field is with a pad), and capitals
+	 * for the first letter of an empty name (auto_caps). Appended, so no
+	 * existing ordinal moves. */
+	OSK_FRONT_PROFILE_NAME20
 };
+/* A set of printable ASCII characters (32..126), one bit each. */
+struct osk_key_mask {
+	unsigned bits[4];
+};
+/* Refuse everything printable EXCEPT the characters of `allowed`. */
+void osk_key_mask_allow_only(struct osk_key_mask* mask, const char* allowed);
+/* True when `c` is printable and the mask refuses it; NULL refuses nothing. */
+bool osk_key_mask_refuses(const struct osk_key_mask* mask, char c);
 struct osk_frontend {
 	struct osk_state edit;
 	size_t caret, reveal_start;
@@ -368,8 +628,39 @@ struct osk_frontend {
 	int prompt_glyphs[5]; /* Previous, Next, Backspace, Cancel, Done; original art */
 	struct gutil_menu_focus pointer;
 	int profile; /* enum osk_frontend_profile; reset() sets DEFAULT */
+	struct osk_pointer_rest rest; /* UI card 03 r2: the pointer rule */
+	/* UI card 04 r2: the commit key's word, caller-provided (Rename's locked
+	 * picture says "Rename"); NULL = "Done". reset() clears it. */
+	const char* done_label;
+	/* OSK_FRONT_PROFILE_NAME20 only: the keys show capitals because the text
+	 * is empty (set when the text is or becomes empty; the first character
+	 * typed, or the player's own ABC press, clears it). */
+	bool auto_caps;
+	/* DESIGN-BUILD 11-22 wave 2 (bA-astra-join-name.png: "untypable keys
+	 * darkened"): the field's key mask, osk_frontend_set_key_mask(). */
+	bool masked;
+	struct osk_key_mask mask;
 };
-/* Create World only: choose the opus-B geometry; sets layout/target. */
+/* The key mask: `mask` names every character the caller's field refuses (a
+ * player name takes letters, digits and '_' only). NULL = no mask, which is
+ * what reset() restores. With a mask set, in EVERY profile:
+ *   - a character key whose character is refused is drawn dark, takes no
+ *     highlight (the D-pad steps over it, the pointer does not light it) and
+ *     types nothing; Space is such a key when ' ' is refused;
+ *   - Backspace is dark while there is nothing before the caret to delete;
+ *   - the ONE mutator refuses the character too, so a PC keystroke and an
+ *     on-screen key cannot differ (a refused keystroke returns OSK_EV_NONE).
+ * The mask never changes what is already in the buffer, and the caller's own
+ * validation still decides whether Done is enabled. The mask is COPIED. */
+void osk_frontend_set_key_mask(struct osk_frontend*,
+	const struct osk_key_mask* mask);
+/* The commit (OSK_FRONT_DONE) key's word: `label` (a static string the
+ * caller keeps alive), or NULL for the default "Done". Call after reset();
+ * every reset() goes back to "Done". Draw-only: events are unchanged. */
+void osk_frontend_set_done_label(struct osk_frontend*, const char* label);
+const char* osk_frontend_done_label(const struct osk_frontend*);
+/* Create World only: choose the opus-B geometry; sets layout/target.
+ * OSK_FRONT_PROFILE_NAME20 keeps the layout and arms auto_caps on empty text. */
 void osk_frontend_set_profile(struct osk_frontend*, int profile);
 void osk_frontend_reset(struct osk_frontend*, char*, size_t, int beta_max,
 	int layout, bool address);
@@ -395,6 +686,13 @@ void osk_frontend_render(const struct osk_frontend*, int width, int height,
  * Cancel from `owner`'s bound glyphs, between the Cancel and Done keys. */
 void osk_frontend_hint_row(const struct osk_frontend*,
 	const struct input_player_frame* owner, int width, int height);
+/* OSK_FRONT_PROFILE_NAME20's row, laid out without drawing (r21 "worldname"):
+ * Move / Type / Tab / Done / Cancel in the safe rectangle. False when the
+ * row cannot be laid out. */
+struct gutil_hint_row;
+bool osk_frontend_hint_row_layout20(const struct osk_frontend*,
+	const struct input_player_frame* owner, int width, int height,
+	struct gutil_hint_row* row);
 /* Field renderer measures/renders from this byte index; keep room for a caret.
  * This function never changes text or insertion position. */
 size_t osk_frontend_reveal(struct osk_frontend*, int font_size, int room);

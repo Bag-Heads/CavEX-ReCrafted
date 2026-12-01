@@ -44,6 +44,11 @@ struct loading_tip_context {
 	int width;
 	bool split_pane, split_active, creative, peaceful, gamecube;
 	bool enabled, visible, blocked;
+	/* Player 2's joining pane (r20 join-split): the tip sits in that pane's
+	 * own column (loading_indicator.h loading_join_pane_layout, the LOWER
+	 * pane) and must end above the pane's hint row, so only a tip of one or
+	 * two lines is shown there. Requires split_pane. */
+	bool join_pane;
 	uint8_t font[256];
 	int glyph[LOADING_TIP_ACTIONS], glyph_width[LOADING_TIP_ACTIONS];
 };
@@ -52,11 +57,14 @@ struct loading_tip_token {
 	int glyph, width;
 	uint8_t line;
 };
+/* UI card 12 r2: the column is the picture's 363 px; a long tip takes more
+ * lines (a taller card), never a wider one. */
+#define LOADING_TIP_LINES_MAX 4
 struct loading_tip_layout {
 	int x, y, width, height, body_x;
 	bool icon;
 	unsigned lines, count;
-	int line_width[2];
+	int line_width[LOADING_TIP_LINES_MAX];
 	struct loading_tip_token tokens[LOADING_TIPS_WORDS_MAX];
 };
 struct loading_tip_history {
@@ -70,6 +78,12 @@ struct loading_tip_history {
  * the visible gate; call it on the first visible frame, including at time 0.
  * now_ms is a monotonic caller clock, never a simulation/frame-delta clock. */
 void loading_reason_begin(unsigned owner, enum loading_reason reason);
+/* wave 2b: a new world's wait starts at the spawn search, before the world's
+ * mode is in gstate. The create flow begins owner 0's NEW_WORLD episode here
+ * and names the mode; loading_reason_new_world_mode answers it (true) until
+ * that episode ends or another begins, for the tips shown meanwhile. */
+void loading_reason_begin_new_world(bool creative);
+bool loading_reason_new_world_mode(bool* creative);
 void loading_reason_end(unsigned owner);
 enum loading_reason loading_reason_get(unsigned owner);
 const char* loading_reason_heading(enum loading_reason reason);

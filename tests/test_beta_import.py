@@ -12,7 +12,7 @@ pack and tests/beta_import_probe runs the production importer
     identical after decode (encoder differs: Pillow vs lodepng);
   * the importer's .cavewii-pack.json passes the helper's own
     _verify_prepared (so the helper can later replace an in-game import);
-  * the 55-texture table equals the helper's client_jar_textures;
+  * the texture table equals the helper's client_jar_textures, including boat;
   * async API: one start at a time, selector called once with
     "texturepacks/Beta-1.7.3" after the swap; cancel leaves nothing;
   * refusals (missing texture, modern jar, HD texture, corrupt entry, not a
@@ -77,6 +77,31 @@ def noise_png(w: int, h: int, seed: int, *, terrain=False) -> bytes:
     return out.getvalue()
 
 
+def crc_fixture(data: bytes, target: int) -> bytes:
+    """Append four synthetic bytes to hit a directory fingerprint, no game data."""
+    import zlib
+    base = zlib.crc32(data + bytes(4))
+    basis = {}
+    for bit in range(32):
+        patch = (1 << bit).to_bytes(4, "little")
+        v, mask = zlib.crc32(data + patch) ^ base, 1 << bit
+        while v:
+            pivot = v.bit_length() - 1
+            if pivot not in basis:
+                basis[pivot] = (v, mask)
+                break
+            v ^= basis[pivot][0]
+            mask ^= basis[pivot][1]
+    v, mask = target ^ base, 0
+    while v:
+        term, bits = basis[v.bit_length() - 1]
+        v ^= term
+        mask ^= bits
+    result = data + mask.to_bytes(4, "little")
+    assert zlib.crc32(result) == target
+    return result
+
+
 def jar_entries(seed: int, *, drop=None, hd=None, modern=False,
                 no_class=False) -> list[tuple[str, bytes]]:
     cmap = conversion_map()["assets"]
@@ -90,7 +115,10 @@ def jar_entries(seed: int, *, drop=None, hd=None, modern=False,
         if dest == hd:
             w, h = w * 2, h * 2
         name = "gui/container.png" if dest == "gui/chest.png" else dest
-        entries.append((name, noise_png(w, h, seed * 1000 + i, terrain=dest == "terrain.png")))
+        data = noise_png(w, h, seed * 1000 + i, terrain=dest == "terrain.png")
+        if dest in ("terrain.png", "gui/items.png"):
+            data = crc_fixture(data, {"terrain.png": 0xa27c8dc3, "gui/items.png": 0xcd9bfaca}[dest])
+        entries.append((name, data))
     entries.append(("title/mclogo.png", noise_png(32, 32, seed)))  # unused image
     if drop != "title/splashes.txt":
         entries.append(("title/splashes.txt", b"Synthetic splash!\r\nAnother \xff splash\n"))
@@ -196,6 +224,12 @@ def compare_with_helper(jar: Path, ours: Path, tmp: Path, label: str,
     if not prepared["ok"]:
         return
     helper = Path(prepared["path"])
+    with zipfile.ZipFile(jar) as archive:
+        boat = archive.read("item/boat.png")
+        for output in (ours, helper):
+            path = output / "item/boat.png"
+            check(path.is_file() and path.read_bytes() == boat,
+                  f"{label}: {output.name} preserves synthetic boat PNG bytes")
     # The desktop importer now supplies a precomposed Nether illustration for
     # Wii. The in-game importer intentionally cannot run this offline composer.
     scene_files = {"gui/nether-background.png", "gui/nether-background.md"}
@@ -224,7 +258,9 @@ def test_table(probe: str) -> None:
     rows = [line.split(" ") for line in out if line.strip()]
     cmap = conversion_map()
     want = core.client_jar_textures(cmap)
-    check([r[0] for r in rows] == want, "table: 55 dests equal helper client_jar_textures")
+    check([r[0] for r in rows] == want, "table: dests equal helper client_jar_textures")
+    check(["item/boat.png", "item/boat.png", "-", "64", "32"] in rows,
+          "table: Beta boat sheet is explicitly 64x32")
     for r in rows:
         spec = cmap["assets"][r[0]]
         names = [n for n in r[1:3] if n != "-"]
@@ -251,42 +287,95 @@ def test_import(probe: str, tmp: Path) -> None:
                 check(splash.is_file() and splash.read_bytes() == archive.read("title/splashes.txt"),
                       f"{label}: C importer preserves jar splash bytes")
         compare_with_helper(jar, pack, tmp, label)
+        # BLUR-TOPUP: the pumpkin view is read from the jar only for packs
+        # whose manifest THIS importer wrote. The real importer's pack
+        # passes; the Pack Helper's pack of the same jar does not.
+        for made_by, folder, want in (
+                ("in-game importer", pack, "IMPORTERS 1"),
+                ("Pack Helper", next((tmp / ("helper-" + label)).rglob(core.MANIFEST_NAME)).parent,
+                 "IMPORTERS 0")):
+            proc = subprocess.run([probe, "is-importers", str(root), str(folder.resolve())],
+                                  capture_output=True, text=True, timeout=60)
+            check(proc.stdout.strip() == want,
+                  f"{label}: provenance of the {made_by} pack: {want} "
+                  f"(got {proc.stdout.strip()!r})")
         check(not (root / "texturepacks" / ".beta-import-tmp").exists()
               and not (root / "texturepacks" / ".beta-import-old").exists(),
               f"{label}: no leftovers")
 
-    # Async API + re-import replaces in place + selection hand-off + any *.jar.
+    # Async API + re-import + selection hand-off + any *.jar.
     # Earlier imports on the card: an older helper's lowercase "beta-1.7.3"
-    # (replaced whole, never merged) and a helper "Beta 1.7.3" (retired after
-    # the new pack is selected, deleted by the next import's recovery).
+    # (the new pack is not merged into it) and a helper "Beta 1.7.3".
+    # IMPORT-KEEP-SOUNDS (maintainer 2026-11-17 "Keep old sounds"): their
+    # sound/, music/, records/ files the new import lacks are CARRIED into
+    # the new pack. IMPORT-SAFE-SLIM (maintainer 2026-11-17 "never delete"):
+    # the previous pack is kept whole as Beta-1.7.3-old-N and the legacy
+    # "Beta 1.7.3" is left as it is (no longer retired after selection).
     root = make_root(tmp, "async")
     lower = root / "texturepacks" / "beta-1.7.3"
     lower.mkdir(parents=True)
     (lower / "stale-only-in-old.png").write_bytes(b"x")
     (lower / core.MANIFEST_NAME).write_text("{}")
+    (lower / "sound" / "step").mkdir(parents=True)
+    (lower / "sound" / "step" / "grass1.wav").write_bytes(b"old grass")
+    (lower / "music").mkdir()
+    (lower / "music" / "calm1.ogg").write_bytes(b"old calm")
     legacy = root / "texturepacks" / "Beta 1.7.3"
     legacy.mkdir()
     (legacy / core.MANIFEST_NAME).write_text("{}")
+    (legacy / "stale-legacy.png").write_bytes(b"x")
+    (legacy / "records").mkdir()
+    (legacy / "records" / "13.ogg").write_bytes(b"legacy 13")
+    (legacy / "music").mkdir()
+    (legacy / "music" / "calm1.ogg").write_bytes(b"legacy calm")  # lower wins
     write_jar(root / "beta" / "My Beta Copy.jar", jar_entries(11), descriptors=False)
     code, out = run(probe, "async", root)
     check(code == 0 and "SELECTED texturepacks/Beta-1.7.3" in out,
           f"async: done + selector called once ({out.strip()})")
-    check("For sounds, copy" in out, "async: no resources -> message says how to add sounds")
+    check("Textures imported. Your existing Beta sounds were kept." in out and "KEPT 3" in out,
+          f"async: jar-only re-import says the old sounds were kept ({out.strip()})")
     first = (root / "texturepacks" / PACK / "terrain.png").read_bytes()
-    check(not (root / "texturepacks" / PACK / "stale-only-in-old.png").exists(),
-          "lowercase beta-1.7.3 replaced, not merged into")
-    check(not legacy.exists(), "legacy 'Beta 1.7.3' retired after selection")
-    visible = sorted(p.name for p in (root / "texturepacks").iterdir()
-                     if not p.name.startswith("."))
-    check(visible == [PACK], f"one visible Beta folder, spelled Beta-1.7.3 ({visible})")
+    new_pack = root / "texturepacks" / PACK
+    check(not (new_pack / "stale-only-in-old.png").exists()
+          and not (new_pack / "stale-legacy.png").exists(),
+          "lowercase beta-1.7.3 textures replaced, not merged into")
+    check((new_pack / "sound/step/grass1.wav").read_bytes() == b"old grass"
+          and (new_pack / "music/calm1.ogg").read_bytes() == b"old calm"
+          and (new_pack / "records/13.ogg").read_bytes() == b"legacy 13",
+          "old sound/, music/, records/ kept (Beta-1.7.3 first, then legacy)")
+    try:
+        core._verify_prepared(new_pack, core._read_manifest(new_pack))
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"async: manifest covers the kept sounds ({exc})")
+    check((legacy / "stale-legacy.png").read_bytes() == b"x"
+          and (legacy / "records" / "13.ogg").read_bytes() == b"legacy 13",
+          "legacy 'Beta 1.7.3' kept as it is after selection (never deleted)")
+    archive = root / "texturepacks" / "Beta-1.7.3-old-1"
+    check((archive / "stale-only-in-old.png").read_bytes() == b"x"
+          and (archive / "sound/step/grass1.wav").read_bytes() == b"old grass",
+          "the previous beta-1.7.3 is kept whole as Beta-1.7.3-old-1")
+    check("ARCHIVED [Beta-1.7.3-old-1]" in out, f"async: progress names the archive ({out.strip()})")
+    names = sorted(p.name for p in (root / "texturepacks").iterdir())
+    check(names == ["Beta 1.7.3", PACK, "Beta-1.7.3-old-1"],
+          f"one live pack spelled Beta-1.7.3, old ones kept, no hidden leftovers ({names})")
     write_jar(root / "beta" / "My Beta Copy.jar", jar_entries(12), descriptors=False)
+    for kind in ("sound", "music", "records"):  # a pack with no sounds left
+        shutil.rmtree(new_pack / kind)
+    # IMPORT-SAFE: the legacy pack is kept now and stays a carry source, so
+    # for the "no sounds anywhere" advice its audio has to be gone as well.
+    shutil.rmtree(legacy / "music")
+    shutil.rmtree(legacy / "records")
     (root / "beta" / "resources" / "sound").mkdir(parents=True)
     code, out = run(probe, "async", root)
     check(code == 0, f"async re-import done ({out.strip()})")
-    check("No sounds found" in out and "SOUNDS 0 0" in out,
-          f"async: empty resources -> 'No sounds found', none counted ({out.strip()})")
+    check("Textures imported. That resources folder has no sounds. "
+          "Copy the full .minecraft/resources folder again (see help page)." in out and "SOUNDS 0 0" in out,
+          f"async: empty resources -> whole-folder advice, none counted ({out.strip()})")
     packs = sorted(p.name for p in (root / "texturepacks").iterdir())
-    check(packs == [PACK], f"re-import replaced in place, no extra folders ({packs})")
+    check(packs == ["Beta 1.7.3", PACK, "Beta-1.7.3-old-1", "Beta-1.7.3-old-2"],
+          f"re-import: new pack in place, each previous pack kept as -old-N ({packs})")
+    check((root / "texturepacks" / "Beta-1.7.3-old-2" / "terrain.png").read_bytes() == first,
+          "re-import: the previous import is whole in Beta-1.7.3-old-2")
     check((root / "texturepacks" / PACK / "terrain.png").read_bytes() != first,
           "re-import wrote the new jar's art")
 
@@ -325,8 +414,10 @@ def test_import(probe: str, tmp: Path) -> None:
 def test_refusals(probe: str, tmp: Path) -> None:
     cases = {
         "missing": (dict(drop="mob/pig.png"), "missing"),
+        "missing-boat": (dict(drop="item/boat.png"), "item/boat.png"),
         "modern": (dict(modern=True), "(it's a newer version)"),
         "hd": (dict(hd="terrain.png"), "Pack Helper"),
+        "hd-boat": (dict(hd="item/boat.png"), "Pack Helper"),
         "noclass": (dict(no_class=True), "not the Beta 1.7.3 jar"),
         "corrupt": ({}, "damaged"),
     }
@@ -369,11 +460,13 @@ def main() -> int:
     args = ap.parse_args()
     global SOUND_TOOL
     SOUND_TOOL = args.sound_tool
-    with tempfile.TemporaryDirectory(prefix="beta-import-e2e-") as tmp_s:
+    with tempfile.TemporaryDirectory(prefix="beta-import-e2e-", dir=Path(args.probe).resolve().parent) as tmp_s:
         tmp = Path(tmp_s)
         test_table(args.probe)
         test_import(args.probe, tmp)
         test_refusals(args.probe, tmp)
+        from test_beta_import_layouts import test_layouts
+        test_layouts(sys.modules[__name__], args.probe, tmp)
     if FAILURES:
         print(f"test_beta_import.py: {len(FAILURES)} failure(s)")
         return 1

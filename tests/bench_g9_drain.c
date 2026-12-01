@@ -295,15 +295,18 @@ static void compare_worlds(void) {
 	assert(a->light_seed_n == b->light_seed_n && a->light_undo_n == b->light_undo_n
 		&& a->light_pin_n == b->light_pin_n);
 	for(size_t i = 0; i < a->light_seed_n; i++) {
-		assert(a->light_seeds[i].x == b->light_seeds[i].x
-			&& a->light_seeds[i].y == b->light_seeds[i].y
-			&& a->light_seeds[i].z == b->light_seeds[i].z);
+		assert(server_world_light_seed_at(a, i)->x == server_world_light_seed_at(b, i)->x
+			&& server_world_light_seed_at(a, i)->y == server_world_light_seed_at(b, i)->y
+			&& server_world_light_seed_at(a, i)->z == server_world_light_seed_at(b, i)->z);
 	}
 	for(size_t i = 0; i < a->light_undo_n; i++) {
-		assert(a->light_undo[i].x == b->light_undo[i].x && a->light_undo[i].z == b->light_undo[i].z);
-		assert(!memcmp(a->light_undo[i].sky, b->light_undo[i].sky, WORLD_HEIGHT / 2));
+		const struct server_light_undo* au = server_world_light_undo_at(a, i);
+		const struct server_light_undo* bu = server_world_light_undo_at(b, i);
+		assert(au->x == bu->x && au->z == bu->z);
+		assert(!memcmp(au->sky, bu->sky, WORLD_HEIGHT / 2));
 	}
-	if(a->light_pin_n) assert(!memcmp(a->light_pins, b->light_pins, a->light_pin_n * sizeof *a->light_pins));
+	for(size_t i = 0; i < a->light_pin_n; i++)
+		assert(*server_world_light_pin_at(a, i) == *server_world_light_pin_at(b, i));
 	assert(a->light_frontier.index == b->light_frontier.index);
 	assert(a->light_frontier.length == b->light_frontier.length);
 	for(size_t i = 0; i < a->light_frontier.index; i++) {
@@ -402,6 +405,13 @@ static void test_pair_lifecycle(void) {
 	server_world_test_light_clear_fault(&frozen.worlds[0]);
 	pair_drain(true, false, 0);
 	pair_edit(BLOCK_STONE);
+	/* LIGHT-QUEUE-CARVE-STOP: both frontiers restart empty with 16-entry
+	 * pages, so the flood grows after its seed reserve and the fault lands
+	 * mid-flood as before (the held 4 KiB floor would absorb it) */
+	lighting_test_drain_page_entries(16);
+	for(unsigned k = 0; k < 2; k++)
+		server_world_test_light_frontier_reset(k ? &frozen.worlds[0] : &s.worlds[0]);
+	lighting_test_drain_page_entries(0);
 	pair_drain(false, true, 0); /* failure after seed reserve, before lost pop */
 	server_world_test_light_clear_fault(&s.worlds[0]);
 	server_world_test_light_clear_fault(&frozen.worlds[0]);

@@ -34,6 +34,8 @@
 #include "../../platform/time.h"
 #include "../../network/level_archive.h"
 #include "../game_state.h"
+#include "../seasonal.h" /* SEASONAL-CODE: seasonal splash */
+#include "../seasonal_logo_anim.h" /* SEASONAL-EASTER-LOGOS: logo frames */
 #include "frontend_presentation.h"
 #include "import_convert_notice.h"
 #include "loading_notice.h"
@@ -46,32 +48,46 @@
  * .studio-wordmark / .studio-splash / .studio-title-button / .studio-footer;
  * contract docs/ui_design/approved/native-play-flow.md):
  *
- *   "A quiet title: one wordmark, one splash, four choices. The scenery
+ *   "A quiet title: one wordmark, one splash, five choices. The scenery
  *    moves; the menu stays still."
  *
- * Composed on a 640x480 CANVAS scaled by height/480 and centred horizontally
- * (the pack screen's own mapping), in PHYSICAL pixels:
- *   wordmark  approved CAVEX + RE-CRAFTED EDITION art, 320x148 at 1:1,
- *             top 20, face centre at width/2 (October 7 title approval);
- *             absent art keeps "CaveWii", top 37, shadow offset (3,4)
- *   splash    14 px, -9 degrees, beside the tablet at anchor (551,157),
- *             fitted to 108 px; absent art keeps the previous placement
- *   rows      FIVE full-width buttons (160, 166 + 48*i, 320, 44), 20 px label:
+ * TITLE-Q (maintainer pick 2026-11-21, tmp/jobs/ui-overhaul-1117/r24-title
+ * NOTES.md round 24b option Q: five rows at Beta size and gaps, small plate;
+ * round 2 ruling 2026-11-21: the splash STAYS, at Beta's spot with the 176 px
+ * room Fable measured for options P/R). Composed on a 640x480 CANVAS scaled by height/480 and centred
+ * horizontally (the pack screen's own mapping), in PHYSICAL pixels:
+ *   wordmark  approved CAVEX slab (unchanged, Creeper A) + the small
+ *             "RECRAFTED" plate (tools/make_title_logo.py: the .wad banner's
+ *             column splice of the approved plate, original colours, grown to
+ *             185x37 by r24d option 1's repeated twin columns / rows), one
+ *             320x148 picture at 1:1, top 28, face centre at width/2; plate
+ *             on screen at (228,122), ink ends y 159; absent art keeps
+ *             "CavEX", top 37, shadow (3,4)
+ *   splash    16 px Beta yellow, -20 degrees, Beta's pulse, anchor (524,134):
+ *             right of the slab's lower corner, fitted to 176 px; clears the
+ *             slab ink, the RECRAFTED plate and the first row (see below)
+ *   rows      FIVE full-width buttons (160, 176 + 48*i, 320, 40), 16 px label:
+ *             Beta's 40 px button, 8 px gap and 2x label size;
  *             Play game / Tutorial world / Texture Packs / Options / Quit game
- *             (ui-build-1026 T03, Astra's approved title,
- *             tmp/jobs/design-round-1026/astra/title.json: 4 px gaps)
+ *             (order and actions from ui-build-1026 T03), last row ends y 408
  *   footer    y 432, h 36: Move / Select / Quit from the DETECTED bindings
  *
  * What is Beta and what is not [740c583 GuiMainMenu]:
  *   KEPT: the splash DATA SOURCE (title/splashes.txt of the active pack,
  *     reservoir-sampled on a private LCG, NO splash without a list, the four
- *     fixed-date overrides, re-rolled per entry), keyTyped {} (D-pad + pointer
- *     is the carve-out), Options -> GuiOptions, Quit -> shutdown, Mods and
- *     Texture Packs -> GuiTexturePacks, and the click-before-action sound.
- *   APPROVED PRESENTATION (maintainer, September 7 package): the five-button
- *     y0 = height/4 + 48 column, the mclogo strips, the yellow 20-degree
- *     pulsing splash and the version / copyright lines are replaced by the
- *     composition above. The maintainer requires the splash pulse (2026-09-22 correction).
+ *     fixed-date overrides, re-rolled per entry) and its DRAW: yellow
+ *     16776960, rotated -20 degrees, pulsed by 1.8 - |sin(2 pi t)| * 0.1 with
+ *     t the fraction of a second (GuiMainMenu.drawScreen:114-119), shadowed
+ *     (drawCenteredString). keyTyped {} (D-pad + pointer is the carve-out), Options ->
+ *     GuiOptions, Quit -> shutdown, Mods and Texture Packs -> GuiTexturePacks,
+ *     the click-before-action sound, and Beta's button size and spacing
+ *     (20 GUI units tall, 24 apart = 40 / 48 px at the Wii's 2x).
+ *   APPROVED PRESENTATION (maintainer, September 7 package; TITLE-Q
+ *     2026-11-21): the y0 = height/4 + 48 column, the mclogo strips and the
+ *     version / copyright lines are replaced by the composition above. The
+ *     splash keeps Beta's angle, pulse and colour; only its SIZE differs: Beta
+ *     scales it to (w + 32) -> 180 GUI units (huge for short strings), here
+ *     it is a fixed 16 px (Beta's 2x font) fitted DOWN to 176 px, never cut.
  *   PLAY: Singleplayer + Multiplayer collapse into ONE "Play game" row that
  *     opens the retained Play session (play_session.h: Load / Create / Join
  *     tabs behind screen_select_world). Beta's session==null Multiplayer
@@ -112,26 +128,37 @@ static const char* const title_labels[TB_COUNT] = {
 #define TT_WORDMARK_FONT 76
 #define TT_WORDMARK_SHADOW_X 3
 #define TT_WORDMARK_SHADOW_Y 4
-#define TT_LOGO_Y 20
+/* TITLE-Q: logo top 28 (ink 28..152), rows from 176 every 48, 40 tall. */
+#define TT_LOGO_Y 28
 #define TT_LOGO_FACE_CENTRE_X 160
-/* M1-beta-menu.png: yellow face bbox (507,148)-(595,169), with the
- * reference tile.js drawing at anchor (551,157). Keep that anchor for all
- * splashes, fitting long strings to the free space beside the tablet.
- * At 14 px, 108 px leaves room for rotation, shadow and the last glyph quad. */
-#define TT_LOGO_SPLASH_X 551
-#define TT_LOGO_SPLASH_Y 143
-#define TT_LOGO_SPLASH_MAX_W 108
-#define TT_SPLASH_RIGHT 48
-#define TT_SPLASH_Y 122
-#define TT_SPLASH_FONT 14
-#define TT_SPLASH_ANGLE -9.0F
-#define TT_SPLASH_MAX_W 280
+/* THE SPLASH SPOT. Beta [GuiMainMenu.drawScreen:105-119]: the 274-unit logo
+ * at (width/2 - 137, 30), 44 tall; the splash translated to
+ * (width/2 + 90, 70) -- 47 units in from the logo's right edge, 4 up from
+ * its bottom: the logo's LOWER RIGHT -- rotated -20 degrees (up to the right)
+ * and drawn centred at (0, -8). Our slab is 320 wide (Beta's would be 548 at
+ * 2x), so the same corner is past the slab's right edge (x 480) and just
+ * below its ink (y 120). Anchor = the text's bottom centre (gutil_text_rot*):
+ * (524,134) puts the text centre near (521,127) (r24d moved r2's 538 to
+ * 526 from Fable's one-string raster; 524 keeps EVERY splash -- any shipped
+ * font glyph, full 176 px, shadow, pulse -- at ink x <= 607, inside the 5 %
+ * safe line, with >= 23 px of air to the 185x37 plate at (228,122)). At the 176 px maximum the band stays above row 0 (y 176),
+ * right of the plate (x <= 412) and below the slab ink (y 120) where it
+ * crosses x 480. The test proves this from the real glyph quads for every
+ * width, colour-coded string and pulse phase. */
+#define TT_SPLASH_X 524
+#define TT_SPLASH_Y 134
+#define TT_SPLASH_FONT 16
+#define TT_SPLASH_ANGLE -20.0F
+#define TT_SPLASH_MAX_W 176
+#define TT_SPLASH_YELLOW_R 0xFF
+#define TT_SPLASH_YELLOW_G 0xFF
+#define TT_SPLASH_YELLOW_B 0x00
 #define TT_ROW_X 160
-#define TT_ROW_Y0 166
+#define TT_ROW_Y0 176
 #define TT_ROW_PITCH 48
 #define TT_ROW_W 320
-#define TT_ROW_H 44
-#define TT_ROW_FONT 20
+#define TT_ROW_H 40
+#define TT_ROW_FONT 16
 #define TT_FOOTER_Y 432
 #define TT_FOOTER_H 36
 #define TT_FOOTER_GAP 24
@@ -164,6 +191,12 @@ static struct gutil_menu_activate_state title_predict;
 static float pointer_x, pointer_y, pointer_angle;
 static char splash_text[128];
 static uint32_t splash_rng;
+/* SEASONAL-EASTER-LOGOS: the rolled splash is a Good Friday / Holy Saturday
+ * line, held still (maintainer 2026-11-24); the logo animation's own ms
+ * clock (wraps at its loop, never at 128 s). */
+static bool splash_still;
+static uint32_t logo_anim_ms;
+static float logo_anim_frac;
 
 static bool title_button_enabled(int idx) {
 	/* Every approved row is enabled. Beta's session==null Multiplayer disable
@@ -200,8 +233,9 @@ static int tt_x(const struct title_canvas* c, int v) {
 
 /* The ONE row rectangle -- what render2D paints and what the pointer is
  * tested against, so an edge pixel cannot be drawn as a row and refused as a
- * press. NOT gutil_button_rect: that is Beta's fixed 20-unit (40 px) button,
- * and the approved row is 44 px. */
+ * press. NOT gutil_button_rect: that places Beta's 20-unit button in GUI
+ * units from height/4; this row is the same 40 px height on the title's own
+ * 640x480 canvas (TITLE-Q). */
 static struct fep_rect title_row_rect(int width, int height, int idx) {
 	struct title_canvas c = title_canvas_of(width, height);
 	return fep_rect(tt_x(&c, TT_ROW_X), tt_d(&c, TT_ROW_Y0 + TT_ROW_PITCH * idx),
@@ -224,6 +258,7 @@ static void title_load_splash(void) {
 	 * fixture-looking word on every boot. title_draw_splash skips an empty
 	 * string; the fixed-date greetings below still land, as in initGui. */
 	splash_text[0] = 0;
+	splash_still = false;
 
 	const char* pack = config_read_path(&gstate.config_user,
 										"paths.texturepack", "assets");
@@ -259,11 +294,27 @@ static void title_load_splash(void) {
 			break;
 	}
 
+	/* SEASONAL-CODE (approved addition, cosmetic): in a season, one of its
+	 * own-words lines replaces the rolled splash. Beta's four fixed-date
+	 * greetings below still land after it and win on their days. */
+	{
+		enum seasonal_season season = seasonal_current();
+		const char* seasonal = season == SEASON_NONE
+			? NULL : seasonal_splash(season, splash_next());
+		if(seasonal) {
+			snprintf(splash_text, sizeof(splash_text), "%s", seasonal);
+			splash_still
+				= seasonal_splash_held_still(seasonal_current_day_class());
+		}
+	}
 	/* The four fixed-date overrides land AFTER the roll, like initGui. */
 	time_t now = time(NULL);
 	struct tm* lt = localtime(&now);
 	if(lt) {
 		int month = lt->tm_mon + 1, day = lt->tm_mday;
+		if((month == 11 && day == 9) || (month == 6 && day == 1)
+		   || (month == 12 && day == 24) || (month == 1 && day == 1))
+			splash_still = false;
 		if(month == 11 && day == 9)
 			strcpy(splash_text, "Happy birthday, ez!");
 		else if(month == 6 && day == 1)
@@ -295,6 +346,10 @@ static void screen_title_reset(struct screen* s, int width, int height) {
 	};
 	focus = (struct gutil_menu_focus) {0};
 	pointer_owns_focus_now = false;
+	/* SEASONAL-EASTER-LOGOS r2: each title visit starts the logo animation
+	 * at its loop start (the first frame shown is the static logo). */
+	logo_anim_ms = 0;
+	logo_anim_frac = 0.0F;
 	title_load_splash();
 }
 
@@ -331,10 +386,23 @@ static void title_tutorial_missing_answer(bool yes) {
 	}
 }
 
-static void title_tutorial_explain(const char* line1, const char* line2) {
-	screen_confirm_setup(line1, line2, "Play game", "Back",
-						 SCREEN_CONFIRM_ANSWER_NO,
-						 title_tutorial_missing_answer);
+/* UI card 04: card 01's typed "Are you sure?" card (bA-astra-confirm-delete
+ * pattern): a short title, the subject it is about, one plain consequence
+ * line, then Play game | Back opening on Back. NOT destructive: neither
+ * answer loses data (Play game opens the ordinary world list, Back returns
+ * here). The words are proposed for the maintainer to sign. */
+static void title_tutorial_explain(const char* title, const char* consequence) {
+	struct screen_confirm_spec spec = {
+		.title = title,
+		.subject = SCREEN_TITLE_TUTORIAL_DIR,
+		.consequence = consequence,
+		.yes_label = "Play game",
+		.no_label = "Back",
+		.safe_answer = SCREEN_CONFIRM_ANSWER_NO,
+		.cb = title_tutorial_missing_answer,
+		.destructive = false,
+	};
+	screen_confirm_setup_subject(&spec);
 	screen_set(&screen_confirm);
 }
 
@@ -375,8 +443,8 @@ static void title_start_tutorial(void) {
 	if(!directory || !title_tutorial_present(path)) {
 		fprintf(stderr, "[title] tutorial world not found: %s/level.dat\n",
 				path);
-		title_tutorial_explain("Tutorial world not found - reinstall CavEX",
-							   "Expected saves/" SCREEN_TITLE_TUTORIAL_DIR);
+		title_tutorial_explain("Tutorial not found",
+							   "Reinstall CavEX to get it back.");
 		return;
 	}
 	/* A fresh Play session that REMEMBERS the tutorial, so a Back or a failed
@@ -407,8 +475,8 @@ static void title_start_tutorial(void) {
 		loading_reason_end(0);
 		fprintf(stderr, "[title] tutorial world load request refused: %s\n",
 				path);
-		title_tutorial_explain("Couldn't start the tutorial world.",
-							   "Try it from Play game.");
+		title_tutorial_explain("Tutorial didn't start",
+							   "Try it again from Play game.");
 	}
 }
 
@@ -464,6 +532,8 @@ static float menu_motion_time;
 
 static void screen_title_update(struct screen* s, float dt) {
 	if(dt > 0.0F && true) menu_motion_time = fmodf(menu_motion_time + dt, 128.0F);
+	seasonal_logo_anim_advance(&logo_anim_ms, &logo_anim_frac, dt,
+							   seasonal_logo_anim_loop_ms(seasonal_current_day_class()));
 	(void)s;
 	(void)dt;
 
@@ -745,7 +815,17 @@ static void title_draw_wordmark(const struct title_canvas* c, int width) {
 		int w = tt_d(c, (int)texture_title_logo.width);
 		int h = tt_d(c, (int)texture_title_logo.height);
 		gutil_keepout(x, y, w, h); /* toast-1030: the art heading */
-		gfx_bind_texture(&texture_title_logo);
+		/* SEASONAL-EASTER-LOGOS: an animated class draws its resident
+		 * precomposited frames: `base` fully, then at most ONE more quad of
+		 * `over` at alpha weight/255 on the same rectangle (alpha test off
+		 * for that quad only, so a faint weight is not cut at 16/255). With
+		 * one frame -- every static class, Off, or a failed frame set --
+		 * this is the parent's single draw of texture_title_logo. */
+		struct seasonal_logo_pose pose = seasonal_logo_anim_eval(
+			seasonal_current_day_class(), logo_anim_ms,
+			tex_title_logo_frame_count());
+		const struct tex_gfx* base = tex_title_logo_frame(pose.base);
+		gfx_bind_texture(base ? (struct tex_gfx*)base : &texture_title_logo);
 		gfx_draw_quads_flt(
 			4,
 			(float[]) {x, y, -2, x + w, y, -2, x + w, y + h, -2,
@@ -753,6 +833,21 @@ static void title_draw_wordmark(const struct title_canvas* c, int width) {
 			(uint8_t[]) {255, 255, 255, 255, 255, 255, 255, 255,
 						 255, 255, 255, 255, 255, 255, 255, 255},
 			(float[]) {0, 0, 1, 0, 1, 1, 0, 1});
+		const struct tex_gfx* over = pose.weight
+			? tex_title_logo_frame(pose.over) : NULL;
+		if(over) {
+			uint8_t a = pose.weight;
+			gfx_alpha_test(false);
+			gfx_bind_texture((struct tex_gfx*)over);
+			gfx_draw_quads_flt(
+				4,
+				(float[]) {x, y, -2, x + w, y, -2, x + w, y + h, -2,
+						   x, y + h, -2},
+				(uint8_t[]) {255, 255, 255, a, 255, 255, 255, a,
+							 255, 255, 255, a, 255, 255, 255, a},
+				(float[]) {0, 0, 1, 0, 1, 1, 0, 1});
+			gfx_alpha_test(true);
+		}
 		return;
 	}
 
@@ -773,31 +868,34 @@ static void title_draw_wordmark(const struct title_canvas* c, int width) {
 	}
 }
 
+/* Beta's pulse, or 1 (held still) on Good Friday / Holy Saturday lines
+ * (SEASONAL-EASTER-LOGOS, maintainer 2026-11-24). */
+static float title_splash_pulse(float t) {
+	if(splash_still)
+		return 1.0F;
+	return 1.0F - fabsf(sinf(t * 2.0F * 3.141592654F)) * 0.1F / 1.8F;
+}
+
 static void title_draw_splash(const struct title_canvas* c) {
-	/* The splash: the loaded / date-overridden text (never a fixture), fitted
-	 * beside the logo, or at the previous position when the art is absent,
-	 * rotated -9 degrees. gutil_text_rot centres the string on its anchor with
-	 * its top one glyph above it, so the anchor is (right - w/2, top + font).
-	 * A bounded one-second pulse preserves the fitted maximum size. */
-	{
-		bool logo = texture_title_logo.data != NULL;
-		int font = tt_d(c, TT_SPLASH_FONT);
-		/* Like Beta GuiMainMenu, a long splash is scaled down to fit, never
-		 * cut with an ellipsis. */
-		if(splash_text[0]) {
-			int max_w = tt_d(c, logo ? TT_LOGO_SPLASH_MAX_W : TT_SPLASH_MAX_W);
-			int w = gutil_font_width(splash_text, font);
-			float fit = w > max_w ? (float)max_w / (float)w : 1.0F;
-			int right = tt_x(c, 640 - TT_SPLASH_RIGHT);
-			int x = logo ? tt_x(c, TT_LOGO_SPLASH_X)
-						 : right - (int)(w * fit) / 2;
-			int y = tt_d(c, logo ? TT_LOGO_SPLASH_Y : TT_SPLASH_Y) + font;
-			gutil_text_rot_zoom(x, y, splash_text, font, TT_SPLASH_ANGLE,
-				fit * (1.0F - 0.05F
-					   * fabsf(sinf(menu_motion_time * 3.141592654F))),
-				true, 0xFF, 0xFF, 0xA0);
-		}
-	}
+	/* The splash: the loaded / date-overridden text (never a fixture) at
+	 * Beta's lower-right-of-the-logo spot, rotated -20 degrees, Beta yellow
+	 * with shadow. gutil_text_rot_zoom centres the string on its anchor with
+	 * its top one glyph above it. Like Beta GuiMainMenu, a long splash is
+	 * scaled down to fit, never cut with an ellipsis. Beta's pulse
+	 * (1.8 - |sin(2 pi t)| * 0.1, t = ms % 1000 / 1000) relative to its 1.8
+	 * base: 1 - |sin(2 pi t)| / 18. menu_motion_time wraps at 128 s, a whole
+	 * number of the 0.5 s |sin| periods, so the wrap is seamless. */
+	if(!splash_text[0])
+		return;
+	int font = tt_d(c, TT_SPLASH_FONT);
+	int max_w = tt_d(c, TT_SPLASH_MAX_W);
+	int w = gutil_font_width(splash_text, font);
+	float fit = w > max_w ? (float)max_w / (float)w : 1.0F;
+	float pulse = title_splash_pulse(menu_motion_time);
+	gutil_text_rot_zoom(tt_x(c, TT_SPLASH_X), tt_d(c, TT_SPLASH_Y), splash_text,
+						font, TT_SPLASH_ANGLE, fit * pulse, true,
+						TT_SPLASH_YELLOW_R, TT_SPLASH_YELLOW_G,
+						TT_SPLASH_YELLOW_B);
 }
 
 static void screen_title_render2D(struct screen* s, int width, int height) {
@@ -887,6 +985,18 @@ int screen_title_test_highlight(void) {
 /* The splash text the last reset rolled ("" = none drawn). */
 const char* screen_title_test_splash(void) {
 	return splash_text;
+}
+/* The splash scale factor the renderer applies at menu time t (1 = still). */
+float screen_title_test_splash_pulse(float t) {
+	return title_splash_pulse(t);
+}
+/* The logo pose the renderer would draw now, and the title's logo clock. */
+struct seasonal_logo_pose screen_title_test_logo_pose(void) {
+	return seasonal_logo_anim_eval(seasonal_current_day_class(), logo_anim_ms,
+								   tex_title_logo_frame_count());
+}
+uint32_t screen_title_test_logo_ms(void) {
+	return logo_anim_ms;
 }
 #endif
 

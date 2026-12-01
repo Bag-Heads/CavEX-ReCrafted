@@ -9,6 +9,7 @@
 #include "split_offer_piston_probe.h"
 #include "vehicle_smoke_probe.h" /* host_vehicle_smoke_8m producer sites */
 #include "server_transfer.h" /* A2-T: struct server_actor_transition, server_transfer_active */
+#include "../game/gui/portal_notice.h" /* TRAVEL-FIX: the commit checkpoint's loading notice */
 #include "client_world_payload.h" /* clin_world_payloads_enabled: the guest dwell gate */
 #include "client_admission.h" /* CLIN_CAP_*: the Join capacity round trip */
 #include "server_local_state.h"
@@ -74,19 +75,38 @@ static bool guest_put(nbt_node* parent, const char* name, nbt_node* value) {
 	return false;
 }
 
+/* Beta InventoryPlayer has one itemStack (InventoryPlayer.java:342-348).
+ * Normalize compatible legacy/private cursors only in the saved snapshot. */
+static bool guest_cart_cursor(struct server_player* p, struct item_data* out) {
+	struct item_data base = p->inventory.picked_item;
+	struct item_data active = p->active_inventory->picked_item;
+	*out = active.id ? active : base;
+	if(!base.id || !active.id) return true;
+	struct item* def = item_get(&base);
+	if(!def || base.id != active.id || base.durability != active.durability
+	   || base.nbt_record != active.nbt_record
+	   || (unsigned)base.count + active.count > def->max_stack) return false;
+	out->count = base.count + active.count;
+	return true;
+}
+
 static bool guest_private_write(nbt_node* tag, struct server_player* p) {
 	struct inventory* active = p->active_inventory;
 	const struct window_desc* desc = active == &p->inventory ? NULL
 		: window_registry_find(active->logic);
-	/* Entity window identity needs its persistent entity key, not runtime id.
-	 * An orphaned chest still owns world loot; never mislabel it player loot. */
-	if(active != &p->inventory && (!desc || desc->key != WINDOW_KEY_BLOCK
+	/* Entity storage belongs to the cart (Beta EntityMinecart.java:716-751),
+	 * never to the player snapshot. Save its private cursor as the player's
+	 * cursor and omit the runtime entity window identity on reload. */
+	if(active != &p->inventory && (!desc
+	   || (desc->key != WINDOW_KEY_BLOCK && desc->key != WINDOW_KEY_ENTITY)
 	   || active->capacity != desc->capacity || active->invalidated)) return false;
 	struct item_data stacks[GUEST_PRIVATE_STACKS] = {0};
 	memcpy(stacks, p->inventory.items + INVENTORY_SLOT_CRAFTING,
 		INVENTORY_SIZE_CRAFTING * sizeof(*stacks));
 	stacks[4] = p->inventory.picked_item;
-	if(desc) {
+	if(desc && desc->key == WINDOW_KEY_ENTITY) {
+		if(!guest_cart_cursor(p, &stacks[4])) return false;
+	} else if(desc) {
 		stacks[5] = active->picked_item;
 		if(active->logic == &inventory_logic_crafting)
 			memcpy(stacks + 6, active->items + CRAFTING_SLOT_INPUT,
@@ -102,7 +122,7 @@ static bool guest_private_write(nbt_node* tag, struct server_player* p) {
 		bytes[k*5+4] = item.count;
 	}
 	int32_t window[8] = {0};
-	if(desc) {
+	if(desc && desc->key == WINDOW_KEY_BLOCK) {
 		window[0] = desc->windowc; window[1] = desc->wire_type;
 		window[2] = active->x; window[3] = active->y; window[4] = active->z;
 		window[5] = active->x2; window[6] = active->y2; window[7] = active->z2;
@@ -175,7 +195,9 @@ static struct server_world* guest_committed_world(struct server_local* s,
  * resolves through the binding (never the unbound slot-0 fallback); a failed
  * create restores the prior binding. */
 static bool guest_restore_window(struct server_local* s, struct server_player* p,
-	const struct window_desc* desc, const int32_t w[8], struct inventory** out) {
+	const struct window_desc* desc, const int32_t w[8], struct inventory** out,
+	bool* unbindable) {
+	if(unbindable) *unbindable = false;
 	struct server_world* world = guest_committed_world(s, p);
 	struct server_world_handle binding = server_world_handle_of(world);
 	if(!world || !binding.generation) return false;
@@ -183,12 +205,20 @@ static bool guest_restore_window(struct server_local* s, struct server_player* p
 	if(!active) return false;
 	struct server_world_handle prior = p->window_world;
 	p->window_world = binding;
+	/* GUESTWIN r2: inventory_create fails either on its item-array
+	 * allocation (it returns BEFORE it writes `invalidated`, inventory.c
+	 * inventory_init_common) or because on_create found no backing container
+	 * (after it cleared `invalidated`). Only the second is "unbindable". */
+	active->invalidated = true;
 	bool ok = desc->linked
 		? inventory_create_linked(active, (struct inventory_logic*)desc->logic,
 			s, p, desc->capacity, w[2],w[3],w[4],w[5],w[6],w[7])
 		: inventory_create(active, (struct inventory_logic*)desc->logic,
 			s, p, desc->capacity, w[2],w[3],w[4]);
-	if(!ok) { p->window_world = prior; free(active); return false; }
+	if(!ok) {
+		if(unbindable) *unbindable = !active->invalidated;
+		p->window_world = prior; free(active); return false;
+	}
 	*out = active;
 	return true;
 }
@@ -204,9 +234,63 @@ bool server_local_guest_test_restore_window(struct server_local* s,
 	const struct window_desc* desc = NULL;
 	if(!s || !p || !window || !out || !guest_window_desc(window, &desc) || !desc)
 		return false;
-	return guest_restore_window(s, p, desc, window, out);
+	return guest_restore_window(s, p, desc, window, out, NULL);
 }
 #endif
+
+/* GUESTWIN: close a saved block window whose container cannot be bound (its
+ * chunk is not resident at the Join -- a Join never loads a chunk --, or the
+ * block is gone or another block).
+ * Beta saves no window (EntityPlayer.<init>:39-40 starts on the personal
+ * Container; InventoryPlayer.writeToNBT:177-199 writes main + armor only). Its
+ * logout writes the player first and closes afterwards
+ * (ServerConfigurationManager.playerLoggedOut:95-97 -> removePlayerForLogoff
+ * -> World.removePlayer:756 setEntityDead -> EntityPlayer.setEntityDead:
+ * 499-504 -> Container.onCraftGuiClosed:185-190), so the cursor leaves the
+ * player and becomes a dropped item of that world.
+ * Split-screen guests are a CaveWii addition: their record keeps both cursors
+ * and the 2x2 grid instead (guest_private_write), which loses nothing. This
+ * close follows that rule: the window cursor -- the only stack a chest /
+ * furnace / dispenser window holds by itself; storage is the tile entity and
+ * the main/hotbar copy is the base inventory already read from the record --
+ * goes into the inventory in pickup order (hotbar, then main; equal stacks
+ * first). A part that does not fit STAYS HELD: on the personal cursor, else
+ * in a free 2x2 slot. Both are stored by the guest record, so the stack has
+ * exactly one durable owner at every instant. No entity is ever spawned here
+ * (r2: a drop handed from the record to a chunk can be lost or duplicated by
+ * a save in between). 2x2 items are left where they are.
+ * false = nowhere to hold it (36 slots, the personal cursor and all four 2x2
+ * slots hold other items): the Join is refused losslessly, as before. */
+static bool guest_window_close_unbound(struct server_player* p,
+	struct item_data held) {
+	if(!held.id) return true;
+	uint8_t order[INVENTORY_SIZE_HOTBAR + INVENTORY_SIZE_MAIN];
+	for(size_t k = 0; k < INVENTORY_SIZE_HOTBAR; k++)
+		order[k] = k + INVENTORY_SLOT_HOTBAR;
+	for(size_t k = 0; k < INVENTORY_SIZE_MAIN; k++)
+		order[k + INVENTORY_SIZE_HOTBAR] = k + INVENTORY_SLOT_MAIN;
+	set_inv_slot_t changes;
+	set_inv_slot_init(changes);
+	bool all = inventory_collect(&p->inventory, &held, order, sizeof(order), changes);
+	set_inv_slot_clear(changes);
+	if(all) return true;
+	struct item_data* cursor = &p->inventory.picked_item;
+	struct item* def = item_get(&held);
+	if(!cursor->id) *cursor = held;
+	else if(def && cursor->id == held.id && cursor->durability == held.durability
+			&& cursor->nbt_record == held.nbt_record
+			&& (unsigned)cursor->count + held.count <= def->max_stack)
+		cursor->count += held.count;
+	else {
+		size_t k = INVENTORY_SLOT_CRAFTING;
+		while(k < INVENTORY_SLOT_CRAFTING + INVENTORY_SIZE_CRAFTING
+			  && p->inventory.items[k].id) k++;
+		if(k == INVENTORY_SLOT_CRAFTING + INVENTORY_SIZE_CRAFTING) return false;
+		p->inventory.items[k] = held;
+		guest_recompute_crafting(&p->inventory, p, INVENTORY_SLOT_CRAFTING);
+	}
+	return true;
+}
 
 /* Restoration happens before binding or publishing: no replies may escape a
  * failed admission. Existing on_create callbacks supply CURRENT world storage
@@ -260,7 +344,22 @@ static bool guest_private_read(nbt_node* saved, struct server_local* s,
 	guest_recompute_crafting(&p->inventory, p, INVENTORY_SLOT_CRAFTING);
 	if(!desc) return true;
 	struct inventory* active = NULL;
-	if(!guest_restore_window(s, p, desc, w, &active)) return false;
+	bool unbindable = false;
+	if(!guest_restore_window(s, p, desc, w, &active, &unbindable)) {
+		/* GUESTWIN: a saved window whose container is not there must never
+		 * block the Join. Anything else (no live world, out of memory) is
+		 * NOT a reason to close a bindable window: refuse, losslessly. */
+		if(!unbindable) {
+			fprintf(stderr, "[guest_join] saved window %d not restored "
+				"(no live world or out of memory): Join refused\n", (int)w[0]);
+			return false;
+		}
+		/* A workbench window always binds (its on_create reads no block);
+		 * its matrix has no home here. */
+		for(size_t k = 6; k < GUEST_PRIVATE_STACKS; k++)
+			if(stacks[k].id) return false;
+		return guest_window_close_unbound(p, stacks[5]);
+	}
 	active->reply = guest_discard_reply;
 	p->active_inventory = active;
 	active->picked_item = stacks[5];
@@ -339,18 +438,33 @@ static struct server_world* guest_admission_world(struct server_local* s,
  * out-parameter stays for the callers' ABI and is always false. */
 static void guest_respawn_cleanup_tick(struct server_local*);
 
+/* JOIN-BOUND r3: why the last guest_create refused (contract reason). */
+static uint8_t s_guest_create_reason;
 static bool guest_create(struct server_local* s, struct server_rpc_source* source,
 	bool* dimension_refused) {
 	if(dimension_refused) *dimension_refused = false;
 	struct server_world* admission = NULL;
 	bool admitted_world = false;
 	if(s) guest_respawn_cleanup_tick(s);
-	if(!s || !source || s->guest_actor || s->guest_owned || !s->level.data
-	   || s->guest_respawn_cap.cleanup_cancel
-	   || s->guest_respawn_cap.cleanup_ticket
-	   || s->guest_respawn_cap.timed_out_id
-	   || !s->player.has_pos || !s->player.finished_loading || s->input_ack_pending
-	   || s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE) return false;
+	/* JOIN-BOUND r3: a transient refusal names its truthful reason (the
+	 * caller's REJECTED carries s_guest_create_reason). */
+	s_guest_create_reason = LOCAL_GUEST_JOIN_REASON_PLAYER_DATA;
+	if(!s || !source) return false;
+	if(s->guest_actor || s->guest_owned) {
+		s_guest_create_reason = LOCAL_GUEST_JOIN_REASON_SERVER_BUSY;
+		return false;
+	}
+	if(s->guest_respawn_cap.cleanup_cancel || s->guest_respawn_cap.cleanup_ticket
+	   || s->guest_respawn_cap.timed_out_id) {
+		s_guest_create_reason = LOCAL_GUEST_JOIN_REASON_HOST_RESPAWN;
+		return false;
+	}
+	if(!s->player.has_pos || !s->player.finished_loading || s->input_ack_pending
+	   || s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE) {
+		s_guest_create_reason = LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE;
+		return false;
+	}
+	if(!s->level.data) return false;
 	nbt_node* saved = nbt_find_by_path(s->level.data, ".Data." GUEST_TAG);
 	if(saved && saved->type != TAG_COMPOUND) return false;
 	struct level_archive view = {.data = guest_player_tree(saved)};
@@ -378,11 +492,11 @@ static bool guest_create(struct server_local* s, struct server_rpc_source* sourc
 	p->rx = s->player.rx; p->ry = s->player.ry; p->dimension = s->player.dimension;
 	bool ok = true;
 	if(saved) {
-		vec3 pos; vec2 rot;
+		double pos[3]; vec2 rot;
 		int32_t dimension;
 		ok = level_archive_read(&view, LEVEL_PLAYER_DIMENSION, &dimension, 0)
 			&& (dimension == 0 || dimension == -1)
-			&& level_archive_read_player(&view, pos, rot, NULL, &p->dimension)
+			&& level_archive_read_player_exact(&view, pos, rot, NULL, &p->dimension)
 			&& level_archive_read_inventory(&view, &p->inventory)
 			/* PLAYER-HEALTH-NBT: guest records are CaveWii-only (CaveWiiHotbar
 			 * is mandatory below), so a marker-less one holds pre-fix units. */
@@ -416,6 +530,11 @@ static bool guest_create(struct server_local* s, struct server_rpc_source* sourc
 			else p->world_slot = admission->world_index;
 		}
 		if(ok) ok = guest_private_read(saved, s, p);
+		if(ok) {
+			double motion[3] = {0.0, 0.0, 0.0};
+			level_archive_read_player_motion(&view, motion, &p->on_ground);
+			p->vel_x = motion[0]; p->motion_y = motion[1]; p->vel_z = motion[2];
+		}
 	} else {
 		/* a first Join (no record): the host's own world, as before */
 		admission = server_local_world_of(s, &s->player);
@@ -459,8 +578,10 @@ bool server_local_guest_create(struct server_local* s, struct server_rpc_source*
 
 /* C3 #27 checkpoint adapter: build the guest's complete private player
  * record (EntityPlayer.writeEntityToNBT:326-336 plus CaveWii's private
- * window/hotbar state) WITHOUT installing it. *out receives a fresh tree the
- * caller owns; false = the body is not settled (refuse, nothing written).
+ * window/hotbar state) WITHOUT installing it. Rare incompatible dual
+ * cursors first use the checked close; all other captures leave the GUI open.
+ * *out receives a fresh tree the caller owns; false = the body is not
+ * settled (refuse, nothing written).
  * This is the "host/guest private records" capture A2-S's checkpoint cut
  * consumes (checkpoint_begin's struct checkpoint_cut); today
  * server_local_guest_checkpoint installs it into level.data directly. */
@@ -474,15 +595,6 @@ struct guest_record_pose {
 
 static bool guest_checkpoint_record_at(struct server_local* s,
 	struct server_player* p, const struct guest_record_pose* at,
-	nbt_node** out);
-
-static bool guest_checkpoint_record(struct server_local* s,
-	struct server_player* p, nbt_node** out) {
-	return guest_checkpoint_record_at(s, p, NULL, out);
-}
-
-static bool guest_checkpoint_record_at(struct server_local* s,
-	struct server_player* p, const struct guest_record_pose* at,
 	nbt_node** out) {
 	*out = NULL;
 	/* S1-a3 (Astra call #8 Q2, "prove checkpoint/save integrity ... and
@@ -490,11 +602,9 @@ static bool guest_checkpoint_record_at(struct server_local* s,
 	 * not a refusal. Before this card a guest could not reach zero at all, so
 	 * `health <= 0` here was an unreachable sanity guard; once zero became
 	 * reachable it would have failed EVERY later save -- this call is the
-	 * first line of server_local_write_level_state. The riding/fishing guards
-	 * stay exactly as they are: they are real "unsettled ownership" refusals,
-	 * and the zero-health cleanup in server_local.c clears both by the time
-	 * the health write returns, so a save on the zero tick already passes
-	 * them. A NEGATIVE health is still corruption and still refuses. */
+	 * first line of server_local_write_level_state.
+	 * Mount relations are validated below; fishing is transient and never
+	 * referenced by the saved player. Negative health still refuses. */
 	/* A1d (row #3): SLEEPING no longer refuses. Guest sleep is live, and a
 	 * guest asleep alone keeps the night (the quorum) -- refusing here would
 	 * block every host autosave until dawn. Beta saves a sleeper and wakes it
@@ -509,8 +619,21 @@ static bool guest_checkpoint_record_at(struct server_local* s,
 	 * validation: every riding flag must be backed by a live vehicle naming
 	 * this lifetime, wire id and world; anything else is corruption. */
 	if(!p->active_inventory || p->active_inventory->owner != p
-	   || p->health < 0 || !server_local_actor_mounts_valid(s, p)
-	   || p->fish_entity_id) return false;
+	   || p->health < 0 || !server_local_actor_mounts_valid(s, p)) return false;
+	struct item_data cursor;
+	if(p->active_inventory->logic == &inventory_logic_minecart_chest
+	   && !guest_cart_cursor(p, &cursor)) {
+		/* Two incompatible cursors (or a combined overfull stack) cannot be
+		 * one detached cursor. Beta Container.onCraftGuiClosed:154-160 drops
+		 * the carried stack. Use our checked close, which also handles the
+		 * base cursor, even with full bags. A failed drop keeps its owner for
+		 * retry; successful drops join the same world checkpoint as cargo. */
+		if(!server_local_close_active_inventory_for(s, p)) return false;
+		server_local_window_reply(&p->inventory,
+			&(struct client_rpc){.type = CRPC_RETURN_INGAME});
+	}
+	/* Beta EntityPlayer.java:326-337 stores no fishEntity link. The snapshot
+	 * is detached; checkpointing never reels in or mutates the live bobber. */
 	/* A2-T (A2T-needs-from-B-C C#2): the record names the guest's OWN
 	 * dimension (Beta EntityPlayer.writeEntityToNBT:329 Dimension); the old
 	 * "same dimension as the host" refusal made every save fail once the two
@@ -553,8 +676,8 @@ static bool guest_checkpoint_record_at(struct server_local* s,
 	   || !isfinite(save_rx) || !isfinite(save_ry)) {
 		nbt_free(view.data); return false; /* never persist a non-finite pose */
 	}
-	bool ok = level_archive_write_player(&view, (vec3){save_x,save_y,save_z},
-		(vec2){save_rx,save_ry}, NULL, save_dim)
+	bool ok = level_archive_write_player_exact(&view, (double[3]){save_x,save_y,save_z},
+		(vec2){save_rx,save_ry}, (double[3]){p->vel_x,p->motion_y,p->vel_z}, save_dim)
 		&& level_archive_write_inventory(&view, &snapshot)
 		&& level_archive_write_player_health(&view, p->health)
 		&& level_archive_write_player_fall_distance(&view, p->fall_distance)
@@ -580,6 +703,14 @@ static bool guest_checkpoint_record_at(struct server_local* s,
 	return true;
 }
 
+/* C80 CKPT-GUEST-TRAVEL: while the guest's A2-T travel COMMIT runs the
+ * journaled live-world checkpoint, the guest record that checkpoint stages is
+ * built AT the travel destination (the body moves only after the commit). */
+static struct {
+	const struct server_local* s;
+	struct guest_record_pose at;
+} s_guest_travel_record;
+
 bool server_local_guest_checkpoint(struct server_local* s) {
 	if(!s) return false;
 	if(!s->guest_actor) return true;
@@ -588,7 +719,9 @@ bool server_local_guest_checkpoint(struct server_local* s) {
 	 * create or replace the persistent guest record during host autosave. */
 	if(s->guest_ticket && !s->guest_confirmed) return true;
 	nbt_node* copy = NULL;
-	if(!guest_checkpoint_record(s, s->guest_actor, &copy)) return false;
+	const struct guest_record_pose* at = s_guest_travel_record.s == s
+		? &s_guest_travel_record.at : NULL;
+	if(!guest_checkpoint_record_at(s, s->guest_actor, at, &copy)) return false;
 	/* Install: replace the whole record node, or keep the previous one. */
 	if(!guest_set_node(nbt_find_by_path(s->level.data, ".Data"), GUEST_TAG, copy)) {
 		nbt_free(copy); return false;
@@ -626,42 +759,49 @@ static unsigned guest_snapshot_count(struct server_local* s,
 	return 6;
 }
 
-bool server_local_guest_publish(struct server_local* s, struct server_rpc_source source) {
+/* JOIN-BOUND (2026-11-25): the snapshot as the batch the client gets, in the
+ * order it always had: inventory items, hotbar slot, cursor; with a non-player
+ * view open, that window's open + items + cursor. 0 = nothing publishable. */
+static unsigned guest_snapshot_build(struct server_local* s,
+	struct server_rpc_source source, struct client_rpc out[6]) {
 	unsigned count = guest_snapshot_count(s, source);
-	if(!count || !clin_rpc_headroom(count)) return false;
-	/* Local mode has ONE inbox producer, the server thread; the client only
-	 * returns tokens. No inventory callbacks run in this check/send interval.
-	 * clin_settle_rpc filters these types out; column_observer.publish returns
-	 * immediately for non-CHUNK; test observers must also be observation-only.
-	 * Thus no callback consumes headroom and each try-send is admitted. Remote
-	 * mode's producer is mutually exclusive with this local server. This is
-	 * enqueue admission, not an atomic application of the snapshot by clients. */
+	if(!count) return 0;
 	struct inventory* inv = &s->guest_actor->inventory;
-	struct client_rpc snapshot = {.type=CRPC_WINDOW_ITEMS,
+	out[0] = (struct client_rpc){.type=CRPC_WINDOW_ITEMS,
 		.payload.window_items={.window=WINDOWC_INVENTORY,.count=INVENTORY_SIZE}};
-	memcpy(snapshot.payload.window_items.items, inv->items,
+	memcpy(out[0].payload.window_items.items, inv->items,
 		INVENTORY_SIZE * sizeof(*inv->items));
-	if(!clin_try_rpc_send_local(&snapshot, 1, source.generation)
-	   || !clin_try_rpc_send_local(&(struct client_rpc){.type=CRPC_PLAYER_HOTBAR_SLOT,
-		.payload.player_hotbar_slot.slot=inv->hotbar_slot}, 1, source.generation)
-	   || !clin_try_rpc_send_local(&(struct client_rpc){.type=CRPC_INVENTORY_SLOT,
+	out[1] = (struct client_rpc){.type=CRPC_PLAYER_HOTBAR_SLOT,
+		.payload.player_hotbar_slot.slot=inv->hotbar_slot};
+	out[2] = (struct client_rpc){.type=CRPC_INVENTORY_SLOT,
 		.payload.inventory_slot={.window=WINDOWC_INVENTORY,
-			.slot=SPECIAL_SLOT_PICKED_ITEM,.item=inv->picked_item}}, 1, source.generation))
-		return false;
+			.slot=SPECIAL_SLOT_PICKED_ITEM,.item=inv->picked_item}};
+	if(count == 3) return 3;
 	struct inventory* active = s->guest_actor->active_inventory;
-	if(active == inv) return true;
 	const struct window_desc* desc = window_registry_find(active->logic);
-	if(!clin_try_rpc_send_local(&(struct client_rpc){.type=CRPC_OPEN_WINDOW,
+	out[3] = (struct client_rpc){.type=CRPC_OPEN_WINDOW,
 		.payload.window_open={.window=desc->windowc,.type=desc->wire_type,
-			.slot_count=active->capacity}}, 1, source.generation)) return false;
-	snapshot.payload.window_items.window = desc->windowc;
-	snapshot.payload.window_items.count = active->capacity;
-	memcpy(snapshot.payload.window_items.items, active->items,
+			.slot_count=active->capacity}};
+	out[4] = (struct client_rpc){.type=CRPC_WINDOW_ITEMS,
+		.payload.window_items={.window=desc->windowc,.count=active->capacity}};
+	memcpy(out[4].payload.window_items.items, active->items,
 		active->capacity * sizeof(*active->items));
-	return clin_try_rpc_send_local(&snapshot, 1, source.generation)
-		&& clin_try_rpc_send_local(&(struct client_rpc){.type=CRPC_INVENTORY_SLOT,
-			.payload.inventory_slot={.window=desc->windowc,
-				.slot=SPECIAL_SLOT_PICKED_ITEM,.item=active->picked_item}}, 1, source.generation);
+	out[5] = (struct client_rpc){.type=CRPC_INVENTORY_SLOT,
+		.payload.inventory_slot={.window=desc->windowc,
+			.slot=SPECIAL_SLOT_PICKED_ITEM,.item=active->picked_item}};
+	return 6;
+}
+
+/* JOIN-BOUND: published as ONE ordered batch (clin_rpc_send_local_batch):
+ * all or nothing, behind whatever output is already queued, never starved by
+ * it. False = nothing sent (invalid snapshot, or no FIFO room yet: the room
+ * is then reserved and the caller retries next update). Local mode has ONE
+ * inbox producer, the server thread; this is enqueue admission, not an atomic
+ * application of the snapshot by clients. */
+bool server_local_guest_publish(struct server_local* s, struct server_rpc_source source) {
+	struct client_rpc batch[6];
+	unsigned count = guest_snapshot_build(s, source, batch);
+	return count && clin_rpc_send_local_batch(batch, count, source.generation);
 }
 
 static bool guest_join_send_capacity(struct server_local*, uint8_t, uint8_t,
@@ -673,6 +813,10 @@ static bool guest_respawn_release_ticket(uint32_t);
  * No actor pointer or destructor replies survive the lifetime boundary. */
 static void guest_release(struct server_local* s) {
 	struct server_player* p = s->guest_actor;
+	/* JOIN-BOUND r2: whatever this lifetime still held in the output FIFO
+	 * (a refused ACCEPT, respawn or failure-notice batch) is released with
+	 * it; only the guest ever reserves, so this never touches other room. */
+	clin_rpc_batch_release();
 	if(s->guest_gameplay) game_event_emit(&(struct game_event){
 		.kind = GE_SESSION_END, .authority = GE_AUTH_SERVER,
 		.who = {.slot = 1, .generation = s->guest_generation}});
@@ -741,9 +885,39 @@ bool server_local_guest_leave(struct server_local* s, struct server_rpc_source s
 	return true;
 }
 
-static void guest_status(uint64_t ticket, uint64_t generation, int result) {
-	clin_rpc_send(&(struct client_rpc){.type=CRPC_LOCAL_GUEST,
-		.payload.local_guest={.ticket=ticket,.generation=generation,.result=result}});
+/* JOIN-BOUND (Fable escalation): Join lifecycle statuses never park the
+ * server thread and are never overtaken. There is NO queue here: each status
+ * is posted straight into the client's one ordered output path
+ * (clin_rpc_post_status) -- delivered now, or parked in its status lane at
+ * exactly this position, so every later message of any kind (ordinary
+ * output, the ACCEPT batch, the failure notice) is delivered after it. A post
+ * cannot fail or wait.
+ *   The lane is bounded by construction: one status per ticket. A status is
+ * level state for its ticket (contract amendment 2026-11-25 (4)): the newer
+ * one replaces the parked one and is ordered by its own post time, so a
+ * parked DENIED(terrain), then DENIED(respawn), then DENIED(terrain) leaves
+ * DENIED(terrain), the true latest. The tickets
+ * named live here -- the client's current ticket, this server's session
+ * ticket and its pending capacity Join's ticket: 3 < the lane's 4 -- are never
+ * retired. Only a status of a ticket that is none of these (a refusal or
+ * LEFT for a ticket the client has since replaced, which it ignores) can be
+ * retired, and only when the lane is full of other tickets. */
+static void guest_status_call(struct server_local* s, const struct client_rpc* call) {
+	const uint64_t live[CLIN_RPC_STATUS_LIVE_MAX] = {s->guest_live_ticket,
+		s->guest_owned ? s->guest_ticket : 0,
+		s->guest_join_cap.pending ? s->guest_join_cap.join_ticket : 0};
+	clin_rpc_post_status_call(call, live, CLIN_RPC_STATUS_LIVE_MAX);
+}
+static void guest_status_reason(struct server_local* s, uint64_t ticket,
+	uint64_t generation, int result, uint8_t reason) {
+	const struct client_rpc call = {.type = CRPC_LOCAL_GUEST,
+		.payload.local_guest = {.ticket = ticket, .generation = generation,
+			.result = result, .join_reason = reason}};
+	guest_status_call(s, &call);
+}
+static void guest_status(struct server_local* s, uint64_t ticket,
+	uint64_t generation, int result) {
+	guest_status_reason(s, ticket, generation, result, 0);
 }
 
 static bool guest_publication_current(struct server_local* s, uint64_t ticket,
@@ -759,14 +933,18 @@ static bool guest_publication_current(struct server_local* s, uint64_t ticket,
 static void guest_accept_publish_poll(struct server_local* s) {
 	/* server_local_init initializes the route; create initializes retries. */
 	if(!s->guest_owned || !s->guest_actor) {
+		if(s->guest_accept_publish.pending)
+			clin_rpc_batch_release(); /* JOIN-BOUND: its held room goes too */
 		s->guest_accept_publish.pending = false;
 		return;
 	}
 	if(!s->guest_accept_publish.pending) return;
 	if(!guest_publication_current(s, s->guest_accept_publish.ticket,
 			s->guest_accept_publish.generation, s->guest_accept_publish.world_handle)
-	   || s->guest_confirmed || s->transfer[ACTOR_SLOT_GUEST].open) {
+	   || s->guest_confirmed || s->transfer[ACTOR_SLOT_GUEST].open
+	   || s->guest_join_wait.failed) { /* JOIN-BOUND: a retired Join publishes nothing */
 		s->guest_accept_publish.pending = false;
+		clin_rpc_batch_release();
 		return;
 	}
 	/* Disclosed offered-piston fixture: retain the real ACCEPT's publication
@@ -776,6 +954,7 @@ static void guest_accept_publish_poll(struct server_local* s) {
 	/* A host transfer cannot supersede this guest's ticket/body/world. Keep
 	 * the accepted mailbox work until the shared transfer barrier clears. */
 	if(server_transfer_active(s)) {
+		s->guest_join_wait.reason = LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE;
 		if(vsp_armed())
 			vsp_srv_publish_blocked(s, VSP_CAUSE_TRANSFER);
 		return;
@@ -785,23 +964,39 @@ static void guest_accept_publish_poll(struct server_local* s) {
 	 * tuple (CONTRACT-v1 ACCEPT REFUSAL). Dormant: one relaxed load. */
 	if(vsp_armed() && vsp_srv_refuse_publish(s))
 		return;
+	/* (an earlier status of this Join is already in the ordered path: the
+	 * batch is appended behind it) */
 	struct server_rpc_source source = {.slot = 1,
 		.generation = s->guest_accept_publish.generation};
+	struct client_rpc batch[7];
+	unsigned count = 0;
 	if(!s->guest_accept_publish.result) {
-		unsigned count = guest_snapshot_count(s, source);
+		/* JOIN-BOUND: snapshot + INSTALLED are ONE ordered batch: queued
+		 * behind earlier output when the inbox is busy, never starved by it.
+		 * (The former EMPTY-FIFO-plus-free-tokens test lost to steady server
+		 * output for 404 updates on PC and for ever on the Wii: r4_pks.) */
+		count = guest_snapshot_build(s, source, batch);
 		if(!count) s->guest_accept_publish.result = LOCAL_GUEST_REJECTED;
-		else {
-			/* Include INSTALLED in the admission; no blocking status send. */
-			if(!clin_rpc_headroom(count + 1)
-			   || !server_local_guest_publish(s, source)) return;
-			s->guest_snapshot_sent = true;
-			s->guest_accept_publish.result = LOCAL_GUEST_INSTALLED;
-		}
 	}
 	struct client_rpc status = {.type = CRPC_LOCAL_GUEST,
 		.payload.local_guest = {.owner = 1, .ticket = s->guest_accept_publish.ticket,
-			.generation = source.generation, .result = s->guest_accept_publish.result}};
-	if(clin_try_rpc_send_local(&status, 1, source.generation)) {
+			.generation = source.generation,
+			.result = count ? LOCAL_GUEST_INSTALLED : s->guest_accept_publish.result,
+			.join_reason = s->guest_accept_publish.result == LOCAL_GUEST_REJECTED
+				? LOCAL_GUEST_JOIN_REASON_PLAYER_DATA : 0}};
+	batch[count] = status;
+	if(!clin_rpc_send_local_batch(batch, count + 1, source.generation)) {
+		s->guest_join_wait.reason = LOCAL_GUEST_JOIN_REASON_SERVER_BUSY;
+		return; /* room reserved; the next update retries */
+	}
+	if(count) {
+		s->guest_snapshot_sent = true;
+		s->guest_accept_publish.result = LOCAL_GUEST_INSTALLED;
+	}
+	/* JOIN-BOUND r2: the publication wait is over; a "Server busy" or "Host
+	 * is changing worlds" it recorded is no longer true. */
+	s->guest_join_wait.reason = LOCAL_GUEST_JOIN_REASON_UNKNOWN;
+	{
 		s->guest_accept_publish.pending = false;
 		if(vsp_armed() && status.payload.local_guest.result == LOCAL_GUEST_INSTALLED)
 			vsp_srv_installed(s);
@@ -828,10 +1023,17 @@ static void guest_accept_publish_poll(struct server_local* s) {
  *     rejects the Join VISIBLY (host HUD) with nothing changed: no body, the
  *     record untouched, and a world this Join admitted is released. A late
  *     OK for a request that already timed out is RELEASEd at once. */
+/* JOIN-BOUND (escalation round 4): the request serial is PROCESS-wide, not
+ * per session (the per-session counter restarted at 1 with every world), so
+ * a reply the client kept from an earlier session can never carry the id of
+ * a request of this one. guest_join_cap.counter mirrors the last id issued
+ * by this session. Server thread only. */
+static uint32_t s_guest_join_cap_serial;
 static uint32_t guest_join_cap_next_id(struct server_local* s) {
-	if(++s->guest_join_cap.counter == 0 || s->guest_join_cap.counter > 0x7fffffffu)
-		s->guest_join_cap.counter = 1;
-	return GUEST_JOIN_CAP_ID_BIT | s->guest_join_cap.counter;
+	if(++s_guest_join_cap_serial == 0 || s_guest_join_cap_serial > 0x7fffffffu)
+		s_guest_join_cap_serial = 1;
+	s->guest_join_cap.counter = s_guest_join_cap_serial;
+	return GUEST_JOIN_CAP_ID_BIT | s_guest_join_cap_serial;
 }
 
 static bool guest_join_send_capacity(struct server_local* s, uint8_t slot,
@@ -840,10 +1042,12 @@ static bool guest_join_send_capacity(struct server_local* s, uint8_t slot,
 	int r = clin_world_payloads_enabled() ? server_local_view_radius(s)
 		: (s->split_view_radius > 0 ? s->split_view_radius : 1);
 	uint32_t columns = (uint32_t)(2 * r + 1) * (uint32_t)(2 * r + 1);
-	uint32_t mem1 = columns * SERVER_TRANSFER_MEM1_PER_COLUMN;
-	if(clin_world_payloads_enabled()
-	   && !world_local_shared_capacity_mem1_need(columns, &mem1))
-		return false;
+	uint32_t mem1 = columns * SERVER_TRANSFER_MEM1_PER_COLUMN, shells = 0;
+	if(clin_world_payloads_enabled()) {
+		if(!world_local_shared_capacity_mem1_need(columns, &mem1))
+			return false;
+		shells = world_local_shared_capacity_shells(columns); /* ADMITREUSE */
+	}
 	struct client_rpc rpc = {.type = CRPC_CAPACITY_REQUEST};
 	rpc.payload.capacity_request.request_id = request_id;
 	rpc.payload.capacity_request.op = op;
@@ -851,6 +1055,7 @@ static bool guest_join_send_capacity(struct server_local* s, uint8_t slot,
 	rpc.payload.capacity_request.mem1_bytes = mem1;
 	rpc.payload.capacity_request.mem2_bytes = columns * SERVER_TRANSFER_MEM2_PER_COLUMN;
 	rpc.payload.capacity_request.ticket = cap_ticket;
+	rpc.payload.capacity_request.mem1_shells = shells;
 	return server_local_try_send_w(w, rpc);
 }
 
@@ -871,9 +1076,16 @@ static bool guest_saved_dimension(struct server_local* s, int32_t* out) {
 	return true;
 }
 
-/* Only the latest remembered timeout and the Join already pending when
- * cleanup begins can produce recognized tickets. New Join requests wait on
- * known cleanup, so these two owners cannot be replaced by another request. */
+/* JOIN-BOUND (Fable escalation): a grant nobody waits for is returned. The
+ * transfer RELEASE queue takes it, or one of the two cleanup slots holds it
+ * until the queue has room. The slots suffice: a grant can only come from
+ * the one live RESERVE (flight_id), and no new RESERVE is sent while a
+ * cleanup slot is held (guest_join_cap_send). */
+static uint32_t s_guest_join_faults[2]; /* atomic: [owner bound, waited out] */
+void server_local_guest_join_faults(uint32_t out[2]) {
+	out[0] = __atomic_load_n(&s_guest_join_faults[0], __ATOMIC_RELAXED);
+	out[1] = __atomic_load_n(&s_guest_join_faults[1], __ATOMIC_RELAXED);
+}
 static void guest_join_release_capacity(struct server_local* s, uint32_t ticket) {
 	if(!ticket) return;
 	for(unsigned i = 0; i < 2; i++)
@@ -884,28 +1096,85 @@ static void guest_join_release_capacity(struct server_local* s, uint32_t ticket)
 			s->guest_join_cap.cleanup_ticket[i] = ticket;
 			return;
 		}
-	assert(!"recognized Join cleanup owner bound exceeded");
+	/* A third owner cannot exist (see above). Checked in RELEASE builds too:
+	 * reported and counted (heartbeat "join_fault"[1]), never an assert-only
+	 * invariant and never silent. The ticket has no place left here, so the
+	 * log names it. */
+	const uint32_t n = __atomic_add_fetch(&s_guest_join_faults[0], 1u, __ATOMIC_RELAXED);
+	fprintf(stderr, "[guest_join] CAPACITY OWNER FAULT #%u: no cleanup slot "
+		"for returned ticket %u (slots %u, %u; release queue full): the "
+		"client keeps that reservation\n", (unsigned)n, (unsigned)ticket,
+		(unsigned)s->guest_join_cap.cleanup_ticket[0],
+		(unsigned)s->guest_join_cap.cleanup_ticket[1]);
 }
 
-static void guest_join_cap_fail(struct server_local* s, const char* why) {
+/* The pending Join's own fields; the request owners (counter, flight_id,
+ * cleanup_ticket) outlive every Join. */
+static void guest_join_cap_clear(struct server_local* s) {
+	s->guest_join_cap.pending = false;
+	s->guest_join_cap.join_ticket = 0;
+	s->guest_join_cap.request_id = 0;
+	s->guest_join_cap.slot = 0;
+	s->guest_join_cap.admitted_world = false;
+	s->guest_join_cap.wait_ticks = 0;
+}
+
+/* JOIN-BOUND r2: retire the pending capacity Join. `notify` answers it with
+ * REJECTED + reason (a failure); a Cancel answers LEFT itself. Its RESERVE,
+ * if one went out, stays owned as flight_id until it is answered: a late OK
+ * only returns the capacity and can create no body. */
+static void guest_join_cap_retire(struct server_local* s, const char* why,
+	uint8_t reason, bool notify) {
 	uint64_t ticket = s->guest_join_cap.join_ticket;
 	uint8_t slot = s->guest_join_cap.slot;
 	bool admitted = s->guest_join_cap.admitted_world;
-	uint32_t counter = s->guest_join_cap.counter;
-	uint32_t timed_out = s->guest_join_cap.timed_out_id;
-	uint8_t timed_out_slot = s->guest_join_cap.timed_out_slot;
-	uint32_t cleanup[2];
-	memcpy(cleanup, s->guest_join_cap.cleanup_ticket, sizeof(cleanup));
-	memset(&s->guest_join_cap, 0, sizeof(s->guest_join_cap));
-	memcpy(s->guest_join_cap.cleanup_ticket, cleanup, sizeof(cleanup));
-	s->guest_join_cap.counter = counter;
-	s->guest_join_cap.timed_out_id = timed_out;
-	s->guest_join_cap.timed_out_slot = timed_out_slot;
-	fprintf(stderr, "[guest_join] client capacity %s: Join refused\n", why);
-	server_local_send_hud_message(s, "Player 2's world cannot open now");
+	guest_join_cap_clear(s);
+	fprintf(stderr, "[guest_join] client capacity %s: Join %s\n", why,
+		notify ? "refused" : "cancelled");
 	if(admitted && slot < SERVER_LOCAL_WORLD_SLOTS)
 		(void)server_local_world_retire(s, &s->worlds[slot]);
-	guest_status(ticket, 0, LOCAL_GUEST_REJECTED);
+	if(notify)
+		guest_status_reason(s, ticket, 0, LOCAL_GUEST_REJECTED, reason);
+}
+static void guest_join_cap_fail(struct server_local* s, const char* why) {
+	/* JOIN-BOUND r2: no uncontracted HUD text; the client card shows the
+	 * reason ("Server busy" for a refused or unsendable request). */
+	guest_join_cap_retire(s, why, LOCAL_GUEST_JOIN_REASON_SERVER_BUSY, true);
+}
+
+/* JOIN-BOUND (Fable escalation): ONE live capacity request per guest slot.
+ * The pending Join asks for its capacity as soon as no other RESERVE is
+ * unanswered and no returned grant still waits in a cleanup slot. Until then
+ * it waits inside its own 600-update budget: a Retry after a cancelled or
+ * timed-out Join waits for the OLD answer (the client always delivers it),
+ * the old grant goes back first (its RELEASE is queued ahead of the new
+ * RESERVE), and only then does the Retry ask -- so it is never refused
+ * "Server busy" by its own predecessor's reservation. */
+static void guest_join_cap_send(struct server_local* s) {
+	if(!s->guest_join_cap.pending || s->guest_join_cap.request_id)
+		return;
+	/* ... nor while ANY capacity RELEASE is still queued for the client
+	 * (server_transfer's release queue: a returned grant's RELEASE that the
+	 * transport refused sits there, not in a cleanup slot). The RESERVE may
+	 * not overtake it -- the client would answer "busy" against the grant
+	 * still held. The transfer path gates its own RESERVE the same way. */
+	if(s->guest_join_cap.flight_id || s->guest_join_cap.cleanup_ticket[0]
+	   || s->guest_join_cap.cleanup_ticket[1] || s->transfer_cap_release_n)
+		return;
+	const uint32_t serial = s_guest_join_cap_serial;
+	const uint32_t counter = s->guest_join_cap.counter;
+	const uint32_t id = guest_join_cap_next_id(s);
+	if(!guest_join_send_capacity(s, s->guest_join_cap.slot, CLIN_CAP_OP_RESERVE,
+								 id, 0)) {
+		/* Output is busy this update (the nonblocking send was refused).
+		 * Not a failure: the Join keeps waiting and asks again on the next
+		 * update, inside its one budget. The id was not used. */
+		s_guest_join_cap_serial = serial;
+		s->guest_join_cap.counter = counter;
+		return;
+	}
+	s->guest_join_cap.request_id = s->guest_join_cap.flight_id = id;
+	s->guest_join_cap.flight_ticks = 0;
 }
 
 /* true = the Join is now waiting on the client (the caller returns); false =
@@ -923,26 +1192,12 @@ static bool guest_join_begin_capacity(struct server_local* s, uint64_t ticket) {
 	struct server_world* w = guest_admission_world(s, dim, &admitted);
 	if(!w || w == host)
 		return false;
-	uint32_t counter = s->guest_join_cap.counter;
-	uint32_t timed_out = s->guest_join_cap.timed_out_id;
-	uint8_t timed_out_slot = s->guest_join_cap.timed_out_slot;
-	uint32_t cleanup[2];
-	memcpy(cleanup, s->guest_join_cap.cleanup_ticket, sizeof(cleanup));
-	memset(&s->guest_join_cap, 0, sizeof(s->guest_join_cap));
-	memcpy(s->guest_join_cap.cleanup_ticket, cleanup, sizeof(cleanup));
-	s->guest_join_cap.counter = counter;
-	s->guest_join_cap.timed_out_id = timed_out;
-	s->guest_join_cap.timed_out_slot = timed_out_slot;
+	guest_join_cap_clear(s);
 	s->guest_join_cap.join_ticket = ticket;
 	s->guest_join_cap.slot = w->world_index;
 	s->guest_join_cap.admitted_world = admitted;
-	s->guest_join_cap.request_id = guest_join_cap_next_id(s);
 	s->guest_join_cap.pending = true;
-	if(!guest_join_send_capacity(s, w->world_index, CLIN_CAP_OP_RESERVE,
-								 s->guest_join_cap.request_id, 0)) {
-		guest_join_cap_fail(s, "request could not be sent");
-		return true;
-	}
+	guest_join_cap_send(s);
 	return true;
 }
 
@@ -956,14 +1211,20 @@ bool server_local_guest_on_capacity_reply(struct server_local* s,
 		return true;
 	if(!s || !(request_id & GUEST_JOIN_CAP_ID_BIT))
 		return false;
+	/* JOIN-BOUND (Fable escalation): exact ownership. Only the one live
+	 * RESERVE (flight_id) can bring a grant; its answer ends its life.
+	 * Anything else was answered before (a COMMIT ack repeats the RESERVE's
+	 * id; a duplicate) and owns nothing. */
+	if(request_id != s->guest_join_cap.flight_id)
+		return true;
+	s->guest_join_cap.flight_id = s->guest_join_cap.flight_ticks = 0;
 	if(!s->guest_join_cap.pending || request_id != s->guest_join_cap.request_id) {
-		/* Not the RESERVE being waited on: the COMMIT/RELEASE acks of a
-		 * finished Join are consumed here. Only a late OK for the RESERVE
-		 * that TIMED OUT is answered, by returning its reservation. */
-		if(result == CLIN_CAP_OK && ticket && request_id == s->guest_join_cap.timed_out_id) {
+		/* Its Join was cancelled or timed out: nobody waits for this grant,
+		 * so it goes straight back. A Join that waited for this answer may
+		 * now ask for its own. */
+		if(result == CLIN_CAP_OK)
 			guest_join_release_capacity(s, ticket);
-			s->guest_join_cap.timed_out_id = 0;
-		}
+		guest_join_cap_send(s);
 		return true;
 	}
 	if(result != CLIN_CAP_OK && result != CLIN_CAP_DISABLED) {
@@ -978,6 +1239,7 @@ bool server_local_guest_on_capacity_reply(struct server_local* s,
 	uint8_t slot = s->guest_join_cap.slot;
 	bool admitted = s->guest_join_cap.admitted_world;
 	uint32_t rid = s->guest_join_cap.request_id;
+	const uint16_t spent = s->guest_join_cap.wait_ticks; /* JOIN-BOUND r2 */
 	s->guest_join_cap.pending = false;
 	struct server_rpc_source guest;
 	if(!guest_create(s, &guest, NULL)) {
@@ -986,9 +1248,14 @@ bool server_local_guest_on_capacity_reply(struct server_local* s,
 		if(admitted && slot < SERVER_LOCAL_WORLD_SLOTS
 		   && !(s->guest_actor && s->guest_actor->world_slot == slot))
 			(void)server_local_world_retire(s, &s->worlds[slot]);
-		guest_status(join_ticket, 0, LOCAL_GUEST_REJECTED);
+		guest_status_reason(s, join_ticket, 0, LOCAL_GUEST_REJECTED,
+			s_guest_create_reason);
 		return true;
 	}
+	/* JOIN-BOUND r2: ONE budget from the accepted request -- the capacity
+	 * round trip already spent `spent` updates of it. */
+	s->guest_join_wait.armed = true;
+	s->guest_join_wait.wait_ticks = spent;
 	if(result == CLIN_CAP_OK) {
 		(void)guest_join_send_capacity(s, slot, CLIN_CAP_OP_COMMIT, rid, ticket);
 		/* A saved-world Join owns the same world reservation as a transfer.
@@ -998,7 +1265,7 @@ bool server_local_guest_on_capacity_reply(struct server_local* s,
 		s->transfer_slot_ticket[slot] = ticket;
 	}
 	s->guest_ticket = join_ticket;
-	guest_status(join_ticket, guest.generation, LOCAL_GUEST_OFFER);
+	guest_status(s, join_ticket, guest.generation, LOCAL_GUEST_OFFER);
 	return true;
 }
 
@@ -1011,13 +1278,37 @@ void server_local_guest_join_capacity_tick(struct server_local* s) {
 		if(s->guest_join_cap.cleanup_ticket[i]
 		   && server_transfer_release_capacity(s, s->guest_join_cap.cleanup_ticket[i]))
 			s->guest_join_cap.cleanup_ticket[i] = 0;
+	if(s->guest_join_cap.flight_id && s->guest_join_cap.flight_ticks < UINT16_MAX)
+		s->guest_join_cap.flight_ticks++;
+	guest_join_cap_send(s); /* a waiting Join asks once the old answer is in */
 	if(!s->guest_join_cap.pending) return;
-	if(++s->guest_join_cap.wait_ticks > SERVER_TRANSFER_CLIENT_WAIT_TICKS) {
-		uint32_t rid = s->guest_join_cap.request_id;
-		uint8_t slot = s->guest_join_cap.slot;
-		guest_join_cap_fail(s, "reply timed out");
-		s->guest_join_cap.timed_out_id = rid;
-		s->guest_join_cap.timed_out_slot = slot;
+	/* JOIN-BOUND r2: the capacity wait is part of the Join's one budget and
+	 * expires on the update where it reaches LOCAL_GUEST_JOIN_DEADLINE_TICKS.
+	 * Its RESERVE stays owned (flight_id) until answered. */
+	if(++s->guest_join_cap.wait_ticks >= LOCAL_GUEST_JOIN_DEADLINE_TICKS) {
+		if(s->guest_join_cap.request_id) {
+			guest_join_cap_retire(s, "reply timed out",
+				LOCAL_GUEST_JOIN_REASON_UNKNOWN, true);
+		} else {
+			/* Its own RESERVE never went out: it waited the whole budget
+			 * behind an earlier request the client has not answered, a
+			 * returned grant not yet released, or busy output. Truthful log, counted
+			 * (heartbeat "join_fault"[2]); the client shows "Join timed out". */
+			const uint32_t n = __atomic_add_fetch(&s_guest_join_faults[1], 1u,
+				__ATOMIC_RELAXED);
+			fprintf(stderr, "[guest_join] Join waited %u updates WITHOUT "
+				"sending its capacity request (#%u): earlier request in "
+				"flight %08x for %u updates (0 = none: output was busy), "
+				"releases queued %u, cleanup tickets %u/%u\n",
+				(unsigned)s->guest_join_cap.wait_ticks, (unsigned)n,
+				(unsigned)s->guest_join_cap.flight_id,
+				(unsigned)s->guest_join_cap.flight_ticks,
+				(unsigned)s->transfer_cap_release_n,
+				(unsigned)s->guest_join_cap.cleanup_ticket[0],
+				(unsigned)s->guest_join_cap.cleanup_ticket[1]);
+			guest_join_cap_retire(s, "request never sent (earlier answer, queued release or busy output)",
+				LOCAL_GUEST_JOIN_REASON_UNKNOWN, true);
+		}
 	}
 }
 
@@ -1044,48 +1335,70 @@ static bool guest_terrain_ready(struct server_local* s, struct server_player* p)
 		WCOORD_CHUNK_OFFSET((int)floor(p->z)));
 }
 
-/* residency-1005/6 R2 (ASTRA-RESIDENCY-FINAL-2): the saved-pose Join's
- * terrain wait is BOUNDED, on the guest-respawn LOADING pattern (efe432219):
- * the same SERVER_TRANSFER_CLIENT_WAIT_TICKS bound, counted in server
- * updates from the first GAMEPLAY denial at the terrain gate (the body's own
- * column unpublished), terminating at +601. At the bound:
- *   - the wait is over for this Join generation (`failed`): a GAMEPLAY that
- *     was already in flight, or any later one of this generation, is
- *     answered GAMEPLAY_DENIED and can never admit the body;
- *   - ownership the wait held is released: the body's residency state is
- *     retired and server_transfer_stream_step stops streaming a slot >= 1
- *     world on its behalf (server_local_guest_join_wait_failed);
- *   - the client gets LOCAL_GUEST_JOIN_LOADING_FAILED for this generation:
- *     a visible "could not join" failure whose retry is a deliberate re-Join
- *     (Leave, then Join -- the saved record is restored again; nothing was
- *     admitted, so nothing of this attempt is live).
- * Other denials (switch off, host respawn, world switch, input hand-off)
- * are not terrain waits and keep their existing contracts. */
-static bool guest_join_terrain_pending(struct server_local* s) {
-	struct server_player* p = s->guest_actor;
-	return p && s->guest_owned && s->guest_confirmed && !s->guest_gameplay
-		&& server_local_world_of(s, p) && !guest_terrain_ready(s, p);
+/* JOIN-BOUND (2026-11-25; replaces the residency-1005/6 R2 terrain-only
+ * wait): EVERY unadmitted Join -- staged, ACCEPT/INSTALL, CONFIRM, ATTACHED
+ * but refused -- shares ONE budget of LOCAL_GUEST_JOIN_DEADLINE_TICKS server
+ * updates, counted from the first update its body is staged (the accepted
+ * request). It never resets: not on a retried GAMEPLAY, not on a phase
+ * change, not when the refusal reason changes. On the update where the count
+ * reaches the bound:
+ *   - this Join generation is over (`failed`): a late ACCEPT publishes
+ *     nothing, a late CONFIRM is ignored, every GAMEPLAY is DENIED, so no
+ *     delayed message can admit or revive it;
+ *   - the body's residency demand is released (server_local_rz_retire_body;
+ *     server_transfer_step stops streaming for it), its saved record stays
+ *     untouched (nothing was admitted), and any held output reservation goes;
+ *   - the client gets LOCAL_GUEST_JOIN_LOADING_FAILED carrying the LAST
+ *     refusal reason (unknown = "Join timed out"), sent nonblocking: a full
+ *     queue only delays the notice to a later update (`notice_owed`).
+ * The retry is a deliberate re-Join: Leave/Cancel releases this body
+ * (guest_release clears the wait), the new body starts a fresh budget. Host
+ * input and simulation never wait on any of this. */
+static void guest_join_fail_notice(struct server_local* s) {
+	struct client_rpc failed = {.type=CRPC_LOCAL_GUEST,
+		.payload.local_guest={.ticket=s->guest_ticket,
+			.generation=s->guest_generation,.owner=1,
+			.result=LOCAL_GUEST_JOIN_LOADING_FAILED,
+			.join_reason=s->guest_join_wait.reason}};
+	if(clin_rpc_send_local_batch(&failed, 1, s->guest_generation))
+		s->guest_join_wait.notice_owed = false;
+}
+
+static uint32_t s_guest_join_diag; /* JOIN-BOUND: atomic, see the header */
+uint32_t server_local_guest_join_diag(void) {
+	return __atomic_load_n(&s_guest_join_diag, __ATOMIC_ACQUIRE);
 }
 
 static void guest_join_wait_tick(struct server_local* s) {
-	if(!s->guest_join_wait.armed)
-		return;
-	if(!s->guest_actor || s->guest_gameplay || s->guest_join_wait.failed) {
+	if(s->guest_join_wait.notice_owed && s->guest_actor && s->guest_join_wait.failed)
+		guest_join_fail_notice(s);
+	if(!s->guest_owned || !s->guest_actor || s->guest_gameplay
+	   || s->guest_join_wait.failed) {
 		s->guest_join_wait.armed = false;
 		return;
 	}
-	if(++s->guest_join_wait.wait_ticks <= SERVER_TRANSFER_CLIENT_WAIT_TICKS)
+	if(!s->guest_join_wait.armed) { /* the first update of this staged body */
+		s->guest_join_wait.armed = true;
+		s->guest_join_wait.wait_ticks = 0;
+	}
+	++s->guest_join_wait.wait_ticks;
+	__atomic_store_n(&s_guest_join_diag,
+		(uint32_t)(s->guest_generation & 0xFFFFu) << 16
+			| (s->guest_join_wait.wait_ticks & 0xFFFFu), __ATOMIC_RELEASE);
+	if(s->guest_join_wait.wait_ticks < LOCAL_GUEST_JOIN_DEADLINE_TICKS)
 		return;
 	s->guest_join_wait.armed = false;
 	s->guest_join_wait.failed = true;
+	s->guest_accept_publish.pending = false;
+	clin_rpc_batch_release();
 	server_local_rz_retire_body(s->guest_actor);
-	fprintf(stderr, "[guest_join] terrain wait timed out after %u updates: "
-		"Join failed (retry = re-Join)\n",
-		(unsigned)s->guest_join_wait.wait_ticks);
-	clin_rpc_send(&(struct client_rpc){.type=CRPC_LOCAL_GUEST,
-		.payload.local_guest={.ticket=s->guest_ticket,
-			.generation=s->guest_generation,.owner=1,
-			.result=LOCAL_GUEST_JOIN_LOADING_FAILED}});
+	fprintf(stderr, "[guest_join] Join not admitted within %u updates "
+		"(phase %s, reason %u): failed (retry = re-Join)\n",
+		(unsigned)s->guest_join_wait.wait_ticks,
+		s->guest_confirmed ? "confirmed" : s->guest_snapshot_sent
+			? "installed" : "staged", (unsigned)s->guest_join_wait.reason);
+	s->guest_join_wait.notice_owed = true;
+	guest_join_fail_notice(s);
 }
 
 bool server_local_guest_join_wait_failed(const struct server_local* s) {
@@ -1096,12 +1409,23 @@ bool server_local_guest_gameplay(struct server_local* s,
 	struct server_rpc_source source) {
 	if(!s || !s->guest_owned || !s->guest_actor
 	   || !s->guest_confirmed || !s->residency || source.slot != 1
-	   || !source.generation || source.generation != s->guest_generation
-	   || s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE
+	   || !source.generation || source.generation != s->guest_generation)
+		return false;
+	/* JOIN-BOUND: each refusal below records the reason its denial carries
+	 * and the bounded Join's failure reports. No gate changes. */
+#define GUEST_ADMIT_REFUSE(r) do { s->guest_join_wait.reason = (r); return false; } while(0)
+	struct server_player* p = s->guest_actor;
+	/* JOIN-BOUND (escalation round 4): the admitted early return below comes
+	 * BEFORE the host's world-switch check. A guest the server already
+	 * admitted re-asks while its READY is still on its way; if the host is
+	 * crossing a portal at that moment the answer must stay READY -- a
+	 * "Host is changing worlds" DENIED would un-admit a body the server
+	 * keeps simulating. The switch still refuses every NEW admission. */
+	if(s->guest_gameplay) return p->finished_loading; /* idempotent re-request */
+	if(s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE
 	   || !s->player.has_pos || !s->player.finished_loading
 	   || (s->input_ack_pending && !server_transfer_guest_continuity(s)))
-		return false;
-	struct server_player* p = s->guest_actor;
+		GUEST_ADMIT_REFUSE(LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE);
 	/* An ALREADY-ADMITTED body answers its own retry whatever the switch says.
 	 * The client re-asks on later frames while its terrain streams, so with the
 	 * LIVE switch (Astra option A) a duplicate request can arrive just after a
@@ -1113,14 +1437,15 @@ bool server_local_guest_gameplay(struct server_local* s,
 	 * Equivalence with the boot-only behaviour this replaces: before the live
 	 * path existed, guest_gameplay could only be true while split_enabled was
 	 * also true (server_local_set_split_enabled refuses to clear it under an
-	 * admitted body), so no reachable outcome changes for the boot path. */
-	if(s->guest_gameplay) return p->finished_loading; /* idempotent re-request */
+	 * admitted body), so no reachable outcome changes for the boot path.
+	 * (The early return itself now sits above the world-switch check.) */
 	/* A new body admission would change the anchor set while owner 0's
 	 * same-world respawn plan is in flight. An already-admitted survivor took
 	 * the idempotent branch above and remains playable. */
-	if(server_local_host_respawn_active(s)) return false;
+	if(server_local_host_respawn_active(s))
+		GUEST_ADMIT_REFUSE(LOCAL_GUEST_JOIN_REASON_HOST_RESPAWN);
 	/* A NEW admission is what the switch actually gates. */
-	if(!s->split_enabled) return false;
+	if(!s->split_enabled) GUEST_ADMIT_REFUSE(LOCAL_GUEST_JOIN_REASON_SPLIT_OFF);
 	/* A2-T: the body plays in its OWN committed world (LIVE, of its saved
 	 * dimension) -- membership publishes only once that world is live and
 	 * the body's column has been published to the client
@@ -1128,13 +1453,15 @@ bool server_local_guest_gameplay(struct server_local* s,
 	struct server_world* own = server_local_world_of(s, p);
 	if(p->health < 0 || p->sleeping || p->riding_minecart || p->riding_boat
 	   || !own || own->dimension != p->dimension || !p->has_pos)
-		return false;
+		GUEST_ADMIT_REFUSE(LOCAL_GUEST_JOIN_REASON_PLAYER_DATA);
 	if(!level_player_position_values_valid(p->x, p->y, p->z)
 	   || !level_player_rotation_values_valid(p->rx, p->ry))
-		return false;
-	if(!guest_terrain_ready(s, p)) return false;
+		GUEST_ADMIT_REFUSE(LOCAL_GUEST_JOIN_REASON_INVALID_POSITION);
+	if(!guest_terrain_ready(s, p))
+		GUEST_ADMIT_REFUSE(LOCAL_GUEST_JOIN_REASON_TERRAIN);
 	uint32_t id = server_local_gen_id(s);
-	if(!id) return false;
+	if(!id) GUEST_ADMIT_REFUSE(LOCAL_GUEST_JOIN_REASON_UNKNOWN);
+#undef GUEST_ADMIT_REFUSE
 	p->finished_loading = true;
 	p->correction_seq = 0;
 	p->distance_walked = 0;
@@ -1155,20 +1482,30 @@ bool server_local_guest_gameplay(struct server_local* s,
  * was already in flight, and the reply carries the new value the guest must
  * echo from now on. Without the bump the field was set once at admission and
  * never advanced -- body_sync correction was inert. */
-static bool guest_correct_position_epoch(struct server_local* s,
-	uint8_t correction_flags, uint64_t respawn_epoch, bool nonblocking) {
-	struct server_player* p = s->guest_actor;
-	uint32_t prior_seq = p->correction_seq;
-	if(++p->correction_seq == 0)
-		p->correction_seq = 1;
-	struct client_rpc correction = {.type = CRPC_LOCAL_GUEST,
+static struct client_rpc guest_correction_rpc(const struct server_local* s,
+	uint8_t correction_flags, uint64_t respawn_epoch, bool dismount,
+	uint32_t dismount_vehicle_id, uint32_t seq) {
+	const struct server_player* p = s->guest_actor;
+	return (struct client_rpc){.type = CRPC_LOCAL_GUEST,
 		.payload.local_guest = {.ticket = s->guest_ticket,
 			.generation = s->guest_generation,
 			.owner = 1, .respawn_epoch = respawn_epoch,
 			.result = LOCAL_GUEST_CORRECTION,
-			.correction_seq = p->correction_seq,
+			.correction_seq = seq,
 			.correction_flags = correction_flags,
-			.x = p->x, .y = p->y, .z = p->z, .rx = p->rx, .ry = p->ry}};
+			.x = p->x, .y = p->y, .z = p->z, .rx = p->rx, .ry = p->ry,
+			.dismount = dismount, .dismount_vehicle_id = dismount_vehicle_id}};
+}
+
+static bool guest_correct_position_epoch_v(struct server_local* s,
+	uint8_t correction_flags, uint64_t respawn_epoch, bool nonblocking,
+	bool dismount, uint32_t dismount_vehicle_id) {
+	struct server_player* p = s->guest_actor;
+	uint32_t prior_seq = p->correction_seq;
+	if(++p->correction_seq == 0)
+		p->correction_seq = 1;
+	struct client_rpc correction = guest_correction_rpc(s, correction_flags,
+		respawn_epoch, dismount, dismount_vehicle_id, p->correction_seq);
 	bool sent = nonblocking
 		? clin_try_rpc_send_local(&correction, 1, s->guest_generation)
 		: clin_rpc_send_local(&correction, 1, s->guest_generation);
@@ -1178,6 +1515,12 @@ static bool guest_correct_position_epoch(struct server_local* s,
 	}
 	if(sop_probe_armed()) sop_probe_correction(true);
 	return true;
+}
+
+static bool guest_correct_position_epoch(struct server_local* s,
+	uint8_t correction_flags, uint64_t respawn_epoch, bool nonblocking) {
+	return guest_correct_position_epoch_v(s, correction_flags, respawn_epoch,
+		nonblocking, false, 0);
 }
 
 static void guest_correct_position(struct server_local* s,
@@ -1796,6 +2139,7 @@ static void guest_respawn_publish_poll(struct server_local* s) {
 	   || s->guest_respawn_phase != GUEST_RESPAWN_LOADING
 	   || server_transfer_actor_frozen(s, s->guest_actor)) {
 		s->guest_respawn_publish.pending = false;
+		clin_rpc_batch_release(); /* JOIN-BOUND: a held room goes with it */
 		return;
 	}
 	struct server_rpc_source source = {.slot = 1,
@@ -1804,15 +2148,21 @@ static void guest_respawn_publish_poll(struct server_local* s) {
 	/* The same exclusive-producer proof as guest_publish covers this batch.
 	 * Admit health + inventory + correction + READY before sending any of it;
 	 * retries never re-run the committed fresh-body/drop/membership effects. */
-	if(!count || !clin_rpc_headroom(count + 3)) return;
+	if(!count) return;
 	struct server_player* p = s->guest_actor;
-	if(!clin_try_rpc_send_local(&(struct client_rpc){.type = CRPC_PLAYER_SET_HEALTH,
-			.payload.player_set_health.health = p->health}, 1, source.generation)
-	   || !server_local_guest_publish(s, source)
-	   || !guest_correct_position_epoch(s, PLAYER_CORRECTION_POSITION_ONLY
+	/* JOIN-BOUND: one ordered batch (health, snapshot, correction, READY),
+	 * the same starvation-free admission as the Join's ACCEPT. The new
+	 * correction token is committed only once the batch is admitted. */
+	struct client_rpc batch[9];
+	batch[0] = (struct client_rpc){.type = CRPC_PLAYER_SET_HEALTH,
+		.payload.player_set_health.health = p->health};
+	unsigned n = 1 + guest_snapshot_build(s, source, batch + 1);
+	if(n != 1 + count) return;
+	uint32_t next_seq = p->correction_seq + 1u ? p->correction_seq + 1u : 1u;
+	batch[n++] = guest_correction_rpc(s, PLAYER_CORRECTION_POSITION_ONLY
 			| PLAYER_CORRECTION_ZERO_VEL_X | PLAYER_CORRECTION_ZERO_VEL_Y
 			| PLAYER_CORRECTION_ZERO_VEL_Z | PLAYER_CORRECTION_SET_ON_GROUND,
-			s->guest_respawn_publish.epoch, true)) return;
+			s->guest_respawn_publish.epoch, false, 0, next_seq);
 	struct client_rpc ready = {.type = CRPC_LOCAL_GUEST,
 		.payload.local_guest = {.ticket = s->guest_respawn_publish.ticket,
 			.generation = source.generation, .owner = 1,
@@ -1821,7 +2171,10 @@ static void guest_respawn_publish_poll(struct server_local* s) {
 			.entity_id = s->guest_entity_id, .health = p->health,
 			.x = p->x, .y = p->y, .z = p->z,
 			.rx = p->rx, .ry = p->ry}};
-	if(!clin_try_rpc_send_local(&ready, 1, source.generation)) return;
+	batch[n++] = ready;
+	if(!clin_rpc_send_local_batch(batch, n, source.generation)) return;
+	p->correction_seq = next_seq;
+	if(sop_probe_armed()) sop_probe_correction(true);
 	/* The committed body remains hazard-inert until all required state and
 	 * READY are queued. This is the existing finished_loading hazard gate. */
 	p->finished_loading = true;
@@ -1907,6 +2260,8 @@ static void guest_respawn_commit(struct server_local* s,
 void server_local_guest_respawn_poll(struct server_local* s) {
 	if(!s) return;
 	if(!s->guest_owned || !s->guest_actor) {
+		if(s->guest_respawn_publish.pending)
+			clin_rpc_batch_release(); /* JOIN-BOUND: its held room goes too */
 		s->guest_respawn_publish.pending = false;
 		return;
 	}
@@ -1963,6 +2318,9 @@ void server_local_guest_control(struct server_local* s,
 	   || !call->payload.local_guest.ticket) return;
 	uint64_t ticket = call->payload.local_guest.ticket;
 	enum local_guest_action action = call->payload.local_guest.action;
+	/* JOIN-BOUND: the client holds ONE ticket at a time; its newest request
+	 * names it (requests arrive in the order they were sent). */
+	s->guest_live_ticket = ticket;
 	if(action == LOCAL_GUEST_RESPAWN_READY) {
 		(void)server_local_guest_respawn_ready(s, source, call);
 		return;
@@ -1971,12 +2329,13 @@ void server_local_guest_control(struct server_local* s,
 	if(action == LOCAL_GUEST_JOIN) {
 		if(!primary) return;
 		if(s->guest_owned && ticket == s->guest_ticket) {
-			guest_status(ticket,s->guest_generation,s->guest_confirmed ? LOCAL_GUEST_ATTACHED
+			guest_status(s, ticket,s->guest_generation,s->guest_confirmed ? LOCAL_GUEST_ATTACHED
 				: s->guest_snapshot_sent ? LOCAL_GUEST_INSTALLED : LOCAL_GUEST_OFFER);
 			return;
 		}
 		if(server_local_host_respawn_active(s)) {
-			guest_status(ticket,0,LOCAL_GUEST_REJECTED); return;
+			guest_status_reason(s, ticket,0,LOCAL_GUEST_REJECTED,
+				LOCAL_GUEST_JOIN_REASON_HOST_RESPAWN); return;
 		}
 		/* A2-T (A2T-needs-from-B-C #5, C#3): server_transfer_active is the
 		 * single "an actor is mid-transfer" predicate; Join refuses while it
@@ -1985,7 +2344,8 @@ void server_local_guest_control(struct server_local* s,
 		 * still open with Astra; the Overworld-only rule below stays until it
 		 * lands.) */
 		if(server_transfer_active(s)) {
-			guest_status(ticket,0,LOCAL_GUEST_REJECTED); return;
+			guest_status_reason(s, ticket,0,LOCAL_GUEST_REJECTED,
+				LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE); return;
 		}
 		/* A2-T (Astra a2t-0927): the Overworld-only-host Join rule is REPLACED
 		 * by "the saved dimension's world is LIVE or admissible"
@@ -2000,26 +2360,35 @@ void server_local_guest_control(struct server_local* s,
 		 * RESERVE is out is the same Join: nothing new is sent. */
 		if(s->guest_join_cap.pending) {
 			if(ticket != s->guest_join_cap.join_ticket)
-				guest_status(ticket,0,LOCAL_GUEST_REJECTED);
+				guest_status_reason(s, ticket,0,LOCAL_GUEST_REJECTED,
+					LOCAL_GUEST_JOIN_REASON_SERVER_BUSY);
 			return;
 		}
 		if(s->guest_join_cap.cleanup_ticket[0] || s->guest_join_cap.cleanup_ticket[1]) {
-			guest_status(ticket,0,LOCAL_GUEST_REJECTED); return;
+			guest_status_reason(s, ticket,0,LOCAL_GUEST_REJECTED,
+				LOCAL_GUEST_JOIN_REASON_SERVER_BUSY); return;
 		}
 		if(guest_join_begin_capacity(s, ticket))
 			return;
 		struct server_rpc_source guest;
 		if(!guest_create(s,&guest,NULL)) {
-			guest_status(ticket,0,LOCAL_GUEST_REJECTED); return;
+			guest_status_reason(s, ticket,0,LOCAL_GUEST_REJECTED,
+				s_guest_create_reason); return;
 		}
 		s->guest_ticket=ticket;
-		guest_status(ticket,guest.generation,LOCAL_GUEST_OFFER);
+		guest_status(s, ticket,guest.generation,LOCAL_GUEST_OFFER);
 		return;
 	}
 	if(!s->guest_owned || !s->guest_actor || ticket != s->guest_ticket) {
-		/* An early cancel queued behind a rejected Join must still retire. */
-		if(primary && action == LOCAL_GUEST_CANCEL)
-			guest_status(ticket,0,LOCAL_GUEST_LEFT);
+		/* An early cancel queued behind a rejected Join must still retire.
+		 * JOIN-BOUND r2: a Cancel during the capacity round trip retires that
+		 * request, so its late reply can create no body. */
+		if(primary && action == LOCAL_GUEST_CANCEL) {
+			if(s->guest_join_cap.pending && ticket == s->guest_join_cap.join_ticket)
+				guest_join_cap_retire(s, "Join cancelled",
+					LOCAL_GUEST_JOIN_REASON_UNKNOWN, false);
+			guest_status(s, ticket,0,LOCAL_GUEST_LEFT);
+		}
 		return;
 	}
 	struct server_rpc_source guest = {.slot=1,.generation=s->guest_generation};
@@ -2030,10 +2399,10 @@ void server_local_guest_control(struct server_local* s,
 		bool ok=true;
 		if(s->guest_confirmed) ok=server_local_guest_leave(s,guest);
 		else guest_release(s); /* no gameplay requests admitted before Confirm */
-		guest_status(ticket,guest.generation,ok ? LOCAL_GUEST_LEFT : LOCAL_GUEST_LEAVE_FAILED);
+		guest_status(s, ticket,guest.generation,ok ? LOCAL_GUEST_LEFT : LOCAL_GUEST_LEAVE_FAILED);
 	} else if(action == LOCAL_GUEST_ACCEPT) {
 		if(s->guest_confirmed) {
-			guest_status(ticket,guest.generation,LOCAL_GUEST_ATTACHED); return;
+			guest_status(s, ticket,guest.generation,LOCAL_GUEST_ATTACHED); return;
 		}
 		if(!s->guest_accept_publish.pending) {
 			s->guest_accept_publish.pending = true;
@@ -2047,9 +2416,10 @@ void server_local_guest_control(struct server_local* s,
 				vsp_srv_guest_accept(s);
 		}
 		guest_accept_publish_poll(s);
-	} else if(action == LOCAL_GUEST_CONFIRM && s->guest_snapshot_sent) {
+	} else if(action == LOCAL_GUEST_CONFIRM && s->guest_snapshot_sent
+			  && !s->guest_join_wait.failed) { /* JOIN-BOUND: retired = inert */
 		s->guest_confirmed=true;
-		guest_status(ticket,guest.generation,LOCAL_GUEST_ATTACHED);
+		guest_status(s, ticket,guest.generation,LOCAL_GUEST_ATTACHED);
 	} else if(action == LOCAL_GUEST_GAMEPLAY) {
 		/* Retryable by design: the client re-asks on later frames while the
 		 * body's terrain is still streaming in. A denial never retires the
@@ -2058,16 +2428,23 @@ void server_local_guest_control(struct server_local* s,
 		 * generation -- a stale or late request cannot revive it. */
 		if(s->guest_join_wait.failed && !s->guest_gameplay
 		   && guest.generation == s->guest_generation) {
-			guest_status(ticket,guest.generation,LOCAL_GUEST_GAMEPLAY_DENIED);
+			/* The failure notice itself is still owed (no room on the
+			 * failing update): it IS the answer, and no later status of
+			 * this Join may reach the client ahead of it. */
+			if(s->guest_join_wait.notice_owed) {
+				guest_join_fail_notice(s);
+				if(s->guest_join_wait.notice_owed)
+					return;
+			}
+			guest_status_reason(s, ticket, guest.generation,
+				LOCAL_GUEST_GAMEPLAY_DENIED, s->guest_join_wait.reason);
 			return;
 		}
 		if(!server_local_guest_gameplay(s,guest)) {
-			if(guest.generation == s->guest_generation
-			   && !s->guest_join_wait.armed && guest_join_terrain_pending(s)) {
-				s->guest_join_wait.armed = true;
-				s->guest_join_wait.wait_ticks = 0;
-			}
-			guest_status(ticket,guest.generation,LOCAL_GUEST_GAMEPLAY_DENIED);
+			/* JOIN-BOUND: the denial names its gate, so the client shows
+			 * "Waiting for terrain" only for a positively terrain refusal. */
+			guest_status_reason(s, ticket, guest.generation,
+				LOCAL_GUEST_GAMEPLAY_DENIED, s->guest_join_wait.reason);
 			return;
 		}
 		struct server_player* p = s->guest_actor;
@@ -2077,7 +2454,14 @@ void server_local_guest_control(struct server_local* s,
 		 * guest's prediction in the Nether after a host transfer while the
 		 * server kept it in the Overworld. */
 		const struct server_world* gw = server_local_world_of(s, p);
-		clin_rpc_send(&(struct client_rpc){.type=CRPC_LOCAL_GUEST,
+		/* JOIN-BOUND (escalation round 2): the admission reply never parks
+		 * the server thread either. It goes through the status lane like
+		 * every other status of this ticket: delivered now, or parked at
+		 * exactly this place in the output order (after everything already
+		 * queued, before everything produced later). A re-asked GAMEPLAY
+		 * while it is parked replaces it only with this newer READY (the
+		 * current pose and world); an unchanged one keeps its place. */
+		guest_status_call(s, &(struct client_rpc){.type=CRPC_LOCAL_GUEST,
 			.payload.local_guest={.ticket=ticket,.generation=guest.generation,
 				.result=LOCAL_GUEST_GAMEPLAY_READY,.entity_id=s->guest_entity_id,
 				.health=p->health,
@@ -2114,6 +2498,21 @@ void server_local_guest_correct_position(struct server_local* s) {
 		| PLAYER_CORRECTION_ZERO_VEL_X | PLAYER_CORRECTION_ZERO_VEL_Z);
 }
 
+void server_local_guest_dismount_correct(struct server_local* s,
+	uint8_t correction_flags, uint32_t vehicle_id) {
+	if(!s || !s->guest_actor || !s->guest_generation)
+		return;
+	/* Blocking, like the delta clamp's correction: a refusal here would roll
+	 * the token back and let the next seat samples undo the dismount.
+	 * The token alone retires the seat samples: FIFO processes every sample
+	 * queued before this RPC first, and every later one echoes the old token.
+	 * So, like the host twin (server_local_next_player_correction), this
+	 * raises NO input barrier. The barrier would also drop current-token
+	 * samples until the next update ended (C57: test_local_guest :4438). */
+	(void)guest_correct_position_epoch_v(s, correction_flags, 0, false, true,
+		vehicle_id);
+}
+
 bool server_local_guest_correct_position_for(struct server_local* s,
 	uint64_t expected_generation, uint8_t correction_flags) {
 	if(!s || !s->guest_actor || !expected_generation
@@ -2148,15 +2547,13 @@ void server_local_actor_hud_message(struct server_local* s,
  *   server_local_guest_commit_record  the guest's COMMIT record, written
  *       just before A2's allocation-free commit step: the guest record
  *       (.Data.CaveWiiGuest) rebuilt AT the staged destination (dimension +
- *       pose) through the C3 #27 record builder, installed, and level.dat
- *       saved -- the guest twin of the host's Player-record write
- *       (A2T-needs-from-B-C C#2). This is the LEVEL-LAST half of A2's
- *       chunks-first/level-last contract (A2 checkpoints the destination's
- *       chunks first), NOT a durable-commit marker: there is no journal, the
- *       other LIVE world is not checkpointed in the same cut, and a crash
- *       between the chunk and level writes leaves whichever record reached
- *       the disk (Astra a2t-0927 contract correction; journal deferred). A
- *       failed save restores the prior in-memory record before A2 rolls back.
+ *       pose) through the C3 #27 record builder -- the guest twin of the
+ *       host's Player-record write (A2T-needs-from-B-C C#2). C80: it is
+ *       committed by the journaled live-world checkpoint (every held world's
+ *       chunks, the source's included, then level.dat last), so the guest's
+ *       live inventory never reaches the card without the chunks it came
+ *       from. A failed checkpoint puts the card and the in-memory record back
+ *       before A2 rolls back.
  *   server_local_guest_on_travel_transaction / _on_respawn_transaction  APPLY
  *       the published outcome to the guest body and its client route: COMMIT
  *       rebinds the window world to the destination, drops the old world's
@@ -2169,61 +2566,37 @@ void server_local_actor_hud_message(struct server_local* s,
  * The C3 #27 contract edges hold: a missing session, transaction or owned
  * guest body -- or an outcome for a stale generation / another slot -- is
  * REFUSED; PENDING_A2 is no longer returned. */
-/* Drop the named child of a compound (the record had not existed before). */
-static void guest_remove_node(nbt_node* parent, const char* name) {
-	if(!parent || parent->type != TAG_COMPOUND || !parent->payload.tag_compound)
-		return;
-	struct list_head *current, *next;
-	list_for_each_safe(current, next, &parent->payload.tag_compound->entry) {
-		struct nbt_list* entry = list_entry(current, struct nbt_list, entry);
-		if(entry->data && entry->data->name && !strcmp(entry->data->name, name)) {
-			list_del(current);
-			nbt_free(entry->data);
-			free(entry);
-			return;
-		}
-	}
-}
-
 bool server_local_guest_commit_record(struct server_local* s,
 	enum world_dim dimension, double x, double y, double z, float rx, float ry) {
 	if(!s || !s->guest_actor || !s->guest_owned || !s->level.data)
 		return false;
 	if(dimension != WORLD_DIM_OVERWORLD && dimension != WORLD_DIM_NETHER)
 		return false;
-	struct guest_record_pose at = {.dimension = dimension, .x = x, .y = y,
-		.z = z, .rx = rx, .ry = ry};
-	nbt_node* copy = NULL;
-	if(!guest_checkpoint_record_at(s, s->guest_actor, &at, &copy)) return false;
-	nbt_node* data = nbt_find_by_path(s->level.data, ".Data");
-	nbt_node* existing = nbt_find_by_path(s->level.data, ".Data." GUEST_TAG);
-	nbt_node* prior = existing ? nbt_clone(existing) : NULL;
-	if(existing && !prior) { nbt_free(copy); return false; }
-	if(!guest_set_node(data, GUEST_TAG, copy)) {
-		nbt_free(copy); nbt_free(prior); return false;
-	}
-	if(server_local_light_stopped(s)) { /* G9 R3: stopped session */
-		nbt_free(prior);
-		return false;
-	}
-	bool was_modified = s->level.modified;
-	s->level.modified = true;
-	if(level_archive_save(&s->level)) {
-		nbt_free(prior);
-		return true;
-	}
-	/* The save failed and A2 rolls the transaction back: the IN-MEMORY
-	 * record returns to exactly what it was, so no later save can publish a
-	 * destination the body never reached. (What reached the disk before the
-	 * failure is whatever level_archive_save left -- chunks-first/level-last
-	 * promises no more; the journal is deferred.) */
-	if(prior) {
-		if(!guest_set_node(data, GUEST_TAG, prior)) nbt_free(prior);
-	} else {
-		guest_remove_node(data, GUEST_TAG);
-	}
-	s->level.modified = was_modified;
-	return false;
+	/* C80 CKPT-GUEST-TRAVEL (Sol R90 P1 a): the record carries the guest's
+	 * LIVE inventory, so it may reach the card only together with the chunks
+	 * that inventory came from. A level.dat-only save here put a stack the
+	 * guest had just picked up in the source world both on that world's
+	 * saved ground and in the saved inventory (a cut before the next chunk
+	 * save = a duplicate). The commit is now the journaled all-or-nothing
+	 * live-world checkpoint (every held world's chunks, then level.dat LAST),
+	 * with only the guest record staged at the destination. A failure puts
+	 * the card and the in-memory level tree back (the record included) and A2
+	 * rolls the transaction back; the retry stages everything again. */
+	s_guest_travel_record.s = s;
+	s_guest_travel_record.at = (struct guest_record_pose) {
+		.dimension = dimension, .x = x, .y = y, .z = z, .rx = rx, .ry = ry};
+	/* TRAVEL-FIX: this checkpoint is seconds of card work on the server
+	 * thread (B61: 2.4 s). Show the loading notice for it, as the destination
+	 * checkpoint does (server_transfer.c; Beta Minecraft.changeWorld:1259-1263
+	 * presents before saving). Presentation only: the request waits at most
+	 * 100 ms for the display, with no tick in between, and the checkpoint,
+	 * its order, its bytes and its result are unchanged. Cleared on success
+	 * and on failure, before A2 commits or rolls back. */
+	uint32_t notice = portal_notice_begin(dimension == WORLD_DIM_NETHER);
+	bool ok = server_local_checkpoint_guest_travel(s);
+	portal_notice_end(notice);
+	s_guest_travel_record.s = NULL;
+	return ok;
 }
 
 static enum server_actor_transition_result guest_apply_transition(
@@ -2331,7 +2704,19 @@ void server_local_guest_portal_tick(struct server_local* s) {
 		 * -- server_transfer_request serializes opposite actors (a queued
 		 * request answers OK) and answers DUPLICATE for this actor's own open
 		 * one; every refusal is named on the guest's HUD, never dropped. */
-		if(p->health > 0) {
+		/* C80 round 2 (Sol R97 P1 #1, maintainer 2026-11-14 "C80 blocks
+		 * travel"): with the deferred save worker on
+		 * (experimental.g9_save_io_int=1) the live-world checkpoint takes no
+		 * undo journal (server_local.c server_local_ckpt_undo_begin), so the
+		 * travel commit could make the source stack's removal durable before
+		 * level.dat holds the guest's inventory: a cut between them loses it.
+		 * In that mode the guest's travel is refused here, before the request
+		 * admits a world or anything is saved or moved, with the existing
+		 * "cannot open" answer. Mode 0 (default) is unchanged. */
+		if(p->health > 0 && region_archive_deferred_io_enabled()) {
+			server_local_actor_hud_message(s, p,
+				"The other dimension cannot open now");
+		} else if(p->health > 0) {
 			enum world_dim dst = w->dimension == WORLD_DIM_NETHER
 				? WORLD_DIM_OVERWORLD : WORLD_DIM_NETHER;
 			uint32_t id = 0;

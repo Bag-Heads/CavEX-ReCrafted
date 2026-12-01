@@ -386,6 +386,53 @@ static void test_registry_scan(void) {
 		 "skipped, empties out on a music-less pack) OK");
 }
 
+/* RELOADBEAT r2: the pack-reload music scan pumps the loaders' service that
+   main.c registers (audio_music_set_scan_service, real registration): once
+   before each music and creative key and once after the last, so main's
+   heartbeat keeps its cadence through the ~2.5 s Wii scan. The boot scan
+   (audio_music_init) never pumps, and an unregistered service is a no-op.
+   Scan results are the same with and without the pump. */
+void audio_music_set_scan_service(void (*fn)(void*), void* ctx);
+static int s_scan_pumps;
+static void count_scan_pump(void* ctx) {
+	assert(ctx == &s_scan_pumps);
+	s_scan_pumps++;
+}
+static void test_registry_scan_service_pump(void) {
+	MKDIR(TMP_PACK);
+	MKDIR(test_fixture_join(TMP_PACK, "/music"));
+	write_garbage_file(test_fixture_join(TMP_PACK, "/music/calm1.ogg"));
+	write_garbage_file(test_fixture_join(TMP_PACK, "/music/hal2.ogg"));
+	config_root_ensure();
+	assert(config_set_string(&gstate.config_user, "paths.texturepack",
+							 TMP_PACK));
+	audio_music_registry_reload();
+	int unpumped = audio_music_track_count();
+	assert(unpumped == 2);
+
+	audio_music_set_scan_service(count_scan_pump, &s_scan_pumps);
+	s_scan_pumps = 0;
+	audio_music_init(0); /* the boot scan */
+	assert(s_scan_pumps == 0);
+	audio_music_registry_reload();
+	assert(s_scan_pumps
+		   == AUDIO_MUSIC_KEY_COUNT + AUDIO_MUSIC_CREATIVE_KEY_COUNT + 1);
+	assert(audio_music_track_count() == unpumped);
+	audio_music_set_scan_service(NULL, NULL);
+	s_scan_pumps = 0;
+	audio_music_registry_reload();
+	assert(s_scan_pumps == 0);
+
+	assert(config_set_string(&gstate.config_user, "paths.texturepack",
+							 "assets"));
+	audio_music_registry_reload();
+	remove(test_fixture_join(TMP_PACK, "/music/calm1.ogg"));
+	remove(test_fixture_join(TMP_PACK, "/music/hal2.ogg"));
+	printf("  C: pack-reload scan pumps the registered loader service %d "
+		   "times (keys + creative keys + 1), boot scan 0, results unchanged "
+		   "OK\n", AUDIO_MUSIC_KEY_COUNT + AUDIO_MUSIC_CREATIVE_KEY_COUNT + 1);
+}
+
 /* Pins audio_music_table.h's documented real Beta 1.7.3 file layout --
    calm{1,2,3} + hal{1,2,3,4} + nuance{1,2} + piano{1,2,3} = 12 files -- so a
    future edit to that comment, AUDIO_MUSIC_TABLE, or the scan cap
@@ -1283,6 +1330,7 @@ int main(void) {
 	memset(&gstate, 0, sizeof(gstate));
 	test_registry_scan();
 	test_registry_scan_real_beta_layout();
+	test_registry_scan_service_pump();
 	test_config_round_trip();
 	test_audio_disabled_never_fires();
 	test_record_playback_headless();
@@ -1293,7 +1341,7 @@ int main(void) {
 	test_creative_headless_never_fires();
 
 	config_destroy(&gstate.config_user);
-	puts("test_audio_music_env: PASS 20/20");
+	puts("test_audio_music_env: PASS 21/21");
 	test_fixture_dir_cleanup(TMP_PACK);
 	return 0;
 }

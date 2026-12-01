@@ -1,3 +1,14 @@
+/* SKYRED3 FAST re-pin (2026-11-08; maintainer ruling 2026-10-11):
+ * HEAD 8cfd45791 reproduces all old pins; complete candidate walks repeat 8/8.
+ * Local absent/far SET_BLOCK drops match Beta ChunkProviderClient/EmptyChunk.
+ * First client light differences are drains at sequence 107/59, bytes 3840/2116.
+ * Only 21 seed12345 render dirty generations change (first tick 861:171->169);
+ * all mesh/list/other header bytes, both server streams and seed42 render agree.
+ * Candidate gates with HEAD world reproduce every candidate tape; old/new pins,
+ * exact dropped inputs and causal evidence: manifest.json skyred3_repin,
+ * C:/tmp/cavex-jobs/fix012-1104/idxcheck/skyred/RESULT-SKYRED3.md.
+ * Frozen CaveWii regression traces, not independent Beta oracle expectations.
+ */
 /* ci-1101/47 FAST re-pin (2026-11-02): accepted natural-spawn 211def8d8
  * alone explains this move. HEAD dee9d3edf with only that change reverted
  * reproduces both old tapes; HEAD reproduces both current render tapes.

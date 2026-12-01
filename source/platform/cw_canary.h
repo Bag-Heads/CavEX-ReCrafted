@@ -55,10 +55,8 @@
  * removing ONE multi-writer SD collision (thread.c's cw_cond_trace) moved
  * the mp_connect_smoke wall a full frame later (4->5), so the remaining
  * wall may be another SD collision this round's audit hasn't found yet.
- * Set true right after the provider swap (main.c) so early-boot tracing is
- * unaffected (useful baseline) but everything in the post-swap window this
- * hunt cares about goes fully silent -- the decisive test for whether
- * eliminating SD I/O entirely lets the run progress further/succeed.
+ * Defaults to true; main.c enables tracing only for hw_run.enabled after
+ * command-line/staged rig arguments are parsed, before workers start.
  * Declared here (not a new file) so every TU that already includes this
  * header sees it without a new build-manifest entry; defined once in
  * cw_canary.c-equivalent -- actually a plain extern + single definition in

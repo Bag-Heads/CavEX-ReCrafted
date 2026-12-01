@@ -442,35 +442,26 @@ static void test_chat_bottom_row(void) {
 		screen_chat_test_row(&f, width, height, &row, targets, keys);
 		assert(row.fits && row.strip.y == (split ? 196 : 428));
 		assert(row.strip.x >= 0 && row.strip.x + row.strip.width <= width);
-		bool send = false, cancel = false, prev = false, next = false, back = false;
+		/* UI card 16 (bD-astra-chat-hb.png; caused re-pin, lead OK asked): the
+		 * row reads Move / Type / Tab / Send / Cancel in the game's strip and
+		 * its cells are NOT pointer targets -- Send, Cancel, Backspace and the
+		 * key sets are keys of the keyboard itself. A bare glyph table (this
+		 * frame has no D-pad or A glyph) omits Move and Type. */
+		bool send = false, cancel = false, tabs = false;
+		assert(row.count <= (split ? 4 : 5));
 		for(int k = 0; k < row.count; k++) {
 			struct gutil_button_bounds r = row.cells[k].rect;
 			assert(gutil_hint_row_hit(&row, r.x + r.width / 2, r.y + r.height / 2)
-				== row.cells[k].item);
-			send |= targets[k] == 0; cancel |= targets[k] == 1;
-			prev |= targets[k] == 3; next |= targets[k] == 4; back |= targets[k] == 5;
-			if(split || targets[k] < 3) continue;
-			/* A row click reaches the same real key mutator as a keyboard click. */
-			chat->osk.page = osk_chat_page_of_tab(tab, false);
-			strcpy(chat->buf, "abc");
-			struct osk_chat_view view = {.ox = wide ? 81 : 0};
-			osk_chat_input_reset(&view); osk_chat_input_tick(&view, &f);
-			struct input_player_frame click = f;
-			click.pressed[IB_GUI_CLICK] = click.down[IB_GUI_CLICK] = true;
-			struct osk_chat_result result;
-			osk_chat_update_owned(&chat->osk, &view, .016F, true,
-				keys[k].x + keys[k].width / 2, keys[k].y + keys[k].height / 2,
-				true, &click, false, &result);
-			assert(result.activated);
-			if(targets[k] == 5) assert(!strcmp(chat->buf, "ab"));
-			else assert(osk_chat_tab_of_page(chat->osk.page) == tab + (targets[k] == 3 ? -1 : 1));
+				== (row.cells[k].legend ? -1 : row.cells[k].item));
+			assert(targets[k] == -1 && keys[k].width == 0 && keys[k].height == 0);
+			send |= !strcmp(row.cells[k].label, "Send");
+			cancel |= !strcmp(row.cells[k].label, "Cancel");
+			tabs |= !strcmp(row.cells[k].label, "Tab");
 		}
-		assert(send && cancel && back);
-		assert(prev == (!split && tab > 0));
-		assert(next == (!split && tab < 2));
+		assert(send && cancel && tabs);
 	}
 	gstate.players[0].chat = saved;
-	fprintf(stderr, "S8 chat bottom row: three glyph families, 640/802, full/split, page endpoints and key clicks OK\n");
+	fprintf(stderr, "S8 chat bottom row: three glyph families, 640/802, full/split, Send/Cancel/Tab named, no pointer cells OK\n");
 }
 
 int main(void) {

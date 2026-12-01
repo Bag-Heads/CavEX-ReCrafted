@@ -39,7 +39,7 @@ static uint32_t fnv1a(const uint8_t* p, size_t n) {
 static uint8_t frames_a[PORTAL_FX_FRAMES * PORTAL_FX_BYTES];
 static uint8_t frames_b[PORTAL_FX_FRAMES * PORTAL_FX_BYTES];
 
-int main(void) {
+int main(int argc, char** argv) {
 	// (A) colour formula: i=0 and i=1 endpoints, a mid point, and the
 	// authentic >1 wrap (i=1.05: R=(int)(275.5)=275 -> 19; B=A=(int)260 -> 4;
 	// G=(int)(1.05^4*255)=(int)309.9=309 -> 53).
@@ -49,8 +49,8 @@ int main(void) {
 	check_color(1.05f, 19, 53, 4, 4);
 
 	// (B) fixed-seed determinism, whole strip.
-	portal_fx_generate(frames_a);
-	portal_fx_generate(frames_b);
+	assert(portal_fx_generate(frames_a));
+	assert(portal_fx_generate(frames_b));
 	assert(memcmp(frames_a, frames_b, sizeof(frames_a)) == 0);
 
 	// (C) animation: consecutive + opposite frames differ.
@@ -76,6 +76,22 @@ int main(void) {
 	printf("  portal_fx: colour map + wrap, determinism, rotation, purple "
 		   "band OK (frame0 wraps=%d)\n",
 		   wraps);
+
+	if(argc > 1) {
+		FILE* oracle = fopen(argv[1], "rb");
+		assert(oracle);
+		assert(fread(frames_b, 1, sizeof(frames_b), oracle) == sizeof(frames_b));
+		assert(fgetc(oracle) == EOF);
+		fclose(oracle);
+		for(size_t i = 0; i < sizeof(frames_a); i++) {
+			if(frames_a[i] != frames_b[i]) {
+				fprintf(stderr, "ORACLE DIVERGENCE frame=%zu byte=%zu C=%u Java=%u\n",
+					i / PORTAL_FX_BYTES, i % PORTAL_FX_BYTES, frames_a[i], frames_b[i]);
+				return 1;
+			}
+		}
+		puts("Java TexturePortalFX: all 32768 bytes identical");
+	}
 
 	// Self-golden strip hash: pins every byte of all 32 frames. Regenerate
 	// deliberately (and update here) only if the algorithm itself changes.

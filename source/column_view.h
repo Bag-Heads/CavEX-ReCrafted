@@ -74,24 +74,13 @@ bool column_view_apply_revision(struct column_view* view,
 #define COLUMN_VIEW_PAGE_CELLS 256u
 #define COLUMN_VIEW_PAGES 512u
 #define COLUMN_VIEW_INDEX_BYTES 2112u
-/* Real Wii split_anchor_6m: peak 88 pages (seed12345/d96); seed42/d256
- * reached 77, so 256 pages once looked like 2.91x margin. SPLIT-SPILL
- * (2026-10-14, tmp/jobs/loop/SPLIT-SPILL/DIAG.md): split_play_8m pins the
- * 256-page pool full in every run since 09-26 (op peak 255-256, opf 414-480
- * cumulative failed admissions). Each failure costs an 80 KiB private image
- * (COLUMN_VIEW_PRIVATE_BYTES + 256 B guard) instead of a 256 B page, and
- * that churn fragments the shared carve until its largest hole drops below
- * the 80.25 KiB request and it spills. opf is cumulative, not simultaneous
- * demand, so it cannot size the pool; 1024 is the bounded candidate and the
- * real-Wii split_play_8m runs decide sufficiency. Cost: pool payload
- * 64 -> 256 KiB of MEM2 carve (+192 KiB, one block taken at the first local
- * view install), s_used bitmap 32 -> 128 B of MEM1 .bss (+96 B). Still
- * (8192-1024)*256 = 1792 KiB below the original 8192-page pool. Emergency
- * image, recovery, and opf/oer/orc stay enabled. Presentation bytes are
- * identical whether a cell lives in a page or a private image
- * (test_column_dedup_overlay replays the same operations at limits
- * 0/1/256/1024). */
-#define COLUMN_VIEW_POOL_PAGES 1024u
+/* b13_s2 split_anchor_6m (seed 42): 1024 pooled META pages plus 58
+ * private META-only views x 128 pages = 8448 pages. One 2,162,688-byte
+ * MEM2 carve allocation at first install (+1,900,544 B); MEM1 bitmap grows
+ * by 928 B. Avoids >=51 x 82,176-byte private images (net >=2,290,432 B).
+ * Recovery and private fallback remain available beyond this measured bound.
+ * Presentation equivalence is replayed at limits 0/1/256/1024/8448. */
+#define COLUMN_VIEW_POOL_PAGES 8448u
 #define COLUMN_VIEW_PRIVATE_BYTES 81920u
 /* Bound the server's wait for main to accept exhaustion recovery. This is
  * wall time, not CPU time; scheduler/stripe acquisition can add latency. */
@@ -152,6 +141,11 @@ struct column_view_stats {
 	uint32_t page_failures, emergency_uses, recovery_entries;
 	/* Boot-lifetime: requests (0->1), expiries (1->3), longest completed wait. */
 	uint32_t recovery_cycles, recovery_expiries, recovery_wait_max_us;
+	/* Diagnostic snapshots, independently atomic (not a transaction).
+	 * Plane order IDS/META/SKY/TORCH. Private counts include unused slow-path
+	 * reserves; exclude the single boot-reserved emergency image. */
+	uint32_t pages_by_plane[4], page_takes, page_returns;
+	uint32_t private_allocs, private_frees;
 };
 void column_view_get_stats(struct column_view_stats* out);
 /* Main-thread quiescent teardown. Refuses while a view or allocation-gap

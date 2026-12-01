@@ -340,12 +340,9 @@ static bool fish_hook_mob(struct entity* mob, struct server_local* s,
  * unconditionally... Beta draws even when the result is discarded" -- the
  * hook-owned gameplay_rng must consume the same COUNT/ORDER of draws a
  * bite spends here, or the next bite/tug silently desyncs).
- * [CFR EntityFish.java:231-255; Entity.java:96 owns the Random]. Beta's two particle-spam loops (6x "bubble" + 6x "splash" at
- * width=0.25 -> `1.0F + width*20.0F` == 6.0F) spend 18 + 12 = 30 nextFloat
- * draws purely on cosmetic position jitter this engine has no bubble/
- * splash particle type for; they are drawn and discarded, and ONE
- * CRPC_SMOKE_PUFF stands in for the whole burst (the egg's "no
- * snowballpoof sprite" substitution, same shape). */
+ * [CFR EntityFish.java:231-255; Entity.java:96 owns the Random]. The6+6
+ * loops retain their30 actor draws and send the resulting positions to the
+ * render thread in one RPC; particle constructors use cosmetic RNG. */
 static void fish_roll_bite(struct entity* e, struct server_local* s) {
 	int roll = jrand_next_int_bound(&e->gameplay_rng, FISH_BITE_DURATION_RANGE);
 	e->data.fish.ticks_catchable = fish_bite_duration(roll);
@@ -361,27 +358,31 @@ static void fish_roll_bite(struct entity* e, struct server_local* s) {
 
 	/* `1.0F + this.width * 20.0F` at width=FISH_BBOX_SIZE (0.25) == 6.0F ->
 	 * var15 runs 0..5 (6 iterations) on both loops. */
-	int particle_iterations = (int)(1.0f + FISH_BBOX_SIZE * 20.0f);
-	for(int i = 0; i < particle_iterations; i++) {
-		(void)jrand_next_float(&e->gameplay_rng); /* bubble X jitter */
-		(void)jrand_next_float(&e->gameplay_rng); /* bubble Z jitter */
-		(void)jrand_next_float(&e->gameplay_rng); /* bubble Y-motion jitter (inline
-											* in Beta's spawnParticle call) */
+	/* EntityFish:293-300. Preserve ALL existing actor-stream draws and
+	 * transmit their positions instead of discarding them. Constructors
+	 * remain on the client cosmetic stream. One world-scoped RPC. */
+	struct client_rpc fx={.type=CRPC_SMOKE_PUFF,
+		.payload.smoke_puff={.effect=CLIENT_PARTICLE_FISH_BITE}};
+	glm_vec3_copy(e->vel,fx.payload.smoke_puff.velocity);
+	float surface=floorf(e->pos[1]-e->y_offset+e->y_size)+1.0F;
+	for(int i=0;i<12;i++) {
+		float x=jrand_next_float(&e->gameplay_rng);
+		float z=jrand_next_float(&e->gameplay_rng);
+		glm_vec3_copy((vec3){e->pos[0]+(x*2.0F-1.0F)*FISH_BBOX_SIZE,
+			surface,e->pos[2]+(z*2.0F-1.0F)*FISH_BBOX_SIZE},fx.payload.smoke_puff.points[i]);
+		if(i<6) {
+			glm_vec3_copy(e->vel,fx.payload.smoke_puff.bubble_velocity[i]);
+			fx.payload.smoke_puff.bubble_velocity[i][1]-=jrand_next_float(&e->gameplay_rng)*.2F;
+		}
 	}
-	for(int i = 0; i < particle_iterations; i++) {
-		(void)jrand_next_float(&e->gameplay_rng); /* splash X jitter */
-		(void)jrand_next_float(&e->gameplay_rng); /* splash Z jitter */
-	}
-	server_local_send_entity(s, e, (struct client_rpc) {
-		.type = CRPC_SMOKE_PUFF,
-		.payload.smoke_puff.pos = {e->pos[0], e->pos[1] + 1.0f, e->pos[2]},
-		.payload.smoke_puff.intensity = 1.0f,
-	});
+	server_local_send_entity(s,e,fx);
 }
 
 static bool entity_server_tick(struct entity* e, struct server_local* s) {
 	assert(e && s);
 	glm_vec3_copy(e->pos, e->pos_old);
+	/* EntityFish.java:124 calls super BEFORE angler, hooked and ground exits. */
+	(void)server_local_splash_tick(s, e, &e->base_was_in_water);
 
 	/* --- liveness: angler still fishing THIS rod, in range [740c583] ----
 	 * Beta: `angler.isDead || !isEntityAlive() || heldItem == null ||

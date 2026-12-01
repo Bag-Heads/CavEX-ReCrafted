@@ -69,6 +69,8 @@ enum level_world_origin level_archive_world_origin(const struct level_archive* l
 /* screen_confirm.c's CAVEWII_CLIENT_INTERFACE_TEST seam (as
  * test_import_convert_notice declares it). */
 bool screen_confirm_test_answer(bool yes);
+bool screen_confirm_test_typed(void);
+int screen_confirm_test_highlight(void);
 int screen_confirm_test_lines(const char* text[3], int y[3], const char** yes_label,
 							  const char** no_label, int* safe_answer);
 
@@ -326,12 +328,24 @@ static void case_tutorial_absent(void) {
 		assert(fe_screen_last == &screen_confirm && fe_screen_sets == 1
 			   && "a missing tutorial world did not explain itself");
 		{
+			/* UI card 04: card 01's typed card (title, subject, one
+			 * consequence line), Play game | Back opening on Back, NOT
+			 * destructive. Words proposed for the maintainer to sign. */
 			const char* lines[3];
 			int ys[3];
-			(void)screen_confirm_test_lines(lines, ys, NULL, NULL, NULL);
-			assert(lines[0]
-				   && strcmp(lines[0], "Tutorial world not found - reinstall CavEX") == 0
-				   && "the missing-tutorial message is not the plain reinstall text");
+			const char *yes = NULL, *no = NULL;
+			int safe = -1;
+			(void)screen_confirm_test_lines(lines, ys, &yes, &no, &safe);
+			assert(screen_confirm_test_typed()
+				   && "the missing-tutorial box is not the typed card");
+			assert(lines[0] && strcmp(lines[0], "Tutorial not found") == 0
+				   && lines[1] && strcmp(lines[1], SCREEN_TITLE_TUTORIAL_DIR) == 0
+				   && lines[2]
+				   && strcmp(lines[2], "Reinstall CavEX to get it back.") == 0
+				   && "the missing-tutorial card does not say the plain reinstall text");
+			assert(yes && !strcmp(yes, "Play game") && no && !strcmp(no, "Back")
+				   && screen_confirm_test_highlight() == 1
+				   && "the missing-tutorial card does not open on Back");
 		}
 		assert(screen_confirm_test_answer(answer != 0));
 		if(answer)

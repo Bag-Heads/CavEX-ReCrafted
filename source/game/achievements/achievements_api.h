@@ -268,6 +268,24 @@ bool stats_item_row(uint8_t slot, uint16_t item_id, struct stat_cell* used,
 					struct stat_cell* depleted, struct stat_cell* crafted);
 
 /**
+ * Does Beta keep a counter for `id` in `array` at all? The statistics screen
+ * prints "-" in a cell whose counter does not exist and a number (also "0")
+ * in one that does: GuiSlotStats.func_27265_a draws "-" when the StatCrafting
+ * is null (GuiSlotStats.java:142-150), and the sorters order a missing counter
+ * after every existing one (SorterStatsBlock.java:99-106). stats_block_row()
+ * and stats_item_row() report 0 for both cases, so the screen asks here.
+ *
+ * Pure table lookup (the registration gates of stat_canonical_block() and
+ * stat_alias_block_in()); slot-independent, reads no profile, changes nothing.
+ * Caller: the Statistics screen. Thread: any.
+ *
+ * @param array which of Beta's four arrays (mine / craft / use / break).
+ * @param id    a block id (0..255) or an item id (256..ITEMS_MAX-1).
+ * @return true when a count for `id` in `array` lands on some counter.
+ */
+bool stats_counter_exists(enum cw_stat_array array, uint16_t id);
+
+/**
  * Format a counter the way Beta's stats screen prints it [design 1.6].
  *
  * Caller: lane C, for every value on the three tabs. Thread: main only (it

@@ -1,11 +1,16 @@
 param(
     [Parameter(Mandatory=$true)]
     [string]$WiiHost,
-    [ValidateSet("heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m")]
+    [ValidateSet("heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m")]
     [string]$Profile = "far_idle_2m",
     # G9 observer/controller diagnostic only: the existing stress fixture and
     # 600-tick checkpoint cadence, with a 600 s window instead of 300 s.
     [switch]$ServiceDiagnostic,
+    [ValidateRange(0,180)]
+    [int]$SoakMinutes = 0,
+    # REMOTE PRE-STAGED sd:/apps/... prefix. Direct wiiload does not send files;
+    # stage and validate matching .p0.route/.p1.route with the staged tool first.
+    [string]$SoakRoutePrefix = "",
     [Alias("cw-vehicle-kind")]
     [ValidateSet("", "boat", "pig", "cart")]
     [string]$VehicleKind = "",
@@ -13,7 +18,7 @@ param(
     [ValidateRange(8,32)]
     [int]$SaveMigrateRegions = 8,
     # world_copy_convert (ui-build-1026/T16a): --cw-wcc-variant and the
-    # per-run worlds root id --cw-wcc-root (sd:/apps/CavEX/wcc_runs/<id>,
+    # per-run worlds root id --cw-wcc-root (sd:/apps/cavex-recrafted/wcc_runs/<id>,
     # where the fixture is staged; recover reuses the interrupt run's id).
     [ValidateSet("", "ok", "low_space", "write_error", "interrupt", "recover")]
     [string]$WccVariant = "",
@@ -62,6 +67,7 @@ param(
     [int]$WiiloadRetrySeconds = 10,
     [switch]$AllowHbcUpload,
     [switch]$SkipBuild,
+    [switch]$TpsCpu,
     [switch]$AllowDirty,
     [switch]$PowerCycleOnFailure,
     [string]$PowerCycleUrl = "",
@@ -71,10 +77,27 @@ param(
     [ValidateSet("GET","POST")]
     [string]$PowerCycleMethod = "GET",
     [int]$PowerCycleDelaySeconds = 5,
-    [int]$PowerCycleTimeoutSeconds = 10
+    [int]$PowerCycleTimeoutSeconds = 10,
+    [string[]]$Journey = @(),
+    [ValidateSet('run','snapshot','restore')]
+    [string]$JourneyCardStep = 'run',
+    [string]$JourneySavesPath = '',
+    [switch]$RemoteSaves
 )
 
 $ErrorActionPreference = "Stop"
+if($Profile -eq 'new_player_journey' -and $TpsCpu) {
+    throw 'new_player_journey runs without -TpsCpu: the TPS observer cannot span its save/quit/reload. Omit -TpsCpu; use run_staged_wii_hardware.ps1 with far_walk_6m for TPS proof.'
+}
+if($TpsCpu) {
+    throw '-TpsCpu requires run_staged_wii_hardware.ps1; the direct runner has no TPS observer.'
+}
+. (Join-Path $PSScriptRoot 'soak_options.ps1')
+Assert-SoakOptions -Profile $Profile -Minutes $SoakMinutes -ServiceDiagnostic:$ServiceDiagnostic
+$soakRouteOptions = Get-SoakRouteOptions -Profile $Profile -Minutes $SoakMinutes -Prefix $SoakRoutePrefix -Seed $Seed -RemoteOnly
+if($soakRouteOptions.Enabled) {
+    throw 'Direct planned walking soaks cannot validate remote-only world/route companions before traffic. Use run_staged_wii_hardware.ps1 with local -SoakRoutePrefix and explicit -AutoloadName.'
+}
 if($ServiceDiagnostic -and $Profile -ne "perf_stress_5m") {
     throw "-ServiceDiagnostic requires perf_stress_5m."
 }
@@ -108,6 +131,14 @@ if([string]::IsNullOrWhiteSpace($OutRoot)) {
     $OutRoot = Join-Path $RepoRoot "tmp\wii_runs\$RunId"
 }
 New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
+if($Profile -eq 'new_player_journey' -or $Journey.Count -gt 0 -or
+   $JourneyCardStep -ne 'run' -or $JourneySavesPath -or $RemoteSaves) {
+    . (Join-Path $PSScriptRoot 'new_player_card_step.ps1')
+    Invoke-NpjCardStep -Step $JourneyCardStep -SavesPath $JourneySavesPath -RunId $RunId -OutRoot $OutRoot -Python $Python -Profile $Profile -RemoteSaves:$RemoteSaves -WiiHost $WiiHost
+    if($JourneyCardStep -ne 'run') { exit 0 }
+    Assert-NpjJourneyOptions -Profile $Profile -Journey $Journey
+}
+
 
 # BEGIN prior-verdict quarantine
 # Reusing a run id must never let a previous attempt supply this run's verdict.
@@ -140,7 +171,12 @@ function Get-ProfileDuration {
         "menus_dwell_creative" { 240 } # same script/timing as menus_dwell -- see hw_run.h's HW_RUN_PROFILE_MENUS_DWELL_CREATIVE comment
         "save_migrate" { 300 }
         "world_copy_convert" { 300 } # hw_run.c HW_RUN_PROFILE_WORLD_COPY_CONVERT
+        "new_player_journey" { 1800 }
         "save_reload_3m" { 180 } # hw_run.c HW_RUN_PROFILE_SAVE_RELOAD_3M (driver 170 s cap)
+        "split_menus_perf_5m" { 300 } # hw_run.c HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M (driver 290 s cap)
+        "split_nether_death_3m" { 180 } # hw_run.c HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M (driver 170 s cap)
+        "split_guest_respawn_3m" { 180 } # hw_run.c HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M (driver 170 s cap; TEST .dol only)
+        "pickup_reload_3m" { 360 } # hw_run.c HW_RUN_PROFILE_PICKUP_RELOAD_3M; the row itself runs through run_staged_wii_hardware.ps1 (-PickupCut / -PickupCutResult)
         "mp_connect_smoke" { 120 }
         "mp_lan_walk_10m" { 600 }
         "mp_reconnect_soak" { 480 }
@@ -391,7 +427,7 @@ if($TelemetryMode -eq "pull") {
 }
 
 $expectedBuild = Get-ExpectedBuildStamp
-$duration = Get-ProfileDuration $Profile
+$duration = Get-SoakDuration -Minutes $SoakMinutes -DefaultSeconds (Get-ProfileDuration $Profile)
 if($ServiceDiagnostic) { $duration = 600 }
 $collectorConnectBudget = if($TelemetryMode -eq "pull") { $TelemetryConnectTimeoutSeconds } else { 0 }
 $collectorTimeout = $collectorConnectBudget + $FirstHeartbeatTimeoutSeconds + $duration + 30
@@ -496,7 +532,12 @@ $collectorArgs = @(
     "--dump-wait", "$DumpWaitSeconds",
     "--duration", "$duration"
 )
+if($SoakMinutes) { $collectorArgs += @("--soak-minutes", "$SoakMinutes") }
 if($ServiceDiagnostic) { $collectorArgs += "--require-service-exposure" }
+# Cross-check the same options sent to the Wii against its npj_config.
+foreach($option in ($Journey -join ',').Split(',')) {
+    if($option) { $collectorArgs += @("--cw-npj", $option) }
+}
 if($TelemetryMode -eq "pull") {
     $collectorArgs += @(
         "--tcp-connect-host", "$WiiHost",
@@ -566,8 +607,16 @@ try {
     }
     if($VehicleKind) { $wiiloadArgs += @("--cw-vehicle-kind", $VehicleKind, "--cw-vehicle-transfer", $vehicleMode) }
     if($PoolPlacement) { $wiiloadArgs += @("--cw-pool-placement", $PoolPlacement) }
+    foreach($option in ($Journey -join ",").Split(",")) {
+        if($option) {
+            # The shared Assert-NpjJourneyOptions admission above is canonical.
+            $wiiloadArgs += @("--cw-npj", $option)
+        }
+    }
     # Forward explicit --cw-seed; otherwise hw_run.c applies profile defaults.
     if($Seed) { $wiiloadArgs += @("--cw-seed", $Seed) }
+    if($SoakMinutes) { $wiiloadArgs += @("--cw-soak-minutes", "$SoakMinutes") }
+    if($SoakRoutePrefix) { $wiiloadArgs += @("--cw-soak-route", $SoakRoutePrefix) }
     $wiiloadArgs += @(Get-ResidencyRunArgs $ResidencyFault)
     # Every profile that joins the LAN fixture under a per-run nonce: the
     # collector re-derives the same name and binds the server's receipts to it.

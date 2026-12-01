@@ -422,8 +422,48 @@ static void test_sign_online(struct server_remote* owner) {
 		"inbound 0x82 truncated: no event");
 }
 
-/* Held slot after respawn (fixed 10-29): verify only -- slot 0 sends no
- * Packet16 (Beta's syncCurrentPlayItem only sends on change from 0). */
+/* PlayerControllerMP.sendPlaceBlock:139-145 queues ORIGINAL clicked coords
+ * and face before local Item.onItemUse retargets snow. Packet15Place:41-52.
+ * Never send the snow-adjusted side0/destination to the online server. */
+static void test_snow_place_wire(struct server_remote* owner) {
+	static const enum side sides[]
+		= {SIDE_BOTTOM, SIDE_TOP, SIDE_FRONT, SIDE_BACK, SIDE_LEFT, SIDE_RIGHT};
+	static const uint16_t ids[]
+		= {BLOCK_TORCH, BLOCK_REDSTONE_TORCH_LIT, BLOCK_LADDER, ITEM_REDSTONE,
+		   ITEM_SIGN,	BLOCK_COBBLESTONE,		  BLOCK_WOOL};
+	for(unsigned k = 0; k < sizeof ids / sizeof ids[0]; k++)
+		for(unsigned f = 0; f < 6; f++) {
+			set_play(owner->impl);
+			block_change(owner, 4, 101, 4, BLOCK_SNOW, 0);
+			place(owner, 4, 101, 4, sides[f], ids[k]);
+			struct mp_frame got;
+			unsigned n = 0;
+			uint8_t expected[16] = {0x0F,
+									0,
+									0,
+									0,
+									4,
+									101,
+									0,
+									0,
+									0,
+									4,
+									(uint8_t)f,
+									(uint8_t)(ids[k] >> 8),
+									(uint8_t)ids[k],
+									1,
+									0,
+									0};
+			check(find_frame(owner->impl, 0x0F, &got, &n) && n == 1
+					  && got.length == sizeof expected
+					  && !memcmp(got.data, expected, sizeof expected),
+				  "snow online Packet15 keeps original clicked coords/face and "
+				  "held item");
+		}
+}
+
+/* Beta Minecraft.respawn replaces InventoryPlayer (currentItem=0). An old
+ * zero needs no Packet16; an old nonzero selection must resync to zero. */
 static void test_held_slot_zero(struct server_remote* owner) {
 	struct server_remote_impl* impl = owner->impl;
 	static struct window_container inv_wc;
@@ -445,7 +485,7 @@ static void test_held_slot_zero(struct server_remote* owner) {
 	feed(owner, respawn, sizeof respawn, MP_EVENT_RESPAWN);
 	struct mp_frame f;
 	check(find_frame(impl, 0x10, &f, &n16) && n16 == 1 && f.length == 3
-		&& f.data[2] == 3, "respawn with slot 3: one Packet16(3)");
+		&& f.data[2] == 0, "respawn with old slot 3: one Packet16(0)");
 }
 
 int main(void) {
@@ -467,6 +507,7 @@ int main(void) {
 	test_statistic(&owner);
 	test_sign_online(&owner);
 	test_held_slot_zero(&owner);
+	test_snow_place_wire(&owner);
 
 	server_remote_destroy(&owner);
 	if(failures) {

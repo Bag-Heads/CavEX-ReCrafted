@@ -18,6 +18,7 @@
 */
 
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +39,13 @@ void rand_gen_seed(struct random_gen* g) {
 	g->next_gaussian = 0.0f;
 }
 
+#ifdef CAVEWII_RAND_SEED_TEST
+uint64_t rand_test_draws; /* util.h: test pools only (no-rule-change gates) */
+#endif
 uint32_t rand_gen(struct random_gen* g) {
+#ifdef CAVEWII_RAND_SEED_TEST
+	rand_test_draws++;
+#endif
 	// Self-heal a zero seed HERE, at the root, not in any one caller. Zero
 	// permanently zero-locks xorshift32 (every subsequent state stays 0, so
 	// every rand_gen_flt/_int/_range draw degenerates to a constant).
@@ -148,15 +155,159 @@ float rand_gen_gaussian(struct random_gen* g) {
 	return v1 * multiplier;
 }
 
-const char* path_from_sd_root(const char* path, char* buf, size_t buf_len) {
-	assert(path && buf);
+/* Selected once at startup, before workers/fault handlers. The immutable path
+ * table also keeps exception-context callers free of formatting/discovery. */
+static unsigned s_storage_device;
+static bool s_storage_ready[2];
+static const char* const s_storage_roots[] = {"sd:", "usb:"};
+static const char* const s_storage_files[][2] = {
+	{"sd:/apps/cavex-recrafted/cw_boot_trace.txt", "usb:/apps/cavex-recrafted/cw_boot_trace.txt"},
+	{"sd:/apps/cavex-recrafted/cw_trace_read.txt", "usb:/apps/cavex-recrafted/cw_trace_read.txt"},
+	{"sd:/apps/cavex-recrafted/cw_trace_write.txt", "usb:/apps/cavex-recrafted/cw_trace_write.txt"},
+	{"sd:/apps/cavex-recrafted/cw_trace_connector.txt", "usb:/apps/cavex-recrafted/cw_trace_connector.txt"},
+	{"sd:/apps/cavex-recrafted/cw_tel_trace.txt", "usb:/apps/cavex-recrafted/cw_tel_trace.txt"},
+	{"sd:/apps/cavex-recrafted/hang_report.txt", "usb:/apps/cavex-recrafted/hang_report.txt"},
+	{"sd:/apps/cavex-recrafted/fbguard_report.txt", "usb:/apps/cavex-recrafted/fbguard_report.txt"},
+	{"sd:/apps/cavex-recrafted/diagnostics/hang_report.txt", "usb:/apps/cavex-recrafted/diagnostics/hang_report.txt"},
+	{"sd:/apps/cavex-recrafted/diagnostics/fbguard_report.txt", "usb:/apps/cavex-recrafted/diagnostics/fbguard_report.txt"},
+	{"sd:/apps/cavex-recrafted/assets", "usb:/apps/cavex-recrafted/assets"},
+};
 
-	// "dev:/..." (sd:/, usb:/, fat:/) or "/..." is already launcher-independent.
-	if(strchr(path, ':') || path[0] == '/')
-		return path;
+const char* storage_choose_root(const char* argv0, bool sd_ready, bool usb_ready) {
+	if(argv0 && strncmp(argv0, "sd:/", 4) == 0)
+		return "sd:";
+	if(argv0 && strncmp(argv0, "usb:/", 5) == 0)
+		return "usb:";
+	return sd_ready ? "sd:" : usb_ready ? "usb:" : NULL;
+}
 
-	snprintf(buf, buf_len, "sd:/%s", path);
-	return buf;
+bool storage_select(const char* argv0, bool sd_ready, bool usb_ready) {
+	s_storage_ready[0] = sd_ready;
+	s_storage_ready[1] = usb_ready;
+	const char* root = storage_choose_root(argv0, sd_ready, usb_ready);
+	if(!root)
+		return false;
+	s_storage_device = strcmp(root, "usb:") == 0;
+	return s_storage_device ? usb_ready : sd_ready;
+}
+
+unsigned storage_retry_mounts(const char* argv0, bool sd_mounted,
+							  bool usb_mounted, bool pretend_usb) {
+	if(pretend_usb)
+		return sd_mounted ? STORAGE_MOUNT_NONE : STORAGE_MOUNT_SD;
+	const char* root = storage_choose_root(argv0, sd_mounted, usb_mounted);
+	if(root)
+		return strcmp(root, "sd:") == 0 ?
+			(sd_mounted ? STORAGE_MOUNT_NONE : STORAGE_MOUNT_SD) :
+			(usb_mounted ? STORAGE_MOUNT_NONE : STORAGE_MOUNT_USB);
+	/* Without a prefix or mounted device, selection is still open. */
+	return STORAGE_MOUNT_SD | STORAGE_MOUNT_USB;
+}
+
+bool storage_launch_directory(const char* argv0, char* buf, size_t buf_len) {
+	if(!buf)
+		return false;
+	const char* path = argv0;
+	const char* explicit_root = storage_choose_root(argv0, false, false);
+	if(explicit_root) {
+		if(strcmp(explicit_root, storage_root()) != 0)
+			return false;
+		path += strlen(explicit_root);
+	} else if(path && strchr(path, ':')) {
+		/* Unrecognized device prefixes retain the fallback-root policy. */
+		path = NULL;
+	}
+	const char* slash = path ? strrchr(path, '/') : NULL;
+	size_t length = slash ? (size_t)(slash - path) : 0;
+	bool leading_slash = path && path[0] == '/' && length;
+	size_t root_length = strlen(storage_root());
+	size_t prefix = root_length + (leading_slash ? 0 : 1);
+	if(prefix >= buf_len || length >= buf_len - prefix)
+		return false;
+	memcpy(buf, storage_root(), root_length);
+	if(!leading_slash)
+		buf[root_length] = '/';
+	if(length)
+		memcpy(buf + prefix, path, length);
+	buf[prefix + length] = '\0';
+	return true;
+}
+
+bool storage_enter_launch_directory(const char* argv0,
+								   int (*change_directory)(const char*)) {
+    if(change_directory(storage_home()) == 0) return true;
+	int error = errno;
+	/* Without an explicit device the mounted SD is only a preference. A
+	 * bare-DOL launch may have its installation on the other mounted volume. */
+	if(error == ENOENT && !storage_choose_root(argv0, false, false)
+	   && s_storage_ready[!s_storage_device]) {
+		s_storage_device = !s_storage_device;
+		if(change_directory(storage_home()) == 0) return true;
+		s_storage_device = !s_storage_device;
+	}
+	errno = error;
+    fprintf(stderr, "[storage] install missing/unavailable: %s (errno=%d)\n",
+        storage_home(), errno);
+    return false;
+}
+
+const char* storage_home(void) {
+    static const char* const homes[] = {
+        "sd:/apps/cavex-recrafted", "usb:/apps/cavex-recrafted"};
+    return homes[s_storage_device];
+}
+
+const char* storage_root(void) {
+	return s_storage_roots[s_storage_device];
+}
+
+const char* storage_other_root(void) {
+	return s_storage_ready[!s_storage_device] ? s_storage_roots[!s_storage_device] : NULL;
+}
+
+const char* storage_device_name(void) {
+	return s_storage_device ? "USB drive" : "SD card";
+}
+
+const char* storage_message(const char* sd, const char* usb) {
+	return s_storage_device ? usb : sd;
+}
+
+const char* storage_file(enum storage_file file) {
+	assert(file >= 0 && file < STORAGE_FILE_COUNT);
+	return s_storage_files[file][s_storage_device];
+}
+
+/* Strict portable components: FAT aliases, drive prefixes, dot traversal and
+ * backslashes must never turn a managed path into another application's data. */
+bool storage_relative_path(const char* path) {
+    if(!path || *path == '/' || strchr(path, ':') || strchr(path, '\\')) return false;
+    for(const char* part = path; *part;) {
+        const char* end = strchr(part, '/');
+        size_t n = end ? (size_t)(end - part) : strlen(part);
+        if(!n || (n == 1 && *part == '.') || (n == 2 && !memcmp(part, "..", 2))) return false;
+        for(size_t i = 0; i < n; i++)
+            if((unsigned char)part[i] < 32 || strchr("\"<>|?*", part[i])) return false;
+        if(part[n-1] == ' ' || part[n-1] == '.') return false;
+        part += n;
+        if(*part) part++;
+    }
+    return true;
+}
+
+const char* path_from_root(const char* path, char* buf, size_t buf_len) {
+    if(!path || !buf || !buf_len) return NULL;
+    const char* home = storage_home();
+    size_t prefix = strlen(home);
+    if(strchr(path, ':')) {
+        if(strncmp(path, home, prefix) || path[prefix] != '/'
+           || !storage_relative_path(path + prefix + 1) || strlen(path) >= buf_len) return NULL;
+        return path;
+    }
+    if(!storage_relative_path(path)) return NULL;
+    if(prefix + 1 >= buf_len || strlen(path) >= buf_len - prefix - 1) return NULL;
+    snprintf(buf, buf_len, "%s/%s", home, path);
+    return buf;
 }
 
 void* file_read(const char* name) {

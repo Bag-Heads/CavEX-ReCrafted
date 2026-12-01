@@ -23,8 +23,10 @@
  * 40th tick the perf_stress burst: three power-4 blasts on a radius-28 ring
  * (the real-Wii k_pack200 start-up class), whose pass 3 interleaves
  * CRPC_SPAWN_ITEM drops between its CRPC_SET_BLOCKs. After every
- * tick the consumer drains to empty (the same schedule in every arm, so
- * chunk-slot / token feedback is identical by construction).
+ * tick the consumer drains to empty, and inside a tick it drains its inbox
+ * exactly when a send finds the ring full (rescue_at_send below). Both
+ * points depend only on the send sequence, never on a clock or a second
+ * thread, so chunk-slot / token feedback is identical by construction.
  *
  * Compared byte-for-byte between arms (parent process):
  *   - the CONSUMER-EFFECT TRACE: every envelope the real consumer
@@ -103,44 +105,41 @@ static void consumed(const struct client_rpc* c, void* unused) {
 	if(s_hist_on && c->type < 256) s_hist[c->type]++;
 }
 
-/* The consumer is serialised by this lock: the test thread drains after
- * every tick; the RESCUE thread drains only while the server (this same
- * test thread) is parked in the R5 exhaustion wait -- exactly what the
- * client does on hardware. Without it the single-threaded unpacked arm
- * would hit the 1-s exhaustion deadline (the B class itself). The consumer
- * trace is FIFO whichever thread consumes; every arm runs the same code. */
-static struct thread_mutex s_consumer;
+/* ONE thread owns the consumer (PRE-RED-3). The test thread drains after
+ * every tick, and it drains the inbox (16 tokens) at the start of a send
+ * that finds the pending ring full: the point where the server would
+ * otherwise park in the R5 exhaustion wait until the client drains. On
+ * hardware MAIN does that drain; here the send observer does it, on this
+ * same thread, so WHEN the consumer runs is a function of the send sequence
+ * alone.
+ *
+ * Until PRE-RED-3 a free-running rescue thread did it while the server sat
+ * in the real timed wait. How many envelopes that thread consumed before it
+ * found the inbox empty was a race with the resuming server (exhaustion
+ * waits per run on one build, same load: 40..49), and the server's
+ * NONBLOCKING publication refresh (server_local_publish_debt_w:
+ * clin_try_rpc_send is refused while older output is pending) reads exactly
+ * that ring / token state. About 1 run in 1000 under load a refresh
+ * CRPC_CHUNK moved to another tick: "FAIL: determinism control (U == U2)"
+ * with every non-CHUNK envelope, the final client bytes and the server
+ * simulation bytes still identical (merge/PRE-RED-3-RESULT.md). The timed
+ * wait itself is covered by test_rpc_pending_output (case_exhaustion) and
+ * test_rpc_pool_burst; this test asserts it is never entered. */
 static double s_drain_us;
 static unsigned s_rescues, s_roof_checks;
-static volatile int s_rescue_stop;
-/* The exhaustion-count baseline is sampled by the CREATING thread before
- * thread_create, never inside the rescue thread: a rescue thread that is
- * scheduled late (a busy host) would otherwise sample a count that already
- * includes the first exhaustion wait, never see it change, and leave the
- * server parked until the 1-s deadline faults publication (IN-010: every
- * loaded failure was "exhausted 1, faulted 1" at the first blast tick). */
-static uint32_t s_rescue_seen0;
-static void* rescue_entry(void* unused) {
+static void rescue_at_send(const struct client_rpc* call, void* unused) {
+	(void)call;
 	(void)unused;
-	uint32_t seen = s_rescue_seen0;
-	while(!s_rescue_stop) {
-		uint32_t ex = 0;
-		clin_rpc_pending_stats(NULL, NULL, NULL, &ex);
-		if(ex != seen) { /* the server is waiting for ONE token */
-			seen = ex;
-			thread_mutex_lock(&s_consumer);
-			const ptime_t t0 = time_get();
-			clin_update_drain();
-			s_drain_us += time_diff_s(t0, time_get()) * 1.0e6;
-			s_rescues++;
-			thread_mutex_unlock(&s_consumer);
-		}
-		thread_msleep(1);
-	}
-	return NULL;
+	uint32_t pending = 0;
+	clin_rpc_pending_stats(&pending, NULL, NULL, NULL);
+	if(pending < CLIN_RPC_PENDING_CAPACITY)
+		return; /* room in the ring (or a try-send that already holds a token) */
+	const ptime_t t0 = time_get();
+	clin_update_drain();
+	s_drain_us += time_diff_s(t0, time_get()) * 1.0e6;
+	s_rescues++;
 }
 static void drain_to_empty(void) {
-	thread_mutex_lock(&s_consumer);
 	const ptime_t t0 = time_get();
 	for(;;) {
 		clin_update_drain();
@@ -156,7 +155,6 @@ static void drain_to_empty(void) {
 	assert(!clin_world_message_held());
 	world_pre_render_clear(&gstate.world);
 	world_render_completed(&gstate.world, false);
-	thread_mutex_unlock(&s_consumer);
 }
 
 static uint64_t client_region_digest(int x0, int x1, int y0, int y1, int z0, int z1) {
@@ -205,7 +203,6 @@ static int arm(char mode, const char* path) {
 	const bool pack = mode != 'U';
 	s_out = fopen(path, "wb");
 	assert(s_out);
-	assert(thread_mutex_init(&s_consumer));
 	assert(clin_init() && svin_init());
 	blocks_init();
 	items_init();
@@ -220,6 +217,12 @@ static int arm(char mode, const char* path) {
 	});
 	struct server_local* s = split_fixture();
 	server_world_test_set_gen_elapsed_mode(SERVER_WORLD_TEST_GEN_ELAPSED_IGNORE);
+	/* The near-send batch ends on its count (CHUNK_SEND_BATCH), never on the
+	 * 12-ms CHUNK_SEND_BUDGET_MS wall clock: on a healthy host that is what
+	 * happens anyway, on a stalled one the clock would cut a batch short (the
+	 * same seam the column_dedup walk uses). */
+	server_local_test_set_near_send_minimum(server_local_test_chunk_send_batch());
+	server_local_test_expire_near_budget(true);
 	server_local_test_seed_math_random(0x73C0DE);
 	s->rand_src.seed = 0x9E11u;
 	for(int z = -ISLAND; z <= ISLAND; z++)
@@ -257,10 +260,10 @@ static int arm(char mode, const char* path) {
 	assert(resident == 9 && "fixture: the near ring streamed to the real client");
 
 	/* the edit phase (traced) */
-	struct thread rescue;
-	s_rescue_stop = 0;
-	clin_rpc_pending_stats(NULL, NULL, NULL, &s_rescue_seen0);
-	assert(thread_create(&rescue, rescue_entry, NULL, 64));
+	uint32_t exhausted0 = 0;
+	clin_rpc_pending_stats(NULL, NULL, NULL, &exhausted0);
+	s_rescues = 0;
+	clin_test_set_rpc_observer(rescue_at_send, NULL);
 	clin_test_set_consume_observer(consumed, NULL);
 	s_drain_us = 0;
 	s_setblock_n = 0;
@@ -313,13 +316,11 @@ static int arm(char mode, const char* path) {
 		const bool blast = t % 40 == 20;
 		uint64_t blast_before = 0;
 		if(blast) {
-			/* count from the first blast: an exhaustion rescue may consume
+			/* count from the first blast: a ring-full rescue may consume
 			 * part of the burst while it is still being produced */
-			thread_mutex_lock(&s_consumer);
 			memset(s_hist, 0, sizeof s_hist);
 			s_hist_on = true;
 			blast_before = s_trace_n;
-			thread_mutex_unlock(&s_consumer);
 			const float base = (float)((t / 40) * 47 % 360) * 0.01745329f;
 			for(int i = 0; i < 3; i++) {
 				const float a = base + (float)(i * 120) * 0.01745329f;
@@ -360,7 +361,7 @@ static int arm(char mode, const char* path) {
 		region[t] = client_region_digest(-16, 16, y - 4, y + 8, -16, 16);
 		if(t % 4 == 0) { /* the consumer really applied every roof cell */
 			assert(!clin_rpc_publication_faulted()
-				   && "the exhaustion rescue kept publication alive");
+				   && "the ring-full rescue kept publication alive");
 			const uint8_t want = ((t / 4) & 1) == 0 ? BLOCK_STONE : BLOCK_AIR;
 			for(int k = 0; k < 64; k++) {
 				struct block_data sb = {0};
@@ -375,14 +376,16 @@ static int arm(char mode, const char* path) {
 	}
 	uint32_t packs1, rec1;
 	clin_rpc_pack_stats(&packs1, &rec1);
-	s_rescue_stop = 1;
-	thread_join(&rescue);
+	clin_test_set_rpc_observer(NULL, NULL);
 	uint32_t exhausted = 0;
 	clin_rpc_pending_stats(NULL, NULL, NULL, &exhausted);
-	printf("  arm %s: %u roof states verified on the client; exhaustion waits %u "
-		   "(consumer rescues %u), publication %s\n",
-		   arm_name(mode), s_roof_checks, exhausted, s_rescues,
+	printf("  arm %s: %u roof states verified on the client; ring-full consumer "
+		   "rescues %u (timed exhaustion waits %u), publication %s\n",
+		   arm_name(mode), s_roof_checks, s_rescues, exhausted - exhausted0,
 		   clin_rpc_publication_faulted() ? "FAULTED" : "ok");
+	assert(exhausted == exhausted0
+		   && "fixture validity: the server never entered the timed token wait "
+			  "(a wait ends on another thread's clock, not on the send sequence)");
 	assert(!clin_rpc_publication_faulted() && !server_local_light_stopped(s)
 		   && "fixture validity: the session never stopped publishing");
 	clin_test_set_consume_observer(NULL, NULL);
@@ -450,7 +453,7 @@ static int arm(char mode, const char* path) {
 		   s_blast_envelopes, s_blast_entries_max, client_entities);
 	/* summary line the parent reads back */
 	const uint32_t tail[TAIL_N] = {packs1 - packs0, rec1 - rec0, (uint32_t)consumed_n,
-		(uint32_t)s_setblock_n, exhausted, s_blast_entries_max, s_blast_spawns};
+		(uint32_t)s_setblock_n, s_rescues, s_blast_entries_max, s_blast_spawns};
 	assert(fwrite(tail, 1, sizeof tail, s_out) == sizeof tail);
 	fclose(s_out);
 	clin_update_drain();
@@ -512,8 +515,12 @@ int main(int argc, char** argv) {
 		memcpy(tl[i], b[i] + n[i] - TAIL, TAIL);
 	}
 	int fail = 0;
-	const bool control = n[0] == n[1] && memcmp(b[0], b[1], n[0] - TAIL) == 0;
-	printf("  %s: determinism control (U == U2, %zu bytes)\n", control ? "PASS" : "FAIL", n[0]);
+	/* the whole file, tail included: rescues, ring entries and the pack
+	 * counters repeat too, not only the trace */
+	const bool control = n[0] == n[1] && memcmp(b[0], b[1], n[0]) == 0;
+	printf("  %s: determinism control (U == U2, %zu bytes, counters included; "
+		   "ring-full rescues %u / %u)\n", control ? "PASS" : "FAIL", n[0],
+		   tl[0][4], tl[1][4]);
 	fail += !control;
 	const bool really = tl[0][0] == 0 && tl[2][0] > 0 && tl[3][0] > 0
 		&& tl[3][1] > tl[2][1] && tl[0][6] > 0;
@@ -522,15 +529,15 @@ int main(int argc, char** argv) {
 		   "in the bursts\n", really ? "PASS" : "FAIL", tl[2][0], tl[2][1], tl[3][0],
 		   tl[3][1], tl[0][6]);
 	fail += !really;
-	printf("  info: exhaustion waits U %u / B %u / P %u; ring entries after a "
-		   "3-blast burst U %u / B %u / P %u (same workload, same 128 ring)\n",
+	printf("  info: ring-full rescues U %u / B %u / P %u; ring entries after a "
+		   "3-blast burst U %u / B %u / P %u (same workload, same ring)\n",
 		   tl[0][4], tl[2][4], tl[3][4], tl[0][5], tl[2][5], tl[3][5]);
 	const bool absorbed = tl[3][4] <= tl[2][4] && tl[2][4] <= tl[0][4]
 		&& tl[3][5] < tl[2][5];
-	printf("  %s: packing never adds an exhaustion wait, and SPAWN_ITEM packing "
+	printf("  %s: packing never adds a ring-full rescue, and SPAWN_ITEM packing "
 		   "lowers the burst's ring entries\n", absorbed ? "PASS" : "FAIL");
 	fail += !absorbed;
-	/* everything except the pack/exhaustion-count tail must be identical */
+	/* everything except the pack/rescue-count tail must be identical */
 	for(int i = 2; i < 4; i++) {
 		const bool same = n[0] == n[i] && memcmp(b[0], b[i], n[0] - TAIL) == 0
 			&& tl[0][2] == tl[i][2] && tl[0][3] == tl[i][3] && tl[0][6] == tl[i][6];

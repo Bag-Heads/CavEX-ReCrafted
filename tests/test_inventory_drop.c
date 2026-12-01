@@ -68,6 +68,43 @@ int main(void) {
 	assert(inventory_drop_picked(&inv, false, &out));
 	assert(out.id == 256 && out.count == 1 && out.durability == 42);
 
+	/* PR-SAVE-B: an imported Count-0 stack is an ordinary Beta stack now.
+	 * Right-click on it takes it WHOLE: Container.java:143-144 asks for
+	 * (0 + 1) / 2 = 0 and decrStackSize hands over the whole stack when
+	 * stackSize <= the request (InventoryPlayer.java:202-207). Splitting it
+	 * would leave a second copy in the slot. */
+	{
+		struct item_data slots[2] = {{.id = 280, .count = 0}, {0}};
+		struct inventory zi;
+		memset(&zi, 0, sizeof(zi));
+		zi.items = slots;
+		zi.capacity = 2;
+		set_inv_slot_t changes;
+		set_inv_slot_init(changes);
+		assert(inventory_action(&zi, NULL, 0, true, changes));
+		assert(zi.picked_item.id == 280 && zi.picked_item.count == 0);
+		assert(slots[0].id == 0);
+		/* Placing it in an empty slot moves it (swap). */
+		assert(inventory_action(&zi, NULL, 1, false, changes));
+		assert(slots[1].id == 280 && slots[1].count == 0 && zi.picked_item.id == 0);
+		/* Right-click placing it into an empty slot moves it whole: placing
+		 * "one" would wrap the uint8 cursor to 255 (Beta goes to -1, its
+		 * negative-stack exploit, which a uint8 cannot hold). */
+		assert(inventory_action(&zi, NULL, 1, false, changes));
+		assert(zi.picked_item.id == 280 && zi.picked_item.count == 0);
+		assert(inventory_action(&zi, NULL, 0, true, changes));
+		assert(slots[0].id == 280 && slots[0].count == 0);
+		assert(zi.picked_item.id == 0 && zi.picked_item.count == 0);
+		/* Right-click merging a Count-0 cursor onto the same stack moves
+		 * nothing and never wraps the cursor. */
+		slots[1] = (struct item_data) {.id = 280, .count = 5};
+		assert(inventory_action(&zi, NULL, 0, false, changes));
+		assert(zi.picked_item.id == 280 && zi.picked_item.count == 0);
+		inventory_action(&zi, NULL, 1, true, changes);
+		assert(slots[1].count == 5 && zi.picked_item.count == 0);
+		set_inv_slot_clear(changes);
+	}
+
 	puts("test_inventory_drop: OK");
 	return 0;
 }

@@ -16,6 +16,7 @@
 */
 
 #include "server_spawner.h"
+#include "client_interface.h"
 
 #include <string.h>
 
@@ -88,4 +89,32 @@ void spawner_te_free(struct server_local* s, w_coord_t x, w_coord_t y,
 					 w_coord_t z) {
 	if(s)
 		spawner_te_free_st(server_local_tile_store_in(s, &s->worlds[0]), x, y, z);
+}
+
+/* TileEntityMobSpawner's client presentation follows the real local TE.
+ * Existing gameplay tracker counts 20-tick cycles (server_local.c); do not
+ * change its RNG, persistence, or simulation cadence to animate the model. */
+void server_spawner_visual_rpc(struct server_world* w, w_coord_t x, w_coord_t y,
+							   w_coord_t z, int bursts,
+							   struct client_rpc* out) {
+	memset(out, 0, sizeof(*out));
+	out->type = CRPC_SPAWNER;
+	out->payload.spawner.x = x;
+	out->payload.spawner.y = y;
+	out->payload.spawner.z = z;
+	struct spawner_te* te = spawner_te_lookup_w(w, x, y, z);
+	if(te)
+		memcpy(out->payload.spawner.mob_id, te->mob_id, sizeof(te->mob_id));
+	out->payload.spawner.delay = te ? te->delay : 20;
+	for(int i = 0; w->session && i < MAX_ACTIVE_SPAWNERS; i++) {
+		const struct active_spawner* sp = &w->session->active_spawners[i];
+		if(sp->used && sp->world_slot == w->world_index
+		   && sp->world_generation == w->generation && sp->x == x && sp->y == y
+		   && sp->z == z) {
+			out->payload.spawner.delay = sp->delay > 0 ? sp->delay * 20 : 0;
+			break;
+		}
+	}
+	out->payload.spawner.bursts = bursts;
+	clin_rpc_stamp(out, w->world_index, w->generation);
 }

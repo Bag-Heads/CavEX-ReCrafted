@@ -1,22 +1,23 @@
-/* ui-build-1026 T05a: the Create World on-screen keyboard (design-round-1026c
- * opus-B name-osk / seed-osk), driven through the REAL screen_create_world.c
+/* ui-build-1026 T05a, re-pinned by UI card 04: the Create World editors are
+ * now card 03's SHARED keyboard (OSK_FRONT_PROFILE_DEFAULT, the Rename look,
+ * contract "use card 03's keyboard for world name/seed"); the opus-B big name
+ * keys / seed keypad / Random key are retired from Create (a blank seed is
+ * still Beta's random seed). Driven through the REAL screen_create_world.c
  * and widget_osk_frontend.c on the PLATFORM_WII input rig, all three
  * controller families (pointer cases on the Wii Remote only).
  *
  * Proven through real presses / pointer frames and the screen's own draft:
- *   1. Geometry: every Create key is large (name grid >= 54x44, keypad
- *      180x44), inside the modal panel, under the field/hint, no overlaps,
- *      at 640x480, 854x480 and 1280x960. The DEFAULT profile (Rename World,
- *      Multiplayer) gains no key and keeps its numbers page.
- *   2. Name: the digit row, letters and Shift type by d-pad; Delete deletes;
- *      Cancel (the Back role, and the pointer Cancel key) restores the old
- *      name; Done keeps the new one.
- *   3. Seed keypad: digits and '-' by d-pad; Random puts a visible non-zero
- *      number in the DRAFT; Cancel restores the old seed; Done + Create
- *      submits exactly the shown number.
- *   4. Text seed: "abc" opens letters, typed text is submitted as Beta's
+ *   1. Profile: the seed editor reports OSK_FRONT_PROFILE_DEFAULT and opens on
+ *      Numbers; the NAME editor is the r21 world-name keyboard
+ *      (OSK_FRONT_PROFILE_NAME20, DESIGN-BUILD 11-22) and opens on Letters.
+ *   2. Name: letters by d-pad; the backspace accelerator deletes; Cancel (the
+ *      Back role) restores the old name; Done keeps the new one.
+ *   3. Seed: digits and '-' by d-pad; Cancel restores the old seed; Done +
+ *      Create submits exactly the typed number.
+ *   4. Text seed: "-"/"+" switch the key set; "abc" is submitted as Beta's
  *      String.hashCode [740c583 GuiCreateWorld.actionPerformed l.75-86].
- *   5. Pointer: aiming at a key and pressing A types it (Wii Remote). */
+ *   5. Pointer: aiming at a key, resting, A types it; Cancel by pointer
+ *      (Wii Remote). */
 
 #include "support/frontend_screen_rig.h"
 
@@ -34,6 +35,8 @@ struct tex_gfx texture_menu_background;
 extern struct cworld_form screen_cworld_test_snapshot(bool* details_is_open);
 extern const char* screen_cworld_test_focus_name(void);
 extern unsigned screen_cworld_test_last_submit(bool* seed_set, int64_t* seed);
+int screen_cworld_osk_profile(void);
+int screen_cworld_osk_target(void);
 #ifdef _WIN32
 #include <direct.h>
 #define cw_mkdir(p) _mkdir(p)
@@ -70,13 +73,14 @@ static int cw_code_for(enum fe_family fam, const char* key) {
 }
 
 struct cw_roles {
-	int close, click, up, down, left, right;
+	int close, click, up, down, left, right, previous, alt;
 };
 static struct cw_roles cw_roles_for(enum fe_family fam) {
 	struct cw_roles r = {
 		cw_code_for(fam, "inventory"), cw_code_for(fam, "gui_click"),
 		cw_code_for(fam, "gui_up"),	   cw_code_for(fam, "gui_down"),
 		cw_code_for(fam, "gui_left"),  cw_code_for(fam, "gui_right"),
+		cw_code_for(fam, "gui_previous"), cw_code_for(fam, "gui_click_alt"),
 	};
 	assert(r.close > 0 && r.click >= 0 && r.up >= 0 && r.down > 0
 		   && r.left > 0 && r.right > 0 && "a menu role is unbound");
@@ -95,10 +99,6 @@ static void cw_tap(int code) {
 static void cw_step(void) {
 	fe_idle();
 	screen_create_world.update(&screen_create_world, CW_DT);
-}
-static void cw_taps(int code, int n) {
-	for(int k = 0; k < n; k++)
-		cw_tap(code);
 }
 static struct cworld_form cw_form(void) {
 	return screen_cworld_test_snapshot(NULL);
@@ -146,191 +146,127 @@ static void cw_submit(const struct cw_roles* r, bool* set, int64_t* seed) {
 	assert(screen_cworld_test_last_submit(set, seed) == before + 1);
 }
 
-/* ---- 1. geometry --------------------------------------------------------- */
-static void geo_check(int profile, int layout, int width, int height) {
-	static char buf[CWORLD_SEED_CAP];
-	buf[0] = 0;
-	struct osk_frontend o;
-	osk_frontend_reset(&o, buf, sizeof(buf), 0, 0, false);
-	osk_frontend_set_profile(&o, profile);
-	o.layout = layout;
-	float s = (float)height / 480.0F;
-	int ox = (width - (int)(640 * s + .5F)) / 2;
-	struct gutil_button_bounds b[OSK_FRONT_TARGET_COUNT];
-	bool has[OSK_FRONT_TARGET_COUNT];
-	int keys = 0;
-	for(int t = 0; t < OSK_FRONT_TARGET_COUNT; t++) {
-		has[t] = osk_frontend_key_bounds(&o, width, height, t, &b[t]);
-		assert(has[t] == osk_frontend_enabled(&o, t, true)
-			   && "a Create key is drawn but dead, or live but undrawn");
-		if(!has[t])
-			continue;
-		keys++;
-		/* inside the panel (20..620 x 16..464), below the seed hint (150) */
-		assert(b[t].x >= ox + (int)(20 * s) && b[t].x + b[t].width <= ox + (int)(620 * s + 1)
-			   && b[t].y >= (int)(150 * s) && b[t].y + b[t].height <= (int)(464 * s + 1));
-		assert(b[t].height >= (int)(44 * s));
-		bool ch = (t >= OSK_FRONT_CHAR_FIRST && t < OSK_FRONT_CASE)
-			|| t >= OSK_FRONT_DIGIT_FIRST;
-		if(ch)
-			assert(b[t].width >= (int)((profile == OSK_FRONT_PROFILE_CREATE_SEED
-										 && layout == 1 ? 180 : 54) * s));
-		for(int u = 0; u < t; u++)
-			if(has[u])
-				assert((b[u].x + b[u].width <= b[t].x || b[t].x + b[t].width <= b[u].x
-						|| b[u].y + b[u].height <= b[t].y
-						|| b[t].y + b[t].height <= b[u].y)
-					   && "two Create keys overlap");
-	}
-	assert(has[OSK_FRONT_CANCEL] && has[OSK_FRONT_DONE] && has[OSK_FRONT_BACK]);
-	if(profile == OSK_FRONT_PROFILE_CREATE_SEED && layout == 1) {
-		assert(keys == 11 + 5 && has[OSK_FRONT_RANDOM] && has[OSK_FRONT_LETTERS]);
-		const char* want = "123456789-0";
-		for(int i = 0; i < 11; i++)
-			assert(osk_frontend_char(&o, i) == want[i]);
-		assert(!osk_frontend_char(&o, 11) && "keypad must not offer '+'");
-	} else {
-		assert(!has[OSK_FRONT_RANDOM]);
-		for(int d = 0; d < 10; d++)
-			assert(has[OSK_FRONT_DIGIT_FIRST + d]
-				   && osk_frontend_char(&o, 30 + d) == "1234567890"[d]);
-	}
+/* ---- the route to a key: greedy on the shared keyboard's own geometry ---- */
+/* A mirror of the screen's keyboard for GEOMETRY only (the default profile's
+ * rectangles depend on the layout, not the text); `layout` is the key set the
+ * screen shows. Presses are real; the target is read back from the screen. */
+static int cw_layout;
+/* DESIGN-BUILD 11-22: the NAME editor is the r21 world-name keyboard
+ * (OSK_FRONT_PROFILE_NAME20); the seed editor keeps the default profile. The
+ * mirror holds one letter so the name profile's capitals-for-an-empty-name
+ * rule does not change its key set. */
+static int cw_profile = OSK_FRONT_PROFILE_DEFAULT;
+static void cw_mirror(struct osk_frontend* o, char* buf, size_t cap) {
+	osk_frontend_reset(o, buf, cap, 0, cw_layout, false);
+	if(cw_profile != OSK_FRONT_PROFILE_DEFAULT)
+		osk_frontend_set_profile(o, cw_profile);
 }
-static void case_geometry(void) {
-	static const int sizes[][2] = {{640, 480}, {854, 480}, {1280, 960}};
-	for(int k = 0; k < 3; k++) {
-		geo_check(OSK_FRONT_PROFILE_CREATE_NAME, 0, sizes[k][0], sizes[k][1]);
-		geo_check(OSK_FRONT_PROFILE_CREATE_NAME, 2, sizes[k][0], sizes[k][1]);
-		geo_check(OSK_FRONT_PROFILE_CREATE_SEED, 1, sizes[k][0], sizes[k][1]);
-		geo_check(OSK_FRONT_PROFILE_CREATE_SEED, 0, sizes[k][0], sizes[k][1]);
-	}
-	/* DEFAULT (Rename World, Multiplayer): no Create-only key, numbers page
-	 * keeps "+", the caret keys still exist. */
-	char buf[8] = "";
+static bool cw_bounds(int target, struct gutil_button_bounds* b) {
+	char buf[4] = "a";
 	struct osk_frontend o;
-	osk_frontend_reset(&o, buf, sizeof(buf), 0, 1, false);
-	assert(o.profile == OSK_FRONT_PROFILE_DEFAULT);
-	struct gutil_button_bounds b;
-	for(int t = OSK_FRONT_RANDOM; t < OSK_FRONT_TARGET_COUNT; t++)
-		assert(!osk_frontend_key_bounds(&o, 640, 480, t, &b)
-			   && !osk_frontend_enabled(&o, t, true));
-	assert(osk_frontend_char(&o, 11) == '+' && !osk_frontend_char(&o, 30));
-	assert(osk_frontend_key_bounds(&o, 640, 480, OSK_FRONT_LEFT, &b));
-	assert(osk_frontend_key_bounds(&o, 640, 480, OSK_FRONT_PREV, &b));
-	printf("  geometry ok\n");
+	cw_mirror(&o, buf, sizeof(buf));
+	return osk_frontend_key_bounds(&o, 640, 480, target, b);
+}
+static void cw_goto(const struct cw_roles* r, int target) {
+	struct gutil_button_bounds tb;
+	assert(cw_bounds(target, &tb) && "the target key has no rectangle");
+	for(int k = 0; k < 40 && screen_cworld_osk_target() != target; k++) {
+		struct gutil_button_bounds cb;
+		assert(cw_bounds(screen_cworld_osk_target(), &cb));
+		int dx = (tb.x + tb.width / 2) - (cb.x + cb.width / 2);
+		int dy = (tb.y + tb.height / 2) - (cb.y + cb.height / 2);
+		if(dy > cb.height / 2)
+			cw_tap(r->down);
+		else if(dy < -cb.height / 2)
+			cw_tap(r->up);
+		else
+			cw_tap(dx > 0 ? r->right : r->left);
+	}
+	assert(screen_cworld_osk_target() == target && "key unreachable by d-pad");
+}
+static int cw_char_target(char ch) {
+	char buf[4] = "a";
+	struct osk_frontend o;
+	cw_mirror(&o, buf, sizeof(buf));
+	for(int i = 0; i < 30; i++)
+		if(osk_frontend_char(&o, i) == ch)
+			return OSK_FRONT_CHAR_FIRST + i;
+	assert(!"character absent from the shown key set");
+	return -1;
+}
+static void cw_type(const struct cw_roles* r, char ch) {
+	cw_goto(r, cw_char_target(ch));
+	cw_tap(r->click);
+}
+static void cw_done(const struct cw_roles* r) {
+	cw_goto(r, OSK_FRONT_DONE);
+	cw_tap(r->click);
+	assert(!cw_form().editing && "Done did not close the editor");
 }
 
-/* ---- 2. name by pad ------------------------------------------------------ */
+/* ---- 1 + 2. the name editor ---------------------------------------------- */
 static void case_name_pad(const struct cw_roles* r) {
 	cw_open_with("Cave", "");
 	cw_edit_row(r, "name");
-	/* opens on 'q'; UP = the digit row's '1' */
-	cw_tap(r->up);
-	cw_tap(r->click);
-	cw_expect_draft(CWORLD_ROW_NAME, "Cave1", "UP from q, A");
-	cw_tap(r->right);
-	cw_tap(r->click);
-	cw_tap(r->down); /* '2' -> 'w' */
-	cw_tap(r->click);
-	cw_expect_draft(CWORLD_ROW_NAME, "Cave12w", "digit row then letters");
-	/* Shift: from 'w' DOWN x2 = 'x', LEFT = 'z', DOWN = Shift */
-	cw_taps(r->down, 2);
-	cw_tap(r->click); /* 'x' */
-	cw_tap(r->left);  /* 'z' */
-	cw_tap(r->down);  /* Shift sits under z */
-	cw_tap(r->click);
-	cw_tap(r->up);    /* back to 'z' */
-	cw_tap(r->click);
-	cw_expect_draft(CWORLD_ROW_NAME, "Cave12wxZ", "Shift then z");
-	/* Delete key: bottom row RIGHT x3 from Shift = Delete (Shift, !#?, Space) */
-	cw_tap(r->down);
-	cw_taps(r->right, 3);
-	cw_tap(r->click);
-	cw_expect_draft(CWORLD_ROW_NAME, "Cave12wx", "Delete key");
+	assert(screen_cworld_osk_profile() == OSK_FRONT_PROFILE_NAME20
+		   && "the name editor is not the r21 world-name keyboard");
+	cw_profile = OSK_FRONT_PROFILE_NAME20;
+	cw_layout = 0; /* Letters */
+	cw_type(r, 'x');
+	cw_type(r, 'a');
+	cw_expect_draft(CWORLD_ROW_NAME, "Cavexa", "letters by d-pad");
+	cw_tap(r->alt); /* the backspace accelerator */
+	cw_expect_draft(CWORLD_ROW_NAME, "Cavex", "backspace");
 	/* the Back role cancels: the old name comes back */
 	cw_tap(r->close);
 	assert(!cw_form().editing);
 	cw_expect_draft(CWORLD_ROW_NAME, "Cave", "Cancel must keep the old name");
 	assert(fe_screen_sets == 0);
-	/* Done keeps the new name: type '1', then RIGHT x4 from Delete = Done */
+	/* Done keeps the new name. */
 	cw_edit_row(r, "name");
-	cw_tap(r->up);
-	cw_tap(r->click);
-	cw_taps(r->down, 4);
-	cw_taps(r->right, 8);
-	cw_tap(r->click);
-	assert(!cw_form().editing && "Done did not close the editor");
-	cw_expect_draft(CWORLD_ROW_NAME, "Cave1", "Done keeps the typed name");
+	cw_layout = 0;
+	cw_type(r, 'q');
+	cw_done(r);
+	cw_expect_draft(CWORLD_ROW_NAME, "Caveq", "Done keeps the typed name");
+	cw_profile = OSK_FRONT_PROFILE_DEFAULT;
 }
 
-/* ---- 3. seed keypad ------------------------------------------------------ */
+/* ---- 3. the seed editor -------------------------------------------------- */
 static void case_seed_keypad(const struct cw_roles* r) {
 	cw_open_with("Seeds", "42");
 	cw_edit_row(r, "seed");
+	assert(screen_cworld_osk_profile() == OSK_FRONT_PROFILE_DEFAULT);
+	cw_profile = OSK_FRONT_PROFILE_DEFAULT;
+	cw_layout = 1; /* the seed opens on Numbers */
 	cw_expect_draft(CWORLD_ROW_SEED, "42", "the draft starts from the field");
-	cw_tap(r->click); /* '1' */
-	cw_tap(r->down);
-	cw_tap(r->click); /* '4' */
-	cw_taps(r->down, 2);
-	cw_tap(r->click); /* '-' */
-	cw_tap(r->right);
-	cw_tap(r->click); /* '0' */
-	cw_expect_draft(CWORLD_ROW_SEED, "4214-0", "keypad digits and minus");
-	/* Random: bottom-left cell. The draft becomes a visible number. */
-	cw_tap(r->left);
-	cw_tap(r->down);
-	cw_tap(r->click);
-	char shown[CWORLD_SEED_CAP];
-	snprintf(shown, sizeof(shown), "%s", cw_draft(CWORLD_ROW_SEED));
-	char* end = NULL;
-	long long v = strtoll(shown, &end, 10);
-	assert(cw_form().editing && end && !*end && v != 0
-		   && "Random must put a plain non-zero number in the draft");
-	/* Cancel restores the OLD seed, not the random one. */
+	cw_type(r, '7');
+	cw_type(r, '-');
+	cw_type(r, '0');
+	cw_expect_draft(CWORLD_ROW_SEED, "427-0", "digits and minus");
 	cw_tap(r->close);
 	cw_expect_draft(CWORLD_ROW_SEED, "42", "Cancel must keep the old seed");
-
-	/* Random + Done + Create submits exactly the shown number. */
 	cw_edit_row(r, "seed");
-	cw_taps(r->down, 4);
-	cw_tap(r->click);
-	snprintf(shown, sizeof(shown), "%s", cw_draft(CWORLD_ROW_SEED));
-	v = strtoll(shown, NULL, 10);
-	cw_tap(r->click); /* a second Random gives a new number */
-	assert(strcmp(cw_draft(CWORLD_ROW_SEED), shown));
-	snprintf(shown, sizeof(shown), "%s", cw_draft(CWORLD_ROW_SEED));
-	v = strtoll(shown, NULL, 10);
-	cw_taps(r->right, 2); /* Random -> Delete -> Done */
-	cw_tap(r->click);
-	assert(!cw_form().editing);
-	cw_expect_draft(CWORLD_ROW_SEED, shown, "Done keeps the Random seed");
+	cw_layout = 1;
+	cw_type(r, '9');
+	cw_done(r);
+	cw_expect_draft(CWORLD_ROW_SEED, "429", "Done keeps the typed seed");
 	bool set = false;
 	int64_t seed = 0;
 	cw_submit(r, &set, &seed);
-	assert(set && seed == (int64_t)v && "Create did not use the shown seed");
+	assert(set && seed == 429 && "Create did not use the typed seed");
 }
 
 /* ---- 4. text seed -------------------------------------------------------- */
 static void case_text_seed(const struct cw_roles* r) {
 	cw_open_with("Words", "");
 	cw_edit_row(r, "seed");
-	cw_taps(r->down, 3);
-	cw_taps(r->right, 2);
-	cw_tap(r->click); /* abc -> letters; focus stays on the page key (123) */
-	cw_taps(r->up, 2); /* -> 'c' -> 'd' */
-	cw_taps(r->left, 2);
-	cw_tap(r->click); /* a */
-	cw_tap(r->down);
-	cw_taps(r->right, 4);
-	cw_tap(r->click); /* b */
-	cw_taps(r->left, 2);
-	cw_tap(r->click); /* c */
-	cw_expect_draft(CWORLD_ROW_SEED, "abc", "letters from the seed keypad");
-	/* Done: bottom row from 'c' is the 123 key; Space, Delete, Done */
-	cw_tap(r->down);
-	cw_taps(r->right, 3);
-	cw_tap(r->click);
-	assert(!cw_form().editing);
+	cw_tap(r->previous); /* Numbers -> Letters (card 03: one set per press) */
+	cw_layout = 0;
+	cw_type(r, 'a');
+	cw_type(r, 'b');
+	cw_type(r, 'c');
+	cw_expect_draft(CWORLD_ROW_SEED, "abc", "letters in the seed editor");
+	cw_done(r);
 	bool set = false;
 	int64_t seed = 0;
 	cw_submit(r, &set, &seed);
@@ -338,54 +274,36 @@ static void case_text_seed(const struct cw_roles* r) {
 }
 
 /* ---- 5. pointer ---------------------------------------------------------- */
-static void cw_point_at(int profile, int layout, int target) {
-	char buf[4] = "";
-	struct osk_frontend o;
-	osk_frontend_reset(&o, buf, sizeof(buf), 0, 0, false);
-	osk_frontend_set_profile(&o, profile);
-	o.layout = layout;
+static void cw_point_at(int target) {
 	struct gutil_button_bounds b;
-	assert(osk_frontend_key_bounds(&o, 640, 480, target, &b));
+	assert(cw_bounds(target, &b));
 	fe_ir_x = (float)b.x + b.width / 2.0F;
 	fe_ir_y = (float)b.y + b.height / 2.0F;
 	cw_step();
+	cw_step(); /* rested: the pointer rule types only a rested key */
 }
 static void case_pointer(const struct cw_roles* r) {
 	if(fe_family != FE_REMOTE)
 		return;
 	cw_open_with("Ptr", "5");
 	cw_edit_row(r, "name");
+	cw_profile = OSK_FRONT_PROFILE_NAME20;
+	cw_layout = 0;
 	fe_ir_armed = true;
 	fe_ir_x = 2.0F;
 	fe_ir_y = 2.0F;
 	cw_step();
-	cw_point_at(OSK_FRONT_PROFILE_CREATE_NAME, 0, OSK_FRONT_DIGIT_FIRST + 6);
+	cw_point_at(cw_char_target('a'));
 	cw_tap(r->click);
-	cw_point_at(OSK_FRONT_PROFILE_CREATE_NAME, 0, OSK_FRONT_CHAR_FIRST + 10);
+	cw_expect_draft(CWORLD_ROW_NAME, "Ptra", "pointer + A types the aimed key");
+	cw_point_at(OSK_FRONT_CANCEL);
 	cw_tap(r->click);
-	cw_expect_draft(CWORLD_ROW_NAME, "Ptr7a", "pointer + A types the aimed key");
-	cw_point_at(OSK_FRONT_PROFILE_CREATE_NAME, 0, OSK_FRONT_CANCEL);
-	for(int k = 0; k < 2 && cw_form().editing; k++)
-		cw_tap(r->click);
 	assert(!cw_form().editing && "pointer Cancel did not close");
 	cw_expect_draft(CWORLD_ROW_NAME, "Ptr", "pointer Cancel keeps the old name");
-	/* keypad Random by pointer */
-	fe_ir_armed = false;
-	cw_step();
-	cw_edit_row(r, "seed");
-	fe_ir_armed = true;
-	fe_ir_x = 2.0F;
-	fe_ir_y = 2.0F;
-	cw_step();
-	cw_point_at(OSK_FRONT_PROFILE_CREATE_SEED, 1, OSK_FRONT_RANDOM);
-	cw_tap(r->click);
-	char* end = NULL;
-	long long v = strtoll(cw_draft(CWORLD_ROW_SEED), &end, 10);
-	assert(end && !*end && v != 0 && strcmp(cw_draft(CWORLD_ROW_SEED), "5"));
 	fe_render(&screen_create_world);
 	fe_ir_armed = false;
-	cw_tap(r->close);
-	cw_expect_draft(CWORLD_ROW_SEED, "5", "Cancel after pointer Random");
+	cw_step();
+	cw_profile = OSK_FRONT_PROFILE_DEFAULT;
 }
 
 static void run_family(enum fe_family family) {
@@ -420,7 +338,6 @@ int main(int argc, char** argv) {
 	assert(config_set_string(&gstate.config_user, "paths.worlds", "saves"));
 	assert(config_set_string(&gstate.config_user, "mp.username", ""));
 
-	case_geometry();
 	for(int family = 0; family < FE_FAMILY_COUNT; family++)
 		run_family((enum fe_family)family);
 

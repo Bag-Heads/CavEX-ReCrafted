@@ -16,9 +16,11 @@
  *     stale generation of that world leaves it backing-less (an unbound
  *     window would silently fall back to slot 0);
  *  2. no live committed world: the restore is REFUSED, losslessly;
- *  3. create failure (backing chest gone): refused, the record, the private
- *     stacks and both worlds' chest rows are intact; a later rejoin restores
- *     everything;
+ *  3. create failure (backing chest gone): GUESTWIN -- the Join is no longer
+ *     refused; the window is closed and its cursor goes back into the
+ *     inventory (tests/test_guestwin_restore.c owns the item accounting).
+ *     Both worlds' chest rows are intact, and with the chest back the same
+ *     record restores the open window again;
  *  4. the restore step itself (test seam) restores the PRIOR binding when
  *     the create fails, and binds on success. */
 #include "support/split_residency_fixture.h"
@@ -191,16 +193,30 @@ int main(void) {
 		   && s->chest_items[cb][0].count == 33);
 	puts("PASS NULL committed world: restore refused, record intact");
 
-	/* ---- 3: create failure (backing gone) -> refused, nothing lost ------ */
+	/* ---- 3: create failure (backing gone) -> window closed, Join OK ----- */
 	put(a, BLOCK_AIR);
-	assert(!server_local_guest_create(s, &src));
+	assert(server_local_guest_create(s, &src)
+		   && "GUESTWIN: a saved window must never block the Join");
+	g = s->guest_actor;
+	assert(g && g->active_inventory == &g->inventory
+		   && !g->inventory.picked_item.id);
+	{ /* the 3 sticks of the window cursor are in the inventory now */
+		unsigned sticks = 0;
+		for(size_t k = INVENTORY_SLOT_MAIN; k < INVENTORY_SIZE; k++)
+			if(g->inventory.items[k].id == ITEM_STICK)
+				sticks += g->inventory.items[k].count;
+		assert(sticks == 3);
+	}
+	assert(g->inventory.items[INVENTORY_SLOT_CRAFTING].id == BLOCK_LOG
+		   && g->inventory.items[INVENTORY_SLOT_MAIN].count == 13);
+	crash_guest(s); /* no checkpoint: the saved record is unchanged */
 	put(a, BLOCK_CHEST);
 	assert_record_intact(s, priv, win);
 	assert(server_local_chest_row_w(a, TX, TY, TZ) == ca
 		   && server_local_chest_row_w(b, TX, TY, TZ) == cb);
 	assert(s->chest_items[ca][0].id == ITEM_DIAMOND
 		   && s->chest_items[cb][0].id == ITEM_COAL);
-	puts("PASS create failure: refused, record + both chest rows intact");
+	puts("PASS create failure: window closed, Join succeeds, record + both chest rows intact");
 
 	/* ---- 1: restore/rejoin binds the guest's committed world ----------- */
 	assert(server_local_guest_create(s, &src));

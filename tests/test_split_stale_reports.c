@@ -108,6 +108,10 @@ static void test_quit_with_unacked_leave(void) {
 	struct input_player_frame press={.connected=true};
 	press.pressed[IB_GUI_DOWN]=true;
 	press.pressed[IB_GUI_RIGHT]=true;
+		assert(local_pause_update(&host.pause,&host,&press,0,0,640,240)==LOCAL_PAUSE_NONE);
+	/* STATS-SCREEN: Down + Right is Statistics first, then down to the exit
+	 * cell under it (the rig robots hold both until cell 3) */
+	assert(host.pause.page==LOCAL_PAUSE_MENU && host.pause.selected==LOCAL_PAUSE_ROW_STATISTICS);
 	assert(local_pause_update(&host.pause,&host,&press,0,0,640,240)==LOCAL_PAUSE_NONE);
 	assert(host.pause.page==LOCAL_PAUSE_MENU && host.pause.selected==3);
 	press.pressed[IB_GUI_RIGHT]=false;

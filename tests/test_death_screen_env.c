@@ -64,7 +64,12 @@
 #include "game/gui/screen_death.h"
 #include "graphics/gui_util.h"
 #include "network/inventory_logic.h"
+#include "network/server_dispenser.h"
+#include "network/server_furnace.h"
+#include "item/window_container.h"
 #include "network/level_archive.h"
+#include "cNBT/nbt.h"
+#include "item/item_nbt.h"
 #include "network/server_interface.h"
 #include "network/server_local.h"
 #include "network/server_local_state.h" // full server state (split from server_local.h)
@@ -443,6 +448,901 @@ static void test_death_layout(void) {
 		   "640x240\n");
 }
 
+
+/* GUEST-RESPAWN-STUCK: "Loading..." (the Respawn button while a respawn
+ * loads) is wider than "Respawn". At every size and in the split pane it
+ * stays centred inside its button, clear of the other button and of the
+ * footer row, which does not move. */
+static void test_death_layout_loading(void) {
+	const int sizes[][2] = {{640, 480}, {854, 480}, {640, 240}};
+	for(int s = 0; s < 3; s++) {
+		const int W = sizes[s][0], H = sizes[s][1];
+		const char* exits[2] = {"Save and quit", "Leave game"};
+		for(int e = 0; e < 2; e++) {
+			const int before_w[2] = {text_w("Respawn"), text_w(exits[e])};
+			const int label_w[2] = {text_w("Loading..."), text_w(exits[e])};
+			struct death_screen_layout B, L;
+			screen_death_layout(W, H, before_w, NULL, 24, 24, text_w("Move"),
+				text_w("Hold to choose"), &B);
+			screen_death_layout(W, H, label_w, NULL, 24, 24, text_w("Move"),
+				text_w("Hold to choose"), &L);
+			struct menu_rect r = L.button[0];
+			int lx = L.label_x[0], lw = label_w[0];
+			assert(lx > r.x && lx + lw < r.x + r.w);
+			assert(abs((lx - r.x) - (r.x + r.w - (lx + lw))) <= 1);
+			assert(L.label_y[0] > r.y && L.label_y[0] + 16 < r.y + r.h);
+			struct menu_rect lab = {lx, L.label_y[0], lw, 16};
+			assert(!rects_overlap(lab, L.button[1]));
+			/* the buttons and the footer are exactly where they were */
+			for(int k = 0; k < 2; k++)
+				assert(L.button[k].x == B.button[k].x && L.button[k].y == B.button[k].y
+					&& L.button[k].w == B.button[k].w && L.button[k].h == B.button[k].h);
+			assert(L.footer_x == B.footer_x && L.footer_y == B.footer_y
+				&& L.footer_w == B.footer_w);
+			struct menu_rect foot = {L.footer_x, L.footer_y, L.footer_w, 24};
+			assert(!rects_overlap(lab, foot));
+		}
+	}
+	printf("death layout: \"Loading...\" fits its button at 640x480, 854x480, "
+		   "640x240 (split pane)\n");
+}
+/* DEATHNBT-2: a pinned record (nbt_record 255) is bound to the saved list it
+ * was read from. As a new runtime EntityItem it has no saved scope:
+ * item_nbt_emit writes an invalid length and the region save refuses the
+ * chunk. Beta's EntityItem saves only ItemStack.writeToNBT's id/Count/Damage
+ * (EntityItem.java:119-124, ItemStack.java:95-100), so a spawned item takes
+ * the held scalars: the Overworld death (slot scatter via spawn_death_item_w,
+ * cursor via spawn_item). Q-drop (C36) drops one per press like Beta and
+ * every piece is a plain id/Count/Damage entity (before DEATHNBT Q spawned a
+ * pinned copy per press without consuming the stack). Dispense refuses pins already; dispenser break scatter and the
+ * destroyed-chest spill build fresh id/Count/Damage pieces. */
+static size_t count_pinned_items(struct server_local* server) {
+	size_t pinned = 0;
+	dict_entity_it_t it;
+	dict_entity_it(it, server->entities);
+	while(!dict_entity_end_p(it)) {
+		struct entity* e = dict_entity_ref(it)->value;
+		if(e && e->type == ENTITY_ITEM && item_data_pinned(&e->data.item.item))
+			pinned++;
+		dict_entity_next(it);
+	}
+	return pinned;
+}
+
+static size_t count_item_entities(struct server_local* server, uint16_t id) {
+	size_t n = 0;
+	dict_entity_it_t it;
+	dict_entity_it(it, server->entities);
+	while(!dict_entity_end_p(it)) {
+		struct entity* e = dict_entity_ref(it)->value;
+		if(e && e->type == ENTITY_ITEM && e->data.item.item.id == id)
+			n++;
+		dict_entity_next(it);
+	}
+	return n;
+}
+
+static bool has_item_entity(struct server_local* server, uint16_t id,
+							uint8_t count) {
+	dict_entity_it_t it;
+	dict_entity_it(it, server->entities);
+	while(!dict_entity_end_p(it)) {
+		struct entity* e = dict_entity_ref(it)->value;
+		if(e && e->type == ENTITY_ITEM && e->data.item.item.id == id
+		   && e->data.item.item.count == count)
+			return true;
+		dict_entity_next(it);
+	}
+	return false;
+}
+
+static void test_pinned_item_entities_stay_savable(const char* root) {
+	const struct item_data pin = {.nbt_record = UINT8_MAX};
+	remove_world_dirs(root);
+	make_world_dirs(root);
+	create_level_with_hotbar(root, 4);
+	struct server_local server;
+	init_server(&server, root);
+	set_fixture_pad(&server, 0, 15, 0, 15, 70);
+
+	/* 1. Q-drop: Q twice, then Ctrl+Q, on a pinned hotbar stack. */
+	struct item_data stick = pin;
+	stick.id = ITEM_STICK; stick.count = 3;
+	inventory_set_slot(&server.player.inventory, INVENTORY_SLOT_HOTBAR, stick);
+	struct server_rpc drop = {.type = SRPC_DROP_ITEM,
+		.payload.drop_item = {.all = false}};
+	server_local_test_process_rpc(&server, &drop);
+	server_local_test_process_rpc(&server, &drop);
+	drop.payload.drop_item.all = true;
+	server_local_test_process_rpc(&server, &drop);
+	size_t q_items = count_item_entities(&server, ITEM_STICK);
+	size_t q_pinned = count_pinned_items(&server);
+	struct item_data held = {0};
+	/* C36: Q, Q, Ctrl+Q took 1 + 1 + the last 1; the slot is empty. */
+	bool q_kept = !inventory_get_slot(&server.player.inventory,
+									  INVENTORY_SLOT_HOTBAR, &held)
+		&& held.id == 0 && held.count == 0 && held.nbt_record == 0;
+	/* Fixture only: a pin set at runtime has no level.dat record to keep. */
+	inventory_clear_slot(&server.player.inventory, INVENTORY_SLOT_HOTBAR);
+
+	/* 2. Dispense (refused for a pin) + dispenser break scatter. */
+	set_fixture_block(&server, 2, 70, 2, BLOCK_DISPENSER, 5);
+	assert(dispenser_te_register(&server, 2, 70, 2) >= 0);
+	struct dispenser_te* d = dispenser_te_lookup(&server, 2, 70, 2);
+	assert(d);
+	memset(d->items, 0, sizeof(d->items));
+	d->items[0] = pin; d->items[0].id = ITEM_DIAMOND; d->items[0].count = 2;
+	d->dispenser_random = (struct random_gen) {.seed = 1};
+	server_local_dispenser_dispense(&server, 2, 70, 2, 5);
+	bool dispense_refused = count_item_entities(&server, ITEM_DIAMOND) == 0
+		&& d->items[0].id == ITEM_DIAMOND && d->items[0].count == 2;
+	/* Fixture only: a pin set at runtime has no region record to keep. */
+	memset(d->items, 0, sizeof(d->items));
+	struct item_data scatter[DISPENSER_TE_SLOTS] = {{0}};
+	scatter[4] = pin; scatter[4].id = ITEM_COAL; scatter[4].count = 5;
+	server_local_dispenser_scatter_contents(&server, 4, 70, 4, scatter);
+
+	/* 3. Destroyed chest spill (BlockChest.onBlockRemoval). */
+	struct item_data chest[CHEST_SIZE_STORAGE] = {{0}};
+	chest[7] = pin; chest[7].id = ITEM_BREAD; chest[7].count = 4;
+	bool chest_ok = server_local_spawn_destroyed_container_items(
+		&server, 6, 70, 6, chest, CHEST_SIZE_STORAGE);
+	size_t alive_pinned = count_pinned_items(&server);
+	bool alive_saved = server_local_test_checkpoint_live_world(
+		&server, "deathnbt_alive");
+	printf("DEATHNBT-2 alive: q_items=%zu q_pinned=%zu q_kept=%d"
+		   " dispense_refused=%d coal=%zu bread=%d chest_ok=%d pinned=%zu"
+		   " checkpoint=%d\n", q_items, q_pinned, (int)q_kept,
+		   (int)dispense_refused, count_item_entities(&server, ITEM_COAL),
+		   (int)has_item_entity(&server, ITEM_BREAD, 4), (int)chest_ok,
+		   alive_pinned, (int)alive_saved);
+	fflush(stdout);
+
+	/* 4. Overworld death: slot scatter + cursor drop. */
+	size_t before_death = count_pinned_items(&server);
+	struct item_data apple = pin;
+	apple.id = ITEM_APPLE; apple.count = 6;
+	inventory_set_slot(&server.player.inventory, INVENTORY_SLOT_MAIN + 2,
+					   apple);
+	struct item_data cursor = pin;
+	cursor.id = ITEM_FEATHER; cursor.count = 2;
+	inventory_set_picked_item(&server.player.inventory, cursor);
+	assert(server_local_set_player_health(&server, 0));
+	assert(server_local_respawn_request(&server));
+	size_t death_pinned = count_pinned_items(&server) - before_death;
+	bool death_saved = server_local_test_checkpoint_live_world(
+		&server, "deathnbt_death");
+	printf("DEATHNBT-2 overworld death: pinned=%zu apple=%d feather=%d"
+		   " checkpoint=%d\n", death_pinned,
+		   (int)has_item_entity(&server, ITEM_APPLE, 6),
+		   (int)has_item_entity(&server, ITEM_FEATHER, 2), (int)death_saved);
+	fflush(stdout);
+
+	assert(q_items == 3 && q_pinned == 0 && q_kept);
+	assert(dispense_refused && chest_ok);
+	assert(count_item_entities(&server, ITEM_COAL) > 0);
+	assert(has_item_entity(&server, ITEM_BREAD, 4));
+	assert(alive_pinned == 0 && alive_saved);
+	assert(death_pinned == 0 && death_saved);
+	assert(has_item_entity(&server, ITEM_APPLE, 6));
+	assert(has_item_entity(&server, ITEM_FEATHER, 2));
+	discard_server(&server);
+	remove_world_dirs(root);
+	printf("S10 pinned stacks: death drops take Beta id/Count/Damage, Q-drop "
+		   "drops one per press unpinned, chunk stays savable OK\n");
+}
+
+/* ---- S11 (N1STONE): an unreadable saved inventory record never becomes
+ * stone. Fixture modes: 'A' = Player.Inventory is a list of TAG_INT (an
+ * unknown shape: no record is placeable, the whole scope is held verbatim);
+ * 'B' = a real cobblestone x7 in hotbar 0 plus one record in hotbar 5 whose
+ * Count is a TAG_INT (unreadable scalar). Beta cannot load either file
+ * (InventoryPlayer.readFromNBT casts every tag to NBTTagCompound and reads
+ * Count with getByte). */
+static nbt_node* s11_inventory(struct level_archive* la) {
+	return nbt_find_by_path(la->data, LEVEL_PLAYER_INVENTORY.name);
+}
+
+static void s11_write_fixture(const char* root, char mode) {
+	create_level_with_hotbar(root, 4 /* cobblestone x7 in hotbar 0 */);
+	string_t name;
+	string_init_set_str(name, root);
+	struct level_archive level;
+	assert(level_archive_create(&level, name));
+	nbt_node* inv = s11_inventory(&level);
+	assert(inv && inv->type == TAG_LIST);
+	if(mode == 'A') {
+		nbt_node* l = calloc(1, sizeof(*l));
+		assert(l);
+		l->type = TAG_LIST;
+		l->payload.tag_list = calloc(1, sizeof(struct nbt_list));
+		assert(l->payload.tag_list);
+		INIT_LIST_HEAD(&l->payload.tag_list->entry);
+		l->payload.tag_list->data = calloc(1, sizeof(nbt_node));
+		assert(l->payload.tag_list->data);
+		l->payload.tag_list->data->type = TAG_INT;
+		nbt_node* v = calloc(1, sizeof(*v));
+		struct nbt_list* w = malloc(sizeof(*w));
+		assert(v && w);
+		v->type = TAG_INT;
+		v->payload.tag_int = 42;
+		w->data = v;
+		list_add_tail(&w->entry, &l->payload.tag_list->entry);
+		nbt_node old = *inv;
+		old.name = NULL;
+		char* keep = inv->name;
+		*inv = *l;
+		inv->name = keep;
+		free(l);
+		nbt_node* oldp = malloc(sizeof(*oldp));
+		assert(oldp);
+		*oldp = old;
+		nbt_free(oldp);
+	} else {
+		nbt_node fields[3] = {
+			{.type = TAG_BYTE, .name = "Slot", .payload.tag_byte = 5},
+			{.type = TAG_SHORT, .name = "id", .payload.tag_short = 4},
+			{.type = TAG_INT, .name = "Count", .payload.tag_int = 3},
+		};
+		struct nbt_list wraps[3];
+		struct nbt_list sentinel = {.data = NULL};
+		INIT_LIST_HEAD(&sentinel.entry);
+		for(int k = 0; k < 3; k++) {
+			wraps[k].data = &fields[k];
+			list_add_tail(&wraps[k].entry, &sentinel.entry);
+		}
+		nbt_node* c = nbt_clone(&(nbt_node) {
+			.type = TAG_COMPOUND, .payload.tag_compound = &sentinel});
+		struct nbt_list* e = malloc(sizeof(*e));
+		assert(c && e);
+		e->data = c;
+		list_add_tail(&e->entry, &inv->payload.tag_list->entry);
+	}
+	level.modified = true;
+	assert(level_archive_save(&level));
+	level_archive_destroy(&level);
+	string_clear(name);
+}
+
+/* The saved Inventory value, dumped (lossless form, name included). */
+static struct buffer s11_saved_inventory(const char* root) {
+	string_t name;
+	string_init_set_str(name, root);
+	struct level_archive level;
+	assert(level_archive_create(&level, name));
+	nbt_node* inv = item_nbt_clone_lossless(s11_inventory(&level));
+	assert(inv);
+	struct buffer b = nbt_dump_binary(inv);
+	assert(b.data);
+	nbt_free(inv);
+	level_archive_destroy(&level);
+	string_clear(name);
+	return b;
+}
+
+/* Saved records, and how many still carry the TAG_INT Count (hdr 03 00 05). */
+static size_t s11_saved_records(const char* root, size_t* unreadable) {
+	string_t name;
+	string_init_set_str(name, root);
+	struct level_archive level;
+	assert(level_archive_create(&level, name));
+	nbt_node* inv = item_nbt_clone_lossless(s11_inventory(&level));
+	assert(inv && inv->type == TAG_LIST);
+	size_t n = 0;
+	*unreadable = 0;
+	struct list_head* p;
+	list_for_each(p, &inv->payload.tag_list->entry) {
+		nbt_node* r = list_entry(p, struct nbt_list, entry)->data;
+		n++;
+		if(!r || r->type != TAG_RAW_COMPOUND) continue;
+		const unsigned char* d = r->payload.tag_byte_array.data;
+		static const unsigned char hdr[] = {TAG_INT, 0, 5, 'C', 'o', 'u', 'n', 't'};
+		for(int32_t i = 0; i + (int32_t)sizeof(hdr) <= r->payload.tag_byte_array.length; i++)
+			if(!memcmp(d + i, hdr, sizeof(hdr)))
+				(*unreadable)++;
+	}
+	nbt_free(inv);
+	level_archive_destroy(&level);
+	string_clear(name);
+	return n;
+}
+
+static size_t s11_inventory_stone_items(struct server_local* server,
+										size_t* placeholders) {
+	size_t items = 0;
+	*placeholders = 0;
+	for(size_t k = 0; k < INVENTORY_SIZE; k++) {
+		struct item_data it = server->player.inventory.items[k];
+		if(it.id != 1)
+			continue;
+		/* A pinned stone is an unreadable record's placeholder; any count it
+		 * carries is stone the player could use (Count 0 = holds nothing,
+		 * item_data_placeholder). */
+		if(item_data_pinned(&it))
+			(*placeholders)++;
+		items += it.count;
+	}
+	return items;
+}
+
+/* Stone item entities (a Count-0 entity counts as one: it still exists). */
+static size_t s11_stone_entity_items(struct server_local* server) {
+	size_t n = 0;
+	dict_entity_it_t it;
+	dict_entity_it(it, server->entities);
+	while(!dict_entity_end_p(it)) {
+		struct entity* e = dict_entity_ref(it)->value;
+		if(e && e->type == ENTITY_ITEM && e->data.item.item.id == 1)
+			n += e->data.item.item.count ? e->data.item.item.count : 1;
+		dict_entity_next(it);
+	}
+	return n;
+}
+
+/* Every check is printed and S11 fails after both modes, so a RED run shows
+ * all three load/die/reload cycles of each. */
+static bool s11_failed;
+#define S11_CHECK(c) do { if(!(c)) { \
+	printf("N1STONE CHECK FAILED line %d: %s\n", __LINE__, #c); \
+	fflush(stdout); s11_failed = true; } } while(0)
+
+static void test_unreadable_inventory_never_makes_stone(const char* root,
+														char mode) {
+	remove_world_dirs(root);
+	make_world_dirs(root);
+	s11_write_fixture(root, mode);
+	struct buffer saved = s11_saved_inventory(root);
+	size_t first_placeholders = 0;
+	for(int cycle = 0; cycle < 3; cycle++) {
+		struct server_local server;
+		init_server(&server, root);
+		size_t placeholders = 0;
+		size_t inv_stone = s11_inventory_stone_items(&server, &placeholders);
+		size_t loaded_stone = s11_stone_entity_items(&server);
+		if(cycle == 0)
+			first_placeholders = placeholders;
+		struct item_data hb0 = server.player.inventory.items[INVENTORY_SLOT_HOTBAR];
+		struct item_data hb5
+			= server.player.inventory.items[INVENTORY_SLOT_HOTBAR + 5];
+		/* The fixture pad's floor is stone BLOCKS; only items are counted. */
+		set_fixture_pad(&server, 0, 15, 0, 15, 70);
+		bool placed_stone = false;
+		size_t q_stone = 0;
+		if(cycle == 0) {
+			/* Hold the placeholder (A: hotbar 0, B: hotbar 5), place, Q. */
+			server.player.inventory.hotbar_slot = mode == 'A' ? 0 : 5;
+			struct server_rpc place = {.type = SRPC_BLOCK_PLACE,
+				.payload.block_place = {.x = 6, .y = 69, .z = 6,
+										.side = SIDE_TOP}};
+			server_local_test_process_rpc(&server, &place);
+			struct block_data b = {0};
+			placed_stone
+				= server_world_get_block(&server.worlds[0], 6, 70, 6, &b)
+				&& b.type == 1;
+			struct server_rpc drop = {.type = SRPC_DROP_ITEM,
+				.payload.drop_item = {.all = true}};
+			server_local_test_process_rpc(&server, &drop);
+			q_stone = s11_stone_entity_items(&server);
+			server.player.inventory.hotbar_slot = 0;
+		}
+		assert(server_local_set_player_health(&server, 0));
+		assert(server_local_respawn_request(&server));
+		size_t death_stone = s11_stone_entity_items(&server);
+		bool cobble_dropped = has_item_entity(&server, 4, 7);
+		size_t after_placeholders = 0;
+		size_t after_inv_stone
+			= s11_inventory_stone_items(&server, &after_placeholders);
+		bool saved_ok
+			= server_local_test_checkpoint_live_world(&server, "n1stone");
+		printf("N1STONE %c cycle %d: inv_stone=%zu placeholders=%zu"
+			   " hb0=%u/%u/%u hb5=%u/%u/%u loaded_stone=%zu placed_stone=%d"
+			   " q_stone=%zu death_stone=%zu after_placeholders=%zu"
+			   " after_inv_stone=%zu cobble_dropped=%d checkpoint=%d\n",
+			   mode, cycle, inv_stone, placeholders, hb0.id, hb0.count,
+			   hb0.nbt_record, hb5.id, hb5.count, hb5.nbt_record, loaded_stone,
+			   (int)placed_stone, q_stone, death_stone, after_placeholders,
+			   after_inv_stone, (int)cobble_dropped, (int)saved_ok);
+		fflush(stdout);
+		discard_server(&server);
+		size_t unreadable = 0;
+		size_t records = s11_saved_records(root, &unreadable);
+		struct buffer now = s11_saved_inventory(root);
+		bool verbatim = now.len == saved.len
+			&& !memcmp(now.data, saved.data, now.len);
+		printf("N1STONE %c cycle %d: saved records=%zu unreadable_kept=%zu"
+			   " verbatim=%d\n", mode, cycle, records, unreadable,
+			   (int)verbatim);
+		fflush(stdout);
+		buffer_free(&now);
+		/* No stone from nothing: none held, placed, Q-dropped, dropped at
+		 * death or reloaded from the region. */
+		S11_CHECK(inv_stone == 0 && after_inv_stone == 0);
+		S11_CHECK(!placed_stone && q_stone == 0);
+		S11_CHECK(death_stone == 0 && loaded_stone == 0);
+		/* The placeholders stay put through the death and never grow. */
+		S11_CHECK(placeholders == (mode == 'A' ? (size_t)40 : (size_t)1));
+		S11_CHECK(placeholders == first_placeholders
+			   && after_placeholders == placeholders);
+		/* A real item still drops like Beta (EntityPlayer.onDeath). */
+		if(mode == 'B' && cycle == 0)
+			S11_CHECK(hb0.id == 4 && hb0.count == 7 && cobble_dropped);
+		S11_CHECK(saved_ok);
+		/* The unreadable value is still on disk: A byte-for-byte; B keeps
+		 * the unreadable record (the dropped cobblestone left the list). */
+		if(mode == 'A')
+			S11_CHECK(verbatim);
+		else
+			S11_CHECK(records == 1 && unreadable == 1);
+	}
+	buffer_free(&saved);
+	remove_world_dirs(root);
+	printf("S11 N1STONE %c: %s\n", mode, s11_failed ? "FAILED"
+		   : "unreadable inventory record never makes stone, kept verbatim OK");
+}
+
+/* ---- S12 (N1STONE R1): a pinned stack with Count >= 1 is never spent, so
+ * using it would make items from nothing (inventory_consume never takes from
+ * a pin). Every use of a pinned held stack/ammo is refused, like Q (D2).
+ * Pins are set at runtime here (fixture only: no level.dat record to keep;
+ * the slots are cleared again before the world is discarded). */
+static size_t s12_entities(struct server_local* server, enum entity_type type) {
+	size_t n = 0;
+	dict_entity_it_t it;
+	dict_entity_it(it, server->entities);
+	while(!dict_entity_end_p(it)) {
+		struct entity* e = dict_entity_ref(it)->value;
+		if(e && e->type == type)
+			n++;
+		dict_entity_next(it);
+	}
+	return n;
+}
+
+static size_t s12_blocks(struct server_local* server, uint8_t type) {
+	size_t n = 0;
+	for(int x = 0; x < 16; x++)
+		for(int z = 0; z < 16; z++) {
+			struct block_data b = {0};
+			if(server_world_get_block(&server->worlds[0], x, 70, z, &b)
+			   && b.type == type)
+				n++;
+		}
+	return n;
+}
+
+static void s12_hold(struct server_local* server, struct item_data it) {
+	server->player.inventory.hotbar_slot = 0;
+	server->player.inventory.items[INVENTORY_SLOT_HOTBAR] = it;
+}
+
+static void test_pinned_stacks_are_never_spent(const char* root) {
+	remove_world_dirs(root);
+	make_world_dirs(root);
+	create_level_with_hotbar(root, 4);
+	struct server_local server;
+	init_server(&server, root);
+	set_fixture_pad(&server, 0, 15, 0, 15, 70);
+	server.player.rx = 0.0f;
+	server.player.ry = 0.0f;
+	struct inventory* inv = &server.player.inventory;
+	const uint8_t pin = UINT8_MAX;
+	bool ok = true;
+
+	/* 1. Block place: a pinned cobblestone x3, three placements. */
+	s12_hold(&server, (struct item_data) {.id = 4, .count = 3, .nbt_record = pin});
+	const int spots[3][2] = {{3, 3}, {5, 3}, {3, 12}};
+	for(int k = 0; k < 3; k++) {
+		struct server_rpc place = {.type = SRPC_BLOCK_PLACE,
+			.payload.block_place = {.x = spots[k][0], .y = 69,
+									.z = spots[k][1], .side = SIDE_TOP}};
+		server_local_test_process_rpc(&server, &place);
+	}
+	size_t placed = s12_blocks(&server, 4);
+	struct item_data h = inv->items[INVENTORY_SLOT_HOTBAR];
+	printf("N1STONE R1 place: cobble_blocks=%zu held=%u/%u/%u\n", placed, h.id,
+		   h.count, h.nbt_record);
+	ok = ok && placed == 0 && h.id == 4 && h.count == 3 && h.nbt_record == pin;
+
+	/* Control: the same stack unpinned places and is spent (Beta). */
+	s12_hold(&server, (struct item_data) {.id = 4, .count = 3});
+	struct server_rpc place = {.type = SRPC_BLOCK_PLACE,
+		.payload.block_place = {.x = 12, .y = 69, .z = 12, .side = SIDE_TOP}};
+	server_local_test_process_rpc(&server, &place);
+	h = inv->items[INVENTORY_SLOT_HOTBAR];
+	size_t control = s12_blocks(&server, 4) - placed;
+	printf("N1STONE R1 place control: cobble_blocks=%zu held=%u/%u\n", control,
+		   h.id, h.count);
+	assert(control == 1 && h.count == 2);
+
+	/* 2./3. Snowball and egg: three throws each from a pinned x2 stack. */
+	struct server_rpc use = {.type = SRPC_USE_ITEM,
+		.payload.use_item.charge = 1.0f};
+	const uint16_t thrown[2] = {ITEM_SNOW_BALL, ITEM_EGG};
+	const enum entity_type kinds[2] = {ENTITY_SNOWBALL, ENTITY_EGG};
+	for(int t = 0; t < 2; t++) {
+		s12_hold(&server, (struct item_data) {.id = thrown[t], .count = 2,
+			.nbt_record = pin});
+		for(int k = 0; k < 3; k++)
+			server_local_test_process_rpc(&server, &use);
+		size_t n = s12_entities(&server, kinds[t]);
+		h = inv->items[INVENTORY_SLOT_HOTBAR];
+		printf("N1STONE R1 throw %u: entities=%zu held=%u/%u/%u\n", thrown[t],
+			   n, h.id, h.count, h.nbt_record);
+		ok = ok && n == 0 && h.count == 2 && h.nbt_record == pin;
+	}
+
+	/* 4. Bow: pinned arrows x2 in main slot 0, one plain arrow in main 5.
+	 * Three shots: only the plain arrow may fire; the pinned stack stays. */
+	s12_hold(&server, (struct item_data) {.id = ITEM_BOW, .count = 1});
+	inv->items[INVENTORY_SLOT_MAIN]
+		= (struct item_data) {.id = ITEM_ARROW, .count = 2, .nbt_record = pin};
+	inv->items[INVENTORY_SLOT_MAIN + 5]
+		= (struct item_data) {.id = ITEM_ARROW, .count = 1};
+	unsigned arrows_before = server.pending_arrow_count;
+	for(int k = 0; k < 3; k++)
+		server_local_test_process_rpc(&server, &use);
+	unsigned shots = server.pending_arrow_count - arrows_before;
+	struct item_data pa = inv->items[INVENTORY_SLOT_MAIN];
+	struct item_data plain = inv->items[INVENTORY_SLOT_MAIN + 5];
+	printf("N1STONE R1 bow: shots=%u pinned_arrows=%u/%u plain_arrows=%u\n",
+		   shots, pa.count, pa.nbt_record, plain.count);
+	ok = ok && shots == 1 && pa.count == 2 && pa.nbt_record == pin
+		&& plain.id == 0;
+	inv->items[INVENTORY_SLOT_MAIN] = (struct item_data) {0};
+
+	/* 5. Food: pinned bread x2 eaten three times at half health. */
+	server.player.health = 10;
+	s12_hold(&server, (struct item_data) {.id = ITEM_BREAD, .count = 2,
+		.nbt_record = pin});
+	for(int k = 0; k < 3; k++)
+		server_local_test_process_rpc(&server, &use);
+	h = inv->items[INVENTORY_SLOT_HOTBAR];
+	printf("N1STONE R1 eat: health=%d held=%u/%u/%u\n",
+		   (int)server.player.health, h.id, h.count, h.nbt_record);
+	ok = ok && server.player.health == 10 && h.count == 2
+		&& h.nbt_record == pin;
+
+	inv->items[INVENTORY_SLOT_HOTBAR] = (struct item_data) {0};
+	discard_server(&server);
+	remove_world_dirs(root);
+	printf("S12 N1STONE R1: %s\n", ok ? "pinned stacks are never spent OK"
+										 : "FAILED");
+	fflush(stdout);
+	assert(ok);
+}
+
+/* ---- S13 (N1STONE r2, Sol R27): a pinned stack never changes in place.
+ * (1) a click with a plain cursor on a pinned furnace output (a Count-0
+ * placeholder) must not take/clear it; (2) reeling a pinned fishing rod
+ * from land, (3) damage to pinned worn armor and (4) a pinned sword hit go
+ * through item_stack_damage and must not wear it. Fixture pins are set at
+ * runtime and cleared before the world is discarded. */
+static void test_pinned_stacks_never_change(const char* root) {
+	remove_world_dirs(root);
+	make_world_dirs(root);
+	create_level_with_hotbar(root, 4);
+	struct server_local server;
+	init_server(&server, root);
+	set_fixture_pad(&server, 0, 15, 0, 15, 70);
+	struct inventory* inv = &server.player.inventory;
+	const struct item_data placeholder
+		= {.id = 1, .count = 0, .nbt_record = UINT8_MAX};
+	bool ok = true;
+
+	/* (1) A plain cursor clicked on a pinned furnace output: case 0 the
+	 * Count-0 placeholder + Stone x1 (r2), case 1 pinned iron x1 + iron x1
+	 * (R27b). The CLIENT prediction runs too (the real window_container
+	 * path the client uses, windowc_new_action -> inventory_click_predict)
+	 * and must end where the server ends, or a ghost count survives the ack
+	 * (the server accepts the matching pre-click stack, no correction). */
+	set_fixture_block(&server, 10, 70, 10, BLOCK_FURNACE, 2);
+	assert(furnace_te_register(&server, 10, 70, 10) >= 0);
+	for(int c = 0; c < 2; c++) {
+		const struct item_data pinned_out = c == 0 ? placeholder
+			: (struct item_data) {.id = ITEM_IRON, .count = 1,
+								  .nbt_record = UINT8_MAX};
+		const struct item_data cursor0 = c == 0
+			? (struct item_data) {.id = 1, .count = 1}
+			: (struct item_data) {.id = ITEM_IRON, .count = 1};
+		struct furnace_te* f = furnace_te_lookup(&server, 10, 70, 10);
+		assert(f);
+		memset(f->items, 0, sizeof(f->items));
+		f->items[FURNACE_SLOT_OUTPUT] = pinned_out;
+		assert(server_local_open_inventory(&server, &inventory_logic_furnace,
+			FURNACE_SIZE, 10, 70, 10, WINDOWC_FURNACE, WINDOW_TYPE_FURNACE));
+		struct inventory* win = server.player.active_inventory;
+		assert(win && win != inv);
+		win->picked_item = cursor0;
+		/* Client mirror of the same window, then its predicted click. */
+		struct window_container wc;
+		assert(windowc_create(&wc, WINDOW_TYPE_FURNACE, FURNACE_SIZE));
+		for(size_t k = 0; k < FURNACE_SIZE; k++)
+			windowc_slot_change(&wc, k, win->items[k]);
+		windowc_slot_change(&wc, SPECIAL_SLOT_PICKED_ITEM, cursor0);
+		uint16_t action_id = 0;
+		assert(windowc_new_action(&wc, &action_id, false, FURNACE_SLOT_OUTPUT));
+		struct inventory* predicted = windowc_get_latest(&wc);
+		struct item_data p_out = predicted->items[FURNACE_SLOT_OUTPUT];
+		struct item_data p_cur = predicted->picked_item;
+		windowc_destroy(&wc);
+		struct server_rpc click = {.type = SRPC_WINDOW_CLICK,
+			.payload.window_click = {.window = WINDOWC_FURNACE,
+				.slot = FURNACE_SLOT_OUTPUT, .action_id = action_id,
+				.expected = win->items[FURNACE_SLOT_OUTPUT]}};
+		server_local_test_process_rpc(&server, &click);
+		f = furnace_te_lookup(&server, 10, 70, 10);
+		struct item_data out = f ? f->items[FURNACE_SLOT_OUTPUT] : (struct item_data) {0};
+		struct item_data w_out = win->items[FURNACE_SLOT_OUTPUT];
+		struct item_data cur = server.player.active_inventory->picked_item;
+		printf("N1STONE r2/r3 furnace case %d: te_output=%u/%u/%u"
+			   " window_output=%u/%u/%u cursor=%u/%u predicted_output=%u/%u/%u"
+			   " predicted_cursor=%u/%u\n", c, out.id, out.count,
+			   out.nbt_record, w_out.id, w_out.count, w_out.nbt_record, cur.id,
+			   cur.count, p_out.id, p_out.count, p_out.nbt_record, p_cur.id,
+			   p_cur.count);
+		ok = ok && out.id == pinned_out.id && out.count == pinned_out.count
+			&& item_data_pinned(&out) && item_data_pinned(&w_out)
+			&& cur.id == cursor0.id && cur.count == cursor0.count;
+		/* The client predicts exactly what the server did. */
+		ok = ok && p_out.id == w_out.id && p_out.count == w_out.count
+			&& p_out.nbt_record == w_out.nbt_record && p_cur.id == cur.id
+			&& p_cur.count == cur.count;
+		win->picked_item = (struct item_data) {0};
+		if(f)
+			memset(f->items, 0, sizeof(f->items));
+		memset(win->items, 0, win->capacity * sizeof(*win->items));
+		inventory_destroy_owned(win, &server.player);
+		server.player.active_inventory = inv;
+	}
+
+	/* (2) Pinned fishing rod: cast, the bobber is in the ground, reel. */
+	server.player.rx = 0.0f;
+	server.player.ry = 0.0f;
+	s12_hold(&server, (struct item_data) {.id = ITEM_FISHING_ROD, .count = 1,
+		.nbt_record = UINT8_MAX});
+	struct server_rpc use = {.type = SRPC_USE_ITEM,
+		.payload.use_item.charge = 1.0f};
+	server_local_test_process_rpc(&server, &use);
+	struct entity** fp = server.player.fish_entity_id
+		? dict_entity_get(server.entities, server.player.fish_entity_id) : NULL;
+	bool cast = fp && *fp;
+	if(cast)
+		(*fp)->data.fish.in_ground = true;
+	server_local_test_process_rpc(&server, &use);
+	struct item_data rod = inv->items[INVENTORY_SLOT_HOTBAR];
+	printf("N1STONE r2 rod: cast=%d rod=%u/%u/dmg%u/%u\n", (int)cast, rod.id,
+		   rod.count, rod.durability, rod.nbt_record);
+	ok = ok && cast && rod.id == ITEM_FISHING_ROD && rod.count == 1
+		&& rod.durability == 0 && item_data_pinned(&rod);
+	inv->items[INVENTORY_SLOT_HOTBAR] = (struct item_data) {0};
+
+	/* (3) Pinned iron chestplate worn, the player takes a hit. */
+	struct item_data* chest = &inv->items[INVENTORY_SLOT_ARMOR + 1];
+	*chest = (struct item_data) {.id = ITEM_IRON_CHESTPLATE, .count = 1,
+		.nbt_record = UINT8_MAX};
+	server.player.hurt_resist_time = 0;
+	bool accepted = false;
+	(void)server_local_damage_player_result(&server, 32, 0.0f, 0.0f, &accepted); /* 2 hearts: wears 4 */
+	printf("N1STONE r2 armor: accepted=%d health=%d chest=%u/%u/dmg%u/%u\n",
+		   (int)accepted, (int)server.player.health, chest->id, chest->count,
+		   chest->durability, chest->nbt_record);
+	ok = ok && accepted && chest->id == ITEM_IRON_CHESTPLATE
+		&& chest->count == 1 && chest->durability == 0
+		&& item_data_pinned(chest);
+	*chest = (struct item_data) {0};
+
+	/* (4) The shared wear helper: a pinned sword is never worn; the same
+	 * sword unpinned is (control). */
+	struct item_data sword = {.id = ITEM_IRON_SWORD, .count = 1,
+		.nbt_record = UINT8_MAX};
+	(void)item_stack_damage(&sword, 1);
+	struct item_data plain_sword = {.id = ITEM_IRON_SWORD, .count = 1};
+	(void)item_stack_damage(&plain_sword, 1);
+	printf("N1STONE r2 wear: pinned_dmg=%u plain_dmg=%u\n", sword.durability,
+		   plain_sword.durability);
+	ok = ok && sword.durability == 0 && plain_sword.durability == 1;
+
+	discard_server(&server);
+	remove_world_dirs(root);
+	printf("S13 N1STONE r2: %s\n", ok ? "pinned stacks never change OK"
+										 : "FAILED");
+	fflush(stdout);
+	assert(ok);
+}
+
+/* ---- S14 (C36 QDROPPIN, maintainer 11-11 sign-off item 2 "A"): Q on a
+ * pinned held stack drops ONE item like Beta. EntityPlayer.dropCurrentItem
+ * (EntityPlayer.java:271-274) = dropPlayerItemWithRandomChoice(inventory.
+ * decrStackSize(currentItem, 1), false); InventoryPlayer.decrStackSize
+ * (InventoryPlayer.java:192-217) hands over the whole stack when stackSize
+ * <= 1 and otherwise ItemStack.splitStack (ItemStack.java:59-63): the
+ * remainder keeps itemID/stackSize-1/itemDamage, the piece is a new
+ * ItemStack(itemID, 1, itemDamage). A Beta ItemStack holds nothing else
+ * (readFromNBT/writeToNBT ItemStack.java:95-108 read and write only
+ * id/Count/Damage), so the remainder is written as id/Count/Damage, as is the
+ * EntityItem (EntityItem.java:119-124). Fixture: hotbar 0 cobblestone x7
+ * (unpinned control), hotbar 1 a stick x3 record with an extra 300-byte tag
+ * (too long to intern: a real pinned stack, Count 3), hotbar 5 a Count
+ * TAG_INT record (the unreadable Count-0 placeholder, which holds nothing:
+ * Q drops nothing). */
+static bool s14_failed;
+#define S14_CHECK(c) do { if(!(c)) { \
+	printf("C36 CHECK FAILED line %d: %s\n", __LINE__, #c); \
+	fflush(stdout); s14_failed = true; } } while(0)
+
+static void s14_append_record(nbt_node* inv, nbt_node* fields, int n) {
+	struct nbt_list wraps[8];
+	struct nbt_list sentinel = {.data = NULL};
+	INIT_LIST_HEAD(&sentinel.entry);
+	assert(n <= 8);
+	for(int k = 0; k < n; k++) {
+		wraps[k].data = &fields[k];
+		list_add_tail(&wraps[k].entry, &sentinel.entry);
+	}
+	nbt_node* c = nbt_clone(&(nbt_node) {
+		.type = TAG_COMPOUND, .payload.tag_compound = &sentinel});
+	struct nbt_list* e = malloc(sizeof(*e));
+	assert(c && e);
+	e->data = c;
+	list_add_tail(&e->entry, &inv->payload.tag_list->entry);
+}
+
+static void s14_write_fixture(const char* root) {
+	create_level_with_hotbar(root, 4 /* cobblestone x7 in hotbar 0 */);
+	string_t name;
+	string_init_set_str(name, root);
+	struct level_archive level;
+	assert(level_archive_create(&level, name));
+	nbt_node* inv = s11_inventory(&level);
+	assert(inv && inv->type == TAG_LIST);
+	static unsigned char extra[300];
+	for(size_t k = 0; k < sizeof(extra); k++)
+		extra[k] = (unsigned char)(k * 7u + 1u);
+	nbt_node pinned[5] = {
+		{.type = TAG_BYTE, .name = "Slot", .payload.tag_byte = 1},
+		{.type = TAG_SHORT, .name = "id", .payload.tag_short = ITEM_STICK},
+		{.type = TAG_BYTE, .name = "Count", .payload.tag_byte = 3},
+		{.type = TAG_SHORT, .name = "Damage", .payload.tag_short = 0},
+		{.type = TAG_BYTE_ARRAY, .name = "CaveWiiC36Extra",
+		 .payload.tag_byte_array = {extra, (int32_t)sizeof(extra)}},
+	};
+	s14_append_record(inv, pinned, 5);
+	nbt_node placeholder[3] = {
+		{.type = TAG_BYTE, .name = "Slot", .payload.tag_byte = 5},
+		{.type = TAG_SHORT, .name = "id", .payload.tag_short = 4},
+		{.type = TAG_INT, .name = "Count", .payload.tag_int = 3},
+	};
+	s14_append_record(inv, placeholder, 3);
+	level.modified = true;
+	assert(level_archive_save(&level));
+	level_archive_destroy(&level);
+	string_clear(name);
+}
+
+/* Item entities of `id`; `bad` counts any that is not Beta's id/Count 1/
+ * Damage 0 scalar form (pinned, or another count/damage). */
+static size_t s14_entities(struct server_local* server, uint16_t id,
+						   size_t* bad) {
+	size_t n = 0;
+	*bad = 0;
+	dict_entity_it_t it;
+	dict_entity_it(it, server->entities);
+	while(!dict_entity_end_p(it)) {
+		struct entity* e = dict_entity_ref(it)->value;
+		if(e && e->type == ENTITY_ITEM && e->data.item.item.id == id) {
+			const struct item_data* d = &e->data.item.item;
+			n++;
+			if(d->count != 1 || d->durability != 0 || d->nbt_record != 0)
+				(*bad)++;
+		}
+		dict_entity_next(it);
+	}
+	return n;
+}
+
+static void s14_q(struct server_local* server, size_t hotbar) {
+	server->player.inventory.hotbar_slot = hotbar;
+	struct server_rpc drop = {.type = SRPC_DROP_ITEM,
+		.payload.drop_item = {.all = false}};
+	server_local_test_process_rpc(server, &drop);
+}
+
+static void test_q_drops_one_from_pinned_stack(const char* root) {
+	remove_world_dirs(root);
+	make_world_dirs(root);
+	s14_write_fixture(root);
+	size_t saved_total = 0;
+	for(int cycle = 0; cycle < 3; cycle++) {
+		struct server_local server;
+		init_server(&server, root);
+		set_fixture_pad(&server, 0, 15, 0, 15, 70);
+		struct item_data* items = server.player.inventory.items;
+		const size_t h0 = INVENTORY_SLOT_HOTBAR, h1 = h0 + 1, h5 = h0 + 5;
+		const struct item_data l0 = items[h0], l1 = items[h1], l5 = items[h5];
+		size_t bad = 0;
+		const size_t loaded_total = count_items_total(&server);
+		const size_t loaded_sticks = s14_entities(&server, ITEM_STICK, &bad);
+		const size_t loaded_bad = bad;
+		size_t sticks_after_q = 0, sticks_bad = 0, total_after_q = 0;
+		struct item_data q1 = {0}, q5 = {0}, q0 = {0};
+		if(cycle == 0) {
+			/* The fixture loads as Beta reads it: control x7, pinned x3,
+			 * placeholder Count 0. */
+			S14_CHECK(l0.id == 4 && l0.count == 7 && l0.nbt_record == 0);
+			S14_CHECK(l1.id == ITEM_STICK && l1.count == 3
+				   && item_data_pinned(&l1));
+			S14_CHECK(item_data_placeholder(&l5));
+			s14_q(&server, 1);
+			q1 = items[h1];
+			sticks_after_q = s14_entities(&server, ITEM_STICK, &sticks_bad);
+			/* Placeholder: a 0-size stack drops nothing. */
+			size_t before_placeholder_q = count_items_total(&server);
+			s14_q(&server, 5);
+			q5 = items[h5];
+			S14_CHECK(count_items_total(&server) == before_placeholder_q);
+			S14_CHECK(q5.id == l5.id && q5.count == 0
+				   && item_data_placeholder(&q5));
+			/* Unpinned control: Beta decrStackSize(slot, 1). */
+			s14_q(&server, 0);
+			q0 = items[h0];
+			S14_CHECK(q0.id == 4 && q0.count == 6 && q0.nbt_record == 0);
+			S14_CHECK(has_item_entity(&server, 4, 1));
+			/* One stick x1 in Beta's form; the slot keeps stick x2, now a
+			 * plain Beta stack (id/Count/Damage, nothing pinned). */
+			S14_CHECK(sticks_after_q == 1 && sticks_bad == 0);
+			S14_CHECK(q1.id == ITEM_STICK && q1.count == 2
+				   && q1.durability == 0 && q1.nbt_record == 0);
+		} else if(cycle == 1) {
+			/* Save and quit + reload: inventory and entities match. */
+			S14_CHECK(l0.id == 4 && l0.count == 6 && l0.nbt_record == 0);
+			S14_CHECK(l1.id == ITEM_STICK && l1.count == 2
+				   && l1.durability == 0 && l1.nbt_record == 0);
+			S14_CHECK(item_data_placeholder(&l5));
+			S14_CHECK(loaded_total == saved_total);
+			S14_CHECK(loaded_sticks == 1 && loaded_bad == 0);
+			/* Q until empty: one per press. */
+			s14_q(&server, 1);
+			S14_CHECK(items[h1].id == ITEM_STICK && items[h1].count == 1);
+			s14_q(&server, 1);
+			q1 = items[h1];
+			S14_CHECK(q1.id == 0 && q1.count == 0 && q1.nbt_record == 0);
+			s14_q(&server, 1); /* empty hand: no-op */
+			sticks_after_q = s14_entities(&server, ITEM_STICK, &sticks_bad);
+			S14_CHECK(sticks_after_q == 3 && sticks_bad == 0);
+		} else {
+			S14_CHECK(l0.id == 4 && l0.count == 6);
+			S14_CHECK(l1.id == 0 && l1.count == 0);
+			S14_CHECK(item_data_placeholder(&l5));
+			S14_CHECK(loaded_total == saved_total);
+			S14_CHECK(loaded_sticks == 3 && loaded_bad == 0);
+		}
+		total_after_q = count_items_total(&server);
+		bool saved_ok = server_local_test_checkpoint_live_world(&server, "c36");
+		saved_total = total_after_q;
+		printf("C36 cycle %d: loaded hb0=%u/%u/%u hb1=%u/%u/%u hb5=%u/%u/%u"
+			   " loaded_items=%zu loaded_sticks=%zu loaded_bad=%zu |"
+			   " after Q hb1=%u/%u/%u hb5=%u/%u/%u hb0=%u/%u/%u sticks=%zu"
+			   " sticks_bad=%zu items=%zu checkpoint=%d\n", cycle,
+			   l0.id, l0.count, l0.nbt_record, l1.id, l1.count, l1.nbt_record,
+			   l5.id, l5.count, l5.nbt_record, loaded_total, loaded_sticks,
+			   loaded_bad, q1.id, q1.count, q1.nbt_record, q5.id, q5.count,
+			   q5.nbt_record, q0.id, q0.count, q0.nbt_record, sticks_after_q,
+			   sticks_bad, total_after_q, (int)saved_ok);
+		fflush(stdout);
+		S14_CHECK(saved_ok);
+		discard_server(&server);
+		/* The unreadable placeholder record stays on disk verbatim. */
+		size_t unreadable = 0;
+		s11_saved_records(root, &unreadable);
+		S14_CHECK(unreadable == 1);
+	}
+	remove_world_dirs(root);
+	printf("S14 C36 QDROPPIN: %s\n", s14_failed ? "FAILED"
+		   : "Q drops one from a pinned stack like Beta, save+reload match OK");
+	fflush(stdout);
+	assert(!s14_failed);
+}
+
 int main(void) {
 	test_fixture_dir("test_death_screen_env_world", s_fixture_WORLD_ROOT, sizeof s_fixture_WORLD_ROOT);
 	assert(clin_init());
@@ -451,6 +1351,7 @@ int main(void) {
 	items_init();
 	test_death_exit_client_settlement();
 	test_death_layout();
+	test_death_layout_loading();
 	struct thread drain;
 	thread_create(&drain, drain_client, NULL, 64);
 
@@ -700,6 +1601,13 @@ int main(void) {
 	discard_server(&refused);
 	printf("S9 solo dispatch refusal acknowledgement, retained crafting, retry and stale press OK\n");
 	remove_world_dirs(WORLD_ROOT);
+	test_pinned_item_entities_stay_savable(WORLD_ROOT);
+	test_unreadable_inventory_never_makes_stone(WORLD_ROOT, 'A');
+	test_unreadable_inventory_never_makes_stone(WORLD_ROOT, 'B');
+	assert(!s11_failed);
+	test_pinned_stacks_are_never_spent(WORLD_ROOT);
+	test_pinned_stacks_never_change(WORLD_ROOT);
+	test_q_drops_one_from_pinned_stack(WORLD_ROOT);
 
 	drain_run = 0;
 	thread_join(&drain);

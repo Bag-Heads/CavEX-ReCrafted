@@ -36,6 +36,28 @@ struct chat_ring_state;
 void chat_hud_render(const struct chat_ring_state* ring, int x, int base_y,
 					 bool open, int max_lines);
 
+/* The CLOSED feed while playing (DESIGN-LOCK "Chat while playing",
+ * bD-fable-chat-feed.png; wave 2 of DESIGN-BUILD 11-22). Beta's lines, ages,
+ * fade, 9-unit pitch and band height are unchanged; only the horizontal
+ * place is the picture's:
+ *   - the block starts CHAT_FEED_X px into the 640 design frame (inside the
+ *     32 px safe margin) instead of Beta's 4 px;
+ *   - each line's band is as wide as ITS line: text + CHAT_FEED_BAND_PAD,
+ *     at least CHAT_FEED_BAND_MIN (Beta: one fixed 640 px strip);
+ *   - the text starts CHAT_FEED_TEXT_DX px inside the band.
+ * chat_hud_render draws this for open == false with `x` = the band's left
+ * edge; the open composer band (open == true) keeps Beta's fixed strip.
+ * chat_hud_feed_x gives that left edge for a view `width` px wide: frame
+ * offset + CHAT_FEED_X, moved left only as far as the longest visible line
+ * needs to end on screen (a stored line is never cut or rewrapped; a line of
+ * Beta's full 320-unit wrap width lands where Beta draws it, x = 4). */
+#define CHAT_FEED_X 34
+#define CHAT_FEED_BAND_MIN 330
+#define CHAT_FEED_BAND_PAD 10
+#define CHAT_FEED_TEXT_DX 4
+int chat_hud_feed_x(const struct chat_ring_state* ring, int width,
+					int max_lines);
+
 /* The OPEN composer's history band (docs/ui_design/chat-keyboard/SPEC.md,
  * "World remains live"): every line opaque, at most `max_lines`, and both the
  * strip AND the text clipped to `width` physical px instead of Beta's fixed

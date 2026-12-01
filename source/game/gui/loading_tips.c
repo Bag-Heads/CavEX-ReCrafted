@@ -1,5 +1,6 @@
 /* Copyright (c) 2026 CaveWii_v2 contributors. GPL-3.0-or-later. */
 #include "loading_tips.h"
+#include "loading_indicator.h"
 
 #include <limits.h>
 #include <string.h>
@@ -113,8 +114,22 @@ enum loading_reason loading_reason_get(unsigned owner) {
 		? owners[owner].reason : UNKNOWN;
 }
 
+static bool new_world_named, new_world_creative;
+void loading_reason_begin_new_world(bool creative) {
+	loading_reason_begin(0, NEW_WORLD);
+	new_world_named = true;
+	new_world_creative = creative;
+}
+bool loading_reason_new_world_mode(bool* creative) {
+	if(!new_world_named || !owners[0].active || owners[0].reason != NEW_WORLD)
+		return false;
+	if(creative) *creative = new_world_creative;
+	return true;
+}
+
 void loading_reason_begin(unsigned owner, enum loading_reason reason) {
 	if(owner >= LOADING_TIPS_OWNERS) return;
+	if(owner == 0) new_world_named = false;
 	struct tip_owner* p = &owners[owner];
 	/* Preserve only the bound local identity across episodes. */
 	int identity = p->identity;
@@ -124,6 +139,7 @@ void loading_reason_begin(unsigned owner, enum loading_reason reason) {
 
 void loading_reason_end(unsigned owner) {
 	if(owner >= LOADING_TIPS_OWNERS) return;
+	if(owner == 0) new_world_named = false;
 	struct tip_owner* p = &owners[owner];
 	p->active = p->visible = false;
 	p->reason = UNKNOWN;
@@ -245,9 +261,18 @@ bool loading_tips_layout(const struct loading_tip* tip,
 	const struct loading_tip_context* c, struct loading_tip_layout* out) {
 	if(!tip || !c || !out || c->width < 640) return false;
 	struct loading_tip_layout l = {0};
-	l.width = c->width < 854 ? 576 : 720;
-	l.x = (c->width - l.width) / 2;
-	l.icon = tip->item != 0 && !c->split_pane;
+	/* UI card 12: the tip sits in the loading column, directly under the bar
+	 * at the bar's x and width (loading_indicator.h loading_column_layout). */
+	struct loading_column column;
+	if(c->join_pane && c->split_pane)
+		loading_join_pane_layout(c->width, true, &column);
+	else
+		loading_column_layout(c->width, c->split_pane ? 240 : 480, &column);
+	l.width = column.width;
+	l.x = column.x;
+	/* UI card 12 r2 (the lock, bK-loading-split.png): the tip's item icon
+	 * shows in a split pane too. */
+	l.icon = tip->item != 0;
 	l.body_x = l.x + 16 + (l.icon ? 56 : 0);
 	int room = l.width - 32 - (l.icon ? 56 : 0);
 	int gap = text_width(" ", c), total = 0;
@@ -297,18 +322,46 @@ bool loading_tips_layout(const struct loading_tip* tip,
 				l.line_width[0] = first; l.line_width[1] = second;
 			}
 		}
-		if(!cut) return false;
 		l.lines = 2;
 	}
 	bool last_glyph = false;
-	for(unsigned k = 0; k < l.count; k++) {
-		l.tokens[k].line = k >= cut ? 1 : 0;
+	if(total > room && !cut) {
+		/* UI card 12 r2: two lines are not enough at the column's width.
+		 * Fill lines in order (a word never splits), then give a one-word
+		 * last line a second word from the line above when that fits. */
+		unsigned line = 0;
+		int width = 0;
+		for(unsigned k = 0; k < l.count; k++) {
+			int w = l.tokens[k].width;
+			if(w > room) return false;
+			if(width && width + gap + w > room) {
+				if(++line == LOADING_TIP_LINES_MAX) return false;
+				width = 0;
+			}
+			width += (width ? gap : 0) + w;
+			l.tokens[k].line = line;
+		}
+		l.lines = line + 1;
+		unsigned last = l.count - 1;
+		if(l.count >= 3 && l.tokens[last - 1].line != l.tokens[last].line
+		   && l.tokens[last - 2].line == l.tokens[last - 1].line
+		   && l.tokens[last - 1].width + gap + l.tokens[last].width <= room)
+			l.tokens[last - 1].line = l.tokens[last].line;
+		for(unsigned n = 0; n < l.lines; n++) l.line_width[n] = 0;
+		for(unsigned k = 0; k < l.count; k++) {
+			int* lw = &l.line_width[l.tokens[k].line];
+			*lw += (*lw ? gap : 0) + l.tokens[k].width;
+		}
+	} else {
+		for(unsigned k = 0; k < l.count; k++)
+			l.tokens[k].line = k >= cut ? 1 : 0;
+	}
+	for(unsigned k = 0; k < l.count; k++)
 		if(l.tokens[k].line == l.lines - 1 && l.tokens[k].glyph >= 0)
 			last_glyph = true;
-	}
 	l.height = 32 + (int)(l.lines - 1) * 24 + (last_glyph ? 20 : 16) + 8;
-	l.y = (c->split_pane ? 224 : 448) - l.height;
-	if(l.y < (c->split_pane ? 128 : 360)) return false;
+	l.y = column.tip_y;
+	if(l.y + l.height > column.bottom) return false;
 	*out = l;
 	return true;
 }
@@ -456,6 +509,7 @@ const struct loading_tip* loading_tips_tick(unsigned owner, uint64_t now_ms,
 		 || memcmp(p->context.glyph_width, c->glyph_width, sizeof c->glyph_width));
 	bool changed = !p->have_context || p->context.width != c->width
 		|| p->context.split_pane != c->split_pane
+		|| p->context.join_pane != c->join_pane
 		|| p->context.split_active != c->split_active
 		|| p->context.creative != c->creative || p->context.peaceful != c->peaceful
 		|| bindings_changed

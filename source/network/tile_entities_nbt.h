@@ -229,9 +229,14 @@ struct nbt_list* tile_entities_build(const struct chunk_tile_entities* te,
 									 int32_t chunk_x, int32_t chunk_z,
 									 void** arena_out);
 void tile_entities_build_free(void* arena);
-/* Merge an existing TileEntities list off-tree. Caller owns the returned node. */
+/* Merge an existing TileEntities list off-tree. Caller owns the returned node.
+ * ids (may be NULL) is the saved chunk's Blocks array (index x<<11|z<<7|y):
+ * with it, a Chest/Furnace/Trap record that has no row in current and whose
+ * block no longer hosts that kind is dropped, as Beta drops a destroyed
+ * container's tile entity (C33). NULL keeps the strict refusal. */
 nbt_node* tile_entities_preserve(const nbt_node* original,
-	const nbt_node* generated, const struct chunk_tile_entities* current, bool native, int32_t x, int32_t z);
+	const nbt_node* generated, const struct chunk_tile_entities* current, bool native, int32_t x, int32_t z,
+	const uint8_t* ids);
 
 // Parse a chunk's TileEntities TAG_LIST into out (mallocs exact-sized arrays;
 // free with tile_entities_parse_free). Unknown entries are skipped; malformed

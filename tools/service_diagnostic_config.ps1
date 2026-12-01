@@ -35,7 +35,7 @@ function Set-StagedServiceDiagnosticConfig {
     $readback = [IO.Path]::GetTempFileName()
     try {
         # CWD is loader-dependent; provision_wii_sd also maintains both copies.
-        foreach($remote in @("sd:/config.json", "sd:/apps/CavEX/config.json")) {
+        foreach($remote in @("sd:/apps/cavex-recrafted/config.json", "sd:/apps/cavex-recrafted/config.json")) {
             $common = @("-WiiHost", $WiiHost,
                 "-Port", "$Port", "-ConnectTimeoutSeconds", "$ConnectTimeoutSeconds")
             if($StageToken) { $common += @("-StageToken", $StageToken) }

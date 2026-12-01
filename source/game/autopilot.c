@@ -11,7 +11,13 @@
 
 #include "autopilot_keepup.h"
 #include "autopilot_unstick.h"
+#include "../entity/entity_local_player.h" /* FLYFIX: entity_local_player_fly_soak_active */
 #include "game_state.h"
+#include "hw_run.h"
+#include "soak_waypoint.h"
+#include "../platform/hw_telemetry.h"
+#include "../platform/time.h"
+#include "../network/piston_moving_transport.h"
 
 /* Probes follow the host client body through a world-payload view switch.
  * Before a body is bound, retain the legacy primary-world fallback. */
@@ -246,14 +252,92 @@ void autopilot_script_portal_patrol(const struct autopilot_portal_return_anchor*
  * Only ever consulted while a scripted driver asserts the walk -- see the call
  * site in autopilot_route_landing for why the config walkers must keep their
  * swimming behaviour. */
-static bool autopilot_route_wet_column(int x, int height, int z) {
+static bool autopilot_route_wet_column(struct world* w, int x, int height, int z) {
 	for(int y = height - 1; y <= height + 1; y++) {
-		struct block_data b = world_get_block(autopilot_world(), x, y, z);
+		struct block_data b = world_get_block(w, x, y, z);
 		if(autopilot_water(b) || b.type == BLOCK_LAVA_STILL
 		   || b.type == BLOCK_LAVA_FLOW)
 			return true;
 	}
 	return false;
+}
+
+/* ROBOTWADE (B23): may the SOAK walker stand at (x, height, z) with water only
+ * at its feet? True only when the feet cell is water, the footing below it is
+ * not a fluid (the caller's floor test then requires real collision there),
+ * and the head cell is not a fluid: standing depth is at most one block, the
+ * eyes (feet + 1.62) stay in the dry head cell, so the body neither swims nor
+ * drowns. Lava anywhere in the column is never wadeable. Movement through it
+ * is the game's own Beta water physics; this only admits the column. */
+static bool autopilot_route_wade_column(struct world* w, int x, int height, int z) {
+	struct block_data foot = world_get_block(w, x, height - 1, z);
+	struct block_data feet = world_get_block(w, x, height, z);
+	struct block_data head = world_get_block(w, x, height + 1, z);
+	return autopilot_water(feet) && !autopilot_water(foot)
+		&& !autopilot_water(head) && !autopilot_route_hazard(foot)
+		&& !autopilot_route_hazard(feet) && !autopilot_route_hazard(head);
+}
+
+/* ANCHOR-REPLAN diag: while a soak replan probes an edge, the landing checks
+ * report the furthest check each height reached and its cell. NULL (every
+ * other caller) records nothing; main-thread only, like the replan queue. */
+struct ap_landing_reject {
+	uint8_t reason;
+	int x, y, z, block;
+};
+static struct ap_landing_reject* s_landing_reject;
+
+static void ap_reject_note(struct world* w, uint8_t reason, int x, int y, int z) {
+	if(!s_landing_reject || reason <= s_landing_reject->reason)
+		return;
+	*s_landing_reject = (struct ap_landing_reject){reason, x, y, z,
+		reason == AUTOPILOT_REJECT_MISSING || !world_find_chunk(w, x, y, z)
+			? -1 : world_get_block(w, x, y, z).type};
+}
+
+static bool ap_piston_moving(void* ctx, w_coord_t x, w_coord_t y, w_coord_t z,
+	struct piston_moving_state* out) {
+	(void)ctx;
+	return client_piston_moving_query(x, y, z, out);
+}
+
+/* The block whose collision box actually meets `box`: the same cell range
+ * (one cell below the box, for fences/walls rising from below), the same
+ * getBoundingBox(collision) boxes and the same aabb_intersection test as
+ * world_aabb_intersection (world.c), which made the rejection. A rejection
+ * with no such box (cannot happen while both scans agree) is recorded as
+ * block -2, never as air. */
+static void ap_reject_collision(struct world* w, uint8_t reason,
+	struct AABB* box) {
+	if(!s_landing_reject || reason <= s_landing_reject->reason)
+		return;
+	w_coord_t min_x = floorf(box->x1), min_y = floorf(box->y1) - 1;
+	w_coord_t min_z = floorf(box->z1), max_x = ceilf(box->x2) + 1;
+	w_coord_t max_y = ceilf(box->y2) + 1, max_z = ceilf(box->z2) + 1;
+	for(w_coord_t x = min_x; x < max_x; x++)
+		for(w_coord_t z = min_z; z < max_z; z++)
+			for(w_coord_t y = min_y; y < max_y; y++) {
+				struct block_data blk = world_get_block(w, x, y, z);
+				if(!blocks[blk.type])
+					continue;
+				struct block_info info = {.block = &blk, .neighbours = NULL,
+					.x = x, .y = y, .z = z,
+					.get_piston_moving = ap_piston_moving};
+				size_t count = blocks[blk.type]->getBoundingBox(&info, true, NULL);
+				if(count == 0)
+					continue;
+				struct AABB bbox[count]; /* as world_aabb_intersection */
+				blocks[blk.type]->getBoundingBox(&info, true, bbox);
+				for(size_t k = 0; k < count; k++) {
+					aabb_translate(bbox + k, x, y, z);
+					if(aabb_intersection(box, bbox + k)) {
+						ap_reject_note(w, reason, x, y, z);
+						return;
+					}
+				}
+			}
+	*s_landing_reject = (struct ap_landing_reject){reason,
+		(int)floorf(box->x1), (int)floorf(box->y1), (int)floorf(box->z1), -2};
 }
 
 /* Lava/fire have no solid collision box. Sweep the player's full width in XZ,
@@ -262,6 +346,7 @@ static bool autopilot_route_wet_column(int x, int height, int z) {
  * and supporting cells: a lava surface cannot serve as safe footing. */
 static bool autopilot_route_sweep_hazard(struct entity* e, int x, int z,
 	float height) {
+	struct world* w = e->world ? e->world : autopilot_world();
 	float feet = e->pos[1] - 1.62F;
 	float start[2] = {e->pos[0], e->pos[2]};
 	float end[2] = {x + 0.5F, z + 0.5F};
@@ -293,8 +378,10 @@ static bool autopilot_route_sweep_hazard(struct entity* e, int x, int z,
 				continue;
 			for(int by = bottom; by <= top; by++)
 				if(autopilot_route_hazard(
-					   world_get_block(autopilot_world(), bx, by, bz)))
+					   world_get_block(w, bx, by, bz))) {
+					ap_reject_note(w, AUTOPILOT_REJECT_HAZARD, bx, by, bz);
 					return true;
+				}
 		}
 	}
 	return false;
@@ -311,9 +398,17 @@ static void autopilot_route_visit(struct autopilot_route_state* r, int x, int z)
 /* A one-cell controller waypoint needs a known landing, headroom and a clear
  * swept body. At most a one-block climb or two-block drop; no digging, snapping or physics
  * override. Check the raised path too, so a low canopy rejects a jump. */
-static bool autopilot_route_landing(struct entity* e, int x, int z, float* y) {
+static bool autopilot_route_landing_depth(struct entity* e, int x, int z, float* y,
+	bool reversible, int max_drop, bool soak_soul) {
+	struct world* w = e->world ? e->world : autopilot_world();
 	float feet = e->pos[1] - 1.62F;
 	int base = (int)floorf(feet + 0.05F);
+	/* Beta BlockSoulSand lowers grounded feet by 2/16. Only the soak walker
+	 * normalizes that support level for a nominal one-block departure. */
+	if(soak_soul && e->on_ground
+	   && world_get_block(w,(int)floorf(e->pos[0]),base,
+		   (int)floorf(e->pos[2])).type == BLOCK_SOULSAND)
+		base = (int)floorf(feet + 0.125F + 0.05F);
 	/* Is the body standing somewhere DRY right now? Only consulted by the
 	 * scripted-walker fluid rule below, and it is what keeps that rule from
 	 * becoming a trap -- see the call site.
@@ -324,8 +419,8 @@ static bool autopilot_route_landing(struct entity* e, int x, int z, float* y) {
 	 * split profiles -- all of them on a single Broadway core) that would be 24
 	 * block reads per probe bought for a rule they never evaluate. With the &&
 	 * they pay one bool read instead. */
-	bool body_dry = ap_script_walking()
-		&& !autopilot_route_wet_column((int)floorf(e->pos[0]), base,
+	bool body_dry = reversible && !soak_soul
+		&& !autopilot_route_wet_column(w, (int)floorf(e->pos[0]), base,
 									   (int)floorf(e->pos[2]));
 	/* THE SCRIPTED WALKER ONLY TAKES STEPS IT CAN TAKE BACK (push-0921/B16).
 	 * This probe climbs ONE block and drops TWO, so a walker can enter ground
@@ -335,10 +430,14 @@ static bool autopilot_route_landing(struct entity* e, int x, int z, float* y) {
 	 * (a forest pit, y 71 -> 67) both died of it with nothing dug nearby. Under
 	 * the seam a drop is accepted only if the climb back exists -- one block --
 	 * which makes every step reversible and the reachable ground closed. */
-	int lowest = ap_script_walking() ? base - 1 : base - 2;
+	int lowest = base - max_drop;
 	for(int height = base + 1; height >= lowest; height--) {
-		if(!world_find_chunk(autopilot_world(), x, height - 1, z))
+		if(!world_find_chunk(w, x, height - 1, z)) {
+			if(!soak_soul)
+				gstate.autopilot.route.missing_terrain = true;
+			ap_reject_note(w, AUTOPILOT_REJECT_MISSING, x, height - 1, z);
 			continue; /* Unknown cells have a stone collision fallback. */
+		}
 		if(autopilot_route_sweep_hazard(e, x, z, height))
 			continue;
 		/* THE SCRIPTED WALKER STAYS DRY (push-0921/B11). The arm below accepts
@@ -376,13 +475,35 @@ static bool autopilot_route_landing(struct entity* e, int x, int z, float* y) {
 		 * land behind it is dry and normally supplies a candidate anyway. A body
 		 * already standing in one may move through it, which is the only way
 		 * out. */
-		if(body_dry && autopilot_route_wet_column(x, height, z))
+		if(body_dry && autopilot_route_wet_column(w, x, height, z))
 			continue; /* body_dry already implies the walk assertion */
-		struct AABB floor = {x + 0.25F, height - 0.1F, z + 0.25F,
-			x + 0.75F, (float)height, z + 0.75F};
-		if(!world_aabb_intersection(autopilot_world(), &floor)
-		   && !autopilot_water(world_get_block(autopilot_world(), x, height-1, z)))
+		/* ROBOTWADE (B23): the soak walker, dry or wet, never takes a fluid
+		 * column except shallow water at its feet. Skipping (not returning)
+		 * keeps probing lower heights, so a water SURFACE above a wadeable
+		 * floor is passed over for that floor rather than ending the column. */
+		if(soak_soul && autopilot_route_wet_column(w, x, height, z)
+		   && !autopilot_route_wade_column(w, x, height, z)) {
+			if(s_landing_reject) {
+				int wy = height - 1;
+				while(wy < height + 1 && !autopilot_water(world_get_block(w,
+					x, wy, z)) && world_get_block(w, x, wy, z).type
+					!= BLOCK_LAVA_STILL && world_get_block(w, x, wy, z).type
+					!= BLOCK_LAVA_FLOW)
+					wy++;
+				ap_reject_note(w, AUTOPILOT_REJECT_WET, x, wy, z);
+			}
 			continue;
+		}
+		float floor_depth = soak_soul
+			&& world_get_block(w,x,height-1,z).type == BLOCK_SOULSAND
+			? 0.15F : 0.1F;
+		struct AABB floor = {x + 0.25F, height - floor_depth, z + 0.25F,
+			x + 0.75F, (float)height, z + 0.75F};
+		if(!world_aabb_intersection(w, &floor)
+		   && !autopilot_water(world_get_block(w, x, height-1, z))) {
+			ap_reject_note(w, AUTOPILOT_REJECT_FOOTING, x, height - 1, z);
+			continue;
+		}
 		bool clear = true, embedded = false;
 		for(int step = 0; step <= 4; step++) {
 			float t = step * 0.25F;
@@ -394,13 +515,14 @@ static bool autopilot_route_landing(struct entity* e, int x, int z, float* y) {
 			struct AABB body = {px - 0.299F, py + 0.01F, pz - 0.299F,
 				px + 0.299F, py + 1.799F, pz + 0.299F};
 			if(step == 0 && height <= feet)
-				embedded = world_aabb_intersection(autopilot_world(), &body);
+				embedded = world_aabb_intersection(w, &body);
 			/* A populated tree can enclose the already admitted spawn. Its
 			 * current overlap is not evidence that every exit is blocked.
 			 * Require a free destination; ordinary collision still resolves
 			 * the movement out of the embedded body, with no position write. */
 			if((!embedded || step == 4)
-			   && world_aabb_intersection(autopilot_world(), &body)) {
+			   && world_aabb_intersection(w, &body)) {
+				ap_reject_collision(w, AUTOPILOT_REJECT_COLLISION, &body);
 				clear = false;
 				break;
 			}
@@ -411,6 +533,21 @@ static bool autopilot_route_landing(struct entity* e, int x, int z, float* y) {
 		}
 	}
 	return false;
+}
+
+static bool autopilot_route_landing(struct entity* e, int x, int z, float* y,
+	bool reversible, bool escape) {
+	/* ROBOTESCAPE-SP8: only after all ordinary candidates fail, a grounded
+	 * nonscript walker may walk off a checked three-block ledge, without a
+	 * jump. Beta 1.7.3-LTS EntityLiving.fall (local server decompile421-432):
+	 * damage = ceil(fallDistance - 3.0F), applied only when positive. Thus
+	 * three blocks is the zero-damage limit; do not widen it. Normal route
+	 * ranking, scripted reversible routes and soak routes retain their bounds. */
+	if(!autopilot_route_landing_depth(e, x, z, y, reversible,
+		reversible ? 1 : escape ? 3 : 2, false))
+		return false;
+	/* Fractional support must not turn a nominal three-block drop into more. */
+	return !escape || e->pos[1] - 1.62F - *y <= 3.0F;
 }
 
 static void autopilot_probe_route(struct entity* e) {
@@ -427,51 +564,95 @@ static void autopilot_probe_route(struct entity* e) {
 		r->has_target = false;
 	}
 	if(!r->has_target) {
+		r->escape_target = false;
+		r->missing_terrain = false;
 		int x = (int)floorf(e->pos[0]), z = (int)floorf(e->pos[2]);
 		autopilot_route_visit(r, x, z);
 		/* Fixed +Z preference, then detours and retreat. Recent-cell cost
 		 * prevents both a reverse/forward loop and a repeated unsafe ledge. */
 		static const int dirs[8][2] = {{0,1},{-1,1},{1,1},{-1,0},{1,0},
 			{-1,-1},{1,-1},{0,-1}};
-		unsigned best = UINT32_MAX;
-		for(unsigned i = 0; i < 8; i++) {
-			int nx = x + dirs[i][0], nz = z + dirs[i][1];
-			float height;
-			if(!autopilot_route_landing(e, nx, nz, &height))
-				continue;
-			/* The table's own order for every config consumer; while the
-			 * runtime seam owns the walk, the candidate's alignment with the
-			 * heading the caller asked for. Same 0..7 domain either way, so
-			 * the recent-cell penalty below keeps its exact weight. */
-			unsigned cost = ap_script_route_rank(dirs, 8u, i);
-			for(unsigned age = 0; age < r->count; age++) {
-				unsigned k = (r->next + AUTOPILOT_ROUTE_HISTORY - 1 - age)
-					% AUTOPILOT_ROUTE_HISTORY;
-				if(r->recent_x[k] == nx && r->recent_z[k] == nz) {
-					cost += 8 * (AUTOPILOT_ROUTE_HISTORY - age);
-					break;
+		for(unsigned attempt = 0; attempt < 2 && !r->has_target; attempt++) {
+			/* Preserve every original one/two-block choice. The extra descent
+			 * exists only to escape a dry grounded no-target pocket. */
+			if(attempt && (!e->on_ground || gstate.autopilot.water
+				|| ap_script_walking()))
+				break;
+			unsigned best = UINT32_MAX;
+			for(unsigned i = 0; i < 8; i++) {
+				int nx = x + dirs[i][0], nz = z + dirs[i][1];
+				float height;
+				if(!autopilot_route_landing(e, nx, nz, &height, ap_script_walking(), attempt != 0))
+					continue;
+				if(attempt) {
+					/* Screen the settled body's extra step, including diagonal overlap. */
+					struct world* w = e->world ? e->world : autopilot_world();
+					bool hazard = false;
+					for(int sx = 0; sx <= abs(dirs[i][0]); sx++)
+						for(int sz = 0; sz <= abs(dirs[i][1]); sz++)
+							for(int by = (int)height; by <= (int)floorf(height + 1.799F); by++)
+								if(autopilot_route_hazard(world_get_block(w,
+									nx + sx * dirs[i][0], by, nz + sz * dirs[i][1])))
+									hazard = true;
+					if(hazard)
+						continue;
 				}
-			}
-			if(cost < best) {
-				best = cost;
-				r->x = nx + 0.5F; r->y = height; r->z = nz + 0.5F;
-				r->has_target = true;
+				/* The table's own order for every config consumer; while the
+				 * runtime seam owns the walk, the candidate's alignment with the
+				 * heading the caller asked for. Same 0..7 domain either way, so
+				 * the recent-cell penalty below keeps its exact weight. */
+				unsigned cost = ap_script_route_rank(dirs, 8u, i);
+				for(unsigned age = 0; age < r->count; age++) {
+					unsigned k = (r->next + AUTOPILOT_ROUTE_HISTORY - 1 - age)
+						% AUTOPILOT_ROUTE_HISTORY;
+					if(r->recent_x[k] == nx && r->recent_z[k] == nz) {
+						cost += 8 * (AUTOPILOT_ROUTE_HISTORY - age);
+						break;
+					}
+				}
+				if(cost < best) {
+					best = cost;
+					r->escape_target = attempt != 0;
+					r->x = nx + 0.5F; r->y = height; r->z = nz + 0.5F;
+					r->has_target = true;
+				}
 			}
 		}
 		r->ticks = 0;
 	}
 	dx = r->x - e->pos[0]; dz = r->z - e->pos[2];
-	/* Only the live scripted walker crosses a lower waypoint while its body
-	 * still rests on the higher edge. Ordinary config walkers retain their
-	 * frozen brake here; after the script becomes airborne it brakes above
-	 * the verified landing and lets gravity settle it. */
+	/* The extra three-block escape must clear its grounded rear edge before
+	 * braking: sneak would clamp it on that ledge forever. Preserve ordinary
+	 * one/two-block braking; once airborne, brake above the checked landing. */
 	gstate.autopilot.brake = !r->has_target
 		|| (dx*dx + dz*dz < 0.12F && feet > r->y + 0.3F
-			&& (!ap_script_walking() || !e->on_ground));
+			&& ((!ap_script_walking() && !r->escape_target)
+				|| !e->on_ground));
 	gstate.autopilot.route_jump = gstate.autopilot.water;
 	if(r->has_target) {
 		gstate.autopilot.yaw = atan2f(r->x - e->pos[0], r->z - e->pos[2]);
 		gstate.autopilot.route_jump |= r->y > feet + 0.1F;
+	}
+	if(gstate.autopilot.brake && !r->has_target
+		&& e->data.local_player.capture_input && !r->missing_terrain) {
+		if(r->stuck_ticks < UINT32_MAX)
+			r->stuck_ticks++;
+	} else {
+		r->stuck_ticks = 0;
+	}
+	/* One bounded robot record per second, outside the heartbeat ABI. An
+	 * explicit target bit distinguishes a route deadlock from normal braking
+	 * above a checked landing. Dormant without telemetry. */
+	if(gstate.autopilot.tick % 20 == 0 && hw_telemetry_active()) {
+		char line[192];
+		snprintf(line, sizeof line,
+			"{\"event\":\"robot_route\",\"up_ms\":%llu,\"tick\":%d,"
+			"\"brake\":%s,\"has_target\":%s,\"capture\":%s,\"stuck_ticks\":%u}",
+			(unsigned long long)time_diff_ms((ptime_t){0}, time_get()),
+			gstate.autopilot.tick, gstate.autopilot.brake ? "true" : "false",
+			r->has_target ? "true" : "false",
+			e->data.local_player.capture_input ? "true" : "false", r->stuck_ticks);
+		(void)hw_telemetry_emit_observer(line);
 	}
 	/* Publish heading with this tick's buttons, before walking physics. Camera
 	 * attachment runs only once after a rendered frame's catch-up ticks. */
@@ -479,10 +660,400 @@ static void autopilot_probe_route(struct entity* e) {
 	e->orient[1] = gstate.autopilot.pitch;
 }
 
+/* Only armed soak runs read planned paths. The existing local terrain probe
+ * checks every live edge again: decoration/load history can differ from the PC
+ * capture. Recovery changes ordinary input, never position, velocity or blocks. */
+struct soak_route {
+    struct autopilot_route_state local;
+    struct soak_waypoint points;
+    bool enabled, reported;
+    int detour_x[16], detour_y[16], detour_z[16];
+    unsigned detour_count, detour_at;
+};
+static struct soak_route s_soak_route[2];
+static struct autopilot_soak_input s_soak_input[2];
+static struct autopilot_replan_diag s_replan_diag[2];
+
+static bool soak_route_landing(struct entity* e, int x, int z, float* height) {
+    struct world* w=e->world;
+    if(!autopilot_route_landing_depth(e,x,z,height,true,3,true)) return false;
+    if(autopilot_route_wet_column(w,x,(int)*height,z)
+       && !autopilot_route_wade_column(w,x,(int)*height,z)) {
+        ap_reject_note(w,AUTOPILOT_REJECT_WET,x,(int)*height,z);
+        return false;
+    }
+    float feet=e->pos[1]-1.62F;
+    if(*height > feet+0.1F) {
+        /* EntityLiving.jump .42F, gravity -.08D and drag*.98F reach ~1.2522
+         * above the floor. Check the full1.8-high body at that apex, including
+         * newly changed canopies/overhangs. The ordinary probe stays unchanged. */
+        struct AABB apex={fminf(e->pos[0],x+0.5F)-0.3F,*height+1.799F,
+            fminf(e->pos[2],z+0.5F)-0.3F,fmaxf(e->pos[0],x+0.5F)+0.3F,
+            feet+3.06F,fmaxf(e->pos[2],z+0.5F)+0.3F};
+        if(world_aabb_intersection(w,&apex)) {
+            ap_reject_collision(w,AUTOPILOT_REJECT_APEX,&apex);
+            return false;
+        }
+    }
+    return true;
+}
+
+void autopilot_soak_reset(void) {
+    for(unsigned p = 0; p < 2; p++) soak_waypoint_close(&s_soak_route[p].points);
+    memset(s_soak_route, 0, sizeof s_soak_route);
+    memset(s_soak_input, 0, sizeof s_soak_input);
+    memset(s_replan_diag, 0, sizeof s_replan_diag);
+}
+void autopilot_soak_enable(unsigned player) {
+    if(player < 2) s_soak_route[player].enabled = true;
+}
+bool autopilot_soak_get_status(unsigned player, struct autopilot_soak_status* out) {
+    if(player >= 2 || !out) return false;
+    const struct soak_waypoint* p=&s_soak_route[player].points;
+    *out=(struct autopilot_soak_status){.waypoint=p->index,.recoveries=p->recoveries,
+        .started=p->started,.failed=p->failed,.ended=p->ended,.error=p->error};
+    return p->count > 0 || p->failed;
+}
+bool autopilot_soak_load_players(const char* prefix, const char* build, int64_t seed,
+    unsigned seconds, unsigned players, bool split_dimensions) {
+    autopilot_soak_reset();
+    if(players < 1 || players > 2 || (split_dimensions && players != 2)) return false;
+    for(unsigned p = 0; p < players; p++) {
+        char path[256];
+        int n = snprintf(path, sizeof(path), "%s.p%u.route", prefix, p);
+        if(n < 0 || (size_t)n >= sizeof(path)
+           || !soak_waypoint_open(&s_soak_route[p].points, path, build, seed, p,
+               p == 1 && split_dimensions ? -1 : 0, seconds)) {
+            fprintf(stderr, "[soak_route] REFUSED player=%u reason=%s\n", p,
+                s_soak_route[p].points.error ? s_soak_route[p].points.error : "path_length");
+            autopilot_soak_reset();
+            return false;
+        }
+    }
+    s_soak_route[0].enabled = !split_dimensions;
+    return true;
+}
+bool autopilot_soak_load(const char* prefix, const char* build, int64_t seed,
+    unsigned seconds, bool split_dimensions) {
+    return autopilot_soak_load_players(prefix,build,seed,seconds,
+        split_dimensions ? 2u : 1u,split_dimensions);
+}
+static void soak_route_event_diag(unsigned player, const char* kind,
+    const struct autopilot_replan_diag* diag) {
+    struct soak_waypoint* s = &s_soak_route[player].points;
+    /* The unchanged row prefix (< 256 B) plus the bounded, ungraded replan
+     * object (<= 684 B) on local_replan* rows; observer limit is 2303 B. */
+    static char line[1024], replan[768]; /* main-thread only */
+    size_t extra=diag ? autopilot_replan_diag_format(diag,replan,sizeof replan) : 0;
+    snprintf(line, sizeof(line), "{\"event\":\"soak_route\",\"player\":%u,"
+        "\"dimension\":%d,\"kind\":\"%s\",\"waypoint\":%u,\"recoveries\":%u%s%s}",
+        player, s->dimension, kind, s->index, s->recoveries,
+        extra ? "," : "", extra ? replan : "");
+    fprintf(stderr, "[soak_route] %s\n", line);
+    (void)hw_telemetry_emit_observer_retry(line);
+}
+static void soak_route_event(unsigned player, const char* kind) {
+    soak_route_event_diag(player, kind, NULL);
+}
+
+/* Resident-only BFS. A later waypoint is skipped only when a continuous,
+ * live collision-checked WALK connects to it. Fixed admission fails closed. */
+/* ANCHOR-REPLAN diag: keep the AUTOPILOT_REPLAN_DIAG_CELLS distinct
+ * rejecting cells nearest (XZ) the current waypoint; count every rejection. */
+static void soak_replan_note(struct autopilot_replan_diag* d,
+    const struct ap_landing_reject* r) {
+    if(r->reason == AUTOPILOT_REJECT_NONE || r->reason >= AUTOPILOT_REJECT_COUNT) return;
+    d->rejects[r->reason]++;
+    for(unsigned i=0;i<d->cell_count;i++)
+        if(d->cells[i].x == r->x && d->cells[i].y == r->y && d->cells[i].z == r->z
+           && d->cells[i].reason == r->reason) return;
+    struct autopilot_replan_cell c={r->x,r->y,r->z,r->block,r->reason};
+    long ddx=(long)r->x-d->waypoint[0], ddz=(long)r->z-d->waypoint[2];
+    long dist=ddx*ddx+ddz*ddz;
+    unsigned at=d->cell_count;
+    if(at == AUTOPILOT_REPLAN_DIAG_CELLS) {
+        long worst=-1; at=0;
+        for(unsigned i=0;i<d->cell_count;i++) {
+            long ix=(long)d->cells[i].x-d->waypoint[0], iz=(long)d->cells[i].z-d->waypoint[2];
+            if(ix*ix+iz*iz > worst) { worst=ix*ix+iz*iz; at=i; }
+        }
+        if(dist >= worst) return; /* ties keep the earlier (shallower) cell */
+    } else {
+        d->cell_count++;
+    }
+    d->cells[at]=c;
+}
+
+static bool soak_route_replan_search(struct soak_route* st, struct entity* e,
+    struct autopilot_replan_diag* d);
+
+static bool soak_route_replan(struct soak_route* st, struct entity* e,
+    struct autopilot_replan_diag* d) {
+    memset(d,0,sizeof(*d));
+    d->goal_target=d->goal_depth=-1;
+    d->grounded=e->on_ground;
+    d->start[0]=(int)floorf(e->pos[0]);
+    d->start[1]=(int)floorf(e->pos[1]-1.62F+0.05F);
+    d->start[2]=(int)floorf(e->pos[2]);
+    d->waypoint[0]=st->points.x;d->waypoint[1]=st->points.y;d->waypoint[2]=st->points.z;
+    bool found=soak_route_replan_search(st,e,d);
+    s_landing_reject=NULL;
+    return found;
+}
+
+static bool soak_route_replan_search(struct soak_route* st, struct entity* e,
+    struct autopilot_replan_diag* d) {
+    struct soak_waypoint* p = &st->points;
+    struct node { int x,y,z,parent,depth; };
+    static struct node queue[512]; /* main-thread only, no allocator */
+    int tx[17]={p->x}, ty[17]={p->y}, tz[17]={p->z};
+    unsigned targets=1;
+    long saved=ftell(p->file);
+    /* Same early exit as before; the diag only names which test failed. */
+    if(saved < 0 || !e->on_ground) {
+        d->exit=!e->on_ground ? AUTOPILOT_REPLAN_NOT_GROUNDED : AUTOPILOT_REPLAN_ROUTE_FILE;
+        return false;
+    }
+    while(targets < 17 && p->index+targets-1 < p->count) {
+        int64_t x,y,z;
+        if(!soak_waypoint_integer(p->file,-30000000,30000000,&x)
+           || !soak_waypoint_integer(p->file,1,124,&y)
+           || !soak_waypoint_integer(p->file,-30000000,30000000,&z)) break;
+        tx[targets]=(int)x;ty[targets]=(int)y;tz[targets]=(int)z;targets++;
+    }
+    d->targets=targets;
+    if(fseek(p->file,saved,SEEK_SET)) { d->exit=AUTOPILOT_REPLAN_ROUTE_FILE; return false; }
+    queue[0]=(struct node){(int)floorf(e->pos[0]),
+        (int)floorf(e->pos[1]-1.62F+0.05F),(int)floorf(e->pos[2]),-1,0};
+    unsigned count=1;
+    int goal=-1, target=-1;
+    static const int dirs[4][2]={{0,1},{1,0},{0,-1},{-1,0}};
+    for(unsigned head=0;head<count;head++) {
+        struct node n=queue[head];
+        for(unsigned k=0;k<targets;k++)
+            if((int)k > target && n.x == tx[k] && n.y == ty[k] && n.z == tz[k]) {
+                target=(int)k;goal=(int)head;
+            }
+        if(n.depth == 16) { d->depth_capped++; continue; }
+        struct entity probe=*e;
+        probe.pos[0]=n.x+0.5F;probe.pos[1]=n.y+1.62F;probe.pos[2]=n.z+0.5F;
+        for(unsigned k4=0;k4<4;k4++) {
+            int nx=n.x+dirs[k4][0],nz=n.z+dirs[k4][1];float y;
+            if(abs(nx-queue[0].x)>8 || abs(nz-queue[0].z)>8) { d->range_skipped++; continue; }
+            struct ap_landing_reject rej={0};
+            s_landing_reject=&rej;
+            bool landed=soak_route_landing(&probe,nx,nz,&y);
+            s_landing_reject=NULL;
+            if(!landed) { soak_replan_note(d,&rej); continue; }
+            bool visited=false;
+            for(unsigned k=0;k<count;k++)
+                if(queue[k].x==nx && queue[k].y==(int)y && queue[k].z==nz) { visited=true;break; }
+            if(visited) continue;
+            if(count == 512) { d->nodes=count; d->exit=AUTOPILOT_REPLAN_NODE_CAP; return false; }
+            queue[count++]=(struct node){nx,(int)y,nz,(int)head,n.depth+1};
+        }
+    }
+    d->nodes=count;
+    d->goal_target=target;
+    d->goal_depth=goal < 0 ? -1 : queue[goal].depth;
+    if(goal < 0) { d->exit=AUTOPILOT_REPLAN_EXHAUSTED; return false; }
+    if(queue[goal].depth == 0) { d->exit=AUTOPILOT_REPLAN_AT_START; return false; }
+    st->detour_count=(unsigned)queue[goal].depth;st->detour_at=0;
+    for(int n=goal;n>0;n=queue[n].parent) {
+        unsigned at=(unsigned)queue[n].depth-1;
+        st->detour_x[at]=queue[n].x;st->detour_y[at]=queue[n].y;st->detour_z[at]=queue[n].z;
+    }
+    for(int k=0;k<target;k++)
+        if(!soak_waypoint_read(p)) { d->exit=AUTOPILOT_REPLAN_SKIP_READ; return false; }
+    memset(&st->local,0,sizeof(st->local));
+    d->exit=AUTOPILOT_REPLAN_FOUND;
+    return true;
+}
+
+static const char* const s_replan_exit_names[AUTOPILOT_REPLAN_EXIT_COUNT]={
+    "none","found","not_grounded","route_file","node_cap","exhausted",
+    "at_start","skip_read"};
+static const char* const s_reject_names[AUTOPILOT_REJECT_COUNT]={
+    "none","missing","hazard","wet","footing","collision","apex"};
+const char* autopilot_replan_exit_name(unsigned exit) {
+    return exit < AUTOPILOT_REPLAN_EXIT_COUNT ? s_replan_exit_names[exit] : "invalid";
+}
+const char* autopilot_landing_reject_name(unsigned reason) {
+    return reason < AUTOPILOT_REJECT_COUNT ? s_reject_names[reason] : "invalid";
+}
+bool autopilot_soak_replan_diag(unsigned player, struct autopilot_replan_diag* out) {
+    if(player >= 2 || !out || s_replan_diag[player].exit == AUTOPILOT_REPLAN_NONE)
+        return false;
+    *out=s_replan_diag[player];
+    return true;
+}
+/* Saturated (4 cells, every value 10-11 characters) the object is 684 B,
+ * inside the 768-B buffer (test_soak_replan_diag_exits checks it). */
+size_t autopilot_replan_diag_format(const struct autopilot_replan_diag* d,
+    char* dst, size_t cap) {
+    if(!d || !dst || !cap) return 0;
+    int n=snprintf(dst,cap,"\"replan\":{\"v\":1,\"exit\":\"%s\",\"grounded\":%s,"
+        "\"start\":[%d,%d,%d],\"waypoint\":[%d,%d,%d],\"targets\":%u,\"nodes\":%u,"
+        "\"depth_capped\":%u,\"range_skipped\":%u,\"goal_target\":%d,\"goal_depth\":%d,"
+        "\"rejects\":{\"missing\":%u,\"hazard\":%u,\"wet\":%u,\"footing\":%u,"
+        "\"collision\":%u,\"apex\":%u},\"cells\":[",
+        autopilot_replan_exit_name(d->exit),d->grounded ? "true" : "false",
+        d->start[0],d->start[1],d->start[2],d->waypoint[0],d->waypoint[1],d->waypoint[2],
+        d->targets,d->nodes,d->depth_capped,d->range_skipped,d->goal_target,d->goal_depth,
+        d->rejects[AUTOPILOT_REJECT_MISSING],d->rejects[AUTOPILOT_REJECT_HAZARD],
+        d->rejects[AUTOPILOT_REJECT_WET],d->rejects[AUTOPILOT_REJECT_FOOTING],
+        d->rejects[AUTOPILOT_REJECT_COLLISION],d->rejects[AUTOPILOT_REJECT_APEX]);
+    if(n < 0 || (size_t)n >= cap) { dst[0]='\0'; return 0; }
+    size_t used=(size_t)n;
+    for(unsigned i=0;i<d->cell_count && i<AUTOPILOT_REPLAN_DIAG_CELLS;i++) {
+        n=snprintf(dst+used,cap-used,"%s[%d,%d,%d,%d,\"%s\"]",i ? "," : "",
+            d->cells[i].x,d->cells[i].y,d->cells[i].z,d->cells[i].block,
+            autopilot_landing_reject_name(d->cells[i].reason));
+        if(n < 0 || (size_t)n >= cap-used) { dst[0]='\0'; return 0; }
+        used+=(size_t)n;
+    }
+    n=snprintf(dst+used,cap-used,"]}");
+    if(n < 0 || (size_t)n >= cap-used) { dst[0]='\0'; return 0; }
+    return used+(size_t)n;
+}
+
+bool autopilot_soak_step_ms(unsigned player, struct entity* e, uint32_t now,
+    struct autopilot_soak_input* out) {
+    if(!hw_run_soak_seconds() || player >= 2 || !out) return false;
+    memset(out, 0, sizeof(*out));
+    s_soak_input[player] = *out;
+    struct soak_route* st = &s_soak_route[player];
+    struct soak_waypoint* points = &st->points;
+    if(!st->enabled || !e || e->on_server || !e->world) return true;
+    if(e->health <= 0) soak_waypoint_fail(points, "walker_died");
+    bool recover = false;
+    struct world* owned_world = e->world;
+    bool active = soak_waypoint_target(points, owned_world->dimension,
+        e->pos[0], e->pos[1]-1.62F, e->pos[2], now, e->on_ground,
+        &out->yaw, &out->forward, &out->jump, &out->sneak, &recover);
+    if(points->failed) {
+        if(!st->reported) {
+            st->reported = true; soak_route_event(player, points->error);
+            hw_telemetry_emit_profile_done(points->error ? points->error : "soak_route_failed");
+        }
+        return true;
+    }
+    if(!active) return true;
+    if(recover) {
+        memset(&st->local, 0, sizeof(st->local));
+        bool found=soak_route_replan(st,e,&s_replan_diag[player]);
+        soak_route_event_diag(player, found ? "local_replan" : "local_replan_no_path",
+            &s_replan_diag[player]);
+    }
+    /* ROBOTWADE: is the body standing in (wadeable) water? Flowing water adds
+     * Beta's 0.014 impulse every tick (entity_handle_water_movement), more
+     * than a sneaking walker's in-water acceleration (0.3 x 0.02), so the
+     * walker never sneaks in water (arrival braking below). */
+    bool wading=autopilot_water(world_get_block(owned_world,(int)floorf(e->pos[0]),
+        (int)floorf(e->pos[1]-1.62F+0.05F),(int)floorf(e->pos[2])));
+    if(!out->forward) {
+        s_soak_input[player] = *out; return true;
+    }
+    struct autopilot_route_state* r = &st->local;
+    float feet = e->pos[1]-1.62F;
+    float dx = r->x-e->pos[0], dz = r->z-e->pos[2];
+    bool arrived=r->has_target && dx*dx+dz*dz < 0.0144F && e->on_ground
+        && fabsf(feet-r->y) < 0.3F;
+    if(r->has_target && (arrived || ++r->ticks >= 40)) {
+        autopilot_route_visit(r, (int)floorf(r->x), (int)floorf(r->z));
+        if(st->detour_at < st->detour_count) {
+            if(arrived) st->detour_at++;
+            else st->detour_count=st->detour_at=0;
+        }
+        r->has_target = false;
+    }
+    if(!r->has_target) {
+        int x = (int)floorf(e->pos[0]), z = (int)floorf(e->pos[2]);
+        static const int dirs[4][2] = {{0,1},{1,0},{0,-1},{-1,0}};
+        float best = 1.0e9F;
+        /* A portal arrival or an admitted start may be off-center within its
+         * first cell. Reach that checked center before choosing an exit cell. */
+        if(!st->detour_count && x == points->x && z == points->z) {
+            float height;
+            if(soak_route_landing(e,x,z,&height) && fabsf(height-points->y) < 0.3F) {
+                r->x=x+0.5F;r->y=height;r->z=z+0.5F;r->has_target=true;
+            }
+        }
+        if(!r->has_target && st->detour_at < st->detour_count) {
+            unsigned at=st->detour_at;
+            float height;
+            if(soak_route_landing(e,st->detour_x[at],st->detour_z[at],&height)
+               && fabsf(height-st->detour_y[at]) < 0.3F) {
+                r->x=st->detour_x[at]+0.5F;r->y=height;r->z=st->detour_z[at]+0.5F;
+                r->has_target=true;
+            } else {
+                st->detour_count=st->detour_at=0;
+            }
+        }
+        bool use_greedy=!r->has_target;
+        for(unsigned i = 0; use_greedy && i < 4; i++) {
+            int nx=x+dirs[i][0], nz=z+dirs[i][1]; float height;
+            if(!soak_route_landing(e, nx, nz, &height)) continue;
+            if(nx == points->x && nz == points->z && fabsf(height-points->y) > 0.3F)
+                continue; /* same column in a different cave layer is not arrival */
+            float cost = hypotf(points->x-nx, points->z-nz);
+            if(nx != points->x || nz != points->z)
+                for(unsigned age = 0; age < r->count; age++) {
+                    unsigned k=(r->next+AUTOPILOT_ROUTE_HISTORY-1-age)%AUTOPILOT_ROUTE_HISTORY;
+                    if(r->recent_x[k] == nx && r->recent_z[k] == nz) { cost+=16; break; }
+                }
+            if(cost < best) {
+                best=cost; r->x=nx+0.5F; r->y=height; r->z=nz+0.5F; r->has_target=true;
+            }
+        }
+        r->ticks=0;
+    }
+    if(r->has_target) {
+        float checked_height;
+        if(!soak_route_landing(e,(int)floorf(r->x),(int)floorf(r->z),&checked_height)
+           || fabsf(checked_height-r->y) > 0.3F) {
+            r->has_target=false; /* cached targets do not bypass live geometry */
+            st->detour_count=st->detour_at=0;
+        }
+    }
+    dx=r->x-e->pos[0]; dz=r->z-e->pos[2];
+    out->forward=r->has_target;
+    if(r->has_target) {
+        out->yaw=atan2f(dx,dz);
+        out->jump=r->y > feet+0.1F;
+        /* Use this live edge's landing, including detours: grounded sneak
+         * would prevent an admitted descent from leaving its upper ledge. */
+        out->sneak=r->y < feet-0.1F ? !e->on_ground
+            : !wading && dx*dx+dz*dz < 0.0625F; /* ...and never sneaks in water */
+    } else {
+        out->jump=false;
+        out->sneak=true;
+    }
+    s_soak_input[player]=*out;
+    e->orient[0]=out->yaw;
+    return true;
+}
+
+bool autopilot_soak_step(unsigned player, struct entity* e, uint32_t tick,
+    struct autopilot_soak_input* out) {
+    (void)tick;
+    return autopilot_soak_step_ms(player, e,
+        (uint32_t)time_diff_ms((ptime_t){0}, time_get()), out);
+}
+
 // One scripted tick: angle the camera down to frame the terrain surface (and the cheap LOD
 // skin/skirt mesh), and slowly drift the yaw so the player walks a wide arc -- continuously
 // entering NEW chunks (streaming/evict churn) while the view sweeps the surrounding terrain.
 void autopilot_tick(void) {
+	/* FLYFIX (Wii b2_fly76): while the debug.fly_soak_minutes hold runs,
+	 * the hold owns heading and every movement input. This walker's mode-0
+	 * yaw drift (t * 0.005 below) published into orient[0] each tick and
+	 * the body flew circles near spawn. The hold also disarms the walker at
+	 * arm time; this yield covers a walker re-armed or ticked while the
+	 * host walk is suspended (no movement credit), when the hold cannot
+	 * re-lock the heading itself. */
+	if(entity_local_player_fly_soak_active())
+		return;
 	gstate.autopilot.tick++;
 
 	// Aim mode (debug.autopilot=aim): hold the EXACT look authored from config at init
@@ -560,6 +1131,17 @@ void autopilot_tick(void) {
 		// runtime seam's requested heading while a scripted driver owns the
 		// walker (push-0921/B7, autopilot.h's autopilot_script_walk comment).
 		gstate.autopilot.yaw = ap_script_walk_yaw();
+		if(hw_run_soak_seconds() && !ap_script_owns()) {
+			struct autopilot_soak_input input;
+			if(autopilot_soak_step(0, gstate.players[0].local_player,
+				(uint32_t)t, &input)) {
+				gstate.autopilot.yaw = input.yaw;
+				gstate.autopilot.brake = !input.forward;
+				gstate.autopilot.route_jump = input.jump;
+				gstate.autopilot.water = false;
+				return;
+			}
+		}
 		if(gstate.autopilot.terrain_safe && gstate.players[0].local_player) {
 			autopilot_probe_route(gstate.players[0].local_player);
 			return;
@@ -645,6 +1227,12 @@ bool autopilot_force_button(enum input_button b, bool* out) {
 		if(b == IB_JUMP) { *out = false; return true; }
 	}
 
+	if(hw_run_soak_seconds() && !ap_script_owns()) {
+		if(b == IB_FORWARD) { *out = !gstate.autopilot.brake; return true; }
+		if(b == IB_JUMP) { *out = gstate.autopilot.route_jump; return true; }
+		if(b == IB_SNEAK) { *out = s_soak_input[0].sneak; return true; }
+	}
+
 	// Death recovery: script the SAME held-click a human uses on screen_death's
 	// Respawn button (game_state.h's death_screen_ticks comment has the full root
 	// cause). This is the one screen-driving exception to the "never force a
@@ -716,6 +1304,22 @@ bool autopilot_force_button(enum input_button b, bool* out) {
 		// (autopilot_keepup_tick returns immediately while disarmed), but the
 		// explicit mode gate makes that independent of the state struct.
 		if(gstate.autopilot.mode == 2 && gstate.autopilot.keepup.jump_hold)
+			pulse = true;
+		/* ROBOT-DROWN (b29_bf, BetaFat far_walk_6m): a player whose eyes are
+		 * under water holds jump to swim up. The one-tick pulse above adds
+		 * Beta's in-water +0.04 once per 12 ticks, against 12 x 0.02 of
+		 * in-water gravity, so the walker sank onto the 4-deep sea floor at
+		 * (33,-22) and drowned twice (EntityLiving.onLivingUpdate: jump held
+		 * in water = motionY += 0.04F each tick). Held only while the eye
+		 * cell is water: dry land and wading (dry eyes) keep the pulse. The
+		 * route probe below already swims (route_jump = water) and keeps
+		 * its own rule. Input only; physics, air and damage are Beta's. */
+		struct entity* body = gstate.players[0].local_player;
+		if(t > 20 && body && !body->on_server
+		   && autopilot_water(world_get_block(
+			   body->world ? body->world : autopilot_world(),
+			   (w_coord_t)floorf(body->pos[0]), (w_coord_t)floorf(body->pos[1]),
+			   (w_coord_t)floorf(body->pos[2]))))
 			pulse = true;
 		if(gstate.autopilot.terrain_safe) {
 			pulse = gstate.autopilot.route_jump;

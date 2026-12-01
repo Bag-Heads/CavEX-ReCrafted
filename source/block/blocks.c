@@ -28,6 +28,11 @@
 
 struct block* blocks[256];
 static bool blocks_day_night_callbacks[256];
+/* S7: true when ANY registered block has an onDay/onNight callback. None does
+ * (Beta 1.7.3 has no per-block day/night hook: World.tick only recomputes
+ * skylightSubtracted), so server_world_run_phase_transition returns before its
+ * full loaded-volume block walk. */
+static bool blocks_any_day_night_callback;
 
 /* Owned RetroMCP server Block*.java quantityDropped overrides; full id/class
  * audit and JVM vectors: lead-1010/f4rng-r3/beta-block-audit.json.
@@ -73,13 +78,24 @@ int block_quantity_dropped(uint8_t type, struct java_random* rng) {
 }
 
 static void blocks_build_callback_tables(void) {
-	for(int k = 0; k < 256; k++)
+	blocks_any_day_night_callback = false;
+	for(int k = 0; k < 256; k++) {
 		blocks_day_night_callbacks[k]
 			= blocks[k] && (blocks[k]->onDay || blocks[k]->onNight);
+		blocks_any_day_night_callback |= blocks_day_night_callbacks[k];
+	}
+}
+
+void blocks_rebuild_callback_tables(void) {
+	blocks_build_callback_tables();
 }
 
 bool block_has_day_night_callback(uint8_t type) {
 	return blocks_day_night_callbacks[type];
+}
+
+bool block_any_day_night_callback(void) {
+	return blocks_any_day_night_callback;
 }
 
 // Beta World.isBlockNormalCube(id): a FULL OPAQUE SOLID cube -- redstone power

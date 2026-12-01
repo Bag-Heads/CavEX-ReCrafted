@@ -23,6 +23,7 @@
 #include "../block/bed_meta.h"
 #include "../platform/input.h"
 #include "camera.h"
+#include "../entity/entity_local_player.h" /* FLYFIX: entity_local_player_fly_soak_active */
 #include "game_state.h"
 
 #ifdef CAVEWII_AGENT_BRIDGE
@@ -298,7 +299,11 @@ void camera_attach(struct camera* c, struct entity* e, float tick_delta,
 	}
 
 	// Autopilot authors the look directly (no mouse in a headless capture run).
-	if(gstate.autopilot.active) {
+	// FLYFIX: not while the fly-soak hold runs -- the hold owns heading and
+	// look (entity_local_player.c re-locks orient and this camera every
+	// tick); this hook was the second path that fed the far_walk_6m
+	// walker's drifting yaw into the body on the Wii (b2_fly76 circles).
+	if(gstate.autopilot.active && !entity_local_player_fly_soak_active()) {
 		yaw = gstate.autopilot.yaw;
 		pitch = gstate.autopilot.pitch;
 	}
@@ -470,11 +475,19 @@ void camera_bob_client_tick(struct camera* c, const struct entity* player) {
 		/* pos - pos_old is this tick's post-collision displacement (Beta's
 		 * moveEntity walked-distance input); vel is Beta's motionX/Y/Z at the
 		 * camera-sway read (see camera_bob.h for the accepted feel-layer
-		 * delta). */
-		camera_bob_tick(&c->bob, player->pos[0] - player->pos_old[0],
-						player->pos[2] - player->pos_old[2], player->vel[0],
-						player->vel[1], player->vel[2], player->on_ground,
-						player->health > 0);
+		 * delta). A mounted player's displacement is the vehicle SEAT
+		 * (Entity.updateRiderPosition -> setPosition), which never advances
+		 * distanceWalkedModified -- only moveEntity does [740c583
+		 * Entity.setPosition:126-132, Entity.moveEntity:438] -- so a rider
+		 * feeds no walked distance. (pos_old now keeps the previous seat for
+		 * the camera lerp; before, the riding branches snapped it.) */
+		bool seated = player->type == ENTITY_LOCAL_PLAYER
+			&& player->data.local_player.mounted;
+		camera_bob_tick(&c->bob,
+						seated ? 0.0F : player->pos[0] - player->pos_old[0],
+						seated ? 0.0F : player->pos[2] - player->pos_old[2],
+						player->vel[0], player->vel[1], player->vel[2],
+						player->on_ground, player->health > 0);
 	} else {
 		camera_bob_tick(&c->bob, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, true, false);
 	}

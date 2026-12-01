@@ -27,7 +27,9 @@
 
 typedef enum {
   TEXTURE_ATLAS_TERRAIN,
-  TEXTURE_ATLAS_PARTICLES
+  TEXTURE_ATLAS_PARTICLES,
+  TEXTURE_ATLAS_ITEMS,
+  PARTICLE_ATLAS_COUNT
 } particle_atlas_t;
 
 
@@ -46,7 +48,23 @@ struct particle {
     /* drown-fx-0927: Beta EntityBubbleFX motion (onUpdate: motionY += 0.002,
      * move, motion *= 0.85, dies outside water). */
     bool             bubble;
-    particle_atlas_t atlas;      // which atlas to sample
+    /* Portal's origin X/Z reuse tex_uv (unused on particle-atlas sprites).
+     * One extra float instead of a vec3 on every particle in both rings. */
+    bool             portal;
+    float            portal_y;
+    /* Share the existing atlas word; spawner FX adds no per-particle word. */
+    unsigned atlas : 2;  // which atlas to sample (validated 0 or 1)
+    unsigned extra_fx : 3;   // 1 lava, 2 splash, 3 explode, 4 item, 5 bubble
+    unsigned lava_emit : 1;
+    unsigned dust : 1;       // EntityReddustFX has no smoke buoyancy
+    unsigned spawner_fx : 2;     // 0 ordinary, 1 Beta smoke, 2 Beta flame
+#if defined(CW_PARTICLE_DIAG) && CW_PARTICLE_DIAG
+    /* C82 PERF-PARTICLE-DIAG (telemetry only, diagnostic builds only): the
+     * emitter site (particle_diag.h PDE_*), written at spawn and read only
+     * while the diagnostic is on; spare bits of the same word, struct size
+     * unchanged. Absent when CW_PARTICLE_DIAG is 0. */
+    unsigned pd_emit : 5;
+#endif
 };
 
 
@@ -66,6 +84,9 @@ void particle_init(void);
 // M5: drop every live particle (client world reset / dimension switch).
 void particle_clear_all(void);
 void particle_set_camera(vec3 p);
+/* The atlas cell a break/hit particle of this block face samples (never a
+ * seasonal holed cell; see particle.c). */
+uint8_t particle_block_texture(struct block_info* info, enum side s);
 void particle_generate_block(struct block_info* info);
 void particle_generate_side(struct block_info* info, enum side s);
 void particle_update(void);
@@ -74,6 +95,9 @@ void particle_update(void);
  * the S5.3 hunt probes once the crash inside particle_update() is
  * root-caused and fixed. */
 size_t particle_debug_total_count(void);
+/* C76 PERF-STALL telemetry: live particles in one atlas layer of the
+ * current payload (0 when layer >= PARTICLE_ATLAS_COUNT). Read-only. */
+size_t particle_layer_count(unsigned layer);
 void particle_render(mat4 view, vec3 camera, float delta);
 void particle_generate_explosion_flash(vec3 center, float intensity);
 void particle_generate_explosion_smoke(vec3 center, float intensity);
@@ -96,6 +120,24 @@ void particle_generate_drown_bubbles(vec3 pos, vec3 vel);
 */
 void particle_generate_tnt_smoke(vec3 entity_pos);
 void particle_generate_torch(vec3 pos);
+/* Exactly one smoke and one flame, both requested with zero velocity. */
+void particle_generate_spawner(vec3 pos);
+void particle_generate_beta_smoke(vec3 pos, vec3 velocity, float scale);
+void particle_generate_beta_dust(vec3 pos);
+void particle_generate_beta_bubble(vec3 pos, vec3 velocity);
+void particle_generate_beta_splash(vec3 pos, vec3 velocity);
+void particle_generate_beta_lava(vec3 pos);
+void particle_generate_beta_death(vec3 pos, float width, float height);
+void particle_generate_beta_fragment(vec3 pos, uint8_t item_tex);
+void particle_generate_beta_slime(vec3 pos, int size);
+void particle_generate_beta_water_entry(vec3 pos, float min_y, float width, vec3 velocity);
+void particle_generate_beta_boat_wake(vec3 pos, vec3 velocity, float yaw);
+
+/* Beta EntityPortalFX: fixed sprite, purple, no-clip curved return path. */
+void particle_generate_portal(vec3 pos, vec3 vel);
+/* Beta EntityPortalFX render scalars. elapsed is particleAge, not countdown. */
+float particle_portal_size(float size, int elapsed, int lifetime, float delta);
+float particle_portal_brightness(float brightness, int elapsed, int lifetime);
 void particle_generate_redstone_torch(vec3 center);
 void particle_generate_redstone_wire(vec3 center, uint8_t power);
 

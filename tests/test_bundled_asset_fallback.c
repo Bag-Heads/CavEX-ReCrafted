@@ -1,11 +1,11 @@
 /* Copyright (c) 2026 CaveWii_v2 contributors. GPL-3.0-or-later.
  *
  * ci-1101/18: bundled-only art (title logo, controller sheets, pointer) and
- * the boot credits must load on a Wii that has ONLY the apps/CavEX/assets
- * copy (the release zip ships both sd:/assets and sd:/apps/CavEX/assets; a
+ * the boot credits must load on a Wii that has ONLY the apps/cavex-recrafted/assets
+ * copy (the release zip ships both sd:/apps/cavex-recrafted/assets and sd:/apps/cavex-recrafted/assets; a
  * player who copied only apps/ got no logo, no subtitle and garbled glyphs).
  *
- *   1. the Wii root list is {"sd:/assets", "assets"} in that order (relative
+ *   1. the Wii root list is {"sd:/apps/cavex-recrafted/assets", "assets"} in that order (relative
  *      "assets" = the app folder the launcher started us in);
  *   2. the PC root list is just {"assets"} (behaviour unchanged);
  *   3. the REAL resolver (PLATFORM_PC build of texture.c) still reads a
@@ -27,18 +27,18 @@ struct game_state gstate;
 int main(void) {
 	const char* roots[4] = {0};
 	size_t n = tex_bundled_roots_for(true, roots, 4);
-	assert(n == 2 && "Wii: sd:/assets then the app-folder assets/");
-	assert(strcmp(roots[0], "sd:/assets") == 0);
+	assert(n == 2 && "Wii: sd:/apps/cavex-recrafted/assets then the app-folder assets/");
+	assert(strcmp(roots[0], "sd:/apps/cavex-recrafted/assets") == 0);
 	assert(strcmp(roots[1], "assets") == 0);
 	n = tex_bundled_roots_for(false, roots, 4);
 	assert(n == 1 && strcmp(roots[0], "assets") == 0 && "PC: bundled assets/ only");
 	/* A one-slot buffer still yields the first (preferred) root. */
 	n = tex_bundled_roots_for(true, roots, 1);
-	assert(n == 1 && strcmp(roots[0], "sd:/assets") == 0);
+	assert(n == 1 && strcmp(roots[0], "sd:/apps/cavex-recrafted/assets") == 0);
 	/* The platform entry point agrees with the PC list in this build. */
 	n = tex_bundled_roots(roots, 4);
 	assert(n == 1 && strcmp(roots[0], "assets") == 0);
-	puts("PASS bundled roots: Wii {sd:/assets, assets}; PC {assets}");
+	puts("PASS bundled roots: Wii {sd:/apps/cavex-recrafted/assets, assets}; PC {assets}");
 
 	/* 3. the real resolver keeps ignoring a pack copy of a bundled-only file */
 	assert(config_create(&gstate.config_user, "config_pc.json"));

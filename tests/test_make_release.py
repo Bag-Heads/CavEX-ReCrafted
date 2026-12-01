@@ -52,10 +52,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import re
 import shutil
 import subprocess
+import time
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
@@ -110,6 +112,24 @@ TUTORIAL_WORLD_DIR = "CavEX Tutorial"
 
 
 def run(cmd: list[str], cwd: Path, timeout: int = 120) -> subprocess.CompletedProcess:
+    # MAKE-RELEASE-TIMEOUT: every call prints how long it took (output only, no
+    # expectation), so a slow call under load can be named from the test log.
+    started = time.monotonic()
+    try:
+        return _run_timed(cmd, cwd, timeout)
+    finally:
+        global RUN_CALLS
+        RUN_CALLS += 1
+        print("TIMING: call %d %.1f s (limit %d s) %s" % (
+            RUN_CALLS, time.monotonic() - started, timeout,
+            " ".join(Path(a).name if ("/" in a or "\\" in a) else a for a in cmd[1:4])),
+            flush=True)
+
+
+RUN_CALLS = 0
+
+
+def _run_timed(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
     return subprocess.run(
         cmd,
         cwd=cwd,
@@ -125,6 +145,21 @@ def git(repo: Path, *args: str, timeout: int = 60) -> subprocess.CompletedProces
     if proc.returncode != 0:
         raise AssertionError(f"git {' '.join(args)} failed in {repo}:\n{proc.stdout}")
     return proc
+
+
+def release_member_text(name: str, data: bytes) -> str | None:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        # Only known binary formats may bypass text scanning. UTF-8 content
+        # still gets scanned even when its filename has a binary extension.
+        if Path(name).suffix.lower() in {
+                ".png", ".ogg", ".dol", ".elf", ".wad", ".zip", ".bin",
+                ".dat", ".mcr", ".gz"}:
+            return None
+        return data.decode("latin-1")
 
 
 def build_scratch_repo(src_repo: Path, tmp: Path, name: str = "scratch_repo",
@@ -160,6 +195,9 @@ def build_scratch_repo(src_repo: Path, tmp: Path, name: str = "scratch_repo",
     src_notice = src_repo / "NOTICE"
     if copy_notice and src_notice.is_file():
         shutil.copyfile(src_notice, repo / "NOTICE")
+    (repo / "docs").mkdir()
+    shutil.copyfile(src_repo / "docs/beta_sounds_help.md", repo / "docs/beta_sounds_help.md")
+    shutil.copyfile(src_repo / "docs/pack_helper.md", repo / "docs/pack_helper.md")
     # ISA-001 (card ISA-1, 2026-10-10): the tracked optional-pack sources
     # (packs/isabella-ii/) are copied in too, when present, so the release
     # zip's texturepacks/isabella-ii/ checks exercise the REAL pack bytes.
@@ -217,6 +255,17 @@ def build_scratch_repo(src_repo: Path, tmp: Path, name: str = "scratch_repo",
     # 2026-09-02 audit AND genuinely optional per source/main.c, so exclusion
     # is actually safe here, unlike the two colormaps above):
     (assets / "misc" / "water.png").write_bytes(TINY_PNG_BYTES)
+
+    # Tiny image fixtures must not hide real shipped text, in any encoding.
+    for src in (src_repo / "assets").rglob("*"):
+        if not src.is_file():
+            continue
+        data = src.read_bytes()
+        if release_member_text(src.name, data) is None:
+            continue
+        target = assets / src.relative_to(src_repo / "assets")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
 
     git(repo, "add", "-A")
     git(repo, "commit", "--quiet", "-m", "scratch repo for test_make_release")
@@ -287,7 +336,7 @@ def test_output_path_forms(scratch_repo: Path, bash: str, tmp: Path) -> None:
         assert len(archives) == 1, (out_dir, proc.stdout)
         with zipfile.ZipFile(archives[0]) as archive:
             assert archive.testzip() is None
-            assert archive.read("apps/CavEX/boot.dol") == dol.read_bytes()
+            assert archive.read("apps/cavex-recrafted/boot.dol") == dol.read_bytes()
     print("PASS: native/slash/relative output paths with spaces and literal $")
 
 
@@ -519,15 +568,16 @@ def test_full_package_layout_and_provenance(scratch_repo: Path, bash: str, tmp: 
 
         # --- layout ---
         required = [
-            "apps/CavEX/boot.dol",
-            "apps/CavEX/meta.xml",
-            "apps/CavEX/icon.png",
-            "apps/CavEX/config_wii.json",
-            "config_wii.json",
-            "texturepacks/README.txt",
+            "apps/cavex-recrafted/boot.dol",
+            "apps/cavex-recrafted/meta.xml",
+            "apps/cavex-recrafted/icon.png",
+            "apps/cavex-recrafted/config_wii.json",
+            "apps/cavex-recrafted/texturepacks/README.txt",
             "LICENSE",
             "NOTICE",
             "README-RELEASE.txt",
+            "docs/beta_sounds_help.md",
+            "docs/pack_helper.md",
             "SHA256SUMS",
             "provenance.json",
         ]
@@ -535,12 +585,20 @@ def test_full_package_layout_and_provenance(scratch_repo: Path, bash: str, tmp: 
         if missing:
             raise AssertionError(f"release zip is missing required entries: {missing}")
 
+        assert "docs/beta_sounds_help.md" in zf.read("README-RELEASE.txt").decode("utf-8")
+        for rel in ("docs/beta_sounds_help.md", "docs/pack_helper.md"):
+            # The release reads the selected commit; git normalizes CRLF in
+            # the fixture worktree according to its copied .gitattributes.
+            committed = subprocess.check_output(["git", "show", "HEAD:" + rel], cwd=scratch_repo)
+            assert zf.read(rel) == committed
+
+        assert not any(n.startswith(("assets/", "texturepacks/", "saves/")) or n == "config_wii.json" for n in names), "shared-root data must not ship"
         # The zip must never carry a config.json (ci-1101/05): that is the
         # player's own file (MP name, server list, Options), and unzipping an
         # update over an installed card used to overwrite it. Only the
         # config_wii.json fallback template ships (main.c default_config +
         # config_load_user_or_default read it when config.json is missing).
-        shipped_user_cfgs = [n for n in names if n in ("config.json", "apps/CavEX/config.json")]
+        shipped_user_cfgs = [n for n in names if n in ("config.json", "apps/cavex-recrafted/config.json")]
         if shipped_user_cfgs:
             raise AssertionError(f"release zip must not ship the player's config.json: {shipped_user_cfgs}")
 
@@ -549,7 +607,7 @@ def test_full_package_layout_and_provenance(scratch_repo: Path, bash: str, tmp: 
         # repo-root config.json uses for dev/testing (this was a real
         # finding during this pipeline's design: shipping the PC config to
         # a Wii SD card would leave every physical controller unmapped).
-        cfg = json.loads(zf.read("apps/CavEX/config_wii.json"))
+        cfg = json.loads(zf.read("apps/cavex-recrafted/config_wii.json"))
         if cfg["paths"]["texturepack"] != "assets":
             raise AssertionError(f"expected the bundled default pack path 'assets', got {cfg['paths']['texturepack']!r}")
         fwd = cfg["input"]["player_forward"]
@@ -565,7 +623,7 @@ def test_full_package_layout_and_provenance(scratch_repo: Path, bash: str, tmp: 
         # expat/ElementTree refuses the whole document) -- a pre-existing
         # template issue, out of scope for this asset-provenance change to
         # fix, so this test reads around it instead of failing on it.
-        meta_text = zf.read("apps/CavEX/meta.xml").decode("utf-8")
+        meta_text = zf.read("apps/cavex-recrafted/meta.xml").decode("utf-8")
         app_match = re.search(r"<app\b.*</app>", meta_text, re.DOTALL)
         if not app_match:
             raise AssertionError("could not find <app>...</app> in meta.xml")
@@ -652,13 +710,13 @@ def test_full_package_layout_and_provenance(scratch_repo: Path, bash: str, tmp: 
             # it must be staged at BOTH the SD-card root and the app
             # subfolder (see make_release.sh's "staging both is harmless"
             # comment, sourced from docs/platform_perf_notes.md).
-            if rel not in names:
-                raise AssertionError(f"included asset '{rel}' missing from the zip root")
-            if f"apps/CavEX/{rel}" not in names:
-                raise AssertionError(f"included asset '{rel}' missing from apps/CavEX/")
+            if rel in names:
+                raise AssertionError(f"included asset '{rel}' leaked into the shared root")
+            if f"apps/cavex-recrafted/{rel}" not in names:
+                raise AssertionError(f"included asset '{rel}' missing from apps/cavex-recrafted/")
         for rel in excluded_paths:
             for name in names:
-                if name == rel or name == f"apps/CavEX/{rel}":
+                if name == rel or name == f"apps/cavex-recrafted/{rel}":
                     raise AssertionError(f"excluded asset '{rel}' leaked into the zip as '{name}'")
         # Specifically re-assert the current exclusion rule by name, since
         # this is the constraint the whole packaging design hinges on: ONLY
@@ -672,18 +730,18 @@ def test_full_package_layout_and_provenance(scratch_repo: Path, bash: str, tmp: 
 
         # --- tutorial world (step 12d3): built world at BOTH boot CWDs, ---
         # --- recorded in provenance.json and named in README-RELEASE.txt ---
-        for root in ("", "apps/CavEX/"):
-            world = f"{root}saves/{TUTORIAL_WORLD_DIR}/"
+        for root in ("apps/cavex-recrafted/",):
+            world = f"{root}templates/{TUTORIAL_WORLD_DIR}/"
             if zf.read(world + "level.dat") != b"stub level.dat" or \
                     zf.read(world + "region/r.0.0.mcr") != b"stub region":
                 raise AssertionError(f"tutorial world not staged at {world}")
         tut = prov.get("tutorial_world") or {}
-        if tut.get("directory") != f"saves/{TUTORIAL_WORLD_DIR}" or \
+        if tut.get("directory") != f"apps/cavex-recrafted/templates/{TUTORIAL_WORLD_DIR}" or \
                 sorted(f["path"] for f in tut.get("files", [])) != [
-                    f"saves/{TUTORIAL_WORLD_DIR}/level.dat",
-                    f"saves/{TUTORIAL_WORLD_DIR}/region/r.0.0.mcr"]:
+                    f"apps/cavex-recrafted/templates/{TUTORIAL_WORLD_DIR}/level.dat",
+                    f"apps/cavex-recrafted/templates/{TUTORIAL_WORLD_DIR}/region/r.0.0.mcr"]:
             raise AssertionError(f"provenance.json tutorial_world wrong: {tut!r}")
-        if f"saves/{TUTORIAL_WORLD_DIR}/" not in zf.read("README-RELEASE.txt").decode("utf-8"):
+        if f"apps/cavex-recrafted/templates/{TUTORIAL_WORLD_DIR}/" not in zf.read("README-RELEASE.txt").decode("utf-8"):
             raise AssertionError("README-RELEASE.txt does not name the tutorial world")
 
         # --- SHA256SUMS covers every file (except itself) and verifies ---
@@ -753,12 +811,12 @@ def test_earth_and_ash_assets(src_repo: Path, scratch_repo: Path, bash: str, tmp
     archive, = out_dir.glob("*.zip")
     with zipfile.ZipFile(archive) as zf:
         for entry in manifest:
-            for prefix in ("assets/", "apps/CavEX/assets/"):
+            for prefix in ("apps/cavex-recrafted/assets/",):
                 assert hashlib.sha256(zf.read(prefix + entry["path"])).hexdigest() == entry["sha256"]
         for name in ("earth-and-ash-manifest.json", "CC0-1.0.txt"):
             # Git normalizes text line endings on Windows; PNG byte hashes
             # above remain exact, while license/manifest text stays equivalent.
-            assert zf.read("assets/" + name).decode("utf-8").replace("\r\n", "\n") == (src_repo / "assets" / name).read_text(encoding="utf-8")
+            assert zf.read("apps/cavex-recrafted/assets/" + name).decode("utf-8").replace("\r\n", "\n") == (src_repo / "assets" / name).read_text(encoding="utf-8")
         prov = json.loads(zf.read("provenance.json"))
         assert "assets/misc/water.png" not in {e["path"] for e in prov["assets"]["excluded"]}
     print(f"PASS: all {len(manifest)} CC0 textures and license packaged; committed water overrides dirty local file")
@@ -783,6 +841,50 @@ ISABELLA_ATTRIBUTION_STRINGS = (
 )
 
 
+# SEASONAL-CREDITS (contract 2026-11-24): the seasonal credit paragraph, in
+# BOTH NOTICE branches (repo NOTICE copied in, generated skeleton).
+SEASONAL_CREDIT_STRINGS = (
+    "Seasonal art: CavEX ReCrafted contributors.",
+    "Christmas, Halloween and\n  Holy Week/Easter decorations",
+    "original decoration artwork dedicated under CC0 1.0",
+    "CC0 covers only our original decorations.",
+    "INSPIRATION ONLY: WhyJan's Christmas Texture Pack - December decoration ideas.",
+    "https://www.planetminecraft.com/texture-pack/whyjans-christmas-texture-pack-6713473/",
+    "INSPIRATION ONLY: Reddit user u/Expert-Profession-36 - red chest idea.",
+    "INSPIRATION ONLY: Christmas Paintings (CurseForge) - Santa-hat painting idea.",
+    "No files or pixels were copied from these reference packs.",
+)
+
+
+def assert_seasonal_credit_text(label: str, text: str) -> None:
+    for needle in SEASONAL_CREDIT_STRINGS:
+        if needle not in text:
+            raise AssertionError(f"SEASONAL-CREDITS: packaged {label} does not contain {needle!r}")
+
+
+def assert_credit_manifest_packaged(zf: zipfile.ZipFile, src_repo: Path, label: str) -> None:
+    """The boot-card manifest ships byte-identical to the packaged commit's
+    and SHA256SUMS lists its true digest."""
+    entry = "apps/cavex-recrafted/assets/gui/startup-credits/credits.txt"
+    if entry not in zf.namelist():
+        raise AssertionError(f"SEASONAL-CREDITS: {label}: {entry} is not packaged")
+    packaged = zf.read(entry)
+    committed = subprocess.run(
+        ["git", "-C", str(src_repo), "show", "HEAD:assets/gui/startup-credits/credits.txt"],
+        capture_output=True, check=True).stdout
+    if packaged != committed:
+        raise AssertionError(f"SEASONAL-CREDITS: {label}: packaged credits.txt differs from HEAD")
+    if b"\ntext 228 98 24 F5EEE3 Seasonal art\n" not in packaged:
+        raise AssertionError(f"SEASONAL-CREDITS: {label}: packaged credits.txt has no seasonal card")
+    digest = hashlib.sha256(packaged).hexdigest()
+    # "<sha256> <mode><path>": GNU sha256sum's mode is " " (text) or "*"
+    # (binary, its Windows default), as the other SHA256SUMS checks here read it.
+    sums = {line[66:]: line[:64] for line in
+            zf.read("SHA256SUMS").decode("utf-8").splitlines() if len(line) >= 67}
+    if sums.get(entry) != digest:
+        raise AssertionError(f"SEASONAL-CREDITS: {label}: SHA256SUMS does not verify {entry}")
+
+
 def assert_isabella_attribution_text(label: str, text: str) -> None:
     for needle in ISABELLA_ATTRIBUTION_STRINGS:
         if needle not in text:
@@ -794,8 +896,145 @@ def assert_isabella_attribution_text(label: str, text: str) -> None:
         )
 
 
+def assert_release_text_in_zip(zf: zipfile.ZipFile) -> None:
+    # Match escaped JSON Windows paths too (C:\\tmp is stored as C:\\\\tmp).
+    forbidden = re.compile(
+        r"cavewii|c:[\\/]+(?:tmp|users)|/c/(?:users|tmp)|cavex-jobs",
+        re.IGNORECASE,
+    )
+    # SIGNED: hidden on-disk format marker; maintainer 2026-11-09: keep for 0.1.2, rename in 0.1.3.
+    pack_marker = "apps/cavex-recrafted/texturepacks/isabella-ii/.cavewii-pack.json"
+    failures = []
+    for member in zf.infolist():
+        if member.filename != pack_marker:
+            matches = sorted({m.group() for m in forbidden.finditer(member.filename)})
+            if matches:
+                failures.append(f"{member.filename}: filename {matches}")
+        if member.is_dir():
+            continue
+        try:
+            text = release_member_text(member.filename, zf.read(member))
+        except UnicodeDecodeError as error:
+            failures.append(f"{member.filename}: invalid BOM text: {error}")
+            continue
+        if text is None:
+            continue
+        if member.filename == "provenance.json":
+            provenance = json.loads(text)
+            # SIGNED: schema compatibility; maintainer 2026-11-09: keep for 0.1.2, rename in 0.1.3.
+            if provenance.get("schema") == "cavewii-release-provenance/1":
+                del provenance["schema"]
+            # SIGNED: release-gate input name; maintainer 2026-11-09: keep for 0.1.2, rename in 0.1.3.
+            if provenance.get("dol", {}).get("path_basename") == "CaveWii_v2.dol":
+                del provenance["dol"]["path_basename"]
+            for pack in provenance.get("optional_texturepacks", []):
+                for entry in pack.get("files", []):
+                    if entry.get("path") == pack_marker:
+                        # Same exact marker exception; hash checks below still apply.
+                        entry["path"] = "internal pack marker"
+            text = json.dumps(provenance)
+        elif member.filename == "SHA256SUMS":
+            # Exempt only the exact marker path, keeping its digest and all other text.
+            text = re.sub(r"(?m)^([0-9a-f]{64} [ *])" + re.escape(pack_marker) + r"(?=\r?$)",
+                          r"\1internal pack marker", text)
+        # BOM-less UTF-16 LE/BE can decode as UTF-8 with interleaved NULs.
+        # Strip those NULs so ASCII forbidden tokens cannot evade the scan.
+        matches = sorted({m.group() for m in forbidden.finditer(text.replace("\x00", ""))})
+        if matches:
+            failures.append(f"{member.filename}: content {matches}")
+    if failures:
+        raise AssertionError("NAMES012b: forbidden release names/text:\n" + "\n".join(failures))
+    if pack_marker in zf.namelist():
+        # The name exemption must never remove the marker from integrity coverage.
+        actual = hashlib.sha256(zf.read(pack_marker)).hexdigest()
+        assert sha256_sums_map(zf).get(pack_marker) == actual, "NAMES012b: marker SHA256SUMS mismatch"
+        provenance = json.loads(zf.read("provenance.json"))
+        assert provenance_path_sha256(provenance, {}).get(pack_marker) == actual, "NAMES012b: marker provenance mismatch"
+
+
+def test_release_text_scan() -> None:
+    """NAMES012b: mutations must not bypass member-name or text checks."""
+    def scan(entries: dict[str, bytes]) -> None:
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as zf:
+            for name, content in entries.items():
+                zf.writestr(name, content)
+        with zipfile.ZipFile(data) as zf:
+            assert_release_text_in_zip(zf)
+
+    cases = []
+    tokens = ["CaVeWiI", r"C:\tmp", "C:/tmp", "C:/Users", r"C:\Users",
+              "/c/Users", "/c/tmp", "cavex-jobs", r"C:\\tmp"]
+    for token in tokens:
+        cases.append(({f"assets/{token}.png": TINY_PNG_BYTES}, "filename"))
+        cases.append(({"assets/text.unknown": token.encode()}, "content"))
+    cases.extend([
+        ({"assets/CAVEWII/": b""}, "filename"),
+        ({"assets/latin.txt": "caf\u00e9 CaveWii".encode("latin-1")}, "content"),
+        ({"assets/utf16.md": "CaveWii".encode("utf-16")}, "content"),
+        ({"assets/utf16be.md": b"\xfe\xff" + "CaveWii".encode("utf-16-be")}, "content"),
+        ({"assets/utf16le-no-bom.txt": "CaveWii".encode("utf-16-le")}, "content"),
+        ({"assets/utf16be-no-bom.txt": "CaveWii".encode("utf-16-be")}, "content"),
+        ({"assets/unknown": b"\xffCaveWii"}, "content"),
+        ({"assets/text.png": b"CaveWii"}, "content"),
+        ({"assets/broken.md": b"\xff\xfeX"}, "invalid BOM text"),
+        ({"LICENSES/miniaudio.txt": b"CaveWii uses it under Alternative 1 (Public\nDomain)."}, "content"),
+        ({"LICENSES/stb-vorbis.txt": b"CaveWii uses it under Alternative B (Public\nDomain)."}, "content"),
+        ({"docs/pack_helper.md": b"legacy `cavewii_v2.exe` /\n`cavewii_v2` installs are also accepted"}, "content"),
+        ({"provenance.json": b'{"schema":"cavewii-release-provenance/1-extra"}'}, "content"),
+        ({"provenance.json": b'{"other":"CaveWii_v2.dol"}'}, "content"),
+        ({"assets/.cavewii-pack.json": b"{}"}, "filename"),
+    ])
+    for entries, diagnostic in cases:
+        try:
+            scan(entries)
+        except AssertionError as error:
+            name = next(iter(entries)).replace("\\", "/")
+            assert name in str(error) and diagnostic in str(error), str(error)
+        else:
+            raise AssertionError(f"NAMES012b: accepted forbidden mutation {list(entries)}")
+    scan({"assets/latin.txt": "caf\u00e9".encode("latin-1"),
+          "assets/utf16.md": "CavEX: ReCrafted".encode("utf-16"),
+          "assets/binary.png": TINY_PNG_BYTES,
+          "provenance.json": b'{"schema":"cavewii-release-provenance/1","dol":{"path_basename":"CaveWii_v2.dol"}}'})
+    marker = "apps/cavex-recrafted/texturepacks/isabella-ii/.cavewii-pack.json"
+    digest = hashlib.sha256(b"{}").hexdigest()
+    entries = {marker: b"{}", "SHA256SUMS": f"{digest}  {marker}\n".encode(),
+               "provenance.json": json.dumps({"optional_texturepacks": [{"files": [
+                   {"path": marker, "sha256": digest}]}]}).encode()}
+    scan(entries)
+    for field in ("SHA256SUMS", "provenance.json"):
+        changed = {**entries, field: entries[field].replace(digest.encode(), b"0" * 64)}
+        try:
+            scan(changed)
+        except AssertionError as error:
+            assert f"marker {field.split('.')[0]} mismatch" in str(error), str(error)
+        else:
+            raise AssertionError(f"NAMES012b: marker exempted from {field} integrity check")
+    print(f"PASS: {len(cases)} forbidden name/encoding/exception mutations rejected; clean text/binary accepted")
+
+
 def assert_isabella_in_zip(zip_path: Path, branch: str) -> None:
     with zipfile.ZipFile(zip_path) as zf:
+        assert_release_text_in_zip(zf)
+        # NAMES012: inspect the actual generated bytes in both NOTICE paths.
+        generated = ["apps/cavex-recrafted/texturepacks/README.txt", "README-RELEASE.txt"]
+        if branch == "generated skeleton":
+            generated.append("NOTICE")
+        texts = {name: zf.read(name).decode("utf-8") for name in generated}
+        provenance = json.loads(zf.read("provenance.json"))
+        for pack in provenance["optional_texturepacks"]:
+            texts[f"provenance.json credit ({pack['name']})"] = pack["credit"]
+        stale = [name for name, text in texts.items() if "cavewii" in text.lower()]
+        if stale:
+            raise AssertionError(f"NAMES012: old CaveWii name in generated release text: {stale}")
+        for name, text in texts.items():
+            if "CavEX: ReCrafted" not in text:
+                raise AssertionError(f"NAMES012: {name} lacks the display name CavEX: ReCrafted")
+        if provenance["schema"] != "cavewii-release-provenance/1":
+            raise AssertionError("NAMES012: internal provenance schema must remain unchanged")
+        if "0.1.1 Asset Importer" not in texts["README-RELEASE.txt"]:
+            raise AssertionError("NAMES012: the old importer's version must remain documented")
         names = set(zf.namelist())
         # Exact entry name, including the SPACE in "About Isabella.txt".
         if ISABELLA_ABOUT_ENTRY not in names:
@@ -821,9 +1060,11 @@ def assert_isabella_in_zip(zip_path: Path, branch: str) -> None:
 
         assert_isabella_attribution_text(
             f"NOTICE ({branch})", zf.read("NOTICE").decode("utf-8", errors="replace"))
+        assert_seasonal_credit_text(f"NOTICE ({branch})", zf.read("NOTICE").decode("utf-8"))
+        assert_credit_manifest_packaged(zf, Path(__file__).resolve().parents[1], branch)
         assert_isabella_attribution_text(
-            "texturepacks/README.txt",
-            zf.read("texturepacks/README.txt").decode("utf-8", errors="replace"))
+            "apps/cavex-recrafted/texturepacks/README.txt",
+            zf.read("apps/cavex-recrafted/texturepacks/README.txt").decode("utf-8", errors="replace"))
 
 
 def package_for_isabella(repo: Path, bash: str, case_dir: Path) -> tuple[Path, str]:
@@ -873,7 +1114,7 @@ def test_isabella_attribution(src_repo: Path, scratch_repo: Path, bash: str, tmp
 # OPTIONAL, pick-able pack folder texturepacks/isabella-ii/ in the release zip,
 # copied from the tracked source packs/isabella-ii/ at the packaged commit. The
 # bundled default (assets/, paths.texturepack = "assets") is not touched.
-ISA_PACK_PREFIX = "texturepacks/isabella-ii/"
+ISA_PACK_PREFIX = "apps/cavex-recrafted/texturepacks/isabella-ii/"
 ISA_PACK_SOURCE = "packs/isabella-ii"
 ISA_PACK_PNGS = (
     "terrain.png",
@@ -890,6 +1131,8 @@ ISA_PACK_PNGS = (
     # 2026-10-11: the pack's own original CC0 pointer and font (not Isabella files).
     "pointer.png",
     "font/default.png",
+    # 2026-11-23: the pack's own original CC0 worn-pumpkin view (EA-PUMPKINBLUR; not an Isabella file).
+    "misc/pumpkinblur.png",
     # Beta 1.7.3 fire/lava/water/portal motion in Isabella colours (+ its own ice).
     "anim.png",
     # 2026-10-28: Isabella-palette menu backdrop render and player skin (both modified, CC BY 3.0).
@@ -897,6 +1140,30 @@ ISA_PACK_PNGS = (
     "mob/char.png",
     # 2026-11-02: Isabella-palette Nether loading scene render (modified, CC BY 3.0; ci-1101/57f).
     "gui/nether-background.png",
+) + (
+    # 2026-11-24 SEASONAL-OVERLAY-GEN: the pack's December tiles and Halloween moon
+    # (modified Isabella II tiles, CC BY 3.0, with original CC0 decorations;
+    # packs/isabella-ii/seasonal/manifest.json).
+    *("seasonal/christmas/terrain/%d.png" % i for i in (
+        8, 9, 12, 25, 26, 27, 35, 41, 42, 49, 57, 58, 63, 70, 81, 82, 84,
+        121, 122, 134, 135, 149, 150, 151, 152)),
+    *("seasonal/christmas/terrain-lights/%d.png" % i for i in (52, 53, 132, 133)),
+    "seasonal/christmas/items/41.png",
+    "seasonal/christmas/items/151.png",
+    "seasonal/halloween/moon.png",
+    # 2026-11-24 EASTER-TEXTURES: the pack's Easter / Holy Week tiles, items, sun
+    # and lamb/chick skins (modified Isabella II art, CC BY 3.0, with original CC0
+    # decorations; packs/isabella-ii/seasonal/manifest.json).
+    *("seasonal/easter/terrain/%d.png" % i for i in (12, 13, 25, 26, 27, 41, 42, 57, 58, 80, 81)),
+    *("seasonal/easter/terrain-lights/%d.png" % i for i in (0, 52)),
+    "seasonal/easter/items/12.png",
+    "seasonal/easter/items/41.png",
+    "seasonal/easter/mob/chicken.png",
+    "seasonal/easter/mob/sheep.png",
+    "seasonal/easter/mob/sheep_fur.png",
+    "seasonal/easter/sun.png",
+    "seasonal/holyweek/items/41.png",
+    "seasonal/holyweek/terrain/81.png",
 )
 ISA_PACK_ABOUT = "About Isabella.txt"
 ISA_PACK_LICENSE = "LICENSE.txt"
@@ -1003,7 +1270,7 @@ def assert_isabella_pack_in_zip(src_repo: Path, scratch: Path, zip_path: Path, b
             raise AssertionError(f"ISA-001: NOTICE ({branch}) does not mention the optional texturepacks/isabella-ii pack")
 
         # The default is untouched: config still selects assets ...
-        for cfg_name in ("config_wii.json", "apps/CavEX/config_wii.json"):
+        for cfg_name in ("apps/cavex-recrafted/config_wii.json",):
             cfg = json.loads(zf.read(cfg_name))
             if cfg["paths"]["texturepack"] != "assets":
                 raise AssertionError(
@@ -1023,7 +1290,7 @@ def assert_isabella_pack_in_zip(src_repo: Path, scratch: Path, zip_path: Path, b
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
             if committed.returncode != 0:
                 raise AssertionError(f"ISA-001: could not read committed {rel}: {committed.stderr!r}")
-            for prefix in ("", "apps/CavEX/"):
+            for prefix in ("apps/cavex-recrafted/",):
                 if prefix + rel not in names:
                     raise AssertionError(f"ISA-001: bundled asset {prefix + rel} missing from the zip ({branch})")
                 if zf.read(prefix + rel) != committed.stdout:
@@ -1068,6 +1335,7 @@ def test_isabella_ii_optional_pack(src_repo: Path, bash: str, tmp: Path) -> None
 EAD_PROMOTED = (
     "terrain.png",
     "gui/items.png",
+    "gui/armour-outlines.png",
     "particles.png",
     "terrain/sun.png",
     "terrain/moon.png",
@@ -1075,6 +1343,8 @@ EAD_PROMOTED = (
     "gui_2.png",
     "gui/iron_chest.png",
     "item/arrows.png",
+    "item/boat.png",
+    "misc/pumpkinblur.png",
     "font/default.png",
     "anim.png",
 )
@@ -1117,12 +1387,80 @@ def test_earth_and_ash_default(src_repo: Path, bash: str, tmp: Path) -> None:
         repo = build_scratch_repo(src_repo, tmp, name=repo_name, copy_notice=copy_notice)
         zip_path, _ = package_for_isabella(repo, bash, tmp / ("ead_" + repo_name))
         with zipfile.ZipFile(zip_path) as zf:
-            for name in ("NOTICE", "texturepacks/README.txt", "README-RELEASE.txt"):
+            for name in ("NOTICE", "apps/cavex-recrafted/texturepacks/README.txt", "README-RELEASE.txt"):
                 text = zf.read(name).decode("utf-8", errors="replace")
                 assert_no_isabella_default_claim(f"{name} ({branch})", text)
                 if "Earth & Ash" not in text:
                     raise AssertionError(f"EAD-001: {name} ({branch}) does not name Earth & Ash as the default art")
     print(f"PASS: Earth & Ash is the bundled default ({len(EAD_PROMOTED)} promoted sheets); Isabella II credited only as the optional pack")
+
+
+# RELEASE-SEASONAL (INTEG-1122 batch 8, lead 2026-11-24): every bundled seasonal
+# file -- assets/seasonal/** (Earth & Ash) and packs/isabella-ii/seasonal/**
+# (Isabella II) -- ships in the release zip at its card path, byte-identical
+# (text compared with LF line endings). The expected set is read from the
+# source tree, so a new seasonal file is covered without editing this test;
+# tools/release-assets.json is the attribution inventory, not the ship list.
+SEASONAL_SOURCES = (
+    ("assets/seasonal", "apps/cavex-recrafted/assets/seasonal/"),
+    ("packs/isabella-ii/seasonal", "apps/cavex-recrafted/texturepacks/isabella-ii/seasonal/"),
+)
+
+
+def seasonal_expected(root: Path) -> dict[str, Path]:
+    expected: dict[str, Path] = {}
+    for src_dir, prefix in SEASONAL_SOURCES:
+        base = root / src_dir
+        files = sorted(f for f in base.rglob("*") if f.is_file()) if base.is_dir() else []
+        if not files:
+            raise AssertionError(f"RELEASE-SEASONAL: no bundled seasonal files under {src_dir}/")
+        for f in files:
+            expected[prefix + f.relative_to(base).as_posix()] = f
+    return expected
+
+
+def seasonal_missing_or_changed(zip_path: Path, expected: dict[str, Path]) -> list[str]:
+    bad = []
+    with zipfile.ZipFile(zip_path) as zf:
+        names = set(zf.namelist())
+        for name, src in sorted(expected.items()):
+            if name not in names:
+                bad.append("missing " + name)
+                continue
+            got, want = zf.read(name), src.read_bytes()
+            if release_member_text(src.name, want) is not None:
+                got, want = got.replace(b"\r\n", b"\n"), want.replace(b"\r\n", b"\n")
+            if got != want:
+                bad.append("changed " + name)
+    return bad
+
+
+def test_seasonal_files_ship(src_repo: Path, bash: str, tmp: Path) -> None:
+    """RELEASE-SEASONAL: the package ships every bundled seasonal file, and
+    this check goes RED when one of them is not committed (so not shipped)."""
+    expected = seasonal_expected(src_repo)
+    repo = build_scratch_repo(src_repo, tmp, name="scratch_repo_seasonal")
+    shutil.copytree(src_repo / "assets/seasonal", repo / "assets/seasonal", dirs_exist_ok=True)
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "bundled seasonal files")
+    zip_path, _ = package_for_isabella(repo, bash, tmp / "seasonal_all")
+    bad = seasonal_missing_or_changed(zip_path, expected)
+    if bad:
+        raise AssertionError(f"RELEASE-SEASONAL: {len(bad)} bundled seasonal file(s) not shipped intact: {bad[:10]}")
+    # RED control: drop one file of each source from the commit (left on disk,
+    # untracked) -- make_release must not ship it and the check must name it.
+    dropped = []
+    for src_dir, prefix in SEASONAL_SOURCES:
+        name = next(n for n in sorted(expected) if n.startswith(prefix))
+        rel = src_dir + "/" + name[len(prefix):]
+        git(repo, "rm", "--cached", "--quiet", rel)
+        dropped.append(name)
+    git(repo, "commit", "--quiet", "-m", "drop one seasonal file per source")
+    zip_path, _ = package_for_isabella(repo, bash, tmp / "seasonal_dropped")
+    bad = seasonal_missing_or_changed(zip_path, expected)
+    if bad != sorted("missing " + n for n in dropped):
+        raise AssertionError(f"RELEASE-SEASONAL: RED control expected {dropped} missing, check reported {bad}")
+    print(f"PASS: all {len(expected)} bundled seasonal files ship at their card paths; RED control caught {len(dropped)} dropped files")
 
 
 # REL-01b (2026-10-17): the certified path, input/proof refusals and the
@@ -1237,7 +1575,7 @@ def test_certified_path_and_proof_refusals(scratch_repo: Path, bash: str, tmp: P
                 raise AssertionError(f"REL-01b: hardware_pass record wrong: {prov['hardware_pass']}")
             if prov["dol"]["embedded_build_ids"] != [REL_BUILD_ID]:
                 raise AssertionError(f"REL-01b: DOL stamp not recorded: {prov['dol']}")
-            if zf.read("apps/CavEX/boot.dol") != dol.read_bytes():
+            if zf.read("apps/cavex-recrafted/boot.dol") != dol.read_bytes():
                 raise AssertionError("REL-01b: boot.dol is not the certified .dol")
             assert_sums_cover_zip(zf, "certified zip")
     print(f"PASS: certified package via the real gates + {len(cases) - 1} proof/input refusals")
@@ -1341,7 +1679,7 @@ def test_tutorial_world_failures_refused(src_repo: Path, bash: str, tmp: Path) -
 
 def test_usable_fallback_defaults(src_repo: Path, bash: str, tmp: Path) -> None:
     """The REAL shipped config_wii.json is packaged, byte-for-byte, as the
-    ONLY config at BOTH boot CWDs (SD root and apps/CavEX/): no config.json
+    ONLY config at BOTH boot CWDs (SD root and apps/cavex-recrafted/): no config.json
     is shipped (it is the player's file, ci-1101/05), the template already
     names the release paths, and the default pack directory it names is in
     the zip at both."""
@@ -1355,7 +1693,7 @@ def test_usable_fallback_defaults(src_repo: Path, bash: str, tmp: Path) -> None:
     with zipfile.ZipFile(zip_path) as zf:
         names = set(zf.namelist())
         template = json.loads(committed)
-        for root in ("", "apps/CavEX/"):
+        for root in ("apps/cavex-recrafted/",):
             if zf.read(root + "config_wii.json") != committed:
                 raise AssertionError(f"REL-01b: {root}config_wii.json is not the committed fallback template")
             if root + "config.json" in names:
@@ -1366,7 +1704,7 @@ def test_usable_fallback_defaults(src_repo: Path, bash: str, tmp: Path) -> None:
             if not any(n.startswith(pack_dir) for n in names):
                 raise AssertionError(f"REL-01b: default pack {pack_dir} named by {root}config_wii.json is not in the zip")
         assert_sums_cover_zip(zf, "defaults zip")
-    print("PASS: real config_wii.json ships as the only config (fallback template) at both boot CWDs; no config.json")
+    print("PASS: real config_wii.json ships as the only config (fallback template) inside the isolated app home; no config.json")
 
 
 def main() -> int:
@@ -1377,6 +1715,8 @@ def main() -> int:
 
     src_repo = Path(args.repo).resolve()
     bash = args.bash
+
+    test_release_text_scan()
 
     import tempfile
 
@@ -1444,6 +1784,7 @@ def main() -> int:
         # ISA-001: runs last, after every existing check has passed.
         test_isabella_ii_optional_pack(src_repo, bash, tmp)
         test_earth_and_ash_default(src_repo, bash, tmp)
+        test_seasonal_files_ship(src_repo, bash, tmp)
         test_certified_path_and_proof_refusals(scratch_repo, bash, tmp)
         test_missing_and_unusable_inputs_refused(src_repo, bash, tmp)
         test_tutorial_world_failures_refused(src_repo, bash, tmp)

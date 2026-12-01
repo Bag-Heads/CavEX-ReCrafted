@@ -4,6 +4,7 @@
 # 2026-10-30 spruce-leaf-1030: 48 mesh lines of leaf-bearing chunks re-pinned for Beta fast leaves (opaque tile 53/133, culled as an opaque cube); nothing else re-recorded
 # 2026-10-30 leaf-colour-1030: 36 mesh lines re-pinned -- spruce/birch leaf faces move from the biome-tinted list to the untinted list (BlockLeaves.colorMultiplier fixed pine/birch colour); nothing else re-recorded
 # 2026-10-31 oak-colour-1031: 49 lines re-pinned -- oak leaf faces in tinted columns sample the raw oak cell x biome foliage (tinted list), meta 3 = pine on the oak tile, baked oak cells 0x48B518 (ColorizerFoliage.func_31073_c); nothing else re-recorded
+# 2026-11-12 C58 WORLD-BOTTOM-MIRROR: 15 mesh lines re-pinned (fnv only; verts unchanged) -- all are SIDE_BOTTOM lists (opaque 1, transparent 7, tinted 14): the world cube bottom now samples Beta renderBottomFace v = 16z (was 16 - 16z); nothing else re-recorded
 texat_max 209
 atlas 0 slot 0 fnv 0cc5c119a8df3eb7
 atlas 1 slot 1 fnv 207217b26c760c5f
@@ -215,20 +216,20 @@ atlas 206 slot 0 fnv 0cc5c119a8df3eb7
 atlas 207 slot 0 fnv 0cc5c119a8df3eb7
 atlas 208 slot 0 fnv 0cc5c119a8df3eb7
 mesh sparse 0 64 0 list 0 verts 1376 fnv b795c31670d55e9f
-mesh sparse 0 64 0 list 1 verts 1120 fnv 4b69756fb0fd3e17
+mesh sparse 0 64 0 list 1 verts 1120 fnv 642a05e34a6a9bdf
 mesh sparse 0 64 0 list 2 verts 1232 fnv 4e9a25b67793b4d7
 mesh sparse 0 64 0 list 3 verts 1376 fnv c3eaf259b3ac74f3
 mesh sparse 0 64 0 list 4 verts 1232 fnv abf902259f6bd647
 mesh sparse 0 64 0 list 5 verts 1376 fnv 0e7c9cea37e4816b
 mesh sparse 0 64 0 list 6 verts 256 fnv b0b002693eadf80d
-mesh sparse 0 64 0 list 7 verts 256 fnv 41e6293cb2415e03
-mesh sparse 0 64 0 list 8 verts 224 fnv 7e7c37674707936e
-mesh sparse 0 64 0 list 9 verts 256 fnv eb8c849ab1bb8721
-mesh sparse 0 64 0 list 10 verts 224 fnv b60123921622d7f0
-mesh sparse 0 64 0 list 11 verts 256 fnv 23cfc06ba5601feb
+mesh sparse 0 64 0 list 7 verts 256 fnv a0450ccde7169443
+mesh sparse 0 64 0 list 8 verts 224 fnv 4309727f10fcccba
+mesh sparse 0 64 0 list 9 verts 256 fnv a7435ac7b52ad2d5
+mesh sparse 0 64 0 list 10 verts 224 fnv b4b3a18a6040ff4c
+mesh sparse 0 64 0 list 11 verts 256 fnv 53d4fe1635f2cfab
 mesh sparse 0 64 0 list 12 verts 640 fnv dd41bd7b41caadd7
 mesh sparse 0 64 0 list 13 verts 32 fnv deda514447d33153
-mesh sparse 0 64 0 list 14 verts 32 fnv 1b0e23a3ff52adb3
+mesh sparse 0 64 0 list 14 verts 32 fnv 37b3a5a010c5a8f3
 mesh sparse 0 64 0 list 15 verts 24 fnv 2c07cbffc9489a95
 mesh sparse 0 64 0 list 16 verts 32 fnv b17787d3a7bd12ef
 mesh sparse 0 64 0 list 17 verts 16 fnv 4c434134ad7fe769
@@ -242,7 +243,7 @@ mesh sparse 0 64 0 list 24 verts 0 fnv 0000000000000000
 mesh sparse 0 64 0 list 25 verts 0 fnv 0000000000000000
 mesh sparse 0 64 0 total 9992
 mesh sparse 16 64 0 list 0 verts 1680 fnv b0a4c963e6aab423
-mesh sparse 16 64 0 list 1 verts 1488 fnv 7faf92dea012732f
+mesh sparse 16 64 0 list 1 verts 1488 fnv b332442e8a5454d7
 mesh sparse 16 64 0 list 2 verts 1668 fnv 1e21e84cb208b573
 mesh sparse 16 64 0 list 3 verts 1668 fnv 4c69d29c174d91a7
 mesh sparse 16 64 0 list 4 verts 1508 fnv cd123df888a12b89
@@ -269,13 +270,13 @@ mesh sparse 16 64 0 list 24 verts 0 fnv 0000000000000000
 mesh sparse 16 64 0 list 25 verts 0 fnv 0000000000000000
 mesh sparse 16 64 0 total 10512
 mesh sparse 32 64 0 list 0 verts 1600 fnv 66f052f0f4679c67
-mesh sparse 32 64 0 list 1 verts 1472 fnv 427532f5d9911743
+mesh sparse 32 64 0 list 1 verts 1472 fnv 183799eb6b7b0823
 mesh sparse 32 64 0 list 2 verts 1584 fnv 9d71aa606baa7cdf
 mesh sparse 32 64 0 list 3 verts 1584 fnv 0761b7e5aecb6077
 mesh sparse 32 64 0 list 4 verts 1456 fnv 08fff529893ad2b3
 mesh sparse 32 64 0 list 5 verts 1584 fnv 28c3e9f9e2890cbf
 mesh sparse 32 64 0 list 6 verts 64 fnv 5099d24d345e259b
-mesh sparse 32 64 0 list 7 verts 64 fnv 34ba6c6e7584683b
+mesh sparse 32 64 0 list 7 verts 64 fnv 0f12215b547a6f7b
 mesh sparse 32 64 0 list 8 verts 128 fnv 3a0704efb1169ee3
 mesh sparse 32 64 0 list 9 verts 128 fnv 6948f58c57e54d13
 mesh sparse 32 64 0 list 10 verts 128 fnv 67bf67537a5aabbb
@@ -323,20 +324,20 @@ mesh sparse 48 64 0 list 24 verts 0 fnv 0000000000000000
 mesh sparse 48 64 0 list 25 verts 0 fnv 0000000000000000
 mesh sparse 48 64 0 total 288
 mesh dense-tinted 0 32 0 list 0 verts 5408 fnv 3a0cd72670a99d1e
-mesh dense-tinted 0 32 0 list 1 verts 5004 fnv a9b86d5626933748
+mesh dense-tinted 0 32 0 list 1 verts 5004 fnv 1c96ae1b48b045c4
 mesh dense-tinted 0 32 0 list 2 verts 5388 fnv 3033b76db88fe2a8
 mesh dense-tinted 0 32 0 list 3 verts 5376 fnv 234872b4c756765f
 mesh dense-tinted 0 32 0 list 4 verts 5252 fnv dace24a9a7fded5e
 mesh dense-tinted 0 32 0 list 5 verts 5260 fnv 80099f8d9c510bf4
-mesh dense-tinted 0 32 0 list 6 verts 492 fnv 0a1dd7242b4d4924
-mesh dense-tinted 0 32 0 list 7 verts 380 fnv ff6028686262e6a3
-mesh dense-tinted 0 32 0 list 8 verts 568 fnv 4ea47c278f213890
-mesh dense-tinted 0 32 0 list 9 verts 580 fnv ec820d4fb1128759
-mesh dense-tinted 0 32 0 list 10 verts 544 fnv 51e557661ea0d5bb
-mesh dense-tinted 0 32 0 list 11 verts 572 fnv 6bb6806a547c3772
+mesh dense-tinted 0 32 0 list 6 verts 492 fnv 53c4bcb2eddf281c
+mesh dense-tinted 0 32 0 list 7 verts 380 fnv 3f829e2dfa4a0437
+mesh dense-tinted 0 32 0 list 8 verts 568 fnv de573661f4b2c114
+mesh dense-tinted 0 32 0 list 9 verts 580 fnv cc84606b4ec2e929
+mesh dense-tinted 0 32 0 list 10 verts 544 fnv db9740f1f808828b
+mesh dense-tinted 0 32 0 list 11 verts 572 fnv 09908d594b065132
 mesh dense-tinted 0 32 0 list 12 verts 4360 fnv 562d49b8558cabb7
 mesh dense-tinted 0 32 0 list 13 verts 24 fnv 8148b56d8d9e9fae
-mesh dense-tinted 0 32 0 list 14 verts 24 fnv 92a33fb7f75ac0b7
+mesh dense-tinted 0 32 0 list 14 verts 24 fnv 2b30c5e4656ae197
 mesh dense-tinted 0 32 0 list 15 verts 36 fnv 55a7172bf3ff7984
 mesh dense-tinted 0 32 0 list 16 verts 28 fnv e544e21ea0854f97
 mesh dense-tinted 0 32 0 list 17 verts 36 fnv 1a1f0172c80881ed
@@ -350,20 +351,20 @@ mesh dense-tinted 0 32 0 list 24 verts 0 fnv 0000000000000000
 mesh dense-tinted 0 32 0 list 25 verts 0 fnv 0000000000000000
 mesh dense-tinted 0 32 0 total 39352
 mesh dense-untinted 96 32 0 list 0 verts 5128 fnv 1139d94ed5214227
-mesh dense-untinted 96 32 0 list 1 verts 4788 fnv ddd6c8e820a4388d
+mesh dense-untinted 96 32 0 list 1 verts 4788 fnv 739f43b3cb892b25
 mesh dense-untinted 96 32 0 list 2 verts 5252 fnv e9cfd5e8e7a55792
 mesh dense-untinted 96 32 0 list 3 verts 5220 fnv ed7a5a53aabcff34
 mesh dense-untinted 96 32 0 list 4 verts 5084 fnv c0a6b69f1574d2e8
 mesh dense-untinted 96 32 0 list 5 verts 5032 fnv d05924a0f5204da2
-mesh dense-untinted 96 32 0 list 6 verts 464 fnv 4e46ebb7e00ecdc4
-mesh dense-untinted 96 32 0 list 7 verts 368 fnv 79b05e7d1f03416b
-mesh dense-untinted 96 32 0 list 8 verts 520 fnv 831beadf239e1586
-mesh dense-untinted 96 32 0 list 9 verts 480 fnv 0e786b405aee8df0
-mesh dense-untinted 96 32 0 list 10 verts 464 fnv 6f1107243e813969
-mesh dense-untinted 96 32 0 list 11 verts 484 fnv 228ffba1fca23b3b
+mesh dense-untinted 96 32 0 list 6 verts 464 fnv 7c324a29d00f3424
+mesh dense-untinted 96 32 0 list 7 verts 368 fnv 38dca3eb85c5d3d3
+mesh dense-untinted 96 32 0 list 8 verts 520 fnv 0fcf22c489fd5e92
+mesh dense-untinted 96 32 0 list 9 verts 480 fnv c723ca6e55a7fbcc
+mesh dense-untinted 96 32 0 list 10 verts 464 fnv e0c5ea8068f1bad1
+mesh dense-untinted 96 32 0 list 11 verts 484 fnv 6c5fa17f42557e53
 mesh dense-untinted 96 32 0 list 12 verts 4412 fnv 59e299f5b2a50253
 mesh dense-untinted 96 32 0 list 13 verts 48 fnv 01398627457d3415
-mesh dense-untinted 96 32 0 list 14 verts 36 fnv df1cca0c3c2c32af
+mesh dense-untinted 96 32 0 list 14 verts 36 fnv ed1483159c0c74af
 mesh dense-untinted 96 32 0 list 15 verts 48 fnv 8ed3da2db531e6fb
 mesh dense-untinted 96 32 0 list 16 verts 40 fnv c833590bd8b3a3c9
 mesh dense-untinted 96 32 0 list 17 verts 36 fnv b8b15f647cb3f114
@@ -377,20 +378,20 @@ mesh dense-untinted 96 32 0 list 24 verts 0 fnv 0000000000000000
 mesh dense-untinted 96 32 0 list 25 verts 0 fnv 0000000000000000
 mesh dense-untinted 96 32 0 total 37948
 mesh dense-no-colormap 0 32 0 list 0 verts 5416 fnv 539bf1f31c57ebde
-mesh dense-no-colormap 0 32 0 list 1 verts 5016 fnv 5dbb418f28c60959
+mesh dense-no-colormap 0 32 0 list 1 verts 5016 fnv 9de4c805ae1a08e5
 mesh dense-no-colormap 0 32 0 list 2 verts 5404 fnv f6b27f02c1d59d4b
 mesh dense-no-colormap 0 32 0 list 3 verts 5392 fnv e4861f759e0b3629
 mesh dense-no-colormap 0 32 0 list 4 verts 5272 fnv 0ad88754c08d55df
 mesh dense-no-colormap 0 32 0 list 5 verts 5268 fnv ebd991a9a9ecd6f5
-mesh dense-no-colormap 0 32 0 list 6 verts 492 fnv 0a1dd7242b4d4924
-mesh dense-no-colormap 0 32 0 list 7 verts 380 fnv ff6028686262e6a3
-mesh dense-no-colormap 0 32 0 list 8 verts 568 fnv 4ea47c278f213890
-mesh dense-no-colormap 0 32 0 list 9 verts 580 fnv ec820d4fb1128759
-mesh dense-no-colormap 0 32 0 list 10 verts 544 fnv 51e557661ea0d5bb
-mesh dense-no-colormap 0 32 0 list 11 verts 572 fnv 6bb6806a547c3772
+mesh dense-no-colormap 0 32 0 list 6 verts 492 fnv 53c4bcb2eddf281c
+mesh dense-no-colormap 0 32 0 list 7 verts 380 fnv 3f829e2dfa4a0437
+mesh dense-no-colormap 0 32 0 list 8 verts 568 fnv de573661f4b2c114
+mesh dense-no-colormap 0 32 0 list 9 verts 580 fnv cc84606b4ec2e929
+mesh dense-no-colormap 0 32 0 list 10 verts 544 fnv db9740f1f808828b
+mesh dense-no-colormap 0 32 0 list 11 verts 572 fnv 09908d594b065132
 mesh dense-no-colormap 0 32 0 list 12 verts 4360 fnv 562d49b8558cabb7
 mesh dense-no-colormap 0 32 0 list 13 verts 16 fnv c04aae5c799c176c
-mesh dense-no-colormap 0 32 0 list 14 verts 12 fnv d0d837138161f21a
+mesh dense-no-colormap 0 32 0 list 14 verts 12 fnv f6e1f51841db083a
 mesh dense-no-colormap 0 32 0 list 15 verts 20 fnv aa990682c1c55bdf
 mesh dense-no-colormap 0 32 0 list 16 verts 12 fnv 698d708cf5223aad
 mesh dense-no-colormap 0 32 0 list 17 verts 16 fnv e63e7e306e482660

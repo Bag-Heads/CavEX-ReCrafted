@@ -549,7 +549,165 @@ def test_retained_tapes_and_mutations():
         print("PASS f1 mutation [%s] -> %s" % (label, want_file))
 
 
+def test_segment_reservation_reporting_keeps_failure_gates():
+    segmented = grow(1, 4, requested_bytes=2638848,
+                     max_physical_request_bytes=659712,
+                     total_reservation_bytes=5 * 2638848)
+    hb = cur(base(), seq=1, slabs=5, cps=[32, 32, 32, 16, 0])
+    a = pool([segmented, hb])
+    assert a.errors == [], a.errors
+    summary = a.pool_summary()
+    assert summary["max_physical_request_bytes"] == 659712
+    assert summary["total_reservation_bytes"] == 5 * 2638848
+    assert summary["occupancy"]["reclaimable_bytes_max"] == 2638848
+    a = pool([segmented, shrink(2, 5, released_bytes=2638848)])
+    assert a.errors == [] and a.pool_summary()["total_reservation_bytes"] == 4 * 2638848
+    legacy = pool([grow(1, 4)])
+    assert legacy.pool_summary()["max_physical_request_bytes"] is None
+    assert legacy.pool_summary()["total_reservation_bytes"] is None
+    failed = dict(segmented, success=False, slabs_after=4,
+                  total_reservation_bytes=4 * 2638848)
+    dims = collector.SplitDimsEvidence()
+    dims.note_pool_grow(failed)
+    assert dims.error_class == "split_dims_column_pool_grow_failed"
+    print("PASS segmented reservation/max request reporting; legacy unknown; grow failure stays FAIL")
+
+
+def colseg_events():
+    """COLSEG wire fields from hw_telemetry_format_column_pool_grow/shrink
+    (711c51b6b, 656d463fb), including the first grow's C golden values from
+    test_hw_telemetry.c. Constructed allocator-valid sequence, NOT a Wii tape:
+    fill slab 4, open slab 5, return/refill an interior segment of slab 4,
+    return it again, then release slab 5's sole segment (detach).
+    Shrink has NO segments_after on the actual wire; do not invent one.
+    """
+    return [json.loads(line) for line in '''
+{"event":"column_pool_grow","seq":1,"requested_bytes":659712,"before_valid":true,"free_bytes_before":12537464,"largest_allocatable_bytes_before":11252160,"slabs_before":4,"slabs_after":5,"segments_after":17,"success":true,"max_physical_request_bytes":659712,"total_reservation_bytes":11215104}
+{"event":"column_pool_grow","seq":2,"requested_bytes":659712,"before_valid":true,"free_bytes_before":11877752,"largest_allocatable_bytes_before":10592448,"slabs_before":5,"slabs_after":5,"segments_after":18,"success":true,"max_physical_request_bytes":659712,"total_reservation_bytes":11874816}
+{"event":"column_pool_grow","seq":3,"requested_bytes":659712,"before_valid":true,"free_bytes_before":11218040,"largest_allocatable_bytes_before":9932736,"slabs_before":5,"slabs_after":5,"segments_after":19,"success":true,"max_physical_request_bytes":659712,"total_reservation_bytes":12534528}
+{"event":"column_pool_grow","seq":4,"requested_bytes":659712,"before_valid":true,"free_bytes_before":10558328,"largest_allocatable_bytes_before":9273024,"slabs_before":5,"slabs_after":5,"segments_after":20,"success":true,"max_physical_request_bytes":659712,"total_reservation_bytes":13194240}
+{"event":"column_pool_grow","seq":5,"requested_bytes":659712,"before_valid":true,"free_bytes_before":9898616,"largest_allocatable_bytes_before":8613312,"slabs_before":5,"slabs_after":6,"segments_after":21,"success":true,"max_physical_request_bytes":659712,"total_reservation_bytes":13853952}
+{"event":"column_pool_shrink","seq":6,"slab":4,"released_bytes":659712,"slabs_before":6,"slabs_after":6}
+{"event":"column_pool_grow","seq":7,"requested_bytes":659712,"before_valid":true,"free_bytes_before":9898616,"largest_allocatable_bytes_before":7953600,"slabs_before":6,"slabs_after":6,"segments_after":21,"success":true,"max_physical_request_bytes":659712,"total_reservation_bytes":13853952}
+{"event":"column_pool_shrink","seq":8,"slab":4,"released_bytes":659712,"slabs_before":6,"slabs_after":6}
+{"event":"column_pool_shrink","seq":9,"slab":5,"released_bytes":659712,"slabs_before":6,"slabs_after":5}
+'''.splitlines() if line]
+
+
+def test_colseg_wire_chain():
+    # Real ingest -> Collector -> AnchorEvidence -> ColumnPoolEvidence.
+    c = feed([json.dumps(dict(ev, run_id="colseg")) + "\n"
+              for ev in colseg_events()], profile="split_play_8m", historical=False)
+    a = c.anchor
+    assert a.errors == [], a.errors
+    s = a.pool_summary()
+    assert (s["events"], s["grows_ok"], s["shrinks"]) == (9, 6, 3), s
+    assert s["slabs_reconstructed"] == 5 and s["segments_reconstructed"] == 19, s
+    assert s["max_physical_request_bytes"] == 659712, s
+    assert s["total_reservation_bytes"] == 19 * 659712, s
+    assert s["shrunk_bytes"] == 3 * 659712, s
+    # Priority heartbeats may overtake queued events. Interior returns do not
+    # remove bitmap identities; only the final trailing detach removes id 5.
+    rows = colseg_events()
+    h6 = cur(base(), slabs=6, cps=[32] * 4 + [16, 1], seq=6, shrinks=1)
+    h9 = cur(base(), slabs=5, cps=[32] * 4 + [16], seq=9, shrinks=3)
+    a = pool(rows[:5] + [h6, h9] + rows[5:])
+    assert a.errors == [] and a.pool.resolved == 2 and not a.pool.pending, a.errors
+    assert a.pool.history[6][1] == (0, 1, 2, 3, 4, 5), a.pool.history
+    assert a.pool.history[7][1] == (0, 1, 2, 3, 4, 5), a.pool.history
+    assert a.pool.history[9][1] == (0, 1, 2, 3, 4), a.pool.history
+    occupancy = a.pool_summary()["occupancy"]
+    assert occupancy["slab_identity"].startswith("bitmap entry"), occupancy
+    assert occupancy["reclaimable_bytes_max"] is None, occupancy
+    print("PASS COLSEG wire: in-slab grow, interior return/refill, last-slab detach; "
+          "19 segments / 12534528 B; overtaking snapshots reconciled")
+
+
+def test_colseg_trailing_phantom_prune():
+    # Same real formatter fields as colseg_events(), with allocator-valid R2
+    # returns: keep slab 5 pinned while all four segments of slab 4 return.
+    # Slab 4 stays as an empty interior bitmap entry until slab 5 returns.
+    rows = colseg_events()[:5] + [json.loads(line) for line in '''
+{"event":"column_pool_shrink","seq":6,"slab":4,"released_bytes":659712,"slabs_before":6,"slabs_after":6}
+{"event":"column_pool_shrink","seq":7,"slab":4,"released_bytes":659712,"slabs_before":6,"slabs_after":6}
+{"event":"column_pool_shrink","seq":8,"slab":4,"released_bytes":659712,"slabs_before":6,"slabs_after":6}
+{"event":"column_pool_shrink","seq":9,"slab":4,"released_bytes":659712,"slabs_before":6,"slabs_after":6}
+{"event":"column_pool_shrink","seq":10,"slab":5,"released_bytes":659712,"slabs_before":6,"slabs_after":4}
+'''.splitlines() if line]
+    c = feed([json.dumps(dict(ev, run_id="colseg")) + "\n" for ev in rows],
+             profile="split_play_8m", historical=False)
+    assert c.anchor.errors == [], c.anchor.errors
+    s = c.anchor.pool_summary()
+    assert (s["events"], s["shrinks"], s["slabs_reconstructed"],
+            s["segments_reconstructed"]) == (10, 5, 4, 16), s
+    assert s["total_reservation_bytes"] == 16 * 659712, s
+    assert s["shrunk_bytes"] == 5 * 659712, s
+    assert c.anchor.pool.history[9][1] == (0, 1, 2, 3, 4, 5)
+    assert c.anchor.pool.history[10][1] == (0, 1, 2, 3)
+    # A two-entry drop is impossible while slab 4 still has a carved segment.
+    # Remove one real return and renumber so only the state gate can catch it.
+    bad = copy.deepcopy(rows)
+    del bad[8]
+    bad[-1]["seq"] = 9
+    c = feed([json.dumps(dict(ev, run_id="colseg")) + "\n" for ev in bad],
+             profile="split_play_8m", historical=False)
+    assert c.anchor.errors == ["malformed column pool event"], c.anchor.errors
+    assert c.anchor.pool_summary()["segments_reconstructed"] == 18
+    print("PASS COLSEG R2: final segment detaches slab 5 and prunes phantom slab 4; "
+          "drop of 2 with slab 4 still carved stays malformed")
+
+
+def test_colseg_malformed_chains():
+    cases = [
+        ("segment count +2", 1, dict(segments_after=19, total_reservation_bytes=19 * 659712)),
+        ("slab count +2", 0, dict(slabs_after=6)),
+        ("wrong requested size", 1, dict(requested_bytes=2638848)),
+        ("wrong physical size", 1, dict(max_physical_request_bytes=2638848)),
+        ("wrong total", 1, dict(total_reservation_bytes=5 * 2638848)),
+        ("wrong return size", 5, dict(released_bytes=2638848)),
+        ("wrong optional return count", 5, dict(segments_after=19)),
+        ("interior return detaches live slab", 5, dict(slabs_after=5)),
+        ("return of nonexistent slab", 5, dict(slab=6)),
+        ("failed grow changes segments", 1, dict(success=False)),
+        ("missing absolute segment count", 1, dict(segments_after=None)),
+    ]
+    for label, index, changes in cases:
+        rows = colseg_events()
+        rows[index].update(changes)
+        c = feed([json.dumps(dict(ev, run_id="colseg")) + "\n" for ev in rows],
+                 profile="split_play_8m", historical=False)
+        assert "malformed column pool event" in c.anchor.errors, (label, c.anchor.errors)
+    rows = colseg_events()
+    del rows[1]  # a REAL successful segment event is lost, not a fabricated helper error
+    c = feed([json.dumps(dict(ev, run_id="colseg")) + "\n" for ev in rows],
+             profile="split_play_8m", historical=False)
+    assert "malformed column pool event" in c.anchor.errors, c.anchor.errors
+    # A gap consisting of a missing failed attempt leaves the segment counts
+    # valid; the independent sequence gate must still reject it.
+    rows = colseg_events()[:2]
+    rows[1]["seq"] = 3
+    a = pool(rows)
+    assert a.errors == ["column pool event lost (sequence gap)"], a.errors
+    # A refusal keeps segment/slab counts and reservation unchanged, but the
+    # original allocation-failure gate still fires.
+    rows = colseg_events()[:2]
+    rows[1].update(success=False, segments_after=17, total_reservation_bytes=17 * 659712)
+    a = pool(rows)
+    assert a.errors == ["column pool slab carve failed (heap had no room for a slab)"], a.errors
+    assert a.pool_summary()["segments_reconstructed"] == 17
+    assert a.pool_summary()["total_reservation_bytes"] == 17 * 659712
+    # After COLSEG is identified, a row cannot fall back to the slab layout.
+    a = pool(colseg_events()[:1] + [grow(2, 5)])
+    assert a.errors == ["malformed column pool event"], a.errors
+    print("PASS COLSEG negatives: skipped segment, +2 segment/slab counts, wrong "
+          "sizes/totals/return, refusal mutation and layout downgrade rejected; refusal stays FAIL")
+
+
 if __name__ == "__main__":
+    test_colseg_trailing_phantom_prune()
+    test_colseg_wire_chain()
+    test_colseg_malformed_chains()
+    test_segment_reservation_reporting_keeps_failure_gates()
     test_fixtures_are_verbatim_hardware()
     test_cc_c1_historical_both_violations()
     test_cc_m1_historical_occupancy()

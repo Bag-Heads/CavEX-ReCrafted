@@ -256,6 +256,16 @@ bool stats_item_row(uint8_t slot, uint16_t item_id, struct stat_cell* used,
 	return true;
 }
 
+bool stats_counter_exists(enum cw_stat_array array, uint16_t id) {
+	if(id >= ITEMS_MAX)
+		return false;
+	if(array == CW_STAT_ARRAY_MINE)
+		return stat_canonical_block(id) != CW_STAT_BLOCK_NONE;
+	if(array < 0 || array >= CW_STAT_ARRAY_COUNT)
+		return false;
+	return stat_alias_block_in(array, id) != CW_STAT_BLOCK_NONE;
+}
+
 /* ---- Beta's three value formatters -------------------------------------- */
 
 /* NumberFormat.getIntegerInstance(Locale.US): groups of three, comma

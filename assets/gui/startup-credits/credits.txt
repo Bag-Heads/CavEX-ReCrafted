@@ -21,5 +21,16 @@ text 159 276 24 F5EEE3 yyy257
 text 282 276 24 F5EEE3 ByteBit
 text 402 276 24 F5EEE3 jilleb
 text 141 348 16 F5EEE3 Not affiliated with Mojang or Nintendo.
+card
+text 228 98 24 F5EEE3 Seasonal art
+text 179 142 16 F5EEE3 CavEX ReCrafted contributors
+text 151 164 16 F5EEE3 Original decoration artwork: CC0 1.0
+text 226 200 16 FF982D INSPIRATION ONLY
+text 162 226 16 F5EEE3 WhyJan's Christmas Texture Pack
+text 212 248 16 F5EEE3 u/Expert-Profession-36
+text 166 270 16 F5EEE3 Christmas Paintings (CurseForge)
+text 122 306 16 F5EEE3 No files or pixels copied from these packs.
+text 211 328 16 F5EEE3 No endorsement implied.
+text 224 364 16 F5EEE3 Full details: NOTICE
 footer 404 16 B8B8B8
 end

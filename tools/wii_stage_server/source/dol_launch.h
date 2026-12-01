@@ -8,7 +8,7 @@
 #include <stdint.h>
 
 #define CW_DOL_COMMAND_LINE_MAX_BYTES \
-	(CW_RUN_ARGS_MAX_BYTES + sizeof(CW_RUN_ARGV0) + 2u)
+	CW_RUN_COMMAND_LINE_MAX_BYTES
 #else
 #define CW_DOL_MAX_SECTIONS 19
 #define CW_DOL_ARGV_MAGIC 0x5f617267

@@ -30,6 +30,11 @@ MARKERS = ("create_world", "world_loaded_1", "fixture_applied", "pause_open",
            "exit_focused", "save_quit_clicked", "saved_at_title",
            "reload_armed", "world_loaded_2", "dwell_done")
 HASHES = ("inv", "chest", "furnace", "blocks", "pos")
+SOAK_CYCLES = 50
+SOAK_FIRST_MARKERS = MARKERS + ("close_pause_open", "close_exit_focused",
+                                "close_save_quit_clicked", "cycle_closed")
+SOAK_SWITCH_MARKERS = ("create_world", "world_loaded_1", "pause_open",
+                       "exit_focused", "save_quit_clicked", "cycle_closed")
 _HEX16 = re.compile(r"^[0-9a-f]{16}$")
 
 
@@ -38,8 +43,12 @@ def _int(v):
 
 
 class SaveReloadEvidence:
-    def __init__(self, run_id=None):
+    def __init__(self, run_id=None, soak_seconds=0):
         self.run_id = run_id
+        self.soak_seconds = soak_seconds
+        self.cycles = []
+        self.soak_done = None
+        self.last_ms = 0
         self.markers = []
         self.verdict = None
         self.done = None
@@ -54,6 +63,9 @@ class SaveReloadEvidence:
         if self.run_id is not None and ev.get("run_id") not in (None, self.run_id):
             self._err("run_id mismatch on %s" % kind)
             return
+        if self.soak_seconds:
+            self._note_soak(ev)
+            return
         if kind == "save_reload_phase":
             self._note_marker(ev)
         elif kind == "save_reload":
@@ -62,6 +74,73 @@ class SaveReloadEvidence:
                 return
             self.verdict = ev
             self._check_verdict(ev)
+
+    def _note_soak(self, ev):
+        cycle = ev.get("cycle")
+        if (type(cycle) is not int or not 1 <= cycle <= SOAK_CYCLES
+                or ev.get("cycles") != SOAK_CYCLES):
+            self._err("missing or invalid soak cycle identity")
+            return
+        if not _int(ev.get("ms")) or ev["ms"] < self.last_ms:
+            self._err("missing or nonmonotonic soak clock")
+        else:
+            self.last_ms = ev["ms"]
+        if ev.get("marker") == "soak_done":
+            if self.soak_done is not None:
+                self._err("duplicate soak_done")
+            self.soak_done = ev
+            if (cycle != SOAK_CYCLES or len(self.cycles) != SOAK_CYCLES
+                    or any(c.verdict is None for c in self.cycles)):
+                self._err("soak_done before 50 completed cycles")
+            if not _int(ev.get("ms")) or ev["ms"] < self.soak_seconds * 1000:
+                self._err("soak ended before requested duration")
+            return
+        if self.soak_done is not None:
+            self._err("cycle evidence after soak_done")
+        if cycle == len(self.cycles) + 1:
+            if self.cycles and self.cycles[-1].verdict is None:
+                self._err("next cycle before previous verdict")
+            self.cycles.append(SaveReloadEvidence(self.run_id))
+        if cycle != len(self.cycles):
+            self._err("soak cycle out of order")
+            return
+        child = self.cycles[-1]
+        expected = SOAK_FIRST_MARKERS if cycle == 1 else SOAK_SWITCH_MARKERS
+        kind = ev.get("event")
+        if kind == "save_reload_phase":
+            if child.verdict is not None:
+                self._err("cycle marker after verdict")
+            if (ev.get("seq") != len(child.markers) + 1
+                    or len(child.markers) >= len(expected)
+                    or ev.get("marker") != expected[len(child.markers)]):
+                self._err("cycle %d marker order/seq: %s (%s)" %
+                          (cycle, ev.get("marker"), ev.get("reason", "")))
+            else:
+                child.markers.append(ev["marker"])
+        elif kind == "save_reload":
+            if child.verdict is not None:
+                self._err("duplicate cycle verdict")
+            child.verdict = ev
+            if len(child.markers) != len(expected):
+                self._err("cycle %d missing phase evidence" % cycle)
+            if (ev.get("schema") != 1 or ev.get("status") != "ok"
+                    or not all(_int(ev.get(k)) for k in
+                               ("client_loads", "server_loads", "saves",
+                                "after_loads", "applied"))
+                    or ev.get("closed") is not True
+                    or ev.get("client_loads") != (2 if cycle == 1 else 1)
+                    or ev.get("server_loads") != cycle + 1
+                    or ev.get("saves") != cycle + 1
+                    or ev.get("after_loads") != cycle
+                    or ev.get("applied") != 1):
+                self._err("cycle %d did not create, save and close successfully" % cycle)
+            if cycle == 1:
+                # The cached original snapshots precede the final close;
+                # preserve every ordinary fixture/hash check unchanged.
+                first = dict(ev, saves=1)
+                child._check_verdict(first)
+                for error in child.errors:
+                    self._err("cycle 1: " + error)
 
     def _note_marker(self, ev):
         if self.verdict is not None:
@@ -135,6 +214,15 @@ class SaveReloadEvidence:
     def complete_error(self):
         if self.errors:
             return "; ".join(self.errors[:6])
+        if self.soak_seconds:
+            if (len(self.cycles) != SOAK_CYCLES
+                    or any(c.verdict is None for c in self.cycles)):
+                return "missing one or more of 50 complete world-switch cycles"
+            if self.soak_done is None:
+                return "soak_done missing (duration/final close unproven)"
+            if self.done is None:
+                return "profile_done missing"
+            return None
         if len(self.markers) != len(MARKERS):
             return "missing phase marker %s" % MARKERS[len(self.markers)]
         if self.verdict is None:
@@ -144,6 +232,13 @@ class SaveReloadEvidence:
         return None
 
     def summary(self):
+        if self.soak_seconds:
+            return {"cycles_completed": sum(c.verdict is not None for c in self.cycles),
+                    "cycles_required": SOAK_CYCLES, "new_worlds": SOAK_CYCLES,
+                    "existing_reloads": 1, "split_host": False,
+                    "soak_seconds": self.soak_seconds,
+                    "completion_ms": (self.soak_done or {}).get("ms"),
+                    "profile_done": self.done, "error": self.complete_error()}
         v = self.verdict or {}
         return {"markers": list(self.markers), "world": v.get("world"),
                 "client_loads": v.get("client_loads"),

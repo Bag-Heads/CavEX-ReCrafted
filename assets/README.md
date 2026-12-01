@@ -14,8 +14,17 @@ Isabella II file is in this directory any more.
 eight sheets that were Isabella II art or fork art were replaced by the
 Earth & Ash pack's own files: `terrain.png`, `gui/items.png`,
 `particles.png`, `terrain/sun.png`, `terrain/moon.png`,
-`environment/clouds.png`, `gui_2.png` and `gui/iron_chest.png` (the terrain
-and item atlases include the 38 round-2 tile redraws approved that day).
+`environment/clouds.png`, `gui_2.png` and `gui/iron_chest.png`. Since
+2026-11-22 the terrain and item atlases are the "woodcut storybook" redraw
+the maintainer approved that day (145 of the 155 terrain cells, all 106 item
+cells, plus four armour-slot outlines in `gui/items.png` column 15 rows 0-3;
+original CC0 art drawn from explicit pixel grids by
+`artwork/cc0-pack/woodcut_terrain.py` and `woodcut_items.py`). Since
+2026-11-25, 67 of the terrain cells (ground, rock, ores, logs, leaves and the
+blocks built of stone or planks) are the "fine grain" redo the maintainer
+picked that day, with six seasonal tiles re-derived on them; original CC0 art
+made by `artwork/cc0-pack/ea_redo_terrain.py` from the woodcut cells and the
+project's own rules, with no outside image read.
 The Isabella II art ships ONLY as an optional, PARTIAL texture pack: tracked
 source in `packs/isabella-ii/`, copied by `tools/make_release.sh` into the
 release zip at `texturepacks/isabella-ii/`. Pick it on the Texture Packs
@@ -30,10 +39,31 @@ every file it lacks comes from the Earth & Ash default in this directory.
 Beta 1.7.3 -- the bake of the faithful animated-texture ports -- in Earth &
 Ash colours (2026-10-11, maintainer: every pack keeps Beta's behaviour in its
 own colours; `artwork/fx_ramps.py`, checked by `tests/test_anim_pack_colours.py`).
+Since 2026-11-22 those colours are flat bands of the woodcut still cells' own
+colours (water 205, lava 237, the pack purples for the portal) and the ice
+cells are redrawn to match (`tests/test_ea_woodcut_pack.py` check 9).
 The Beta-coloured bake moved to `packs/beta-base/anim.png` for Beta packs
 (pinned by `tests/test_anim_pack_art.c`).
 `item/arrows.png` (flying arrows) is new Earth & Ash art drawn on
 2026-10-11; before it no bundled set had an arrow sheet. Importing your own Beta 1.7.3 pack is unchanged.
+`item/boat.png` (the boat model's 64x32 sheet) is new Earth & Ash art drawn on
+2026-11-22 (`artwork/cc0-pack/woodcut_models.py`, hand-typed face grids);
+before it no bundled set had a boat sheet and the boat was plain brown boxes.
+A pack without its own `item/boat.png` now gets this one.
+`gui/armour-outlines.png` (16x64, since 2026-11-23) holds the four armour-slot
+outlines of `gui/items.png` (column 15, rows 0-3) a second time, cut from that
+sheet by `artwork/cc0-pack/full_items.py`. A pack whose own `gui/items.png` has
+no outline art draws these; the game reads this small sheet instead of
+decoding the whole item atlas for them. The two must stay equal
+(`tests/test_ea_woodcut_pack.py` check 13, `tests/test_armour_outline_peak.c`):
+redraw the outlines in the generator and rebuild, never edit one file alone.
+`misc/pumpkinblur.png` (256x256, since 2026-11-23) is the view from inside a
+worn pumpkin, drawn over the screen while a pumpkin is on the player's head:
+new Earth & Ash art (`artwork/cc0-pack/woodcut_models.py` `pumpkin_blur()`, one
+explicit 64x64 letter grid). Before it no bundled set had one and nothing was
+drawn. A pack without its own `misc/pumpkinblur.png` (a Beta pack imported
+before 2026-11-23) now gets this one; a Beta pack with the file keeps its
+own, and the optional Isabella II pack carries its own CC0 sheet.
 
 #### Earth & Ash textures — integrated 2026-09-11
 
@@ -45,8 +75,13 @@ since 2026-10-05 the map icons, and since 2026-10-10 the terrain and item
 atlases, particles, sun, moon, clouds, `gui_2.png` and `gui/iron_chest.png`
 (53 files), and since 2026-10-11 the flying-arrow sheet `item/arrows.png`
 (54 files), and since 2026-10-11 also its pointer, font and animated-texture
-sheet `anim.png` (57 files in all). This includes the revised player skin.
-They are original CC0 artwork authored for CaveWii, inspired by Isabella II's
+sheet `anim.png` (57 files). Since 2026-10-28 the pointer is the shared
+Homebrew Channel hand and is no longer in the manifest (56 files), and since
+2026-11-22 the boat sheet `item/boat.png` is (57 files), and since 2026-11-23
+the armour-outline sheet `gui/armour-outlines.png` (58 files) and the
+worn-pumpkin view `misc/pumpkinblur.png` (59 files in all). This includes the
+revised player skin.
+They are original CC0 artwork authored for CavEX: ReCrafted, inspired by Isabella II's
 muted, weathered palette; no Mojang or Isabella raster pixels were copied.
 The manifest records dimensions, hashes and per-file provenance.
 
@@ -282,8 +317,13 @@ remain shared and unchanged.
 
 #### gui/controller-pictures.png ? controller pictures
 
-Original CaveWii team art, maintainer-approved 2026-10-28; GPL-3.0-or-later
-(see NOTICE). Byte-for-byte FINAL sheet from
-`tmp/jobs/design-round-1028c/opus/controller-pictures-final.png`: 256x256 RGBA,
-20287 bytes, SHA-256
-`85b6a6b05efa4336d084af89364f24d7c213bcc8f8f883ae3d5d060a87617c18`. Large cells are 24/56/96/120x64; minis are 40x24.
+Original CavEX: ReCrafted team art, maintainer-approved 2026-10-28; GPL-3.0-or-later
+(see NOTICE). The FINAL sheet from
+`tmp/jobs/design-round-1028c/opus/controller-pictures-final.png` (SHA-256 `85b6a6b0...7c18`, every one
+of its pixels kept) plus the silhouette cells added in free space on 2026-11-23: 256x256 RGBA,
+20751 bytes, SHA-256
+`1f2c135ed4ebd9f37a9380d8c691e813c6e28834111ff749f726ee266c983658`. Large cells are 24/56/96/120x64; minis are 40x24;
+silhouettes (DESIGN-GAPS-2: the large drawings' outlines, drawn 1:1 and tinted in the Pause badge, the controller
+card and the connect toast) are white masks: the outline at y 148 and its relief dots at y 188, at x 4 (Remote +
+Nunchuk, 25x28), 56 (Classic, 37x18), 108 (GameCube, 37x26) and 160 (Remote, 9x26); drawn slightly smaller than
+the design pictures so they sit inside a badge's edge bands (maintainer call 6, 2026-11-23).

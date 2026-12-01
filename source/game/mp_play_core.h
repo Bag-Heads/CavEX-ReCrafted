@@ -241,6 +241,7 @@ enum mpp_screen {
 	MPP_SCREEN_LOAD_WORLD,
 	MPP_SCREEN_CHAT,
 	MPP_SCREEN_DEATH,
+	MPP_SCREEN_LEAVE_CONFIRM, /* LEAVE-CONFIRM: the pause menu's "Leave game?" box */
 };
 
 /* What a menu screen reports as focused, so the core can walk focus by
@@ -251,6 +252,7 @@ enum mpp_focus {
 	MPP_FOCUS_TITLE_MULTIPLAYER,
 	MPP_FOCUS_MPS_JOIN, /* Multiplayer: the configured server row + Join */
 	MPP_FOCUS_OTHER,
+	MPP_FOCUS_CONFIRM_LEAVE, /* "Leave game?": the confirming answer */
 };
 
 enum mpp_login {
@@ -298,6 +300,14 @@ struct mpp_obs {
 				 * exception cannot be observed by a script running in the
 				 * process that died: the collector's heartbeat sweep owns
 				 * those (review B17 M3). */
+	/* MP-ENDPOINT-SERVERS: the remote session's terminal latch
+	 * (server_remote_status mp_end + its reason text, the heartbeat's
+	 * mp_end/mp_end_reason) and whether a session impl is live right now.
+	 * 0 / "" / false when the glue has no remote_end hook: the core then
+	 * never fails fast and READY keeps its budget, exactly as before. */
+	uint32_t mp_end;
+	bool mp_live;
+	char mp_end_reason[48];
 	/* body */
 	float x, y, z;
 	bool at_rest; /* on ground and no velocity */
@@ -399,6 +409,8 @@ enum mpp_phase {
 	MPP_PH_PAUSE_OPEN,
 	MPP_PH_PAUSE_FOCUS,
 	MPP_PH_PAUSE_LEAVE,
+	MPP_PH_LEAVE_CONFIRM, /* "Leave game?" is up: move to its Leave answer */
+	MPP_PH_LEAVE_YES,	  /* press it once; the session ends               */
 	MPP_PH_TITLE,	/* wait for the title screen                           */
 	MPP_PH_REJOIN_TITLE,
 	MPP_PH_REJOIN_SETUP,
@@ -538,6 +550,13 @@ struct mpp_state {
 											  * its own storage since review B17
 											  * L4: the run's verdict must not
 											  * share a buffer with a scratch */
+	/* MP-ENDPOINT-SERVERS: the latch already readable when this READY began
+	 * (a gen-1 leave keeps its own latch until the next connect replaces the
+	 * session), and whether a live, not-yet-ended session was seen on the
+	 * connect screen since. See mpp_connect_ended. */
+	uint32_t end_base_code;
+	char end_base_reason[48];
+	bool end_attempt_seen;
 	/* verdict */
 	char fail_step[24];
 	char fail_diag[96];
@@ -606,6 +625,8 @@ static inline const char* mpp_phase_name(enum mpp_phase p) {
 		case MPP_PH_PAUSE_OPEN: return "pause_open";
 		case MPP_PH_PAUSE_FOCUS: return "pause_focus";
 		case MPP_PH_PAUSE_LEAVE: return "pause_leave";
+		case MPP_PH_LEAVE_CONFIRM: return "leave_confirm";
+		case MPP_PH_LEAVE_YES: return "leave_yes";
 		case MPP_PH_TITLE: return "title";
 		case MPP_PH_REJOIN_TITLE: return "rejoin_title";
 		case MPP_PH_REJOIN_SETUP: return "rejoin_setup";
@@ -638,6 +659,59 @@ static inline void mpp_fail(struct mpp_state* s, const char* diag) {
 
 static inline uint32_t mpp_in_phase(const struct mpp_state* s) {
 	return s->now_ms - s->phase_ms;
+}
+
+/* MP-ENDPOINT-SERVERS: remember the latch that is ALREADY readable as a READY
+ * wait begins, so a gen-1 leave's own latch ("remote closed the socket") is
+ * never mistaken for the rejoin's connect failing. */
+static inline void mpp_end_base(struct mpp_state* s, const struct mpp_obs* o) {
+	s->end_base_code = o->mp_end;
+	snprintf(s->end_base_reason, sizeof(s->end_base_reason), "%.*s",
+			 (int)(sizeof(o->mp_end_reason) - 1), o->mp_end_reason);
+	s->end_attempt_seen = false;
+}
+
+/* MP-ENDPOINT-SERVERS: has THIS READY's connect attempt already ended? True
+ * when a latch is set AND it is new: either a live, not-yet-ended session was
+ * seen on the connect screen since the wait began, or the latch differs from
+ * the one recorded by mpp_end_base. Then `diag` names the cause with the
+ * session's own reason text (e.g. "connect failed: connect -116 to
+ * 192.168.4.33:25565"), so a run that dialled a dead address fails in seconds
+ * with the address it dialled instead of waiting out MPP_READY_BUDGET_MS as
+ * "world never became ready". The text lands inside a JSON string, so quote,
+ * backslash and control bytes are replaced by '?'. */
+static inline bool mpp_connect_ended(struct mpp_state* s,
+									 const struct mpp_obs* o, char* diag,
+									 size_t cap) {
+	size_t rlen = 0;
+	while(rlen < sizeof(o->mp_end_reason) - 1 && o->mp_end_reason[rlen])
+		rlen++;
+	if(o->mp_end == 0) {
+		if(o->mp_live && o->screen == MPP_SCREEN_MP_CONNECT)
+			s->end_attempt_seen = true;
+		return false;
+	}
+	if(!s->end_attempt_seen && o->mp_end == s->end_base_code
+	   && strlen(s->end_base_reason) == rlen
+	   && memcmp(s->end_base_reason, o->mp_end_reason, rlen) == 0)
+		return false;
+	if(!cap)
+		return true;
+	if(!rlen) {
+		snprintf(diag, cap, "connect failed: mp_end=%u", (unsigned)o->mp_end);
+		return true;
+	}
+	int n = snprintf(diag, cap, "connect failed: ");
+	size_t at = n > 0 ? (size_t)n : 0;
+	if(at >= cap)
+		at = cap - 1;
+	for(size_t i = 0; i < rlen && at + 1 < cap; i++) {
+		unsigned char ch = (unsigned char)o->mp_end_reason[i];
+		diag[at++] = (ch < 0x20u || ch >= 0x7fu || ch == '"' || ch == '\\')
+			? '?' : (char)ch;
+	}
+	diag[at] = '\0';
+	return true;
 }
 
 /* A fresh pillar attempt: jump from rest, USE once the feet clear the cell. */
@@ -1150,6 +1224,7 @@ static inline bool mpp_landing_support_matches(const struct mpp_obs* o,
 static inline void mpp_tick(struct mpp_state* s, const struct mpp_obs* o,
 							struct mpp_out* out) {
 	char body[MPP_MARKER_BODY];
+	char end_diag[sizeof(s->fail_diag)]; /* MP-ENDPOINT-SERVERS */
 	memset(out, 0, sizeof(*out));
 	if(!s->clock_set) {
 		s->clock_set = true;
@@ -1166,6 +1241,7 @@ static inline void mpp_tick(struct mpp_state* s, const struct mpp_obs* o,
 				 MPP_CONTRACT, (unsigned)mpp_measured_play_ms(s),
 				 MPP_TOTAL_CAP_MS);
 		mpp_mark(s, "session", body);
+		mpp_end_base(s, o);
 		mpp_enter(s, MPP_PH_READY);
 	}
 
@@ -1182,7 +1258,10 @@ static inline void mpp_tick(struct mpp_state* s, const struct mpp_obs* o,
 		mpp_fail(s, "fault latch");
 		return;
 	}
-	bool in_world = s->phase >= MPP_PH_LOGIN && s->phase <= MPP_PH_PAUSE_LEAVE;
+	bool in_world = s->phase >= MPP_PH_LOGIN && s->phase <= MPP_PH_LEAVE_YES;
+	/* LEAVE-CONFIRM: only the confirmed answer ends the session; the row
+	 * and the box before it must leave it alive */
+	bool leaving = s->phase == MPP_PH_LEAVE_YES;
 	bool in_world2 = s->phase == MPP_PH_VERIFY || s->phase == MPP_PH_STAND;
 	/* AN ABSENT BODY IS NOT A DEAD ONE (review B17 H3). The glue cannot read a
 	 * health it has no body for -- the field stays 0 -- and the leave takes the
@@ -1194,7 +1273,7 @@ static inline void mpp_tick(struct mpp_state* s, const struct mpp_obs* o,
 		mpp_fail(s, "died");
 		return;
 	}
-	if(((in_world && s->phase != MPP_PH_PAUSE_LEAVE) || in_world2)
+	if(((in_world && !leaving) || in_world2)
 	   && !o->remote_session) {
 		mpp_fail(s, "session lost");
 		return;
@@ -1203,7 +1282,7 @@ static inline void mpp_tick(struct mpp_state* s, const struct mpp_obs* o,
 	 * (0, -1.62, 0)): that is the END of the position stream, not a teleport.
 	 * The latch is off from the moment the leave is pressed; VERIFY re-arms it
 	 * on the rejoined body. */
-	if((in_world && s->phase != MPP_PH_PAUSE_LEAVE) || in_world2) {
+	if((in_world && !leaving) || in_world2) {
 		if(s->have_last_pos) {
 			float dx = o->x - s->last_x, dy = o->y - s->last_y,
 				  dz = o->z - s->last_z;
@@ -1282,7 +1361,9 @@ static inline void mpp_tick(struct mpp_state* s, const struct mpp_obs* o,
 				out->login_start = true;
 				s->login_left = false;
 				mpp_enter(s, MPP_PH_LOGIN);
-			} else if(mpp_in_phase(s) >= MPP_READY_BUDGET_MS)
+			} else if(mpp_connect_ended(s, o, end_diag, sizeof(end_diag)))
+				mpp_fail(s, end_diag);
+			else if(mpp_in_phase(s) >= MPP_READY_BUDGET_MS)
 				mpp_fail(s, "world never became ready");
 			break;
 
@@ -2350,12 +2431,38 @@ static inline void mpp_tick(struct mpp_state* s, const struct mpp_obs* o,
 			break;
 
 		case MPP_PH_PAUSE_LEAVE:
+			/* LEAVE-CONFIRM (ruling 2026-11-23): the row no longer leaves;
+			 * it opens "Leave game?". A session lost here is "session
+			 * lost" above: the row must not end it unasked. */
 			if(o->screen == MPP_SCREEN_PAUSE)
+				mpp_press_once(s, out, MPP_ACT_GUI_CLICK);
+			if(o->screen == MPP_SCREEN_LEAVE_CONFIRM)
+				mpp_enter(s, MPP_PH_LEAVE_CONFIRM);
+			else if(mpp_in_phase(s) >= MPP_MENU_STEP_BUDGET_MS * 2u)
+				mpp_fail(s, "leave row never opened the Leave game? box");
+			break;
+
+		case MPP_PH_LEAVE_CONFIRM:
+			/* The box opens on "Back" (the safe answer, on the right); the
+			 * confirming answer is to its left. */
+			if(o->screen != MPP_SCREEN_LEAVE_CONFIRM)
+				mpp_fail(s, "Leave game? box closed before it was answered");
+			else if(o->focus == MPP_FOCUS_CONFIRM_LEAVE && !mpp_pressing(s))
+				mpp_enter(s, MPP_PH_LEAVE_YES);
+			else if(o->focus != MPP_FOCUS_CONFIRM_LEAVE)
+				(void)mpp_press(s, out, MPP_ACT_GUI_LEFT);
+			if(s->phase == MPP_PH_LEAVE_CONFIRM
+			   && mpp_in_phase(s) >= MPP_MENU_STEP_BUDGET_MS * 2u)
+				mpp_fail(s, "focus never reached the Leave game answer");
+			break;
+
+		case MPP_PH_LEAVE_YES:
+			if(o->screen == MPP_SCREEN_LEAVE_CONFIRM)
 				mpp_press_once(s, out, MPP_ACT_GUI_CLICK);
 			if(!o->remote_session || o->screen == MPP_SCREEN_TITLE)
 				mpp_enter(s, MPP_PH_TITLE);
 			else if(mpp_in_phase(s) >= MPP_TITLE_BUDGET_MS)
-				mpp_fail(s, "leave row never ended the session");
+				mpp_fail(s, "Leave game answer never ended the session");
 			break;
 
 		case MPP_PH_TITLE:
@@ -2366,6 +2473,7 @@ static inline void mpp_tick(struct mpp_state* s, const struct mpp_obs* o,
 				s->gen = 2;
 				s->rejoin_t0_ms = s->now_ms;
 				mpp_mark(s, "rejoin_begin", "\"gen\":2");
+				mpp_end_base(s, o);
 				mpp_enter(s, MPP_PH_REJOIN_TITLE);
 			} else if(mpp_in_phase(s) >= MPP_TITLE_BUDGET_MS)
 				mpp_fail(s, "title never reached after the leave");

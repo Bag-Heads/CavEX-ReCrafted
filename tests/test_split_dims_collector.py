@@ -469,6 +469,115 @@ def test_collector_wiring():
           "active run clears the dims gates, missing heartbeat, oom")
 
 
+def guest_first_run():
+    """P2FIRST, debug.split_dims_order=1: the host steps out of its frame
+    (0-2), the guest walks out (3-5) and crosses FIRST (6-21) while the host
+    waits in the Overworld; the views diverge (22-29) while the host walks
+    into its lit frame; the host follows (30-39, both in the Nether, one
+    world); the guest walks out of its arrival pane and back in (40-55) and
+    is home first (56-79) while the host is still away; the host comes back
+    (80-82) and the vacated Nether drains and is released on 82; the guest
+    re-enters its Overworld arrival pane (83-98) and crosses again, walking
+    on in the Nether to the end."""
+    o = dict(dims_order=1)
+    pre = dict(o, host_commits=0, slot1_cols=-1, rel_sent=0, rel_rx=0,
+               rel_slot=-1)
+    rows = [hb(t, phase="host_out", host_phase="wait", **pre) for t in range(3)]
+    rows += [hb(t, phase="clear", gz=0.5 + t * 0.4, host_phase="wait", **pre)
+             for t in range(3, 6)]
+    rows += [hb(t, gz=2.5 + (t - 6) * 0.3, host_phase="wait", **pre)
+             for t in range(6, 16)]
+    rows += [hb(t, phase="hold", gz=5.5, host_phase="wait", **pre)
+             for t in range(16, 20)]
+    rows += [hb(t, phase="hold", live=1, v1=-128, gz=5.5, host_phase="wait",
+                **pre) for t in (20, 21)]
+    nether = dict(pre, slot1_cols=81)
+    rows += [hb(t, v1=-1, phase="host_trip", gx=0.7, gz=0.7 + (t - 22) * 0.1,
+                host_phase="wait", **nether) for t in range(22, 30)]
+    away = dict(nether, host_commits=1)
+    both = dict(away, wslot_v0=1)
+    rows += [hb(t, v0=-1, v1=-1, phase="host_trip", gx=0.7, gz=1.5,
+                host_phase="away", **both) for t in range(30, 40)]
+    rows += [hb(t, v0=-1, v1=-1, phase="guest_back", gx=0.7, gz=1.5,
+                host_phase="away", **both) for t in range(40, 50)]
+    rows += [hb(t, v0=-1, v1=-1, phase="hold", gx=0.7, gz=1.5,
+                host_phase="away", **both) for t in range(50, 54)]
+    rows += [hb(t, v0=-1, live=1, v1=-128, phase="hold", gz=5.5,
+                host_phase="away", **both) for t in (54, 55)]
+    rows += [hb(t, v0=-1, phase="host_trip", gz=5.5, host_phase="away",
+                **both) for t in range(56, 80)]
+    for t, cols in zip(range(80, 83), (40, 10, 0)):
+        rel = dict(rel_sent=1, rel_rx=1, rel_slot=1) if cols == 0 else {}
+        rows.append(hb(t, phase="host_trip", gz=5.5, host_phase="back",
+                       **dict(pre, host_commits=2, slot1_cols=cols, **rel)))
+    home = dict(o, host_commits=2, slot1_cols=0, rel_sent=1, rel_rx=1,
+                rel_slot=1)
+    rows += [hb(t, phase="guest_back", gz=5.5, host_phase="done", **home)
+             for t in range(83, 93)]
+    rows += [hb(t, phase="hold", gz=5.5, host_phase="done", **home)
+             for t in range(93, 97)]
+    rows += [hb(t, phase="hold", live=1, v1=-128, gz=5.5, host_phase="done",
+                **home) for t in (97, 98)]
+    rows += [hb(t, v1=-1, phase="across", gx=0.7, gz=0.7 + (t - 99) * 0.5,
+                host_phase="done", **dict(home, slot1_cols=60))
+             for t in range(99, 360)]
+    return rows
+
+
+def test_guest_first_order():
+    rows = guest_first_run()
+    e = evidence(rows)
+    assert e.verdict() is None, e.verdict()
+    s = e.summary()
+    assert s["dims_order"] == 1 and s["failure_class"] is None
+    assert s["first_active_tick"] == 22 and s["host_back_tick"] == 80
+    assert s["drain_tick"] == 82 and s["release_tick"] == 82
+    assert s["active_measured"] == 8 + 261
+    # the host-first default run never names an order and is order 0
+    assert evidence(active_run()).summary()["dims_order"] == 0
+    # order 1 declared, but the host travelled before the guest
+    late = [dict(r) for r in rows]
+    for r in late[6:30]:
+        r.update(host_commits=1)
+    assert evidence(late).verdict()[1] == "split_dims_order_not_guest_first"
+    # the host-first run declared as order 1 is not guest-first
+    host_first = [dict(r, dims_order=1) for r in active_run()]
+    assert evidence(host_first).verdict()[1] == "split_dims_order_not_guest_first"
+    def guest_stays(src, end):
+        """The guest's view and body stay in the Nether for rows 54..end-1."""
+        out = [dict(r) for r in src]
+        for i in range(54, end):
+            r = out[i]
+            keep = {k: r[k] for k in ("host_commits", "slot1_cols", "rel_sent",
+                                      "rel_rx", "rel_slot", "host_phase",
+                                      "dims_order")}
+            if r["dim_v0"] == -1:
+                keep["wslot_v0"] = 1
+            out[i] = hb(r["tick"], v0=r["dim_v0"], v1=-1, phase="host_trip",
+                        gz=5.5, **keep)
+        return out
+    # the guest is still in the Nether when the host comes back
+    stayed = guest_stays(rows, 83)
+    assert evidence(stayed).verdict()[1] == "split_dims_order_guest_not_home_first"
+    # the guest never went home at all
+    never = guest_stays(rows, 99)
+    assert evidence(never).verdict()[1] == "split_dims_order_guest_not_home_first"
+    # the order is a run constant and only 0 or 1
+    flip = [dict(r) for r in rows]
+    for r in flip[200:]:
+        r.pop("dims_order")
+    assert evidence(flip).verdict()[1] == "split_dims_inconsistent"
+    bad = [dict(r, dims_order=2) for r in rows]
+    assert evidence(bad).verdict()[1] == "split_dims_fields_missing"
+    # no loosening: a release before the host is back still fails order 1
+    early = [dict(r) for r in rows]
+    for r in early[40:80]:
+        r.update(rel_sent=1, rel_rx=1, rel_slot=0)
+    assert evidence(early).verdict()[1] == "split_dims_release_before_drain"
+    print("ok   guest-first order: P2 in, P1 follows, P2 home first, P1 home, "
+          "drain + release, P2 across again PASSes; out-of-order runs FAIL")
+
+
 if __name__ == "__main__":
     test_active_run_passes()
     test_not_active_is_fail()
@@ -479,4 +588,5 @@ if __name__ == "__main__":
     test_256_column_ceiling_boundaries()
     test_contiguity_and_grow_events()
     test_collector_wiring()
+    test_guest_first_order()
     print("PASS test_split_dims_collector")

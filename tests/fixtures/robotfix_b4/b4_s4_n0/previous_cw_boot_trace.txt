@@ -1,0 +1,42 @@
+phase=wii_after_fat build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0 detail=fatInitDefault ok attempts=1 root=sd: cwd=sd:/apps/cavex-recrafted argv0=boot.dol alias=0
+phase=telemetry_init_begin build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=telemetry_init_ok build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0 detail=192.0.2.2 lfl=0x4 attempts=1
+phase=telemetry_boot_emit build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=config_load_begin build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0 detail=config_wii.json
+phase=config_load_ok build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=config_effective build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0 detail=start_nether=off superflat=on autoload=+new
+phase=texturepack_effective build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0 detail=texturepack=sd:/apps/cavex-recrafted/texturepacks/beta-1.7.3 exists=yes
+phase=credits_first_card build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0 detail=first_run=0
+phase=loading_notice_presented build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0 detail=credits=1
+phase=audio_init_done build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0 detail=scan_ms=5978 since_notice_ms=6194
+phase=main_loop_enter build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0 detail=since_notice_ms=9054
+phase=title_admitted build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0 detail=credits_ms=6437 boot_service_gap_max_us=2938269
+world_reset_teardown_start
+world_reset_pre_chunk_gx_free
+world_reset_post_chunk_gx_free
+world_reset_pre_window_entity_reinit
+world_reset_spawn_apply_done
+clin=recv_empty_before who=7f4dfabf
+clin=recv_empty_after_ok who=7f4dfabf
+clin=send_inbox_before who=7f4dfabf
+clin=send_inbox_after who=7f4dfabf
+clin=recv_empty_before who=7f4dfabf
+clin=recv_empty_after_ok who=7f4dfabf
+clin=send_inbox_before who=7f4dfabf
+clin=send_inbox_after who=7f4dfabf
+clin=recv_empty_before who=7f4dfabf
+clin=recv_empty_after_ok who=7f4dfabf
+clin=send_inbox_before who=7f4dfabf
+clin=send_inbox_after who=7f4dfabf
+phase=auto_exit build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0 detail=profile_done grace elapsed
+phase=shutdown_begin build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=shutdown_server_done build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=shutdown_mesher_done build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=shutdown_audio_done build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=shutdown_net_bringup_done build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=shutdown_settle_stop_begin build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=shutdown_settle_stop_end build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=shutdown_telemetry_done build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=shutdown_wpad_done build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=shutdown_watchdog_done build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0
+phase=pre_loader_return build=f175a89_11.07 run_id=b4_s4_actions_s12345 profile=split_actions_6m tel_host=pull tel_port=39017 pull=1 netmask=255.255.252.0

@@ -133,9 +133,72 @@ static void test_give_handler(void) {
 	puts("  picker: give handler 1/1");
 }
 
+/* DESIGN-BUILD 11-22 (r21 creative B): "To inventory" -- the same give, but
+ * the stack lands in the first empty BAG slot (window slots 9..35), the
+ * hotbar only when the bag is full; a full inventory stays a silent no-op,
+ * and a survival server ignores it like any give. */
+static void test_give_to_inventory(void) {
+	assert(clin_init());
+	assert(svin_init());
+	struct server_local server = {0};
+	assert(inventory_create(&server.player.inventory, &inventory_logic_player,
+							&server, &server.player, INVENTORY_SIZE, 0, 0, 0));
+	server.player.active_inventory = &server.player.inventory;
+	struct server_rpc give = {
+		.type = SRPC_CREATIVE_GIVE,
+		.payload.creative_give.id = BLOCK_STONE,
+		.payload.creative_give.to_inventory = true,
+	};
+	struct item_data got;
+	/* survival: nothing */
+	server.creative_mode = false;
+	server_creative_handle_give(&server, &give);
+	for(size_t i = 0; i < INVENTORY_SIZE; i++)
+		assert(!inventory_get_slot(&server.player.inventory, i, &got) || !item_get(&got));
+	server.creative_mode = true;
+	/* the first free bag slot, the hotbar untouched */
+	server_creative_handle_give(&server, &give);
+	assert(inventory_get_slot(&server.player.inventory, INVENTORY_SLOT_MAIN, &got)
+		   && got.id == BLOCK_STONE && got.count == items[BLOCK_STONE]->max_stack);
+	assert(!inventory_get_slot(&server.player.inventory, INVENTORY_SLOT_HOTBAR, &got) || !item_get(&got));
+	/* an occupied slot is skipped: slot 10 taken -> the next one is 11 */
+	struct item_data fill = {.id = BLOCK_DIRT, .count = 1};
+	inventory_set_slot(&server.player.inventory, INVENTORY_SLOT_MAIN + 1, fill);
+	server_creative_handle_give(&server, &give);
+	assert(inventory_get_slot(&server.player.inventory, INVENTORY_SLOT_MAIN + 2, &got) && got.id == BLOCK_STONE);
+	assert(inventory_get_slot(&server.player.inventory, INVENTORY_SLOT_MAIN + 1, &got) && got.id == BLOCK_DIRT);
+	/* a plain Take is still hotbar first */
+	struct server_rpc take = give;
+	take.payload.creative_give.to_inventory = false;
+	server_creative_handle_give(&server, &take);
+	assert(inventory_get_slot(&server.player.inventory, INVENTORY_SLOT_HOTBAR, &got) && got.id == BLOCK_STONE);
+	/* bag full: the hotbar's first free cell */
+	for(size_t i = 0; i < INVENTORY_SIZE_MAIN; i++)
+		inventory_set_slot(&server.player.inventory, INVENTORY_SLOT_MAIN + i, fill);
+	server_creative_handle_give(&server, &give);
+	assert(inventory_get_slot(&server.player.inventory, INVENTORY_SLOT_HOTBAR + 1, &got) && got.id == BLOCK_STONE);
+	/* everything full: nothing is replaced */
+	for(size_t i = 0; i < INVENTORY_SIZE_HOTBAR; i++)
+		inventory_set_slot(&server.player.inventory, INVENTORY_SLOT_HOTBAR + i, fill);
+	server_creative_handle_give(&server, &give);
+	for(size_t i = INVENTORY_SLOT_MAIN; i < INVENTORY_SIZE; i++)
+		assert(inventory_get_slot(&server.player.inventory, i, &got) && got.id == BLOCK_DIRT && got.count == 1);
+	/* armour and the 2x2 are never a target */
+	for(size_t i = 0; i < INVENTORY_SLOT_MAIN; i++)
+		assert(!inventory_get_slot(&server.player.inventory, i, &got) || !item_get(&got));
+	inventory_destroy(&server.player.inventory, &server.player);
+	puts("  picker: give to inventory 1/1");
+}
+
 /* Drive the same owner-local host that main uses, without a global screen. */
-static unsigned split_grants;
+static unsigned split_grants, split_clicks;
 static bool split_give(void* user, struct server_rpc* rpc) {
+	/* UI card 14: the Inventory tab sends the real window-0 clicks. */
+	if(rpc->type == SRPC_WINDOW_CLICK) {
+		assert(rpc->payload.window_click.window == WINDOWC_INVENTORY);
+		split_clicks++;
+		return true;
+	}
 	assert(rpc->type == SRPC_CREATIVE_GIVE);
 	server_creative_handle_give(user, rpc);
 	split_grants++;
@@ -284,17 +347,45 @@ static void test_split_picker(void) {
 	assert(inventory_get_slot(&p2.player.inventory, INVENTORY_SLOT_HOTBAR, &got));
 	assert(got.id == BLOCK_STONE && got.count == items[BLOCK_STONE]->max_stack);
 	assert(!memcmp(&host, &untouched, sizeof host));
-	/* Inventory is an owner-local escape to the real survival container. */
-	const enum input_button route[] = {IB_GUI_DOWN, IB_GUI_DOWN,
-		IB_GUI_RIGHT, IB_GUI_RIGHT, IB_GUI_CLICK};
-	for(size_t k = 0; k < sizeof route / sizeof *route; k++) {
+	/* DESIGN-BUILD 11-22 (r24 split creative, two boxes): a split pane has no
+	 * Inventory TAB -- the real window 0 is the box beside the list. - from
+	 * Blocks is the last GROUP tab; ten Rights along the first row cross to
+	 * the helmet and on to the first bag slot, where A is a window click. */
+	memset(frame.pressed, 0, sizeof frame.pressed);
+	assert(local_menu_host_frame(&guest, 1, &frame, 0, 240, 640, 240,
+		.016F, split_give, &p2));
+	frame.pressed[IB_GUI_PREVIOUS] = true;
+	assert(local_menu_host_frame(&guest, 1, &frame, 0, 240, 640, 240,
+		.016F, split_give, &p2));
+	assert(guest.menu_host.mode == LOCAL_MENU_CREATIVE && !guest.container.active);
+	assert(guest.menu_host.picker.tab == CREATIVE_GROUP_COUNT - 1);
+	assert(guest.menu_host.picker.owner == &guest && guest.menu_host.player == 1);
+	assert(guest.menu_host.picker.pane == CREATIVE_PICKER_PANE_LOWER);
+	for(int k = 0; k < 10; k++) {
 		memset(frame.pressed, 0, sizeof frame.pressed);
-		frame.pressed[route[k]] = true;
+		memset(frame.down, 0, sizeof frame.down);
+		assert(local_menu_host_frame(&guest, 1, &frame, 0, 240, 640, 240,
+			.016F, split_give, &p2));
+		frame.pressed[IB_GUI_RIGHT] = frame.down[IB_GUI_RIGHT] = true;
 		assert(local_menu_host_frame(&guest, 1, &frame, 0, 240, 640, 240,
 			.016F, split_give, &p2));
 	}
-	assert(guest.menu_host.mode == LOCAL_MENU_CONTAINER && guest.container.active);
-	assert(guest.menu_host.window_identity == &window && guest.menu_host.player == 1);
+	memset(frame.down, 0, sizeof frame.down);
+	{
+		int slot = -1;
+		assert(creative_picker_highlight(&guest.menu_host.picker, &slot) == CREATIVE_PICKER_T_NONE
+			&& slot >= 0 && guest.menu_host.picker.slots[slot].slot == INVENTORY_SLOT_MAIN);
+	}
+	inventory_set_slot(windowc_get_latest(&window), INVENTORY_SLOT_MAIN,
+		(struct item_data) {.id = BLOCK_DIRT, .count = 3});
+	memset(frame.pressed, 0, sizeof frame.pressed);
+	assert(local_menu_host_frame(&guest, 1, &frame, 0, 240, 640, 240,
+		.016F, split_give, &p2));
+	frame.pressed[IB_GUI_CLICK] = true;
+	assert(local_menu_host_frame(&guest, 1, &frame, 0, 240, 640, 240,
+		.016F, split_give, &p2));
+	assert(split_clicks == 1 && split_grants == 1
+		&& "A in the Inventory box is a window-0 click, never a give");
 	assert(!memcmp(&host, &untouched, sizeof host));
 	local_menu_host_reset(&guest);
 	memset(frame.pressed, 0, sizeof frame.pressed);
@@ -321,72 +412,159 @@ static void test_split_picker_lifecycle(void) {
 	assert(local_menu_host_frame(&p1, 0, &f, 0, 0, 640, 240, .016F, split_give, NULL));
 	assert(local_menu_host_frame(&p2, 1, &f, 0, 240, 640, 240, .016F, split_give, NULL));
 	struct creative_picker saved = p1.menu_host.picker;
-	f.pressed[IB_OPEN_INVENTORY] = false; f.pressed[IB_GUI_RIGHT] = true;
+	/* UI card 14: directions are held state with repeat, as in every container */
+	f.pressed[IB_OPEN_INVENTORY] = false; f.pressed[IB_GUI_RIGHT] = f.down[IB_GUI_RIGHT] = true;
 	assert(local_menu_host_frame(&p2, 1, &f, 0, 240, 640, 240, .016F, split_give, NULL));
-	assert(p2.menu_host.picker.cursor == 1);
+	assert(creative_picker_highlight(&p2.menu_host.picker, NULL) == CREATIVE_PICKER_T_CELL + 1);
 	assert(!memcmp(&saved, &p1.menu_host.picker, sizeof saved));
-	f.pressed[IB_GUI_RIGHT] = false; f.pressed[IB_HOME] = true;
+	f.pressed[IB_GUI_RIGHT] = f.down[IB_GUI_RIGHT] = false; f.pressed[IB_HOME] = true;
 	assert(local_menu_host_frame(&p2, 1, &f, 0, 240, 640, 240, .016F, split_give, NULL));
 	assert(!local_menu_host_active(&p2) && local_menu_host_active(&p1));
 	f.pressed[IB_HOME] = false; f.connected = false; f.pressed[IB_GUI_RIGHT] = true;
 	assert(local_menu_host_frame(&p1, 0, &f, 0, 0, 640, 240, .016F, split_give, NULL));
 	assert(p1.menu_host.recovery.phase == CONTROLLER_RECOVERY_LOST);
-	assert(!memcmp(&saved, &p1.menu_host.picker, sizeof saved));
+	/* UI card 14: the loss moves nothing; it only latches the picker's input
+	 * and forgets its settled pointer (creative_picker_suspend). */
+	assert(p1.menu_host.picker.suspended);
+	assert(creative_picker_highlight(&p1.menu_host.picker, NULL)
+		== creative_picker_highlight(&saved, NULL) && p1.menu_host.picker.tab == saved.tab);
 	local_menu_host_reset(&p1);
+
+	/* UI card 14: the selected ENTRY survives pane transitions (the last
+	 * entry of the last group: an empty tail cell is never the selection). */
+	struct creative_picker compact, roundtrip;
+	creative_picker_open(&compact, NULL, 0, 640, 240);
+	unsigned g = CREATIVE_GROUP_MISC;
+	compact.tab = (uint8_t)g;
+	compact.sel[g] = (uint16_t)(compact.count[g] - 1);
+	assert(compact.count[g] == creative_picker_group_count(CREATIVE_GROUP_MISC) && compact.count[g] > 27);
+	screen_creative_picker_from_compact(&compact);
+	creative_picker_open(&roundtrip, NULL, 0, 640, 240);
+	screen_creative_picker_to_compact(&roundtrip);
+	assert(roundtrip.tab == g && roundtrip.sel[g] == compact.count[g] - 1);
+	assert(roundtrip.sel[g] / 9 >= roundtrip.scroll[g] && roundtrip.sel[g] / 9 < roundtrip.scroll[g] + 3u);
+	int t = creative_picker_highlight(&roundtrip, NULL);
+	assert(t >= CREATIVE_PICKER_T_CELL && t < CREATIVE_PICKER_T_CELL + roundtrip.view_count);
+	struct item_data last;
+	assert(creative_picker_entry(roundtrip.view_index[t], &last)
+		&& creative_picker_group(&last) == CREATIVE_GROUP_MISC);
+	/* A stationary IR sprite after a layout change cannot steal selection. */
+	int selected = t;
+	f = (struct input_player_frame){.connected = true, .pointer_valid = true,
+		.pointer_x = 160, .pointer_y = 300, .category = INPUT_CAT_NUNCHUK};
+	assert(creative_picker_update(&roundtrip, &f, 0, 240, 640, 240, .016F,
+		split_give, NULL) == CREATIVE_PICKER_KEEP);
+	assert(creative_picker_highlight(&roundtrip, NULL) == selected);
+	assert(roundtrip.pointer_available && roundtrip.pointer_y == 60);
+	f.pointer_y = 100; /* P1's pane is outside P2's mouse viewport. */
+	creative_picker_update(&roundtrip, &f, 0, 240, 640, 240, .016F, split_give, NULL);
+	assert(!roundtrip.pointer_available && creative_picker_highlight(&roundtrip, NULL) == selected);
 	gstate.config_creative = false;
 
-	/* Empty tail cells and buttons remain valid through pane transitions. */
-	struct creative_picker compact, roundtrip;
-	creative_picker_open(&compact);
-	compact.page = (creative_picker_count() - 1) / 18; compact.cursor = 17;
-	screen_creative_picker_from_compact(&compact);
-	screen_creative_picker_to_compact(&roundtrip);
-	assert(roundtrip.page * 18 + roundtrip.cursor == creative_picker_count() - 1);
-	/* A stationary IR sprite after a layout change cannot steal selection. */
-	int selected = roundtrip.cursor;
-	f = (struct input_player_frame){.connected = true, .pointer_valid = true,
-		.pointer_x = 160, .pointer_y = 274, .category = INPUT_CAT_NUNCHUK};
-	assert(creative_picker_update(&roundtrip, &f, 0, 240, 640, 240,
-		split_give, NULL) == CREATIVE_PICKER_KEEP);
-	assert(roundtrip.cursor == selected);
-	assert(roundtrip.pointer_available && roundtrip.pointer_y == 34);
-	f.pointer_y = 100; /* P1's pane is outside P2's mouse viewport. */
-	creative_picker_update(&roundtrip, &f, 0, 240, 640, 240, split_give, NULL);
-	assert(!roundtrip.pointer_available && roundtrip.cursor == selected);
-
-	compact.cursor = 47; /* Inventory button, stable after the original 45 cells. */
-	screen_creative_picker_from_compact(&compact);
-	screen_creative_picker_to_compact(&roundtrip);
-	assert(roundtrip.cursor == 47 && roundtrip.page * 18 < creative_picker_count());
 	/* Reconnect latch: a button held across a Wiimote drop must not act. */
 	{
+		gstate.config_creative = true;
 		struct creative_picker rc;
-		creative_picker_open(&rc);
-		struct input_player_frame g = {.connected = true, .category = INPUT_CAT_NUNCHUK};
+		creative_picker_open(&rc, NULL, 0, 640, 480);
+		struct input_player_frame g2 = {.connected = true, .category = INPUT_CAT_NUNCHUK};
 		struct input_player_frame lost = {.connected = false};
 		latch_sends = 0;
-		creative_picker_update(&rc, &lost, 0, 0, 640, 480, latch_send, NULL);
-		g.down[IB_GUI_CLICK] = g.pressed[IB_GUI_CLICK] = true;
-		creative_picker_update(&rc, &g, 0, 0, 640, 480, latch_send, NULL);
+		creative_picker_update(&rc, &lost, 0, 0, 640, 480, .016F, latch_send, NULL);
+		g2.down[IB_GUI_CLICK] = g2.pressed[IB_GUI_CLICK] = true;
+		creative_picker_update(&rc, &g2, 0, 0, 640, 480, .016F, latch_send, NULL);
 		assert(latch_sends == 0);
-		memset(g.down, 0, sizeof g.down);
-		memset(g.pressed, 0, sizeof g.pressed);
-		creative_picker_update(&rc, &g, 0, 0, 640, 480, latch_send, NULL);
-		g.down[IB_GUI_CLICK] = g.pressed[IB_GUI_CLICK] = true;
-		creative_picker_update(&rc, &g, 0, 0, 640, 480, latch_send, NULL);
+		memset(g2.down, 0, sizeof g2.down);
+		memset(g2.pressed, 0, sizeof g2.pressed);
+		creative_picker_update(&rc, &g2, 0, 0, 640, 480, .016F, latch_send, NULL);
+		g2.down[IB_GUI_CLICK] = g2.pressed[IB_GUI_CLICK] = true;
+		creative_picker_update(&rc, &g2, 0, 0, 640, 480, .016F, latch_send, NULL);
 		assert(latch_sends == 1);
+		gstate.config_creative = false;
 	}
 	puts("  picker: independent cursors, Home, recovery, layout transitions 1/1");
+}
+
+/* B48-SMALLBUGS 3: the picker offers what a Beta 1.7.3 player can HOLD, never
+ * a technical block. Beta gives every block id an ItemBlock (Block.java:571-573),
+ * but these ids are only
+ * ever the world's side of an item: survival hands out the item form instead
+ * (Item.java:47 seeds, :75 sign, :76/:82 doors, :78/:79 buckets, :83 redstone,
+ * :90 reed, :106 cake, :107 bed, :108 redstoneRepeater; BlockStep.java:48-53
+ * double slab drops slabs; BlockFurnace.java:16 lit furnace drops the idle one;
+ * BlockRedstoneTorch.java:123 drops the lit torch; BlockRedstoneOre.java:51
+ * drops dust; BlockPistonExtension.java:66 / BlockPistonMoving.java:57,
+ * BlockFire/BlockPortal/BlockFluid/BlockCake drop nothing). */
+static const int technical_ids[] = {
+	8, 9, 10, 11,	/* water/lava flowing+still -> buckets 326/327 */
+	26,				/* bed block -> item 355 */
+	34, 36,			/* piston head, moving piston: no item at all */
+	43,				/* double slab -> slab 44 */
+	51,				/* fire -> flint and steel */
+	55,				/* redstone wire -> redstone 331 */
+	59,				/* crops -> seeds 295 */
+	60,				/* farmland -> dirt */
+	62,				/* lit furnace -> furnace 61 */
+	63, 68,			/* sign post, wall sign -> sign 323 */
+	64, 71,			/* door blocks -> doors 324/330 */
+	74,				/* glowing redstone ore -> redstone ore 73 */
+	75,				/* unlit redstone torch -> redstone torch 76 */
+	83,				/* reeds block -> reeds 338 */
+	90,				/* portal */
+	92,				/* cake block -> cake 354 */
+	93, 94,			/* repeater blocks -> repeater 356 */
+	95,				/* locked chest (self-despawning) */
+};
+static const int item_forms[] = {
+	ITEM_BUCKET_WATER, ITEM_BUCKET_LAVA, ITEM_BED, BLOCK_SLAB, ITEM_FLINT_STEEL,
+	ITEM_REDSTONE, ITEM_SEED, BLOCK_FURNACE, ITEM_SIGN, ITEM_DOOR_WOOD,
+	ITEM_DOOR_IRON, BLOCK_REDSTONE_TORCH_LIT, ITEM_REED, ITEM_CAKE,
+	ITEM_REDSTONE_REPEATER, BLOCK_PISTON_BASE, BLOCK_PISTON_STICKY,
+};
+static void test_no_technical_blocks(void) {
+	size_t n = creative_picker_count();
+	static bool offered[ITEMS_MAX];
+	memset(offered, 0, sizeof(offered));
+	for(size_t k = 0; k < n; k++) {
+		struct item_data it;
+		assert(creative_picker_entry(k, &it));
+		offered[it.id] = true;
+	}
+	int bad = 0;
+	for(size_t k = 0; k < sizeof(technical_ids) / sizeof(technical_ids[0]); k++)
+		if(offered[technical_ids[k]]) {
+			fprintf(stderr, "  picker offers technical block %d\n", technical_ids[k]);
+			bad++;
+		}
+	for(size_t k = 0; k < sizeof(item_forms) / sizeof(item_forms[0]); k++)
+		if(!offered[item_forms[k]]) {
+			fprintf(stderr, "  picker lacks the Beta item form %d\n", item_forms[k]);
+			bad++;
+		}
+	/* The six groups still partition exactly the same list. */
+	size_t total = 0;
+	for(int g = 0; g < CREATIVE_GROUP_COUNT; g++) {
+		size_t c = creative_picker_group_count((enum creative_group)g);
+		printf("  group %s: %zu entries\n", creative_picker_group_name((enum creative_group)g), c);
+		total += c;
+	}
+	if(total != n) {
+		fprintf(stderr, "  groups cover %zu of %zu entries\n", total, n);
+		bad++;
+	}
+	assert(bad == 0);
+	puts("  picker: no technical blocks, Beta item forms offered 1/1");
 }
 
 int main(void) {
 	blocks_init();
 	items_init();
 	test_list_contract();
+	test_no_technical_blocks();
 	test_give_handler();
+	test_give_to_inventory();
 	test_split_picker();
 	test_split_picker_lifecycle();
 	test_split_grant_transport();
-	puts("test_creative_picker: PASS 5/5");
+	puts("test_creative_picker: PASS 7/7");
 	return 0;
 }

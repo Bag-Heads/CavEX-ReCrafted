@@ -50,6 +50,16 @@ static inline bool item_data_pinned(const struct item_data* item) {
 	return item && item->nbt_record == UINT8_MAX;
 }
 
+/* N1STONE: a slot whose saved record CaveWii cannot read (a wrong-type
+ * scalar, an id-0 container stack, or any slot of an unreadable list) holds a
+ * pinned Count-0 placeholder: the slot stays occupied (nothing can be put in
+ * it), the record is written back verbatim, and it holds NO items -- it is
+ * never dropped, placed, used or spawned. A pinned stack with Count 0 holds
+ * nothing either way, so this is the same test. */
+static inline bool item_data_placeholder(const struct item_data* item) {
+	return item_data_pinned(item) && item->count == 0;
+}
+
 enum item_type {
 	ITEM_IRON_SHOVEL = 256,
 	ITEM_IRON_PICKAXE = 257,

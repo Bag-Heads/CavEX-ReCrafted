@@ -22,6 +22,9 @@ struct local_menu_host {
  bool split_owned,recovery_pointer;
  bool inventory_open; /* Logical open survives compact/full presentation resets. */
  float recovery_x,recovery_y,recovery_angle;
+ /* UI card 10 r3: the settled-pointer rule's state for this owner's Resume
+  * (gutil_settled_activate, gui_util.h). */
+ struct gutil_settle recovery_settle;
 };
 /* Presentation-only reset; the logical inventory open is retained. */
 void local_menu_host_reset(struct client_session*);

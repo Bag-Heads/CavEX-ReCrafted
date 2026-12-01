@@ -23,6 +23,28 @@
 #include "platform/texture.h"
 #include "platform/thread.h"
 #include "support/test_fixture_dir.h"
+
+/* UI-HANDSON: the lost-backdrop leg runs the REAL load (decode + upload), so
+ * the PC backend's six GL 1.1 calls get inert doubles; nothing here looks at
+ * pixels on a GPU. */
+#include <GL/glew.h>
+static GLuint gl_next_id = 1;
+static bool gl_refuse_upload; /* the backend refuses the next uploads */
+void GLAPIENTRY glGenTextures(GLsizei n, GLuint* ids) {
+	for(GLsizei i = 0; i < n; i++) ids[i] = gl_refuse_upload ? 0 : gl_next_id++;
+}
+void GLAPIENTRY glDeleteTextures(GLsizei n, const GLuint* ids) { (void)n; (void)ids; }
+void GLAPIENTRY glBindTexture(GLenum target, GLuint id) { (void)target; (void)id; }
+void GLAPIENTRY glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w,
+							 GLsizei h, GLint border, GLenum fmt, GLenum type,
+							 const void* px) {
+	(void)target, (void)level, (void)ifmt, (void)w, (void)h, (void)border,
+		(void)fmt, (void)type, (void)px;
+}
+void GLAPIENTRY glTexParameteri(GLenum target, GLenum pname, GLint v) {
+	(void)target, (void)pname, (void)v;
+}
+GLenum GLAPIENTRY glGetError(void) { return GL_NO_ERROR; }
 #ifdef _WIN32
 #include <direct.h>
 #define MKDIR(p) _mkdir(p)
@@ -243,6 +265,152 @@ int main(void) {
 	write_bytes(pack, ".cavewii/backdrop/menu-background.id", rec, n);
 	assert(tex_backdrop_state_of(pack) == STALE);
 	puts("PASS corrupt/truncated/orphaned/foreign pairs rejected");
+
+	/* UI-HANDSON 2026-11-23: a pack whose VERIFIED backdrop could not be
+	 * turned into a texture (decode / upload refused -- on the console: not
+	 * enough MEM1 while a world is resident) is "lost", so the caller can
+	 * load it again later and the pack cache never records the empty slot
+	 * as this pack's backdrop. A pack with nothing to show is not lost. */
+#ifndef TEX_BACKDROP_LOST_API /* RED against the parent 48fde32 */
+	assert(!"UI-HANDSON: texture.c does not report a backdrop the pack has "
+			"but could not load (tex_menu_background_lost)");
+#else
+	{
+		char lost[160];
+		mkpack(lost, sizeof(lost), root, "lostpack");
+		char cfg[200];
+		snprintf(cfg, sizeof(cfg), "%s/config.json", root);
+		FILE* cf = fopen(cfg, "wb");
+		assert(cf && fputs("{}", cf) >= 0 && !fclose(cf));
+		assert(config_create(&gstate.config_user, cfg));
+		assert(config_set_string(&gstate.config_user, "paths.texturepack",
+								 lost));
+		assert(tex_menu_background_load() && !tex_menu_background_lost()
+			   && "a pack with no backdrop at all is not a lost backdrop");
+		assert(tex_backdrop_publish(lost, img_a, W, H) == PUBLISHED);
+		assert(tex_backdrop_state_of(lost) == CACHED && cached_is(lost) == 0);
+		tex_backdrop_test_fail_decode(1); /* the next backdrop decode fails */
+		assert(tex_menu_background_load());
+		assert(!texture_menu_background.data && tex_menu_background_lost()
+			   && "a verified backdrop that failed to load is not reported");
+		assert(tex_menu_background_load()); /* the retry, memory is back */
+		assert(texture_menu_background.data && !tex_menu_background_lost());
+		puts("PASS lost backdrop: reported once, cleared by the next good load");
+	}
+#endif
+
+	/* UI-HANDSON r2 (coordinator: "the respawn / split-start loading screens
+	 * inside a world must not show dirt after a pack switch either"). While a
+	 * world is resident (tex_backdrop_keep_previous(true), set around an
+	 * in-world reload) a load that cannot show the NEW pack's backdrop keeps
+	 * the picture that is already on the GPU instead of clearing the slot:
+	 * never dirt. The decode of the new picture IS attempted first (r3: its
+	 * heap peak is measured by test_split_pack_switch); keeping the old one
+	 * costs nothing more. The slot is then "lost" (not this pack's picture),
+	 * so the title loads the right one. */
+#ifndef TEX_BACKDROP_KEEP_API /* RED against 72af07421 */
+	assert(!"UI-HANDSON r2: an in-world pack switch that cannot show the new "
+			"backdrop clears the slot (dirt on respawn / split-start)");
+#else
+	{
+		char a[160], b[160], c[160];
+		mkpack(a, sizeof(a), root, "keepA");
+		mkpack(b, sizeof(b), root, "keepB");
+		mkpack(c, sizeof(c), root, "keepC"); /* never gets a backdrop */
+		assert(tex_backdrop_publish(a, img_a, W, H) == PUBLISHED);
+		assert(tex_backdrop_publish(b, img_b, W, H) == PUBLISHED);
+		assert(config_set_string(&gstate.config_user, "paths.texturepack", a));
+		assert(tex_menu_background_load() && texture_menu_background.data
+			   && !tex_menu_background_lost());
+		assert(!memcmp(texture_menu_background.data, img_a, sizeof(img_a)));
+		/* in a world: B has a backdrop but it cannot be decoded */
+		tex_backdrop_keep_previous(true);
+		assert(config_set_string(&gstate.config_user, "paths.texturepack", b));
+		tex_backdrop_test_fail_decode(1);
+		assert(tex_menu_background_load());
+		assert(texture_menu_background.data
+			   && !memcmp(texture_menu_background.data, img_a, sizeof(img_a))
+			   && "the picture on screen was dropped (dirt) in a world");
+		assert(tex_menu_background_lost());
+		/* in a world: C has no backdrop at all yet -> the picture stays too */
+		assert(config_set_string(&gstate.config_user, "paths.texturepack", c));
+		assert(tex_menu_background_load());
+		assert(texture_menu_background.data && tex_menu_background_lost()
+			   && !memcmp(texture_menu_background.data, img_a, sizeof(img_a)));
+		/* in a world, memory allows: the new pack's own picture replaces it */
+		assert(config_set_string(&gstate.config_user, "paths.texturepack", b));
+		assert(tex_menu_background_load() && !tex_menu_background_lost());
+		assert(!memcmp(texture_menu_background.data, img_b, sizeof(img_b)));
+		/* back at the title (keep off): the truth, as before -- a pack with
+		 * no backdrop shows none (its own dirt, never another pack's art) */
+		tex_backdrop_keep_previous(false);
+		assert(config_set_string(&gstate.config_user, "paths.texturepack", c));
+		assert(tex_menu_background_load());
+		assert(!texture_menu_background.data && !tex_menu_background_lost());
+		puts("PASS in a world the previous picture stays until the new one "
+			 "can be shown; the title shows the truth");
+	}
+	/* UI-HANDSON r3 (Astra r1, blocking 1): the decode SUCCEEDS and the
+	 * upload is refused (on the console: no room for the converted texels).
+	 * The backend then leaves the OLD picture in the slot. That picture is
+	 * not the selected pack's: the slot is lost whatever its data pointer
+	 * says -- inside a world it stays on screen (and the load is not a
+	 * failed pack switch); at the title it is dropped and the load reports
+	 * the failed upload. Same for the bundled pack's own file. */
+	{
+		char a[160], b[160];
+		mkpack(a, sizeof(a), root, "upA");
+		mkpack(b, sizeof(b), root, "upB");
+		assert(tex_backdrop_publish(a, img_a, W, H) == PUBLISHED);
+		assert(tex_backdrop_publish(b, img_b, W, H) == PUBLISHED);
+		tex_backdrop_keep_previous(false);
+		assert(config_set_string(&gstate.config_user, "paths.texturepack", a));
+		assert(tex_menu_background_load() && texture_menu_background.data
+			   && !tex_menu_background_lost());
+		assert(config_set_string(&gstate.config_user, "paths.texturepack", b));
+		/* in a world */
+		tex_backdrop_keep_previous(true);
+		gl_refuse_upload = true;
+		bool ok = tex_menu_background_load();
+		gl_refuse_upload = false;
+		assert(texture_menu_background.data
+			   && !memcmp(texture_menu_background.data, img_a, sizeof(img_a)));
+		assert(tex_menu_background_lost()
+			   && "an old picture left by a refused upload is taken for the "
+				  "selected pack's");
+		assert(ok && "in a world a kept picture is not a failed pack switch");
+		/* at the title: the retry is refused too */
+		tex_backdrop_keep_previous(false);
+		gl_refuse_upload = true;
+		ok = tex_menu_background_load();
+		gl_refuse_upload = false;
+		assert(!ok && tex_menu_background_lost()
+			   && !texture_menu_background.data
+			   && "the title kept another pack's picture after a refused "
+				  "upload, or reported success");
+		/* and then it works */
+		assert(tex_menu_background_load() && !tex_menu_background_lost()
+			   && !memcmp(texture_menu_background.data, img_b, sizeof(img_b)));
+		/* the bundled pack (the repo's own assets/gui/menu-background.png,
+		 * read only): its file decodes, the upload is refused */
+		assert(config_set_string(&gstate.config_user, "paths.texturepack",
+								 "assets"));
+		tex_backdrop_keep_previous(true); /* the slot holds B's picture */
+		gl_refuse_upload = true;
+		ok = tex_menu_background_load();
+		gl_refuse_upload = false;
+		assert(ok && tex_menu_background_lost()
+			   && !memcmp(texture_menu_background.data, img_b, sizeof(img_b))
+			   && "bundled pack: a refused upload's old picture is taken for "
+				  "the bundled art");
+		tex_backdrop_keep_previous(false);
+		assert(tex_menu_background_load() && !tex_menu_background_lost()
+			   && texture_menu_background.data
+			   && memcmp(texture_menu_background.data, img_b, sizeof(img_b)));
+		puts("PASS a refused upload: the old picture is never taken for the "
+			 "selected pack's (in a world kept + lost; at the title dropped)");
+	}
+#endif
 
 	/* Switching between two packs twice keeps both caches independent. */
 	char other[256];

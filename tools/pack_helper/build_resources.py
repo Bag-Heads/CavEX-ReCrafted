@@ -113,12 +113,15 @@ def build(repo, destination, cc="cc"):
     spec.loader.exec_module(importer)
     textures = importer.extract_texture_dest_paths((repo / "source/platform/texture.c").read_text())
     keys, variants = importer.sound_keys_and_max_variants()
+    conversion_contract = json.loads((repo / "tools/pack_helper/conversion_map.json").read_text(encoding="utf-8"))
     mapping = dict(schema_version=1, release_version=(repo / "VERSION").read_text().strip(),
                    texture_paths=textures, sound_keys=keys, sound_max_variants=variants,
                    music_keys=importer.music_keys(), creative_music_keys=importer.creative_music_keys(),
                    records=list(importer.RECORD_STEMS),
                    dest_to_source_overrides=importer.DEST_TO_JAR_SOURCE_OVERRIDE,
-                   required_textures=[p for p in textures if not (assets / p).is_file()
+                   required_textures=[p for p in textures
+                                      if conversion_contract["assets"].get(p, {}).get("required", False)
+                                      and not (assets / p).is_file()
                                       and p not in importer.FORK_ONLY_DEST | importer.COMPOSITE_DEST
                                       | importer.OPTIONAL_NO_FALLBACK_DEST | importer.NOT_IN_BETA_173_DEST])
     # newline="\n" on every bundle writer: a CRLF from a Windows build would
@@ -132,7 +135,9 @@ def build(repo, destination, cc="cc"):
         shutil.copyfile(repo / "tools/pack_helper/scene_data" / name, destination / name)
     suffix = ".exe" if os.name == "nt" else ""
     native = destination / ("sound_transcode" + suffix)
-    args = [cc, "-O2", "-std=c99", "-I", str(repo / "source"), "-I", str(repo / "third_party"),
+    # Keep assert/__FILE__ strings in the shipped converter free of build paths.
+    args = [cc, "-O2", "-ffile-prefix-map={0}=.".format(repo), "-std=c99",
+            "-I", str(repo / "source"), "-I", str(repo / "third_party"),
             "-I", str(repo / "tools"), str(repo / "tools/sound_transcode.c"), "-lm", "-o", str(native)]
     if os.name == "nt":
         # -static: no MinGW runtime DLLs beside the frozen app.

@@ -33,4 +33,10 @@ void spawn_search_wait_idle(void* user);
 void spawn_search_wait_set_hooks(void (*heartbeat)(void),
 								 bool (*progress)(uint32_t* probes));
 
+/* wave 2b (DESIGN-LOCK "Loading / spawn": the locked tip card under the
+ * column): the loading screen's tip painter, called at the end of every
+ * presented spawn frame with the frame size (main.c registers
+ * lworld_spawn_tip_paint). NULL (rigs, tools): no tip, the old frame. */
+void spawn_search_wait_set_tip(void (*paint)(int width, int height));
+
 #endif

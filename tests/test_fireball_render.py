@@ -15,11 +15,16 @@ code = r'''
 #include "game/camera.h"
 #include "platform/watchdog.h"
 #include "graphics/render_entity_fire.h"
-static unsigned ordinary, fireballs, thrown, flames;
+static unsigned ordinary, fireballs, thrown, flames, bobbers;
 volatile uint32_t g_wd_draw_site, g_wd_draw_id, g_wd_draw_aux;
 void entity_fireball_render(struct entity* e, struct camera* c, float td) {
     assert(e->data.arrow.fireball && td == .5F);
     fireballs++;
+}
+/* Beta RenderManager routes EntityFish to RenderFish, never the arrow path. */
+void entity_fish_bobber_render(struct entity* e, struct camera* c, float td) {
+    assert(!e->data.arrow.fireball && e->data.arrow.item_id == ITEM_FISHING_ROD && td == .5F);
+    bobbers++;
 }
 void entity_thrown_render(struct entity* e, struct camera* c, float td) {
     assert(!e->data.arrow.fireball && td == .5F);
@@ -43,13 +48,15 @@ static void check(dict_entity_t dict, struct entity* e, struct camera* c,
                   float x, bool visible) {
     e->pos[0]=x; e->pos[1]=0; e->pos[2]=0;
     struct entity before=*e;
-    ordinary=fireballs=thrown=flames=0;
+    ordinary=fireballs=thrown=flames=bobbers=0;
     entities_client_render(dict,c,.5F);
     assert(fireballs == (unsigned)(visible && e->data.arrow.fireball));
     bool is_thrown = !e->data.arrow.fireball
         && (e->data.arrow.item_id == ITEM_EGG || e->data.arrow.item_id == ITEM_SNOW_BALL);
+    bool is_bobber = !e->data.arrow.fireball && e->data.arrow.item_id == ITEM_FISHING_ROD;
     assert(thrown == (unsigned)(visible && is_thrown));
-    assert(ordinary == (unsigned)(visible && !e->data.arrow.fireball && !is_thrown));
+    assert(bobbers == (unsigned)(visible && is_bobber));
+    assert(ordinary == (unsigned)(visible && !e->data.arrow.fireball && !is_thrown && !is_bobber));
     assert(flames == (unsigned)(visible && e->data.arrow.fireball));
     assert(memcmp(e,&before,sizeof before)==0);
 }

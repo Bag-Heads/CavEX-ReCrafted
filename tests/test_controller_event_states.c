@@ -399,12 +399,43 @@ static void test_p1_takeover(void) {
 		 "prompts follow, no stuck input");
 }
 
+/* B48-SMALLBUGS 1 (build #48 hands-on, B48-BUGS-DIAG.md section 6): the
+ * "Joining as Player 2 [Cancel]" notice must go away the moment the join is
+ * admitted, exactly as it does on failure and on Cancel -- it used to live its
+ * full INPUT_NOTICE_MS over the already-split screen and still offer Cancel. */
+static void test_join_admission_retires_offer(void) {
+	memset(&inv, 0, sizeof(inv));
+	memset(owners, 0, sizeof(owners));
+	hold(remote, nunchuk, 0, 300);
+	assert(inv.join.state == INPUT_JOIN_OFFERED);
+	assert(input_inventory_join_request(&inv, remote, at(320)));
+	assert(events_of(CONTROLLER_EVENT_JOIN_OFFERED, 320) == 1);
+	assert(live(0, 320) >= 1);
+	input_inventory_join_settle(&inv, true, at(400));
+	assert(inv.join.state == INPUT_JOIN_IDLE);
+	/* Retired on the admission frame itself, not INPUT_NOTICE_MS later. */
+	assert(events_of(CONTROLLER_EVENT_JOIN_OFFERED, 400) == 0);
+	assert(events_of(CONTROLLER_EVENT_JOIN_OFFERED, 401) == 0);
+	for(size_t k = 0; k < INPUT_NOTICE_COUNT; k++)
+		assert(!(inv.notices[k].event == CONTROLLER_EVENT_JOIN_OFFERED
+				 && input_notice_visible(&inv.notices[k], 0, at(401))));
+	/* No failure card, and a late Cancel after admission does nothing. */
+	assert(events_of(CONTROLLER_EVENT_JOIN_FAILED, 401) == 0);
+	input_inventory_join_cancel(&inv, at(450));
+	assert(inv.join.state == INPUT_JOIN_IDLE);
+	assert(events_of(CONTROLLER_EVENT_JOIN_CANCELLED, 450) == 0);
+	assert(events_of(CONTROLLER_EVENT_JOIN_OFFERED, 450) == 0);
+	puts("PASS controller states: admission retires the Joining notice at once; "
+		 "Cancel after admission is a no-op");
+}
+
 int main(void) {
 	test_identity_states();
 	test_assignment_is_its_own_state();
 	test_battery_and_pointer_states();
 	test_pointer_notice_throttle();
 	test_join_is_modelled_but_gated();
+	test_join_admission_retires_offer();
 	test_p1_takeover();
 	return 0;
 }

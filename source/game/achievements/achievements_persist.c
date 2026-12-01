@@ -9,6 +9,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -565,11 +566,16 @@ static bool mark_id_seen(unsigned char* seen, uint32_t* foreign_id,
 /* Parse one file into `*p` (which the caller reset first). `*p` is left
  * partially filled on PARSE_CORRUPT -- the caller resets again before trying
  * the next candidate, because a crc mismatch is only knowable at the end. */
-static enum parse_result parse_file(const char* path, const char* profile_id,
-									struct stats_profile* p) {
+static enum parse_result parse_file_facts(const char* path, const char* profile_id,
+									struct stats_profile* p, struct stats_file_facts* facts,
+									bool* io_error) {
 	FILE* f = fopen(path, "rb");
-	if(!f)
+	if(!f) {
+		if(io_error && errno != ENOENT)
+			*io_error = true;
 		return PARSE_MISSING;
+	}
+	bool saw_saved = false;
 
 	uLong crc = crc32(0, NULL, 0);
 	char line[CW_STATS_LINE_MAX];
@@ -635,6 +641,17 @@ static enum parse_result parse_file(const char* path, const char* profile_id,
 			continue;
 		}
 
+		/* Observation only (stats_profile_check_file), never a decision of
+		 * this loader: the migration ranks copies by the `saved` row as THIS
+		 * loader reads it -- the same line split, the same field scanner --
+		 * first such row, 0 when absent or not a number. */
+		if(facts && !saw_saved && strncmp(body, "saved ", 6) == 0) {
+			const char* cur = body + 5;
+			uint32_t v = 0;
+			if(scan_u32(&cur, &v) && scan_end(cur))
+				facts->saved = v;
+			saw_saved = true;
+		}
 		if(strncmp(body, "profile ", 8) == 0) {
 			if(saw_profile)
 				goto done;
@@ -662,6 +679,8 @@ static enum parse_result parse_file(const char* path, const char* profile_id,
 			if(!mark_id_seen(seen, foreign_id, &foreign_ids, counter_flat(id),
 							 id))
 				goto done; /* duplicate id [design 4, R1 LOW 12] */
+			if(facts)
+				facts->progress += (uint64_t)local + remote;
 			if(!apply_counter(p, id, local, remote) && !keep_foreign(p, body))
 				p->write_refused = (uint8_t)STATS_WRITE_REFUSED_FOREIGN;
 			counted++;
@@ -678,6 +697,8 @@ static enum parse_result parse_file(const char* path, const char* profile_id,
 				goto done;
 			if(!mark_id_seen(seen, foreign_id, &foreign_ids, ach_flat(id), id))
 				goto done; /* duplicate id [design 4, R1 LOW 12] */
+			if(facts)
+				facts->progress += (uint64_t)local + remote;
 			if(!apply_achievement(p, id, local, remote, letter)
 			   && !keep_foreign(p, body))
 				p->write_refused = (uint8_t)STATS_WRITE_REFUSED_FOREIGN;
@@ -700,8 +721,32 @@ static enum parse_result parse_file(const char* path, const char* profile_id,
 		result = PARSE_CORRUPT;
 
 done:
+	if(io_error && ferror(f))
+		*io_error = true;
 	fclose(f);
 	return result;
+}
+
+static enum parse_result parse_file(const char* path, const char* profile_id,
+									struct stats_profile* p) {
+	return parse_file_facts(path, profile_id, p, NULL, NULL);
+}
+
+enum stats_file_check stats_profile_check_file(const char* path,
+	const char* profile_id, struct stats_profile* scratch,
+	struct stats_file_facts* facts) {
+	if(facts)
+		memset(facts, 0, sizeof(*facts));
+	if(!path || !scratch || !stats_profile_id_valid(profile_id))
+		return STATS_FILE_INVALID;
+	stats_profile_reset(scratch, profile_id);
+	bool io_error = false;
+	enum parse_result r = parse_file_facts(path, profile_id, scratch, facts, &io_error);
+	if(io_error)
+		return STATS_FILE_UNREADABLE;
+	if(r == PARSE_MISSING)
+		return STATS_FILE_MISSING;
+	return r == PARSE_OK ? STATS_FILE_OK : STATS_FILE_INVALID;
 }
 
 void stats_profile_load(const char* dir, const char* profile_id,

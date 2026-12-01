@@ -43,6 +43,16 @@ enum region_archive_read_result {
 	REGION_ARCHIVE_READ_ERROR,
 };
 
+/* Per-operation evidence. A generic false or entity restore refusal never
+ * authorizes regeneration. BLOCKED includes uncertain journal/schema ownership. */
+enum region_archive_result {
+	REGION_RESULT_OK,
+	REGION_RESULT_ABSENT,
+	REGION_RESULT_CORRUPT,
+	REGION_RESULT_TRANSIENT,
+	REGION_RESULT_BLOCKED,
+};
+
 struct wall_sign_metadata_migration_stats {
 	size_t regions_scanned;
 	size_t chunks_scanned;
@@ -131,7 +141,84 @@ struct region_job_record {
 struct region_io_op;
 struct region_io_fence;
 
+/* One globally bounded cold-map request. Create/destroy belong to world
+ * lifecycle; warmup starts the IO worker lazily before the first cold request.
+ * submit/poll/release never wait, open a file or inflate on owner.
+ * submit copies raw zlib bytes (the set_chunk_retain format), or snapshots the
+ * supplied handle's current queued/shadow/durable authority. A NULL handle
+ * reads only a cold, unopened path. ABSENT never means generated air.
+ * transform runs on the existing IO worker before completion; ctx must outlive
+ * completion. No archive/world pointer is retained by the worker. */
+struct region_archive;
+struct buffer;
+struct region_map_snapshot;
+typedef void (*region_map_snapshot_transform)(const uint8_t* ids,
+	const uint8_t* heights, void* ctx);
+bool region_archive_map_snapshot_warmup(void);
+struct region_map_snapshot* region_archive_map_snapshot_create(void);
+bool region_archive_map_snapshot_submit(struct region_map_snapshot* snapshot,
+	struct region_archive* ra, const char* path, w_coord_t x, w_coord_t z,
+	const struct buffer* raw_zlib, region_map_snapshot_transform transform,
+	void* ctx);
+bool region_archive_map_snapshot_poll(const struct region_map_snapshot* snapshot,
+	enum region_archive_read_result* result);
+bool region_archive_map_snapshot_release(struct region_map_snapshot* snapshot);
+/* MAPFILL S2 r3 (saved heads, lead ruling r2/2): the NEXT submit also keeps
+ * the whole framed record (4-byte length, type byte, zlib payload: exactly
+ * the bytes region_read_record returns, read by the IO worker off the tick)
+ * in a strict-MEM2 copy of the record's own size. After poll says OK,
+ * take_record hands that copy to the owner (who frees it with
+ * mem2_free_sized) so the ordinary loader can install the chunk from memory
+ * (region_archive_serve_record) with no stat/open/read on the server tick.
+ * Without keep, nothing is retained (the sweep's own paint queries). */
+void region_archive_map_snapshot_keep_record(struct region_map_snapshot* snapshot,
+	bool keep);
+bool region_archive_map_snapshot_take_record(struct region_map_snapshot* snapshot,
+	uint8_t** record, size_t* len);
+/* Serve one framed record from memory to the next region_archive_get_chunk
+ * of (x,z) on the handle whose file has this path hash; a queued (newer)
+ * publication of the same chunk still wins. Owner thread; cleared by the
+ * caller right after the load. */
+void region_archive_serve_record(uint32_t path_hash, w_coord_t x, w_coord_t z,
+	const uint8_t* record, size_t len);
+void region_archive_serve_record_clear(void);
+uint32_t region_archive_served_records(void); /* loads served from memory */
+/* WII1: bracket a held-map attempt; count the publication waits it took. */
+void region_archive_map_attempt(bool on);
+void region_archive_map_attempt_waits(uint32_t* waits, uint32_t* max_us);
+const char* region_archive_map_attempt_wait_site(void);
+/* WII1 (Opus CHANGE 1): true when nothing of this handle is in flight (and the
+ * finished ops are reconciled); never waits. */
+bool region_archive_settled_nowait(struct region_archive* ra);
+/* r3b: is a served record armed for (x,z)? and decode it into sc WITHOUT any
+ * region handle (the region's file stays closed; no I/O at all). */
+bool region_archive_served_record_for(w_coord_t x, w_coord_t z);
+bool region_archive_get_chunk_served(w_coord_t x, w_coord_t z,
+	struct server_chunk* sc, struct chunk_tile_entities* out_te,
+	struct chunk_entities* out_entities);
+size_t region_archive_map_snapshot_bytes(const struct region_map_snapshot* snapshot);
+/* Global singleton scratch + largest owned record + strict inflate cap. The
+ * already-existing IO worker's 64 KiB stack is separate and never grows. */
+size_t region_archive_map_snapshot_limit_bytes(void);
+void region_archive_map_snapshot_destroy(struct region_map_snapshot* snapshot);
+uint32_t region_archive_map_path_hash(const char* path);
+/* Changes for legacy helper rollback. Cache owners compare before consuming
+ * summaries and discard stale entries/completions when it changes. */
+uint32_t region_archive_map_snapshot_epoch(void);
+void region_archive_map_snapshot_observe(
+	void (*invalidate)(uint32_t path_hash, w_coord_t x, w_coord_t z));
+
 struct region_archive {
+	bool last_save_recovered;
+	/* Explicit quarantine refusal, separate from generic TRANSIENT failures.
+	 * Coordinates matter when an open scans a different slot than requested. */
+	bool recovery_storage_refused;
+	w_coord_t recovery_refusal_x, recovery_refusal_z;
+	enum region_archive_result result;
+	const char* result_reason;
+	enum world_dim dimension;
+	uint32_t recovered[REGION_CANON_WORDS];
+
 	w_coord_t x, z;
 	/* R24 ordered retryable stream, server consumes each error. */
 	bool rio_ordered, rio_error_seen;
@@ -409,6 +496,35 @@ void region_archive_path_profile_emit(const char* marker, uint32_t elapsed_us);
 // than a whole-process cumulative total.
 void region_archive_io_stats_reset(void);
 #endif
+/* C27 FILEBUF: process-lifetime 64-byte-aligned stdio buffers for every
+ * region-file stream this layer opens (region .mcr, .idx journal, journal
+ * _new temp, side read handles, exclusive create). Slots = simultaneous
+ * high-water: REGION_POOL_SLOTS (8) cached region handles, each with its
+ * .mcr AND its writing journal open = 16, plus 4 transient streams that can
+ * overlap them: the deferred-IO side read (rio_record_file), one auxiliary
+ * archive outside the pool (death-drop recovery / saved-block reader /
+ * server_local reader), its journal or the journal recover/_new temp, and
+ * one spare. Past that an open keeps stdio's default buffer (counted). */
+#define REGION_FILEBUF_SLOTS 20u
+#define REGION_FILEBUF_BYTES 32768u
+#define REGION_FILEBUF_COUNTERS 5
+/* out: pooled opens (hits), default-buffer fallbacks, live pooled streams,
+ * peak live, slot count. Telemetry: the mem1_holes row's "filebuf". */
+void region_archive_filebuf_counters(uint32_t out[REGION_FILEBUF_COUNTERS]);
+#ifdef CAVEWII_REGION_ARCHIVE_TEST
+/* false = the pre-C27 path (no setvbuf, not counted), for byte-identity. */
+void region_archive_test_filebuf_enable(bool on);
+FILE* region_archive_test_filebuf_fopen(const char* path, const char* mode);
+int region_archive_test_filebuf_fclose(FILE* f);
+/* The pool buffer attached to an open stream, NULL for a fallback stream. */
+const void* region_archive_test_filebuf_of(FILE* f);
+void region_archive_test_filebuf_reset_stats(void);
+/* Slots currently leased (claimed), whatever their FILE* mapping. */
+uint32_t region_archive_test_filebuf_claimed(void);
+/* Called inside region_churn_fclose after fclose returned and before the slot
+ * is released: the window in which libc may hand the FILE* to a new open. */
+void region_archive_test_filebuf_after_fclose(void (*hook)(void));
+#endif
 // Durability barrier: fflush + fsync the cached region handle so buffered
 // chunk writes AND the FAT metadata survive a power cut while the LRU keeps
 // the file open. No-op (true) when no file is open. See the .c comment.
@@ -466,6 +582,27 @@ bool region_archive_get_chunk(struct region_archive* ra, w_coord_t x,
 							  w_coord_t z, struct server_chunk* sc,
 							  struct chunk_tile_entities* out_te,
 							  struct chunk_entities* out_entities);
+/* Last operation's explicit classification, including failed create (no handle
+ * destroy is needed for failed create). Quarantine never suppresses by itself. */
+enum region_archive_result region_archive_result(const struct region_archive* ra);
+bool region_archive_quarantine(struct region_archive* ra, w_coord_t x,
+	w_coord_t z, const char* reason);
+bool region_archive_recover_chunk(struct region_archive* ra, w_coord_t x,
+	w_coord_t z);
+bool region_archive_chunk_recovered(struct region_archive* ra, w_coord_t x,
+	w_coord_t z);
+/* Server-thread session lifecycle and last attempted open's diagnostic. */
+void region_archive_recovery_session_begin(void);
+void region_archive_clear_open_failure(void);
+const char* region_archive_open_failure(void);
+bool region_archive_open_storage_refusal(w_coord_t* x, w_coord_t* z);
+extern void (*region_archive_test_recovery_synced)(struct region_archive* ra);
+/* Runtime-armed fault seam: 1 before durability, 2 after verified quarantine,
+ * 3 read I/O, 4 read allocation, 5 scope allocation, 6 quarantine flush,
+ * 7 close, 8 verification, 9 allocation, 10 copy, 12 read-only evidence, 13 full evidence,
+ * 14 source second-open refusal. Zero disarms. */
+void region_archive_test_recovery_fault(unsigned point);
+
 /* S2 two-phase retirement (docs/p2_storage_ruling_fable_2026-09-09.md):
  * identical to region_archive_set_chunk, but on success moves the committed
  * compressed record into *out_record so an EVICTING caller keeps an exact
@@ -489,6 +626,36 @@ bool region_archive_copy_pending_record(struct region_archive* ra, w_coord_t x,
  * Joins the open batch like any write; the caller re-samples the epoch. */
 bool region_archive_recommit_record(struct region_archive* ra, w_coord_t x,
 									w_coord_t z, const struct buffer* record);
+/* CKPT-ORDER (ckpt_undo.h): the checkpoint's undo journal.
+ * read_stored hands out the record the index names for (x,z) right now:
+ * RAW = the whole framed record as it is stored, whatever its type (4-byte
+ * length, type byte 1 gzip / 2 zlib, payload; caller frees with
+ * buffer_free), ABSENT = no record, OPAQUE = a record whose framing is
+ * confirmed corrupt (it could not be loaded before either).
+ * false = transient failure (or deferred region IO): nothing is known.
+ * restore_stored commits such a RAW record again, byte for byte and with its
+ * own type byte, as an ordinary journalled write.
+ * remove_chunk drops the index entry of (x,z) as an ordinary journalled
+ * delta (joins an open batch, else publishes); the payload sectors become
+ * free space. Not available under deferred region IO (returns false).
+ * undo_hooks: before_write runs at the top of every plain-path record commit
+ * (false refuses that write, nothing is appended); before_publish runs before
+ * a header publication touches the journal or the index (false fails the
+ * publication the ordinary way). Either may be NULL. */
+enum region_stored_kind {
+	REGION_STORED_ABSENT = 0,
+	REGION_STORED_RAW = 1,
+	REGION_STORED_OPAQUE = 2,
+};
+bool region_archive_read_stored(struct region_archive* ra, w_coord_t x,
+	w_coord_t z, enum region_stored_kind* kind, struct buffer* out_record);
+bool region_archive_restore_stored(struct region_archive* ra, w_coord_t x,
+	w_coord_t z, const uint8_t* framed, size_t len);
+bool region_archive_remove_chunk(struct region_archive* ra, w_coord_t x,
+	w_coord_t z);
+void region_archive_undo_hooks(
+	bool (*before_write)(struct region_archive* ra, w_coord_t x, w_coord_t z),
+	bool (*before_publish)(void));
 bool region_archive_set_blocks(struct region_archive* ra, w_coord_t x,
 							   w_coord_t z, struct server_chunk* sc,
 							   const struct chunk_tile_entities* te);
@@ -724,6 +891,8 @@ void region_archive_test_payload_hook(void (*hook)(void));
 void region_archive_test_trace_note(int op, const char* path, uint64_t a,
 									uint64_t b);
 void region_archive_test_io_hold(bool hold);
+/* WII1 test seam: `ra` looks published-in-flight for `ms`, then settles. */
+bool region_archive_test_handle_busy(struct region_archive* ra, unsigned ms);
 /* Number of deferred ops not yet completed (all handles). */
 uint32_t region_archive_test_io_incomplete(void);
 /* Fail the NEXT deferred op of this kind on the worker before it touches the
@@ -987,6 +1156,10 @@ enum region_save_fail_stage {
  * FAILURE path only. Called by the region save itself and by server_world
  * for the two gather stages. */
 void region_save_failure_note(const char* stage);
+/* SAVE-ON-CARVE-EMPTY: the save-owned reserve (cNBT/buffer.h), taken once by
+ * server_local before any world or display list exists. Sized from the
+ * measured per-save peak (tests/test_save_carve_reserve.c). */
+#define REGION_SAVE_RESERVE_BYTES (768u * 1024u)
 /* The stage's log name ("entity_preserve", ...); "none"/"other" otherwise. */
 const char* region_save_failure_stage_name(enum region_save_fail_stage stage);
 uint32_t region_save_failure_count(void);

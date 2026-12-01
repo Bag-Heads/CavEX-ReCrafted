@@ -22,10 +22,12 @@ static char posix_cwd[SAVE_PATH_MAX]=APP;
 static char fat_cwd[SAVE_PATH_MAX]=APP;
 static bool world1_exists=true;
 static bool fail_chdir;
+static bool fat_ready;
+static unsigned mutex_initializations;
 static unsigned world_walks;
 static _Thread_local struct _reent reent; /* test executable only */
 struct _reent* __getreent(void) { return &reent; }
-bool thread_mutex_init(struct thread_mutex* m) { m->initialized=true; return true; }
+bool thread_mutex_init(struct thread_mutex* m) { mutex_initializations++; m->initialized=true; return true; }
 void thread_mutex_lock(struct thread_mutex* m) { assert(m->initialized); assert(pthread_mutex_lock(&mutex)==0); }
 void thread_mutex_unlock(struct thread_mutex* m) { assert(m->initialized); assert(pthread_mutex_unlock(&mutex)==0); }
 static void copy(char* out,const char* in) { assert(strlen(in)<SAVE_PATH_MAX); memcpy(out,in,strlen(in)+1); }
@@ -53,7 +55,7 @@ char* __wrap_getcwd(char* out,size_t len) {
 	if(strlen(posix_cwd)>=len) { errno=ERANGE; return NULL; }
 	memcpy(out,posix_cwd,strlen(posix_cwd)+1); return out;
 }
-bool __real_fatInitDefault(void) { return true; }
+bool __real_fatInitDefault(void) { return fat_ready; }
 int __real_chdir(const char* path) {
 	char p[SAVE_PATH_MAX]; struct _reent* r=__getreent();
 	if(resolve(path,p)!=0) return error(r,errno);
@@ -115,7 +117,14 @@ static void* worlds(void* unused) {
 	return NULL;
 }
 int main(void) {
-	assert(__wrap_fatInitDefault()); struct _reent* r=__getreent();
+	/* A failed first probe still establishes the gate before later mounts.
+	 * Repeating the wrapper with a successful shim must not re-create it. */
+	assert(!__wrap_fatInitDefault());
+	assert(mutex_initializations==1);
+	fat_ready=true;
+	assert(__wrap_fatInitDefault());
+	assert(mutex_initializations==1);
+	puts("PASS native path gate: failed initial FAT probe initializes once"); struct _reent* r=__getreent();
 	int sentinel_value=0; void* sentinel=&sentinel_value; r->deviceData=sentinel;
 	save_path_set_world(W1); world_walks=0;
 	for(unsigned i=0;i<183;i++) {

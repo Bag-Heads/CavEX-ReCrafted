@@ -1,0 +1,38 @@
+{
+ "note": "Heartbeats of retained real-Wii split_dims_6m 30 min tapes, projected to the keys tools/soak_distance.py reads (S3DIM). Offline replay input, not a rig PASS.",
+ "keys": [
+  "up_ms",
+  "world_loaded",
+  "anchor_measuring",
+  "dims_phase",
+  "dims_active",
+  "dim_v0",
+  "dim_v1",
+  "views_live",
+  "srv_dim_guest",
+  "x",
+  "z",
+  "gx",
+  "gz"
+ ],
+ "tapes": {
+  "b39_s3": {
+   "source": "J/wii/b39_s3/telemetry.ndjson",
+   "source_sha256": "d0ab7387781dbc7355d630a561d58651ea5ad1160860ad713ee2284f64a6b6a2",
+   "heartbeats": 1882,
+   "guest_no_view_beats": 7
+  },
+  "b41_s3": {
+   "source": "J/wii/b41_s3/telemetry.ndjson",
+   "source_sha256": "0dba18ce0cec5a22aa1b782d922b28bc8e109b3aed8aad5d994fc0b68133e12a",
+   "heartbeats": 1861,
+   "guest_no_view_beats": 7
+  },
+  "b66_s3": {
+   "source": "J/wii/b66_s3/telemetry.ndjson",
+   "source_sha256": "85efde63c2b4d140973396b88d1848fd9a1f64aa6a413f3a926137b93b302b12",
+   "heartbeats": 1876,
+   "guest_no_view_beats": 8
+  }
+ }
+}

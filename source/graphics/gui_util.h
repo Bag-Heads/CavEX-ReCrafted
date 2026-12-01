@@ -28,6 +28,7 @@
 #include "../platform/input.h"
 #include "../platform/texture.h"
 #include "menu_focus.h"
+#include "gfx_settings.h"
 
 struct input_player_frame;
 int gutil_prompt_glyph(int x, int y, int size, int glyph);
@@ -55,6 +56,29 @@ bool gutil_keycap_label_rect(int cell, int size, int* x, int* y, int* w,
 /* picture is an enum controller_picture from the detected device. */
 int gutil_controller_picture_width(int picture, int height);
 void gutil_controller_picture(int x, int y, int width, int height, int picture);
+/* DESIGN-GAPS-2: the controller SILHOUETTE of the pictures (r10 pause, r20
+ * pause-split, bC lost / lost-split / toast: render_astra.py silhouette()) --
+ * the controller picture's outline filled dark (41,43,48) with pale relief
+ * dots -- drawn slightly smaller than the pictures (maintainer call 6,
+ * 2026-11-23: at most 37 x 28, so it sits fully inside a badge's edge
+ * bands; the pictures' art is at most 44 x 33). Each is two white masks in
+ * gui/controller-pictures.png (the outline at y 148, its relief dots at
+ * y 188; tool: merge/design-gaps-2/make_silhouettes.py), drawn 1:1 as two
+ * tinted quads, never scaled. The inks are the pictures' on a light box
+ * and, by the kit's ink
+ * rule (MENU_MATERIAL_INK_CONTRAST), the pack's ink + the box's colour on a
+ * box that is not light enough (Isabella II): gutil_controller_silhouette_inks.
+ * _size: the art's width and height (false: no silhouette for `picture`).
+ * gutil_controller_silhouette: its top-left corner at x, y.
+ * _centred: centred in the box. */
+#define GUTIL_SILHOUETTE_R 41
+#define GUTIL_SILHOUETTE_G 43
+#define GUTIL_SILHOUETTE_B 48
+void gutil_controller_silhouette_inks(uint8_t body[3], uint8_t relief[3]);
+bool gutil_controller_silhouette_size(int picture, int* width, int* height);
+void gutil_controller_silhouette(int x, int y, int picture);
+void gutil_controller_silhouette_centred(int x, int y, int width, int height,
+										 int picture);
 void gutil_menu_hint_owned(const struct input_player_frame* input, int x, int y,
 						   enum input_button b, const char* text);
 struct controller_card;
@@ -97,10 +121,56 @@ bool gutil_notice_free_spot(int width, int height, int card_w, int card_h,
 /* "Pointer out of view - Use stick" is gameplay advice: menus have the
  * D-pad, so it is not shown while a menu is the current screen (#02). */
 void gutil_notices_menu_context(bool menu);
+/* r20 join-split (DESIGN-BUILD 11-22 lane 3): while Player 2's joining pane
+ * is on screen it says "Joining as Player 2" and carries Cancel in its own
+ * hint row, so the pre-admission join notice card (JOIN_OFFERED, on Player
+ * 1's coordinates) is not drawn. Every other card -- "Could not join", a
+ * lost controller, battery -- is unaffected. main.c sets it every frame. */
+void gutil_notices_join_pane(bool shown);
 void gutil_connection_notices(unsigned player,bool split,int x,int y,int width,int height);
 /* Approved 16px recipe/manual strip; coordinates are the exact card bounds. */
 void gutil_connection_notices_mini(unsigned player,bool split,int x,int y,int width,int height);
 void gutil_connection_notices_in_header(unsigned player,bool split,int x,int y,int width,int height);
+/* UI card 10 r2 (lead OK, ADDITIVE -- the notice functions above are
+ * byte-identical): the locked light-card toast (bC-fable-toast-connected,
+ * bC-fable-reconnected) for the owner's newest live notice, in a height the
+ * CALLER gives. 40 px or more and no Join/Retry action: the picture's two
+ * lines -- "Player N" in blue, what happened under it ("Controller
+ * connected" / "Controller is back", any other notice its own words), the
+ * controller picture left, a green tick right for the two connection
+ * events; GUTIL_TOAST_W wide at most. Lower heights (down to 16): ONE line
+ * -- picture, the notice's own words, its actions -- with every child on
+ * the card's centre line. `any_event` false draws only the connected /
+ * reconnected toast (gameplay); true draws every notice kind (Pause, whose
+ * slot is too low for the legacy cards).
+ *   _width: the toast's natural width at `height`, 0 when there is nothing
+ *           to draw.
+ *   draw:   at (x, y), at most `width` wide (the words are cut with "..."),
+ *           exactly `height` tall; false when nothing was drawn.
+ *   _top:   the gameplay placement -- centred, GUTIL_TOAST_H tall, at
+ *           GUTIL_TOAST_TOP_FULL (a split pane: the pane's 24 px margin);
+ *           `out` gets the rectangle; `draw` false only measures. */
+struct gutil_button_bounds;
+/* DESIGN-GAPS-2: the two-line card is bC-fable-toast-connected.png (render_bC
+ * card()): 304 x 56, the silhouette centred in a 44 px column 14 px in, the
+ * name 20 px at (+70, +9), the words 14 px at (+70, +33), the tick's 16 x 12
+ * box at (w - 34, +22). */
+#define GUTIL_TOAST_W 304
+#define GUTIL_TOAST_H 56
+#define GUTIL_TOAST_TEXT_X 70
+#define GUTIL_TOAST_NAME_Y 9
+#define GUTIL_TOAST_NAME_SIZE 20
+#define GUTIL_TOAST_WORDS_Y 33
+#define GUTIL_TOAST_WORDS_SIZE 14
+#define GUTIL_TOAST_TICK_RIGHT 34
+#define GUTIL_TOAST_TICK_Y 22 /* card(): S.tick(x + w - 34, y + 20) paints 2 rows under its y */
+#define GUTIL_TOAST_LINE_H 32
+#define GUTIL_TOAST_TOP_FULL 30
+#define GUTIL_TOAST_TOP_SPLIT 24
+int gutil_connection_toast_width(unsigned player,bool split,bool any_event,int height);
+bool gutil_connection_toast(unsigned player,bool split,bool any_event,int x,int y,int width,int height);
+bool gutil_connection_toast_top(unsigned player,bool split,int width,int height,bool draw,
+	struct gutil_button_bounds* out);
 int gutil_control_icon_owned(const struct input_player_frame* input, int height,
 	int x, enum input_button b, const char* str);
 int gutil_control_icon(int x, enum input_button b, const char* str);
@@ -328,6 +398,11 @@ struct gutil_menu_decision {
 struct gutil_menu_decision
 gutil_menu_activate_decide(struct gutil_menu_activate_state in);
 
+/* THE SETTLED-POINTER RULE (UI card 10 r3): struct gutil_settle,
+ * gutil_settle_lost and gutil_settled_activate are declared in menu_focus.h
+ * (state without renderer dependencies, beside gutil_menu_focus -- owner
+ * structs embed it), static inline there: gui_util.c is unchanged. */
+
 // Read-only accessor for the 256-entry glyph ink-width table
 // gutil_reset_font() populates from the bound texture_font (glyph pixel
 // width, measured off the real texture, scaled to an 8-unit space -- see
@@ -476,8 +551,25 @@ void gutil_button_draw_dwell(int x, int y, int w_units, const char* label,
 int gutil_hint_label_gap(int glyph);
 #define GUTIL_HINT_GAP 14
 #define GUTIL_HINT_GAP_TIGHT 8
+/* SPLITINV-MATCH (2026-11-23): the LOCKED menu hint row's spacing
+ * (gutil_hint_row_layout_locked) is the approved pictures' (render_r20_
+ * fable.py hint_row, full screen and split): every glyph takes its width + 2
+ * (26 px for a 24 px glyph), the word starts 4 px after that pitch (6 px
+ * after the last glyph's cell), hints stand 22 px apart, and the row is
+ * centred as the picture centres it (start = centre - total / 2). A row
+ * that does not fit at 22 falls back to GUTIL_HINT_GAP, then _TIGHT. The
+ * legacy entry (gutil_hint_row_layout: the play HUD, title, death) keeps
+ * its own gaps and the per-glyph table (gutil_hint_label_gap). */
+#define GUTIL_HINT_ROW_PAIR_GAP 2
+#define GUTIL_HINT_ROW_WORD_GAP 6
+#define GUTIL_HINT_ROW_GAP 22
 #define GUTIL_HINT_BOTTOM_FULL 24
 #define GUTIL_HINT_BOTTOM_SPLIT 16
+/* KIT (DESIGN-BUILD 11-22), hint style B: the black drop shadow's offset
+ * (right and down, under words and glyphs), and how far a split pane's words
+ * sit above the full-screen centre line (pane base + 182). */
+#define GUTIL_HINT_SHADOW 2
+#define GUTIL_HINT_SPLIT_TEXT_UP 1
 enum gutil_hint_align { GUTIL_HINT_ALIGN_LEFT, GUTIL_HINT_ALIGN_CENTRE };
 struct gutil_hint_item {
 	enum input_button roles[2];
@@ -494,13 +586,26 @@ struct gutil_hint_cell {
 	int glyph[2], glyph_x[2], glyph_w[2]; /* glyph codes from input->glyphs */
 	const char* label;
 	int label_x, label_w;
+	/* UI card 01: a LEGEND (the D-pad "Move") is drawn like any hint but
+	 * names no action, so gutil_hint_row_hit never returns it. Only the
+	 * locked layout sets it; legacy rows never do. */
+	bool legend;
 };
 struct gutil_hint_row {
 	struct gutil_button_bounds strip; /* width 0: nothing to draw */
 	int glyph_y, text_y, gap;
 	bool fits;
+	/* Locked policy only: the reserved cells did not fit with their labels,
+	 * so they are drawn glyph-only (legends first, then every reserved
+	 * cell). Always false for the legacy row. */
+	bool labels_dropped;
 	int count;
 	struct gutil_hint_cell cells[GUTIL_HINT_ROW_MAX];
+	/* Caller item indices NOT drawn (no glyph, over the cap, or no room), in
+	 * caller order. The action stays bound and reachable; the row only stops
+	 * advertising it. Reported, never silent. */
+	int omitted_count;
+	int omitted[GUTIL_HINT_ROW_MAX];
 };
 /* Returns the TV-safe side margin used for `width`: ceil(width * 5 / 100). */
 int gutil_hint_row_margin(int width);
@@ -511,9 +616,206 @@ bool gutil_hint_row_layout(const struct input_player_frame* input, int x,
 						   enum gutil_hint_align align,
 						   const struct gutil_hint_item* items, int count,
 						   struct gutil_hint_row* out);
-/* The caller's item index under (px, py), or -1. */
+/* The caller's item index under (px, py), or -1. A legend cell is never hit. */
 int gutil_hint_row_hit(const struct gutil_hint_row* row, float px, float py);
 void gutil_hint_row_draw(const struct gutil_hint_row* row);
+
+/* UI card 01 -- THE LOCKED HINT POLICY (DESIGN-LOCK: "max 5 hints full / 4
+ * split", D-pad "Move" shown, Close/Back always). OPT-IN: legacy screens keep
+ * gutil_hint_row_layout above, byte-identical. Differences from it:
+ *   - at most GUTIL_HINT_CAP_FULL (5) cells full-screen, GUTIL_HINT_CAP_SPLIT
+ *     (4) in a split pane;
+ *   - `keep` items AND legends (bit k of `legends` set = items[k] is a
+ *     legend, e.g. the D-pad "Move") are RESERVED: chosen before any
+ *     optional hint and never dropped, by the cap or by width; a legend cell
+ *     is drawn but never hit;
+ *   - the row lives inside `safe` (the pane's safe rectangle, menu_safe_rect):
+ *     the strip's bottom edge is safe's bottom, it is centred on safe (LEFT:
+ *     starts at safe.x), and the room is safe's width less the strip pads;
+ *   - reserved items COUNT toward the cap. When the reserved cells alone do
+ *     not fit (over the cap, or wider than the room even at the tight gap),
+ *     the row fails SAFE: first the legends, then every reserved cell, are
+ *     drawn glyph-only (labels_dropped); if that still does not fit, or the
+ *     safe rectangle is shorter than one strip, NO row is returned (false,
+ *     count 0, every item reported omitted). A returned row is therefore
+ *     always inside `safe` and never over the cap.
+ * Widths are measured exactly as above: the real pack font at
+ * GUTIL_HINT_TEXT and the owner's own glyphs/chords from `input`. */
+#define GUTIL_HINT_CAP_FULL 5
+#define GUTIL_HINT_CAP_SPLIT 4
+bool gutil_hint_row_layout_locked(const struct input_player_frame* input,
+								  struct gutil_button_bounds safe, bool split,
+								  enum gutil_hint_align align,
+								  const struct gutil_hint_item* items,
+								  int count, unsigned legends,
+								  struct gutil_hint_row* out);
+/* The same policy with an explicit cell cap (1..GUTIL_HINT_ROW_MAX; anything
+ * else = the policy's own 5 / 4). GC-X-MANUAL-CRAFTING (maintainer
+ * 2026-11-26, "keep Tab shown"): ONLY the split crafting station's recipe
+ * row passes 5 (Move / Craft / Tab / Manual grid / Close); every other row
+ * keeps gutil_hint_row_layout_locked. */
+bool gutil_hint_row_layout_locked_cap(const struct input_player_frame* input,
+									  struct gutil_button_bounds safe, bool split,
+									  enum gutil_hint_align align,
+									  const struct gutil_hint_item* items,
+									  int count, unsigned legends, int cap,
+									  struct gutil_hint_row* out);
+
+/* ---- KIT (DESIGN-BUILD 11-22): the menu material ------------------------
+ * The colours of the round-4 box: every shared painter below (light card,
+ * well, title strip, name strip, tab strip) reads them from ONE material
+ * instead of constants, so a texture pack can carry its own menu look.
+ * 27 bytes, no texture, no heap, no file. The NEUTRAL set is Beta's own
+ * container inks (panel 0xC6, light 0xFF, shadow 0x55, outline 0x00, strip
+ * 0x8B, strip edge 0x37): until someone sets another material every painter
+ * draws exactly what it drew before the kit.
+ * API FROZEN after the kit commit (plan C/D: later changes need the lead). */
+struct menu_material {
+	uint8_t panel[3];      /* box fill */
+	uint8_t light[3];      /* top/left bevel, the well's bottom/right edge */
+	uint8_t shadow[3];     /* bottom/right bevel */
+	uint8_t outline[3];    /* the box outline */
+	uint8_t strip[3];      /* well / title strip / name strip fill */
+	uint8_t strip_edge[3]; /* the well's dark top/left edge */
+	uint8_t tab_open[3];   /* the open tab's fill (the panel colour) */
+	uint8_t tab_closed[3]; /* a closed tab's fill */
+	uint8_t ink[3];        /* dark text on the panel and the open tab */
+};
+void menu_material_neutral(struct menu_material* out);
+/* The material the painters use now (never NULL). */
+const struct menu_material* menu_material_get(void);
+/* Sets it (copied); NULL restores the neutral set. Main thread, between
+ * frames (a pack load). */
+void menu_material_set(const struct menu_material* m);
+/* Dark text on the box or on the open tab, as the three colour arguments of
+ * gutil_text_rgb: the material's ink (Beta's 0x404040 on a light box, white
+ * on a pack whose box is dark). */
+/* Review round 2 (Astra): a caller that kept its OWN literal dark ink on a
+ * kit box or on the pack's paper (53, 0x30, ...) asks here: on a box whose
+ * ink is Beta's (0x40 -- every Beta-coloured pack, the neutral material) the
+ * caller's literal comes back, so those frames stay byte-identical; on any
+ * other box (Isabella II's dark panel -> white ink) the material's ink. */
+static inline void gutil_card_ink(uint8_t beta_literal, uint8_t out[3]);
+#define GUTIL_INK_RGB \
+	menu_material_get()->ink[0], menu_material_get()->ink[1], \
+		menu_material_get()->ink[2]
+static inline void gutil_card_ink(uint8_t beta_literal, uint8_t out[3]) {
+	const struct menu_material* m = menu_material_get();
+	bool beta = m->ink[0] == 0x40 && m->ink[1] == 0x40 && m->ink[2] == 0x40;
+	for(int k = 0; k < 3; k++)
+		out[k] = beta ? beta_literal : m->ink[k];
+}
+
+/* PACK MATERIAL (plan R2.3 / R3.2; maintainer Q5 = A, each pack's own art;
+ * all of it lives in graphics/menu_material.c, which depends on nothing).
+ * The loader samples six texels of the active pack's gui/crafting.png --
+ * menu_material_sample_at[k] = {x, y} on Beta's 256 grid (an HD sheet is
+ * sampled at the scaled place) -- and builds the material from them:
+ *   - every sample goes through the Wii's RGB5 round trip (menu_material_rgb5;
+ *     on PC too, so both platforms agree);
+ *   - a sample whose canonical form equals the canonical form of the neutral
+ *     constant takes the constant itself (a genuine Beta sheet = today's
+ *     menus, byte for byte); any other value is used in canonical form;
+ *   - an invalid sample, or one that is not in the opaque RGB5 form
+ *     (menu_material_opaque), leaves that field neutral;
+ *   - the open tab is the box fill, a closed tab the fill * 0x71 / 0xC6;
+ *   - ink stays Beta's 0x40 unless the box is less than
+ *     MENU_MATERIAL_INK_CONTRAST luma above it; then it is white. */
+/* The player's own label on a kit box ("Player N" on the controller toast
+ * and cards; lead request 2026-11-22, the rule lane 2 uses for its badge in
+ * local_pause.h): Beta-blue (30,70,140) while the pack's box is at least
+ * MENU_MATERIAL_INK_CONTRAST luma above it -- the neutral material and every
+ * light pack, byte-identical frames -- and the pack's ink on a box that is
+ * not (Isabella II's dark box, where the blue was dim: white). */
+#define GUTIL_PLAYER_LABEL_R 30
+#define GUTIL_PLAYER_LABEL_G 70
+#define GUTIL_PLAYER_LABEL_B 140
+static inline void gutil_player_label_rgb(uint8_t out[3]);
+enum menu_material_sample {
+	MENU_MATERIAL_SAMPLE_PANEL,
+	MENU_MATERIAL_SAMPLE_LIGHT,
+	MENU_MATERIAL_SAMPLE_SHADOW,
+	MENU_MATERIAL_SAMPLE_OUTLINE,
+	MENU_MATERIAL_SAMPLE_STRIP,
+	MENU_MATERIAL_SAMPLE_STRIP_EDGE,
+	MENU_MATERIAL_SAMPLES,
+};
+#define MENU_MATERIAL_INK_CONTRAST 96
+static inline void gutil_player_label_rgb(uint8_t out[3]) {
+	const struct menu_material* m = menu_material_get();
+	out[0] = GUTIL_PLAYER_LABEL_R;
+	out[1] = GUTIL_PLAYER_LABEL_G;
+	out[2] = GUTIL_PLAYER_LABEL_B;
+	int box = (299 * m->panel[0] + 587 * m->panel[1] + 114 * m->panel[2]) / 1000;
+	int word = (299 * out[0] + 587 * out[1] + 114 * out[2]) / 1000;
+	if(box - word < MENU_MATERIAL_INK_CONTRAST)
+		for(int k = 0; k < 3; k++)
+			out[k] = m->ink[k];
+}
+extern const uint8_t menu_material_sample_at[MENU_MATERIAL_SAMPLES][2];
+uint8_t menu_material_rgb5(uint8_t v);
+bool menu_material_opaque(uint8_t alpha);
+void menu_material_from_samples(const uint8_t rgba[MENU_MATERIAL_SAMPLES][4],
+								const bool valid[MENU_MATERIAL_SAMPLES],
+								struct menu_material* out);
+/* The armour outline source (lead ruling 2026-11-22): NULL (the default) =
+ * the active pack's own items.png column 15; otherwise a 16x64 strip cut
+ * from the BUNDLED pack's items.png (helmet, chest, legs, boots top to
+ * bottom), which the loader installs when the active pack has no outline
+ * art. gutil_armour_outline reads it; the caller's call does not change. */
+void menu_armour_outline_set_strip(struct tex_gfx* strip);
+struct tex_gfx* menu_armour_outline_strip(void);
+
+/* UI card 01 -- shared paint (DESIGN-LOCK "Round 4 look"). All draw a fixed
+ * number of untextured quads plus the existing font; no texture, no heap. */
+/* The light bevelled card: dark outline, white top/left, Beta-grey fill,
+ * dark bottom/right; each edge one GUI unit. */
+void gutil_light_card(const struct gutil_button_bounds* r);
+/* SPLITINV-MATCH: gutil_light_card draws Beta's container frame (notched
+ * 1-unit outline, 2-unit light band top / left, 2-unit shadow band bottom /
+ * right) on any card at least this wide and tall; a smaller card keeps one
+ * unit per edge. The frame's body -- the one outline quad that spans the
+ * card's full width -- is {x, y + GUTIL_CARD_FRAME_BODY, w,
+ * h - 2 * GUTIL_CARD_FRAME_BODY}. */
+#define GUTIL_CARD_FRAME_MIN (12 * GFX_GUI_SCALE)
+#define GUTIL_CARD_FRAME_BODY (3 * GFX_GUI_SCALE)
+/* SPLITINV-MATCH: one raised tab of the split tab wheel -- the top of the
+ * light card's frame, sides to the last row, no bottom edge; closed = under
+ * a 65-alpha veil. */
+void gutil_light_tab(const struct gutil_button_bounds* r, bool open);
+/* The inset title strip: dark top/left, white bottom/right, mid-grey fill,
+ * `title` white with shadow, 3 units in, vertically centred. The caller fits
+ * the title (fep_text_fit) to r->width - 6 units. */
+void gutil_title_strip(const struct gutil_button_bounds* r, const char* title);
+/* KIT: the inset well alone (the title strip's box, list wells): dark
+ * top/left, light bottom/right, strip fill; each edge one GUI unit. */
+void gutil_well(const struct gutil_button_bounds* r);
+/* KIT: the name strip of the split boxes (P20 chest-split: {40,b+121,270,30}):
+ * a well, `name` white with shadow GUTIL_NAME_STRIP_PAD in from the left,
+ * `right` (e.g. "x 64", "1 of 6"; NULL = none) pale and right-aligned the
+ * same pad in from the right, both on one line (text top = y + 8 in a 30 px
+ * strip). The caller fits `name` to the room left of `right`. */
+#define GUTIL_NAME_STRIP_PAD 8
+#define GUTIL_PALE 214
+void gutil_name_strip(const struct gutil_button_bounds* r, const char* name,
+					  const char* right);
+/* KIT: one EMPTY armour slot's outline (rule: every box with armour slots
+ * shows all four, never a blank slot): Beta's own slot outlines, items.png
+ * column 15, row `piece` (0 helmet, 1 chest, 2 legs, 3 boots), drawn dark
+ * inside the slot at (x, y) of side `extent` with a 3 px inset. One textured
+ * quad. `items` is &texture_items (passed in, so link pools that never draw
+ * armour need no items texture). A pack with no outline art there draws the
+ * bundled pack's outlines instead (menu_armour_outline_strip, above). */
+void gutil_armour_outline(struct tex_gfx* items, int x, int y, int extent,
+						  int piece);
+/* ONE highlight: the pack's own Beta button rows ([740c583 GuiButton]: idle
+ * 66, hover 86, disabled 46) stretched to `r` (width an even number of GUI
+ * units, at most 200 units; any height), label centred. Focused = the blue
+ * hover row with Beta's hover ink 0xFFFFA0 (yellow); otherwise 0xE0E0E0, or
+ * 0xA0A0A0 disabled. Draw it at the SAME bounds the pointer hit-tests. The
+ * caller fits the label. */
+void gutil_menu_row_draw(const struct gutil_button_bounds* r, const char* label,
+						 bool enabled, bool focused);
 
 /* critique-1028 restored CavEX hint row (rules in screen_ingame.c; drawn with gutil_control_icon_owned). */
 #define SCREEN_INGAME_HINT_MAX 8
@@ -577,6 +879,51 @@ struct screen_ingame_hud_layout {
 };
 void screen_ingame_hud_layout(int width, int height,
 	struct screen_ingame_hud_layout* out);
+/* SPLITHUD-S (maintainer-approved design S, r23 NOTES.md + HAND-CROSSHAIR.md
+ * F3): split PLAY draws the Beta HUD at GUI scale 1 in the normal Beta
+ * layout, one scale for everything, no backings. Numbers for a 640x240 half:
+ * hotbar 182x22 at (229,171), items 16x16 at (232+20k,174), selection frame
+ * 24x24 at (228+20k,170), hearts 9x9 at (229+8k,161), hint glyph cells (24
+ * px) from x 32 at y 194, words (8 px font) at y 202, crosshair 16x16 at
+ * Beta's (w/2-7, h/2-7) = (313,113). Everything is anchored to the pane's
+ * own width/height (bottom-up), so player 2's half uses the same numbers.
+ * Full screen and the split MENUS keep screen_ingame_hud_layout above. */
+#define SCREEN_INGAME_SPLIT_S_SCALE 1
+#define SCREEN_INGAME_SPLIT_S_HOTBAR_UP 69 /* hotbar top = height - 69 */
+#define SCREEN_INGAME_SPLIT_S_GLYPH_UP 46  /* hint glyph top = height - 46 */
+#define SCREEN_INGAME_SPLIT_S_TEXT 8       /* hint words: Beta font at 1x */
+#define SCREEN_INGAME_SPLIT_S_LABEL_GAP 2  /* glyph cell -> word */
+#define SCREEN_INGAME_SPLIT_S_HINT_GAP 14  /* word -> next glyph */
+struct screen_ingame_split_hud {
+	struct gutil_button_bounds hotbar;    /* the 182x22 bar body */
+	struct gutil_button_bounds selection; /* slot 0's 24x24 frame */
+	struct gutil_button_bounds item;      /* slot 0's 16x16 icon */
+	int slot_step;                        /* 20: slot k = slot 0 + 20k */
+	int heart_x, heart_y;                 /* first heart; heart k at +8k */
+	int hint_x, hint_glyph_y, hint_text_y, hint_room;
+	struct gutil_button_bounds crosshair; /* 16x16 */
+};
+void screen_ingame_split_hud_layout(int width, int height,
+	struct screen_ingame_split_hud* out);
+/* r2 (Fable N2): a pane shorter than the screen is a split pane for the PLAY
+ * HUD -- the settled 240-row half AND every frame of the 0.35 s join/leave
+ * slide (split_layout.h), so the HUD never draws at scale 2 mid-slide and
+ * snaps to S on the last frame. Full screen (height == gfx_height()) is not. */
+bool screen_ingame_split_play_pane(int height);
+/* The design-S hint row: at most `cap` cells, glyph cells GUTIL_HINT_GLYPH
+ * (24) px from x at glyph_y, each word SCREEN_INGAME_SPLIT_S_TEXT px tall
+ * starting SCREEN_INGAME_SPLIT_S_LABEL_GAP after its glyph, cells
+ * SCREEN_INGAME_SPLIT_S_HINT_GAP apart, left-aligned. Overflow (count over
+ * cap, or wider than `room`) drops the lowest `priority` non-keep item first
+ * (ties: the rightmost); kept items are never dropped (`fits` false then).
+ * Glyphs come only from input->glyphs (same rule as gutil_hint_row_layout).
+ * strip = the drawn span, cell rects = glyph-to-word span x 24 rows. */
+bool gutil_hint_row_layout_split_s(const struct input_player_frame* input,
+	int x, int glyph_y, int room, int cap, const struct gutil_hint_item* items,
+	int count, struct gutil_hint_row* out);
+/* Draws a design-S row: per cell a hard black (+1,+1) shadow under the glyph
+ * and the word, then the glyph and the white word. No backing. */
+void gutil_hint_row_draw_split_s(const struct gutil_hint_row* row);
 void screen_ingame_hint_items(const struct screen_ingame_hint* hints, int n,
 	struct gutil_hint_item* items);
 /* A5 (maintainer 10-31): the player's block coordinates and the frame rate,
@@ -621,5 +968,158 @@ void recovery_card_layout(int x,int y,int width,int height,bool split,
  struct recovery_card_layout* out);
 void recovery_card_draw(const struct recovery_card_layout* l,
  const struct controller_recovery_card* c,int glyph,bool focus);
+
+/* ---- KIT, wave 2: the lost-controller card's two pieces -----------------
+ * (bC-astra-lost.png / bC-astra-lost-split-hb.png; AUDIT-A "Controller lost,
+ * split": no framed box around the picture, no "1 2 Reconnect" hint.)
+ * The card itself is laid out by its owners (local_pause.h recovery_lock_*,
+ * called by screen.c and local_menu_host.c); they only CALL these.
+ *
+ * gutil_picture_frame: the picture's own small raised box -- the kit's light
+ * card, GUTIL_PICTURE_FRAME_W x _H in the picture -- with the controller
+ * SILHOUETTE centred in it at its own size (DESIGN-GAPS-2: the pictures'
+ * badge(); it was the scaled colour picture). A frame too small for it
+ * draws the box only.
+ *
+ * gutil_reconnect_hint_layout: the card's hint row, the Wii Remote's own 1
+ * and 2 buttons + "Reconnect" (style B, the pane's hint row place). The two
+ * glyphs are the Remote's fixed buttons, not the owner's bindings: syncing a
+ * Remote is always 1 + 2. A legend: drawn, never hit. False (no row) for a
+ * GameCube controller, which is plugged back in. */
+#define GUTIL_PICTURE_FRAME_W 54
+#define GUTIL_PICTURE_FRAME_H 48
+#define GUTIL_PICTURE_FRAME_INSET 8
+#define GUTIL_GLYPH_REMOTE_1 2
+#define GUTIL_GLYPH_REMOTE_2 3
+void gutil_picture_frame(const struct gutil_button_bounds* frame, int picture);
+/* Where gutil_picture_frame puts the picture inside `frame` (width 0: none). */
+struct gutil_button_bounds gutil_picture_frame_inner(
+	const struct gutil_button_bounds* frame, int picture);
+bool gutil_reconnect_hint_layout(enum input_category family,
+								 struct gutil_button_bounds safe, bool split,
+								 struct gutil_hint_row* out);
+
+/* UI card 02 -- the slot highlight and the tab strip (DESIGN-LOCK "Tabs and
+ * slots"). FROZEN after card 02: cards 03-16 only call these.
+ *
+ * ONE highlight on a slot: the pack's own hotbar selector (gui.png 0,22
+ * 24x24) scaled to 24/18 of the slot -- 48 px on a 36 px slot, as the locked
+ * pictures draw it -- centred on the slot. Never yellow. (x, y) is the
+ * slot's top-left, `extent` its side. One textured quad, no new texture.
+ * gutil_slot_frame_bounds is the rectangle it paints. A LIVE hotbar cell is
+ * not framed with this: the HUD draws its own 48 px gameplay selector there
+ * (hud_menu_draw_hotbar, hud_survival_row.h). */
+struct gutil_button_bounds gutil_slot_frame_bounds(int x, int y, int extent);
+void gutil_slot_frame(int x, int y, int extent);
+/* A tab strip painted from rectangles the caller laid out
+ * (menu_tab_strip_layout, menu_header.h) -- the SAME rectangles the pointer
+ * hit-tests. The ACTIVE page (light card, ink label) is separate from FOCUS
+ * (a white 1-unit outline on tab `focus`, -1 = none); an inactive tab is the
+ * same card, shaded. `labels` or `labels[k]` may be NULL (the caller draws
+ * an icon in the tab). A tab or arrow of width 0 is not drawn; "<" / ">" are
+ * plain ink arrows; page dots are one dark square for the active page and
+ * grey ones for the others. */
+struct gutil_tab_strip {
+	int count, active, focus;
+	const struct gutil_button_bounds* tabs;
+	const char* const* labels;
+	struct gutil_button_bounds prev, next;
+	const struct gutil_button_bounds* dots;
+	int dot_count;
+	/* KIT (DESIGN-BUILD 11-22, P20 tabs) -- both default to 0, which keeps
+	 * every older caller's rectangles as they are:
+	 * joined: the tabs STAND ON the box (tab bottom == box top) and the
+	 *   strip is drawn AFTER the box; the open tab then also paints 2 GUI
+	 *   units below its rectangle, over the box's outline and light edge, so
+	 *   no line is left under it.
+	 * drop: rows a closed tab starts lower than the open one (0 = the default:
+	 *   GUTIL_TAB_DROP for a tab at least GUTIL_TAB_JOIN_MIN_H rows tall, and
+	 *   no drop for the small boxed page tabs inside a panel). An icon the
+	 *   caller draws in tab k moves down by gutil_tab_drop(strip, k) too. */
+	bool joined;
+	int drop;
+};
+/* The ONE tab look: open = panel colour over the whole rectangle, dark ink,
+ * no bottom edge; closed = darker, gutil_tab_drop() rows lower, light label.
+ * gutil_tab_drop: the rows tab k is drawn lower (0 for the open tab).
+ * THE FACE (review round 2, Astra): a closed tab is painted only from its
+ * dropped top, so the rows above it are empty ground. The pointer hit
+ * rectangle and the focus ring of a tab are its drawn FACE, never the layout
+ * rectangle: gutil_tab_strip_face(strip, k) for a strip, gutil_tab_face(rect,
+ * open) for a caller that keeps its own rectangles (default drop only).
+ * gutil_tab_strip_draw rings the face; every caller hit-tests the face. */
+#define GUTIL_TAB_DROP 6
+#define GUTIL_TAB_JOIN_MIN_H 24
+/* DESIGN-GAPS-2: a JOINED strip of WORD tabs (labels given: Load / Create /
+ * Join, Textures / Sounds, the Achievements pages) is the pictures'
+ * _draw_tabs (creative-disc-1111/render_r2.py): a closed tab is the frame's
+ * top 28 rows drawn 8 rows under the open tab's top, its word 18 rows under
+ * it (the open word 12). Icon strips keep GUTIL_TAB_DROP. gutil_tab_drop()
+ * applies it; gutil_word_tab_face() is the face of such a tab for a caller
+ * that keeps its own rectangles. */
+#define GUTIL_WORD_TAB_DROP 8
+int gutil_tab_drop(const struct gutil_tab_strip* strip, int k);
+struct gutil_button_bounds gutil_tab_strip_face(
+	const struct gutil_tab_strip* strip, int k);
+static inline struct gutil_button_bounds gutil_tab_face(
+	struct gutil_button_bounds tab, bool open) {
+	if(!open && tab.height >= GUTIL_TAB_JOIN_MIN_H) {
+		tab.y += GUTIL_TAB_DROP;
+		tab.height -= GUTIL_TAB_DROP;
+	}
+	return tab;
+}
+/* SPLITINV-MATCH round 3 (Astra: hit = drawn). A kit tab at least
+ * GUTIL_TAB_JOIN_MIN_H rows tall is the TOP of the box's frame, so what is
+ * painted is not its whole rectangle:
+ *  - JOIN: the open tab of a JOINED strip is painted GUTIL_TAB_JOIN rows
+ *    below its layout rectangle, over the box's outline and light band.
+ *    gutil_tab_face_joined() is that painted face -- the rectangle to
+ *    hit-test and to ring; gutil_tab_strip_face() returns it for a joined
+ *    strip's open tab.
+ *  - NOTCHES: the frame's two top corners are not painted (3 units top-left:
+ *    2 + 1; 6 units top-right: 3 + 2 + 1). gutil_tab_face_hit() is true
+ *    exactly on the painted pixels of a face: inside it and outside those
+ *    corners. Every pointer test of such a tab goes through it. */
+#define GUTIL_TAB_JOIN (3 * GFX_GUI_SCALE)
+static inline struct gutil_button_bounds gutil_tab_face_joined(
+	struct gutil_button_bounds tab, bool open) {
+	bool tall = tab.height >= GUTIL_TAB_JOIN_MIN_H;
+	tab = gutil_tab_face(tab, open);
+	if(open && tall)
+		tab.height += GUTIL_TAB_JOIN;
+	return tab;
+}
+static inline struct gutil_button_bounds gutil_word_tab_face(
+	struct gutil_button_bounds tab, bool open) {
+	bool tall = tab.height >= GUTIL_TAB_JOIN_MIN_H;
+	if(!open && tall) {
+		tab.y += GUTIL_WORD_TAB_DROP;
+		tab.height -= GUTIL_WORD_TAB_DROP;
+	}
+	if(open && tall)
+		tab.height += GUTIL_TAB_JOIN;
+	return tab;
+}
+static inline bool gutil_tab_face_hit(struct gutil_button_bounds face, float px,
+									  float py) {
+	int e = GFX_GUI_SCALE;
+	if(face.width <= 0 || face.height <= 0 || px < face.x
+	   || px >= face.x + face.width || py < face.y
+	   || py >= face.y + face.height)
+		return false;
+	if(face.width < 8 * e)
+		return true; /* too narrow for the frame's top: a plain card */
+	int row = ((int)py - face.y) / e;
+	float left = px - face.x, right = face.x + face.width - px; /* right > 0 */
+	if(row == 0)
+		return left >= 2 * e && right > 3 * e;
+	if(row == 1)
+		return left >= e && right > 2 * e;
+	if(row == 2)
+		return right > e;
+	return true;
+}
+void gutil_tab_strip_draw(const struct gutil_tab_strip* strip);
 
 #endif

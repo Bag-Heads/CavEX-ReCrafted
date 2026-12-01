@@ -120,12 +120,11 @@ jobs:
           esac
           cd extracted
           for f in \
-            apps/CavEX/boot.dol \
-            apps/CavEX/meta.xml \
-            apps/CavEX/icon.png \
-            apps/CavEX/config.json \
-            config.json \
-            texturepacks/README.txt \
+            apps/cavex-recrafted/boot.dol \
+            apps/cavex-recrafted/meta.xml \
+            apps/cavex-recrafted/icon.png \
+            apps/cavex-recrafted/config_wii.json \
+            apps/cavex-recrafted/texturepacks/README.txt \
             LICENSE \
             NOTICE \
             README-RELEASE.txt \

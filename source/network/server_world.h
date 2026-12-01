@@ -136,6 +136,19 @@ struct server_chunk {
 	 * recognized runtime entity count: unknown records still require a later
 	 * empty rewrite so they cannot survive or resurrect after support changes. */
 	bool persisted_entities_nonempty;
+	/* PICKUP-CHUNK: Beta's Chunk.hasEntities, sticky between saves. Beta sets
+	 * it in addEntity (Chunk.java:353) and on load for every Entities element
+	 * (ChunkLoader.java:181), never clears it on removal (Chunk.java:381-390),
+	 * and recomputes it at each save from the entities present then
+	 * (ChunkLoader.java:119,129). Here: set on load from
+	 * persisted_entities_nonempty, by the autosave arm pass for a chunk that
+	 * holds a live persisted-kind entity, and recomputed by every save.
+	 * PICKUP-CHUNK r2 (Sol R121 P2): the new fields fill existing Wii padding
+	 * holes so sizeof stays 112 (devkitPPC): has_entities after a2w_pub_stage
+	 * (offset 46), Beta's Chunk.lastSaveTime (Chunk.java:28; world time of the
+	 * last load, ChunkProvider.java:84, or save, :109) as last_save_time_hi
+	 * after near_send_fail_seq (76) and last_save_time_lo after pub_debt (92).
+	 * Read and written only through the helpers below. */
 	// Beta populate (decorate) lifecycle. `populated`: this chunk's own
 	// populate() quadrant has run (disk-loaded chunks are pre-marked populated
 	// -- they were saved post-decoration, so must never be re-decorated).
@@ -150,9 +163,12 @@ struct server_chunk {
 	 * explicitly on a scoped STREAM_RESET. Rollback source restoration also
 	 * uses the cursor for slot 0 while it owns a partially accepted column. */
 	uint8_t a2w_pub_stage;
+	bool has_entities; /* PICKUP-CHUNK: Beta Chunk.hasEntities, see above */
 	/* IMP-TE-CAPS: a sign ROW index; the sign table grows past 65535 rows,
 	 * so the cursor is 32-bit (a 16-bit one wrapped and replayed forever). */
 	uint32_t a2w_sign_cursor;
+	/* Independent TE row: sign-table resizing cannot skip spawners. */
+	uint32_t a2w_spawner_cursor;
 	uint32_t a2w_entity_after_id;
 	/* Runtime-only load-rearm state. CaveWii does not persist Beta's
 	 * NextTickList, so a resident chunk is scanned once each time its complete
@@ -183,6 +199,7 @@ struct server_chunk {
 	 * freshly-resident chunk). */
 	uint8_t near_send_fail_streak;
 	uint32_t near_send_fail_seq;
+	uint32_t last_save_time_hi; /* PICKUP-CHUNK: Beta lastSaveTime, high word */
 	/* --- M3: DURABILITY HAND-OFF (round-5 fix round) ----------------------
 	 * `modified` used to be cleared -- and, on the eviction path, the whole
 	 * chunk freed -- the moment region_archive_set_chunk returned true. Since
@@ -224,6 +241,7 @@ struct server_chunk {
 	 * rollback leaves it set (a redundant refresh is safe, a lost one is not).
 	 * Runtime-only, never serialized. */
 	bool pub_debt;
+	uint32_t last_save_time_lo; /* PICKUP-CHUNK: Beta lastSaveTime, low word */
 	/* G9X-6: digest of the planes of the last snapshot the client FIFO
 	 * accepted (valid only for snapshots sent by server_local.c). A store
 	 * sequence that returns the column to exactly those bytes leaves nothing
@@ -238,6 +256,25 @@ struct server_chunk {
 static inline void server_world_chunk_touch(struct server_chunk* sc) {
 	sc->modified = true;
 	sc->save_pending = false;
+}
+
+/* PICKUP-CHUNK: Beta Chunk.needsSaving(false) (Chunk.java:540) makes a chunk
+ * with hasEntities save-eligible once worldTime >= lastSaveTime + 600, with
+ * no block change. */
+#define SERVER_CHUNK_ENTITY_SAVE_TICKS 600u
+static inline uint64_t server_chunk_last_save_time(const struct server_chunk* sc) {
+	return ((uint64_t)sc->last_save_time_hi << 32) | sc->last_save_time_lo;
+}
+static inline void server_chunk_note_save_time(struct server_chunk* sc,
+											   uint64_t world_time) {
+	sc->last_save_time_hi = (uint32_t)(world_time >> 32);
+	sc->last_save_time_lo = (uint32_t)world_time;
+}
+static inline bool server_chunk_entity_save_due(const struct server_chunk* sc,
+												uint64_t world_time) {
+	return sc->has_entities
+		&& world_time >= server_chunk_last_save_time(sc)
+			+ SERVER_CHUNK_ENTITY_SAVE_TICKS;
 }
 
 // Single canonical zero-init for a struct server_chunk about to be built by
@@ -367,6 +404,41 @@ struct server_light_undo {
 	uint8_t sky[WORLD_HEIGHT / 2];
 };
 
+/* LIGHT-QUEUE-CARVE-STOP: the gameplay light buffers (seeds, undo columns,
+ * pins) live in fixed 4 KiB pages, never one growing contiguous block, so a
+ * fragmented MEM2 carve cannot refuse their growth (Wii r5_ab_b11_dec_fancy:
+ * 224 KB free, largest extent 21,312 B, a 147,456 B undo grow refused). The
+ * first `floor` pages are reserved at world open and never trimmed. Storage
+ * only: entry order and contents are those of the old contiguous arrays. */
+#define SERVER_LIGHT_PAGE_BYTES 4096u
+#define SERVER_LIGHT_SEED_BYTES 16u /* struct world_modification_entry */
+#define SERVER_LIGHT_UNDO_BYTES 72u /* struct server_light_undo */
+#define SERVER_LIGHT_PIN_BYTES 8u   /* int64_t chunk id */
+#define SERVER_LIGHT_SEEDS_PER_PAGE 256u
+#define SERVER_LIGHT_UNDO_PER_PAGE 56u
+#define SERVER_LIGHT_PINS_PER_PAGE 512u
+/* Two-level page directory, so no allocation on the light path is larger
+ * than 4 KiB whatever the queue size: an inline top directory of 64 slots,
+ * each a 64-pointer sub-table (512 B on PC, 256 B on the Wii) allocated on
+ * demand. Capacity 4,096 pages = 1,048,576 seeds: OUR explicit bound on this
+ * gameplay seed list, with a clean refusal -- a grow past it is refused
+ * through the same lossless path as a refused page (RESERVE stop), never an
+ * overflow. (Beta's 1,000,000 bound is on its region-update list,
+ * World.scheduleLightingUpdate, World.java:1712-1714, which Beta clears; it
+ * is not a bound on this list and no parity is claimed for this one.) */
+#define SERVER_LIGHT_DIR_SLOTS 64u
+#define SERVER_LIGHT_SUB_PAGES 64u
+#define SERVER_LIGHT_MAX_PAGES (SERVER_LIGHT_DIR_SLOTS * SERVER_LIGHT_SUB_PAGES)
+struct server_light_pages {
+	void** dir[SERVER_LIGHT_DIR_SLOTS]; /* sub-tables of SUB_PAGES page pointers */
+	size_t pages;     /* pages held */
+	size_t subs;      /* sub-tables held */
+	size_t floor;     /* pages reserved at world open; a trim keeps them */
+};
+static inline void* server_light_page(const struct server_light_pages* p, size_t k) {
+	return p->dir[k / SERVER_LIGHT_SUB_PAGES][k % SERVER_LIGHT_SUB_PAGES];
+}
+
 struct server_world_handle {
 	uint8_t world_index;
 	uint32_t generation;
@@ -386,6 +458,12 @@ struct server_checkpoint_token {
 	struct region_io_fence* fence[REGION_POOL_SLOTS];
 };
 struct server_world {
+	uint32_t recovery_rebuilt, recovery_saved;
+	uint32_t recovery_rebuilt_notified, recovery_saved_notified;
+	uint64_t recovery_last_tick;
+	/* Sparse, server-thread-only refusals; this world owns the dimension. */
+	struct server_chunk_load_refusal* recovery_load_refusals;
+
 	uint32_t backing_world_instance;
 	uint32_t backing_generation;
 	/* A1a identity (see struct server_world_handle). world_index is the slot
@@ -502,8 +580,10 @@ struct server_world {
 	 * nibbles as they were before this batch's first immediate column write
 	 * (private to the drain); `light_pins` the chunk ids holding seeds (a pin
 	 * covers that chunk and its 8 neighbours). Capacity is reserved before
-	 * any mutation; `light_fault` stops the world when a reservation fails. */
-	struct world_modification_entry* light_seeds;
+	 * any mutation; `light_fault` stops the world when a reservation fails.
+	 * All three are paged (struct server_light_pages; *_cap counts entries);
+	 * index them with server_world_light_seed_at / _undo_at / _pin_at. */
+	struct server_light_pages light_seeds;
 	size_t light_seed_n, light_seed_cap;
 	/* Original Beta generation's ordered MetadataChunkBlock regions. These
 	 * are independent of the historical gameplay fixed-point frontier. */
@@ -524,9 +604,9 @@ struct server_world {
 	struct server_checkpoint_token checkpoints[SERVER_CHECKPOINT_SLOTS];
 	unsigned checkpoint_head, checkpoint_count;
 	uint32_t checkpoint_sequence, checkpoint_durable;
-	struct server_light_undo* light_undo;
+	struct server_light_pages light_undo;
 	size_t light_undo_n, light_undo_cap;
-	int64_t* light_pins;
+	struct server_light_pages light_pins;
 	size_t light_pin_n, light_pin_cap;
 	/* Outstanding reservations of the write sites currently on the stack (a
 	 * nested set_block inside onBlockRemoval reserves on top of its caller). */
@@ -544,6 +624,14 @@ struct server_world {
 	 * or sent (ASTRA-G9-REVIEW Required 2). */
 	struct stack light_frontier;
 	bool light_frontier_live;
+	/* LIGHT-QUEUE-CARVE-STOP delayed trim: a drain since the last boundary
+	 * needed frontier pages beyond the floor; consecutive boundaries without
+	 * that (the held pages beyond the floor are released after
+	 * LIGHT_FRONTIER_HOLD_TICKS of them). */
+	bool light_frontier_busy;
+	uint16_t light_frontier_quiet;
+	/* Tick boundaries in the current short-floor episode (0 = floor whole). */
+	uint32_t light_floor_short_ticks;
 	/* G9 item 4 (ASTRA-G9-REVIEW-2): the generation ORDER guard (Nether
 	 * only: the Overworld populate reseeds per chunk). A populate
 	 * deferred because pending light pins its area holds this world's
@@ -712,11 +800,48 @@ struct server_world {
 	int gen_deferred_window; // work attempts deferred or transaction-failed
 };
 
+/* LIGHT-QUEUE-CARVE-STOP: entry i of a paged light buffer (i < its *_n). */
+static inline struct world_modification_entry* server_world_light_seed_at(
+	const struct server_world* w, size_t i) {
+	return (struct world_modification_entry*)((uint8_t*)server_light_page(&w->light_seeds,
+		i / SERVER_LIGHT_SEEDS_PER_PAGE) + i % SERVER_LIGHT_SEEDS_PER_PAGE * SERVER_LIGHT_SEED_BYTES);
+}
+static inline struct server_light_undo* server_world_light_undo_at(
+	const struct server_world* w, size_t i) {
+	return (struct server_light_undo*)((uint8_t*)server_light_page(&w->light_undo,
+		i / SERVER_LIGHT_UNDO_PER_PAGE) + i % SERVER_LIGHT_UNDO_PER_PAGE * SERVER_LIGHT_UNDO_BYTES);
+}
+static inline int64_t* server_world_light_pin_at(const struct server_world* w, size_t i) {
+	return (int64_t*)server_light_page(&w->light_pins, i / SERVER_LIGHT_PINS_PER_PAGE)
+		+ i % SERVER_LIGHT_PINS_PER_PAGE;
+}
+/* After a prescribed drain (the world coherent): true when the reserved page
+ * floor is whole, re-acquiring any missing floor page first. Pages held above
+ * the floor are normal, never a failure. */
+bool server_world_light_floor_ensure(struct server_world* w);
+/* true when every floor page is held (allocates nothing). */
+bool server_world_light_floor_whole(const struct server_world* w);
+/* Once per world tick, right after its prescribed drain: the frontier's
+ * delayed trim (held pages above the floor are released after
+ * LIGHT_FRONTIER_HOLD_TICKS quiet ticks), then the floor check, which
+ * allocates nothing; with `retry` (an episode point) a short floor first gives
+ * back the held frontier pages and is re-acquired once. */
+bool server_world_light_boundary(struct server_world* w, bool retry);
+/* Free the frontier pages held above the floor now (drains outside the tick
+ * loop: loading; a short floor). */
+void server_world_light_release_held(struct server_world* w);
+/* The real requested bytes w's gameplay light storage holds now: pages,
+ * directory sub-tables and the frontier's pages + owner block. */
+size_t server_world_light_held_bytes(const struct server_world* w);
+
 /* Hot simulation checks must reload this byte after nested callbacks. */
 static inline bool server_world_simulation_stopped(const struct server_world* w) {
 	return w && w->simulation_stopped;
 }
-void server_world_stop_simulation(struct server_world* w, uint8_t reason);
+void server_world_stop_simulation_at(struct server_world* w, uint8_t reason,
+	const char* site, uint32_t line);
+#define server_world_stop_simulation(w, reason) \
+	server_world_stop_simulation_at((w), (reason), __func__, __LINE__)
 /* Explicit owner before any constructor exposure; NULL scratch owns storage. */
 void server_world_create_owned(struct server_world* w, string_t level_name,
 	enum world_dim dimension, int64_t seed, bool superflat,
@@ -792,6 +917,8 @@ enum server_light_fault {
 	SERVER_LIGHT_FAULT_PUBLICATION,   /* output exhausted; partial tick cannot save */
 	SERVER_LIGHT_FAULT_POPULATION_STORAGE, /* G9X-5a: sticky population backing-I/O stop */
 	SERVER_LIGHT_FAULT_CHECKPOINT_JOURNAL, /* G9X-5b: journal restore failed; sticky stop */
+	SERVER_LIGHT_FAULT_DEATH_TRANSACTION, /* NETHER-DEATH-CKPT: a slot death transaction could not finish; no-save stop */
+	SERVER_LIGHT_FAULT_TRANSFER_RESTORE, /* ROLLBACK-RESTORE-STUCK Tier B; sticky stop */
 };
 /* G9X-5a: the classified backing-I/O cause of a generation light-queue
  * failure (allocation failures are not storage causes). */
@@ -1259,8 +1386,39 @@ bool server_world_test_generation_light_schedule(struct server_world* w,
 	int channel, int x1, int y1, int z1, int x2, int y2, int z2);
 /* The backing file path of w ("" when none is open). */
 const char* server_world_test_light_queue_backing_path(const struct server_world* w);
+/* LIGHT-QUEUE-CARVE-STOP: refuse any single gameplay light-buffer allocation
+ * (seeds / undo / pins, and the drain frontier) larger than max_bytes; 0 = off. Models the fragmented
+ * MEM2 carve of Wii row r5_ab_b11_dec_fancy (largest free extent 21,312 B). */
+void server_world_test_light_alloc_cap(size_t max_bytes);
+/* Allocations served while the cap is armed (since arming) and the largest:
+ * seed/undo/pin pages + tables, and the frontier's (stack.c). */
+void server_world_test_light_alloc_stats(size_t* seed_n, size_t* seed_max,
+	size_t* front_n, size_t* front_max);
+/* Every light allocation REQUEST since boot (served or refused; seed/undo/
+ * pin pages + sub-tables and the frontier's). */
+size_t server_world_test_light_alloc_attempts(void);
+/* Free all of w's idle gameplay light storage, the reserved floor included
+ * (the queue must be empty): a world whose floor is gone. */
+void server_world_test_light_floor_drop(struct server_world* w);
+/* Re-create w's empty drain frontier with no storage (and the current test
+ * page size, lighting_test_drain_page_entries): the next seed grows it. */
+void server_world_test_light_frontier_reset(struct server_world* w);
+/* Lower the directory capacity (pages per buffer; 0 = SERVER_LIGHT_MAX_PAGES)
+ * so the capacity bound can be reached in a test. */
+void server_world_test_light_max_pages(size_t pages);
 #endif
 
+/* MAPFILL S2: a held map's inserted chunks stay resident until their covering
+ * quadrants are populated (map_fill.c). Both furthest-chunk selectors skip a
+ * column this hook claims; NULL when no map cache exists. Server thread only. */
+extern bool (*server_world_evict_hold)(const struct server_world* w,
+									   w_coord_t cx, w_coord_t cz);
+/* MAPFILL S2: run the population of origin (px,pz) now if, and only if, the
+ * provider would have run it at an insertion (ChunkProvider.java:52-66: the
+ * origin is resident and unpopulated, its 2x2 is resident, nothing in it is
+ * light-pinned, no Nether light hold). Returns true when it ran. */
+bool server_world_populate_owed(struct server_world* w, w_coord_t px,
+								w_coord_t pz);
 bool server_world_furthest_chunk(struct server_world* w, w_coord_t dist,
 								 w_coord_t pin_x, w_coord_t pin_z,
 								 w_coord_t pin_r,
@@ -1296,10 +1454,49 @@ bool server_world_extract_far_skin(struct server_world* w, w_coord_t cx,
 								   bool trunk_stub);
 #ifdef CAVEWII_SERVER_LOCAL_TEST
 extern unsigned server_world_test_population_calls;
+/* the origin of population number `index` (0-based, the newest 256) */
+bool server_world_test_population_log(unsigned index, w_coord_t* px, w_coord_t* pz);
 /* R5: declared structural fixture construction for the retained G2 debt
  * diagnostic only. Real history/parity captures use the normal load API. */
 bool server_world_test_load_structural_chunk(struct server_world* w,
 	w_coord_t x, w_coord_t z, struct server_chunk** sc);
+#endif
+/* Server thread only; borrowed reason after three persistent IO refusals.
+ * Invalidated by successful load or world destruction. */
+const char* server_world_load_refusal(const struct server_world* w,
+	w_coord_t x, w_coord_t z);
+/* MAPFILL S2 r3: the held map's S1 worker verdict for ONE load. ABSENT: the
+ * region file (or its index entry) was absent when the worker looked and no
+ * publication happened since -> the loader skips its stat/open and
+ * generates. EXISTS: the file exists -> the stat is skipped; the record is
+ * served from memory (region_archive_serve_record) when the worker kept it.
+ * A region already open in the LRU is always answered from its index. */
+enum server_world_probe_hint {
+	SERVER_WORLD_PROBE_DEFAULT,
+	SERVER_WORLD_PROBE_ABSENT,
+	SERVER_WORLD_PROBE_EXISTS
+};
+bool server_world_load_chunk_hinted(struct server_world* w, w_coord_t x,
+	w_coord_t z, struct server_chunk** sc, enum server_world_probe_hint hint);
+uint32_t server_world_probe_hint_skips(void); /* probes answered by a hint */
+/* Called before every chunk publication attempt (any world, server thread). */
+extern void (*server_world_save_observe)(const struct server_world* w,
+										 w_coord_t x, w_coord_t z);
+/* MAPFILL S2 r3b: true = this origin's population must wait (the held map
+ * owes an earlier one in the Nether's shared-hellRNG order); the quadrant
+ * defers exactly like a budget deferral. NULL when no map cache exists. */
+extern bool (*server_world_populate_order_hold)(const struct server_world* w,
+												w_coord_t px, w_coord_t pz);
+uint32_t server_world_population_order_holds(void);
+uint32_t server_world_population_stops(void); /* chains stopped at a deferral */
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+void server_world_test_populate_defer_once(w_coord_t x, w_coord_t z);
+unsigned server_world_test_populate_defer_hits(void);
+/* Defer the FIRST eligible origin of the next insertion that has any
+ * eligible origin, and report it (and the second eligible one, if any). */
+void server_world_test_populate_defer_multi_once(void);
+bool server_world_test_populate_defer_pair(w_coord_t* fx, w_coord_t* fz,
+										   w_coord_t* sx, w_coord_t* sz);
 #endif
 bool server_world_load_chunk(struct server_world* w, w_coord_t x, w_coord_t z,
 							 struct server_chunk** sc);
@@ -1365,6 +1562,17 @@ void server_world_save_batch_begin(struct server_world* w);
 bool server_world_save_batch_end(struct server_world* w);
 /* S2: number of evicted chunks whose record is retained pending publication. */
 size_t server_world_retiring_active(const struct server_world* w);
+/* WII1 (Opus CHANGE 1): release the retained record of (x,z) on the tick once
+ * its publication is DURABLE, without waiting for the handle or a batch seam.
+ * NONE: no retained record; PENDING: still in flight; FAILED: the seam retries. */
+enum server_world_retiring_settle {
+	SERVER_WORLD_RETIRING_SETTLE_NONE,
+	SERVER_WORLD_RETIRING_SETTLE_RELEASED,
+	SERVER_WORLD_RETIRING_SETTLE_PENDING,
+	SERVER_WORLD_RETIRING_SETTLE_FAILED,
+};
+enum server_world_retiring_settle server_world_retiring_settle_nowait(
+	struct server_world* w, w_coord_t x, w_coord_t z);
 
 /* The five resident column arrays as ONE MEM2_POOL_COLUMN slot (2026-09-11,
  * Astra debate E): long-lived column storage no longer interleaves with
@@ -1396,7 +1604,7 @@ static inline void server_chunk_arrays_free(struct server_chunk* sc) {
 /* The Wii slot shape: one MEM2_POOL_COLUMN slot carries all five arrays. */
 static inline bool server_chunk_arrays_alloc_slot(struct server_chunk* sc) {
 	uint8_t* base = mem2_tag(
-		mem2_alloc_pooled(MEM2_POOL_COLUMN_OBJECT, MEM2_POOL_COLUMN),
+		mem2_alloc_pooled_tagged(MEM2_POOL_COLUMN_OBJECT, MEM2_POOL_COLUMN, CARVE_COLUMN),
 		MEM2_POOL_COLUMN_OBJECT, CARVE_COLUMN);
 	if(!base) {
 		sc->ids = sc->metadata = sc->lighting_sky = sc->lighting_torch = NULL;
@@ -1423,11 +1631,11 @@ static inline bool server_chunk_arrays_alloc(struct server_chunk* sc) {
 	 * existing PC test that frees them one by one stays valid. The slot shape
 	 * is Wii-only; its free paths are the ones converted to
 	 * server_chunk_arrays_free. */
-	sc->ids = mem2_tag(mem2_alloc(SERVER_CHUNK_IDS_BYTES), SERVER_CHUNK_IDS_BYTES, CARVE_COLUMN);
-	sc->metadata = mem2_tag(mem2_alloc(SERVER_CHUNK_NIBBLE_BYTES), SERVER_CHUNK_NIBBLE_BYTES, CARVE_COLUMN);
-	sc->lighting_sky = mem2_tag(mem2_alloc(SERVER_CHUNK_NIBBLE_BYTES), SERVER_CHUNK_NIBBLE_BYTES, CARVE_COLUMN);
-	sc->lighting_torch = mem2_tag(mem2_alloc(SERVER_CHUNK_NIBBLE_BYTES), SERVER_CHUNK_NIBBLE_BYTES, CARVE_COLUMN);
-	sc->heightmap = mem2_tag(mem2_alloc(SERVER_CHUNK_HEIGHTMAP_BYTES), SERVER_CHUNK_HEIGHTMAP_BYTES, CARVE_COLUMN);
+	sc->ids = mem2_tag(mem2_alloc_tagged(SERVER_CHUNK_IDS_BYTES, CARVE_COLUMN), SERVER_CHUNK_IDS_BYTES, CARVE_COLUMN);
+	sc->metadata = mem2_tag(mem2_alloc_tagged(SERVER_CHUNK_NIBBLE_BYTES, CARVE_COLUMN), SERVER_CHUNK_NIBBLE_BYTES, CARVE_COLUMN);
+	sc->lighting_sky = mem2_tag(mem2_alloc_tagged(SERVER_CHUNK_NIBBLE_BYTES, CARVE_COLUMN), SERVER_CHUNK_NIBBLE_BYTES, CARVE_COLUMN);
+	sc->lighting_torch = mem2_tag(mem2_alloc_tagged(SERVER_CHUNK_NIBBLE_BYTES, CARVE_COLUMN), SERVER_CHUNK_NIBBLE_BYTES, CARVE_COLUMN);
+	sc->heightmap = mem2_tag(mem2_alloc_tagged(SERVER_CHUNK_HEIGHTMAP_BYTES, CARVE_COLUMN), SERVER_CHUNK_HEIGHTMAP_BYTES, CARVE_COLUMN);
 	sc->arrays_slot = false;
 	if(!sc->ids || !sc->metadata || !sc->lighting_sky || !sc->lighting_torch
 	   || !sc->heightmap) {
@@ -1863,6 +2071,12 @@ void server_world_test_history_note(struct server_world* w,
 #define G9B_BEGIN(w, op, x, z) ((uint64_t)0)
 #define G9B_END(w, op, id, result, x, z) ((void)(id))
 #define G9B_NOTE(w, op, edge, result, x, z, chunk) ((void)0)
+#endif
+
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+/* FIXTURE-SEED: reset the process-global runtime Random uniquifier to its
+ * boot value advanced `advances` times (one per runtime draw). */
+void server_world_test_reset_jrand_uniquifier(uint32_t advances);
 #endif
 
 #endif

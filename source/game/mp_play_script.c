@@ -270,6 +270,10 @@ static void mpp_fill_session(struct mpp_obs* o, const struct mp_play_ctx* ctx) {
 	 * count as loaded for the readiness gate. */
 	o->world_loaded = ctx->world_loaded && !ctx->world_switch_pending;
 	o->screen = mp_play_screen_of(ctx->current_screen);
+	/* LEAVE-CONFIRM: "Leave game?" is screen_confirm, which this engine-pool
+	 * file does not name; the pause screen that opened it reports it. */
+	if(screen_pause_leave_confirm() != SCREEN_PAUSE_LEAVE_CONFIRM_NONE)
+		o->screen = MPP_SCREEN_LEAVE_CONFIRM;
 	/* Cumulative for the life of the process and never reset, which is what
 	 * makes "zero throughout, including the rejoin" a provable claim rather
 	 * than a sample (Astra gate 1 Lane B item 2). */
@@ -479,6 +483,10 @@ static enum mpp_login mpp_login_state(void) {
 }
 
 static enum mpp_focus mpp_focus_now(const struct mpp_obs* o) {
+	/* LEAVE-CONFIRM: the pause menu's own box, by its production observer */
+	if(o->screen == MPP_SCREEN_LEAVE_CONFIRM)
+		return screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_LEAVE
+			? MPP_FOCUS_CONFIRM_LEAVE : MPP_FOCUS_OTHER;
 	if(o->screen == MPP_SCREEN_PAUSE)
 		return screen_pause_focus_is_leave() ? MPP_FOCUS_PAUSE_DISCONNECT
 											 : MPP_FOCUS_OTHER;
@@ -682,6 +690,12 @@ void mp_play_frame(const struct mp_play_ctx* ctx) {
 	mpp_fill_target(&obs, ctx); /* after the body: it uses obs.x/y/z */
 	mpp_fill_inventory(&obs);
 	mpp_fill_remote(&obs);
+	/* MP-ENDPOINT-SERVERS: the terminal latch, only while READY waits on it
+	 * (one status snapshot a frame during the connect, none otherwise). */
+	if(s.core.phase == MPP_PH_READY && s.hooks.remote_end)
+		obs.mp_end = s.hooks.remote_end(s.hooks.user, &obs.mp_live,
+										obs.mp_end_reason,
+										sizeof(obs.mp_end_reason));
 	obs.login = mpp_login_state();
 	obs.focus = mpp_focus_now(&obs); /* after the screen, which it branches on */
 

@@ -41,7 +41,7 @@ hides it).
    `texturepacks/beta-1.7.3/` (the REAL Beta pack incl. the 32kHz-capped
    sound tree — staged in the repo, gitignored). All 6 configs already point
    `paths.texturepack` at `texturepacks/beta-1.7.3`.
-2. **Verify the build**: SD `apps/CavEX/boot.dol` md5 must be
+2. **Verify the build**: SD `apps/cavex-recrafted/boot.dol` md5 must be
    `850b81b7d00781ef881307f103dac3f3`. In-frame F3 stamp must read
    `ce3141b_07.30` — photograph it on the FIRST frame of every run; any
    other stamp = wrong build, stop and restage.

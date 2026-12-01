@@ -57,6 +57,10 @@ static uint8_t chest_container;
 
 /* menus_dwell walker (menu_autopilot.c): is the Sort dialog open on the chest. */
 bool screen_chest_sort_open(void) {
+	/* UI card 15: the full-screen chest is the compact (locked) view now;
+	 * the legacy menu below is only the fallback for a malformed window. */
+	if(gstate.players[0].container.active)
+		return gstate.players[0].container.menu.sort_open;
 	return menu.sort_open;
 }
 
@@ -204,7 +208,7 @@ static void screen_chest_render2D(struct screen* s, int width, int height) {
 		container_chest_title(&menu, gstate.players[0].windows[chest_container]),
 		menu.page_count > 1, &prompts);
 	gutil_text_rgb(off_x + 12, off_y + 36 + chest_rows() * 36,
-		"Inventory", 16, false, 64, 64, 64);
+		"Inventory", 16, false, GUTIL_INK_RGB);
 	for(size_t k = 0; k < slots_index; k++)
 		container_chest_slot(off_x + slots[k].x, off_y + slots[k].y);
 

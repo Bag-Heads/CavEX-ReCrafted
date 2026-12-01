@@ -11,7 +11,7 @@
 # Tightened at ci-1101/46 (2026-11-02): server_local.c s 130->128, test_fluid_lifecycle_env.c throttled 6->5; no row grew.
 source/carve_observer.c	s	3
 source/network/portal_teleporter.c	s	1
-source/network/server_local.c	s	128
+source/network/server_local.c	s	118
 source/network/server_world.c	sl	1
 source/worldgen/tree_runtime.c	s	1
 tests/oracle/dump_redstone.c	s	4

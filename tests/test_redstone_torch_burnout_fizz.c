@@ -96,6 +96,7 @@ static void check_pure(int run) {
 	server_world_scheduled_ticks_destroy(&pure_world);
 }
 
+static double burn_smoke[REDSTONE_TORCH_BURNOUT_SMOKE][3];
 static int smoke_count;
 static void burnout_capture(const struct client_rpc* call, void* user) {
 	sound_capture(call, user);
@@ -106,6 +107,10 @@ static void burnout_capture(const struct client_rpc* call, void* user) {
 		assert(smoke_count == 0); // sound before smoke
 	} else if(call->type == CRPC_SMOKE_PUFF) {
 		assert(sound_count == 1);
+		assert(call->payload.smoke_puff.effect == CLIENT_PARTICLE_BURNOUT);
+		for(int i=0;i<REDSTONE_TORCH_BURNOUT_SMOKE;i++)
+			for(int axis=0;axis<3;axis++)
+				assert(call->payload.smoke_puff.points[i][axis] == (float)burn_smoke[i][axis]);
 		assert(call->payload.smoke_puff.intensity == 1.25F); // ceil(4*1.25)=5
 		assert(call->payload.smoke_puff.pos[0] == TX + 0.5F);
 		assert(call->payload.smoke_puff.pos[1] == TY + 0.5F);
@@ -119,7 +124,6 @@ static void burnout_capture(const struct client_rpc* call, void* user) {
 #define BURNOUT_DRAWS 17 /* 2 nextFloat + 5 x 3 nextDouble */
 static struct random_gen burn_ref; // rand_src as it must be after the burnout
 static float burn_pitch;
-static double burn_smoke[REDSTONE_TORCH_BURNOUT_SMOKE][3];
 static int draw_ticks; // ticks on which rand_src moved
 
 /* Struct assignment need not preserve C padding. Compare every RNG member,

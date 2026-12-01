@@ -124,6 +124,147 @@ size_t container_menu_neighbor(const struct container_slot* slots, size_t count,
 	return result;
 }
 
+/* ---- UI card 02: the live hotbar row (container_menu.h) ------------------ */
+struct gutil_button_bounds container_live_hotbar_cell(int width, int height,
+	int k) {
+	const int s = GFX_GUI_SCALE;
+	/* screen_ingame.c's own anchors: bar left (width - 182 s) / 2, bar top
+	 * screen_ingame_hotbar_top; the selector frame is 1 unit outside the bar
+	 * and 24 units wide, so the cell is 1 unit inside it, 20 units square. */
+	return (struct gutil_button_bounds) {(width - 182 * s) / 2 + s + 20 * s * k,
+		screen_ingame_hotbar_top(height, s) + s, 20 * s, 20 * s};
+}
+
+void container_live_hotbar_slots(struct container_slot out[9], int width,
+	int height, size_t hotbar_base) {
+	for(int k = 0; k < 9; k++) {
+		struct gutil_button_bounds cell = container_live_hotbar_cell(width,
+			height, k);
+		out[k] = (struct container_slot) {cell.x, cell.y,
+			hotbar_base + (size_t)k, (uint8_t)cell.width};
+	}
+}
+
+int container_menu_live_index(const struct container_menu* menu, size_t index) {
+	if(!menu || !menu->live_count || index < menu->live_first
+	   || index >= menu->live_first + menu->live_count)
+		return -1;
+	return (int)(index - menu->live_first);
+}
+
+/* container_menu_neighbor over the BOX cells only (live cells skipped), with
+ * Left/Right kept on the row: a cell counts only if its rows overlap the
+ * selected cell's, so a side edge never jumps diagonally into another box. */
+static size_t live_box_neighbor(const struct container_menu* menu,
+	const struct container_slot* slots, size_t count, size_t selected,
+	int direction) {
+	size_t result = selected;
+	int best = INT_MAX;
+	int extent = container_slot_extent(menu, &slots[selected]);
+	bool horizontal = direction == -2 || direction == 2;
+	for(size_t k = 0; k < count; k++) {
+		if(k == selected || container_menu_live_index(menu, k) >= 0)
+			continue;
+		int dx = slots[k].x - slots[selected].x;
+		int dy = slots[k].y - slots[selected].y;
+		bool eligible = direction == -2 ? dx < 0 : direction == 2 ? dx > 0
+			: direction == -1 ? dy < 0 : direction == 1 && dy > 0;
+		if(horizontal && (dy >= extent
+		   || dy <= -container_slot_extent(menu, &slots[k])))
+			eligible = false;
+		if(!horizontal && menu->live_in_box && (dx >= extent
+		   || dx <= -container_slot_extent(menu, &slots[k])))
+			eligible = false; /* r20 split: Up/Down stay in the column */
+		int distance = horizontal ? dx * dx + dy * dy * 8
+			: dx * dx * 8 + dy * dy;
+		if(eligible && distance < best) {
+			best = distance;
+			result = k;
+		}
+	}
+	return result;
+}
+
+/* The box row `at` sits in: the box cells on its y that touch it, left to
+ * right (a gap wider than half a cell ends the box). Returns the length and
+ * `at`'s column number in *column. */
+#define LIVE_ROW_MAX 16
+static size_t live_box_row(const struct container_menu* menu,
+	const struct container_slot* slots, size_t count, size_t at,
+	size_t row[LIVE_ROW_MAX], size_t* column) {
+	size_t n = 0;
+	row[n++] = at;
+	*column = 0;
+	for(int side = -1; side <= 1; side += 2) {
+		size_t edge = at;
+		for(;;) {
+			size_t next = count;
+			int reach = container_slot_extent(menu, &slots[edge]) * 3 / 2;
+			for(size_t k = 0; k < count; k++) {
+				if(container_menu_live_index(menu, k) >= 0
+				   || slots[k].y != slots[at].y)
+					continue;
+				int dx = (slots[k].x - slots[edge].x) * side;
+				if(dx > 0 && dx <= reach && (next == count
+				   || (slots[k].x - slots[next].x) * side < 0))
+					next = k;
+			}
+			if(next == count || n >= LIVE_ROW_MAX)
+				break;
+			if(side < 0) {
+				memmove(row + 1, row, n * sizeof(row[0]));
+				row[0] = next;
+				(*column)++;
+			} else row[n] = next;
+			n++;
+			edge = next;
+		}
+	}
+	return n;
+}
+
+size_t container_menu_live_step(struct container_menu* menu,
+	const struct container_slot* slots, size_t count, size_t selected,
+	int direction) {
+	if(!menu || !slots || selected >= count)
+		return 0;
+	size_t row[LIVE_ROW_MAX], column;
+	int live = container_menu_live_index(menu, selected);
+	if(live >= 0) {
+		if(direction == -2)
+			return live > 0 ? selected - 1 : selected;
+		if(direction == 2)
+			return live + 1 < menu->live_count ? selected + 1 : selected;
+		if(direction != -1)
+			return selected;
+		size_t from = menu->live_return ? menu->live_return - 1 : count;
+		if(from >= count || container_menu_live_index(menu, from) >= 0) {
+			/* Not walked down to (opening focus, pointer): the bag slot
+			 * straight above in Beta's slot order -- in every window the
+			 * hotbar is the 9 slots after the last main row, 9 to a row
+			 * (the wire ids container_live_hotbar_slots documents). */
+			for(size_t k = 0; k < count; k++)
+				if(slots[selected].slot >= 9
+				   && slots[k].slot == slots[selected].slot - 9
+				   && container_menu_live_index(menu, k) < 0)
+					return k;
+			from = live_box_neighbor(menu, slots, count, selected, -1);
+		}
+		if(from == selected)
+			return selected; /* no box above */
+		size_t n = live_box_row(menu, slots, count, from, row, &column);
+		return row[(size_t)live < n ? (size_t)live : n - 1];
+	}
+	size_t next = live_box_neighbor(menu, slots, count, selected, direction);
+	if(next != selected || direction != 1)
+		return next;
+	/* the bottom row of a box: down onto the live hotbar, same column */
+	live_box_row(menu, slots, count, selected, row, &column);
+	menu->live_return = selected + 1;
+	return menu->live_first
+		+ (column < menu->live_count ? column : (size_t)menu->live_count - 1);
+}
+
 /* READ-ONLY. See container_menu.h for the contract and every -1 case. Touches
  * nothing: no field of *menu, no static, no audio cue. */
 int container_menu_focus_player_slot(const struct container_menu* menu,
@@ -147,7 +288,7 @@ int container_menu_focus_player_slot(const struct container_menu* menu,
 	return (int)slot;
 }
 
-static void container_menu_read_page(struct container_input* input, unsigned player,
+MENU_ONE_COPY static void container_menu_read_page(struct container_input* input, unsigned player,
 	const struct input_player_frame* frame) {
 	if(input->close || input->suspended) { input_menu_page_cancel(player); return; }
 	struct input_menu_page page;
@@ -172,7 +313,10 @@ void container_menu_read_input(struct container_input* input,
 		.down = input_held(IB_GUI_DOWN) || input_pressed(IB_GUI_DOWN),
 		.left = input_held(IB_GUI_LEFT) || input_pressed(IB_GUI_LEFT),
 		.right = input_held(IB_GUI_RIGHT) || input_pressed(IB_GUI_RIGHT),
-		.close = input_pressed(IB_INVENTORY),
+		/* HOME-CLOSE-MENU: HOME is this port's Esc, and Beta's Esc in a
+		 * container is the Inventory key's close (GuiContainer.java:156-160:
+		 * keyTyped closes the player's screen). */
+		.close = input_pressed(IB_INVENTORY) || input_pressed(IB_HOME),
 		.pick = input_pressed(IB_GUI_CLICK),
 		.split = input_pressed(IB_GUI_SPLIT) || input_pressed(IB_GUI_CLICK_ALT),
 		.drop = input_pressed(IB_GUI_DROP),
@@ -201,7 +345,7 @@ void container_menu_read_player(struct container_input* input,
 	container_menu_read_player_owned(input, player, frame, x, y, width, height);
 }
 
-void container_menu_read_player_owned(struct container_input* input, unsigned player,
+MENU_ONE_COPY void container_menu_read_player_owned(struct container_input* input, unsigned player,
 	const struct input_player_frame* frame, int x, int y, int width, int height) {
 	*input = (struct container_input){0};
 	if(!frame || !frame->connected) {
@@ -212,7 +356,14 @@ void container_menu_read_player_owned(struct container_input* input, unsigned pl
 	*input = (struct container_input) {
 		.up = frame->down[IB_GUI_UP], .down = frame->down[IB_GUI_DOWN],
 		.left = frame->down[IB_GUI_LEFT], .right = frame->down[IB_GUI_RIGHT],
-		.close = frame->pressed[IB_INVENTORY],
+		/* HOME-CLOSE-MENU (maintainer 2026-11-28, option A): HOME is the
+		 * Close role too, full screen and in a split pane, for the owner
+		 * whose frame this is. Beta: Esc in a container closes it like the
+		 * Inventory key (GuiContainer.java:156-160: keyTyped closes the
+		 * player's screen) and never opens the Game menu
+		 * (Minecraft.java:761-765, displayInGameMenu needs currentScreen ==
+		 * null). The next HOME, menu gone, opens the Game menu. */
+		.close = frame->pressed[IB_INVENTORY] || frame->pressed[IB_HOME],
 		.pick = frame->pressed[IB_GUI_CLICK],
 		.split = frame->pressed[IB_GUI_SPLIT] || frame->pressed[IB_GUI_CLICK_ALT],
 		.drop = frame->pressed[IB_GUI_DROP],
@@ -315,7 +466,7 @@ bool container_menu_section_step(struct container_menu* menu,
 	return true;
 }
 
-static bool container_menu_window_blocked(const struct window_container* wc) {
+MENU_ONE_COPY static bool container_menu_window_blocked(const struct window_container* wc) {
 	return windowc_actions_pending(wc) || wc->quick_pending
 		|| wc->correction_pending || wc->transaction_reply_pending;
 }
@@ -362,6 +513,14 @@ static bool container_menu_send_close(struct container_menu* menu,
 		inventory_clear_picked_item(windowc_get_latest(wc));
 	}
 	if(sent) audio_menu_event(MENU_SOUND_BACK, time_get());
+	/* CONTAINER-REOPEN: the owner whose window this is no longer shows it
+	 * (client_session_window_close_sent). Matched by window identity, so the
+	 * full screen, the split pane and the recipe station all drop it here,
+	 * not only the callers that reset it themselves; a stale id left behind
+	 * reopened the closed container in player 1's pane on the next join. */
+	if(sent)
+		for(unsigned p = 0; p < CLIENT_LOCAL_PLAYERS; p++)
+			client_session_window_close_sent(&gstate.players[p], window, wc);
 	return sent;
 }
 
@@ -438,6 +597,20 @@ static bool container_menu_close_step(struct container_menu* menu,
 	return false;
 }
 
+/* The slot descriptor under the pointer, or -1. One loop for the highlight
+ * (container_menu_focus_step) and the pointer rule (container_menu_step). */
+MENU_ONE_COPY static int container_menu_slot_at(const struct container_menu* menu,
+	const struct container_slot* slots, size_t count, int x, int y,
+	float px, float py) {
+	for(size_t k = 0; k < count; k++) {
+		int extent = container_slot_extent(menu, &slots[k]);
+		if(px >= x + slots[k].x && px < x + slots[k].x + extent
+		   && py >= y + slots[k].y && py < y + slots[k].y + extent)
+			return (int)k;
+	}
+	return -1;
+}
+
 void container_menu_focus_step(struct container_menu* menu,
 	const struct container_slot* slots, size_t count, int x, int y,
 	const struct container_input* input, float dt) {
@@ -455,28 +628,25 @@ void container_menu_focus_step(struct container_menu* menu,
 	int direction = (up || down) ? down - up : 2 * (right - left);
 	int step = gutil_menu_repeat_step(&menu->repeat, direction, dt);
 	int hit = -1;
-	if(menu->pointer_available) {
-		for(size_t k = 0; k < count; k++) {
-			if(menu->pointer_x >= x + slots[k].x
-			   && menu->pointer_x < x + slots[k].x + container_slot_extent(menu, &slots[k])
-			   && menu->pointer_y >= y + slots[k].y
-			   && menu->pointer_y < y + slots[k].y + container_slot_extent(menu, &slots[k])) {
-				hit = (int)k;
-				break;
-			}
-		}
-	}
+	if(menu->pointer_available)
+		hit = container_menu_slot_at(menu, slots, count, x, y,
+			menu->pointer_x, menu->pointer_y);
 	menu->pointer_hit = hit;
 	menu->pointer_on_slot = pointer_owner && hit >= 0;
 	if(pointer_owner)
 		menu->selection_origin = GUTIL_MENU_ORIGIN_POINTER;
 	if(menu->pointer_on_slot) {
 		menu->selected = (size_t)hit;
+		/* Round 2 (P2-2): the pointer chose this cell, so there is no box
+		 * row the D-pad "came from" any more. */
+		menu->live_return = 0;
 	}
 	if(up || down || left || right)
 		menu->selection_origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
 	if(step)
-		menu->selected = container_menu_neighbor(slots, count, menu->selected, step);
+		menu->selected = menu->live_count
+			? container_menu_live_step(menu, slots, count, menu->selected, step)
+			: container_menu_neighbor(slots, count, menu->selected, step);
 
 }
 
@@ -635,6 +805,24 @@ static bool container_menu_step_inner(struct container_menu* menu,
 	bool quick = input->quick_move;
 	if(!pick && !split && !quick)
 		return false;
+	if(menu->live_count) {
+		/* Round 2: the pointer rule (container_menu.h). settle_valid /
+		 * settle_hit still describe the END of the previous step here;
+		 * container_menu_step refreshes them after this function. */
+		if(input->up || input->down || input->left || input->right)
+			return false; /* R-B */
+		if(input->pointer_valid) {
+			int on = container_menu_slot_at(menu, slots, count, x, y,
+				input->pointer_x, input->pointer_y);
+			if(!menu->settle_valid || on < 0 || on != menu->settle_hit)
+				return false; /* just back, on no slot, or not rested there */
+			if(menu->selected != (size_t)on)
+				menu->live_return = 0;
+			menu->selected = (size_t)on;
+			menu->selection_origin = GUTIL_MENU_ORIGIN_POINTER;
+		} else if(menu->settle_valid)
+			return false; /* the frame the pointer was lost */
+	} else {
 	int hovered=menu->pointer_available?menu->pointer_hit:GUTIL_MENU_TARGET_NONE;
 	struct gutil_menu_decision decision=gutil_menu_activate_decide(
 		(struct gutil_menu_activate_state){
@@ -653,6 +841,7 @@ static bool container_menu_step_inner(struct container_menu* menu,
 	menu->selection_origin=decision.selection_origin;
 	if(decision.action!=GUTIL_MENU_ACTIVATE)
 		return false;
+	}
 	menu->send_failed = menu->server_wait = false;
 	menu->return_blocked = false;
 	size_t slot = slots[menu->selected].slot;
@@ -738,6 +927,13 @@ bool container_menu_step(struct container_menu* menu,
 	container_menu_item_cue(menu, wc);
 	bool closed = container_menu_step_inner(menu, slots, count, x, y, wc,
 		window, input, dt, send, user);
+	/* Round 2, the pointer rule's memory: what the pointer is on at the end
+	 * of THIS step, whichever way the step returned. A pointer the caller
+	 * consumed (a row or tab press) reads as "not on screen". */
+	menu->settle_valid = input->pointer_valid && !input->suspended && wc
+		&& count;
+	menu->settle_hit = menu->settle_valid ? container_menu_slot_at(menu, slots,
+		count, x, y, input->pointer_x, input->pointer_y) : -1;
 	bool sort_back = menu->sort_back;
 	menu->sort_back = false;
 	if(wc && count && !input->suspended && !input->close && !closed
@@ -795,7 +991,7 @@ static int container_row_items(enum container_row_kind kind, bool held, bool pag
 	return n;
 }
 
-int container_row_layout(enum container_row_kind kind, bool held, bool paged,
+MENU_ONE_COPY int container_row_layout(enum container_row_kind kind, bool held, bool paged,
 	const struct input_player_frame* frame, int x, int y, int width, int height,
 	struct gutil_hint_row* row, enum container_row_action actions[CONTAINER_ROW_ITEMS]) {
 	struct gutil_hint_item items[CONTAINER_ROW_ITEMS];
@@ -816,6 +1012,9 @@ void container_row_draw(enum container_row_kind kind, bool held, bool paged,
 		gutil_hint_row_draw(&row);
 }
 
+static int container_row_apply(enum container_row_action a,
+	struct container_input* in);
+
 int container_row_click(enum container_row_kind kind, bool held, bool paged,
 	const struct input_player_frame* frame, int x, int y, int width, int height,
 	struct container_input* in) {
@@ -828,11 +1027,15 @@ int container_row_click(enum container_row_kind kind, bool held, bool paged,
 		return -1;
 	int hit = gutil_hint_row_hit(&row, in->pointer_x, in->pointer_y);
 	if(hit < 0 || hit >= CONTAINER_ROW_ITEMS) return -1;
-	enum container_row_action a = actions[hit];
-	/* The click sets EXACTLY the action of the cell it hit and clears the
-	 * others, so the pointer never issues an action the row does not show
-	 * (the rule the Manual Grid row always had). It acts on the FOCUSED slot:
-	 * the pointer is consumed so no slot under it is clicked. */
+	return container_row_apply(actions[hit], in);
+}
+
+/* The click sets EXACTLY the action of the cell it hit and clears the
+ * others, so the pointer never issues an action the row does not show
+ * (the rule the Manual Grid row always had). It acts on the FOCUSED slot:
+ * the pointer is consumed so no slot under it is clicked. */
+static int container_row_apply(enum container_row_action a,
+	struct container_input* in) {
 	in->pick = a == CONTAINER_ROW_PICK;
 	in->split = a == CONTAINER_ROW_SPLIT;
 	in->quick_move = a == CONTAINER_ROW_QUICK;
@@ -843,6 +1046,125 @@ int container_row_click(enum container_row_kind kind, bool held, bool paged,
 	in->previous = false;
 	in->pointer_valid = false;
 	return (int)a;
+}
+
+/* ---- UI card 02: the locked row (container_menu.h) ----------------------- */
+static int container_row_items_locked(enum container_row_kind kind, bool held,
+	bool paged, const char* paged_label, const struct input_player_frame* frame,
+	struct gutil_hint_item items[CONTAINER_ROW_LOCKED_ITEMS],
+	enum container_row_action actions[CONTAINER_ROW_LOCKED_ITEMS]) {
+	int n = 0;
+#define ROW_ITEM(role, text, prio, kept, act) do { \
+		items[n] = (struct gutil_hint_item) {.roles = {(role)}, .role_count = 1, \
+			.label = (text), .priority = (prio), .keep = (kept)}; \
+		actions[n++] = (act); } while(0)
+	/* Move = the bindings that move the highlight here, as the owner has
+	 * them: one glyph when all four resolve to the same cell (the whole
+	 * D-pad), else the Left and Up bindings (a hint cell holds two). */
+	bool one = frame && frame->glyphs[IB_GUI_UP] == frame->glyphs[IB_GUI_DOWN]
+		&& frame->glyphs[IB_GUI_UP] == frame->glyphs[IB_GUI_LEFT]
+		&& frame->glyphs[IB_GUI_UP] == frame->glyphs[IB_GUI_RIGHT];
+	items[n] = (struct gutil_hint_item) {.roles = {IB_GUI_LEFT, IB_GUI_UP},
+		.role_count = one ? 1 : 2, .label = "Move", .priority = 0};
+	actions[n++] = CONTAINER_ROW_MOVE;
+	if(kind == CONTAINER_ROW_INVENTORY)
+		ROW_ITEM(IB_GUI_PAGE_SWAP, "Crafting", 2, false, CONTAINER_ROW_PAGE_SWAP);
+	ROW_ITEM(IB_GUI_CLICK, held ? "Place" : "Pick", 6, false, CONTAINER_ROW_PICK);
+	ROW_ITEM(IB_GUI_SPLIT, held ? "One" : "Split", 1, false, CONTAINER_ROW_SPLIT);
+	if(kind == CONTAINER_ROW_MANUAL) {
+		if(held) ROW_ITEM(IB_GUI_DROP, "Drop", 4, false, CONTAINER_ROW_DROP);
+		else ROW_ITEM(IB_GUI_QUICK_MOVE, "Quick move", 4, false, CONTAINER_ROW_QUICK);
+		ROW_ITEM(IB_INVENTORY, "Recipes", 0, true, CONTAINER_ROW_CLOSE);
+		return n;
+	}
+	if(kind != CONTAINER_ROW_INVENTORY && !held)
+		ROW_ITEM(IB_GUI_QUICK_MOVE, "Quick move", 3, false, CONTAINER_ROW_QUICK);
+	if(kind == CONTAINER_ROW_STORAGE && paged) {
+		items[n] = (struct gutil_hint_item) {.roles = {IB_GUI_PREVIOUS, IB_GUI_PAGE},
+			.role_count = 2, .label = paged_label ? paged_label : "Tab",
+			.priority = 5};
+		actions[n++] = CONTAINER_ROW_SECTION;
+	}
+	if(held) ROW_ITEM(IB_GUI_DROP, "Drop", 4, false, CONTAINER_ROW_DROP);
+	ROW_ITEM(IB_INVENTORY, "Close", 0, true, CONTAINER_ROW_CLOSE);
+#undef ROW_ITEM
+	return n;
+}
+
+int container_row_layout_locked(enum container_row_kind kind, bool held,
+	bool paged, const struct input_player_frame* frame, int x, int y, int width,
+	int height, struct gutil_hint_row* row,
+	enum container_row_action actions[CONTAINER_ROW_LOCKED_ITEMS]) {
+	/* The pane's gameplay hint strip is the row's safe rectangle. */
+	struct gutil_button_bounds band = screen_ingame_row_band(width, height);
+	band.x += x;
+	band.y += y;
+	return container_row_layout_band(kind, held, paged, NULL, frame, band,
+		screen_ingame_split_pane(height), row, actions);
+}
+
+MENU_ONE_COPY int container_row_layout_band(enum container_row_kind kind, bool held,
+	bool paged, const char* paged_label, const struct input_player_frame* frame,
+	struct gutil_button_bounds band, bool split, struct gutil_hint_row* row,
+	enum container_row_action actions[CONTAINER_ROW_LOCKED_ITEMS]) {
+	struct gutil_hint_item items[CONTAINER_ROW_LOCKED_ITEMS];
+	int n = container_row_items_locked(kind, held, paged, paged_label, frame,
+		items, actions);
+	if(!frame || !gutil_hint_row_layout_locked(frame, band, split,
+		GUTIL_HINT_ALIGN_CENTRE, items, n, 1u << 0 /* Move */, row)) {
+		memset(row, 0, sizeof(*row));
+		return 0;
+	}
+	return row->count;
+}
+
+void container_row_draw_locked(enum container_row_kind kind, bool held,
+	bool paged, const struct input_player_frame* frame, int x, int y, int width,
+	int height) {
+	struct gutil_hint_row row;
+	enum container_row_action actions[CONTAINER_ROW_LOCKED_ITEMS];
+	if(container_row_layout_locked(kind, held, paged, frame, x, y, width,
+		height, &row, actions))
+		gutil_hint_row_draw(&row);
+}
+
+int container_row_hit_locked(enum container_row_kind kind, bool held,
+	bool paged, const struct input_player_frame* frame, int x, int y, int width,
+	int height, float px, float py,
+	enum container_row_action actions[CONTAINER_ROW_LOCKED_ITEMS]) {
+	struct gutil_hint_row row;
+	if(!container_row_layout_locked(kind, held, paged, frame, x, y, width,
+		height, &row, actions))
+		return -1;
+	/* gutil_hint_row_hit never returns a legend cell (Move). */
+	int hit = gutil_hint_row_hit(&row, px, py);
+	if(hit < 0 || hit >= CONTAINER_ROW_LOCKED_ITEMS
+	   || actions[hit] == CONTAINER_ROW_MOVE)
+		return -1;
+	return hit;
+}
+
+void container_row_apply_locked(enum container_row_action action,
+	struct container_input* in) {
+	container_row_apply(action, in);
+	/* A hint cell is never a slot click (the pointer rule). */
+	in->pick = in->split = in->quick_move = false;
+}
+
+/* ---- UI card 02 round 2: the pointer rule for non-slot controls ---------- */
+int container_menu_control_press(struct container_menu* menu,
+	const struct container_input* in, int control) {
+	bool valid = in->pointer_valid && !in->suspended;
+	if(!valid || control < 0)
+		control = CONTAINER_CONTROL_NONE;
+	bool settled = valid && menu->settle_control_valid
+		&& control != CONTAINER_CONTROL_NONE
+		&& control == menu->settle_control;
+	menu->settle_control_valid = valid;
+	menu->settle_control = control;
+	if(!settled || !in->pick || in->up || in->down || in->left || in->right)
+		return CONTAINER_CONTROL_NONE;
+	return control;
 }
 
 void container_menu_label(const struct container_menu* menu,
@@ -876,12 +1198,17 @@ void container_menu_label(const struct container_menu* menu,
 	if(failed)
 		snprintf(label, capacity, "Action not sent. Try again.");
 	else {
+		/* PARITY-TEXT: Beta's tooltip name [GuiContainer.java:67]; a name
+		 * en_US.lang lacks is "" and Beta draws no tooltip [:68]. */
 		struct item* def = item_get(&item);
+		const char* name = def ? item_display_name(&item) : "Unknown";
+		if(!name[0])
+			return;
 		if(def && def->has_damage && def->max_damage && item.durability)
 			snprintf(label, capacity, "%s%s - Wear %u / %u", held ? "Holding: " : "",
-				def->name, (unsigned)item.durability, (unsigned)def->max_damage);
+				name, (unsigned)item.durability, (unsigned)def->max_damage);
 		else
-			snprintf(label, capacity, "%s%s", held ? "Holding: " : "", def ? def->name : "Unknown");
+			snprintf(label, capacity, "%s%s", held ? "Holding: " : "", name);
 	}
 }
 
@@ -963,7 +1290,7 @@ void container_chest_header_rects(int x, int y, int width, const char* title,
 
 void container_menu_arrow(const struct gutil_button_bounds* r, const char* arrow) {
 	gutil_text_rgb(r->x + (r->width - gutil_font_width(arrow, 16)) / 2,
-		r->y + (r->height - 16) / 2, arrow, 16, false, 64, 64, 64);
+		r->y + (r->height - 16) / 2, arrow, 16, false, GUTIL_INK_RGB);
 }
 
 void container_chest_header_paged(int x, int y, int width, const char* title,
@@ -971,7 +1298,7 @@ void container_chest_header_paged(int x, int y, int width, const char* title,
 	struct gutil_button_bounds r[4];
 	container_chest_header_rects(x, y, width, title, r);
 	(void)frame;
-	gutil_text_rgb(r[1].x, r[1].y + 4, title, 16, false, 64, 64, 64);
+	gutil_text_rgb(r[1].x, r[1].y + 4, title, 16, false, GUTIL_INK_RGB);
 	if(!paged) return;
 	/* Maintainer 2026-10-31 (Q2): plain arrows, no button glyph, on the same
 	 * pointer targets; the Section L+R prompt lives in the bottom row. */
@@ -1047,18 +1374,18 @@ void container_menu_sort_render(const struct container_menu* menu, struct window
 	if(!menu->sort_open) {
 		struct gutil_button_bounds bounds;
 		container_menu_sort_entry_bounds(&layout,wc,ox,oy,&bounds);
-		gutil_text_rgb(bounds.x + 6, bounds.y + 4, "Sort", 16, false, 64, 64, 64);
+		gutil_text_rgb(bounds.x + 6, bounds.y + 4, "Sort", 16, false, GUTIL_INK_RGB);
 		if(menu->sort_focus) gutil_menu_focus_border(&bounds);
 		return;
 	}
 	container_chest_panel(x, y, w, h);
-	gutil_text_rgb(x + 12, y + 8, "Sort", 16, false, 64, 64, 64);
+	gutil_text_rgb(x + 12, y + 8, "Sort", 16, false, GUTIL_INK_RGB);
 	static const char* labels[] = {"Chest: group & stack", "Chest: stack only",
 		"Inventory: group & stack", "Inventory: stack only"};
 	unsigned first = wc->type == WINDOW_TYPE_INVENTORY ? 2 : 0;
 	for(unsigned k = first; k < 4; k++) {
 		struct gutil_button_bounds bounds = {x + 12, y + 32 + (k - first) * 28, w - 24, 28};
-		gutil_text_rgb(bounds.x + 6, bounds.y + 6, labels[k], 16, false, 64, 64, 64);
+		gutil_text_rgb(bounds.x + 6, bounds.y + 6, labels[k], 16, false, GUTIL_INK_RGB);
 		if(menu->sort_operation == k) gutil_menu_focus_border(&bounds);
 	}
 	bool held = inventory_get_picked_item(windowc_get_latest(wc), NULL);

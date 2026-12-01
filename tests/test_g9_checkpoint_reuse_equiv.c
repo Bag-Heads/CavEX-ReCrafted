@@ -250,17 +250,17 @@ static void compare_worlds(void) {
 	assert(a->light_seed_n == b->light_seed_n && a->light_undo_n == b->light_undo_n
 		   && a->light_pin_n == b->light_pin_n);
 	for(size_t i = 0; i < a->light_seed_n; i++)
-		assert(a->light_seeds[i].x == b->light_seeds[i].x
-			   && a->light_seeds[i].y == b->light_seeds[i].y
-			   && a->light_seeds[i].z == b->light_seeds[i].z);
+		assert(server_world_light_seed_at(a, i)->x == server_world_light_seed_at(b, i)->x
+			   && server_world_light_seed_at(a, i)->y == server_world_light_seed_at(b, i)->y
+			   && server_world_light_seed_at(a, i)->z == server_world_light_seed_at(b, i)->z);
 	for(size_t i = 0; i < a->light_undo_n; i++) {
-		assert(a->light_undo[i].x == b->light_undo[i].x
-			   && a->light_undo[i].z == b->light_undo[i].z);
-		assert(!memcmp(a->light_undo[i].sky, b->light_undo[i].sky, WORLD_HEIGHT / 2));
+		const struct server_light_undo* au = server_world_light_undo_at(a, i);
+		const struct server_light_undo* bu = server_world_light_undo_at(b, i);
+		assert(au->x == bu->x && au->z == bu->z);
+		assert(!memcmp(au->sky, bu->sky, WORLD_HEIGHT / 2));
 	}
-	if(a->light_pin_n)
-		assert(!memcmp(a->light_pins, b->light_pins,
-					   a->light_pin_n * sizeof *a->light_pins));
+	for(size_t i = 0; i < a->light_pin_n; i++)
+		assert(*server_world_light_pin_at(a, i) == *server_world_light_pin_at(b, i));
 	assert(a->light_frontier.index == b->light_frontier.index);
 	for(size_t i = 0; i < a->light_frontier.index; i++) {
 		struct g9_frozen_entry ae, be;
@@ -417,6 +417,12 @@ static bool op_eager_snapshot(struct server_world* w, void* arg) {
 	return ok;
 }
 static bool op_fail_trial_drain(struct server_world* w, void* arg) {
+	/* LIGHT-QUEUE-CARVE-STOP: the frontier holds its pages across ticks
+	 * (delayed trim); restart it empty with 16-entry pages so the trial
+	 * drain's flood grows after its seed reserve and the fault lands there */
+	lighting_test_drain_page_entries(16);
+	server_world_test_light_frontier_reset(w);
+	lighting_test_drain_page_entries(0);
 	lighting_test_drain_fail_reserve_after(1);
 	bool ok = op_coherent(w, arg);
 	lighting_test_drain_fail_reserve_after(-1);

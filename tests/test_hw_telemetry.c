@@ -1,4 +1,5 @@
 #include <assert.h>
+#include "support/test_source_path.h" /* CCACHE-FILEPATH: fixtures via CW_SOURCE_DIR */
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
@@ -11,10 +12,16 @@
 #include "../source/game/autopilot_keepup.h"
 #include "../source/game/autopilot_unstick.h"
 #include "../source/game/hw_run.h"
+#include "../source/game/respawn_timing_offer.h" /* RESPAWN-TIMING r2 */
 #include "../source/game/mp_reconnect_soak_core.h"
 #include "../source/game/split_portal_quit_core.h"
 #include "../source/platform/hw_telemetry.h"
+#include "../source/platform/mem1_holes.h"
+#include "../source/platform/mem2.h"
 #include "../source/platform/thread.h"
+#include "../source/platform/time.h"
+#include "../source/platform/g9_worst_tick.h"
+#include "../source/platform/watchdog.h"
 /* Instrument only this TU's inline consumer wait; production publication
  * still signals the real sender object from hw_telemetry.c. */
 static bool tel_wake_test_timedwait(struct thread_cond*, struct thread_mutex*,
@@ -62,6 +69,7 @@ static void leave_sandbox(void) {
 	test_fixture_dir_cleanup(s_sandbox);
 }
 extern void hw_telemetry_split_guest_eye(float, int, int);
+extern bool hw_telemetry_test_async_sender_publish(const char* line);
 
 static uint32_t test_rpcdrop;
 uint32_t svin_dropped_count(void) { return test_rpcdrop; }
@@ -303,6 +311,65 @@ static void test_g9_negative_send_never_retries(void) {
 	puts("PASS G9 4445/201 B partial+negative sends consumed once; no retry");
 }
 
+/* TEL128 (c7_walk far_walk_6m, 2026-11-07): the host closed after a 5 s
+ * link stall, the Wii's next send got -128 (ENOTCONN) after IOS had queued a
+ * prefix, and the pull sender latched quiescence forever. Replays that line
+ * through the production send_line_with + classifier, then the production
+ * recovery decision the Wii sender applies before latching s_quiesced. HEAD
+ * had no recovery: st.quiesced stayed true, so the stream never resumed. */
+static void test_tel128_enotconn_reaccepts_instead_of_quiescing(void) {
+	static char line[4446];
+	memset(line, 'h', 4445);
+	line[4445] = 0;
+	struct hw_telemetry_send_fail_state st;
+	hw_telemetry_send_fail_state_reset(&st);
+	uint32_t reconnects = 0;
+	const int lost[] = {-ENOTCONN, -ECONNRESET, -EPIPE};
+	for(unsigned i = 0; i < 3; i++) {
+		struct g9_negative_send dead = {.fail_after = 3072, .failure = lost[i]};
+		bool close_socket = false;
+		assert(!hw_telemetry_test_send_line_with_state(line,
+			g9_hidden_prefix_send, &dead, &st, &close_socket));
+		assert(close_socket && st.quiesced && st.last_errno == lost[i]);
+		/* Production rule: peer loss -> close + re-accept, not quiesce. */
+		assert(hw_telemetry_pull_link_recover(&st, close_socket, &reconnects));
+		assert(!st.quiesced && st.consec_fail == 0 && !st.resync);
+		assert(st.fail_count == i + 1u); /* sticky evidence for tel_fail */
+		assert(reconnects == i + 1u);
+		/* The NEXT accepted client carries the stream: whole lines, no
+		 * leading LF (a fresh TCP stream has no ambiguous prefix). */
+		struct async_wire_capture fresh = {0};
+		assert(hw_telemetry_test_send_line_with_state("{\"event\":\"heartbeat\",\"tick\":87}",
+			async_wire_send, &fresh, &st, &close_socket));
+		assert(!close_socket && !st.quiesced);
+		assert(!strcmp(fresh.bytes, "{\"event\":\"heartbeat\",\"tick\":87}\n"));
+	}
+	/* Not peer loss: a generic hard error keeps the old quiesce-forever rule. */
+	struct hw_telemetry_send_fail_state other;
+	hw_telemetry_send_fail_state_reset(&other);
+	bool close_other = false;
+	hw_telemetry_send_fail_classify(&other, -EIO, &close_other);
+	uint32_t other_reconnects = 0;
+	assert(close_other && other.quiesced);
+	assert(!hw_telemetry_pull_link_recover(&other, close_other, &other_reconnects));
+	assert(other.quiesced && other_reconnects == 0);
+	/* Transient strikes never close, so they never recover either. */
+	hw_telemetry_send_fail_state_reset(&other);
+	for(unsigned k = 0; k < 4; k++) /* private classifier strike limit */
+		hw_telemetry_send_fail_classify(&other, -EAGAIN, &close_other);
+	assert(other.quiesced && !close_other);
+	assert(!hw_telemetry_pull_link_recover(&other, close_other, &other_reconnects));
+	/* Bounded: after the budget the stream quiesces as before. */
+	reconnects = HW_TELEMETRY_PULL_RECONNECT_BUDGET;
+	hw_telemetry_send_fail_classify(&st, -ENOTCONN, &close_other);
+	assert(close_other && st.quiesced);
+	assert(!hw_telemetry_pull_link_recover(&st, close_other, &reconnects));
+	assert(st.quiesced && reconnects == HW_TELEMETRY_PULL_RECONNECT_BUDGET);
+	assert(!hw_telemetry_pull_link_recover(NULL, true, &reconnects));
+	puts("PASS TEL128 -ENOTCONN/-ECONNRESET/-EPIPE close + re-accept; "
+		 "other hard errors and the exhausted budget still quiesce");
+}
+
 static void test_g9_pair_fallback_and_failure(bool print_wire) {
 	struct hw_telemetry_config cfg = {.enabled = true, .host = "pull",
 		.pull = true, .port = 39017, .run_id = "g9_send",
@@ -339,6 +406,167 @@ static void test_g9_pair_fallback_and_failure(bool print_wire) {
 	hw_telemetry_test_async_sender_end();
 	hw_telemetry_shutdown();
 	puts("PASS G9 FIFO fallback retains pair; failed context suppresses heartbeat");
+}
+
+/* HB-ENDSKIP: wii/b46n_fr1 ended 404 -> 406 because the final heartbeat
+ * (tick 406) replaced the unsent periodic 405 in the one-deep lane. Drive the
+ * production lane + main's end-of-run tick helper and read the wire. */
+static struct async_wire_capture s_hbend_wire;
+static unsigned hbend_drain_ticks(uint32_t* ticks, unsigned max, int* health) {
+	s_hbend_wire.size = 0;
+	s_hbend_wire.bytes[0] = '\0';
+	(void)hw_telemetry_test_async_sender_drain(async_wire_send, &s_hbend_wire);
+	unsigned n = 0;
+	for(char* p = s_hbend_wire.bytes; p && *p;) {
+		char* nl = strchr(p, '\n');
+		if(!strncmp(p, "{\"event\":\"heartbeat\",", 21)) {
+			const char* t = strstr(p, "\"tick\":");
+			const char* h = strstr(p, "\"player_health\":");
+			assert(t && n < max);
+			ticks[n] = (uint32_t)strtoul(t + 7, NULL, 10);
+			if(health)
+				health[n] = h ? atoi(h + 16) : -1;
+			n++;
+		}
+		p = nl ? nl + 1 : NULL;
+	}
+	return n;
+}
+
+static uint32_t hbend_replaced(void) {
+	struct hw_telemetry_sender_stats st;
+	hw_telemetry_sender_stats_take(&st);
+	return st.hb_replaced;
+}
+
+/* One run tail: periodic tick 0 and 1 sent, periodic 2 published, then the
+ * final heartbeat in the same frame; `pop_between` = the sender took the
+ * periodic line before the final one (HBDUP), `use_helper` = new code path
+ * (false = the old emit_hw_heartbeat(hw_tick++) end of run). */
+static unsigned hbend_run(bool pop_between, bool use_helper, bool same_frame,
+						  uint32_t* ticks, int* health, char* wire, size_t wire_cap) {
+	struct hw_telemetry_config cfg = {.enabled = true, .host = "pull",
+		.pull = true, .port = 39017, .run_id = "hb_endskip",
+		.profile = "split_dims_6m"};
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_test_async_sender_begin();
+	(void)hbend_replaced();
+	uint32_t next = 0, all = 0;
+	struct hw_telemetry_heartbeat hb = {.player_health = 20};
+	static char out[sizeof s_hbend_wire.bytes * 2];
+	size_t used = 0;
+	out[0] = '\0';
+	for(unsigned i = 0; i < 3; i++) {
+		hb.tick = next++; /* the periodic 1 Hz emit */
+		hw_telemetry_emit_heartbeat(&hb);
+		if(i < 2 || pop_between) {
+			all += hbend_drain_ticks(ticks + all, 8, health ? health + all : NULL);
+			assert(used + s_hbend_wire.size < sizeof out);
+			memcpy(out + used, s_hbend_wire.bytes, s_hbend_wire.size + 1);
+			used += s_hbend_wire.size;
+		}
+	}
+	hb.player_health = 7; /* marks the final resample on the wire */
+	if(use_helper) {
+		hb.tick = hw_telemetry_final_heartbeat_tick(&next, same_frame);
+		if(!pop_between && same_frame) {
+			assert(hb.tick == 2 && next == 3); /* tick reused, not burned */
+			/* Held: the sender can no longer take the periodic line. */
+			assert(hw_telemetry_test_async_sender_peek() == NULL);
+		} else {
+			assert(hb.tick == 3 && next == 4); /* exactly hw_tick++ */
+		}
+		hw_telemetry_emit_heartbeat(&hb);
+		hw_telemetry_final_heartbeat_done();
+	} else {
+		hb.tick = next++;
+		hw_telemetry_emit_heartbeat(&hb);
+	}
+	all += hbend_drain_ticks(ticks + all, 8, health ? health + all : NULL);
+	assert(used + s_hbend_wire.size < sizeof out);
+	memcpy(out + used, s_hbend_wire.bytes, s_hbend_wire.size + 1);
+	used += s_hbend_wire.size;
+	if(wire) {
+		assert(used < wire_cap);
+		memcpy(wire, out, used + 1);
+	}
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_shutdown();
+	return all;
+}
+
+static void test_hb_endskip_final_reuses_unsent_periodic_tick(void) {
+	uint32_t ticks[8];
+	int health[8];
+	static char wire_new[sizeof s_hbend_wire.bytes * 2];
+	static char wire_old[sizeof s_hbend_wire.bytes * 2];
+	/* RED before the fix: the old path leaves the hole (0,1,3). */
+	unsigned n = hbend_run(false, false, true, ticks, NULL, NULL, 0);
+	assert(n == 3 && ticks[0] == 0 && ticks[1] == 1 && ticks[2] == 3);
+	/* Skip case, fixed: consecutive ticks, the final row present, and the
+	 * replacement still counted honestly. */
+	n = hbend_run(false, true, true, ticks, health, NULL, 0);
+	assert(n == 3);
+	for(unsigned i = 0; i < n; i++)
+		assert(ticks[i] == i);
+	assert(health[2] == 7); /* the delivered tick-2 row is the final one */
+	/* Normal case (sender popped the periodic first, HBDUP): byte-identical
+	 * to the old end of run, both rows delivered, ticks 0..3. */
+	n = hbend_run(true, true, true, ticks, health, wire_new, sizeof wire_new);
+	assert(n == 4 && ticks[3] == 3 && health[2] == 20 && health[3] == 7);
+	n = hbend_run(true, false, true, ticks, NULL, wire_old, sizeof wire_old);
+	assert(n == 4 && !strcmp(wire_new, wire_old));
+	/* Not this frame's periodic (flag false): old replace behaviour, byte for
+	 * byte -- the helper never guesses. */
+	n = hbend_run(false, true, false, ticks, NULL, wire_new, sizeof wire_new);
+	assert(n == 3 && ticks[2] == 3);
+	n = hbend_run(false, false, true, ticks, NULL, wire_old, sizeof wire_old);
+	assert(n == 3 && !strcmp(wire_new, wire_old));
+	puts("PASS HB-ENDSKIP final heartbeat reuses an unsent same-frame periodic tick "
+		 "(no wire gap); popped/other-frame cases byte-identical to the old path");
+}
+
+static void test_hb_endskip_hold_released_when_final_refused(void) {
+	struct hw_telemetry_config cfg = {.enabled = true, .host = "pull",
+		.pull = true, .port = 39017, .run_id = "hb_endskip",
+		.profile = "split_dims_6m"};
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_test_async_sender_begin();
+	(void)hbend_replaced();
+	uint32_t next = 2, ticks[4];
+	int health[4];
+	struct hw_telemetry_heartbeat hb = {.tick = 1, .player_health = 20};
+	hw_telemetry_emit_heartbeat(&hb); /* periodic tick 1, unsent */
+	assert(hw_telemetry_final_heartbeat_tick(&next, true) == 1 && next == 2);
+	/* No final line was admitted (inactive/closed/refused): the release puts
+	 * the periodic line back intact and the sender delivers it. */
+	hw_telemetry_final_heartbeat_done();
+	hw_telemetry_final_heartbeat_done(); /* idempotent */
+	assert(hbend_drain_ticks(ticks, 4, health) == 1);
+	assert(ticks[0] == 1 && health[0] == 20);
+	/* A held line counts exactly one replacement when the final replaces it. */
+	hb.tick = 2;
+	next = 3;
+	hw_telemetry_emit_heartbeat(&hb);
+	(void)hbend_replaced();
+	hb.tick = hw_telemetry_final_heartbeat_tick(&next, true);
+	assert(hb.tick == 2);
+	hb.player_health = 7;
+	hw_telemetry_emit_heartbeat(&hb);
+	hw_telemetry_final_heartbeat_done();
+	assert(hbend_replaced() == 1);
+	assert(hbend_drain_ticks(ticks, 4, health) == 1);
+	assert(ticks[0] == 2 && health[0] == 7);
+	/* Tick 0 is never reused (fps window reset); the lane is left alone. */
+	next = 1;
+	hb.tick = 0;
+	hw_telemetry_emit_heartbeat(&hb);
+	assert(hw_telemetry_final_heartbeat_tick(&next, true) == 1 && next == 2);
+	hw_telemetry_final_heartbeat_done();
+	assert(hbend_drain_ticks(ticks, 4, NULL) == 1 && ticks[0] == 0);
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_shutdown();
+	puts("PASS HB-ENDSKIP refused final hands the lane back; replacement counted once");
 }
 
 static bool g9_service_sink(const char* line, void* user) {
@@ -433,18 +661,160 @@ static void test_retry_producer_refusal_is_not_a_drop(void) {
 	puts("PASS O22 retry producer: refusal deferred, not dropped; lossless, in order");
 }
 
+/* RESPAWN-TIMING r2 (Astra r1 #1): main.c's per-frame respawn_timing emit
+ * step, respawn_timing_offer_record (respawn_timing_offer.h, the exact code
+ * main.c runs), against the real async ring. A completed record the ring
+ * refuses stays bit for bit for the next frame, the refusal is counted as
+ * deferred and NOT as a ring drop (tel_drop, which heartbeat grading reads),
+ * and once admitted the row reaches the wire exactly once. */
+static unsigned rt_count_substr(const char* hay, const char* needle) {
+	unsigned n = 0;
+	for(const char* p = hay; (p = strstr(p, needle)); p += strlen(needle)) n++;
+	return n;
+}
+static void test_respawn_timing_offer_refusal_not_a_drop(void) {
+	struct hw_telemetry_config cfg = {.enabled = true, .host = "127.0.0.1",
+		.port = 39017, .run_id = "rt2", .profile = "split_play_8m"};
+	assert(hw_telemetry_init(&cfg));
+	assert(hw_telemetry_active());
+	hw_telemetry_test_async_sender_begin();
+	const uint32_t drops0 = hw_telemetry_test_async_sender_drops();
+	/* fill the observer allowance with lossless noise until the ring refuses */
+	unsigned admitted = 0;
+	while(admitted < 64 && hw_telemetry_emit_observer_retry("{\"event\":\"noise\"}")) admitted++;
+	assert(admitted > 0 && admitted < 64 && "setup: the observer allowance fills");
+	const uint32_t defer0 = hw_telemetry_observer_deferred_count();
+	struct client_respawn_timing rec = {.armed = true, .frame_set = true,
+		.ready_seen = true, .done = true, .press_frame = 7,
+		.ready_ms = 3500, .ready_frames = 105, .alive_ms = 3600, .alive_frames = 108};
+	const struct client_respawn_timing before = rec;
+	assert(!respawn_timing_offer_record(1, &rec) && "ring full: the row is refused");
+	assert(!respawn_timing_offer_record(1, &rec) && "still full: refused again");
+	assert(!memcmp(&rec, &before, sizeof rec) && "a refused record is unchanged");
+	printf("respawn_timing offer: drops %u -> %u, deferred %u -> %u\n",
+		(unsigned)drops0, (unsigned)hw_telemetry_test_async_sender_drops(),
+		(unsigned)defer0, (unsigned)hw_telemetry_observer_deferred_count());
+	assert(hw_telemetry_test_async_sender_drops() == drops0
+		   && "a refused respawn_timing offer is NOT a ring drop (tel_drop unchanged)");
+	assert(hw_telemetry_observer_deferred_count() == defer0 + 2
+		   && "each refusal is counted as deferred");
+	struct async_wire_capture capture = {0};
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == admitted);
+	assert(respawn_timing_offer_record(1, &rec) && "the next frame's offer is admitted");
+	assert(!rec.armed && !rec.done && "an admitted record is handed out");
+	assert(!respawn_timing_offer_record(1, &rec) && "nothing left to offer");
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 1);
+	assert(rt_count_substr(capture.bytes, "\"event\":\"respawn_timing\"") == 1
+		   && "the row reaches the wire exactly once");
+	assert(strstr(capture.bytes, "{\"event\":\"respawn_timing\",\"v\":1,\"owner\":1,"
+		"\"press_to_ready_ms\":3500,\"press_to_ready_frames\":105,"
+		"\"press_to_alive_ms\":3600,\"press_to_alive_frames\":108,\"run_id\":\"rt2\"")
+		   && "the row on the wire is the unchanged record");
+	assert(hw_telemetry_test_async_sender_drops() == drops0);
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_shutdown();
+	puts("PASS RESPAWN-TIMING offer: refusal deferred, not dropped; record unchanged; emitted once");
+}
+
+static void test_npj_full_ring_bounded_wait(void) {
+	const char* events[] = {"npj_config", "npj_diff", "npj_checks", "npj_world", "npj_cancel", "npj"};
+	for(unsigned event = 0; event < sizeof events / sizeof events[0]; event++) {
+		struct hw_telemetry_config init = {.enabled = true, .host = "127.0.0.1",
+			.port = 39017, .run_id = "npj-ring", .profile = "new_player_journey"};
+		hw_telemetry_init(&init);
+		hw_telemetry_test_async_sender_begin();
+		for(unsigned i = 0; i < 3; i++)
+			assert(hw_telemetry_emit_observer_retry("{\"event\":\"noise\"}"));
+		struct hw_run_npj_emit q = {0};
+		char line[128], original[128];
+		snprintf(line, sizeof line, "{\"event\":\"%s\",\"ms\":18}", events[event]);
+		strcpy(original, line);
+		assert(hw_run_npj_emit_queue(&q, line));
+		strcpy(line, "overwritten stack buffer");
+		for(unsigned ms = 0; ms < 384; ms += 16) {
+			assert(!hw_run_npj_emit_pump(&q, ms, hw_telemetry_npj_emit));
+			assert(!q.failure && q.count == 1 && q.next == 0);
+			assert(!strcmp(q.lines[0], original));
+		}
+		struct async_wire_capture capture = {0};
+		assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 3);
+		assert(hw_run_npj_emit_pump(&q, 384, hw_telemetry_npj_emit));
+		assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 1);
+		char want[80]; snprintf(want, sizeof want, "\"event\":\"%s\"", events[event]);
+		assert(strstr(capture.bytes, want));
+		assert(hw_telemetry_test_async_sender_drops() == 0);
+		hw_telemetry_test_async_sender_end();
+		hw_telemetry_shutdown();
+	}
+	struct hw_telemetry_config init = {.enabled = true, .host = "127.0.0.1",
+		.port = 39017, .run_id = "npj-ring", .profile = "new_player_journey"};
+	hw_telemetry_init(&init);
+	hw_telemetry_test_async_sender_begin();
+	for(unsigned i = 0; i < 3; i++)
+		assert(hw_telemetry_emit_observer_retry("{\"event\":\"noise\"}"));
+	struct hw_run_npj_emit q = {0};
+	assert(hw_run_npj_emit_queue(&q, "{\"event\":\"npj_cancel\"}"));
+	assert(hw_run_npj_emit_queue(&q, "{\"event\":\"npj\",\"step\":\"start_import\"}"));
+	assert(!hw_run_npj_emit_pump(&q, 18, hw_telemetry_npj_emit));
+	assert(!hw_run_npj_emit_pump(&q, 10017, hw_telemetry_npj_emit));
+	assert(!q.failure);
+	assert(!hw_run_npj_emit_pump(&q, 10018, hw_telemetry_npj_emit));
+	assert(!strcmp(q.failure, "telemetry_ring_full_timeout"));
+	assert(q.count == 2 && q.next == 0); /* failure retains both unsent events */
+	assert(hw_telemetry_test_async_sender_drops() == 0);
+	hw_telemetry_quiesce();
+	assert(!strcmp(hw_telemetry_npj_emit("{}"), "telemetry_quiesced"));
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_shutdown();
+	assert(!strcmp(hw_telemetry_npj_emit("{}"), "telemetry_stopped"));
+	hw_telemetry_init(&init);
+	hw_telemetry_test_async_sender_begin();
+	for(unsigned i = 0; i < 2; i++)
+		assert(hw_telemetry_emit_observer_retry("{\"event\":\"noise\"}"));
+	memset(&q, 0, sizeof q);
+	assert(hw_run_npj_emit_queue(&q, "{\"event\":\"npj_cancel\"}"));
+	assert(hw_run_npj_emit_queue(&q, "{\"event\":\"npj\",\"step\":\"start_import\"}"));
+	assert(!hw_run_npj_emit_pump(&q, UINT32_MAX - 100u, hw_telemetry_npj_emit));
+	assert(q.next == 1 && !q.failure);
+	assert(!hw_run_npj_emit_pump(&q, 100u, hw_telemetry_npj_emit));
+	assert(q.next == 1 && !q.failure); /* wraparound + no duplicate cancel */
+	struct async_wire_capture capture = {0};
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 3);
+	assert(hw_run_npj_emit_pump(&q, 200u, hw_telemetry_npj_emit));
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 1);
+	const char* cancel = strstr(capture.bytes, "\"event\":\"npj_cancel\"");
+	const char* step = strstr(capture.bytes, "\"step\":\"start_import\"");
+	assert(cancel && step && cancel < step);
+	assert(!strstr(cancel + 1, "\"event\":\"npj_cancel\""));
+	assert(!strstr(step + 1, "\"step\":\"start_import\""));
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_shutdown();
+	hw_telemetry_init(&init);
+	char oversized[2305]; memset(oversized, 'x', sizeof oversized);
+	oversized[sizeof oversized - 2] = '}'; oversized[sizeof oversized - 1] = 0;
+	assert(!strcmp(hw_telemetry_npj_emit(oversized), "telemetry_oversize"));
+	assert(!strcmp(hw_telemetry_npj_emit("invalid"), "telemetry_invalid"));
+	memset(&q, 0, sizeof q);
+	assert(!hw_run_npj_emit_queue(&q, oversized));
+	assert(!strcmp(q.failure, "telemetry_oversize"));
+	hw_telemetry_shutdown();
+	puts("PASS NPJ: six event kinds retain exact bytes at full ring; drains at 384ms; timeout at 10s; permanent refusals immediate");
+}
+
 /* integ-1011/i_piston2/split-offer-piston-wire.ndjson: 27 delivered
  * region_stat rows + 71 refusals by heartbeat tick 1 (f939bd2_10.11).
+ * build #18 b43_pig vehicle-wire.ndjson (66b0e0d_11.13): 118 region_stat
+ * rows in the world-load burst, tel_drop 2-15 at HB2 (C78 VEH-BOOTDROP).
  * Exercise the real save-path producer against the real blocked sender. */
-static void test_save_path_burst(void) {
+static void save_path_burst_paced(const char* profile, unsigned burst) {
 	struct hw_telemetry_config cfg = {.enabled = true, .host = "pull",
-		.pull = true, .port = 39017, .run_id = "piston_burst",
-		.profile = "split_offer_piston_2m"};
+		.pull = true, .port = 39017, .run_id = "path_burst",
+		.profile = profile};
 	assert(hw_telemetry_init(&cfg));
 	hw_telemetry_test_async_sender_begin();
 	uint32_t stats[3] = {0};
 	unsigned cache[3] = {1, 0, 533};
-	for(unsigned i = 0; i < 98; i++) {
+	for(unsigned i = 0; i < burst; i++) {
 		stats[2] += 25; cache[1]++;
 		hw_telemetry_save_path_note("region_stat", 25, stats, cache);
 	}
@@ -461,22 +831,29 @@ static void test_save_path_burst(void) {
 	stats[2] += 100; cache[1]++;
 	hw_telemetry_save_path_note("region_stat", 100, stats, cache);
 	struct async_wire_capture capture = {0};
+	char want[64];
 	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 3);
 	assert(!hw_telemetry_save_path_pump(UINT32_MAX - 80u));
 	const char* retained = hw_telemetry_test_async_sender_peek();
-	assert(retained && strstr(retained, "\"operations\":98,"));
-	assert(strstr(retained, "\"span_total_us\":2450,"));
+	snprintf(want, sizeof want, "\"operations\":%u,", burst);
+	assert(retained && strstr(retained, want));
+	snprintf(want, sizeof want, "\"span_total_us\":%u,", burst * 25u);
+	assert(strstr(retained, want));
 	assert(strstr(retained, "\"span_max_us\":25,"));
-	assert(strstr(retained, "\"cache_hits\":98,"));
+	snprintf(want, sizeof want, "\"cache_hits\":%u,", burst);
+	assert(strstr(retained, want));
 	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 1);
 	assert(!hw_telemetry_save_path_pump(168)); /* 249 ms across uint32 wrap */
 	assert(!hw_telemetry_test_async_sender_peek());
 	assert(hw_telemetry_save_path_pump(169));
 	retained = hw_telemetry_test_async_sender_peek();
-	assert(retained && strstr(retained, "\"operations\":99,"));
-	assert(strstr(retained, "\"span_total_us\":2550,"));
+	snprintf(want, sizeof want, "\"operations\":%u,", burst + 1u);
+	assert(retained && strstr(retained, want));
+	snprintf(want, sizeof want, "\"span_total_us\":%u,", burst * 25u + 100u);
+	assert(strstr(retained, want));
 	assert(strstr(retained, "\"span_max_us\":100,"));
-	assert(strstr(retained, "\"cache_hits\":99,"));
+	snprintf(want, sizeof want, "\"cache_hits\":%u,", burst + 1u);
+	assert(strstr(retained, want));
 	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 1);
 	/* All marker classes survive as distinct cumulative summaries. */
 	const char* markers[] = {"load_begin", "level_load_end", "level_save_end",
@@ -491,31 +868,61 @@ static void test_save_path_burst(void) {
 		assert(retained && strstr(retained, markers[i]));
 		assert(strstr(retained, "\"operations\":1,"));
 		if(i == 5) hw_telemetry_emit_profile_done("ok");
-		assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == (i == 5 ? 2 : 1));
+		assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == (i == 5 ? 3 : 1));
 	}
 	const char* final_summary = strstr(capture.bytes, "\"marker\":\"load_region\"");
 	const char* completion = strstr(capture.bytes, "\"event\":\"profile_done\"");
-	assert(final_summary && completion && final_summary < completion);
+	const char* census = strstr(capture.bytes, "\"event\":\"mem2_census\"");
+	assert(final_summary && census && completion && final_summary < census && census < completion);
 	assert(hw_telemetry_save_path_pump(3000));
 	assert(!hw_telemetry_test_async_sender_peek());
 	assert(hw_telemetry_test_async_sender_drops() == 0);
 	hw_telemetry_test_async_sender_end();
 	hw_telemetry_shutdown();
-	puts("PASS offered-piston create burst: 98 operations retained, zero drops; immutable retry, pacing, final tail");
-	/* A new session clears every marker/counter; unrelated profiles keep
-	 * their original per-operation loss/drop accounting. */
+	printf("PASS %s create burst: %u operations retained, zero drops; immutable retry, pacing, final tail\n",
+		profile, burst);
+	/* A new session clears every marker/counter. */
 	assert(hw_telemetry_init(&cfg));
 	hw_telemetry_test_async_sender_begin();
 	assert(hw_telemetry_save_path_pump(0));
 	hw_telemetry_test_async_sender_end(); hw_telemetry_shutdown();
-	cfg.profile = "host_vehicle_smoke_8m";
-	assert(hw_telemetry_init(&cfg));
-	hw_telemetry_test_async_sender_begin();
-	for(unsigned i = 0; i < 4; i++)
+}
+
+static void test_save_path_burst(void) {
+	save_path_burst_paced("split_offer_piston_2m", 98);
+	save_path_burst_paced("host_vehicle_smoke_8m", 118);
+	/* Unrelated profiles keep their original per-operation wire rows and
+	 * loss/drop accounting; pump/finish are no-ops for them. */
+	const char* unpaced[] = {"heartbeat_selftest", "split_play_8m",
+		"far_idle_2m", "save_reload_3m", "redstone_clock_2m"};
+	for(unsigned p = 0; p < sizeof unpaced / sizeof unpaced[0]; p++) {
+		struct hw_telemetry_config cfg = {.enabled = true, .host = "pull",
+			.pull = true, .port = 39017, .run_id = "path_unpaced",
+			.profile = unpaced[p]};
+		uint32_t stats[3] = {0, 0, 25};
+		unsigned cache[3] = {1, 1, 533};
+		assert(hw_telemetry_init(&cfg));
+		hw_telemetry_test_async_sender_begin();
+		for(unsigned i = 0; i < 4; i++)
+			hw_telemetry_save_path_note("region_stat", 25, stats, cache);
+		assert(hw_telemetry_test_async_sender_drops() == 1);
+		const char* row = hw_telemetry_test_async_sender_peek();
+		assert(row && strstr(row, "\"marker\":\"region_stat\",\"open_n\":0,"));
+		assert(!strstr(row, "aggregation"));
+		assert(hw_telemetry_save_path_pump(0));
+		hw_telemetry_save_path_finish();
+		assert(hw_telemetry_save_path_pump(1000));
+		struct async_wire_capture capture = {0};
+		assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 3);
+		assert(!strstr(capture.bytes, "aggregation"));
+		/* finish never silences a per-operation profile's rows */
 		hw_telemetry_save_path_note("region_stat", 25, stats, cache);
-	assert(hw_telemetry_test_async_sender_drops() == 1);
-	assert(!strstr(hw_telemetry_test_async_sender_peek(), "aggregation"));
-	hw_telemetry_test_async_sender_end(); hw_telemetry_shutdown();
+		row = hw_telemetry_test_async_sender_peek();
+		assert(row && !strstr(row, "aggregation"));
+		assert(hw_telemetry_test_async_sender_drops() == 1);
+		hw_telemetry_test_async_sender_end(); hw_telemetry_shutdown();
+	}
+	puts("PASS save-path unpaced profiles: per-operation rows and drop accounting unchanged");
 }
 
 static uint32_t path_writer_done;
@@ -535,9 +942,9 @@ static unsigned path_word(const char* line, const char* key) {
 	return (unsigned)strtoul(at + strlen(key), NULL, 10);
 }
 
-static void test_save_path_concurrent(void) {
+static void save_path_concurrent(const char* profile) {
 	struct hw_telemetry_config cfg = {.enabled = true, .host = "pull", .pull = true,
-		.port = 39017, .run_id = "path_concurrent", .profile = "split_offer_piston_2m"};
+		.port = 39017, .run_id = "path_concurrent", .profile = profile};
 	assert(hw_telemetry_init(&cfg));
 	hw_telemetry_test_async_sender_begin();
 	path_writer_done = 0;
@@ -565,7 +972,13 @@ static void test_save_path_concurrent(void) {
 	thread_join(&writer);
 	assert(last_count == 10000 && hw_telemetry_test_async_sender_drops() == 0);
 	hw_telemetry_test_async_sender_end(); hw_telemetry_shutdown();
-	puts("PASS save-path concurrent writer: 10000 operations, coherent snapshots, zero drops");
+	printf("PASS %s save-path concurrent writer: 10000 operations, coherent snapshots, zero drops\n",
+		profile);
+}
+
+static void test_save_path_concurrent(void) {
+	save_path_concurrent("split_offer_piston_2m");
+	save_path_concurrent("host_vehicle_smoke_8m");
 }
 
 static void test_carve_attrib_async_sender_e2e(void) {
@@ -749,12 +1162,13 @@ static void test_sender_starvation_heartbeat_priority(void) {
  *       not retried, and NOT charged to the transient-failure strikes that
  *       exist to detect a dead link;
  *   (2) a send that parks mid-line (the stub burns 2 s inside one 1 KiB
- *       chunk, exactly what net_send did on hardware) loses the REST of that
- *       line only: the next line -- the heartbeat, on its own lane -- still
- *       reaches the wire inside the collector's 5 s stale limit.
- * The residual this test also pins honestly: the one chunk already handed to
- * the transport cannot be cancelled, so its 2 s IS spent. What the deadline
- * buys is that no further chunk is ever STARTED past it. */
+ *       chunk, exactly what net_send did on hardware) still delivers that
+ *       line WHOLE (TELCUT 2026-11-12: a row arrives whole or not at all,
+ *       never cut), and the next line -- the heartbeat, on its own lane --
+ *       still reaches the wire inside the collector's 5 s stale limit.
+ * The residual this test also pins honestly: the chunk already handed to
+ * the transport cannot be cancelled, so its 2 s IS spent. The deadline only
+ * refuses to START a line; once its first byte is out, the line finishes. */
 static uint64_t s_gate_clock_ms;
 static bool s_gate_blocked;
 static uint32_t s_gate_stall_ms;
@@ -792,6 +1206,160 @@ static int deadline_wire_send(const char* data, size_t len, void* user) {
 	s_gate_clock_ms += s_gate_stall_ms;
 	s_gate_stall_ms = 0;
 	return (int)len;
+}
+
+
+/* B12 SA6 wire index 1629: a 251 ms first send lost update_worst after
+ * exactly 1024 bytes. Rebuild every surviving byte with the real formatter;
+ * the missing suffix values are synthetic, not recovered hardware data. */
+static void test_update_worst_sender(void) {
+	struct hw_update_window w = {.sequence = 297, .window_us = 1010973,
+		.updates = 21, .worst = {.sequence = 7121, .elapsed_us = 78418,
+		.deadline_us = 50000, .overrun_us = 28418, .phase_start = 12,
+		.phase_end = 22, .span_us = {24861, 0, 0, 53515, 0, 0, 2, 40, 0, 0}},
+		.dispatch = {{.count = 11, .sum_us = 143453, .max_us = 22157}},
+		.elapsed = {.count = 21, .sum_us = 566930, .max_us = 78418},
+		.slack = {.count = 21, .sum_us = 511488, .max_us = 40783},
+		.overrun = {.count = 21, .sum_us = 28418, .max_us = 28418}};
+	w.worst.cost[HW_UC_LOAD][0][0] = (struct hw_update_cost){2, 6744, 3395};
+	w.worst.cost[HW_UC_MISS][0][0] = (struct hw_update_cost){1, 45, 45};
+	w.worst.cost[HW_UC_SAVE][0][0] = (struct hw_update_cost){4, 53212, 19774};
+	w.worst.cost[HW_UC_PROVIDER][0][0] = (struct hw_update_cost){10, 21327, 10676};
+	w.dispatch[0].bucket[6] = 11;
+	w.elapsed.bucket[8] = 21;
+	w.slack.bucket[7] = 21;
+	w.overrun.bucket[6] = 21;
+	static const char b12_prefix[] =
+		"{\"event\":\"update_worst\",\"v\":1,\"run_id\":\"b12_sa6_s12345\",\"profile\":\"split_actions_6m\",\"build_id\":"
+		"\"be30ac9_11.09\",\"up_ms\":847531551504,\"window_seq\":297,\"window_us\":1010973,\"updates\":21,\"update_s"
+		"eq\":7121,\"elapsed_us\":78418,\"deadline_us\":50000,\"slack_us\":0,\"overrun_us\":28418,\"host_start_dim\""
+		":0,\"host_end_dim\":0,\"phase_start\":12,\"phase_end\":22,\"reason\":0,\"exclusive_us\":{\"residual\":24861,"
+		"\"checkpoint\":0,\"light_trial\":0,\"save_loop\":53515,\"region_sync\":0,\"batch_end\":0,\"epilogue\":2,\"io_"
+		"wait\":40,\"region_close\":0,\"fsync\":0},\"costs\":[{\"n\":\"load_disk\",\"slot\":0,\"dim\":0,\"c\":2,\"sum_us\":6"
+		"744,\"max_us\":3395},{\"n\":\"load_miss\",\"slot\":0,\"dim\":0,\"c\":1,\"sum_us\":45,\"max_us\":45},{\"n\":\"save\","
+		"\"slot\":0,\"dim\":0,\"c\":4,\"sum_us\":53212,\"max_us\":19774},{\"n\":\"provider\",\"slot\":0,\"dim\":0,\"c\":10,\"s"
+		"um_us\":21327,\"max_us\":10676}],\"window_costs\":[{\"n\":\"dispatch_ow\",\"c\":11,\"sum_us\":143453,\"max_us\""
+		":22157,\"p99_us\":33400},{\"n\":\"tail_elapsed\",\"c\":21,\"sum_us\":566930,\"max_us\":78418,\"p99_us\":100000"
+		"},{\"n\":\"tail_slack\",\"c\":21,\"sum_us\":511488,\"max_us\":40783,\"p99_u";
+	char row[8192];
+	size_t n = hw_telemetry_format_update_worst(row, sizeof row,
+		"b12_sa6_s12345", "split_actions_6m", "be30ac9_11.09", 847531551504ull, &w);
+	assert(n > 1024 && n < sizeof row && sizeof b12_prefix - 1 == 1024);
+	assert(!memcmp(row, b12_prefix, sizeof b12_prefix - 1));
+	struct hw_telemetry_config cfg = {.enabled = true, .host = "pull",
+		.pull = true, .port = 39017, .run_id = "sa6"};
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_test_async_sender_begin();
+	hw_telemetry_test_set_send_gate(deadline_gate_ready, deadline_gate_now, NULL);
+	s_gate_clock_ms = 0; s_gate_blocked = false; s_gate_block_polls = 0;
+	for(unsigned maximal = 0; maximal < 2; maximal++) {
+		if(maximal) {
+			memset(&w, 0xff, sizeof w);
+			struct hw_chunk_cost_hist* hist[] = {&w.dispatch[0], &w.dispatch[1],
+				&w.elapsed, &w.slack, &w.overrun};
+			for(unsigned h = 0; h < sizeof hist / sizeof hist[0]; h++) {
+				memset(hist[h]->bucket, 0, sizeof hist[h]->bucket);
+				hist[h]->bucket[HW_CC_BUCKETS - 1] = UINT32_MAX;
+			}
+			char id[64]; memset(id, 1, sizeof id - 1); id[sizeof id - 1] = 0;
+			n = hw_telemetry_format_update_worst(row, sizeof row, id, id, id, UINT64_MAX, &w);
+		}
+		/* Same suppression suffix appended by the producer, at maximum width. */
+		int extra = snprintf(row + n - 1, sizeof row - n + 1,
+			",\"suppressed_n\":%llu,\"suppressed_max_us\":%u}",
+			(unsigned long long)UINT64_MAX, UINT32_MAX);
+		assert(extra > 0 && (size_t)extra < sizeof row - n + 1);
+		n += (size_t)extra - 1;
+		assert(n == strlen(row) && n + 1 < HW_TELEMETRY_HEARTBEAT_LINE_SIZE);
+		struct async_wire_capture wire = {0};
+		assert(hw_telemetry_test_async_sender_publish(row));
+		assert(!strcmp(hw_telemetry_test_async_sender_peek(), row));
+		s_gate_stall_ms = 251;
+		unsigned sent = hw_telemetry_test_async_sender_drain_n(deadline_wire_send, &wire, 1);
+		printf("SA6 delayed first chunk: sent=%u expected=%zu wire=%zu\n", sent, n + 1, wire.size);
+		fflush(stdout);
+		assert(sent == 1);
+		assert(wire.size == n + 1 && !memcmp(row, wire.bytes, n) && wire.bytes[n] == '\n');
+		struct hw_telemetry_sender_stats stats;
+		hw_telemetry_sender_stats_take(&stats);
+		assert(stats.write_timeouts == 0 && !hw_telemetry_tel_fail_count());
+		const char* fixture = getenv("CW_SA6_WIRE_FIXTURE");
+		if(fixture) {
+			FILE* f = fopen(fixture, maximal ? "ab" : "wb"); assert(f);
+			assert(fwrite(wire.bytes, 1, wire.size, f) == wire.size && !fclose(f));
+		}
+	}
+	assert(hw_telemetry_line_is_critical("{\"event\":\"update_worst\",\"v\":1}"));
+	assert(!hw_telemetry_line_is_critical("{\"event\":\"update_worstx\",\"v\":1}"));
+	assert(!hw_telemetry_line_is_critical("{\"event\":\"update_worst\"}"));
+	hw_telemetry_test_set_send_gate(NULL, NULL, NULL);
+	hw_telemetry_test_async_sender_end(); hw_telemetry_shutdown();
+	puts("PASS SA6 B12 prefix and saturated formatter: complete byte-identical JSON+LF after 251 ms");
+}
+
+static unsigned s_sa6_send_calls;
+static int sa6_slow_short_send(const char* data, size_t len, void* user) {
+	assert(len);
+	s_sa6_send_calls++;
+	s_gate_stall_ms = 251;
+	return deadline_wire_send(data, 1, user);
+}
+
+/* Evidence must finish even when successful writes take more than one second. */
+static void test_critical_completion_after_long_stall(void) {
+	const char* rows[] = {"{\"event\":\"heartbeat\",\"tick\":1}",
+		"{\"event\":\"update_worst\",\"v\":1}",
+		"{\"event\":\"anchor_frames\",\"v\":1}",
+		"{\"event\":\"profile_done\",\"v\":1}",
+		"{\"event\":\"mem2_census\",\"v\":1}",
+		"{\"event\":\"perf_survival_guard\",\"v\":1}"};
+	hw_telemetry_test_async_sender_begin();
+	hw_telemetry_test_set_send_gate(deadline_gate_ready, deadline_gate_now, NULL);
+	s_gate_blocked = false; s_gate_block_polls = 0;
+	for(unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+		struct hw_telemetry_send_fail_state failure = {0};
+		struct async_wire_capture wire = {0};
+		s_gate_clock_ms = 0; s_sa6_send_calls = 0;
+		bool sent = hw_telemetry_test_send_line_with_gate(rows[i],
+			sa6_slow_short_send, &wire, &failure);
+		printf("SA6 slow evidence: sent=%u expected=%zu wire=%zu elapsed_ms=%llu\n",
+			(unsigned)sent, strlen(rows[i]) + 1, wire.size,
+			(unsigned long long)s_gate_clock_ms);
+		fflush(stdout);
+		assert(sent && s_gate_clock_ms > 1000);
+		assert(s_sa6_send_calls == strlen(rows[i]) + 1);
+		assert(wire.size == strlen(rows[i]) + 1);
+		assert(!memcmp(wire.bytes, rows[i], strlen(rows[i])));
+		assert(wire.bytes[strlen(rows[i])] == '\n');
+		assert(!failure.resync && !failure.fail_count && !failure.quiesced);
+	}
+	/* A maximum-sized heartbeat must also finish after one >1 s syscall,
+	 * including when that syscall is the preceding framing-resync LF. */
+	char heartbeat[HW_TELEMETRY_HEARTBEAT_LINE_SIZE + 1];
+	const char* prefix = "{\"event\":\"heartbeat\",\"pad\":\"";
+	size_t n = sizeof heartbeat - 1;
+	memcpy(heartbeat, prefix, strlen(prefix));
+	memset(heartbeat + strlen(prefix), 'x', n - strlen(prefix) - 2);
+	memcpy(heartbeat + n - 2, "\"}", 3);
+	for(unsigned resync = 0; resync < 2; resync++) {
+		struct hw_telemetry_send_fail_state failure = {.resync = resync != 0};
+		struct async_wire_capture wire = {0};
+		s_gate_clock_ms = 0; s_gate_stall_ms = 1001;
+		assert(hw_telemetry_test_send_line_with_gate(heartbeat,
+			deadline_wire_send, &wire, &failure));
+		assert(s_gate_clock_ms == 1001 && wire.size == n + 1 + resync);
+		assert(!resync || wire.bytes[0] == '\n');
+		assert(!memcmp(wire.bytes + resync, heartbeat, n));
+		assert(wire.bytes[n + resync] == '\n');
+		assert(!failure.resync && !failure.fail_count && !failure.quiesced);
+		printf("SA6 long heartbeat: body=%zu resync=%u elapsed_ms=1001 complete\n", n, resync);
+	}
+	struct hw_telemetry_sender_stats stats;
+	hw_telemetry_sender_stats_take(&stats);
+	assert(stats.write_timeouts == 0);
+	hw_telemetry_test_set_send_gate(NULL, NULL, NULL);
+	hw_telemetry_test_async_sender_end();
+	puts("PASS critical evidence: complete byte-identical body/LF after >1 s, no deadline abandonment");
 }
 
 static void test_bounded_send_deadline_keeps_heartbeat_alive(void) {
@@ -860,6 +1428,16 @@ static void test_bounded_send_deadline_keeps_heartbeat_alive(void) {
 			if(waited > worst_wait_ms)
 				worst_wait_ms = waited;
 			if(sent) {
+				if(waited >= STALL_MS && !stalled_id[0]) {
+					/* The parked line (two chunks): delivered whole, once. */
+					const char* id = strstr(wire.bytes + wire_before, "\"id\":\"");
+					assert(id && wire.size - wire_before > 1024);
+					assert(!strcmp(wire.bytes + wire.size - 3, "\"}\n"));
+					size_t idn = strcspn(id + 6, "\"");
+					assert(idn && idn < sizeof(stalled_id));
+					memcpy(stalled_id, id + 6, idn);
+					stalled_id[idn] = '\0';
+				}
 				s_gate_clock_ms += SEND_COST_MS;
 				if(strstr(wire.bytes + wire_before, "\"event\":\"heartbeat\"")) {
 					uint64_t gap = s_gate_clock_ms - last_heartbeat_ms;
@@ -870,19 +1448,10 @@ static void test_bounded_send_deadline_keeps_heartbeat_alive(void) {
 				}
 			} else {
 				abandoned++;
-				const char* id = wire.size > wire_before
-					? strstr(wire.bytes + wire_before, "\"id\":\"") : NULL;
-				if(id && !stalled_id[0]) {
-					/* The mid-line abandonment: exactly one 1 KiB chunk
-					 * reached the wire and its record id is truncated there
-					 * for good. */
-					size_t idn = strcspn(id + 6, "\"");
-					assert(idn && idn < sizeof(stalled_id));
-					memcpy(stalled_id, id + 6, idn);
-					stalled_id[idn] = '\0';
-					assert(wire.size - wire_before == 1024);
+				/* An abandoned line put no body byte on the wire (TELCUT):
+				 * a line is refused before its first byte or finished. */
+				if(wire.size > wire_before)
 					midline++;
-				}
 			}
 		}
 		if(s_gate_clock_ms < second_end)
@@ -907,14 +1476,14 @@ static void test_bounded_send_deadline_keeps_heartbeat_alive(void) {
 	/* (3) Abandonment is counted as such -- never as a transport failure, so
 	 * the four-strike transient quiesce is untouched and the stream lives. */
 	hw_telemetry_sender_stats_take(&stats);
-	/* Every timed-out poll (the heartbeat's retries included) plus the one
-	 * mid-line OBSERVER abandonment is counted -- nothing else. */
-	assert(midline == 1);
-	assert(stats.write_timeouts == s_gate_poll_timeouts + midline);
+	/* Every timed-out poll (the heartbeat's retries included) is counted --
+	 * nothing else: the parked observer line was finished, never cut. */
+	assert(midline == 0);
+	assert(stats.write_timeouts == s_gate_poll_timeouts);
 	assert(hw_telemetry_tel_fail_count() == 0);
 	assert(!hw_telemetry_quiesced());
-	/* (4) The abandoned bytes are NEVER resent (the 4096 duplicate trap): the
-	 * truncated record's id appears exactly once on the whole wire. */
+	/* (4) The parked record is NEVER resent (the 4096 duplicate trap): its
+	 * id appears exactly once on the whole wire. */
 	assert(stalled_id[0]);
 	unsigned occurrences = 0;
 	for(const char* p = strstr(wire.bytes, stalled_id); p;
@@ -950,8 +1519,9 @@ static void test_bounded_send_deadline_keeps_heartbeat_alive(void) {
 	hw_telemetry_shutdown();
 	printf("PASS bounded sends: %u lines abandoned at the %u ms deadline "
 		   "(worst single wait %u ms = the one chunk already inside the "
-		   "transport), %u heartbeats delivered, worst heartbeat gap %u ms < "
-		   "%u ms stale limit, tel_fail 0, abandoned bytes never resent; a "
+		   "transport; that line delivered whole, once), %u heartbeats "
+		   "delivered, worst heartbeat gap %u ms < %u ms stale limit, "
+		   "tel_fail 0, no line cut; a "
 		   "gate that never opens disarms after 20 strikes and the stream "
 		   "returns to its blocking behaviour\n",
 		   abandoned, (unsigned)HW_TELEMETRY_SEND_DEADLINE_MS,
@@ -1010,8 +1580,9 @@ static void test_y_census_body_completion(const char* path) {
  *   (1) the same stall now costs the heartbeat nothing: the whole line and its
  *       newline reach the wire exactly once, tel_wto does not move;
  *   (2) anchor_frames gets the same treatment;
- *   (3) an OBSERVER line under the identical stall is still abandoned at the
- *       deadline (the 2026-09-08 bound is untouched for diagnostics);
+ *   (3) an OBSERVER line under the identical stall is now also delivered
+ *       whole (TELCUT 2026-11-12: the deadline refuses only a line's START,
+ *       never cuts one; tel_wto unchanged);
  *   (4) a heartbeat whose writability poll times out BEFORE any byte is
  *       retried (clean framing) and delivered once the socket opens, each
  *       timed-out poll counted; and it gives up after exactly
@@ -1101,8 +1672,8 @@ static void test_critical_lines_survive_midline_stall(void) {
 	hw_telemetry_sender_stats_take(&stats);
 	assert(stats.write_timeouts == 0);
 
-	/* (3) An observer line under the identical stall: still abandoned after
-	 * exactly one chunk, counted once in tel_wto. */
+	/* (3) An observer line under the identical stall: delivered whole
+	 * (TELCUT), not cut after one chunk; tel_wto unchanged. */
 	char record[2048];
 	int n = snprintf(record, sizeof(record),
 					 "{\"event\":\"carve_tenant\",\"id\":\"crit\",\"pad\":\"");
@@ -1113,10 +1684,12 @@ static void test_critical_lines_survive_midline_stall(void) {
 	memset(&wire, 0, sizeof(wire));
 	s_gate_stall_ms = G4_STALL_MS;
 	assert(hw_telemetry_test_async_sender_drain_n(deadline_wire_send, &wire,
-												  1) == 0);
-	assert(wire.size == 1024);
+												  1) == 1);
+	assert(wire.size > 1024 && wire.bytes[wire.size - 1] == '\n');
+	assert(!strcmp(wire.bytes + wire.size - 3, "\"}\n"));
+	assert(count_substr(wire.bytes, "\"id\":\"crit\"") == 1);
 	hw_telemetry_sender_stats_take(&stats);
-	assert(stats.write_timeouts == 1);
+	assert(stats.write_timeouts == 0);
 
 	/* (4a) Poll times out twice before any byte, then opens: delivered. */
 	hb.tick = 134;
@@ -1133,7 +1706,7 @@ static void test_critical_lines_survive_midline_stall(void) {
 	assert(strstr(wire.bytes, "\"tick\":134,")
 		   && wire.bytes[wire.size - 1] == '\n');
 	hw_telemetry_sender_stats_take(&stats);
-	assert(stats.write_timeouts == 1 + 2);
+	assert(stats.write_timeouts == 2);
 
 	/* (4b) Never writable: gives up after exactly the retry budget, nothing
 	 * on the wire (no resync owed), wait bounded. */
@@ -1151,7 +1724,7 @@ static void test_critical_lines_survive_midline_stall(void) {
 	assert(wire.size == 0);
 	s_gate_blocked = false;
 	hw_telemetry_sender_stats_take(&stats);
-	assert(stats.write_timeouts == 3 + HW_TELEMETRY_CRITICAL_POLL_TRIES);
+	assert(stats.write_timeouts == 2 + HW_TELEMETRY_CRITICAL_POLL_TRIES);
 	assert(hw_telemetry_tel_fail_count() == 0);
 	assert(!hw_telemetry_quiesced());
 
@@ -1160,11 +1733,95 @@ static void test_critical_lines_survive_midline_stall(void) {
 	hw_telemetry_shutdown();
 	printf("PASS critical lines: a %u ms mid-line IOS stall (the G4 "
 		   "split_play_8m tel_xmax_us=255065 case) no longer abandons a "
-		   "heartbeat or anchor_frames record (tel_wto unchanged), observers "
-		   "still abandon at the %u ms deadline, and a pre-byte poll timeout "
+		   "heartbeat or anchor_frames record (tel_wto unchanged), an observer "
+		   "is finished whole past the %u ms deadline, and a pre-byte poll timeout "
 		   "retries up to %u times (bounded, nothing on the wire on give-up)\n",
 		   (unsigned)G4_STALL_MS, (unsigned)HW_TELEMETRY_SEND_DEADLINE_MS,
 		   (unsigned)HW_TELEMETRY_CRITICAL_POLL_TRIES);
+}
+
+/* TELCUT (2026-11-12): a row arrives whole or not at all, never cut.
+ * Reproduces build #10 split_dims telemetry-wire.bin line 1212: a 2,7xx-B
+ * chunk_cost row arrived as exactly 2048 bytes (two 1 KiB send chunks,
+ * ending mid-key "p99_us"), then LF, then an update_worst row. The next
+ * heartbeat showed tel_wto 0->1 and tel_xmax_us=249524: the SECOND chunk sat
+ * ~250 ms inside IOS, the per-line deadline expired, the third chunk was
+ * never started, and the next line's framing-resync LF closed the prefix.
+ * Drives send_line_with (the sender's per-line transport) with the same
+ * shared fail state the Wii sender passes, so the resync LF is real. */
+static unsigned s_telcut_calls, s_telcut_stall_call;
+static uint32_t s_telcut_stall_ms;
+static int telcut_wire_send(const char* data, size_t len, void* user) {
+	int r = deadline_wire_send(data, len, user);
+	if(++s_telcut_calls == s_telcut_stall_call)
+		s_gate_clock_ms += s_telcut_stall_ms;
+	return r;
+}
+
+static void test_telcut_long_row_whole_or_nothing(void) {
+	enum { ROW = 2714, P99_AT = 2044, UW = 831 };
+	static char row[ROW + 1], uw[UW + 1];
+	int n = snprintf(row, sizeof row,
+		"{\"event\":\"chunk_cost\",\"run_id\":\"telcut\",\"pad\":\"");
+	assert(n > 0 && n < P99_AT);
+	memset(row + n, 'x', (size_t)(P99_AT - 2 - n));
+	/* "p99_us" straddles byte 2048, exactly as on the wire. */
+	n = P99_AT - 2;
+	n += snprintf(row + n, sizeof row - (size_t)n, "\",\"p99_us\":[");
+	while(n < ROW - 2)
+		row[n++] = '1';
+	memcpy(row + n, "]}", 3);
+	assert(strlen(row) == ROW && !memcmp(row + 2045, "p99", 3));
+	n = snprintf(uw, sizeof uw, "{\"event\":\"update_worst\",\"pad\":\"");
+	memset(uw + n, 'u', (size_t)(UW - 2 - n));
+	memcpy(uw + UW - 2, "\"}", 3);
+	assert(strlen(uw) == UW && hw_telemetry_line_is_critical(uw)
+		   && !hw_telemetry_line_is_critical(row));
+
+	hw_telemetry_test_async_sender_begin();
+	hw_telemetry_test_set_send_gate(deadline_gate_ready, deadline_gate_now, NULL);
+	s_gate_clock_ms = 1000; s_gate_blocked = false; s_gate_block_polls = 0;
+	s_gate_stall_ms = 0;
+	s_telcut_calls = 0;
+	s_telcut_stall_call = 2; /* the second 1 KiB chunk parks in IOS */
+	s_telcut_stall_ms = HW_TELEMETRY_SEND_DEADLINE_MS;
+	struct hw_telemetry_sender_stats stats;
+	hw_telemetry_sender_stats_take(&stats);
+	static struct async_wire_capture wire;
+	memset(&wire, 0, sizeof wire);
+	struct hw_telemetry_send_fail_state failure = {0};
+	bool row_sent = hw_telemetry_test_send_line_with_gate(row, telcut_wire_send,
+		&wire, &failure);
+	bool uw_sent = hw_telemetry_test_send_line_with_gate(uw, telcut_wire_send,
+		&wire, &failure);
+	hw_telemetry_sender_stats_take(&stats);
+	hw_telemetry_test_set_send_gate(NULL, NULL, NULL);
+	hw_telemetry_test_async_sender_end();
+	/* Wire, split at LF exactly as the collector does. */
+	unsigned lines = 0, cut = 0;
+	for(const char* p = wire.bytes; *p;) {
+		const char* lf = strchr(p, '\n');
+		size_t len = lf ? (size_t)(lf - p) : strlen(p);
+		bool whole = (len == ROW && !memcmp(p, row, ROW))
+			|| (len == UW && !memcmp(p, uw, UW)) || len == 0;
+		printf("telcut wire line %u: %zu bytes%s %s\n", ++lines, len,
+			lf ? " +LF" : " (no LF)", whole ? "whole" : "CUT");
+		cut += !whole;
+		p += len + (lf ? 1 : 0);
+	}
+	printf("telcut: row_sent=%d uw_sent=%d tel_wto=%u cut_lines=%u\n",
+		(int)row_sent, (int)uw_sent, (unsigned)stats.write_timeouts, cut);
+	fflush(stdout); /* the RED abort must not swallow the wire listing */
+	assert(cut == 0); /* never a prefix on the wire */
+	assert(uw_sent);
+	/* This stall starts before the third chunk: once a row's first byte is
+	 * on the wire, the row is finished (the deadline only refuses a START). */
+	assert(row_sent && wire.size == ROW + 1 + UW + 1);
+	assert(!memcmp(wire.bytes, row, ROW) && wire.bytes[ROW] == '\n');
+	assert(!failure.resync && !failure.fail_count);
+	assert(stats.write_timeouts == 0);
+	puts("PASS telcut: a 2714-B row whose 2nd chunk stalls 250 ms arrives whole "
+		 "(no 2048-B prefix, no resync LF), the next update_worst intact");
 }
 
 /* SENDER STAGE INSTRUMENTATION (2026-09-08 wedge lane). The 2026-09-07
@@ -2217,6 +2874,18 @@ static void test_heartbeat_json_escapes_strings(void) {
 	assert(strstr(buf, "\"smig_spawners\":12"));
 	assert(strstr(buf, "\"smig_spawners_expected\":12"));
 	assert(strstr(buf, "\"smig_spawners_verified\":12"));
+	/* Payload policy is observable even before loading and outside dims runs. */
+	const char* profiles[] = {"split_play_8m", "split_dims_6m", "split_nether_death_3m"};
+	for(unsigned i = 0; i < sizeof profiles / sizeof *profiles; i++) {
+		for(unsigned enabled = 0; enabled < 2; enabled++) {
+			hb.world_loaded = false;
+			hb.world_payloads = enabled != 0;
+			n = hw_telemetry_format_heartbeat(buf, sizeof buf, "r", profiles[i], &hb);
+			assert(n < sizeof buf);
+			assert(strstr(buf, enabled ? "\"world_loaded\":false,\"wpay\":1,"
+								  : "\"world_loaded\":false,\"wpay\":0,"));
+		}
+	}
 }
 
 static bool g_worst_heartbeat_only;
@@ -2281,6 +2950,14 @@ static void test_heartbeat_lqd_wait_attribution(void) {
 }
 
 static void test_heartbeat_production_buffer_fits_full_payload(void) {
+	/* Widest first-stop record must fit beside the existing maximal fault
+	 * heartbeat without changing the sender/formatter buffer sizes. */
+	struct hw_light_stop stop = {
+		.reason = UINT32_MAX, .line = UINT32_MAX, .requested = UINT32_MAX,
+		.capacity = UINT32_MAX, .result = UINT32_MAX, .buffer = UINT32_MAX
+	};
+	memset(stop.site, 's', sizeof stop.site - 1);
+	hw_telemetry_light_stop(&stop);
 	struct hw_telemetry_heartbeat hb = {
 		.build_id = "abcdef0+_12.31",
 		.tick = 4294967295u,
@@ -2441,6 +3118,12 @@ static void test_heartbeat_production_buffer_fits_full_payload(void) {
 	hb.lqd[12] = 3; hb.lqd[13] = 0; /* v3 reserved schema slots */
 	size_t n = hw_telemetry_format_heartbeat(
 		buf, sizeof(buf),
+		"123456789012345678901234567890123456789012345678901234567890123",
+		"perf_stress_5m", &hb);
+	assert(n && n < sizeof buf && strlen(buf) == n);
+	assert(strstr(buf, "\"lfstop\":[4294967295,4294967295,4294967295,4294967295,4294967295,4294967295,"));
+	hw_telemetry_test_light_stop_reset();
+	n = hw_telemetry_format_heartbeat(buf, sizeof buf,
 		"123456789012345678901234567890123456789012345678901234567890123",
 		"perf_stress_5m", &hb);
 	fprintf(stderr, "max heartbeat bytes: %zu / %zu\n", n, sizeof(buf));
@@ -2952,8 +3635,8 @@ static void test_heartbeat_production_buffer_fits_full_payload(void) {
 		"\"rza\":[[4294967295,"));
 	assert(strstr(buf, "4294967295]],\"rzi\":[[4294967295,"));
 	/* M3 merged production measurement: pool/receipts + lqd v3,
-	 * with G9 pacing dormant, occupy 12,972 bytes. */
-	assert(n == 12972 && n < sizeof(buf) && strlen(buf) == n && buf[n - 1] == '}');
+	 * with G9 pacing dormant and wpay, occupy 12,981 bytes. */
+	assert(n == 12981 && n < sizeof(buf) && strlen(buf) == n && buf[n - 1] == '}');
 	assert(strstr(buf, ",\"pac\":[4294967295,4294967295,4294967295,4294967295,"
 		"4294967295,4294967295,4294967295,4294967295,4294967295]"));
 	assert(strstr(buf, ",\"dlo\":[4294967295,4294967295,4294967295,"));
@@ -3055,7 +3738,7 @@ static void test_heartbeat_production_buffer_fits_full_payload(void) {
 	size_t p2_pacing_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
 		"123456789012345678901234567890123456789012345678901234567890123",
 		"split_anchor_6m", &hb);
-	assert(p2_pacing_n == 13416 && sizeof buf - p2_pacing_n >= 200
+	assert(p2_pacing_n == 13425 && sizeof buf - p2_pacing_n >= 200
 		&& p2_pacing_n < sizeof buf && strlen(buf) == p2_pacing_n
 		&& buf[p2_pacing_n - 1] == '}');
 	printf("PASS maximal non-dims P2 + G9 pacing heartbeat: %zu / %u bytes\n",
@@ -3090,12 +3773,64 @@ static void test_heartbeat_production_buffer_fits_full_payload(void) {
 	assert(dims_n > p2_n && dims_n + 200 < sizeof buf
 		&& strlen(buf) == dims_n && buf[dims_n - 1] == '}');
 	/* M3: saturated P2 + dims pool + lqd v3, pacing dormant. */
-	assert(sizeof buf == HW_TELEMETRY_HEARTBEAT_LINE_SIZE && dims_n == 13533);
+	assert(sizeof buf == HW_TELEMETRY_HEARTBEAT_LINE_SIZE && dims_n == 13542);
+	/* JOIN-BOUND: the guest_join row is absent unless a Join waits (legacy
+	 * bytes above), exact when present, and fits beside this widest line. */
+	assert(!strstr(buf, "\"guest_join\""));
+	hb.guest_join_valid = true;
+	hb.guest_join[0] = 4; hb.guest_join[1] = 8; hb.guest_join[2] = 599;
+	size_t gj_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
+		"123456789012345678901234567890123456789012345678901234567890123",
+		"split_dims_6m", &hb);
+	assert(strstr(buf, ",\"guest_join\":[4,8,599]") && buf[gj_n - 1] == '}');
+	assert(gj_n == dims_n + strlen(",\"guest_join\":[4,8,599]"));
+	hb.guest_join[0] = UINT32_MAX; hb.guest_join[1] = UINT32_MAX; hb.guest_join[2] = UINT32_MAX;
+	gj_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
+		"123456789012345678901234567890123456789012345678901234567890123",
+		"split_dims_6m", &hb);
+	assert(gj_n + 200 < sizeof buf && strlen(buf) == gj_n && buf[gj_n - 1] == '}');
+	printf("PASS JOIN-BOUND guest_join row: absent when idle, exact, widest line %zu / %zu\n",
+		gj_n, sizeof buf);
+	/* JOIN-BOUND: the join_fault row is absent until a fault is counted,
+	 * exact when present, and fits beside the widest line and guest_join. */
+	assert(!strstr(buf, "\"join_fault\""));
+	hb.join_fault_valid = true;
+	hb.join_fault[0] = UINT32_MAX; hb.join_fault[1] = UINT32_MAX; hb.join_fault[2] = UINT32_MAX;
+	size_t jf_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
+		"123456789012345678901234567890123456789012345678901234567890123",
+		"split_dims_6m", &hb);
+	assert(jf_n == gj_n + strlen(",\"join_fault\":[4294967295,4294967295,4294967295]"));
+	assert(strstr(buf, ",\"guest_join\":[4294967295,4294967295,4294967295],\"join_fault\":[4294967295,4294967295,4294967295]"));
+	assert(jf_n + 200 < sizeof buf && strlen(buf) == jf_n && buf[jf_n - 1] == '}');
+	hb.join_fault[0] = 1; hb.join_fault[1] = 0; hb.join_fault[2] = 2;
+	(void)hw_telemetry_format_heartbeat(buf, sizeof buf,
+		"123456789012345678901234567890123456789012345678901234567890123",
+		"split_dims_6m", &hb);
+	assert(strstr(buf, ",\"join_fault\":[1,0,2]"));
+	puts("PASS JOIN-BOUND join_fault row: absent until a fault, exact, fits the widest line");
+	hb.join_fault_valid = false;
+	memset(hb.join_fault, 0, sizeof hb.join_fault);
+	hb.guest_join_valid = false;
+	memset(hb.guest_join, 0, sizeof hb.guest_join);
 	{
 		const char* first = strstr(buf, "\"column_pool_used\"");
 		assert(first && !strstr(first + 1, "\"column_pool_used\""));
 		assert(!strstr(buf, "\"dlo\"")); /* never beside the dims block */
 		assert(strstr(buf, ",\"cpv\":3,\"cps\":["));
+		/* P2FIRST: order 0 (above) never names the field; order 1 adds
+		 * exactly ,"dims_order":1 after wslot_v1 and still fits. */
+		assert(!strstr(buf, "dims_order"));
+		hb.dims.order = 1;
+		size_t order_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
+			"123456789012345678901234567890123456789012345678901234567890123",
+			"split_dims_6m", &hb);
+		assert(order_n == dims_n + 15 && order_n + 200 < sizeof buf);
+		assert(strstr(buf, ",\"wslot_v1\":-2147483648,\"dims_order\":1,"));
+		hb.dims.order = 0;
+		dims_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
+			"123456789012345678901234567890123456789012345678901234567890123",
+			"split_dims_6m", &hb);
+		assert(dims_n == 13542 && !strstr(buf, "dims_order"));
 	}
 	/* New opt-in field must fit alongside the existing maximal dims payload. */
 	hb.g9p_present = true;
@@ -3105,7 +3840,33 @@ static void test_heartbeat_production_buffer_fits_full_payload(void) {
 		"split_anchor_6m", &hb);
 	assert(pacing_n < sizeof buf && strlen(buf) == pacing_n && buf[pacing_n-1] == '}');
 	assert(strstr(buf, "\"g9p_v\":1"));
-	assert(pacing_n == 13795 && sizeof buf - pacing_n >= 200);
+	assert(pacing_n == 13804 && sizeof buf - pacing_n >= 200);
+	/* MEMLEAK attribution must fit the real saturated split+pacing record,
+	 * including UINT32_MAX counters, without widening any transport slot. */
+	hb.mem1_census_valid = true;
+	for(unsigned i = 0; i < 4; i++) hb.mem1_owner_bytes[i] = UINT32_MAX;
+	hb.heap_column_bytes = hb.heap_light_bytes = UINT32_MAX;
+	size_t census_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
+		"123456789012345678901234567890123456789012345678901234567890123",
+		"split_anchor_6m", &hb);
+	assert(census_n > pacing_n && census_n < sizeof buf);
+	assert(strlen(buf) == census_n && buf[census_n - 1] == '}');
+	assert(strstr(buf, "\"m1k\":[4194304,4194304,4194304,4194304,4194304,4194304]"));
+	hw_telemetry_light_stop(&stop);
+	size_t stop_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
+		"123456789012345678901234567890123456789012345678901234567890123",
+		"split_anchor_6m", &hb);
+	assert(stop_n > census_n && stop_n < sizeof buf && strlen(buf) == stop_n
+		&& buf[stop_n - 1] == '}' && strstr(buf, "\"lfstop\":["));
+	fprintf(stderr, "PASS LFREASON maximum census+stop: %zu / %zu bytes\n", stop_n, sizeof buf);
+	hw_telemetry_test_light_stop_reset();
+	/* Like snprintf, the formatter returns the required length on truncation;
+	 * its caller refuses records whose required length reaches capacity. */
+	assert(hw_telemetry_format_heartbeat(buf, census_n,
+		"123456789012345678901234567890123456789012345678901234567890123",
+		"split_anchor_6m", &hb) == census_n && strlen(buf) == census_n - 1);
+	fprintf(stderr, "PASS MEMLEAK maximum census: %zu / %zu bytes\n", census_n, sizeof buf);
+	hb.mem1_census_valid = false;
 	hb.g9_lease = (struct g9_priority_lease){.enabled=true, .cancelled=true,
 		.stats={.acquired=UINT32_MAX, .restored=UINT32_MAX, .cancelled=UINT32_MAX,
 		.faults=UINT32_MAX, .lease_pops=UINT32_MAX, .pops_max=UINT32_MAX,
@@ -3118,6 +3879,47 @@ static void test_heartbeat_production_buffer_fits_full_payload(void) {
 	/* OFF keeps its original 200-B spare. The fixed-width ON record uses
 	 * that reserved space, with an exact worst-case bound and no cap growth. */
 	assert(lease_n == pacing_n + 142 && lease_n + 50 < sizeof buf && strlen(buf) == lease_n);
+	hb.mem1_census_valid = true;
+	size_t combined_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
+		"123456789012345678901234567890123456789012345678901234567890123",
+		"split_anchor_6m", &hb);
+	assert(combined_n == lease_n + 56 && combined_n < sizeof buf
+		&& strlen(buf) == combined_n && buf[combined_n - 1] == '}');
+	/* PAYLOADS-TELEMETRY: updated frozen formatter adds only 9-byte wpay.
+	 * Includes lease + pacing + census.
+	 * Pin every serialized byte with FNV-1a as well as the exact slot budget. */
+	uint64_t saturated_hash = UINT64_C(14695981039346656037);
+	for(size_t i = 0; i < combined_n; i++)
+		saturated_hash = (saturated_hash ^ (unsigned char)buf[i]) * UINT64_C(1099511628211);
+	fprintf(stderr, "ZLIBPOOL saturated HEAD: %zu bytes, fnv1a=%llu\n",
+		combined_n, (unsigned long long)saturated_hash);
+	assert(combined_n == 14002 && sizeof buf == 14004);
+	if(g_worst_heartbeat_only) printf("ZLIBPOOL_SATURATED:%s\n", buf);
+	assert(saturated_hash == UINT64_C(6178021620799679263));
+	{
+		/* PERF-STALL tail at full width (13 + 7 x UINT32_MAX, paused false):
+		 * the saturated record has 1 B spare, so no piece fits and the line is
+		 * the same 14,002 bytes (same hash), never the OVERFLOW substitute. */
+		for(unsigned k = 0; k < 13; k++) hb.tks[k] = UINT32_MAX;
+		for(unsigned k = 0; k < 7; k++) hb.srv_why[k] = UINT32_MAX;
+		for(unsigned k = 0; k < 12; k++) hb.fxs[k] = UINT32_MAX; /* C76 */
+		hb.paused = false;
+		size_t tail_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
+			"123456789012345678901234567890123456789012345678901234567890123",
+			"split_anchor_6m", &hb);
+		uint64_t tail_hash = UINT64_C(14695981039346656037);
+		for(size_t i = 0; i < tail_n; i++)
+			tail_hash = (tail_hash ^ (unsigned char)buf[i]) * UINT64_C(1099511628211);
+		assert(tail_n == 14002 && strlen(buf) == tail_n && tail_hash == saturated_hash);
+		assert(!strstr(buf, "\"paused\"") && !strstr(buf, "\"overflow\"")
+			&& !strstr(buf, "\"fxs\""));
+		fprintf(stderr, "PASS PERF-STALL full-width tail on the saturated record: %zu / %zu (left out)\n",
+			tail_n, sizeof buf);
+		memset(hb.tks, 0, sizeof hb.tks);
+		memset(hb.srv_why, 0, sizeof hb.srv_why);
+		memset(hb.fxs, 0, sizeof hb.fxs);
+	}
+	hb.mem1_census_valid = false;
 	assert(strstr(buf, "\"g9l_v\":2,\"g9l\":[4294967295,4294967295,4294967295"));
 	assert(strstr(buf, ",4294967295,15]"));
 	hb.g9_lease.enabled = false;
@@ -3125,6 +3927,37 @@ static void test_heartbeat_production_buffer_fits_full_payload(void) {
 		"123456789012345678901234567890123456789012345678901234567890123",
 		"split_anchor_6m", &hb) == pacing_n);
 	assert(!strstr(buf, "\"g9l\""));
+	{
+		/* PERF-STALL tail at full width beside the 13,795 B pacing record:
+		 * "paused" (+15) and "srv_why" (+89) fit whole; the 151 B "tks" piece
+		 * would not, so it is left out whole -- priority order, no truncation. */
+		for(unsigned k = 0; k < 13; k++) hb.tks[k] = UINT32_MAX;
+		for(unsigned k = 0; k < 7; k++) hb.srv_why[k] = UINT32_MAX;
+		for(unsigned k = 0; k < 12; k++) hb.fxs[k] = UINT32_MAX; /* C76: left out too */
+		size_t tail_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
+			"123456789012345678901234567890123456789012345678901234567890123",
+			"split_anchor_6m", &hb);
+		assert(tail_n == pacing_n + 15 + 89 && tail_n < sizeof buf
+			&& strlen(buf) == tail_n && buf[tail_n - 1] == '}');
+		assert(strstr(buf, ",\"paused\":false,\"srv_why\":[4294967295,"));
+		assert(!strstr(buf, "\"tks\"") && !strstr(buf, "\"fxs\""));
+		memset(hb.fxs, 0, sizeof hb.fxs);
+		/* With the line 151 B shorter (no g9p) the full-width tks fits too. */
+		hb.g9p_present = false;
+		size_t all_n = hw_telemetry_format_heartbeat(buf, sizeof buf,
+			"123456789012345678901234567890123456789012345678901234567890123",
+			"split_anchor_6m", &hb);
+		assert(all_n < sizeof buf && strlen(buf) == all_n && buf[all_n - 1] == '}');
+		assert(strstr(buf, ",\"tks\":[4294967295,") && strstr(buf, "\"paused\":false"));
+		fprintf(stderr, "PASS PERF-STALL tail: pacing %zu -> %zu (tks left out), no g9p %zu with tks\n",
+			pacing_n, tail_n, all_n);
+		hb.g9p_present = true;
+		memset(hb.tks, 0, sizeof hb.tks);
+		memset(hb.srv_why, 0, sizeof hb.srv_why);
+		assert(hw_telemetry_format_heartbeat(buf, sizeof buf,
+			"123456789012345678901234567890123456789012345678901234567890123",
+			"split_anchor_6m", &hb) == pacing_n);
+	}
 	/* L225 must preserve the same production-slot spare floor with window
 	 * FPS present, not only with legacy callers. "wf" replaces "fps". */
 	hb.fps_window_present = true;
@@ -3201,8 +4034,8 @@ static void test_heartbeat_production_buffer_fits_full_payload(void) {
 	 * new field cannot land without re-measuring here) and as the >= 200 B
 	 * floor (so a future editor who updates the exact figure cannot walk past
 	 * the floor without tripping the inequality that states it). */
-	/* M3: 13,995 - 12,972 = 1,023 bytes on the non-dims line. */
-	assert(n == 12972 && sizeof(buf) - n == 1023);
+	/* M3: 14,004 - 12,981 = 1,023 bytes on the non-dims line. */
+	assert(n == 12981 && sizeof(buf) - n == 1023);
 	assert(sizeof(buf) - n >= 200);
 	/* The per-frame anchor list is INSIDE that worst case, not an addition to
 	 * it: the formatter's list is bounded by HW_ANCHOR_FRAME_CAP, every entry
@@ -3612,6 +4445,49 @@ static void test_heartbeat_reports_truncation_for_small_buffer(void) {
 	assert(buf[sizeof(buf) - 1] == '\0');
 }
 
+/* PERF-STALL part 2: tks / srv_why / paused. All-zero = absent (old rows
+ * byte-identical); in-world beats carry an explicit "paused" bool, because
+ * the collector judges server_time_stalled only on "paused": false. The
+ * three are the line's best-effort tail (worst-case fit: see
+ * test_heartbeat_production_buffer_fits_full_payload). */
+static void test_heartbeat_perf_stall_split(void) {
+	struct hw_telemetry_heartbeat hb = {.tick = 1, .storage_enabled = true};
+	static char buf[HW_TELEMETRY_HEARTBEAT_LINE_SIZE];
+	hw_telemetry_format_heartbeat(buf, sizeof buf, "run", "split_play_8m", &hb);
+	assert(!strstr(buf, "\"tks\"") && !strstr(buf, "\"srv_why\"")
+		&& !strstr(buf, "\"paused\""));
+	for(unsigned k = 0; k < 13; k++) hb.tks[k] = 100u + k;
+	hb.srv_why[0] = 20; hb.srv_why[1] = 21; hb.srv_why[6] = 3;
+	size_t n = hw_telemetry_format_heartbeat(buf, sizeof buf, "run", "split_play_8m", &hb);
+	assert(n == strlen(buf) && buf[n - 1] == '}');
+	assert(strstr(buf, ",\"paused\":false,\"srv_why\":[20,21,0,0,0,0,3],"
+		"\"tks\":[100,101,102,103,104,105,106,107,108,109,110,111,112]}"));
+	memset(hb.tks, 0, sizeof hb.tks);
+	memset(hb.srv_why, 0, sizeof hb.srv_why);
+	hb.paused = true;
+	hw_telemetry_format_heartbeat(buf, sizeof buf, "run", "split_play_8m", &hb);
+	assert(strstr(buf, "\"paused\":true") && !strstr(buf, "\"tks\""));
+	assert(!strstr(buf, "\"fxs\""));
+	/* C76: "fxs" alone makes an in-world beat (explicit paused) and is the
+	 * last piece; at full width all four pieces fit a short record whole. */
+	hb.paused = false;
+	for(unsigned k = 0; k < 12; k++) hb.fxs[k] = 200u + k;
+	n = hw_telemetry_format_heartbeat(buf, sizeof buf, "run", "split_play_8m", &hb);
+	assert(n == strlen(buf) && buf[n - 1] == '}');
+	assert(strstr(buf, ",\"paused\":false,\"fxs\":[200,201,202,203,204,205,206,207,208,209,210,211]}"));
+	for(unsigned k = 0; k < 13; k++) hb.tks[k] = UINT32_MAX;
+	for(unsigned k = 0; k < 7; k++) hb.srv_why[k] = UINT32_MAX;
+	for(unsigned k = 0; k < 12; k++) hb.fxs[k] = UINT32_MAX;
+	size_t full_n = hw_telemetry_format_heartbeat(buf, sizeof buf, "run", "split_play_8m", &hb);
+	assert(full_n == strlen(buf) && buf[full_n - 1] == '}');
+	const char* fxs = strstr(buf, ",\"fxs\":[4294967295,");
+	const char* tks = strstr(buf, ",\"tks\":[4294967295,");
+	assert(fxs && tks && tks < fxs && strlen(fxs) == 141u);
+	memset(hb.tks, 0, sizeof hb.tks);
+	memset(hb.srv_why, 0, sizeof hb.srv_why);
+	memset(hb.fxs, 0, sizeof hb.fxs);
+	puts("PASS heartbeat PERF-STALL tks/srv_why/paused/fxs: absent when zero, explicit bool in-world, fxs last");
+}
 static void test_heartbeat_device_uptime(void) {
 	struct hw_telemetry_heartbeat hb = {.tick = 1};
 	char first[HW_TELEMETRY_HEARTBEAT_LINE_SIZE];
@@ -3708,6 +4584,301 @@ static void init_capture_telemetry(struct sink_capture* cap) {
 	hw_telemetry_test_set_sink(capture_line, cap);
 }
 
+/* Count only this caller: the async sender also reads the wrapped clock. */
+static __thread unsigned wait_clock_calls;
+ptime_t __real_time_get(void);
+ptime_t __wrap_time_get(void) {
+	wait_clock_calls++;
+	return __real_time_get();
+}
+
+static uint32_t travel_g9_now;
+static uint32_t travel_g9_clock(void) { return travel_g9_now; }
+static void test_travel_g9_mapping(void) {
+	assert(G9WT_PHASES == 23 && WDS_TRAVEL == G9WT_PHASES);
+	g9_worst_tick_test_clock(travel_g9_clock);
+	g9_worst_tick_configure(true);
+	travel_g9_now = 1000;
+	g9_worst_tick_begin();
+	for(unsigned p = 0; p < G9WT_PHASES; p++) {
+		watchdog_phase_srv(p);
+		travel_g9_now += 10;
+		watchdog_phase_srv(WDS_TRAVEL);
+		assert(watchdog_phase_srv_current() == WDS_TRAVEL);
+		travel_g9_now += 20; /* Travel stays charged to its enclosing G9 phase. */
+		watchdog_phase_srv(p);
+	}
+	g9_worst_tick_components(1, 1, 0, 0);
+	g9_worst_tick_end();
+	struct g9_worst_tick_rec r;
+	assert(g9_worst_tick_take(&r));
+	uint32_t sum = 0;
+	for(unsigned p = 0; p < G9WT_PHASES; p++) {
+		assert(r.ph_pre[p] == 30 && !r.ph_post[p]);
+		sum += r.ph_pre[p];
+	}
+	assert(sum == r.tick_us && !r.gap_us);
+	g9_worst_tick_configure(false); g9_worst_tick_test_clock(NULL);
+	puts("PASS TRAVEL separately labelled; all 23 enclosing G9 phases account completely");
+}
+
+#if CW_TEST_PROFILES
+static void test_main_wait_off_clock(void) {
+	hw_telemetry_shutdown();
+	thread_g9_lease_configure(false, 2000, 200);
+	thread_stripe_phase(THREAD_STRIPE_MAIN, 1);
+	struct thread_mutex mutex; struct thread_cond cond; struct thread_channel queue;
+	assert(thread_mutex_init(&mutex) && thread_cond_init(&cond) && tchannel_init(&queue, 1));
+	wait_clock_calls = 0;
+	thread_mutex_lock(&mutex); thread_mutex_unlock(&mutex);
+	thread_msleep(0);
+	assert(tchannel_send(&queue, &mutex, false));
+	void* msg = NULL;
+	assert(tchannel_receive(&queue, &msg, false) && msg == &mutex);
+	thread_mutex_lock(&mutex);
+	assert(!thread_cond_timedwait(&cond, &mutex, 1));
+	thread_mutex_unlock(&mutex);
+	assert(!wait_clock_calls && "telemetry OFF must not read the diagnostic clock");
+	tchannel_close(&queue); thread_cond_destroy(&cond); thread_mutex_destroy(&mutex);
+}
+
+static void test_main_wait_diag(void) {
+	struct sink_capture cap;
+	init_capture_telemetry(&cap);
+	thread_stripe_phase(THREAD_STRIPE_MAIN, 1);
+	struct thread_mutex mutex;
+	struct thread_cond cond;
+	assert(thread_mutex_init(&mutex) && thread_cond_init(&cond));
+	thread_mutex_lock(&mutex);
+	assert(!thread_cond_timedwait(&cond, &mutex, 120));
+	thread_mutex_unlock(&mutex);
+	thread_msleep(180); /* A later, longer wait must win with its own kind. */
+	hw_telemetry_test_diag_frame(59999, true);
+	assert(!cap.count && !hw_telemetry_diag_pending(HW_DIAG_MAIN_WAIT));
+	/* Retained through a disconnected frame and a failed sender offer. */
+	hw_telemetry_test_diag_frame(60000, false);
+	assert(hw_telemetry_diag_pending(HW_DIAG_MAIN_WAIT));
+	int refused = 0;
+	hw_telemetry_test_set_sink(reject_line, &refused);
+	hw_telemetry_test_diag_frame(62000, true);
+	assert(refused == 1 && hw_telemetry_diag_pending(HW_DIAG_MAIN_WAIT));
+	hw_telemetry_test_set_sink(capture_line, &cap);
+	hw_telemetry_test_diag_frame(64000, true);
+	assert(cap.count == 1 && !hw_telemetry_diag_pending(HW_DIAG_MAIN_WAIT));
+	assert(strstr(cap.lines[0], "\"event\":\"main_wait\""));
+	assert(strstr(cap.lines[0], "\"call\":\"thread_msleep\""));
+	assert(strstr(cap.lines[0], "\"n\":2") && strstr(cap.lines[0], "\"lost\":1"));
+	assert(strstr(cap.lines[0], "\"object\":") && strstr(cap.lines[0], "\"us\":"));
+	thread_msleep(120);
+	assert(!hw_telemetry_diag_pending(HW_DIAG_MAIN_WAIT)); /* minute rate */
+	thread_cond_destroy(&cond); thread_mutex_destroy(&mutex);
+	hw_telemetry_test_set_sink(NULL, NULL); hw_telemetry_shutdown();
+}
+
+/* The slow mutex path still times MAIN, and a worker's sleep is excluded. */
+struct main_wait_lock_fixture { struct thread_mutex mutex; uint32_t held; };
+static void* main_wait_lock_worker(void* arg) {
+	struct main_wait_lock_fixture* f = arg;
+	thread_stripe_phase(THREAD_STRIPE_SERVER, 1);
+	thread_mutex_lock(&f->mutex);
+	__atomic_store_n(&f->held, 1, __ATOMIC_RELEASE);
+	thread_msleep(220);
+	thread_mutex_unlock(&f->mutex);
+	return NULL;
+}
+static void test_main_wait_contended_mutex(void) {
+	struct sink_capture cap; init_capture_telemetry(&cap);
+	thread_stripe_phase(THREAD_STRIPE_MAIN, 1);
+	struct main_wait_lock_fixture f = {0};
+	assert(thread_mutex_init(&f.mutex));
+	struct thread worker;
+	assert(thread_create(&worker, main_wait_lock_worker, &f, 64));
+	while(!__atomic_load_n(&f.held, __ATOMIC_ACQUIRE)) thread_msleep(1);
+	thread_mutex_lock(&f.mutex); thread_mutex_unlock(&f.mutex);
+	thread_join(&worker);
+	hw_telemetry_test_diag_frame(60000, true);
+	assert(cap.count == 1 && strstr(cap.lines[0], "\"call\":\"mutex_lock\""));
+	assert(strstr(cap.lines[0], "\"n\":1") && strstr(cap.lines[0], "\"lost\":0"));
+	thread_mutex_destroy(&f.mutex); hw_telemetry_shutdown();
+}
+
+static unsigned wrapper_waits;
+static const char* wrapper_call;
+static const void* wrapper_object;
+static void wrapper_note(const char* call, const void* object, const char* name,
+	uint32_t holder, uint32_t us) {
+	(void)name; (void)holder;
+	assert(us >= 100000);
+	wrapper_waits++; wrapper_call = call; wrapper_object = object;
+}
+struct wait_wrapper_fixture {
+	struct thread_mutex mutex;
+	struct thread_cond cond;
+	struct thread_channel channel;
+	unsigned action;
+};
+static void* wait_wrapper_worker(void* arg) {
+	struct wait_wrapper_fixture* f = arg;
+	thread_stripe_phase(THREAD_STRIPE_SERVER, 1);
+	thread_msleep(150);
+	void* msg = NULL;
+	if(f->action == 0) assert(tchannel_send(&f->channel, f, true));
+	if(f->action == 1) assert(tchannel_receive(&f->channel, &msg, true) && msg == f);
+	if(f->action == 2) {
+		thread_mutex_lock(&f->mutex); thread_cond_signal(&f->cond);
+		thread_mutex_unlock(&f->mutex);
+	}
+	return NULL;
+}
+static void test_main_wait_wrappers(void) {
+	for(unsigned lease = 0; lease < 2; lease++) for(unsigned on = 0; on < 2; on++) {
+		thread_g9_lease_configure(lease, 2000, 200);
+		thread_stripe_phase(THREAD_STRIPE_MAIN, 1);
+		thread_main_wait_observer(on ? wrapper_note : NULL);
+		struct wait_wrapper_fixture f = {0};
+		assert(thread_mutex_init(&f.mutex) && thread_cond_init(&f.cond)
+			&& tchannel_init(&f.channel, 1));
+		wait_clock_calls = wrapper_waits = 0;
+		thread_mutex_lock(&f.mutex); thread_mutex_unlock(&f.mutex);
+		assert(tchannel_send(&f.channel, &f, false));
+		void* msg = NULL;
+		assert(tchannel_receive(&f.channel, &msg, false) && msg == &f);
+		assert(!wait_clock_calls && !wrapper_waits); /* uncontended ON and OFF */
+		const char* calls[] = {"channel_receive", "channel_send", "cond_wait", "thread_join"};
+		for(f.action = 0; f.action < 4; f.action++) {
+			struct thread worker;
+			if(f.action == 1) assert(tchannel_send(&f.channel, &f, false));
+			if(f.action == 2) thread_mutex_lock(&f.mutex);
+			assert(thread_create(&worker, wait_wrapper_worker, &f, 64));
+			wrapper_waits = 0;
+			if(f.action == 0) assert(tchannel_receive(&f.channel, &msg, true) && msg == &f);
+			if(f.action == 1) assert(tchannel_send(&f.channel, &f, true));
+			if(f.action == 2) { thread_cond_wait(&f.cond, &f.mutex); thread_mutex_unlock(&f.mutex); }
+			if(f.action == 3) thread_join(&worker);
+			assert(wrapper_waits == on);
+			const void* object = f.action < 2 ? (const void*)&f.channel
+				: f.action == 2 ? (const void*)&f.cond : (const void*)&worker;
+			if(on) assert(!strcmp(wrapper_call, calls[f.action]) && wrapper_object == object);
+			if(f.action != 3) thread_join(&worker);
+			if(f.action == 1) assert(tchannel_receive(&f.channel, &msg, false) && msg == &f);
+		}
+		thread_main_wait_observer(NULL);
+		tchannel_close(&f.channel); thread_cond_destroy(&f.cond); thread_mutex_destroy(&f.mutex);
+	}
+	thread_g9_lease_configure(false, 2000, 200);
+	puts("PASS waits: channel delivery, condition signal, join; observer/lease ON and OFF");
+}
+#endif
+static void test_travel_raw_admission(void) {
+	struct sink_capture cap; init_capture_telemetry(&cap);
+	struct hw_travel_diag commit = {.up_ms=UINT64_MAX, .total_us=UINT64_MAX,
+		.seq=UINT32_MAX, .lost=UINT32_MAX, .us={UINT32_MAX,UINT32_MAX,UINT32_MAX,
+		UINT32_MAX,UINT32_MAX,UINT32_MAX}, .chunks=UINT32_MAX, .bytes=UINT32_MAX,
+		.reason="guest_travel", .ok=false};
+	struct hw_travel_diag destination = commit;
+	destination.reason = "destination";
+	assert(hw_telemetry_diag_stage(HW_DIAG_TRAVEL | HW_DIAG_RAW, (const char*)&commit));
+	assert(hw_telemetry_diag_stage(HW_DIAG_TRAVEL_DESTINATION | HW_DIAG_RAW, (const char*)&destination));
+	int refused=0; hw_telemetry_test_set_sink(reject_line, &refused);
+	hw_telemetry_test_diag_frame(0, true);
+	assert(refused==1 && hw_telemetry_diag_pending(HW_DIAG_TRAVEL_DESTINATION));
+	hw_telemetry_test_set_sink(capture_line, &cap);
+	hw_telemetry_test_diag_frame(2000, true);
+	hw_telemetry_test_diag_frame(4000, true);
+	assert(cap.count==2 && strstr(cap.lines[0], "destination"));
+	char expected[HW_TRAVEL_LINE_SIZE];
+ unsigned u = UINT32_MAX;
+ int n = snprintf(expected, sizeof expected, HW_TRAVEL_FORMAT,
+  (unsigned long long)UINT64_MAX, u, u, "guest_travel", "false",
+  u, u, u, u, u, u, (unsigned long long)UINT64_MAX, u, u);
+ /* The observer appends run_id before the final brace. Compare every
+  * original payload byte before that insertion. */
+ assert(n==394 && !strncmp(cap.lines[1], expected, (size_t)n-1));
+	assert(strstr(cap.lines[1], "\"payload_bytes\":4294967295"));
+	assert(!hw_telemetry_diag_pending(HW_DIAG_TRAVEL) && !hw_telemetry_diag_pending(HW_DIAG_TRAVEL_DESTINATION));
+	hw_telemetry_shutdown();
+}
+/* TRAVEL-FIX: the presentation row, saturated (every field at its widest,
+ * all samples) and empty (no sample), through main's real admission. */
+static void test_present_raw_admission(void) {
+	struct sink_capture cap; init_capture_telemetry(&cap);
+	static struct hw_present_diag full, none;
+	memset(&full, 0xFF, sizeof full);
+	full.samples = HW_PRESENT_SAMPLES;
+	none = (struct hw_present_diag){.up_ms=5, .seq=1, .token=3, .frames=120,
+		.gap_max_us=16683, .total_us=2000000};
+	/* PRESENT-FIX: one mailbox; the second row follows when the first left. */
+	assert(hw_telemetry_diag_stage(HW_DIAG_PRESENT | HW_DIAG_RAW, (const char*)&full));
+	assert(!hw_telemetry_diag_stage(HW_DIAG_PRESENT | HW_DIAG_RAW, (const char*)&none));
+	hw_telemetry_test_diag_frame(0, true);
+	assert(hw_telemetry_diag_stage(HW_DIAG_PRESENT | HW_DIAG_RAW, (const char*)&none));
+	hw_telemetry_test_diag_frame(2000, true);
+	assert(cap.count==2);
+	static const char head[] = "{\"event\":\"travel_present\",\"v\":1,\"up_ms\":18446744073709551615,";
+	assert(!strncmp(cap.lines[0], head, sizeof head - 1));
+	assert(strstr(cap.lines[0], "\"gap_max_us\":4294967295,\"total_us\":4294967295,\"s\":[[4294967295,"));
+	unsigned words = 0;
+	for(const char* p = strstr(cap.lines[0], "\"s\":["); p && (p = strstr(p, "4294967295")); p += 10) words++;
+	assert(words == HW_PRESENT_SAMPLES * HW_PRESENT_WORDS);
+	assert(strstr(cap.lines[0], "4294967295]]") && strlen(cap.lines[0]) < HW_PRESENT_LINE_SIZE + 64);
+	assert(strstr(cap.lines[1], "\"token\":3,\"late\":0,\"frames\":120,\"gap_max_us\":16683,\"total_us\":2000000,\"s\":[]"));
+	assert(!hw_telemetry_diag_pending(HW_DIAG_PRESENT));
+	hw_telemetry_shutdown();
+	puts("PASS travel_present row: saturated and empty");
+}
+
+static void test_travel_wait_line_bounds(void) {
+	struct { char travel[HW_TRAVEL_LINE_SIZE]; char guard; } a = {{0}, 'X'};
+	struct { char wait[HW_MAIN_WAIT_LINE_SIZE]; char guard; } b = {{0}, 'Y'};
+	unsigned u = UINT32_MAX;
+	int n = snprintf(a.travel, sizeof a.travel, HW_TRAVEL_FORMAT,
+		(unsigned long long)UINT64_MAX, u, u, "guest_travel", "false",
+		u, u, u, u, u, u, (unsigned long long)UINT64_MAX, u, u);
+	assert(n == 394 && n < sizeof a.travel && a.guard == 'X');
+	n = snprintf(b.wait, sizeof b.wait, HW_MAIN_WAIT_FORMAT,
+		(unsigned long long)UINT64_MAX, u, u, u, "channel_receive",
+		(const void*)UINTPTR_MAX, "column_backing", u, u);
+	assert(n > 0 && n <= 222 && n < sizeof b.wait && b.guard == 'Y');
+	printf("PASS maximal travel=394/400 main_wait=%d/240 bytes (plus NUL)\n", n);
+}
+
+/* B4 N5: an otherwise healthy sender can have all three observer slots
+ * occupied at the first portal marker. Critical race evidence must survive. */
+static void test_s4_marker_backpressure(void) {
+	struct hw_telemetry_config cfg = {.enabled=true, .run_id="b4_s4_n5_replay",
+		.profile="split_portal_quit_4m", .host="pull", .port=39017, .pull=true};
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_test_async_sender_begin();
+	for(unsigned i=0;i<3;i++)
+		assert(hw_telemetry_emit_observer("{\"event\":\"rpc_watch\"}"));
+	assert(hw_telemetry_emit_portal_quit_server("unload_seen",439,"not_begun")
+		&& "S4 critical server witness must survive ordinary ring backpressure");
+	const char* marker = "{\"event\":\"split_portal_quit\",\"seq\":1,\"marker\":\"portal_lit\",\"up_ms\":38071,\"tick\":359,\"remaining_ticks\":0,\"ok\":true}";
+	assert(hw_telemetry_emit_portal_quit(marker));
+	assert(!hw_telemetry_portal_quit_pump());
+	assert(!hw_telemetry_portal_quit_pump());
+	assert(hw_telemetry_test_async_sender_drops() == 0);
+	struct async_wire_capture capture = {0};
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 3);
+	assert(hw_telemetry_portal_quit_pump());
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 2);
+	assert(strstr(capture.bytes, "\"up_ms\":38071,\"tick\":359"));
+	assert(strstr(capture.bytes, "\"marker\":\"unload_seen\""));
+	assert(hw_telemetry_portal_quit_pump());
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 0);
+	for(unsigned i=0;i<3;i++)
+		assert(hw_telemetry_emit_observer("{\"event\":\"rpc_watch\"}"));
+	hw_telemetry_emit_dump("TEST", "fill last FIFO slot", false);
+	assert(hw_telemetry_try_emit_profile_done("ok")); /* retained outside full FIFO */
+	assert(!hw_telemetry_quiesced());
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 6);
+	assert(hw_telemetry_try_emit_profile_done("ok")); /* idempotent */
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send, &capture) == 0);
+	assert(strstr(capture.bytes, "\"event\":\"profile_done\""));
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_shutdown();
+}
+
 static void test_portal_quit_server_marker_wire(void) {
 	struct sink_capture cap = {0};
 	struct hw_telemetry_config cfg = {
@@ -3723,6 +4894,7 @@ static void test_portal_quit_server_marker_wire(void) {
 	uint32_t clock_after = hw_telemetry_portal_quit_up_ms();
 	assert(hw_telemetry_emit_portal_quit_server(
 		"unload_dropped_at_barrier", 81, "barrier"));
+	assert(hw_telemetry_portal_quit_pump());
 	assert(cap.count == 2);
 	assert(strstr(cap.lines[0], "\"marker\":\"unload_seen\""));
 	assert(strstr(cap.lines[0], "\"switch\":\"begun\""));
@@ -3745,18 +4917,15 @@ static void test_portal_quit_frame_clock_source(void) {
 	/* Check the main-loop call site: its ctx feeds every ordinary client
 	 * marker, while Confirm/Switch/server use this telemetry helper. */
 	char path[1024];
-	assert(snprintf(path, sizeof path, "%s", __FILE__) > 0);
-	char* slash = strrchr(path, '/');
-	char* backslash = strrchr(path, '\\');
-	if(!slash || (backslash && backslash > slash)) slash = backslash;
-	assert(slash);
-	assert(snprintf(slash + 1, sizeof path - (size_t)(slash + 1 - path),
-		"../source/main.c") > 0);
+	TEST_SOURCE_PATH(path, "source/main.c");
 	FILE* source = fopen(path, "r");
 	assert(source);
 	char line[512];
-	bool in_frame_call = false, found = false;
+	bool in_frame_call = false, found = false, snapshot = false, pane = false;
 	while(fgets(line, sizeof line, source)) {
+		if(strstr(line, "hw_telemetry_portal_quit_snapshot(&portal_progress)")) snapshot = true;
+		assert(!strstr(line, "__atomic_load(&server.player.time_in_portal"));
+		if(in_frame_call && strstr(line, "clin_host_transfer_pane_active()")) pane = true;
 		if(strstr(line, "split_portal_quit_frame(&(struct split_portal_quit_ctx)"))
 			in_frame_call = true;
 		if(in_frame_call && strstr(line, ".up_ms =")) {
@@ -3765,7 +4934,7 @@ static void test_portal_quit_frame_clock_source(void) {
 		}
 	}
 	fclose(source);
-	assert(found);
+	assert(found && snapshot && pane);
 }
 
 static void test_emit_dump_chunks_real_send_path(void) {
@@ -3898,13 +5067,7 @@ static int undrained_send(const char* data, size_t len, void* user) {
  * that a healthy last heartbeat reports the outcome of the NEXT send. */
 static void test_recorded_stream_death_evidence(void) {
 	char path[1024];
-	const char* slash = strrchr(__FILE__, '/');
-	const char* backslash = strrchr(__FILE__, '\\');
-	if(backslash && (!slash || backslash > slash)) slash = backslash;
-	assert(slash);
-	int n = snprintf(path, sizeof(path), "%.*s/fixtures/teldeath2_502eea93.ndjson",
-		(int)(slash - __FILE__), __FILE__);
-	assert(n > 0 && (size_t)n < sizeof(path));
+	TEST_SOURCE_PATH(path, "tests/fixtures/teldeath2_502eea93.ndjson");
 	FILE* f = fopen(path, "rb");
 	assert(f);
 	char line[HW_TELEMETRY_HEARTBEAT_LINE_SIZE];
@@ -4079,13 +5242,39 @@ static void test_send_line_failure_accounting(void) {
 	// NDJSON line (the collector skips isolated bad lines) instead of
 	// silencing telemetry for the rest of the run.
 	assert(!st.quiesced && !close_socket && st.resync && st.consec_fail == 1);
+	/* TELCUT r2: the row could not be finished (resending is the duplicate
+	 * trap), so it is a COUNTED cut: queued = the 3 known chunks (libogc hid
+	 * 1022 more), and the next row is preceded by LF + one tel_cut marker. */
+	char marker[160];
+	int mn = snprintf(marker, sizeof marker,
+		"{\"event\":\"tel_cut\",\"n\":1,\"cut\":\"%s\",\"queued\":3072,"
+		"\"len\":9000,\"errno\":%d,\"run_id\":\"", st.cut_event, -EAGAIN);
+	assert(mn > 0 && (size_t)mn < sizeof marker);
+	printf("telcut-eagain: cuts=%u pending=%d queued=%u len=%u cut=\"%s\"\n",
+		(unsigned)st.cuts, (int)st.cut_pending, (unsigned)st.cut_queued,
+		(unsigned)st.cut_len, st.cut_event);
+	fflush(stdout);
+	assert(st.cuts == 1 && st.cut_pending && st.cut_queued == 3072
+		   && st.cut_len == 9000 && st.cut_errno == -EAGAIN);
 	assert(hw_telemetry_test_send_line_with_state("{\"event\":\"next\"}",
 		socket_send, &sock, &st, &close_socket));
 	assert(!st.resync && st.consec_fail == 0 && st.fail_count == 1);
+	assert(!st.cut_pending && st.cuts == 1);
 	assert(!memcmp(sock.wire, line, 4094)); /* prefix intact, never rewritten */
 	assert(sock.wire[4094] == '\n');        /* resync LF closes it */
-	assert(!memcmp(sock.wire + 4095, "{\"event\":\"next\"}\n", 17));
-	assert(sock.used == 4095 + 17);
+	assert(!memcmp(sock.wire + 4095, marker, (size_t)mn)); /* names the cut */
+	/* ...then this run's run_id (the collector's run gate), "}" and LF. */
+	const char* mend = memchr(sock.wire + 4095 + mn, '\n', sock.used - 4095 - (size_t)mn);
+	assert(mend && mend[-1] == '}' && mend[-2] == '"');
+	size_t mlen = (size_t)(mend + 1 - (sock.wire + 4095));
+	assert(!memcmp(mend + 1, "{\"event\":\"next\"}\n", 17));
+	assert(sock.used == 4095 + mlen + 17);
+	/* The marker is sent once: the row after carries no second marker. */
+	assert(hw_telemetry_test_send_line_with_state("{\"event\":\"next\"}",
+		socket_send, &sock, &st, &close_socket));
+	assert(sock.used == 4095 + mlen + 17 + 17);
+	puts("PASS telcut-eagain: a row cut by a mid-row EAGAIN (hidden libogc "
+		 "partial) is counted once and named by one tel_cut marker row");
 	// A zero result fails immediately; never spin on a dribbling peer.
 	const int dribble[] = {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0};
 	sock = (struct socket_send_double){.results = dribble, .result_count = 15};
@@ -4096,6 +5285,73 @@ static void test_send_line_failure_accounting(void) {
 	assert(st.quiesced && close_socket);
 	puts("PASS tel4k: reset mid-line, zero fails immediately, tel_fail exactly once, "
 		"no later line appended to incomplete JSON");
+}
+
+/* TELCUT r3 (Sol R47b): ONE tel_cut marker per cut. Sol's sequence: a row
+ * is cut (call 2 -EAGAIN); the next call's resync LF and marker body are
+ * accepted but the marker's LF returns -EAGAIN; the call after that sends a
+ * resync LF (which completes the marker) and must NOT resend the marker.
+ * Second case: the marker body itself is cut -> counted as a cut, never
+ * re-marked; the next row follows the resync LF alone. */
+static unsigned s_r3_fail_a, s_r3_fail_b;
+static int r3_send(const char* data, size_t len, void* user) {
+	struct socket_send_double* s = user;
+	unsigned call = s->calls + 1;
+	if(call == s_r3_fail_a || call == s_r3_fail_b) {
+		s->requests[s->calls++] = len;
+		return -EAGAIN;
+	}
+	return socket_send(data, len, user);
+}
+static void test_telcut_one_marker_per_cut(void) {
+	static char row[3001];
+	make_send_line(row, 3000);
+	for(unsigned c = 0; c < 2; c++) {
+		static struct socket_send_double sock;
+		memset(&sock, 0, sizeof sock);
+		struct hw_telemetry_send_fail_state st;
+		hw_telemetry_send_fail_state_reset(&st);
+		bool close_socket = false;
+		s_r3_fail_a = 2;              /* the row's 2nd chunk: a counted cut */
+		s_r3_fail_b = c == 0 ? 5 : 4; /* c0: the marker's LF; c1: its body */
+		assert(!hw_telemetry_test_send_line_with_state(row, r3_send, &sock,
+			&st, &close_socket));
+		assert(st.cuts == 1 && st.cut_pending && sock.used == 1024);
+		assert(!hw_telemetry_test_send_line_with_state("{\"event\":\"next\",\"i\":1}",
+			r3_send, &sock, &st, &close_socket));
+		assert(hw_telemetry_test_send_line_with_state("{\"event\":\"next\",\"i\":2}",
+			r3_send, &sock, &st, &close_socket));
+		assert(hw_telemetry_test_send_line_with_state("{\"event\":\"next\",\"i\":3}",
+			r3_send, &sock, &st, &close_socket));
+		sock.wire[sock.used] = '\0';
+		unsigned markers = count_substr(sock.wire, "{\"event\":\"tel_cut\"");
+		printf("telcut-r3 case %u: markers=%u cuts=%u pending=%d wire=%zu B\n",
+			c, markers, (unsigned)st.cuts, (int)st.cut_pending, sock.used);
+		fflush(stdout);
+		assert(markers == (c == 0 ? 1u : 0u)); /* never a second marker */
+		assert(st.cuts == (c == 0 ? 1u : 2u) && !st.cut_pending);
+		assert(!strstr(sock.wire, "\"i\":1}"));             /* abandoned, unstarted */
+		assert(count_substr(sock.wire, "{\"event\":\"next\",\"i\":2}\n") == 1);
+		assert(count_substr(sock.wire, "{\"event\":\"next\",\"i\":3}\n") == 1);
+		/* The prefix and the marker (if any) are each closed by one LF. */
+		assert(sock.wire[1024] == '\n');
+		if(c == 0) {
+			const char* m = sock.wire + 1025;
+			assert(!strncmp(m, "{\"event\":\"tel_cut\",\"n\":1,", 25));
+			const char* mend = strchr(m, '\n');
+			assert(mend && mend[-1] == '}');
+			assert(!strncmp(mend + 1, "{\"event\":\"next\",\"i\":2}\n", 23));
+		} else {
+			/* Marker cut before its first byte reached the wire (no hidden
+			 * bytes here): the owed resync LF gives one empty line, which
+			 * the collector skips -- then the row, no marker. */
+			assert(sock.wire[1025] == '\n');
+			assert(!strncmp(sock.wire + 1026, "{\"event\":\"next\",\"i\":2}\n", 23));
+		}
+	}
+	s_r3_fail_a = s_r3_fail_b = 0;
+	puts("PASS telcut-r3: a marker whose LF fails is completed by the resync LF, "
+		 "never resent; a cut marker is counted, never re-marked");
 }
 
 static void test_send_line_newline_retry_budget(void) {
@@ -4466,6 +5722,10 @@ static size_t strip_lq_fields(char* line) {
 }
 
 static size_t strip_tnt_fields(char* line) {
+	/* The captured legacy wire predates the always-present payload policy. */
+	char* wpay = strstr(line, ",\"wpay\":0,");
+	assert(wpay);
+	memmove(wpay, wpay + 9, strlen(wpay + 9) + 1);
 	(void)strip_lq_fields(line);
 	char* start = strstr(line, ",\"tnt_valid\":");
 	assert(start);
@@ -4504,13 +5764,7 @@ static size_t strip_np_fields(char* line) {
 
 static void test_real_wii_heartbeat_schema(void) {
 	char path[1024];
-	const char* slash = strrchr(__FILE__, '/');
-	const char* backslash = strrchr(__FILE__, '\\');
-	if(backslash && (!slash || backslash > slash)) slash = backslash;
-	assert(slash);
-	int written = snprintf(path, sizeof(path), "%.*s/fixtures/ref_heartbeat_de7dd71_tick200.ndjson",
-		(int)(slash - __FILE__), __FILE__);
-	assert(written > 0 && (size_t)written < sizeof(path));
+	TEST_SOURCE_PATH(path, "tests/fixtures/ref_heartbeat_de7dd71_tick200.ndjson");
 	FILE* f = fopen(path, "rb");
 	assert(f);
 	char reference[HW_TELEMETRY_HEARTBEAT_LINE_SIZE];
@@ -5192,6 +6446,19 @@ static void test_backpressure_soak_keeps_framing_and_stream(void) {
 		if(expect && len == strlen(expect) && !memcmp(p, expect, len)) {
 			matched++;
 			consecutive_bad = 0;
+		} else if(len > sizeof "{\"event\":\"tel_cut\",\"n\":"
+				  && !memcmp(p, "{\"event\":\"tel_cut\",\"n\":",
+							 sizeof "{\"event\":\"tel_cut\",\"n\":" - 1)
+				  && p[len - 1] == '}') {
+			/* TELCUT r2: a complete tel_cut marker naming the cut just
+			 * before it -- valid JSON, which resets the collector's
+			 * consecutive-bad count exactly like any parsed row. r3: one
+			 * marker per cut, so n strictly increases (a duplicate fails). */
+			static unsigned long last_cut_n;
+			unsigned long cut_n = strtoul(p + sizeof "{\"event\":\"tel_cut\",\"n\":" - 1, NULL, 10);
+			assert(cut_n > last_cut_n);
+			last_cut_n = cut_n;
+			consecutive_bad = 0;
 		} else {
 			/* A partial record only. It must be a genuine PREFIX of the
 			 * record that was abandoned -- never a splice of two records. */
@@ -5315,6 +6582,20 @@ test_backpressure_soak_bounded_runs_survive_and_quiesce_beyond_bound(void) {
 		char* nl = memchr(p, '\n', (size_t)(wire.bytes + wire.used - p));
 		size_t len = nl ? (size_t)(nl - p) : (size_t)(wire.bytes + wire.used - p);
 		if(len == 0) { p += 1; continue; }
+		if(len > sizeof "{\"event\":\"tel_cut\",\"n\":"
+		   && !memcmp(p, "{\"event\":\"tel_cut\",\"n\":",
+					  sizeof "{\"event\":\"tel_cut\",\"n\":" - 1)
+		   && p[len - 1] == '}' && nl) {
+			/* TELCUT r2: one complete tel_cut marker naming the counted
+			 * cut before the next delivered record -- never a record.
+			 * r3: one marker per cut, so n strictly increases. */
+			static unsigned long last_cut_n;
+			unsigned long cut_n = strtoul(p + sizeof "{\"event\":\"tel_cut\",\"n\":" - 1, NULL, 10);
+			assert(cut_n > last_cut_n);
+			last_cut_n = cut_n;
+			p = nl + 1;
+			continue;
+		}
 		assert(matched < delivered);
 		const char* expect = sent[delivered_idx[matched]];
 		assert(len == strlen(expect) && !memcmp(p, expect, len));
@@ -7005,9 +8286,2431 @@ static void test_heartbeat_fps_window(bool print_wire) {
 	if(!print_wire) puts("PASS: heartbeat FPS first/zero/wrap/reset/stall/dropped-window samples");
 }
 
+static void test_mem1_churn_event(void) {
+	struct hw_telemetry_config diag_cfg = {.enabled = true, .host = "pull",
+		.pull = true, .port = 39017, .run_id = "c15", .profile = "far_walk_6m"};
+	assert(hw_telemetry_init(&diag_cfg));
+	hw_telemetry_test_async_sender_begin();
+	static struct async_wire_capture diag_wire;
+	const char* diag_rows[] = {"{\"event\":\"memdiag_pool\",\"v\":1}",
+		"{\"event\":\"carve_extents\",\"v\":1}", "{\"event\":\"mem1_churn\",\"v\":2,\"up_ms\":1}"};
+	for(unsigned i = 0; i < 3; i++) {
+		memset(&diag_wire, 0, sizeof diag_wire);
+		assert(hw_telemetry_emit_observer("{\"event\":\"graded\"}"));
+		uint32_t before = hw_telemetry_test_async_sender_drops();
+		assert(!hw_telemetry_emit_observer(diag_rows[i]));
+		assert(hw_telemetry_test_async_sender_drops() == before);
+		assert(hw_telemetry_test_async_sender_drain(async_wire_send, &diag_wire) == 1);
+		memset(&diag_wire, 0, sizeof diag_wire);
+		assert(hw_telemetry_emit_observer(diag_rows[i]));
+		assert(hw_telemetry_test_async_sender_drain(async_wire_send, &diag_wire) == 1);
+		assert(strstr(diag_wire.bytes, "\"run_id\":\"c15\"") && strstr(diag_wire.bytes, "\"diag_skips\":") && !strstr(diag_wire.bytes, "\"boost_skips\":"));
+	}
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_shutdown();
+	struct memdiag_carve extent;
+	memset(&extent, 255, sizeof extent);
+	extent.valid = true; extent.trigger = 0;
+	char bounded[MEMDIAG_LINE_SIZE];
+	size_t length = hw_telemetry_format_carve_extents(bounded, sizeof bounded, &extent);
+	assert(length < sizeof bounded && length == strlen(bounded));
+	/* <=63-byte run ID with every byte escaped as six JSON bytes, plus
+	 * run_id and all three cumulative diagnostic counter suffixes. */
+	assert(length + 480u < 2303u);
+	assert(strstr(bounded, "\"trigger\":\"reserve_fail\""));
+	printf("C15 saturated carve_extents: %zu bytes\n", length);
+	printf("C15 carve_extents example: %s\n", bounded);
+	/* C44: saturated owner fields stay bounded (255 ids -> null, 12 named
+	 * live tenants + one live_rest aggregate). */
+	assert(strstr(bounded, ",\"owners\":[[null,null],") && strstr(bounded, "\"req_tenant\":null")
+		&& strstr(bounded, "\"live_rest\":[21,"));
+	{
+		struct memdiag_carve c;
+		memset(&c, 0, sizeof c);
+		c.valid = c.tenants_valid = true; c.extent_count = 2;
+		c.extents[0] = (struct memdiag_extent){64, 4096, 1, 32, 1, 128};
+		c.extents[1] = (struct memdiag_extent){8192, 512, 0, 0, 1, 64};
+		c.owner[0][0] = CARVE_LIST; c.owner[0][1] = MEMDIAG_SLOT_UNTAGGED;
+		c.owner[1][0] = MEMDIAG_SLOTS; c.owner[1][1] = MEMDIAG_SLOT_POOL_COLUMN;
+		c.req_tenant = CARVE_LIST; c.map_live = 3; c.map_peak = 9;
+		c.live[CARVE_LIST].count = 2; c.live[CARVE_LIST].bytes = 70000;
+		c.live[MEMDIAG_SLOT_UNTAGGED].count = 1; c.live[MEMDIAG_SLOT_UNTAGGED].bytes = 100;
+		char g[MEMDIAG_LINE_SIZE];
+		hw_telemetry_format_carve_extents(g, sizeof g, &c);
+		assert(strstr(g, "\"extents\":[[64,4096,1,32,1,128],[8192,512,0,0,1,64]],"
+			"\"owners\":[[\"list\",\"untagged\"],[null,\"pool_column\"]],"
+			"\"req_tenant\":\"list\",\"omap\":[3,9,0],"
+			"\"live\":{\"list\":[2,70000],\"untagged\":[1,100]}}"));
+		c.req_tenant = MEMDIAG_SLOTS; c.tenants_valid = false;
+		hw_telemetry_format_carve_extents(g, sizeof g, &c);
+		assert(strstr(g, "\"extents\":[[64,4096,1,32,1,128],[8192,512,0,0,1,64]]}")
+			&& !strstr(g, "owners") && !strstr(g, "live"));
+		puts("PASS C44 carve_extents owner fields: golden, pre-C44 prefix byte-identical without tenants");
+	}
+	assert(hw_telemetry_format_carve_extents(NULL, 0, &extent) == length);
+	assert(hw_telemetry_format_carve_extents(bounded, length, &extent) == length);
+	assert(strlen(bounded) == length - 1);
+	extent.valid = false; extent.trigger = 1;
+	hw_telemetry_format_carve_extents(bounded, sizeof bounded, &extent);
+	assert(strstr(bounded, "\"extents\":[]") && strstr(bounded, "low_water"));
+	struct hw_memdiag_pool pool;
+	memset(&pool, 255, sizeof pool);
+	length = hw_telemetry_format_memdiag_pool(bounded, sizeof bounded, &pool);
+	assert(length < 1024 && length == strlen(bounded));
+	assert(length + 480u < 2303u);
+	printf("C15 saturated memdiag_pool: %zu bytes\n", length);
+	printf("C15 memdiag_pool example: %s\n", bounded);
+	assert(hw_telemetry_format_memdiag_pool(NULL, 0, &pool) == length);
+	assert(hw_telemetry_format_memdiag_pool(bounded, length, &pool) == length);
+	assert(strlen(bounded) == length - 1);
+	memset(&pool, 0, sizeof pool);
+	pool.slabs = 2; pool.occupancy[0] = 32; pool.occupancy[1] = 1;
+	hw_telemetry_format_memdiag_pool(bounded, sizeof bounded, &pool);
+	assert(strstr(bounded, "\"occupancy\":[32,1]"));
+	ptime_t cost_start = time_get();
+	for(unsigned i = 0; i < 10000; i++)
+		hw_telemetry_format_memdiag_pool(bounded, sizeof bounded, &pool);
+	printf("C15 host memdiag_pool formatter mean_us=%.3f (10000 emissions)\n",
+		(double)time_diff_us(cost_start, time_get()) / 10000.0);
+	extent.valid = true;
+	cost_start = time_get();
+	for(unsigned i = 0; i < 10000; i++)
+		hw_telemetry_format_carve_extents(bounded, sizeof bounded, &extent);
+	printf("C15 host carve_extents formatter mean_us=%.3f (10000 emissions)\n",
+		(double)time_diff_us(cost_start, time_get()) / 10000.0);
+	struct mem1_churn rows[MEM1_CHURN_SITES];
+	uint32_t holes[5], hole_bytes[5];
+	memset(holes, 255, sizeof holes);
+	memset(hole_bytes, 255, sizeof hole_bytes);
+	uint32_t nbt_parse[2] = {UINT32_MAX, UINT32_MAX};
+	memset(rows, 255, sizeof rows);
+	char line[900];
+	size_t n = hw_telemetry_format_mem1_churn_v2(line, sizeof line, UINT64_MAX, UINT32_MAX, rows, nbt_parse, UINT32_MAX, true, holes, hole_bytes);
+	assert(n < sizeof line && n == strlen(line));
+	printf("FRAG2 saturated mem1_churn v2: %zu bytes (<900)\n", n);
+	cost_start = time_get();
+	for(unsigned i = 0; i < 10000; i++)
+		hw_telemetry_format_mem1_churn_v2(line, sizeof line, UINT64_MAX, UINT32_MAX,
+			rows, nbt_parse, UINT32_MAX, true, holes, hole_bytes);
+	printf("C15 host mem1_churn formatter mean_us=%.3f (10000 emissions)\n",
+		(double)time_diff_us(cost_start, time_get()) / 10000.0);
+	assert(strstr(line, "\"nbt_parse\":[4294967295,4294967295]"));
+	assert(strstr(line, "\"chunk\":[4294967295,4294967295,4294967295]"));
+	assert(strstr(line, "\"mesh\":[4294967295,4294967295,4294967295]"));
+	assert(strstr(line, "\"prior_emit_us_max\":4294967295"));
+	assert(hw_telemetry_format_mem1_churn_v2(NULL, 0, UINT64_MAX, UINT32_MAX, rows, nbt_parse, UINT32_MAX, true, holes, hole_bytes) == n);
+	assert(hw_telemetry_format_mem1_churn_v2(line, n, UINT64_MAX, UINT32_MAX, rows, nbt_parse, UINT32_MAX, true, holes, hole_bytes) == n);
+	assert(line[n - 1] == 0);
+	memset(rows, 0, sizeof rows);
+	assert(hw_telemetry_format_mem1_churn_v2(line, sizeof line, 0, 0, rows, nbt_parse, UINT32_MAX, true, holes, hole_bytes) < sizeof line);
+	assert(strstr(line, "\"record\":[0,0,0]"));
+    assert(strstr(line, "\"nbt_tree_frees\":4294967295"));
+    assert(strstr(line, "\"zlib\":[0,0,0]"));
+    assert(strstr(line, "\"mem2_libc\":[0,0,0]"));
+    assert(strstr(line, "\"region_file\":[0,0,0]"));
+    assert(strstr(line, "\"holes\":[4294967295,4294967295,4294967295,4294967295,4294967295]"));
+    hw_telemetry_format_mem1_churn_v2(line, sizeof line, 0, 0, rows, nbt_parse, 0, false, holes, hole_bytes);
+    assert(strstr(line, "\"heap_valid\":0") && !strstr(line, "\"holes\":"));
+    memset(holes, 0, sizeof holes); memset(hole_bytes, 0, sizeof hole_bytes);
+    const uint32_t extents[] = {16,64,65,256,257,4096,4097,65536,65537};
+    for(unsigned i = 0; i < sizeof extents / sizeof extents[0]; i++)
+        hw_heap_histogram_add(holes, hole_bytes, extents[i]);
+    const uint32_t counts[] = {2,2,2,2,1}, sums[] = {80,321,4353,69633,65537};
+    assert(!memcmp(holes, counts, sizeof counts));
+    assert(!memcmp(hole_bytes, sums, sizeof sums));
+}
+
+#include "cNBT/buffer.h"
+static bool test_save_rsv_read_fails(struct nbt_save_reserve_stats* out) {
+	*out = (struct nbt_save_reserve_stats){0};
+	return false;
+}
+static bool test_save_rsv_read_ok(struct nbt_save_reserve_stats* out) {
+	*out = (struct nbt_save_reserve_stats){.size = 786432, .scope_peak = 458752 + 1,
+		.fallbacks = 2, .leaks = 0};
+	return true;
+}
+static void test_heap_probe_event(void) {
+	test_mem1_churn_event();
+	struct hw_heap_probe p = {.up_ms=UINT64_MAX, .valid=true,
+		.heap_arena_kb=UINT32_MAX, .uord_kb=UINT32_MAX, .ford_kb=UINT32_MAX,
+		.keep_kb=UINT32_MAX, .arena1_kb=UINT32_MAX, .arena2_lo=UINT32_MAX,
+		.heap_largest_kb=UINT32_MAX, .probe_us=UINT32_MAX, .mem2_refusals=UINT32_MAX,
+		.save_rsv_kb=UINT32_MAX, .save_rsv_peak_kb=UINT32_MAX,
+		.save_rsv_fb=UINT32_MAX, .save_rsv_leak=UINT32_MAX, .save_rsv_valid=true};
+	char line[2048];
+	/* All IDs use the worst JSON escaping expansion. */
+	char id[64]; memset(id, 1, 63); id[63] = 0;
+	size_t n = hw_telemetry_format_heap_probe(line, sizeof line, id, id, id, &p);
+	assert(n < sizeof line && n == strlen(line) && line[n-1] == '}');
+	assert(strstr(line, "\"event\":\"heap_probe\"") && strstr(line, "\"probe_us\":4294967295"));
+	assert(strstr(line, "\"mem2_refusals\":4294967295"));
+	/* SAVE-ON-CARVE-EMPTY: the reserve fields ride last; nothing before moved. */
+	assert(strstr(line, "\"mem2_refusals\":4294967295,\"save_rsv_kb\":4294967295,"
+		"\"save_rsv_peak_kb\":4294967295,\"save_rsv_fb\":4294967295,"
+		"\"save_rsv_leak\":4294967295}"));
+	assert(hw_telemetry_format_heap_probe(line, n, id, id, id, &p) == n);
+	assert(strlen(line) == n-1);
+	/* SAVE-ON-CARVE-EMPTY r3: a failed reserve read omits the four reserve
+	 * fields -- the row never carries a value that was not read -- and every
+	 * field before them stays byte-identical. */
+	{
+		char valid_row[2048], failed_row[2048];
+		size_t nv = hw_telemetry_format_heap_probe(valid_row, sizeof valid_row,
+			id, id, id, &p);
+		struct hw_heap_probe q = p;
+		hw_telemetry_heap_probe_save_rsv(&q, test_save_rsv_read_fails);
+		assert(!q.save_rsv_valid);
+		size_t nf = hw_telemetry_format_heap_probe(failed_row, sizeof failed_row,
+			id, id, id, &q);
+		assert(nf == strlen(failed_row) && !strstr(failed_row, "save_rsv"));
+		const char* cut = strstr(valid_row, ",\"save_rsv_kb\"");
+		assert(cut && nf == (size_t)(cut - valid_row) + 1
+			   && !memcmp(failed_row, valid_row, nf - 1)
+			   && failed_row[nf - 1] == '}');
+		(void)nv;
+		hw_telemetry_heap_probe_save_rsv(&q, test_save_rsv_read_ok);
+		assert(q.save_rsv_valid && q.save_rsv_kb == 768 && q.save_rsv_peak_kb == 449
+			   && q.save_rsv_fb == 2 && q.save_rsv_leak == 0);
+		nf = hw_telemetry_format_heap_probe(failed_row, sizeof failed_row,
+			id, id, id, &q);
+		assert(strstr(failed_row, ",\"save_rsv_kb\":768,\"save_rsv_peak_kb\":449,"
+			"\"save_rsv_fb\":2,\"save_rsv_leak\":0}"));
+		/* End to end with the PRODUCTION reader (cNBT buffer.c) and a held
+		 * publication counter (a publication that never ends). */
+		assert(nbt_save_reserve_area_take(786432));
+		hw_telemetry_heap_probe_save_rsv(&q, nbt_save_reserve_stats);
+		assert(q.save_rsv_valid && q.save_rsv_kb == 768);
+		hw_telemetry_format_heap_probe(valid_row, sizeof valid_row, id, id, id, &q);
+		assert(strstr(valid_row, ",\"save_rsv_kb\":768,\"save_rsv_peak_kb\":0,"
+			"\"save_rsv_fb\":0,\"save_rsv_leak\":0}"));
+		nbt_save_reserve_test_hold_publication(true);
+		hw_telemetry_heap_probe_save_rsv(&q, nbt_save_reserve_stats);
+		assert(!q.save_rsv_valid);
+		nf = hw_telemetry_format_heap_probe(failed_row, sizeof failed_row,
+			id, id, id, &q);
+		assert(!strstr(failed_row, "save_rsv") && failed_row[nf - 1] == '}'
+			   && !memcmp(failed_row, valid_row, nf - 1)
+			   && "a failed read omits the reserve fields, never prints zeros");
+		nbt_save_reserve_test_hold_publication(false);
+		hw_telemetry_heap_probe_save_rsv(&q, nbt_save_reserve_stats);
+		assert(q.save_rsv_valid && q.save_rsv_kb == 768);
+		nbt_save_reserve_area_release();
+	}
+	assert(hw_telemetry_test_heap_probe_due(0, true));
+	for(uint64_t now = 1; now < 60000; now++)
+		assert(!hw_telemetry_test_heap_probe_due(now, false));
+	assert(hw_telemetry_test_heap_probe_due(60000, false));
+	assert(!hw_telemetry_test_heap_probe_due(60001, false));
+	assert(hw_telemetry_test_heap_probe_due(120000, false));
+	n = hw_telemetry_format_mem2_census(line, sizeof line, id, id, id, UINT64_MAX, UINT32_MAX);
+	assert(n < sizeof line && n == strlen(line) && line[n-1] == '}');
+	assert(strstr(line, "\"event\":\"mem2_census\"") && strstr(line, "\"mem2_refusals\":4294967295"));
+	assert(strstr(line, "\"up_ms\":18446744073709551615"));
+    hw_telemetry_mem2_refusal_class("buffer_reserve");
+    hw_telemetry_mem2_refusal_class("codec_alloc");
+    hw_telemetry_mem2_refusal_class("stack_client_grow");
+    hw_telemetry_mem2_refusal_class("new_site");
+    hw_telemetry_mem2_refusal();
+    n = hw_telemetry_format_mem2_census(line, sizeof line, id, id, id, 1, 5);
+    assert(n < sizeof line && n == strlen(line));
+    assert(strstr(line, "\"buffer_reserve\":1"));
+    assert(strstr(line, "\"codec_alloc\":1"));
+    assert(strstr(line, "\"stack_client_grow\":1"));
+    assert(strstr(line, "\"other\":2"));
+    char tiny[32];
+    assert(hw_telemetry_format_mem2_census(tiny, sizeof tiny, id, id, id, 1, 5) >= sizeof tiny);
+}
+
+/* MAPFILL S0: the once-per-second "chunk_cost" event. Pins the bucket
+ * edges, the p99 rule, the exact wire bytes for a synthetic snapshot, and
+ * that the recorder is pure bookkeeping: a note changes only its own
+ * counters, and the frame hook feeds the "frame" stage. The heartbeat pin
+ * (13993 bytes, below) proves the heartbeat wire is untouched. */
+static void test_chunk_cost_event(void) {
+	/* S0 r2: nothing is allocated until the recorder is enabled; notes and
+	 * snapshots before that are no-ops / zeros, never a crash. */
+	struct hw_chunk_cost zero;
+	hw_chunk_cost_note(HW_CC_TERRAIN, 0, 5);
+	hw_chunk_cost_note_pops(0, 1);
+	hw_chunk_cost_snapshot(&zero);
+	for(size_t i = 0; i < sizeof zero / sizeof(uint32_t); i++)
+		assert(((const uint32_t*)&zero)[i] == 0);
+	hw_chunk_cost_reset(); /* enables: one lazy allocation, then zero */
+	assert(hw_chunk_cost_alloc_refusals() == 0);
+	hw_chunk_cost_snapshot(&zero);
+	for(size_t i = 0; i < sizeof zero / sizeof(uint32_t); i++)
+		assert(((const uint32_t*)&zero)[i] == 0);
+	/* bucket edges: inclusive upper bounds */
+	assert(hw_chunk_cost_bucket(0) == 0 && hw_chunk_cost_bucket(500) == 0);
+	assert(hw_chunk_cost_bucket(501) == 1 && hw_chunk_cost_bucket(1000) == 1);
+	assert(hw_chunk_cost_bucket(16667) == 5 && hw_chunk_cost_bucket(16668) == 6);
+	assert(hw_chunk_cost_bucket(33400) == 6 && hw_chunk_cost_bucket(33401) == 7);
+	assert(hw_chunk_cost_bucket(100000) == 8 && hw_chunk_cost_bucket(100001) == 9);
+	assert(hw_chunk_cost_bucket(500000) == 10 && hw_chunk_cost_bucket(500001) == 11);
+	assert(hw_chunk_cost_bucket(UINT32_MAX) == 11);
+	assert(hw_chunk_cost_bucket_upper_us(6) == 33400 && hw_chunk_cost_bucket_upper_us(11) == UINT32_MAX);
+	/* a note touches exactly one stage/dim: count, sum, max, one bucket */
+	hw_chunk_cost_note(HW_CC_TERRAIN, 0, 40000);
+	struct hw_chunk_cost one;
+	hw_chunk_cost_snapshot(&one);
+	for(unsigned st = 0; st < HW_CC_STAGES; st++)
+		for(unsigned d = 0; d < HW_CC_DIMS; d++) {
+			const struct hw_chunk_cost_hist* h = &one.stage[st][d];
+			if(st == HW_CC_TERRAIN && d == 0) {
+				assert(h->count == 1 && h->sum_us == 40000 && h->max_us == 40000);
+				for(unsigned b = 0; b < HW_CC_BUCKETS; b++)
+					assert(h->bucket[b] == (b == 7 ? 1u : 0u));
+			} else
+				assert(h->count == 0 && h->sum_us == 0 && h->max_us == 0);
+		}
+	for(unsigned d = 0; d < HW_CC_DIMS; d++)
+		for(unsigned p = 0; p <= HW_CC_POPS_MAX; p++)
+			assert(one.pops_per_call[d][p] == 0);
+	/* out-of-range dim/pops clamp; out-of-range stage is dropped */
+	hw_chunk_cost_note(HW_CC_STAGES, 0, 1);
+	hw_chunk_cost_note_pops(7, 9);
+	hw_chunk_cost_snapshot(&one);
+	assert(one.pops_per_call[HW_CC_DIMS - 1][HW_CC_POPS_MAX] == 1);
+	assert(one.stage[HW_CC_TERRAIN][0].count == 1);
+	/* p99: 100 samples at 1 ms and one at 250 ms -> the 99th of 101 is 1 ms;
+	 * 99 at 1 ms + 2 at 250 ms -> 200000 bucket upper; all in the open bucket -> max */
+	hw_chunk_cost_reset();
+	for(unsigned i = 0; i < 100; i++) hw_chunk_cost_note(HW_CC_POPULATE, 1, 900);
+	hw_chunk_cost_note(HW_CC_POPULATE, 1, 250000);
+	hw_chunk_cost_snapshot(&one);
+	assert(hw_chunk_cost_p99_us(&one.stage[HW_CC_POPULATE][1]) == 1000);
+	hw_chunk_cost_note(HW_CC_POPULATE, 1, 250000);
+	hw_chunk_cost_snapshot(&one);
+	assert(one.stage[HW_CC_POPULATE][1].count == 102);
+	assert(hw_chunk_cost_p99_us(&one.stage[HW_CC_POPULATE][1]) == 500000);
+	hw_chunk_cost_reset();
+	hw_chunk_cost_note(HW_CC_SAVE, 0, 700000);
+	hw_chunk_cost_note(HW_CC_SAVE, 0, 900000);
+	hw_chunk_cost_snapshot(&one);
+	assert(hw_chunk_cost_p99_us(&one.stage[HW_CC_SAVE][0]) == 900000);
+	assert(hw_chunk_cost_p99_us(&zero.stage[HW_CC_SAVE][0]) == 0);
+	/* the frame hook records admitted frames only, ceil to us */
+	hw_chunk_cost_reset();
+	struct hw_frame_evidence fe = {0};
+	hw_frame_evidence_note(&fe, false, 0.5f, 0.0f);
+	hw_frame_evidence_note(&fe, true, 0.0166f, 0.001f);
+	hw_frame_evidence_note(&fe, true, 0.120f, 0.001f);
+	hw_chunk_cost_snapshot(&one);
+	assert(one.stage[HW_CC_FRAME][0].count == 2 && fe.frames == 2);
+	assert(one.stage[HW_CC_FRAME][0].max_us == fe.max_us && fe.max_us == 120000);
+	assert(one.stage[HW_CC_FRAME][0].bucket[5] == 1 && one.stage[HW_CC_FRAME][0].bucket[9] == 1);
+	/* exact wire bytes: empty stages are omitted, pops always present */
+	hw_chunk_cost_reset();
+	hw_chunk_cost_note(HW_CC_UPDATE, 0, 12000);
+	hw_chunk_cost_note(HW_CC_UPDATE, 0, 700);
+	hw_chunk_cost_note(HW_CC_LOAD_DISK, 1, 123456);
+	hw_chunk_cost_note_pops(0, 4);
+	hw_chunk_cost_note_pops(1, 0);
+	hw_chunk_cost_snapshot(&one);
+	char line[8192]; /* the emitter's own buffer size */
+	size_t n = hw_telemetry_format_chunk_cost(line, sizeof line, "r\"id", "far_walk_6m",
+		"b1", 987654321ull, &one);
+	static const char expect[] =
+		"{\"event\":\"chunk_cost\",\"v\":1,\"run_id\":\"r\\\"id\",\"profile\":\"far_walk_6m\","
+		"\"build_id\":\"b1\",\"up_ms\":987654321,"
+		"\"bucket_upper_us\":[500,1000,2000,4000,8000,16667,33400,50000,100000,200000,500000,4294967295],"
+		"\"stages\":["
+		"{\"n\":\"update_ow\",\"c\":2,\"max_us\":12000,\"p99_us\":16667,\"sum_us\":12700,\"h\":[0,1,0,0,0,1,0,0,0,0,0,0]},"
+		"{\"n\":\"load_disk_nether\",\"c\":1,\"max_us\":123456,\"p99_us\":200000,\"sum_us\":123456,\"h\":[0,0,0,0,0,0,0,0,0,1,0,0]}"
+		"],\"pops_per_call\":{\"ow\":[0,0,0,0,1],\"nether\":[1,0,0,0,0]},"
+		"\"mapgen\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"; /* MAPFILL S2 words (26) + HELD-MAP (3), zero here */
+	assert(n == strlen(expect) && n == strlen(line) && !strcmp(line, expect));
+	/* worst-case length: every stage/dim full of UINT32_MAX, 63-byte escaped ids */
+	struct hw_chunk_cost full;
+	memset(&full, 0xff, sizeof full);
+	char id[64]; memset(id, 1, 63); id[63] = 0;
+	n = hw_telemetry_format_chunk_cost(line, sizeof line, id, id, id, UINT64_MAX, &full);
+	fprintf(stderr, "chunk_cost saturated line: %zu bytes\n", n);
+	assert(n < sizeof line && n == strlen(line) && line[n - 1] == '}');
+	assert(hw_telemetry_format_chunk_cost(line, n, id, id, id, UINT64_MAX, &full) == n
+		&& strlen(line) == n - 1);
+	hw_chunk_cost_reset();
+	puts("PASS: chunk_cost event (buckets, p99, frame hook, exact wire, worst-case length)");
+}
+
+static void* update_foreign_writer(void* unused) {
+	(void)unused;
+	hw_update_cost_note(HW_UC_SAVE, 0, 0, UINT32_MAX);
+	unsigned p = hw_update_span_enter_at(HW_US_IO_WAIT, 300);
+	hw_update_span_leave_at(p, 400);
+	hw_update_provider_enter();
+	hw_update_provider_leave(0, 0, UINT32_MAX);
+	return NULL;
+}
+
+/* Real recorder -> main pump -> transport sink. Selection must not advance on
+ * a refused send, nor re-send an already delivered immutable window. */
+static void worst_window(uint32_t* at, uint32_t elapsed, unsigned span, unsigned reason) {
+	hw_update_begin_at(*at, 0, 7, 50000);
+	hw_update_reason(reason);
+	(void)hw_update_span_enter_at(span, *at);
+	hw_update_end_at(*at + elapsed, 0, 8);
+	if(elapsed < 1000000u) {
+		hw_update_begin_at(*at + 1000000u, 0, 7, 50000);
+		hw_update_end_at(*at + 1000001u, 0, 8);
+	}
+	*at += elapsed < 2000000u ? 2000000u : elapsed + 1u;
+}
+struct worst_capture { unsigned count; char lines[16][8192]; };
+static bool worst_capture_line(const char* line, void* user) {
+	struct worst_capture* cap = user;
+	assert(cap->count < 16 && strlen(line) < sizeof cap->lines[0]);
+	strcpy(cap->lines[cap->count++], line);
+	return true;
+}
+static void test_update_worst_selection(void) {
+	struct worst_capture cap = {0};
+	struct hw_telemetry_config cfg = {.enabled=true, .run_id="save",
+		.profile="heartbeat_selftest", .host="pull", .port=39017, .pull=true};
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_test_set_sink(worst_capture_line, &cap);
+	hw_update_reset();
+	uint32_t at = 100;
+	worst_window(&at, 49999, HW_US_SAVE_LOOP, 0);
+	hw_telemetry_emit_update_worst("test", 1000);
+	assert(cap.count == 1 && strstr(cap.lines[0], "\"suppressed_n\":0")
+		&& strstr(cap.lines[0], "\"suppressed_max_us\":0"));
+	for(unsigned i = 2; i <= 10; i++) {
+		/* Sub-deadline span noise must not create nine extra classes. */
+		worst_window(&at, 49999, i % HW_US_SPANS, 0);
+		hw_telemetry_emit_update_worst("test", i * 1000u);
+		hw_telemetry_emit_update_worst("test", i * 1000u + 1u); /* no double count */
+	}
+	assert(cap.count == 1);
+	worst_window(&at, 1, HW_US_RESIDUAL, 0);
+	hw_telemetry_emit_update_worst("test", 11000);
+	assert(cap.count == 2 && strstr(cap.lines[1], "\"suppressed_n\":9,")
+		&& strstr(cap.lines[1], "\"suppressed_max_us\":49999")); /* 10 s */
+	worst_window(&at, 50000, HW_US_SAVE_LOOP, 0);
+	hw_telemetry_emit_update_worst("test", 12000);
+	assert(cap.count == 3); /* nominal 50 ms tick is the threshold */
+	hw_telemetry_emit_update_worst("test", 12001);
+	assert(cap.count == 3);
+	worst_window(&at, 2222959, HW_US_FSYNC, 1);
+	hw_telemetry_emit_update_worst("test", 13000);
+	assert(cap.count == 4 && strstr(cap.lines[3], "2222959"));
+	worst_window(&at, 10, HW_US_RESIDUAL, 1);
+	hw_telemetry_emit_update_worst("test", 14000);
+	assert(cap.count == 5); /* recovered class */
+	worst_window(&at, 10, HW_US_RESIDUAL, 2);
+	int attempts = 0;
+	hw_telemetry_test_set_sink(reject_line, &attempts);
+	hw_telemetry_emit_update_worst("test", 15000);
+	assert(attempts == 1);
+	hw_telemetry_test_set_sink(worst_capture_line, &cap);
+	hw_telemetry_emit_update_worst("test", 15001);
+	assert(cap.count == 6 && strstr(cap.lines[5], "\"suppressed_n\":9,"));
+	/* Refused send retains suppression accounting and the same window retries. */
+	hw_telemetry_emit_update_worst("test", 15002);
+	assert(cap.count == 6);
+	worst_window(&at, 50000, HW_US_SAVE_LOOP, 2);
+	hw_telemetry_emit_update_worst("test", 16000);
+	worst_window(&at, 50000, HW_US_SAVE_LOOP, 2);
+	hw_telemetry_emit_update_worst("test", 16001);
+	assert(cap.count == 8 && strstr(cap.lines[7], "\"suppressed_n\":9,"));
+	/* Every slow window emits even within the same class and millisecond. */
+	hw_update_reset();
+	worst_window(&at, 1, HW_US_RESIDUAL, 0);
+	hw_telemetry_emit_update_worst("test", 17000);
+	assert(cap.count == 9 && strstr(cap.lines[8], "\"suppressed_n\":0,")
+		&& strstr(cap.lines[8], "\"suppressed_max_us\":0"));
+	hw_telemetry_test_set_sink(NULL, NULL);
+	hw_telemetry_shutdown();
+	hw_update_reset();
+	puts("PASS update_worst selection: 50 ms, class/recovery, 10 s, duplicate, cumulative suppression/max, refused-send retry");
+}
+
+static void test_update_worst_event(void) {
+	struct hw_update_window w;
+	hw_update_reset();
+	assert(!hw_update_snapshot(&w));
+	hw_update_begin_at(100, 0, 7, 50000);
+	hw_update_reason(1);
+	unsigned cp = hw_update_span_enter_at(HW_US_CHECKPOINT, 200);
+	unsigned lt = hw_update_span_enter_at(HW_US_LIGHT_TRIAL, 300);
+	unsigned io = hw_update_span_enter_at(HW_US_IO_WAIT, 400);
+	hw_update_span_leave_at(io, 600);
+	hw_update_span_leave_at(lt, 700);
+	unsigned save = hw_update_span_enter_at(HW_US_SAVE_LOOP, 800);
+	for(unsigned slot = 0; slot < HW_UW_SLOTS; slot++)
+		for(unsigned dim = 0; dim < HW_CC_DIMS; dim++) {
+			hw_update_cost_note(HW_UC_LOAD, slot, dim, 100 + slot + dim);
+			hw_update_cost_note(HW_UC_SAVE, slot, dim, 200 + slot + dim);
+		}
+	struct thread foreign;
+	assert(thread_create(&foreign, update_foreign_writer, NULL, 32));
+	thread_join(&foreign);
+	hw_update_cost_note(HW_UC_LOAD, 0, 0, 500);
+	hw_update_provider_enter();
+	hw_update_provider_enter();
+	hw_update_provider_leave(0, 1, 3000);
+	hw_update_provider_leave(1, 0, 40000);
+	hw_update_span_leave_at(save, 900);
+	hw_update_span_leave_at(cp, 1000);
+	unsigned batch = hw_update_span_enter_at(HW_US_BATCH_END, 1100);
+	unsigned fsync = hw_update_span_enter_at(HW_US_FSYNC, 1200);
+	hw_update_span_leave_at(fsync, 1300);
+	hw_update_span_leave_at(batch, 1400);
+	unsigned close = hw_update_span_enter_at(HW_US_REGION_CLOSE, 1500);
+	unsigned sync = hw_update_span_enter_at(HW_US_REGION_SYNC, 1600);
+	io = hw_update_span_enter_at(HW_US_IO_WAIT, 1800);
+	hw_update_span_leave_at(io, 1900);
+	hw_update_span_leave_at(sync, 2000);
+	hw_update_span_leave_at(close, 2100);
+	(void)hw_update_span_enter_at(HW_US_EPILOGUE, 2200);
+	hw_update_end_at(900100, 1, 9);
+	assert(!hw_update_snapshot(&w)); /* no partial window */
+	/* A later, shorter update closes the window without replacing its worst. */
+	hw_update_begin_at(1000100, 1, 3, 50000);
+	hw_update_cost_note(HW_UC_SAVE, 0, 0, 99999);
+	hw_update_end_at(1020100, 1, 4);
+	assert(hw_update_snapshot(&w));
+	assert(w.sequence == 1 && w.updates == 2 && w.window_us == 1020000);
+	assert(w.worst.sequence == 1 && w.worst.elapsed_us == 900000);
+	assert(w.worst.host_start_dim == 0 && w.worst.host_end_dim == 1);
+	assert(w.worst.phase_start == 7 && w.worst.phase_end == 9 && w.worst.reason == 1);
+	assert(w.worst.slack_us == 0 && w.worst.overrun_us == 850000);
+	const uint32_t expected[] = {400, 300, 200, 100, 300, 200, 897900, 300, 200, 100};
+	uint32_t sum = 0;
+	for(unsigned i = 0; i < HW_US_SPANS; i++) {
+		assert(w.worst.span_us[i] == expected[i]);
+		sum += w.worst.span_us[i];
+	}
+	assert(sum == w.worst.elapsed_us);
+	for(unsigned slot = 0; slot < HW_UW_SLOTS; slot++)
+		for(unsigned dim = 0; dim < HW_CC_DIMS; dim++) {
+			const struct hw_update_cost* c = &w.worst.cost[HW_UC_SAVE][slot][dim];
+			assert(c->count == 1 && c->sum_us == 200 + slot + dim && c->max_us == c->sum_us);
+		}
+	assert(w.worst.cost[HW_UC_LOAD][0][0].count == 2);
+	assert(w.worst.cost[HW_UC_LOAD][0][0].sum_us == 600);
+	assert(w.worst.cost[HW_UC_LOAD][0][0].max_us == 500);
+	assert(w.dispatch[0].count == 1 && w.dispatch[0].max_us == 40000);
+	assert(w.dispatch[1].count == 0); /* nested provider is not a dispatch */
+	assert(hw_chunk_cost_p99_us(&w.dispatch[0]) == 50000);
+	assert(w.elapsed.count == 2 && w.elapsed.sum_us == 920000);
+	assert(w.slack.count == 2 && w.slack.max_us == 30000);
+	assert(w.overrun.count == 2 && w.overrun.max_us == 850000);
+	char line[8192];
+	size_t n = hw_telemetry_format_update_worst(line, sizeof line, "r\"id", "p", "b", 1234, &w);
+	assert(n == strlen(line) && n < sizeof line);
+	assert(strstr(line, "{\"event\":\"update_worst\",\"v\":1,\"run_id\":\"r\\\"id\",\"profile\":\"p\",\"build_id\":\"b\",\"up_ms\":1234,") == line);
+	assert(strstr(line, "\"window_seq\":1,\"window_us\":1020000,\"updates\":2,\"update_seq\":1,\"elapsed_us\":900000,\"deadline_us\":50000,\"slack_us\":0,\"overrun_us\":850000,\"host_start_dim\":0,\"host_end_dim\":1,\"phase_start\":7,\"phase_end\":9,\"reason\":1"));
+	assert(strstr(line, "\"exclusive_us\":{\"residual\":400,\"checkpoint\":300,\"light_trial\":200,\"save_loop\":100,\"region_sync\":300,\"batch_end\":200,\"epilogue\":897900,\"io_wait\":300,\"region_close\":200,\"fsync\":100}"));
+	assert(strstr(line, "{\"n\":\"save\",\"slot\":1,\"dim\":1,\"c\":1,\"sum_us\":202,\"max_us\":202}"));
+	assert(strstr(line, "{\"n\":\"dispatch_ow\",\"c\":1,\"sum_us\":40000,\"max_us\":40000,\"p99_us\":50000}"));
+	/* Actual formatted fixture can be consumed by the Python analyser. */
+	const char* fixture = getenv("CW_UPDATE_WORST_FIXTURE");
+	if(fixture) { FILE* f = fopen(fixture, "wb"); assert(f); fprintf(f, "%s\n", line); assert(!fclose(f)); }
+	memset(&w, 0xff, sizeof w);
+	char id[64]; memset(id, 1, 63); id[63] = 0;
+	n = hw_telemetry_format_update_worst(line, sizeof line, id, id, id, UINT64_MAX, &w);
+	assert(n < sizeof line && n == strlen(line) && line[n - 1] == '}');
+	assert(hw_telemetry_format_update_worst(line, n, id, id, id, UINT64_MAX, &w) == n && strlen(line) == n - 1);
+	/* Microsecond wrap, fresh per-update state, and second publication. */
+	hw_update_begin_at(UINT32_MAX - 99, 1, 10, 50000);
+	hw_update_end_at(1000000, 0, 11);
+	assert(hw_update_snapshot(&w) && w.sequence == 2 && w.updates == 1);
+	assert(w.worst.elapsed_us == 1000100 && w.worst.sequence == 3);
+	assert(w.worst.cost[HW_UC_LOAD][0][0].count == 0 && w.worst.reason == 0);
+	hw_update_reset();
+	puts("PASS: update_worst (exclusive partition, worst window, slots/dims, foreign writer, dispatch/slack, wire, wrap)");
+}
+
+static void test_mp_chunk_join_burst(void) {
+	/* B8 n1B lost 2695 observations with the old 2048-slot ring.
+	 * Cover that backlog without a drain, then verify every identity/order. */
+	const unsigned burst = 2048u + 2695u;
+	assert(hw_mp_trace_enable(true));
+	for(unsigned i = 0; i < burst; i++)
+		hw_mp_trace_push((struct hw_mp_trace_record) {
+			.packet = i + 1u, .us = i + 1u, .stage = HW_MT_EVENT});
+	assert(hw_mp_trace_dropped() == 0);
+	struct hw_mp_trace_record r;
+	for(unsigned i = 0; i < burst; i++) {
+		assert(hw_mp_trace_pop(&r));
+		assert(r.packet == i + 1u && r.us == i + 1u);
+	}
+	assert(!hw_mp_trace_pop(&r));
+	assert(hw_mp_trace_enable(false));
+	assert(hw_mp_trace_allocated_bytes() == 0);
+	puts("PASS MP join: 4743 queued identities preserved, zero ring loss");
+}
+
+static void test_mp_chunk_trace(void) {
+	assert(hw_mp_trace_enable(true));
+	struct hw_mp_trace_record r = {.packet = UINT64_MAX,
+								   .connection = 3,
+								   .epoch = 4,
+								   .x = -2,
+								   .y = 3,
+								   .z = 9,
+								   .us = 123,
+								   .stage = HW_MT_EVENT};
+	for(unsigned i = 0; i < HW_MP_TRACE_CAP + 5; i++)
+		hw_mp_trace_push(r);
+	assert(hw_mp_trace_dropped() == 5);
+	char line[512], tiny[16];
+	unsigned count = 0;
+	while(hw_mp_trace_pop(&r)) {
+		assert(r.packet == UINT64_MAX && r.us == 123 && r.x == -2);
+		count++;
+	}
+	assert(count == HW_MP_TRACE_CAP);
+	size_t n = hw_telemetry_format_mp_chunk(line, sizeof line, "r\"x", "p", "b",
+											&r, 5);
+	assert(n < sizeof line && strstr(line, "18446744073709551615"));
+	assert(strstr(line, "r\\\"x") && strstr(line, "\"drop\":5"));
+	assert(hw_telemetry_format_mp_chunk(tiny, sizeof tiny, "r", "p", "b", &r, 5)
+		   >= sizeof tiny);
+	int key;
+	r.packet = 7;
+	hw_mp_trace_bind(&key, r);
+	hw_mp_trace_chunk(&key, HW_MT_WAIT, HW_MR_TOKEN, 1);
+	hw_mp_trace_chunk(&key, HW_MT_WAIT, HW_MR_TOKEN, 1); /* deduplicated */
+	hw_mp_trace_chunk(&key, HW_MT_ADMIT, HW_MR_NONE, 1);
+	hw_mp_trace_chunk(&key, HW_MT_WAIT, HW_MR_STALE, 1);
+	hw_mp_trace_chunk(&key, HW_MT_ADMIT, HW_MR_NONE, 2);
+	hw_mp_trace_chunk(&key, HW_MT_ACCEPT, HW_MR_NONE, 2);
+	hw_mp_trace_chunk(&key, HW_MT_DRAW, HW_MR_NONE, 2);
+	hw_mp_trace_chunk(&key, HW_MT_DRAW, HW_MR_NONE, 2); /* first only */
+	count = 0;
+	while(hw_mp_trace_pop(&r))
+		count++;
+	assert(count == 9);
+	hw_mp_fill_forget(&key); /* terminal record, lifetime ends */
+	assert(!hw_mp_fill_find(&key));
+	assert(hw_mp_trace_pop(&r) && r.stage == HW_MT_RETIRE);
+	uint32_t old_incarnation = r.incarnation;
+	hw_mp_trace_bind(&key, r);
+	assert(hw_mp_trace_find(&key)->trace_incarnation != old_incarnation);
+	hw_mp_fill_forget(&key);
+	while(hw_mp_trace_pop(&r)) { }
+
+	assert(hw_mp_trace_enable(false));
+	hw_mp_trace_push(r);
+	assert(!hw_mp_trace_pop(&r));
+}
+
+static void test_mp_fill_default_telemetry(void) {
+	assert(!hw_mp_trace_enabled());
+	struct hw_telemetry_config cfg = {.enabled=true, .host="pull", .port=39017,
+		.pull=true, .run_id="mpfill-default", .profile="mp_lan_walk_10m"};
+	assert(hw_telemetry_init(&cfg));
+	assert(hw_telemetry_active() && !hw_mp_trace_enabled());
+	/* Exactly the pre-attribution table entry: no hidden identity tail. */
+	struct old_entry { const void* key; uint32_t arrived, installed, accepted; bool drawn; };
+	assert(sizeof(struct hw_mp_fill_chunk) == sizeof(struct old_entry));
+	int key;
+	struct hw_mp_fill_chunk* f = hw_mp_fill_track(&key);
+	assert(f && "legacy default telemetry must keep its tracking table");
+	assert(!hw_mp_trace_find(&key));
+	assert(hw_mp_trace_allocated_bytes() == HW_MF_TRACK_SLOTS * sizeof(*f));
+	printf("MPFILL default legacy table=%zu bytes; optional identity/ring=0 bytes\n",
+		hw_mp_trace_allocated_bytes());
+	f->installed_us = 11;
+	assert(hw_mp_trace_enable(false));
+	assert(hw_mp_fill_find(&key) == f && f->installed_us == 11);
+	const char* tape = getenv("MPFILL_DEFAULT_TAPE");
+	FILE* out = tape ? fopen(tape, "wb") : tmpfile(); assert(out);
+	for(unsigned i = 0; i < 2; i++) {
+		struct hw_mp_fill snapshot; char line[4096];
+		hw_mp_fill_note(HW_MF_DECODE, 1000);
+		hw_mp_fill_snapshot(&snapshot);
+		size_t n = hw_telemetry_format_mp_fill(line, sizeof line,
+			"mpfill-default", "mp_lan_walk_10m", "pc-default-proof", i*1000, &snapshot);
+		assert(n < sizeof line); fprintf(out, "%s\n", line);
+	}
+	fclose(out);
+	hw_mp_fill_forget(&key);
+	hw_telemetry_shutdown();
+	assert(hw_mp_trace_allocated_bytes() == 0);
+	puts("MPFILL PASS default telemetry table/tape with attribution OFF");
+}
+
+static void test_mp_fill_independent_event(void) {
+	assert(hw_mp_trace_allocated_bytes() == 0);
+	assert(!hw_mp_fill_track((void*)(uintptr_t)32));
+	assert(hw_mp_trace_allocated_bytes() == 0);
+	assert(hw_mp_trace_enable(true));
+	struct hw_mp_fill before, after;
+	hw_mp_fill_snapshot(&before);
+	/* Collision/deletion, address reuse and bounded overflow use the same
+	 * table as Wii (PC allocation substitutes for strict MEM2 only). */
+	const void* first = (const void*)(uintptr_t)32;
+	struct hw_mp_fill_chunk* fill = hw_mp_fill_track(first);
+	assert(fill && fill->key == first && !fill->arrived_us);
+	fill->arrived_us = 123;
+	assert(hw_mp_fill_track(first) == fill && fill->arrived_us == 123);
+	unsigned tracked = 1;
+	for(unsigned i = 2; i <= HW_MF_TRACK_SLOTS + 1; i++)
+		if(hw_mp_fill_track((const void*)(uintptr_t)(i * 32u))) tracked++;
+	assert(tracked <= HW_MF_TRACK_SLOTS);
+	hw_mp_fill_forget(first);
+	assert(!hw_mp_fill_find(first));
+	for(unsigned i = 2; i <= HW_MF_TRACK_SLOTS + 1; i++) {
+		const void* key = (const void*)(uintptr_t)(i * 32u);
+		fill = hw_mp_fill_find(key);
+		if(fill) assert(fill->key == key);
+		hw_mp_fill_forget(key);
+	}
+	fill = hw_mp_fill_track(first);
+	assert(fill && !fill->arrived_us && !fill->accepted_us && !fill->drawn);
+	hw_mp_fill_forget(first);
+	hw_mp_fill_note(HW_MF_DECODE, 1000);
+	hw_mp_fill_note(HW_MF_DECODE, 1001);
+	hw_mp_fill_note(HW_MF_WORK, 9000001);
+	hw_mp_fill_queue(0, 21);
+	hw_mp_fill_queue(0, 3);
+	hw_mp_fill_frame(8, 3, 501);
+	hw_mp_fill_frame(8, 0, 902);
+	hw_mp_fill_mask(15);
+	hw_mp_fill_snapshot(&after);
+	assert(after.tracking_dropped > before.tracking_dropped);
+	assert(after.stage[HW_MF_DECODE].count - before.stage[HW_MF_DECODE].count == 2);
+	assert(after.stage[HW_MF_DECODE].bucket[0] - before.stage[HW_MF_DECODE].bucket[0] == 1);
+	assert(after.stage[HW_MF_DECODE].bucket[1] - before.stage[HW_MF_DECODE].bucket[1] == 1);
+	assert(after.stage[HW_MF_WORK].bucket[14] - before.stage[HW_MF_WORK].bucket[14] == 1);
+	assert(after.queue[0] == 3 && after.queue_max[0] >= 21);
+	assert(after.used - before.used == 13 && after.tokens - before.tokens == 16);
+	assert(after.exhausted - before.exhausted == 1);
+	assert(after.frame_us - before.frame_us == 1403);
+	assert(after.masks[15] - before.masks[15] == 1);
+	char line[4096];
+	size_t n = hw_telemetry_format_mp_fill(line, sizeof line, "F2\"run",
+		"mp_lan_walk_10m", "test-build", 1234, &after);
+	assert(n < sizeof line && n == strlen(line));
+	assert(strstr(line, "\"event\":\"mp_fill\"") && strstr(line, "F2\\\"run"));
+	assert(strstr(line, "9000001") && strstr(line, "\"queues\":[[3,21]"));
+	memset(&after, 0xff, sizeof after);
+	n = hw_telemetry_format_mp_fill(line, sizeof line, "F2-saturated-run",
+		"mp_lan_walk_10m", "test-build", UINT64_MAX, &after);
+	assert(n < sizeof line && n == strlen(line) && line[n - 1] == '}');
+	char tiny[16];
+	assert(hw_telemetry_format_mp_fill(tiny, sizeof tiny, "r", "p", "b", 0,
+		&after) >= sizeof tiny);
+	puts("F2 telemetry PASS: second-scale stages, histogram boundaries, queue peaks, "
+		"budget accounting and saturated independent event fit");
+	assert(hw_mp_trace_enable(false));
+	assert(hw_mp_trace_allocated_bytes() == 0);
+}
+
+static void test_column_segment_reservation_wire(void) {
+	struct hw_column_pool_grow ev = {.seq=6, .requested_bytes=659712u,
+		.before_valid=true, .free_bytes_before=13105488u,
+		.largest_allocatable_bytes_before=2533536u, .slabs_before=5,
+		.slabs_after=6, .segments_after=21, .success=true};
+	char line[512];
+	assert(hw_telemetry_format_column_pool_grow(line, sizeof line, &ev) > 0);
+	assert(strstr(line, "\"requested_bytes\":659712"));
+	assert(strstr(line, "\"segments_after\":21"));
+	assert(strstr(line, "\"max_physical_request_bytes\":659712"));
+	assert(strstr(line, "\"total_reservation_bytes\":13853952"));
+	ev.success = false; ev.slabs_after = 5; ev.segments_after = 20;
+	assert(hw_telemetry_format_column_pool_grow(line, sizeof line, &ev) > 0);
+	assert(strstr(line, "\"success\":false"));
+	assert(strstr(line, "\"total_reservation_bytes\":13194240"));
+}
+
+extern void hw_telemetry_test_completion_pump(uint64_t now_ms);
+extern unsigned hw_telemetry_test_completion_refused(void);
+
+static void test_completion_deadline(void) {
+	struct hw_telemetry_config cfg = {.enabled = true, .host = "127.0.0.1",
+		.port = 39017, .run_id = "end-dead", .profile = "perf_stress_5m"};
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_emit_boot("end-build");
+	hw_telemetry_test_async_sender_begin();
+	for(unsigned i = 0; i < CW_TEL_SLOTS; i++)
+		assert(hw_telemetry_test_async_sender_publish("{\"event\":\"noise\"}"));
+	assert(hw_telemetry_try_emit_profile_done("ok"));
+	hw_telemetry_quiesce();
+	hw_telemetry_test_completion_pump(100);
+	hw_telemetry_test_completion_pump(2099);
+	assert(hw_telemetry_test_completion_refused() == 0);
+	hw_telemetry_test_completion_pump(2100);
+	assert(hw_telemetry_test_completion_refused() == 2);
+	assert(hw_telemetry_test_async_sender_drops() == 2);
+	struct async_wire_capture capture = {0};
+	hw_telemetry_test_async_sender_drain(async_wire_send, &capture);
+	assert(!strstr(capture.bytes, "profile_done")); /* no false completion */
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_shutdown();
+	puts("PASS ENDRECORDS dead-link admission bound: 2000 ms sender, 2 counted refusals");
+}
+
+static int completion_stalled_send(const char* bytes, size_t n, void* user) {
+	pthread_mutex_lock(&tel_stall_lock);
+	tel_entered = true;
+	pthread_cond_signal(&tel_stall_cond);
+	while(!tel_release) pthread_cond_wait(&tel_stall_cond, &tel_stall_lock);
+	pthread_mutex_unlock(&tel_stall_lock);
+	return async_wire_send(bytes, n, user);
+}
+static void* completion_stalled_drain(void* user) {
+	hw_telemetry_test_async_sender_drain(completion_stalled_send, user);
+	return NULL;
+}
+static void test_completion_stuck_sender(void) {
+	struct hw_telemetry_config cfg = {.enabled = true, .host = "127.0.0.1",
+		.port = 39017, .run_id = "end-stuck", .profile = "perf_stress_5m"};
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_emit_boot("end-build");
+	hw_telemetry_test_async_sender_begin();
+	for(unsigned i = 0; i < CW_TEL_SLOTS; i++)
+		assert(hw_telemetry_test_async_sender_publish("{\"event\":\"noise\"}"));
+	tel_entered = tel_release = false;
+	struct async_wire_capture capture = {0};
+	pthread_t worker;
+	assert(pthread_create(&worker, NULL, completion_stalled_drain, &capture) == 0);
+	pthread_mutex_lock(&tel_stall_lock);
+	while(!tel_entered) pthread_cond_wait(&tel_stall_cond, &tel_stall_lock);
+	pthread_mutex_unlock(&tel_stall_lock);
+	ptime_t start = time_get();
+	assert(hw_telemetry_try_emit_profile_done("ok"));
+	hw_telemetry_quiesce();
+	uint64_t completion_us = time_diff_us(start, time_get());
+	printf("ENDRECORDS main completion_us=%llu\n", (unsigned long long)completion_us);
+	fflush(stdout);
+	assert(completion_us < 50000);
+	pthread_mutex_lock(&tel_stall_lock);
+	assert(!tel_release);
+	tel_release = true;
+	pthread_cond_signal(&tel_stall_cond);
+	pthread_mutex_unlock(&tel_stall_lock);
+	assert(pthread_join(worker, NULL) == 0);
+	assert(strstr(capture.bytes, "mem2_census") && strstr(capture.bytes, "profile_done"));
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_shutdown();
+	puts("PASS ENDRECORDS main returns under 50 ms while sender syscall remains stuck");
+}
+
+static void test_boost_lowest_priority(void) {
+	static struct cw_tel_ring q;
+	memset(&q, 0, sizeof q);
+	const char* boost = "{\"event\":\"g9_tick_boost\",\"ticks\":123}";
+	assert(cw_tel_publish_observer(&q, boost));
+	assert(!cw_tel_publish_observer(&q, boost));
+	assert(cw_tel_publish_observer(&q, "other-1"));
+	assert(cw_tel_publish_observer(&q, "other-2"));
+	assert(cw_tel_publish_hb(&q, "heartbeat"));
+	assert(q.drops == 0 && "deliberate boost skips must not count as drops");
+	assert(q.boost_skips == 1);
+	assert(!cw_tel_publish_observer(&q, "real-refused-row"));
+	assert(q.drops == 1);
+	assert(q.boost_skips == 1);
+	q.producer = 1;
+	assert(!cw_tel_publish_observer(&q, boost));
+	assert(q.boost_skips == 2 && q.drops == 1);
+	q.producer = 0;
+	q.closed = 1;
+	assert(!cw_tel_publish_observer(&q, boost));
+	assert(q.boost_skips == 3 && q.drops == 1);
+	static char oversized[CW_TEL_LINE + 1];
+	memset(oversized, 'x', sizeof oversized - 1);
+	memcpy(oversized, boost, strlen(boost));
+	assert(!cw_tel_publish_observer(&q, oversized));
+	assert(q.boost_skips == 3 && q.drops == 2);
+	/* Robot stuck time survives a skipped row in the same diagnostic class. */
+	memset(&q, 0, sizeof q);
+	assert(cw_tel_publish_observer(&q, "other-row"));
+	assert(!cw_tel_publish_observer(&q,
+		"{\"event\":\"robot_route\",\"stuck_ticks\":200}"));
+	assert(q.drops == 0 && q.boost_skips == 1 && q.deferred == 0);
+	puts("PASS robot_route non-empty-ring skip: tel_drop=0 diagnostic_skips=1 deferred=0");
+	puts("PASS boost diagnostic skips are separate from real observer drops");
+}
+
+/* Actual boost-ON wire for both strict tel_drop consumers. */
+static void test_boost_skip_wire(void) {
+	const char* profiles[] = {"host_vehicle_smoke_8m", "split_offer_piston_2m"};
+	char boost[192];
+	for(unsigned p = 0; p < 2; p++) {
+		struct hw_telemetry_config cfg = {.enabled = true, .host = "127.0.0.1",
+			.port = 39017, .run_id = "boost-skip", .profile = profiles[p]};
+		snprintf(boost, sizeof boost, "{\"event\":\"g9_tick_boost\",\"enabled\":true,\"ticks\":123,\"profile\":\"%s\"}", profiles[p]);
+		assert(hw_telemetry_init(&cfg));
+		hw_telemetry_emit_boot("end-build");
+		hw_telemetry_test_async_sender_begin();
+		uint32_t seen = 0;
+		char names[512];
+		for(unsigned i = 1; i <= 3; i++) {
+			assert(hw_telemetry_emit_observer(boost));
+			assert(!hw_telemetry_emit_observer(boost));
+			struct hw_telemetry_heartbeat hb = {.tick = i, .fps = 60,
+				.build_id = "end-build", .world_loaded = true};
+			hw_telemetry_sender_stats_take(&hb.tel);
+			assert(hb.tel.drops == 0);
+			assert(!hw_telemetry_drop_names_line(names, sizeof names, &seen));
+			hw_telemetry_emit_heartbeat(&hb);
+			struct async_wire_capture capture = {0};
+			hw_telemetry_test_async_sender_drain(async_wire_send, &capture);
+			fputs(capture.bytes, stdout);
+		}
+		assert(hw_telemetry_emit_observer(boost));
+		struct async_wire_capture final_boost = {0};
+		hw_telemetry_test_async_sender_drain(async_wire_send, &final_boost);
+		fputs(final_boost.bytes, stdout);
+		for(unsigned i = 0; i < 3; i++)
+			assert(hw_telemetry_emit_observer("{\"event\":\"real_observer\"}"));
+		assert(!hw_telemetry_emit_observer("{\"event\":\"real_observer\"}"));
+		struct hw_telemetry_heartbeat hb = {.tick = 4, .fps = 60,
+			.build_id = "end-build", .world_loaded = true};
+		hw_telemetry_sender_stats_take(&hb.tel);
+		assert(hb.tel.drops == 1);
+		assert(hw_telemetry_drop_names_line(names, sizeof names, &seen));
+		assert(strstr(names, "\"real_observer\":1") && !strstr(names, "g9_tick_boost"));
+		hw_telemetry_emit_heartbeat(&hb);
+		struct async_wire_capture capture = {0};
+		hw_telemetry_test_async_sender_drain(async_wire_send, &capture);
+		fputs(capture.bytes, stdout);
+		hw_telemetry_test_async_sender_end();
+		hw_telemetry_shutdown();
+	}
+	puts("PASS boost skip wire and genuine drop attribution");
+}
+
+/* ENDRECORDS: actual emit/quiesce/drain path under a saturated sender. */
+static void test_completion_full_ring(void) {
+	struct hw_telemetry_config cfg = {.enabled = true, .host = "127.0.0.1",
+		.port = 39017, .run_id = "end-full", .profile = "perf_stress_5m"};
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_emit_boot("end-build");
+	hw_telemetry_test_async_sender_begin();
+	assert(hw_telemetry_emit_observer("{\"event\":\"g9_tick_boost\",\"ticks\":123}"));
+	assert(hw_telemetry_emit_observer("{\"event\":\"rpc_watch\"}"));
+	assert(hw_telemetry_emit_observer("{\"event\":\"chunk_cost\"}"));
+	assert(hw_telemetry_test_async_sender_publish("{\"event\":\"update_worst\",\"v\":1}"));
+	struct hw_telemetry_heartbeat hb = {.tick = 1800};
+	hw_telemetry_emit_heartbeat(&hb);
+	/* No sender runs until AFTER completion and quiesce: a dead IOS call
+	 * must never force main to wait for ring space. */
+	ptime_t start = time_get();
+	hw_telemetry_emit_profile_done("ok");
+	hw_telemetry_quiesce();
+	uint64_t completion_us = time_diff_us(start, time_get());
+	printf("ENDRECORDS main completion_us=%llu\n", (unsigned long long)completion_us);
+	fflush(stdout);
+	assert(completion_us < 50000);
+	struct async_wire_capture capture = {0};
+	hw_telemetry_test_async_sender_drain(async_wire_send, &capture);
+	printf("ENDRECORDS received census=%u done=%u drops=%u\n",
+		strstr(capture.bytes, "\"event\":\"mem2_census\"") != NULL,
+		strstr(capture.bytes, "\"event\":\"profile_done\"") != NULL,
+		hw_telemetry_test_async_sender_drops());
+	fflush(stdout);
+	assert(strstr(capture.bytes, "\"event\":\"profile_done\""));
+	assert(strstr(capture.bytes, "\"event\":\"mem2_census\""));
+	assert(strstr(capture.bytes, "\"event\":\"heartbeat\"")
+		< strstr(capture.bytes, "\"event\":\"mem2_census\""));
+	assert(strstr(capture.bytes, "\"event\":\"mem2_census\"")
+		< strstr(capture.bytes, "\"event\":\"profile_done\""));
+	assert(hw_telemetry_line_is_critical("{\"event\":\"mem2_census\",\"mem2_refusals\":0}"));
+	fputs(capture.bytes, stdout);
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_shutdown();
+	puts("PASS ENDRECORDS full-ring tail and nonblocking main");
+}
+
+/* C42: admit_diag / screen_diag row formats (ungraded diagnostics). */
+static void test_c42_rows(void) {
+	char line[1280]; /* main.c's admit_diag line buffer */
+	struct hw_admit_diag d = {0};
+	d.up_ms = 163000; d.seq = 3; d.lost = 0; d.request_id = 2; d.ticket = 0;
+	d.generation = 7; d.op = 0; d.slot = 1; d.actor = HW_ADMIT_ACTOR_HOST;
+	d.branch = HW_ADMIT_BRANCH_NEW; d.result = 5; d.from_dim = -1; d.to_dim = 0;
+	d.budget_read = true; d.ctx_read = true;
+	d.arena1_free = 9437184; d.mem2_free = 33554432;
+	d.held_mem1 = 2097152; d.held_mem2 = 1048576;
+	d.margin_mem1 = 4194304; d.margin_mem2 = 2097152;
+	d.req_mem1 = 4718592; d.req_mem2 = 1310720;
+	d.ctx_in_use = 1; d.ctx_held = 1; d.ctx_pool = 4;
+	/* C43 v2: gross/net held, the resident bytes subtracted, the old rule */
+	d.held1_gross = 2097152; d.held1_net = 1048576; d.resident1 = 1048576;
+	d.would_refuse_old = true;
+	/* C45 v3: the departing-world credit and its guard */
+	d.departing_credit = 958464; d.credit_guard = HW_ADMIT_CREDIT_APPLIED;
+	/* ADMITREUSE v4: the NEW-branch shell credit (b31_d6 request 3 numbers) */
+	d.shell_read = d.heap_read = true; d.shell_guard = HW_ADMIT_SHELL_APPLIED;
+	d.shell_pool[0] = 41; d.shell_pool[1] = 648; d.shell_pool[2] = 664; d.shell_pool[3] = 0;
+	d.need_shells = 656; d.shell_promised = 0; d.shell_holdback = 80;
+	d.ring_read = true; d.ring_outstanding = 0;
+	d.credit_shells = 584; d.credit_bytes = 672768; d.charged_mem1 = 585608;
+	d.heap_ford = 269312; d.heap_top = 122976;
+	size_t n = hw_telemetry_format_admit_diag(line, sizeof line, &d);
+	const char* want = "{\"event\":\"admit_diag\",\"v\":4,\"up_ms\":163000,\"seq\":3,\"lost\":0,"
+		"\"request_id\":2,\"respawn\":false,\"op\":\"reserve\",\"actor\":\"host\","
+		"\"from_dim\":-1,\"to_dim\":0,\"slot\":1,\"generation\":7,\"branch\":\"new\","
+		"\"result\":\"no_mem1\",\"reason\":5,\"ticket\":0,\"budget\":\"read\","
+		"\"arena1_free_bytes\":9437184,\"held_mem1_bytes\":2097152,\"margin_bytes\":4194304,"
+		"\"requested_bytes\":4718592,\"held1_gross\":2097152,\"held1_net\":1048576,"
+		"\"resident1_bytes\":1048576,\"would_refuse_old\":true,"
+		"\"departing_credit\":958464,\"credit_guard\":\"applied\",\"mem2_free_bytes\":33554432,\"held_mem2_bytes\":1048576,"
+		"\"mem2_margin_bytes\":2097152,\"requested_mem2_bytes\":1310720,"
+		"\"shell_pool\":[41,648,664,0],\"need_shells\":656,\"shell_promised\":0,"
+		"\"shell_holdback\":80,\"shell_ring_outstanding\":0,\"shell_credit_shells\":584,\"shell_credit_bytes\":672768,"
+		"\"charged_mem1_bytes\":585608,\"shell_credit_guard\":\"applied\","
+		"\"heap_ford_bytes\":269312,\"heap_top_bytes\":122976,\"ctx\":[1,1,4]}";
+	if(strcmp(line, want)) printf("C42 got  %s\nC42 want %s\n", line, want);
+	assert(!strcmp(line, want) && n == strlen(want));
+	assert(hw_telemetry_format_admit_diag(NULL, 0, &d) == n);
+	/* Refused before the budget: unknown values are null, never invented. */
+	memset(&d, 0, sizeof d);
+	d.request_id = 0x40000001u; d.respawn = true; d.actor = HW_ADMIT_ACTOR_GUEST;
+	d.from_dim = d.to_dim = HW_ADMIT_DIM_UNKNOWN; d.result = 3;
+	d.branch = HW_ADMIT_BRANCH_NONE; d.margin_mem1 = 4194304; d.margin_mem2 = 2097152;
+	hw_telemetry_format_admit_diag(line, sizeof line, &d);
+	assert(strstr(line, "\"respawn\":true,\"op\":\"reserve\",\"actor\":\"guest\",\"from_dim\":null,\"to_dim\":null"));
+	assert(strstr(line, "\"branch\":\"none\",\"result\":\"busy\",\"reason\":3"));
+	assert(strstr(line, "\"budget\":\"none\",\"arena1_free_bytes\":null,\"held_mem1_bytes\":null"));
+	assert(strstr(line, "\"held1_gross\":null,\"held1_net\":null,\"resident1_bytes\":null,"
+		"\"would_refuse_old\":null,\"departing_credit\":null,\"credit_guard\":\"none\""));
+	assert(strstr(line, "\"requested_mem2_bytes\":0,\"shell_pool\":null,\"need_shells\":null,"
+		"\"shell_promised\":null,\"shell_holdback\":null,\"shell_ring_outstanding\":null,"
+		"\"shell_credit_shells\":null,"
+		"\"shell_credit_bytes\":null,\"charged_mem1_bytes\":null,"
+		"\"shell_credit_guard\":\"none\",\"heap_ford_bytes\":null,"
+		"\"heap_top_bytes\":null,\"ctx\":null}"));
+	d.shell_guard = HW_ADMIT_SHELL_BRANCH;
+	hw_telemetry_format_admit_diag(line, sizeof line, &d);
+	assert(strstr(line, "\"shell_credit_guard\":\"branch\""));
+	d.shell_guard = HW_ADMIT_SHELL_ZERO_AVAIL;
+	hw_telemetry_format_admit_diag(line, sizeof line, &d);
+	assert(strstr(line, "\"shell_credit_guard\":\"zero_avail\""));
+	d.shell_guard = HW_ADMIT_SHELL_RING_UNKNOWN;
+	hw_telemetry_format_admit_diag(line, sizeof line, &d);
+	assert(strstr(line, "\"shell_credit_guard\":\"ring_unknown\""));
+	d.shell_guard = HW_ADMIT_SHELL_COUNT;
+	hw_telemetry_format_admit_diag(line, sizeof line, &d);
+	assert(strstr(line, "\"shell_credit_guard\":\"other\""));
+	d.shell_guard = HW_ADMIT_SHELL_NONE;
+	/* PC: an ungated budget reads as null bytes, budget "ungated". */
+	d.budget_read = true; d.arena1_free = d.mem2_free = UINT64_MAX;
+	d.branch = HW_ADMIT_BRANCH_SHARE_HELD;
+	hw_telemetry_format_admit_diag(line, sizeof line, &d);
+	assert(strstr(line, "\"branch\":\"share_held\"") && strstr(line, "\"budget\":\"ungated\",\"arena1_free_bytes\":null,\"held_mem1_bytes\":0"));
+	assert(strstr(line, "\"held1_net\":0,\"resident1_bytes\":0,\"would_refuse_old\":false,"
+		"\"departing_credit\":0,\"credit_guard\":\"none\""));
+	d.credit_guard = HW_ADMIT_CREDIT_OTHER_TICKET;
+	hw_telemetry_format_admit_diag(line, sizeof line, &d);
+	assert(strstr(line, "\"credit_guard\":\"other_ticket\""));
+	d.credit_guard = HW_ADMIT_CREDIT_COUNT;
+	hw_telemetry_format_admit_diag(line, sizeof line, &d);
+	assert(strstr(line, "\"credit_guard\":\"other\""));
+	/* Saturated: bounded well under the mailbox line and the 2303-byte wire cap. */
+	memset(&d, 255, sizeof d);
+	d.budget_read = d.ctx_read = d.respawn = true;
+	d.arena1_free = d.mem2_free = UINT64_MAX - 1u;
+	d.held_mem1 = d.held_mem2 = UINT64_MAX - 1u;
+	d.held1_gross = d.held1_net = d.resident1 = UINT64_MAX - 1u;
+	d.departing_credit = UINT64_MAX - 1u;
+	d.credit_guard = HW_ADMIT_CREDIT_OTHER_TICKET; /* the longest name */
+	d.shell_read = d.heap_read = d.ring_read = true;
+	d.shell_guard = HW_ADMIT_SHELL_POOL_UNHEALTHY; /* the longest name */
+	d.from_dim = d.to_dim = -127;
+	n = hw_telemetry_format_admit_diag(NULL, 0, &d);
+	printf("C42 saturated admit_diag (v4): %zu bytes\n", n);
+	n = hw_telemetry_format_admit_diag(line, sizeof line, &d);
+	assert(n < sizeof line && n == strlen(line) && n + 480u < 2303u
+		&& n < 1280u); /* main.c's admit_diag line buffer (1280 B, C47) */
+	printf("C42 saturated admit_diag: %zu bytes\n", n);
+	char row[384];
+	struct hw_screen_diag sd = {.up_ms = 5000, .changes = 4, .since_ms = 61000,
+		.screen = {"pause", NULL}, .present = {true, false}, .exit_pending = true,
+		.world_loaded = true, .prev_screen0 = "ingame"};
+	n = hw_telemetry_format_screen_diag(row, sizeof row, &sd);
+	const char* want_screen = "{\"event\":\"screen_diag\",\"v\":1,\"up_ms\":5000,\"p0\":\"pause\","
+		"\"p1\":\"none\",\"p0_prev\":\"ingame\",\"modal\":false,\"exit_pending\":true,"
+		"\"paused\":false,\"world_loaded\":true,\"switch_pending\":false,\"changes\":4,"
+		"\"since_ms\":61000}";
+	if(strcmp(row, want_screen)) printf("C42 got  %s\nC42 want %s\n", row, want_screen);
+	assert(!strcmp(row, want_screen) && n == strlen(want_screen));
+	sd.screen[0] = "controller_settings"; sd.screen[1] = "controller_settings";
+	sd.present[1] = true; sd.prev_screen0 = "controller_settings";
+	memset(&sd.up_ms, 255, sizeof sd.up_ms); sd.changes = sd.since_ms = UINT32_MAX;
+	n = hw_telemetry_format_screen_diag(row, sizeof row, &sd);
+	assert(n < sizeof row && n == strlen(row));
+	printf("C42 saturated screen_diag: %zu bytes\n", n);
+	puts("PASS C42 admit_diag/screen_diag row formats");
+}
+
+/* C20: actual observer/ring/sender seam used by main's final frame hook. */
+static const char* const c20_rows[HW_DIAG_COUNT] = {
+	"{\"event\":\"carve_extents\",\"v\":1,\"test\":1}",
+	"{\"event\":\"map_overbudget\",\"v\":1,\"test\":1}",
+	"{\"event\":\"mem1_churn\",\"v\":2,\"test\":1}",
+	"{\"event\":\"memdiag_pool\",\"v\":1,\"test\":1}",
+	"{\"event\":\"mem1_holes\",\"v\":1,\"test\":1}",
+	"{\"event\":\"admit_diag\",\"v\":1,\"test\":1}",
+	"{\"event\":\"screen_diag\",\"v\":1,\"test\":1}",
+	"{\"event\":\"ride_refuse\",\"v\":1,\"test\":1}",
+	"{\"event\":\"travel_checkpoint\",\"v\":1,\"test\":1}",
+#if CW_TEST_PROFILES
+	"{\"event\":\"main_wait\",\"v\":1,\"test\":1}",
+#endif
+	"{\"event\":\"travel_checkpoint\",\"v\":1,\"test\":2}",
+	"{\"event\":\"travel_present\",\"v\":1,\"test\":1}"
+};
+static void c20_begin(void) {
+	struct hw_telemetry_config cfg = {.enabled=true, .host="pull", .pull=true,
+		.port=39017, .run_id="c20", .profile="perf_stress_5m"};
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_test_async_sender_begin();
+}
+static void c20_end(void) {
+	hw_telemetry_test_async_sender_end(); hw_telemetry_shutdown();
+}
+
+/* C42 r2 (Sol R37): SCREEN/ADMIT refilled every second must not starve
+ * POOL. Model: 100 ms frames, POOL offered 1 Hz, CHURN/HOLES once a minute,
+ * SCREEN (navigation) and optionally ADMIT restaged whenever their mailbox is
+ * free. Returns memdiag_pool rows sent in `seconds`. */
+static unsigned c42_sched_pool_rows(unsigned seconds, bool screen, bool admit,
+	unsigned* screen_rows, unsigned* admit_rows) {
+	c20_begin();
+	static struct async_wire_capture wire;
+	unsigned pool = 0, scr = 0, adm = 0;
+	for(uint64_t ms = 0; ms < (uint64_t)seconds * 1000u; ms += 100) {
+		unsigned sec = (unsigned)(ms / 1000u);
+		if(ms % 1000u == 0) {
+			if(!hw_telemetry_diag_pending(HW_DIAG_POOL))
+				assert(hw_telemetry_diag_stage(HW_DIAG_POOL, c20_rows[HW_DIAG_POOL]));
+			if(sec % 60u == 0) {
+				if(!hw_telemetry_diag_pending(HW_DIAG_CHURN))
+					assert(hw_telemetry_diag_stage(HW_DIAG_CHURN, c20_rows[HW_DIAG_CHURN]));
+				if(!hw_telemetry_diag_pending(HW_DIAG_HOLES))
+					assert(hw_telemetry_diag_stage(HW_DIAG_HOLES, c20_rows[HW_DIAG_HOLES]));
+			}
+			if(screen && !hw_telemetry_diag_pending(HW_DIAG_SCREEN))
+				assert(hw_telemetry_diag_stage(HW_DIAG_SCREEN, c20_rows[HW_DIAG_SCREEN]));
+		}
+		if(admit && !hw_telemetry_diag_pending(HW_DIAG_ADMIT))
+			assert(hw_telemetry_diag_stage(HW_DIAG_ADMIT, c20_rows[HW_DIAG_ADMIT]));
+		hw_telemetry_test_diag_frame(ms, true);
+		memset(&wire, 0, sizeof wire);
+		(void)hw_telemetry_test_async_sender_drain(async_wire_send, &wire);
+		if(strstr(wire.bytes, "\"event\":\"memdiag_pool\"")) pool++;
+		if(strstr(wire.bytes, "\"event\":\"screen_diag\"")) scr++;
+		if(strstr(wire.bytes, "\"event\":\"admit_diag\"")) adm++;
+	}
+	c20_end();
+	if(screen_rows) *screen_rows = scr;
+	if(admit_rows) *admit_rows = adm;
+	return pool;
+}
+static void test_c42_sched_bounded(void) {
+	const unsigned secs = 120;
+	unsigned scr = 0, adm = 0;
+	unsigned base = c42_sched_pool_rows(secs, false, false, NULL, NULL);
+	unsigned nav = c42_sched_pool_rows(secs, true, false, &scr, NULL);
+	printf("C42 sched: pool base=%u navigation=%u screen=%u (per %us)\n", base, nav, scr, secs);
+	/* SCREEN gets at most one row per HW_DIAG_CAPPED_MS: POOL loses at most that. */
+	assert(scr >= 1);
+	assert(nav + secs * 1000u / HW_DIAG_CAPPED_MS >= base);
+	unsigned storm = c42_sched_pool_rows(secs, true, true, &scr, &adm);
+	printf("C42 sched: pool storm=%u screen=%u admit=%u\n", storm, scr, adm);
+	assert(adm >= 1 && storm + 2u * secs * 1000u / HW_DIAG_CAPPED_MS >= base);
+	puts("PASS C42 bounded diagnostic service (Sol R37 navigation pattern)");
+}
+static void test_diag_frame_rules(void) {
+	c20_begin();
+	static struct async_wire_capture wire;
+	for(unsigned k=0; k<HW_DIAG_COUNT; k++) assert(hw_telemetry_diag_stage(k,c20_rows[k]));
+	/* Main's ordinary frame producers run before its sole diagnostic hook. */
+	assert(hw_telemetry_emit_observer("{\"event\":\"first\"}"));
+	assert(hw_telemetry_emit_observer("{\"event\":\"second\"}"));
+	assert(hw_telemetry_emit_observer("{\"event\":\"last\"}"));
+	hw_telemetry_test_diag_frame(0,true);
+	assert(hw_telemetry_test_async_sender_drops()==0);
+	assert(hw_telemetry_test_diag_waits()==HW_DIAG_COUNT);
+	memset(&wire,0,sizeof wire);
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send,&wire)==3);
+	assert(!strstr(wire.bytes,"memdiag"));
+	/* No client means no ring admission and no preconnection storage. */
+	hw_telemetry_test_preconnect_reset();
+	for(unsigned k=0;k<HW_DIAG_COUNT;k++)
+		assert(hw_telemetry_test_preconnect_store_n(c20_rows[k])==0);
+	assert(hw_telemetry_test_preconnect_count()==0);
+	hw_telemetry_test_diag_frame(1000,false);
+	assert(hw_telemetry_test_diag_no_client()==HW_DIAG_COUNT+1);
+	assert(!hw_telemetry_test_async_sender_peek());
+	/* At most one queued row per frame; high priority alternates fairly. */
+	unsigned expected[]={HW_DIAG_MAPOB,HW_DIAG_CARVE,HW_DIAG_TRAVEL_DESTINATION,HW_DIAG_TRAVEL,
+#if CW_TEST_PROFILES
+		HW_DIAG_MAIN_WAIT,
+#endif
+		HW_DIAG_PRESENT, /* TRAVEL-FIX; PRESENT-FIX: one mailbox */
+		HW_DIAG_ADMIT,HW_DIAG_RIDE,HW_DIAG_CHURN,HW_DIAG_HOLES,
+		HW_DIAG_SCREEN,HW_DIAG_POOL};
+	_Static_assert(sizeof expected / sizeof expected[0] == HW_DIAG_COUNT, "C42 order");
+	for(unsigned i=0;i<HW_DIAG_COUNT;i++) {
+		/* PRESENT-FIX: every diagnostic row carries the count of presentation
+		 * rows that got no place, as the last key, whatever row it is. */
+		hw_present_lost = 4000000000u + i;
+		hw_telemetry_test_diag_frame(2000+i*HW_DIAG_PERIOD_MS,true);
+		assert(!hw_telemetry_diag_pending(expected[i]));
+		memset(&wire,0,sizeof wire);
+		assert(hw_telemetry_test_async_sender_drain(async_wire_send,&wire)==1);
+		char counters[64];
+		snprintf(counters,sizeof counters,"\"diag_no_client\":13,\"present_lost\":%u}",4000000000u+i);
+		assert(strstr(wire.bytes,"\"diag_waits\":") && strstr(wire.bytes,counters));
+	}
+	hw_present_lost = 0;
+	assert(hw_telemetry_test_async_sender_drops()==0);
+	c20_end();
+	/* Explicitly exhibit the remaining cross-frame hazard; a successful
+	 * empty-ring admission is NOT a proof about later ordinary producers. */
+	c20_begin();
+	assert(hw_telemetry_diag_stage(HW_DIAG_POOL,c20_rows[HW_DIAG_POOL]));
+	hw_telemetry_test_diag_frame(0,true);
+	assert(hw_telemetry_emit_observer("{\"event\":\"next1\"}"));
+	assert(hw_telemetry_emit_observer("{\"event\":\"next2\"}"));
+	assert(!hw_telemetry_emit_observer("{\"event\":\"next3\"}"));
+	assert(hw_telemetry_test_async_sender_drops()==1);
+	c20_end();
+	puts("PASS C20 real frame-tail/ring/sender: priority, one offer, retained waits, no-client cache exclusion; next-frame hazard reproduced (1 refusal)");
+}
+
+/* PRESENT-FIX round 2 (Sol R168): the travel_present row of the LAST
+ * checkpoint is refused and the run completes at once. Completion quiesces
+ * before the frame-end offer, so no later diagnostic row is sent (POOL stays
+ * in its mailbox); the terminal profile_done record must carry the count.
+ * Without a loss the record is byte-for-byte the old one. */
+static void test_present_lost_reaches_terminal(void) {
+	for(unsigned lost=0; lost<2; lost++) {
+		c20_begin();
+		assert(hw_telemetry_diag_stage(HW_DIAG_POOL,c20_rows[HW_DIAG_POOL]));
+		hw_present_lost=lost;
+		assert(hw_telemetry_try_emit_profile_done("ok"));
+		if(lost) hw_present_lost=3; /* the sender reads the count when it admits the record */
+		hw_telemetry_quiesce();
+		hw_telemetry_diag_frame_end();
+		static struct async_wire_capture wire;
+		memset(&wire,0,sizeof wire);
+		hw_telemetry_test_completion_pump(0);
+		hw_telemetry_test_async_sender_drain(async_wire_send,&wire);
+		hw_telemetry_test_completion_pump(1);
+		hw_telemetry_test_async_sender_drain(async_wire_send,&wire);
+		assert(hw_telemetry_diag_pending(HW_DIAG_POOL) && !strstr(wire.bytes,"memdiag_pool"));
+		const char* done=strstr(wire.bytes,"{\"event\":\"profile_done\"");
+		assert(done && strstr(done,"\"status\":\"ok\""));
+		fputs(done,stdout); fflush(stdout);
+		if(lost) assert(strstr(done,"\"completion_deferred\":0,\"completion_refused\":0,\"present_lost\":3}")
+			&& "the last overflow reaches the terminal record");
+		else assert(strstr(done,"\"completion_deferred\":0,\"completion_refused\":0}")
+			&& !strstr(wire.bytes,"present_lost") && "no loss: terminal bytes unchanged");
+		hw_present_lost=0;
+		c20_end();
+	}
+	puts("PASS travel_present: a loss on the last checkpoint reaches the PC in profile_done");
+}
+
+static void test_diag_graded_identity(void) {
+	c20_begin();
+	/* COLSEG grow wire expectations; historical shrink/v1 byte and admission
+	 * fixtures below stay unchanged. */
+	struct hw_column_pool_grow first={.seq=1,.requested_bytes=659712,
+		.before_valid=true,.free_bytes_before=12537464,.largest_allocatable_bytes_before=11252160,
+		.slabs_before=4,.slabs_after=5,.segments_after=17,.success=true};
+	struct hw_column_pool_grow grow={.seq=2,.requested_bytes=659712,
+		.before_valid=true,.free_bytes_before=7580520,.largest_allocatable_bytes_before=4578688,
+		.slabs_before=5,.slabs_after=6,.segments_after=21,.success=true};
+	struct hw_column_pool_shrink shrink={.seq=7,.slab=5,.released_bytes=2638848,
+		.slabs_before=6,.slabs_after=5};
+	static struct async_wire_capture wire;
+	assert(hw_telemetry_emit_observer("{\"event\":\"before\"}"));
+	assert(hw_telemetry_emit_column_pool_grow(&first));
+	assert(hw_telemetry_emit_column_pool_grow(&grow));
+	assert(!hw_telemetry_emit_column_pool_shrink(&shrink));
+	assert(hw_telemetry_test_async_sender_drops()==0); /* retained ordinary retry */
+	memset(&wire,0,sizeof wire);
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send,&wire)==3);
+	const char* want="{\"event\":\"before\",\"run_id\":\"c20\"}\n"
+		"{\"event\":\"column_pool_grow\",\"seq\":1,\"requested_bytes\":659712,\"before_valid\":true,\"free_bytes_before\":12537464,\"largest_allocatable_bytes_before\":11252160,\"slabs_before\":4,\"slabs_after\":5,\"segments_after\":17,\"success\":true,\"max_physical_request_bytes\":659712,\"total_reservation_bytes\":11215104,\"run_id\":\"c20\"}\n"
+		"{\"event\":\"column_pool_grow\",\"seq\":2,\"requested_bytes\":659712,\"before_valid\":true,\"free_bytes_before\":7580520,\"largest_allocatable_bytes_before\":4578688,\"slabs_before\":5,\"slabs_after\":6,\"segments_after\":21,\"success\":true,\"max_physical_request_bytes\":659712,\"total_reservation_bytes\":13853952,\"run_id\":\"c20\"}\n";
+	assert(!strcmp(wire.bytes,want));
+	assert(hw_telemetry_emit_column_pool_shrink(&shrink)); /* retained head */
+	memset(&wire,0,sizeof wire);
+	assert(hw_telemetry_test_async_sender_drain(async_wire_send,&wire)==1);
+	assert(!strcmp(wire.bytes,"{\"event\":\"column_pool_shrink\",\"seq\":7,\"slab\":5,\"released_bytes\":2638848,\"slabs_before\":6,\"slabs_after\":5,\"run_id\":\"c20\"}\n"));
+	struct mem1_churn rows[MEM1_CHURN_SITES]={0}; uint32_t nbt[2]={12,13};
+	char v1[900];
+	hw_telemetry_format_mem1_churn(v1,sizeof v1,60000,15,rows,nbt);
+	const char* old="{\"event\":\"mem1_churn\",\"v\":1,\"up_ms\":60000,\"prior_emit_us_max\":15,\"sites\":{\"chunk\":[0,0,0],\"region\":[0,0,0],\"publication\":[0,0,0],\"entity_index\":[0,0,0],\"record\":[0,0,0],\"io\":[0,0,0],\"mesh\":[0,0,0]},\"nbt_parse\":[12,13]}";
+	assert(!strcmp(v1,old));
+	c20_end();
+	puts("PASS C20 f4a833afb event-sequence golden: exact grow/shrink/v1 bytes and original retained ordinary admission");
+}
+
+/* Tape pattern reconstructed offline from observed row timestamps and order.
+ * Real ring and sender_drain_one, same fixed per-second service budgets as
+ * test_sender_starvation_heartbeat_priority (5/s and 1/s), plus 10ms service
+ * from test_bounded_send_deadline_keeps_heartbeat_alive. No socket-time claim. */
+static void test_diag_tape(const char* path) {
+    unsigned failures=0;
+	unsigned budget_ms[]={10,200,1000};
+	for(unsigned b=0;b<3;b++) for(unsigned phase=0;phase<4;phase++) {
+		unsigned drops[2]={0},sent_diag=0,holes_due=0,holes_staged=0,holes_sent=0,holes_bypassed=0;
+		for(unsigned enabled=0;enabled<2;enabled++) {
+			c20_begin();
+			FILE* f=fopen(path,"r"); assert(f);
+			unsigned long long event_ms; char kind; char row[CW_TEL_LINE];
+			bool more=fscanf(f,"%llu %c ",&event_ms,&kind)==2;
+			if(more) assert(fgets(row,sizeof row,f));
+			uint64_t next_drain=phase*4, next_frame=phase*4, next_pool=phase*4;
+			for(uint64_t ms=0; more || ms<next_pool+2000; ms++) {
+				while(more && event_ms<=ms) {
+					row[strcspn(row,"\r\n")]=0;
+					if(kind=='H') { struct hw_telemetry_heartbeat hb={0}; hw_telemetry_emit_heartbeat(&hb); }
+					else if(kind=='F') (void)hw_telemetry_test_async_sender_publish(row);
+					else if(kind=='R') (void)hw_telemetry_emit_observer_retry(row);
+					else (void)hw_telemetry_emit_observer(row);
+					more=fscanf(f,"%llu %c ",&event_ms,&kind)==2;
+					if(more) assert(fgets(row,sizeof row,f));
+				}
+				if(ms==next_pool && more) {
+					if(enabled) for(unsigned k=0;k<HW_DIAG_COUNT;k++) {
+						/* Offered supply: pool 1Hz, churn + MEM1HOLES 1/min, failures 1/7s,
+						 * MAPOB 1/11s. Already pending samples remain intact. */
+						unsigned sec=(unsigned)(ms/1000);
+						if(k==HW_DIAG_HOLES && sec%60==0) holes_due++; /* even if still pending */
+							if((k==HW_DIAG_POOL || ((k==HW_DIAG_CHURN || k==HW_DIAG_HOLES) && sec%60==0)
+							|| (k==HW_DIAG_CARVE && sec%7==0) || (k==HW_DIAG_MAPOB && sec%11==0))
+							&& !hw_telemetry_diag_pending(k)) {
+							assert(hw_telemetry_diag_stage(k,c20_rows[k]));
+							if(k==HW_DIAG_HOLES) holes_staged++;
+						}
+					}
+					next_pool+=1000;
+				}
+				if(ms==next_frame) {
+					if(enabled) {
+						bool holes_before=hw_telemetry_diag_pending(HW_DIAG_HOLES);
+						bool pool_before=hw_telemetry_diag_pending(HW_DIAG_POOL);
+						hw_telemetry_test_diag_frame(ms,true);
+						/* R17: POOL may never be sent past a waiting HOLES row. */
+						if(holes_before && pool_before && hw_telemetry_diag_pending(HW_DIAG_HOLES)
+						   && !hw_telemetry_diag_pending(HW_DIAG_POOL)) holes_bypassed++;
+					}
+					next_frame+=16;
+				}
+				if(ms==next_drain) {
+					static struct async_wire_capture wire;
+					memset(&wire,0,sizeof wire);
+					(void)hw_telemetry_test_async_sender_drain_n(async_wire_send,&wire,1);
+					if(strstr(wire.bytes,"\"test\":1")) sent_diag++;
+					if(strstr(wire.bytes,"\"mem1_holes\"")) holes_sent++;					next_drain+=budget_ms[b];
+				}
+				if(!more && ms>=next_pool+2000) break;
+			}
+			fclose(f);drops[enabled]=hw_telemetry_test_async_sender_drops();c20_end();
+		}
+		printf("C20 MODEL %s service_ms=%u phase_ms=%u baseline_refused=%u diagnostic_refused=%u diagnostic_sent=%u period_ms=%u mem1_holes_due=%u mem1_holes_staged=%u mem1_holes_sent=%u mem1_holes_bypassed_by_pool=%u\n",
+			path,budget_ms[b],phase*4,drops[0],drops[1],sent_diag,HW_DIAG_PERIOD_MS,
+			holes_due,holes_staged,holes_sent,holes_bypassed);
+		if(drops[1]>drops[0]) failures++;
+		/* R16/R17: the 1 Hz pool sample never starves MEM1HOLES. When the
+		 * urgent carve/MAPOB rows use every offer, HOLES waits by
+		 * C20's priority design; due vs sent above shows that cost. */
+		if(holes_bypassed) failures++;
+	}
+    assert(!failures);
+}
+
+/* MEM1HOLES: formatter shape, pin ordering (by hole bytes, largest first,
+ * walk tables untouched), invalid rows carry identity and no walk fields,
+ * and the line fits MEM1_HOLES_LINE_SIZE with maximal identity strings. */
+static void test_mem1_holes_format(void) {
+	struct mem1_holes w;
+	memset(&w, 0, sizeof w);
+	w.chunks = 9; w.used_chunks = 6; w.used_bytes = 5000; w.free_chunks = 3;
+	w.free_bytes = 216; w.top_addr = 0x80600000u; w.top_bytes = 4096;
+	w.below_top_addr = 0x805fffe0u; w.below_top_bytes = 32;
+	w.big_count = 2;
+	w.big[0] = (struct mem1_hole){0x80500020u, 64, 32, 48};
+	w.big[1] = (struct mem1_hole){0x80500090u, 128, 48, 48};
+	w.above_count = 3;
+	w.above[0] = (struct mem1_pin){48, 2, 192};
+	w.above[1] = (struct mem1_pin){32, 1, 24};
+	w.above[2] = (struct mem1_pin){4096, 1, 500};
+	w.below_count = 1; w.below[0] = (struct mem1_pin){32, 1, 64};
+	w.above_other[0] = 2; w.above_other[1] = 40;
+	uint32_t sizes[MEM1_SIZES] = {3000, 300, 2000, 4096, 4228, 24};
+	uint32_t owners[4] = {1, 2, 3, 4};
+	struct hw_mem1_holes_row r = {.up_ms = 60000, .valid = true, .walk_us = 900,
+		.prior_emit_us_max = 1000, .skipped = 1, .walk = &w, .sizes = sizes,
+		.owner_bytes = owners};
+	char line[MEM1_HOLES_LINE_SIZE];
+	size_t n = hw_telemetry_format_mem1_holes(line, sizeof line, "far_walk_6m", "b4", &r);
+	assert(n < sizeof line && strlen(line) == n);
+	assert(strstr(line, "{\"event\":\"mem1_holes\",\"v\":1,\"profile\":\"far_walk_6m\",\"build_id\":\"b4\",\"up_ms\":60000,\"valid\":1,\"walk_us\":900,\"prior_emit_us_max\":1000,\"skipped\":1,\"chunks\":9,\"partial\":0,") == line);
+	assert(strstr(line, "\"top\":[2153775104,4096],\"below_top\":[2153775072,32]"));
+	assert(strstr(line, "\"big\":[[2152726560,64,32,48],[2152726672,128,48,48]]"));
+	assert(strstr(line, "\"pin_above\":[[4096,1,500],[48,2,192],[32,1,24]],\"pin_above_other\":[2,40]"));
+	assert(strstr(line, "\"pin_below\":[[32,1,64]],\"pin_below_other\":[0,0]"));
+	assert(strstr(line, "\"sizes\":[3000,300,2000,4096,4228,24],\"owner_bytes\":[1,2,3,4]}"));
+	uint32_t shell[4] = {33, 1043, 13, 0};
+	r.shell = shell;
+	n = hw_telemetry_format_mem1_holes(line, sizeof line, "far_walk_6m", "b4", &r);
+	assert(n < sizeof line && strstr(line, "\"owner_bytes\":[1,2,3,4],\"shell\":[33,1043,13,0]}"));
+    uint32_t scratch[6] = {256, 0, 0, 0, 4, 64};
+    r.nbt_scratch = scratch;
+    n = hw_telemetry_format_mem1_holes(line, sizeof line, "far_walk_6m", "b4", &r);
+    assert(n < sizeof line && strstr(line, "\"shell\":[33,1043,13,0],\"nbt_scratch\":[256,0,0,0,4,64]}"));
+    r.shell = NULL;
+    n = hw_telemetry_format_mem1_holes(line, sizeof line, "far_walk_6m", "b4", &r);
+    assert(n < sizeof line && strstr(line, "\"owner_bytes\":[1,2,3,4],\"nbt_scratch\":[256,0,0,0,4,64]}"));
+    /* C27 FILEBUF: appended last; the rows before it stay byte-identical. */
+    uint32_t filebuf[5] = {4096, 0, 16, 19, 20};
+    r.nbt_scratch = scratch; r.filebuf = filebuf;
+    n = hw_telemetry_format_mem1_holes(line, sizeof line, "far_walk_6m", "b4", &r);
+    assert(n < sizeof line && strstr(line, "\"owner_bytes\":[1,2,3,4],\"nbt_scratch\":[256,0,0,0,4,64],\"filebuf\":[4096,0,16,19,20]}"));
+    r.filebuf = NULL;
+    r.nbt_scratch = NULL;
+    n = hw_telemetry_format_mem1_holes(line, sizeof line, "far_walk_6m", "b4", &r);
+    assert(!strstr(line, "nbt_scratch"));
+	assert(w.above[0].bytes == 48 && w.above[2].bytes == 4096);
+	r.valid = false;
+	n = hw_telemetry_format_mem1_holes(line, sizeof line, "far_walk_6m", "b4", &r);
+	assert(n < sizeof line && strstr(line, "\"valid\":0") && !strstr(line, "\"big\"")
+	       && !strstr(line, "pin_above") && strstr(line, "\"sizes\":["));
+	/* Worst case: full tables/bigs, 10-digit values, maximal identity lengths. */
+	char prof[32], build[128];
+	memset(prof, 'p', sizeof prof - 1); prof[sizeof prof - 1] = 0;
+	memset(build, 'b', sizeof build - 1); build[sizeof build - 1] = 0;
+	w.big_count = MEM1_HOLES_BIG; w.above_count = w.below_count = MEM1_HOLES_TABLE;
+	for(unsigned i = 0; i < MEM1_HOLES_BIG; i++)
+		w.big[i] = (struct mem1_hole){4000000000u, 4000000000u, 4000000000u, 4000000000u};
+	for(unsigned i = 0; i < MEM1_HOLES_TABLE; i++)
+		w.above[i] = w.below[i] = (struct mem1_pin){4000000000u, 4000000000u, 4000000000u - i};
+	for(unsigned i = 0; i < MEM1_SIZES; i++) sizes[i] = 4000000000u;
+    for(unsigned i = 0; i < 4; i++) shell[i] = 4000000000u;
+    for(unsigned i = 0; i < 6; i++) scratch[i] = 4000000000u;
+    for(unsigned i = 0; i < 5; i++) filebuf[i] = 4000000000u;
+    r.shell = shell; r.nbt_scratch = scratch; r.filebuf = filebuf;
+	r.valid = true; r.up_ms = 18446744073709551615ull;
+	n = hw_telemetry_format_mem1_holes(line, sizeof line, prof, build, &r);
+	assert(n < sizeof line);
+	printf("ok   mem1_holes format (worst-case line %zu of %u bytes)\n", n, MEM1_HOLES_LINE_SIZE);
+}
+
+/* ---- C79 VEH-TELROWS --------------------------------------------------- */
+#include "../source/platform/map_overbudget.h"
+#include "../source/platform/mem2_memdiag.h"
+#include "../source/network/ride_refuse_diag.h"
+
+/* Strict JSON scan: one complete value, and no object repeats a key (the
+ * vehicle collector's rule: "vehicle_schema: duplicate JSON key run_id"). */
+static const char* c79_ws(const char* p) {
+	while(*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	return p;
+}
+static const char* c79_str(const char* p, const char** s, size_t* n) {
+	if(*p != '"') return NULL;
+	const char* b = ++p;
+	while(*p && *p != '"') {
+		if((unsigned char)*p < 0x20) return NULL;
+		if(*p == '\\') { if(!p[1]) return NULL; p += 2; } else p++;
+	}
+	if(*p != '"') return NULL;
+	if(s) { *s = b; *n = (size_t)(p - b); }
+	return p + 1;
+}
+static const char* c79_value(const char* p, const char** dup);
+static const char* c79_object(const char* p, const char** dup) {
+	const char* keys[256]; size_t lens[256]; unsigned nk = 0;
+	p = c79_ws(p + 1);
+	if(*p == '}') return p + 1;
+	for(;;) {
+		const char* k; size_t kn;
+		p = c79_str(c79_ws(p), &k, &kn);
+		if(!p || nk == 256) return NULL;
+		for(unsigned i = 0; i < nk; i++)
+			if(lens[i] == kn && !memcmp(keys[i], k, kn)) { *dup = k; return NULL; }
+		keys[nk] = k; lens[nk++] = kn;
+		p = c79_ws(p);
+		if(*p != ':') return NULL;
+		if(!(p = c79_value(p + 1, dup))) return NULL;
+		p = c79_ws(p);
+		if(*p == ',') { p++; continue; }
+		return *p == '}' ? p + 1 : NULL;
+	}
+}
+static const char* c79_value(const char* p, const char** dup) {
+	p = c79_ws(p);
+	if(*p == '{') return c79_object(p, dup);
+	if(*p == '"') return c79_str(p, NULL, NULL);
+	if(*p == '[') {
+		p = c79_ws(p + 1);
+		if(*p == ']') return p + 1;
+		for(;;) {
+			if(!(p = c79_value(p, dup))) return NULL;
+			p = c79_ws(p);
+			if(*p == ',') { p++; continue; }
+			return *p == ']' ? p + 1 : NULL;
+		}
+	}
+	if(!strncmp(p, "true", 4)) return p + 4;
+	if(!strncmp(p, "false", 5)) return p + 5;
+	if(!strncmp(p, "null", 4)) return p + 4;
+	const char* b = p;
+	while(*p == '-' || *p == '+' || *p == '.' || *p == 'e' || *p == 'E'
+		  || (*p >= '0' && *p <= '9')) p++;
+	return p > b ? p : NULL;
+}
+static void c79_assert_unique(const char* line) {
+	const char* dup = NULL;
+	const char* end = c79_value(line, &dup);
+	if(!end || *c79_ws(end)) {
+		const char* q = dup ? dup : line;
+		printf("C79 INVALID row (%s %.24s): %.160s\n",
+			dup ? "duplicate key" : "not one JSON value", q, line);
+	}
+	assert(end && !*c79_ws(end) && "every wire row is one JSON object with unique keys");
+}
+
+/* C79 golden: the base code's wire bytes (merge/C79-R2-golden.log). */
+/* PAYLOADS-TELEMETRY: re-pin wire hashes for the added wpay field. */
+#define C79_GOLDEN_HB 0x83bd190e6c413f1eull
+#define C79_GOLDEN_PS 0x084d9e662cac7c42ull
+#define C79_GOLDEN_SP 0x4a019fbfb766266cull
+#define C79_GOLDEN_FI 0xcd13f048ee9510b4ull
+/* Wire sink: splits the sender's framed bytes into rows, checks each row is
+ * single-key JSON, classifies it and hashes every wire byte (FNV-1a 64). */
+struct c79_wire {
+	char buf[20000]; size_t len;
+	unsigned rows, hb, freeze, cc, uw, rpc, done, after_done;
+	uint64_t hash;
+	uint64_t cc_up_ms[64]; unsigned cc_n;
+	char names_row[512];
+	char kinds[2048];
+};
+static void c79_row(struct c79_wire* w, const char* row) {
+	if(!*row) return;
+	c79_assert_unique(row);
+	w->rows++;
+	if(w->done) w->after_done++;
+	char k = '.';
+	if(strstr(row, "{\"event\":\"heartbeat\",") == row) { w->hb++; k = 'H'; }
+	else if(strstr(row, "{\"event\":\"freeze_diag\",") == row) { w->freeze++; k = 'F'; }
+	else if(strstr(row, "{\"event\":\"chunk_cost\",") == row) {
+		w->cc++; k = 'C';
+		const char* u = strstr(row, "\"up_ms\":");
+		if(u && w->cc_n < 64) w->cc_up_ms[w->cc_n++] = strtoull(u + 8, NULL, 10);
+	}
+	else if(strstr(row, "{\"event\":\"update_worst\",") == row) { w->uw++; k = 'U'; }
+	else if(strstr(row, "{\"event\":\"rpc_watch\",") == row) { w->rpc++; k = 'R'; }
+	else if(strstr(row, "{\"event\":\"profile_done\",") == row) { w->done++; k = 'D'; }
+	else if(strstr(row, "{\"event\":\"mem2_census\",") == row) k = 'M';
+	else if(strstr(row, "{\"event\":\"tel_drop_names\",") == row) {
+		k = 'N';
+		snprintf(w->names_row, sizeof w->names_row, "%.511s", row);
+	}
+	size_t n = strlen(w->kinds);
+	if(n + 1 < sizeof w->kinds) { w->kinds[n] = k; w->kinds[n + 1] = 0; }
+}
+static int c79_send(const char* data, size_t len, void* user) {
+	struct c79_wire* w = user;
+	if(!w->hash) w->hash = 1469598103934665603ull;
+	for(size_t i = 0; i < len; i++) {
+		w->hash = (w->hash ^ (unsigned char)data[i]) * 1099511628211ull;
+		if(data[i] == '\n') {
+			w->buf[w->len] = 0;
+			c79_row(w, w->buf);
+			w->len = 0;
+			continue;
+		}
+		assert(w->len + 1 < sizeof w->buf);
+		w->buf[w->len++] = data[i];
+	}
+	return (int)len;
+}
+static uint64_t c79_now_us;
+static uint64_t c79_clock(void* user) { (void)user; return c79_now_us; }
+
+/* ---- the ring model ------------------------------------------------------
+ * Real ring, admission, heartbeat lane, retained completion and sender drain;
+ * main's real heartbeat-block calls (hw_telemetry_emit_heartbeat_observer for
+ * freeze_diag/rpc_watch, the heartbeat's chunk_cost/update_worst step, the
+ * heartbeat itself, the retrying tel_drop_names) and main's frame tail
+ * (hw_telemetry_diag_frame_end). One main frame = 40 ms; between two frames
+ * the sender sends at most TWO records (none while it is marked busy). */
+/* Sum of every count in the tel_drop_names table (the full table). */
+static unsigned c79_named_drops(char* out, size_t cap) {
+	uint32_t seen = 0;
+	if(!hw_telemetry_drop_names_line(out, cap, &seen)) { out[0] = 0; return 0; }
+	unsigned sum = 0;
+	for(const char* p = strstr(out, "\"names\":{"); p && (p = strstr(p, "\":")); p += 2)
+		sum += (unsigned)strtoul(p + 2, NULL, 10);
+	return sum;
+}
+struct c79_model {
+	char names[400];
+	unsigned named;
+	struct c79_wire w;
+	uint32_t names_seen, at;
+	unsigned frame, queue_frames, queue_frames_max;
+	uint32_t drops_at_hb[64];
+};
+static struct c79_model c79m;
+static void c79_frame(bool drain) {
+	hw_telemetry_diag_frame_end();
+	if(!hw_telemetry_hb_diag_drained()) {
+		if(++c79m.queue_frames > c79m.queue_frames_max)
+			c79m.queue_frames_max = c79m.queue_frames;
+	} else c79m.queue_frames = 0;
+	if(drain) (void)hw_telemetry_test_async_sender_drain_n(c79_send, &c79m.w, 2);
+	c79_now_us += 40000u;
+	c79m.frame++;
+}
+static void c79_obs(const char* event, unsigned n) {
+	char line[160];
+	snprintf(line, sizeof line, "{\"event\":\"%s\",\"n\":%u}", event, n);
+	(void)hw_telemetry_emit_observer(line);
+}
+static void c79_retry(const char* event, unsigned n) {
+	char line[160];
+	snprintf(line, sizeof line, "{\"event\":\"%s\",\"n\":%u}", event, n);
+	(void)hw_telemetry_emit_observer_retry(line);
+}
+/* main.c heartbeat block order: freeze_diag, emit_hw_heartbeat (heap_probe
+ * minute step, chunk_cost/update_worst, the heartbeat), rpc_watch, names. */
+static void c79_burst(unsigned b, bool slow_window) {
+	if(slow_window) worst_window(&c79m.at, 60000, HW_US_SAVE_LOOP, 0);
+	char line[160];
+	snprintf(line, sizeof line, "{\"event\":\"freeze_diag\",\"build_id\":\"b44\",\"v\":1,\"tick\":%u}", b);
+	(void)hw_telemetry_emit_heartbeat_observer(line, true);
+	hw_telemetry_test_chunk_cost_heartbeat("b44");
+	struct hw_telemetry_heartbeat hb = {.tick = b};
+	if(b < 64) c79m.drops_at_hb[b] = hw_telemetry_test_async_sender_drops();
+	hw_telemetry_emit_heartbeat(&hb);
+	snprintf(line, sizeof line, "{\"event\":\"rpc_watch\",\"build_id\":\"b44\",\"active\":0,\"tick\":%u}", b);
+	(void)hw_telemetry_emit_heartbeat_observer(line, false);
+	char dl[400];
+	uint32_t before = c79m.names_seen;
+	if(hw_telemetry_drop_names_line(dl, sizeof dl, &c79m.names_seen)
+	   && !hw_telemetry_emit_observer_retry(dl)) c79m.names_seen = before;
+}
+/* update_worst due (a new slow update window) on the beats where the b44_pig2
+ * tape shows one (ticks 2, 4, 5 of 0-6), repeated; `every` forces all. */
+static bool c79_uw_due(unsigned b, bool every) {
+	static const bool tape[6] = {false, false, true, false, true, true};
+	return every || tape[b % 6];
+}
+struct c79_scn {
+	const char* profile;
+	bool po1;        /* b44_po1 (piston) tape between HB0 and HB1 */
+	unsigned beats;
+	bool every_uw;   /* stress: a slow window on every beat */
+	unsigned traffic; /* retrying observer rows offered EVERY frame (fairness) */
+	bool done;       /* completion, with extra traffic in the final frame */
+};
+/* Boot + the first two heartbeats replay b44_cart2 / b44_pig2
+ * telemetry-wire.bin rows 0-17 in their order and lanes (both tapes are
+ * identical there): boot (normal lane), heap_probe + mem1_churn v1 (emit_boot
+ * -> emit_heap_probe), backdrop_png_load, audio_load (observers); the HB0
+ * burst while audio_load is still in the sender (the tapes' HB2 tel_qmax 4,
+ * tel_smax_us 113 ms: the sender owns its slot until the send returns); then
+ * audio_deferred_scan (observer), save_path_io load_begin / level_load_end /
+ * level_save_end / region_stat (C78 retrying summaries), vehicle_smoke
+ * run_start / phase_begin (O22 retrying rows), then HB1. Frame grouping is
+ * inferred (the tapes carry no frame numbers); the base code reproduces the
+ * tapes' HB2 tel_drop 1 / tel_qmax 4 with it. */
+static uint32_t c79_run(const struct c79_scn* s, unsigned* qmax) {
+	struct hw_telemetry_config cfg = {.enabled = true, .host = "pull",
+		.pull = true, .port = 39017, .run_id = "b44_pig2_s12345",
+		.profile = s->profile};
+	memset(&c79m, 0, sizeof c79m);
+	c79m.at = 100;
+	c79_now_us = 7000000000ull;
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_test_set_stage_clock(c79_clock, NULL);
+	hw_telemetry_test_async_sender_begin();
+	hw_update_reset();
+	unsigned traffic_n = 0;
+	/* boot */
+	assert(hw_telemetry_test_async_sender_publish(
+		"{\"event\":\"boot\",\"run_id\":\"b44_pig2_s12345\",\"profile\":\"x\"}"));
+	(void)hw_telemetry_test_hb_diag_send_raw("{\"event\":\"heap_probe\",\"run_id\":\"b44_pig2_s12345\",\"up_ms\":1}");
+	(void)hw_telemetry_test_hb_diag_send_raw("{\"event\":\"mem1_churn\",\"v\":1,\"up_ms\":1}");
+	c79_frame(true);
+	c79_obs("backdrop_png_load", 0); c79_frame(true);
+	c79_obs("audio_load", 0); c79_frame(false); /* audio_load in flight */
+	for(unsigned b = 0; b < s->beats; b++) {
+		c79_burst(b, b > 0 && c79_uw_due(b, s->every_uw));
+		for(unsigned f = 0; f < 25; f++) {
+			if(b == 0 && s->po1) switch(f) {
+				/* b44_po1 rows 8-12 */
+				case 1: {
+					static struct mem1_churn ch[MEM1_CHURN_SITES];
+					static char row[900];
+					uint32_t nb[2] = {0, 0}, ho[5] = {0}, hb5[5] = {0};
+					assert(hw_telemetry_format_mem1_churn_v2(row, sizeof row, 1, 0, ch, nb, 0,
+						true, ho, hb5) < sizeof row);
+					(void)hw_telemetry_diag_stage(HW_DIAG_CHURN, row);
+					break;
+				}
+				case 2: c79_retry("split_offer_piston.phase", 0); break;
+				case 3: c79_obs("audio_deferred_scan", 0); break;
+				case 4: c79_retry("save_path_io_load_begin", 0); break;
+				case 5: c79_retry("save_path_io_level_load_end", 0); break;
+				default: break;
+			} else if(b == 0) switch(f) {
+				case 1: c79_obs("audio_deferred_scan", 0); break;
+				case 2: c79_retry("save_path_io_load_begin", 0); break;
+				case 3: c79_retry("vehicle_smoke.run_start", 0); break;
+				case 4: c79_retry("vehicle_smoke.phase_begin", 0); break;
+				case 5: c79_retry("save_path_io_level_load_end", 0); break;
+				case 6: c79_retry("save_path_io_level_save_end", 0); break;
+				case 7: c79_retry("save_path_io_region_stat", 0); break;
+				default: break;
+			}
+			for(unsigned t = 0; t < s->traffic; t++)
+				c79_retry("vehicle_smoke.traffic", traffic_n++);
+			c79_frame(true);
+		}
+	}
+	if(s->done) {
+		/* main's frame: regular heartbeat block, other producers, then the
+		 * vehicle completion arm (final heartbeat, profile_done once the
+		 * heartbeat-diagnostic queue drained). */
+		c79_burst(s->beats, true);
+		/* A non-retrying observer first: three retrying rows fill the three
+		 * observer slots, after which ANY observer is refused, with or
+		 * without C79 (base code identical). */
+		c79_obs("region_journal", 0);
+		for(unsigned i = 0; i < 3; i++) c79_retry("vehicle_smoke.action_result", i);
+		c79_now_us += 1000000u; /* the final heartbeat is due 1 s later */
+		worst_window(&c79m.at, 60000, HW_US_SAVE_LOOP, 0);
+		hw_telemetry_test_chunk_cost_heartbeat("b44");
+		struct hw_telemetry_heartbeat hb = {.tick = s->beats + 1};
+		hw_telemetry_emit_heartbeat(&hb);
+		unsigned waited = 0;
+		while(!hw_telemetry_hb_diag_drained()) {
+			c79_retry("vehicle_smoke.tail", waited);
+			c79_frame(true);
+			assert(++waited < 200 && "queue drains while the sender runs");
+		}
+		hw_telemetry_emit_profile_done("ok");
+	}
+	for(unsigned f = 0; f < 8; f++) c79_frame(true);
+	(void)hw_telemetry_test_async_sender_drain(c79_send, &c79m.w);
+	uint32_t drops = hw_telemetry_test_async_sender_drops();
+	struct hw_telemetry_sender_stats st;
+	hw_telemetry_sender_stats_take(&st);
+	*qmax = st.occupancy_max;
+	c79m.named = c79_named_drops(c79m.names, sizeof c79m.names);
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_test_set_stage_clock(NULL, NULL);
+	hw_telemetry_shutdown();
+	return drops;
+}
+
+/* A: every mailbox row kind through the REAL retained mailbox
+ * (hw_telemetry_diag_stage -> the frame offer -> observer packet -> sender),
+ * plus the heartbeat-block rows through their real paths on the vehicle
+ * profile. b44_vdiag1/b44_pig2: mem1_holes carried run_id twice. */
+static unsigned c79_drain_rows(struct c79_wire* w) {
+	unsigned before = w->rows;
+	(void)hw_telemetry_test_async_sender_drain(c79_send, w);
+	return w->rows - before;
+}
+static void c79_mailbox(enum hw_tel_diag_kind kind, const char* row, uint64_t* ms,
+	struct c79_wire* w) {
+	assert(hw_telemetry_diag_stage(kind, row));
+	for(unsigned i = 0; i < 16 && hw_telemetry_diag_pending(kind); i++) {
+		*ms += HW_DIAG_PERIOD_MS;
+		hw_telemetry_test_diag_frame(*ms, true);
+	}
+	assert(!hw_telemetry_diag_pending(kind));
+	assert(c79_drain_rows(w) == 1);
+}
+static void test_c79_rows_single_keys(void) {
+	struct hw_telemetry_config cfg = {.enabled = true, .host = "pull",
+		.pull = true, .port = 39017, .run_id = "b44_vdiag1_s1",
+		.profile = "host_vehicle_smoke_8m"};
+	static struct c79_wire w;
+	memset(&w, 0, sizeof w);
+	c79_now_us = 9000000000ull;
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_test_set_stage_clock(c79_clock, NULL);
+	hw_telemetry_test_async_sender_begin();
+	static char line[16384];
+	uint64_t ms = 0;
+	unsigned checked = 0;
+	struct mem1_holes walk;
+	memset(&walk, 0, sizeof walk);
+	walk.chunks = 3; walk.big_count = 1;
+	walk.big[0] = (struct mem1_hole){0x80500020u, 64, 32, 48};
+	walk.above_count = 1; walk.above[0] = (struct mem1_pin){48, 2, 192};
+	uint32_t sizes[MEM1_SIZES] = {0}, owners[4] = {1, 2, 3, 4}, shell[4] = {33, 1043, 13, 0};
+	uint32_t scratch[6] = {256, 0, 0, 0, 4, 64}, filebuf[5] = {4096, 0, 16, 19, 20};
+	struct hw_mem1_holes_row hr = {.up_ms = 60000, .valid = true, .walk = &walk,
+		.sizes = sizes, .owner_bytes = owners, .shell = shell,
+		.nbt_scratch = scratch, .filebuf = filebuf};
+	assert(hw_telemetry_format_mem1_holes(line, sizeof line, "host_vehicle_smoke_8m",
+		"b44", &hr) < sizeof line);
+	c79_mailbox(HW_DIAG_HOLES, line, &ms, &w); checked++;
+	static struct memdiag_carve carve;
+	memset(&carve, 0, sizeof carve);
+	assert(hw_telemetry_format_carve_extents(line, sizeof line, &carve) < sizeof line);
+	c79_mailbox(HW_DIAG_CARVE, line, &ms, &w); checked++;
+	struct hw_memdiag_pool pool;
+	memset(&pool, 0, sizeof pool); pool.slabs = 2;
+	assert(hw_telemetry_format_memdiag_pool(line, sizeof line, &pool) < sizeof line);
+	c79_mailbox(HW_DIAG_POOL, line, &ms, &w); checked++;
+	struct mem1_churn rows[MEM1_CHURN_SITES];
+	memset(rows, 0, sizeof rows);
+	uint32_t nbt[2] = {1, 2}, holes[5] = {1, 2, 3, 4, 5}, hole_bytes[5] = {6, 7, 8, 9, 10};
+	assert(hw_telemetry_format_mem1_churn_v2(line, sizeof line, 1000, 5, rows, nbt, 3,
+		true, holes, hole_bytes) < sizeof line);
+	c79_mailbox(HW_DIAG_CHURN, line, &ms, &w); checked++;
+	struct hw_admit_diag ad;
+	memset(&ad, 0, sizeof ad);
+	assert(hw_telemetry_format_admit_diag(line, sizeof line, &ad) < sizeof line);
+	c79_mailbox(HW_DIAG_ADMIT, line, &ms, &w); checked++;
+	struct hw_screen_diag sd = {.up_ms = 1, .screen = {"ingame", "ingame"},
+		.present = {true, false}, .prev_screen0 = "select_world"};
+	assert(hw_telemetry_format_screen_diag(line, sizeof line, &sd) < sizeof line);
+	c79_mailbox(HW_DIAG_SCREEN, line, &ms, &w); checked++;
+	static struct map_overbudget mob;
+	memset(&mob, 0, sizeof mob);
+	assert(hw_telemetry_format_map_overbudget(line, sizeof line, &mob) < sizeof line);
+	c79_mailbox(HW_DIAG_MAPOB, line, &ms, &w); checked++;
+	struct ride_refuse_rec rr;
+	memset(&rr, 0, sizeof rr);
+	rr.since_dismount = -1; rr.dist2 = 1.0f; rr.actor = RRW_HOST;
+	assert(ride_refuse_format(line, sizeof line, 1, &rr) < sizeof line);
+	c79_mailbox(HW_DIAG_RIDE, line, &ms, &w); checked++;
+	/* Heartbeat-block rows on this profile: retained queue -> frame tail. */
+	hw_update_reset();
+	uint32_t at = 100;
+	worst_window(&at, 60000, HW_US_SAVE_LOOP, 0);
+	(void)hw_telemetry_emit_heartbeat_observer(
+		"{\"event\":\"freeze_diag\",\"build_id\":\"b44\",\"v\":1,\"tick\":0}", true);
+	hw_telemetry_test_chunk_cost_heartbeat("b44");
+	struct hw_heap_probe hp;
+	memset(&hp, 0, sizeof hp);
+	assert(hw_telemetry_format_heap_probe(line, sizeof line, "b44_vdiag1_s1",
+		"host_vehicle_smoke_8m", "b44", &hp) < sizeof line);
+	(void)hw_telemetry_test_hb_diag_send_raw(line);
+	assert(hw_telemetry_format_mem1_churn(line, 900, 1000, 5, rows, nbt) < 900);
+	(void)hw_telemetry_test_hb_diag_send_raw(line);
+	(void)hw_telemetry_emit_heartbeat_observer(
+		"{\"event\":\"rpc_watch\",\"build_id\":\"b44\",\"active\":0}", false);
+	for(unsigned f = 0; f < 32 && !hw_telemetry_hb_diag_drained(); f++) {
+		hw_telemetry_diag_frame_end();
+		c79_now_us += 40000u;
+		checked += c79_drain_rows(&w);
+	}
+	assert(hw_telemetry_hb_diag_drained());
+	assert(w.freeze == 1 && w.cc == 1 && w.uw == 1 && w.rpc == 1);
+	assert(checked == 14 && w.rows == 14);
+	assert(hw_telemetry_test_async_sender_drops() == 0);
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_test_set_stage_clock(NULL, NULL);
+	hw_telemetry_shutdown();
+	printf("PASS C79 A: %u rows (8 mailbox kinds via the retained mailbox, 6 heartbeat-"
+		"block rows via their real paths) are single-key JSON; mem1_holes has one run_id\n",
+		checked);
+}
+
+/* R88 failure paths on a strict profile: every abandoned or refused row is
+ * counted AND named; completion never waits for ever. */
+static void c79_fill_fifo(void) {
+	for(unsigned i = 0; i < 3; i++) c79_retry("vehicle_smoke.blocker", i);
+}
+static void c79_strict_begin(void) {
+	struct hw_telemetry_config cfg = {.enabled = true, .host = "pull",
+		.pull = true, .port = 39017, .run_id = "c79_r3",
+		.profile = "host_vehicle_smoke_8m"};
+	memset(&c79m, 0, sizeof c79m);
+	c79_now_us = 7000000000ull;
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_test_set_stage_clock(c79_clock, NULL);
+	hw_telemetry_test_async_sender_begin();
+	hw_update_reset();
+	c79m.at = 100;
+}
+static void c79_strict_end(void) {
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_test_set_stage_clock(NULL, NULL);
+	hw_telemetry_shutdown();
+}
+/* C79-NAMES r2: one trace-file owner (the sender), names appended after the
+ * first-stop evidence in either order, every write failure named in the
+ * status, and a bounded wait when the sender never answers. */
+static const char* c79n_quiesce_fail(bool step) {
+	c79_strict_begin();
+	c79_fill_fifo();
+	c79_burst(0, true);
+	hw_telemetry_quiesce();
+	const char* why = hw_telemetry_hb_diag_completion();
+	assert(why && !*why);
+	if(step) hw_telemetry_test_sender_names_step();
+	unsigned frames = 0;
+	while(!*(why = hw_telemetry_hb_diag_completion())) {
+		c79_now_us += 40000u;
+		assert(++frames <= 26 && "completion stays responsive and bounded");
+	}
+	return why;
+}
+static void test_c79n_trace_owner(void) {
+	static const char names_line[] = "run=c79_r3 reason=hb_diag_quiesced dropped=4 "
+		"{\"event\":\"tel_drop_names\",\"names\":{\"freeze_diag\":1,\"chunk_cost\":1,"
+		"\"update_worst\":1,\"rpc_watch\":1}}\n";
+	/* first-stop, then names: appended, the first-stop line intact */
+	c79_strict_begin();
+	hw_telemetry_test_trace_stop_quiesce();
+	char first[512];
+	snprintf(first, sizeof first, "%s", hw_telemetry_test_tel_trace_file());
+	c79_fill_fifo();
+	c79_burst(0, true);
+	hw_telemetry_quiesce();
+	assert(!*hw_telemetry_hb_diag_completion());
+	hw_telemetry_test_sender_names_step();
+	const char* why = hw_telemetry_hb_diag_completion();
+	const char* file = hw_telemetry_test_tel_trace_file();
+	printf("C79N2 first-stop then names: status=%s file=%s", why, file);
+	assert(!strcmp(why, "hb_diag_quiesced") && !strncmp(first, "run=c79_r3 reason=2 ", 20));
+	assert(strlen(file) == strlen(first) + strlen(names_line)
+		&& !strncmp(file, first, strlen(first)) && !strcmp(file + strlen(first), names_line));
+	c79_strict_end();
+	/* names, then a later first-stop: appended after the committed names
+	 * line (r3: never truncated), both lines intact */
+	why = c79n_quiesce_fail(true);
+	hw_telemetry_test_trace_stop_quiesce();
+	file = hw_telemetry_test_tel_trace_file();
+	printf("C79N2 names then first-stop: status=%s file=%s", why, file);
+	assert(!strcmp(why, "hb_diag_quiesced") && !strncmp(file, names_line, strlen(names_line)));
+	assert(!strncmp(file + strlen(names_line), "run=c79_r3 reason=2 ", 20)
+		&& file[strlen(file) - 1] == '\n');
+	c79_strict_end();
+	/* injected writer failures: named in the run status, never silent */
+	static const char* const want[4] = {"", "hb_diag_quiesced,names_open_fail",
+		"hb_diag_quiesced,names_short_write", "hb_diag_quiesced,names_close_fail"};
+	for(int mode = 1; mode <= 3; mode++) {
+		c79_strict_begin();
+		hw_telemetry_test_trace_io_fail(mode);
+		c79_fill_fifo();
+		c79_burst(0, true);
+		hw_telemetry_quiesce();
+		assert(!*hw_telemetry_hb_diag_completion());
+		hw_telemetry_test_sender_names_step();
+		why = hw_telemetry_hb_diag_completion();
+		printf("C79N2 writer failure %d: status=%s\n", mode, why);
+		assert(!strcmp(why, want[mode]));
+		hw_telemetry_test_trace_io_fail(0);
+		/* r3: a later first-stop never truncates names bytes that may be on
+		 * the card; open failure left none, so it writes fresh as before */
+		hw_telemetry_test_trace_stop_quiesce();
+		file = hw_telemetry_test_tel_trace_file();
+		printf("C79N3 writer failure %d then first-stop: file=%s", mode, file);
+		size_t half = (sizeof names_line - 1u) / 2u;
+		if(mode == 1)
+			assert(!strncmp(file, "run=c79_r3 reason=2 ", 20)
+				&& strchr(file, '\n') == file + strlen(file) - 1);
+		else if(mode == 2)
+			assert(!strncmp(file, names_line, half) && file[half] == '\n'
+				&& !strncmp(file + half + 1, "run=c79_r3 reason=2 ", 20)
+				&& "torn names prefix kept, first-stop on its own line");
+		else
+			assert(!strncmp(file, names_line, strlen(names_line))
+				&& !strncmp(file + strlen(names_line), "run=c79_r3 reason=2 ", 20));
+		c79_strict_end();
+	}
+	/* r3: a first-stop append that fails after the names line, before the
+	 * status is reported, is named in that status (never silent) */
+	c79_strict_begin();
+	c79_fill_fifo();
+	c79_burst(0, true);
+	hw_telemetry_quiesce();
+	assert(!*hw_telemetry_hb_diag_completion());
+	hw_telemetry_test_sender_names_step();
+	hw_telemetry_test_trace_io_fail(2);
+	hw_telemetry_test_trace_stop_quiesce();
+	hw_telemetry_test_trace_io_fail(0);
+	why = hw_telemetry_hb_diag_completion();
+	file = hw_telemetry_test_tel_trace_file();
+	printf("C79N3 first-stop append failure: status=%s\n", why);
+	assert(!strcmp(why, "hb_diag_quiesced,first_stop_short_write")
+		&& !strncmp(file, names_line, strlen(names_line)));
+	c79_strict_end();
+	/* the sender never answers: bounded 1 s wait, then names_timeout */
+	uint64_t t0 = 7000000000ull;
+	why = c79n_quiesce_fail(false);
+	unsigned waited_ms = (unsigned)((c79_now_us - t0) / 1000u);
+	printf("C79N2 no sender answer: status=%s after %u ms\n", why, waited_ms);
+	assert(!strcmp(why, "hb_diag_quiesced,names_timeout") && waited_ms >= 1000u
+		&& waited_ms <= 1040u);
+	c79_strict_end();
+	/* r3: interrupted second write, names first: the first-stop append
+	 * fails half way; the committed names line stays intact. */
+	why = c79n_quiesce_fail(true);
+	hw_telemetry_test_trace_io_fail(2);
+	hw_telemetry_test_trace_stop_quiesce();
+	hw_telemetry_test_trace_io_fail(0);
+	file = hw_telemetry_test_tel_trace_file();
+	printf("C79N3 names then interrupted first-stop: status=%s file=%s", why, file);
+	assert(!strcmp(why, "hb_diag_quiesced") && !strncmp(file, names_line, strlen(names_line))
+		&& strlen(file) > strlen(names_line) && "names record never truncated");
+	c79_strict_end();
+	/* r3: interrupted second write, first-stop first: the names append fails
+	 * half way; the first-stop line stays intact and the status names it. */
+	c79_strict_begin();
+	hw_telemetry_test_trace_stop_quiesce();
+	snprintf(first, sizeof first, "%s", hw_telemetry_test_tel_trace_file());
+	c79_fill_fifo();
+	c79_burst(0, true);
+	hw_telemetry_quiesce();
+	assert(!*hw_telemetry_hb_diag_completion());
+	hw_telemetry_test_trace_io_fail(2);
+	hw_telemetry_test_sender_names_step();
+	hw_telemetry_test_trace_io_fail(0);
+	why = hw_telemetry_hb_diag_completion();
+	file = hw_telemetry_test_tel_trace_file();
+	printf("C79N3 first-stop then interrupted names: status=%s\n", why);
+	assert(!strcmp(why, "hb_diag_quiesced,names_short_write")
+		&& !strncmp(file, first, strlen(first)) && strlen(file) > strlen(first)
+		&& strlen(file) < strlen(first) + strlen(names_line));
+	c79_strict_end();
+	/* r3: the run status main reports (hw_telemetry_hb_diag_status). */
+	{
+		char st[96];
+		snprintf(st, sizeof st, "ok");
+		hw_telemetry_hb_diag_status(st, sizeof st, "hb_diag_deadline,names_open_fail");
+		assert(!strcmp(st, "fail:hb_diag_deadline,names_open_fail"));
+		snprintf(st, sizeof st, "fail:telemetry_lost");
+		hw_telemetry_hb_diag_status(st, sizeof st, "hb_diag_quiesced,names_short_write");
+		printf("C79N3 pre-failed status: %s\n", st);
+		assert(!strcmp(st, "fail:telemetry_lost,names_short_write"));
+		snprintf(st, sizeof st, "fail:telemetry_lost");
+		hw_telemetry_hb_diag_status(st, sizeof st, "hb_diag_quiesced");
+		assert(!strcmp(st, "fail:telemetry_lost") && "primary reason kept");
+	}
+	puts("PASS C79-NAMES r2: one trace-file owner, names appended to first-stop evidence, "
+		"writer failures named, bounded wait");
+}
+static void test_c79_failure_paths(void) {
+	char names[400];
+	/* 1. The transport quiesces with rows queued: completion reports the
+	 * named reason at once; the queued rows are counted and named. */
+	c79_strict_begin();
+	c79_fill_fifo();
+	c79_burst(0, true);
+	assert(!hw_telemetry_hb_diag_drained());
+	hw_telemetry_quiesce();
+	const char* why = hw_telemetry_hb_diag_completion();
+	assert(why && !*why && "main waits for the sender's trace-file write");
+	hw_telemetry_test_sender_names_step(); /* the sender loop's pass */
+	why = hw_telemetry_hb_diag_completion();
+	uint32_t drops = hw_telemetry_test_async_sender_drops();
+	unsigned named = c79_named_drops(names, sizeof names);
+	printf("C79 R3 quiesced: reason=%s drops=%u named=%u %s\n", why ? why : "null", drops,
+		named, names);
+	assert(why && !strcmp(why, "hb_diag_quiesced") && drops >= 3 && named == drops);
+	assert(strstr(names, "\"rpc_watch\":1") && strstr(names, "\"freeze_diag\":1"));
+	assert(hw_telemetry_hb_diag_drained() && !hw_telemetry_hb_diag_completion());
+	/* C79-NAMES: the transport is gone, so the names reach the card's sender
+	 * trace file (pulled as failed_boot_tel_trace.txt): exact bytes. */
+	{
+		const char* file = hw_telemetry_test_tel_trace_file();
+		static const char want[] = "run=c79_r3 reason=hb_diag_quiesced dropped=4 "
+			"{\"event\":\"tel_drop_names\",\"names\":{\"freeze_diag\":1,\"chunk_cost\":1,"
+			"\"update_worst\":1,\"rpc_watch\":1}}\n";
+		size_t fl = strlen(file), wl = strlen(want);
+		printf("C79N quiesced trace file: %s", file);
+		assert(fl >= wl && !strcmp(file + fl - wl, want) && "names persisted in the trace file");
+	}
+	c79_strict_end();
+	/* 2. The sender never drains (FIFO full): "" for 5 s, then the deadline. */
+	c79_strict_begin();
+	c79_fill_fifo();
+	c79_burst(0, true);
+	unsigned frames = 0;
+	while(!(why = hw_telemetry_hb_diag_completion()) || !*why) {
+		assert(why && "rows stay queued while waiting");
+		hw_telemetry_test_sender_names_step();
+		hw_telemetry_diag_frame_end();
+		c79_now_us += 40000u;
+		assert(++frames < 200);
+	}
+	drops = hw_telemetry_test_async_sender_drops();
+	named = c79_named_drops(names, sizeof names);
+	printf("C79 R3 deadline: reason=%s after %u frames (%u ms) drops=%u named=%u %s\n", why,
+		frames, frames * 40u, drops, named, names);
+	/* 5 s deadline + at most 1 s for the names row, which cannot enter. */
+	assert(!strcmp(why, "hb_diag_deadline") && frames * 40u >= 6000u && frames * 40u <= 6040u);
+	assert(drops >= 3 && named == drops && strstr(names, "\"rpc_watch\":1"));
+	{
+		const char* file = hw_telemetry_test_tel_trace_file();
+		printf("C79N deadline (stuck) trace file: %s", file);
+		assert(strstr(file, "run=c79_r3 reason=hb_diag_deadline dropped=3 "
+			"{\"event\":\"tel_drop_names\",\"names\":{\"chunk_cost\":1,\"update_worst\":1,"
+			"\"rpc_watch\":1}}\n"));
+	}
+	c79_strict_end();
+	/* C79-NAMES: deadline while the transport still works (the sender
+	 * resumes after the deadline): the tel_drop_names row is on the WIRE
+	 * ahead of profile_done, and in the trace file. */
+	c79_strict_begin();
+	c79_fill_fifo();
+	c79_burst(0, true);
+	frames = 0;
+	while(!(why = hw_telemetry_hb_diag_completion()) || !*why) {
+		hw_telemetry_test_sender_names_step();
+		hw_telemetry_diag_frame_end();
+		if(frames >= 126) (void)hw_telemetry_test_async_sender_drain_n(c79_send, &c79m.w, 2);
+		c79_now_us += 40000u;
+		assert(++frames < 200);
+	}
+	hw_telemetry_emit_profile_done("fail:hb_diag_deadline");
+	(void)hw_telemetry_test_async_sender_drain(c79_send, &c79m.w);
+	{
+		const char* n = strchr(c79m.w.kinds, 'N');
+		const char* d = strchr(c79m.w.kinds, 'D');
+		printf("C79N deadline (resumes) after %u frames: wire=%s names_row=%s\n", frames,
+			c79m.w.kinds, c79m.w.names_row);
+		assert(!strcmp(why, "hb_diag_deadline") && n && d && n < d
+			&& "the names row reaches the wire ahead of profile_done");
+		assert(strstr(c79m.w.names_row, "{\"event\":\"tel_drop_names\",\"names\":{")
+			&& strstr(c79m.w.names_row, "\"rpc_watch\":1")
+			&& strstr(c79m.w.names_row, "\"run_id\":\"c79_r3\""));
+		assert(strstr(hw_telemetry_test_tel_trace_file(), "reason=hb_diag_deadline dropped="));
+	}
+	c79_strict_end();
+	/* Healthy slow drain: a slow but working sender (one record per three
+	 * frames) finishes inside the deadline: no false FAIL, nothing dropped,
+	 * no failure line in the trace file. */
+	c79_strict_begin();
+	for(unsigned b = 0; b < 3; b++) c79_burst(b, true);
+	frames = 0;
+	while((why = hw_telemetry_hb_diag_completion()) != NULL) {
+		assert(!*why && "no failure while the sender drains");
+		hw_telemetry_diag_frame_end();
+		if(frames % 3u == 2u) (void)hw_telemetry_test_async_sender_drain_n(c79_send, &c79m.w, 1);
+		c79_now_us += 40000u;
+		assert(++frames * 40u < 5000u);
+	}
+	hw_telemetry_emit_profile_done("ok");
+	(void)hw_telemetry_test_async_sender_drain(c79_send, &c79m.w);
+	printf("C79N healthy slow drain: completed after %u frames (%u ms), drops=%u rpc_watch=%u wire=%s\n",
+		frames, frames * 40u, hw_telemetry_test_async_sender_drops(), c79m.w.rpc, c79m.w.kinds);
+	assert(hw_telemetry_test_async_sender_drops() == 0 && c79m.w.rpc == 3 && c79m.w.done == 1);
+	assert(!strstr(hw_telemetry_test_tel_trace_file(), "hb_diag"));
+	c79_strict_end();
+	test_c79n_trace_owner();
+	/* 3. Arena exhaustion: rows beyond 32 KiB take the original path; each
+	 * refusal there is counted and named. */
+	c79_strict_begin();
+	c79_fill_fifo();
+	static char big[1100];
+	unsigned offered = 0;
+	for(; offered < 40; offered++) {
+		snprintf(big, sizeof big, "{\"event\":\"exhaust_row\",\"n\":%u,\"pad\":\"%0900u\"}",
+			offered, 0u);
+		(void)hw_telemetry_test_hb_diag_send_raw(big);
+	}
+	drops = hw_telemetry_test_async_sender_drops();
+	named = c79_named_drops(names, sizeof names);
+	printf("C79 R3 exhaustion: offered=%u drops=%u named=%u %s\n", offered, drops, named, names);
+	assert(drops > 0 && named == drops && strstr(names, "\"exhaust_row\""));
+	c79_strict_end();
+	/* 4. The arena cannot be allocated: the profile behaves as before C79
+	 * (rpc_watch refused in the burst), and every refusal is named. */
+	hw_telemetry_test_hb_diag_alloc_fail(true);
+	struct c79_scn s = {.profile = "host_vehicle_smoke_8m", .beats = 12};
+	unsigned qmax = 0;
+	drops = c79_run(&s, &qmax);
+	printf("C79 R3 no arena: drops=%u named=%u rpc_watch=%u/12 %s\n", drops, c79m.named,
+		c79m.w.rpc, c79m.names);
+	assert(drops > 0 && c79m.named == drops && strstr(c79m.names, "rpc_watch"));
+	hw_telemetry_test_hb_diag_alloc_fail(false);
+	puts("PASS C79 R3: quiesce/deadline/exhaustion/no-arena are bounded, counted and named");
+}
+
+/* Other (non-strict) profiles: full wire bytes (FNV-1a 64 of every byte the sender wrote:
+ * boot replay, 12 tape-pattern beats, completion with extra traffic) equal
+ * those of the base code cc579c031 (golden from merge/c79-red, the base
+ * hw_telemetry.c + test shims that call the base paths). */
+static const struct { const char* profile; uint64_t hash; } c79_golden[] = {
+	{"heartbeat_selftest", C79_GOLDEN_HB},
+	{"perf_stress_5m", C79_GOLDEN_PS},
+	{"split_play_8m", C79_GOLDEN_SP},
+	{"far_idle_2m", C79_GOLDEN_FI},
+};
+static void test_c79_rpc_watch_burst(bool hashes_only) {
+	unsigned qmax = 0;
+	const unsigned beats = 12;
+	for(unsigned p = 0; p < sizeof c79_golden / sizeof c79_golden[0]; p++) {
+		struct c79_scn s = {.profile = c79_golden[p].profile, .beats = beats, .done = true};
+		uint32_t drops = c79_run(&s, &qmax);
+		uint64_t h1 = c79m.w.hash;
+		(void)c79_run(&s, &qmax);
+		printf("C79 HASH %s 0x%016llxull drops=%u qmax=%u rows=%u hb2_tel_drop=%u\n",
+			s.profile, (unsigned long long)h1, drops, qmax, c79m.w.rows, c79m.drops_at_hb[1]);
+		assert(h1 == c79m.w.hash && "the model is deterministic");
+		if(!hashes_only)
+			assert(h1 == c79_golden[p].hash && "other profiles: wire bytes identical to base");
+	}
+	if(hashes_only) return;
+	/* The two strict paced profiles (C78's table). The piston replays the
+	 * b44_po1 tape, the vehicle b44_cart2/b44_pig2. */
+	const struct { const char* profile; bool po1, every_uw; unsigned traffic; bool done; const char* what; } v[] = {
+		{"host_vehicle_smoke_8m", false, false, 0, false, "tape boot + tape-pattern beats"},
+		{"host_vehicle_smoke_8m", false, true, 0, false, "slow window every beat"},
+		{"host_vehicle_smoke_8m", false, false, 1, false, "a retrying row every frame (fairness)"},
+		{"host_vehicle_smoke_8m", false, true, 2, false, "two retrying rows every frame (R88 fairness)"},
+		{"host_vehicle_smoke_8m", false, true, 1, true, "completion with extra traffic"},
+		{"split_offer_piston_2m", true, false, 0, false, "b44_po1 tape boot + tape-pattern beats"},
+		{"split_offer_piston_2m", true, true, 2, true, "completion with extra traffic"},
+	};
+	for(unsigned i = 0; i < sizeof v / sizeof v[0]; i++) {
+		struct c79_scn s = {.profile = v[i].profile, .po1 = v[i].po1, .beats = beats,
+			.every_uw = v[i].every_uw, .traffic = v[i].traffic, .done = v[i].done};
+		uint32_t drops = c79_run(&s, &qmax);
+		unsigned bursts = beats + (v[i].done ? 1u : 0u);
+		printf("C79 MODEL after  %s %s: drops=%u hb2_tel_drop=%u qmax=%u rpc_watch=%u/%u "
+			"freeze=%u chunk_cost=%u update_worst=%u queue_wait_max=%u frames after_done=%u\n",
+			v[i].profile, v[i].what, drops, c79m.drops_at_hb[1], qmax, c79m.w.rpc, bursts, c79m.w.freeze,
+			c79m.w.cc, c79m.w.uw, c79m.queue_frames_max, c79m.w.after_done);
+		assert(drops == 0 && "no tel_drop on the strict paced profiles");
+		assert(c79m.w.rpc == bursts && c79m.w.freeze == bursts);
+		assert(c79m.w.cc == bursts + (v[i].done ? 1u : 0u) && "every chunk_cost offer delivered");
+		unsigned uw_due = v[i].done ? 2u : 0u; /* completion beat + final heartbeat */
+		for(unsigned b = 1; b < beats; b++) uw_due += c79_uw_due(b, v[i].every_uw);
+		assert(c79m.w.uw == uw_due && "every update_worst offer delivered");
+		/* chunk_cost carries the up_ms sampled at its heartbeat offer: beat b
+		 * is 1000 ms * b after the first (main frame clock), never release time. */
+		for(unsigned c = 1; c < beats && c < c79m.w.cc_n; c++)
+			assert(c79m.w.cc_up_ms[c] - c79m.w.cc_up_ms[0] == 1000u * c);
+		/* Worst-case wait: the head goes after 2 x 250 ms (13 frames) whenever
+		 * a FIFO slot is free at the frame tail, then one row per frame: at
+		 * most 13 + 6 (rows per burst) frames. */
+		assert(c79m.queue_frames_max <= 19 && "queued rows leave within the stated bound");
+		if(v[i].done) assert(c79m.w.done == 1 && c79m.w.after_done == 0
+			&& "profile_done is the last row; nothing queued follows it");
+	}
+	test_c79_failure_paths();
+	puts("PASS C79 B: vehicle + piston heartbeat rows all delivered with zero tel_drop (tape "
+		"boot replays, tape beats, stress, fairness, completion+traffic); other profiles "
+		"byte-identical to base");
+}
+
+/* C82 PERF-PARTICLE-DIAG: the heartbeat "pfx" tail piece. NULL (every
+ * profile but perf_stress_5m) leaves the line unchanged; a window appends
+ * exactly one single-key "pfx" object LAST, whole or left out. */
+static void test_c82_pfx(void) {
+	static char base[HW_TELEMETRY_HEARTBEAT_LINE_SIZE], line[HW_TELEMETRY_HEARTBEAT_LINE_SIZE];
+	struct hw_telemetry_heartbeat hb = {.tick = 7, .storage_enabled = true};
+	for(unsigned k = 0; k < 12; k++) hb.fxs[k] = 200u + k;
+	size_t nb = hw_telemetry_format_heartbeat(base, sizeof base, "run", "perf_stress_5m", &hb);
+	assert(nb == strlen(base) && base[nb - 1] == '}' && !strstr(base, "\"pfx\""));
+	static struct particle_diag_window w;
+	memset(&w, 0, sizeof w);
+	for(unsigned k = 0; k < PDS_COUNT; k++) w.s[k] = 1000u + k;
+	for(unsigned k = 0; k < PDT_COUNT; k++) w.t[k] = 2000u + k;
+	for(unsigned k = 0; k < PDE_COUNT; k++) { w.es[k] = 3000u + k; w.ec[k] = 4000u + k; }
+	hb.pfx = &w;
+	size_t n = hw_telemetry_format_heartbeat(line, sizeof line, "run", "perf_stress_5m", &hb);
+	assert(n == strlen(line) && line[n - 1] == '}');
+	/* the line up to the closing brace is the unchanged line */
+	assert(!memcmp(line, base, nb - 1));
+	char want[2048];
+	size_t o = (size_t)snprintf(want, sizeof want, ",\"pfx\":{\"s\":[");
+	for(unsigned k = 0; k < PDS_COUNT; k++) o += (size_t)snprintf(want + o, sizeof want - o, k ? ",%u" : "%u", w.s[k]);
+	o += (size_t)snprintf(want + o, sizeof want - o, "],\"t\":[");
+	for(unsigned k = 0; k < PDT_COUNT; k++) o += (size_t)snprintf(want + o, sizeof want - o, k ? ",%u" : "%u", w.t[k]);
+	o += (size_t)snprintf(want + o, sizeof want - o, "],\"es\":[");
+	for(unsigned k = 0; k < PDE_COUNT; k++) o += (size_t)snprintf(want + o, sizeof want - o, k ? ",%u" : "%u", w.es[k]);
+	o += (size_t)snprintf(want + o, sizeof want - o, "],\"ec\":[");
+	for(unsigned k = 0; k < PDE_COUNT; k++) o += (size_t)snprintf(want + o, sizeof want - o, k ? ",%u" : "%u", w.ec[k]);
+	o += (size_t)snprintf(want + o, sizeof want - o, "]}}");
+	assert(!strcmp(line + nb - 1, want) && "pfx is the last piece, after fxs");
+	assert(strstr(line, "\"fxs\":[200,") < strstr(line, ",\"pfx\":"));
+	c79_assert_unique(line);
+	/* widest window: exactly HW_PFX_PIECE_MAX bytes added */
+	for(unsigned k = 0; k < PDS_COUNT; k++) w.s[k] = UINT32_MAX;
+	for(unsigned k = 0; k < PDT_COUNT; k++) w.t[k] = UINT32_MAX;
+	for(unsigned k = 0; k < PDE_COUNT; k++) w.es[k] = w.ec[k] = UINT32_MAX;
+	n = hw_telemetry_format_heartbeat(line, sizeof line, "run", "perf_stress_5m", &hb);
+	printf("C82 pfx widest piece %zu B (HW_PFX_PIECE_MAX %u), base line %zu B\n",
+		n - nb, HW_PFX_PIECE_MAX, nb);
+	assert(n - nb == HW_PFX_PIECE_MAX);
+	c79_assert_unique(line);
+	/* no room: left out WHOLE, the line is byte-identical to the base line */
+	size_t room = nb + HW_PFX_PIECE_MAX; /* one byte short (NUL) */
+	n = hw_telemetry_format_heartbeat(line, room, "run", "perf_stress_5m", &hb);
+	assert(n == nb && !strcmp(line, base) && "a piece that does not fit is left out whole");
+	n = hw_telemetry_format_heartbeat(line, room + 1, "run", "perf_stress_5m", &hb);
+	assert(n == nb + HW_PFX_PIECE_MAX && "exactly fits");
+	/* the saturated production fixture keeps its bytes: pfx is left out */
+	/* (covered by test_heartbeat_production_buffer_fits_full_payload's hash,
+	 * whose hb has no pfx; here: a full slot with pfx is still one value) */
+	/* real path: emit_heartbeat -> async sender -> wire, perf_stress_5m */
+	struct hw_telemetry_config cfg = {.enabled = true, .host = "pull",
+		.pull = true, .port = 39017, .run_id = "c82_pfx",
+		.profile = "perf_stress_5m"};
+	assert(hw_telemetry_init(&cfg));
+	hw_telemetry_test_async_sender_begin();
+	for(unsigned k = 0; k < PDS_COUNT; k++) w.s[k] = 10u + k;
+	w.s[PDS_WINDOW] = 1;
+	static struct async_wire_capture cap;
+	memset(&cap, 0, sizeof cap);
+	hw_telemetry_emit_heartbeat(&hb);
+	(void)hw_telemetry_test_async_sender_drain(async_wire_send, &cap);
+	hb.pfx = NULL;
+	hb.tick = 8;
+	hw_telemetry_emit_heartbeat(&hb);
+	(void)hw_telemetry_test_async_sender_drain(async_wire_send, &cap);
+	hw_telemetry_test_async_sender_end();
+	hw_telemetry_shutdown();
+	unsigned rows = 0, hbs = 0, with_pfx = 0;
+	for(char* r = cap.bytes; *r;) {
+		char* nl = strchr(r, '\n');
+		assert(nl && "every wire row is newline-terminated");
+		*nl = '\0';
+		c79_assert_unique(r);
+		rows++;
+		if(!strncmp(r, "{\"event\":\"heartbeat\",", 21)) {
+			hbs++;
+			const char* pf = strstr(r, ",\"pfx\":{\"s\":[10,1,12,");
+			if(pf) {
+				with_pfx++;
+				size_t pl = strlen(pf);
+				assert(strstr(r, "\"tick\":7,") && !strstr(pf + 7, "\"pfx\"")
+					&& pf[pl - 1] == '}' && pf[pl - 2] == '}');
+			} else
+				assert(strstr(r, "\"tick\":8,") && !strstr(r, "\"pfx\""));
+		}
+		r = nl + 1;
+	}
+	printf("C82 wire rows %u heartbeats %u with pfx %u\n", rows, hbs, with_pfx);
+	assert(hbs == 2 && with_pfx == 1);
+	puts("PASS C82 pfx: absent without a window (line unchanged), one single-key "
+		"\"pfx\" object last after fxs, widest exact, left out whole, real sender path");
+}
+
 int main(int argc, char** argv) {
+	if(argc >= 2 && !strcmp(argv[1], "--main-wait-bench")) {
+		struct sink_capture cap;
+		if(argc < 3 || strcmp(argv[2], "off")) init_capture_telemetry(&cap);
+		else hw_telemetry_shutdown();
+		struct thread_mutex mutex; assert(thread_mutex_init(&mutex));
+		for(unsigned role = THREAD_STRIPE_MAIN; role <= THREAD_STRIPE_SERVER; role++) {
+			thread_stripe_phase(role, 1);
+			for(unsigned sample = 0; sample < 7; sample++) {
+				ptime_t start = time_get();
+				for(unsigned i = 0; i < 1000000; i++) {
+					thread_mutex_lock(&mutex); thread_mutex_unlock(&mutex);
+				}
+				printf("role=%u sample=%u ns/lock=%.3f\n", role, sample,
+					(double)time_diff_us(start, time_get()) / 1000.0);
+			}
+		}
+		thread_mutex_destroy(&mutex); hw_telemetry_shutdown(); return 0;
+	}
+    if(argc >= 2 && !strcmp(argv[1], "--memdiag-frame")) {
+        setvbuf(stdout,NULL,_IONBF,0);
+        test_diag_graded_identity(); test_diag_frame_rules(); test_c42_rows(); test_c42_sched_bounded();
+        test_present_lost_reaches_terminal(); /* PRESENT-FIX round 2 */
+        for(int i=2;i<argc;i++) test_diag_tape(argv[i]);
+        return 0;
+    }
+    if(argc >= 2 && !strcmp(argv[1], "--memdiag-tape-only")) { /* RED probes */
+        setvbuf(stdout,NULL,_IONBF,0);
+        for(int i=2;i<argc;i++) test_diag_tape(argv[i]);
+        return 0;
+    }
+	if(argc == 2 && !strcmp(argv[1], "--boost-skips-only")) {
+		test_boost_skip_wire();
+		return 0;
+	}
+	if(argc > 1 && !strcmp(argv[1], "--endrecords-only")) {
+		test_completion_full_ring();
+		test_completion_deadline();
+		test_completion_stuck_sender();
+		test_boost_lowest_priority();
+		return 0;
+	}
+
+	if(argc == 2 && !strcmp(argv[1], "--sa6-only")) {
+		test_update_worst_sender(); test_critical_completion_after_long_stall(); return 0;
+	}
+	if(argc == 2 && !strcmp(argv[1], "--sa6-completion-only")) {
+		test_critical_completion_after_long_stall(); return 0;
+	}
+	if(argc == 2 && !strcmp(argv[1], "--stop-only")) {
+		test_stop_blocked_sender();
+		return 0;
+	}
+	if(argc == 2 && !strcmp(argv[1], "--s4-only")) {
+		test_s4_marker_backpressure();
+		test_portal_quit_server_marker_wire();
+		test_portal_quit_frame_clock_source();
+		puts("PASS S4 retained receipts, original stamps, terminal admission, wire and main wiring");
+		return 0;
+	}
+	if(argc == 2 && !strcmp(argv[1], "--fps-window-fixtures")) {
+		test_heartbeat_fps_window(true);
+		return 0;
+	}
+	/* C79 (own ctest, test_hw_telemetry_c79): its golden wire bytes need a
+	 * fresh process, and test_chunk_cost_event needs the recorder unallocated. */
+	if(argc == 2 && !strcmp(argv[1], "--c82-pfx")) {
+		setvbuf(stdout, NULL, _IONBF, 0);
+		test_c82_pfx();
+		return 0;
+	}
+	if(argc == 2 && !strcmp(argv[1], "--respawn-timing-row")) { /* RESPAWN-TIMING r2 */
+		setvbuf(stdout, NULL, _IONBF, 0);
+		test_respawn_timing_offer_refusal_not_a_drop();
+		return 0;
+	}
+	if(argc >= 2 && !strcmp(argv[1], "--c79-veh-telrows")) { /* [a|b|hash] */
+		setvbuf(stdout, NULL, _IONBF, 0);
+		if(argc >= 3 && !strcmp(argv[2], "hash")) { test_c79_rpc_watch_burst(true); return 0; }
+		if(argc < 3 || strcmp(argv[2], "a")) test_c79_rpc_watch_burst(false);
+		if(argc < 3 || strcmp(argv[2], "b")) test_c79_rows_single_keys();
+		return 0;
+	}
+	test_mp_chunk_join_burst();
+	test_mp_chunk_trace();
+	test_mp_fill_independent_event();
+	test_mp_fill_default_telemetry();
+	test_heap_probe_event();
+	test_chunk_cost_event();
+	test_update_worst_event();
+	test_update_worst_selection();
+	test_update_worst_sender();
+	test_critical_completion_after_long_stall();
+	if(argc == 2 && !strcmp(argv[1], "--heap-probe-cost")) {
+		struct hw_heap_probe probe = {.valid=true};
+		char line[1536];
+		ptime_t began = time_get();
+		for(unsigned i = 0; i < 200000; i++) {
+			probe.up_ms = i;
+			assert(hw_telemetry_format_heap_probe(line, sizeof line, "cost", "cost", "cost", &probe) < sizeof line);
+		}
+		printf("PC heap_probe formatting: %.3f us/record (200000 records); Wii heap walk unmeasured\n",
+			(double)time_diff_us(began,time_get()) / 200000.0);
+		return 0;
+	}
 	if(argc == 2 && !strcmp(argv[1], "--save-path-burst")) {
+		setvbuf(stdout, NULL, _IONBF, 0);
 		test_save_path_burst(); test_save_path_concurrent(); return 0;
+	}
+	if(argc > 1 && !strcmp(argv[1], "--telcut")) {
+		test_telcut_long_row_whole_or_nothing();
+		test_send_line_failure_accounting();
+		test_telcut_one_marker_per_cut();
+		return 0;
 	}
 	if(argc > 1 && !strcmp(argv[1], "--observer-newline-red")) {
 		test_observer_body_completion(); return 0;
@@ -7021,15 +10724,14 @@ int main(int argc, char** argv) {
 	}
 	if(argc > 1 && strcmp(argv[1], "--g9-send-only") == 0) {
 		test_g9_negative_send_never_retries();
+		test_tel128_enotconn_reaccepts_instead_of_quiescing();
 		test_g9_guard_heartbeat_transport();
 		test_g9_pair_fallback_and_failure(false);
 		test_g9_service_uses_normal_transport();
 		assert(hw_telemetry_test_heartbeat_off_equiv());
 		puts("PASS OFF: 10000 sender transitions byte-identical to frozen ring");
-		return 0;
-	}
-	if(argc == 2 && !strcmp(argv[1], "--fps-window-fixtures")) {
-		test_heartbeat_fps_window(true);
+		test_hb_endskip_final_reuses_unsent_periodic_tick();
+		test_hb_endskip_hold_released_when_final_refused();
 		return 0;
 	}
 	test_heartbeat_fps_window(false);
@@ -7046,12 +10748,25 @@ int main(int argc, char** argv) {
 		return 0;
 	}
 	enter_sandbox();
+	test_travel_wait_line_bounds();
+	test_travel_g9_mapping();
+#if CW_TEST_PROFILES
+	test_main_wait_off_clock();
+	test_main_wait_diag();
+	test_main_wait_contended_mutex();
+	test_main_wait_wrappers();
+#endif
+	test_travel_raw_admission();
+	test_present_raw_admission();
 	test_g9_negative_send_never_retries();
+	test_tel128_enotconn_reaccepts_instead_of_quiescing();
 	test_g9_guard_heartbeat_transport();
 	test_g9_pair_fallback_and_failure(false);
 	test_g9_service_uses_normal_transport();
 	assert(hw_telemetry_test_heartbeat_off_equiv());
 	puts("PASS OFF: 10000 sender transitions byte-identical to frozen ring");
+	test_hb_endskip_final_reuses_unsent_periodic_tick();
+	test_hb_endskip_hold_released_when_final_refused();
 	/* The threshold and winner are decided from production dwell/switch
 	 * observations, never from a scripted elapsed-time guess. */
 	assert(spq_remaining_ticks(0.0f) == 81);
@@ -7110,9 +10825,11 @@ int main(int argc, char** argv) {
 	test_storage_extension_flag_off_byte_identity();
 	test_observer_packet();
 	test_watchdog_start_never_takes_sender_wake();
+	test_s4_marker_backpressure();
 	test_portal_quit_server_marker_wire();
 	test_portal_quit_frame_clock_source();
 	test_retry_producer_refusal_is_not_a_drop();
+	test_npj_full_ring_bounded_wait();
 	test_save_path_burst();
 	test_save_path_concurrent();
 	test_carve_attrib_async_sender_e2e();
@@ -7121,6 +10838,7 @@ int main(int argc, char** argv) {
 	test_sender_starvation_heartbeat_priority();
 	test_bounded_send_deadline_keeps_heartbeat_alive();
 	test_critical_lines_survive_midline_stall();
+	test_telcut_long_row_whole_or_nothing();
 	test_sender_stage_names_the_stuck_call();
 	test_sender_stage_names_lock_park();
 	test_nonblock_verify_catches_unlatched_setfl();
@@ -7189,12 +10907,14 @@ int main(int argc, char** argv) {
 	test_retry_bringup_null_attempt_is_safe();
 	test_retry_bringup_zero_sleep_ms_never_retries();
 	test_telemetry_init_rejects_out_of_range_ports();
+	test_column_segment_reservation_wire();
 	test_heartbeat_json_escapes_strings();
 	test_heartbeat_light_queue_v2_serialization();
 	test_heartbeat_lqd_wait_attribution();
 	test_heartbeat_production_buffer_fits_full_payload();
 	test_overlay_spill_record();
 	test_heartbeat_reports_truncation_for_small_buffer();
+	test_heartbeat_perf_stall_split();
 	test_heartbeat_device_uptime();
 	test_heartbeat_reports_split_live_toggle();
 	test_heartbeat_reports_mp_install_probe();
@@ -7207,6 +10927,7 @@ int main(int argc, char** argv) {
 	test_send_line_rejects_zero_progress();
 	test_send_line_partial_eagain();
 	test_send_line_failure_accounting();
+	test_telcut_one_marker_per_cut();
 	test_send_line_newline_retry_budget();
 	test_send_legacy_heartbeat_wire_identical();
 	test_watchdog_dump_skips_tcp_when_send_lock_busy();
@@ -7237,6 +10958,7 @@ int main(int argc, char** argv) {
 	test_send_fail_classify_hard_errno_after_eagain_streak_still_closes();
 	test_send_fail_state_reset_clears_everything();
 	test_send_fail_classify_null_state_is_safe();
+	test_mem1_holes_format();
 	hw_telemetry_shutdown();
 	assert(!hw_telemetry_active());
 	leave_sandbox();

@@ -66,18 +66,36 @@ static bool button_is_pulse(enum input_button b) {
 /* Menu buttons are owned ONLY after a command has named them once ("claimed"):
  * an armed rig that never sends a menu command keeps native menu input exactly
  * as before (the 2026-09-11 PC key-driver rigs press real keys for menus while
- * the bridge drives gameplay). Written under s_lock, read lock-free like s_frame. */
+ * the bridge drives gameplay). s_claimed and s_menu_cmds are written by the
+ * stdin thread and read ONLY under s_lock. */
 static bool s_claimed[IB_COUNT];
+static unsigned s_menu_cmds; /* bumped by every menu-button command */
+
+/* UI10-DRV r2 (Sol R-UI10DRV P2): the per-frame SNAPSHOT of the claim state,
+ * taken once under s_lock in agent_input_poll together with the button latch.
+ * Every main-thread reader (ownership in the hooks, the pointer decision) uses
+ * this copy, so a command or RESET landing mid-frame changes nothing until the
+ * next poll: the press and the pointer answer always agree for the frame. */
+static bool s_frame_claimed[IB_COUNT];
+static bool s_frame_any_claimed;
+
+/* UI10-DRV r2 (Sol R-UI10DRV P1): the "no pointer" answer is scoped to one
+ * MENU ROUTE, not to the claim. A route opens on the frame a menu command is
+ * latched and ends once the game has left in-game play and come back to it
+ * (pause closed, or the rejoin reached the world), or on RESET. Main-thread
+ * only. s_screen_known stays false until main reports the screen, so a caller
+ * that never reports it (a unit test) keeps the r1 claim-scoped window. */
+static bool s_route_open;
+static bool s_route_left_game;
+static unsigned s_route_cmds_seen;
+static bool s_screen_known;
+static bool s_screen_ingame;
+static bool s_pointer_owned; /* the frame's pointer answer (snapshot) */
 
 bool agent_input_menu_claimed(void) {
 	if(!agent_input_armed())
 		return false;
-	/* Read lock-free like s_frame: a stale false only delays the controller
-	 * mode by a frame, and the composer samples it once when it opens. */
-	for(int b = 0; b < IB_COUNT; b++)
-		if(s_claimed[b])
-			return true;
-	return false;
+	return s_frame_any_claimed;
 }
 
 static bool button_is_menu(enum input_button b) {
@@ -104,7 +122,7 @@ static bool button_is_owned(enum input_button b) {
 		case IB_SCROLL_LEFT:
 		case IB_SCROLL_RIGHT:
 		case IB_DROP: return true;
-		default: return button_is_menu(b) && s_claimed[b];
+		default: return button_is_menu(b) && s_frame_claimed[b];
 	}
 }
 
@@ -187,6 +205,13 @@ static void apply_command(const char* name, const char* value) {
 	pthread_mutex_lock(&s_lock);
 	if(button_is_menu((enum input_button)b)) {
 		s_claimed[b] = true;
+		/* Only a real press (value != 0) is a menu command. A release
+		 * (GUI_DOWN=0, GUI_CLICK=0) never opens or extends a route: one
+		 * landing after Resume but before the first gameplay poll would
+		 * otherwise reopen it and hide the pointer from the next container
+		 * (UI10-DRV r3, Sol R-UI10DRVb). */
+		if(v != 0)
+			s_menu_cmds++; /* opens (or extends) a menu route at the next poll */
 		/* The chat composer lives in the core pool and cannot call into this
 		 * app-only file, so the dependency is inverted: tell the core the
 		 * menus are being driven (chat_composer_model.h). */
@@ -253,9 +278,51 @@ void agent_input_init(void) {
 	}
 }
 
+bool agent_input_pointer_script(float* x, float* y, float* angle, bool* available) {
+	if(!agent_input_armed() || !s_pointer_owned)
+		return false;
+	*x = *y = *angle = 0.0f;
+	*available = false;
+	return true;
+}
+
+void agent_input_note_ingame(bool ingame) {
+	s_screen_known = true;
+	s_screen_ingame = ingame;
+}
+
+/* Main-thread only (agent_input_poll): whether our script is in the seam. */
+static bool s_pointer_installed = false;
+
+/* The menu-route window (see s_route_open). Called once per poll with the
+ * frame's claim snapshot and command count. */
+static void route_step(bool any_claimed, unsigned cmds) {
+	if(cmds != s_route_cmds_seen) {
+		s_route_cmds_seen = cmds;
+		s_route_open = true;
+		s_route_left_game = false;
+	}
+	if(!any_claimed) {
+		s_route_open = false; /* RESET: menus are native again */
+		return;
+	}
+	if(!s_route_open || !s_screen_known)
+		return;
+	if(!s_screen_ingame)
+		s_route_left_game = true;
+	else if(s_route_left_game)
+		s_route_open = false; /* back in the world: the route is over */
+}
+
 void agent_input_poll(void) {
+	if(!agent_input_armed())
+		return;
+	bool any = false;
+	unsigned cmds;
 	pthread_mutex_lock(&s_lock);
 	for(int b = 0; b < IB_COUNT; b++) {
+		s_frame_claimed[b] = s_claimed[b];
+		any = any || s_claimed[b];
 		s_prev[b] = s_frame[b];
 		if(button_is_pulse((enum input_button)b)) {
 			if(s_frame[b]) {
@@ -272,7 +339,15 @@ void agent_input_poll(void) {
 			s_frame[b] = s_level[b];
 		}
 	}
+	cmds = s_menu_cmds;
 	pthread_mutex_unlock(&s_lock);
+	s_frame_any_claimed = any;
+	route_step(any, cmds);
+	s_pointer_owned = any && s_route_open;
+	if(s_pointer_owned != s_pointer_installed) {
+		input_pointer_set_script(s_pointer_owned ? agent_input_pointer_script : NULL);
+		s_pointer_installed = s_pointer_owned;
+	}
 }
 
 bool agent_input_held(enum input_button b, bool* out) {

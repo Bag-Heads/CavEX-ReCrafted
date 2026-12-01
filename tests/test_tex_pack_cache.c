@@ -124,6 +124,43 @@ static void put_png(const char* root, const char* rel, unsigned w, unsigned h,
 	free(img);
 }
 
+/* BLUR-TOPUP r3: a scripted pumpkin-view source (texture.h
+ * tex_set_pack_blur_source). Pixels are put_png's for the given seed. */
+static unsigned s_blur_calls;
+static uint32_t s_blur_seed; /* 0 = answer NULL */
+static bool s_blur_importer;
+static char s_blur_pack[64];
+
+static uint8_t* blur_pixels(uint32_t seed) {
+	uint8_t* img = malloc(256 * 256 * 4);
+	assert(img);
+	uint32_t x = seed * 2654435761u + 7u;
+	for(size_t k = 0; k < 256 * 256 * 4; k++) {
+		x = x * 1103515245u + 12345u;
+		img[k] = (uint8_t)(x >> 16);
+		if(k % 4 == 3 && seed % 3 == 0)
+			img[k] = 255;
+	}
+	return img;
+}
+
+static uint8_t* blur_source(const char* pack_dir, size_t* width, size_t* height,
+							bool* importer_pack) {
+	s_blur_calls++;
+	snprintf(s_blur_pack, sizeof(s_blur_pack), "%s", pack_dir);
+	*importer_pack = s_blur_importer;
+	*width = *height = s_blur_seed ? 256 : 0;
+	return s_blur_seed ? blur_pixels(s_blur_seed) : NULL;
+}
+
+static uint64_t blur_hash(void) {
+	if(!texture_pumpkin_blur.data)
+		return 0;
+	return pack_cache_fnv(PACK_CACHE_FNV_INIT, texture_pumpkin_blur.data,
+						  (size_t)texture_pumpkin_blur.width
+							  * texture_pumpkin_blur.height * 4);
+}
+
 static void fixture_build(void) {
 	put_png("assets", "terrain.png", 256, 256, 1);
 	put_png("assets", "particles.png", 128, 128, 2);
@@ -140,6 +177,7 @@ static void fixture_build(void) {
 	put_png("pack", "gui/items.png", 256, 256, 22);
 	put_png("pack", "mob/pig.png", 64, 32, 23);
 	put_png("pack", "item/arrows.png", 32, 32, 26);
+	put_png("pack", "item/boat.png", 64, 32, 27);
 	put_png("pack", "misc/grasscolor.png", 256, 256, 24);
 	put_png("pack", "controls.png", 256, 256, 25); /* ignored: bundled-only */
 }
@@ -288,6 +326,8 @@ int main(void) {
 
 	check(texture_arrow.data && texture_arrow.width == 32
 		  && texture_arrow.height == 32, "T0 arrow sheet loads from selected pack");
+	check(texture_boat.data && texture_boat.width == 64
+		  && texture_boat.height == 32, "T0 boat sheet loads from selected pack");
 	/* T1 */
 	set_cache(true);
 	check(load() && status_is("written")
@@ -493,6 +533,30 @@ int main(void) {
 	assert(remove("assets/item/arrows.png") == 0);
 	check(load() && !texture_arrow.data && state_hash() == no_arrow,
 		  "T14 removed fallback clears the cached arrow image");
+	/* Boat follows the same pack-selected, cache-hit and cleared-slot lifecycle. */
+	assert(remove("pack/item/boat.png") == 0);
+	assert(pack_manifest_write("pack", &man));
+	uint64_t no_boat = fresh_hash();
+	check(!texture_boat.data && load() && status_is("written")
+		  && !texture_boat.data && state_hash() == no_boat,
+		  "T14 missing boat sheet clears the former image");
+	check(load() && status_is("hit") && !texture_boat.data
+		  && state_hash() == no_boat, "T14 absent boat survives cache HIT");
+	put_png("assets", "item/boat.png", 64, 32, 127);
+	uint64_t bundled_boat = fresh_hash();
+	check(texture_boat.data && bundled_boat != no_boat
+		  && load() && state_hash() == bundled_boat,
+		  "T14 bundled boat fallback matches fresh load");
+	check(load() && status_is("hit") && state_hash() == bundled_boat,
+		  "T14 bundled boat fallback survives cache HIT");
+	assert(remove("assets/item/boat.png") == 0);
+	check(load() && !texture_boat.data && state_hash() == no_boat,
+		  "T14 removed fallback clears the cached boat image");
+	/* T15's established no_arrow baseline includes the selected boat sheet. */
+	put_png("pack", "item/boat.png", 64, 32, 27);
+	assert(pack_manifest_write("pack", &man));
+	check(fresh_hash() == no_arrow,
+		  "T14 restoring selected boat returns to the prior baseline");
 
 	/* NPOT native grids must accept nearest caches and reject old mip records. */
 	assert(json_object_dotset_boolean(cfg, "render.mipmaps", 1) == JSONSuccess);
@@ -547,6 +611,131 @@ int main(void) {
 	glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &max_level);
 	check(min_filter == GL_NEAREST && max_level == 0,
 		  "T15 disabling restores real GL nearest level-zero sampler");
+
+	/* T16 (UI-HANDSON 2026-11-23, "switching packs: the menu background
+	 * reverts to dirt"): a load that could not show a backdrop the pack HAS
+	 * (decode refused: no memory beside a world on the console) must never
+	 * be published. Published, its empty slot is restored as this pack's
+	 * backdrop on every later load: dirt for good, with the generated
+	 * backdrop sitting valid on the card. The next good load publishes, and
+	 * the hit after it restores the backdrop. */
+	{
+		static uint8_t bd[1024 * 576 * 4];
+		for(size_t k = 0; k < sizeof(bd); k++)
+			bd[k] = k % 4 == 3 ? 255 : (uint8_t)(k * 7u + 3u);
+		set_pack("pack");
+		check(tex_backdrop_publish("pack", bd, 1024, 576) == 0
+			  && tex_backdrop_state_of("pack") == 2,
+			  "T16 setup: the pack has a verified generated backdrop");
+#ifndef TEX_BACKDROP_LOST_API /* RED against the parent 48fde32 */
+		check(false, "T16 a load that lost the pack's backdrop is published "
+					 "to the pack cache (no tex_menu_background_lost)");
+#else
+		tex_backdrop_test_fail_decode(1);
+		bool ok = load();
+		check(ok && !texture_menu_background.data
+			  && tex_menu_background_lost() && !status_is("written")
+			  && !status_is("hit"),
+			  "T16 a load that lost the pack's backdrop is not published");
+		check(load() && texture_menu_background.data
+			  && !tex_menu_background_lost() && status_is("written"),
+			  "T16 the next good load shows the backdrop and is published");
+		check(load() && status_is("hit") && texture_menu_background.data,
+			  "T16 the hit restores the backdrop");
+#endif
+	}
+
+	/* T17 (UI-HANDSON r3, Astra r1 blocking 2): with the cache ON, switching
+	 * inside a world to a CACHED pack that has no backdrop restores an
+	 * absent slot. That restore must not clear the picture on screen either
+	 * (tex_backdrop_keep_previous): it stays, marked lost; with keep off (the
+	 * title) the slot is cleared, the truth. */
+	{
+		put_png("pack2", "terrain.png", 256, 256, 9);
+		set_pack("pack2");
+		check(load() && status_is("written") && !texture_menu_background.data,
+			  "T17 setup: a pack without backdrop art is cached");
+		set_pack("pack");
+		check(load() && status_is("hit") && texture_menu_background.data,
+			  "T17 setup: the pack with a backdrop is on screen");
+		tex_backdrop_keep_previous(true);
+		set_pack("pack2");
+		bool ok = load();
+		check(ok && status_is("hit") && texture_menu_background.data
+			  && tex_menu_background_lost(),
+			  "T17 in a world a cache hit without backdrop art keeps the "
+			  "picture on screen (lost)");
+		tex_backdrop_keep_previous(false);
+		check(load() && status_is("hit") && !texture_menu_background.data
+			  && !tex_menu_background_lost(),
+			  "T17 at the title the same hit clears the slot");
+	}
+
+	/* T18 (T16 on blur-topup-r3; renumbered at the INTEG-1122 batch 5 merge,
+	 * after UI-HANDSON's T16/T17) BLUR-TOPUP r3: the pumpkin view of a pack
+	 * without its own sheet. A new pack folder so no earlier case's cache or manifest is involved. */
+	put_png("pack16", "terrain.png", 256, 256, 41);
+	put_png("assets", "misc/pumpkinblur.png", 256, 256, 31); /* bundled view */
+	set_pack("pack16");
+	set_cache(false);
+	check(load() && texture_pumpkin_blur.data
+			  && texture_pumpkin_blur.width == 256,
+		  "T18 setup: no source registered, the bundled view loads");
+	uint64_t bundled_blur = blur_hash();
+	put_png("pack16", "misc/pumpkinblur.png", 256, 256, 77); /* pack's own */
+	check(load(), "T18 setup: the pack's own sheet loads");
+	uint64_t own_blur = blur_hash();
+	check(own_blur && bundled_blur && own_blur != bundled_blur,
+		  "T18 setup: the two sheets differ");
+	tex_set_pack_blur_source(blur_source);
+	s_blur_seed = 55;
+	s_blur_importer = true;
+	s_blur_calls = 0;
+	check(load() && s_blur_calls == 0 && blur_hash() == own_blur,
+		  "T18 the pack's own sheet wins: the source is not even asked");
+	remove("pack16/misc/pumpkinblur.png");
+	s_blur_seed = 77; /* the same texels the pack file had */
+	check(load() && s_blur_calls == 1 && strcmp(s_blur_pack, "pack16") == 0
+			  && blur_hash() == own_blur,
+		  "T18 no sheet in the pack: the source's pixels are the texture, "
+		  "asked once for the load");
+	s_blur_seed = 0;
+	s_blur_calls = 0;
+	check(load() && s_blur_calls == 1 && blur_hash() == bundled_blur,
+		  "T18 the source has nothing (jar missing/bad): the bundled view");
+	set_pack("assets");
+	s_blur_seed = 77;
+	s_blur_calls = 0;
+	check(load() && s_blur_calls == 0 && blur_hash() == bundled_blur,
+		  "T18 the bundled pack never asks the source");
+	/* Cache on: a load that depends on the jar is used but never published,
+	 * so a later boot can never serve a stale view; the next load is fresh
+	 * again and asks again (once per load). */
+	set_pack("pack16");
+	set_cache(true);
+	s_blur_calls = 0;
+	check(load() && status_is("miss") && s_blur_calls == 1
+			  && blur_hash() == own_blur
+			  && !exists("pack16/.cavewii/textures/commit-a.rec"),
+		  "T18 cache on, view from the jar: used, not published");
+	check(load() && status_is("miss") && s_blur_calls == 2
+			  && blur_hash() == own_blur,
+		  "T18 the next load is fresh again and asks once more");
+	s_blur_seed = 0; /* importer pack, jar gone */
+	check(load() && status_is("miss") && blur_hash() == bundled_blur
+			  && !exists("pack16/.cavewii/textures/commit-a.rec"),
+		  "T18 cache on, importer pack without a jar: bundled view, not "
+		  "published (a jar put back later is seen)");
+	/* Any other pack without the sheet: published and hit as before. */
+	s_blur_importer = false;
+	s_blur_calls = 0;
+	check(load() && status_is("written") && s_blur_calls == 1
+			  && blur_hash() == bundled_blur,
+		  "T18 cache on, not an importer pack: published as before");
+	check(load() && status_is("hit") && s_blur_calls == 1
+			  && blur_hash() == bundled_blur,
+		  "T18 then HITS without asking the source");
+	tex_set_pack_blur_source(NULL);
 
 	unsigned key_us, read_us, write_us;
 	tex_cache_timings(&key_us, &read_us, &write_us);

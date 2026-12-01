@@ -10,13 +10,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import socket
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 from pathlib import Path
 
 
@@ -33,39 +32,6 @@ def run_cmd(cmd: list[str], cwd: Path, timeout: int = 60) -> str:
         sys.stderr.write(proc.stdout)
         raise AssertionError(f"command failed with exit {proc.returncode}: {cmd}")
     return proc.stdout
-
-
-def expected_build(repo: Path) -> str:
-    """Mirror tools/collect_staged_wii.ps1's Get-ExpectedBuildStamp EXACTLY: the
-    run under test executes the STAGED artifact, not live git HEAD -- any commit
-    after staging (e.g. a tools-only fix) drifts a git-derived expectation and
-    rejects an honestly-running older build (regressed the real collector once,
-    2026-08-08 -- see 7448ed7). Authority is the stamp embedded in the built
-    CaveWii_v2.dol (the "CaveWii (impl. B1.7.3) <stamp>" F3-header marker), with
-    git HEAD only as a last-resort fallback when the .dol is absent -- matching
-    the PowerShell script's fallback chain so this test can never independently
-    drift from what the script it's validating actually does.
-    """
-    dol = repo / "CaveWii_v2.dol"
-    if dol.exists():
-        text = dol.read_bytes().decode("ascii", errors="replace")
-        m = re.search(
-            r"CaveWii \(impl\. B1\.7\.3\) ([0-9a-f]+(?:\+[0-9a-f]+)?_[0-9]{2}\.[0-9]{2})",
-            text,
-        )
-        if m:
-            return m.group(1)
-    sha = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "--short=7", "HEAD"],
-        text=True,
-    ).strip()
-    dirty = subprocess.check_output(
-        ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"],
-        text=True,
-    )
-    if dirty:
-        sha += "+"
-    return f"{sha}_{time.strftime('%m.%d')}"
 
 
 def start_telemetry_server(run_id: str, build_id: str, heartbeats: int = 50):
@@ -94,6 +60,7 @@ def start_telemetry_server(run_id: str, build_id: str, heartbeats: int = 50):
                                 "profile": "heartbeat_selftest",
                                 "build_id": build_id,
                                 "tick": tick,
+                                "up_ms": tick * 1000,
                                 "fps": 60.0,
                                 "srv_rt_us": tick,
                                 "srv_wt_us": tick + 1,
@@ -105,6 +72,21 @@ def start_telemetry_server(run_id: str, build_id: str, heartbeats: int = 50):
                                 "world_loaded": True,
                             },
                         )
+                    # hw_telemetry.c (Wii) emits a final mem2_census after
+                    # the last work and just before profile_done; the
+                    # collector requires it for CENSUS_COMPLETION_PROFILES
+                    # (heartbeat_selftest included, d78de812f).
+                    send_event(
+                        conn,
+                        {
+                            "event": "mem2_census",
+                            "run_id": run_id,
+                            "profile": "heartbeat_selftest",
+                            "build_id": build_id,
+                            "up_ms": heartbeats * 1000 + 1,
+                            "mem2_refusals": 0,
+                        },
+                    )
                     send_event(
                         conn,
                         {
@@ -134,7 +116,40 @@ def main() -> int:
 
     repo = Path(args.repo).resolve()
     run_id = "collect_validator_mock"
-    build_id = expected_build(repo)
+    build_id = "abc1234_01.02"  # Explicit mock artifact identity, independent of checkout.
+    with tempfile.TemporaryDirectory() as td:
+        for script in ("collect_staged_wii.ps1", "run_staged_wii_hardware.ps1"):
+            for missing in ([], ["-ExpectedBuild", " "]):
+                out = Path(td) / script
+                artifact = (["-DolPath", str(Path(td) / "absent.dol")]
+                            if script.startswith("run_") else [])
+                proc = subprocess.run([
+                    args.powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                    str(repo / "tools" / script), "-WiiHost", "127.0.0.1",
+                    "-RunId", run_id, "-OutRoot", str(out), *artifact, *missing,
+                ], cwd=repo, capture_output=True, text=True, timeout=15)
+                assert proc.returncode != 0, proc.stdout + proc.stderr
+                assert "-ExpectedBuild is required" in proc.stderr, proc.stderr
+                assert not out.exists(), "missing identity must refuse before side effects"
+        # Execute the runner's actual preflight through identity resolution only.
+        # The remaining runner includes rig I/O, which this test never executes.
+        runner = (repo / "tools/run_staged_wii_hardware.ps1").read_text()
+        preflight = Path(td) / "preflight.ps1"
+        shutil.copyfile(repo / "tools/soak_options.ps1", preflight.parent / "soak_options.ps1")
+        preflight.write_text(runner[:runner.index("if($StageMailboxConnectTimeoutSeconds -le 0)")]
+                             + '\nWrite-Output "RESOLVED=$ExpectedBuild"\n')
+        dol = Path(td) / "selected.dol"
+        for ids, expected in (([], None), (["123abcd_02.03"], "123abcd_02.03"),
+                              (["123abcd_02.03"] * 2, "123abcd_02.03"),
+                              (["123abcd_02.03", "abc1234_01.02"], None)):
+            dol.write_bytes(b"".join(b"CaveWii (impl. B1.7.3) " + s.encode() + b"\0" for s in ids))
+            proc = subprocess.run([
+                args.powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                str(preflight), "-WiiHost", "127.0.0.1", "-DolPath", str(dol),
+            ], capture_output=True, text=True, timeout=15)
+            assert (proc.returncode == 0) == (expected is not None), proc.stdout + proc.stderr
+            if expected:
+                assert f"RESOLVED={expected}" in proc.stdout, proc.stdout
     port, thread, errors = start_telemetry_server(run_id, build_id)
 
     with tempfile.TemporaryDirectory() as td:
@@ -147,6 +162,8 @@ def main() -> int:
                 "Bypass",
                 "-File",
                 "tools/collect_staged_wii.ps1",
+                "-ExpectedBuild",
+                build_id,
                 "-Python",
                 sys.executable,
                 "-WiiHost",
@@ -176,6 +193,22 @@ def main() -> int:
         assert pass_json["last_heartbeat"]["build_id"] == build_id
         assert "[PASS-VALIDATED]" in output, output
         assert "[PASS]" in output, output
+
+    port, thread, errors = start_telemetry_server(run_id, "def5678_04.05")
+    with tempfile.TemporaryDirectory() as td:
+        proc = subprocess.run([
+            args.powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            str(repo / "tools/collect_staged_wii.ps1"), "-WiiHost", "127.0.0.1",
+            "-RunId", run_id, "-ExpectedBuild", build_id, "-OutRoot", td,
+            "-TelemetryPort", str(port), "-ConnectTimeout", "5", "-Python", sys.executable,
+        ], cwd=repo, capture_output=True, text=True, timeout=30)
+        assert proc.returncode != 0, proc.stdout + proc.stderr
+        failure = json.loads((Path(td) / "FAIL.json").read_text())
+        assert failure["failure_class"] == "build_mismatch", failure
+        assert not (Path(td) / "PASS.json").exists()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert all(isinstance(e, (BrokenPipeError, ConnectionResetError)) for e in errors), errors
 
     print("PASS test_collect_staged_validator")
     return 0

@@ -109,6 +109,12 @@ struct mp_play_hooks {
 	 * fails with "world never became ready" rather than playing into a frozen
 	 * body. */
 	bool (*body_ticking)(void* user);
+	/* MP-ENDPOINT-SERVERS: the remote session's terminal latch, read only
+	 * while the core waits in MPP_PH_READY. Returns mp_end (0 = none), sets
+	 * *live when a session impl exists, and copies the latch's reason text
+	 * (NUL-terminated, truncated to cap). NULL = not observed: mp_end 0, so
+	 * the core never fails fast and keeps its READY budget. */
+	uint32_t (*remote_end)(void* user, bool* live, char* reason, size_t cap);
 	/* Pass-through to the login driver's own hook of the same name
 	 * (mp_session_chat_lines_sent), so main.c wires ONE hook set. */
 	bool (*chat_lines_sent)(void* user, uint32_t* out);

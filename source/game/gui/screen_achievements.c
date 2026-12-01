@@ -14,6 +14,8 @@
 #include "../../platform/menu_sound.h"
 #include "../../platform/time.h"
 #include "../achievements/achievements_api.h"
+#include "../game_state.h"
+#include "r20_paint.h"
 #include "screen_achievements.h"
 
 static struct achievements_board boards[CW_ACH_SLOT_COUNT];
@@ -159,6 +161,8 @@ void screen_achievements_open(struct achievements_board* b, unsigned owner) {
 	b->visited = b->open = true;
 	b->depth = 0;
 	b->detail = false;
+	b->back_focus = false;
+	b->list_first = 0;
 	b->pointer_available = false;
 	b->pointer_target = -1;
 	b->focus = (struct gutil_menu_focus) {.initialized = true};
@@ -168,9 +172,24 @@ void screen_achievements_open(struct achievements_board* b, unsigned owner) {
 
 void screen_achievements_layout(struct achievements_layout* l, int x, int y,
 								int w, int h) {
+	screen_achievements_layout_pane(l, h < 480 ? MENU_PANE_TOP : MENU_PANE_FULL,
+									x, y, w, h);
+}
+/* The pane a board is drawn in: the whole frame, or its owner's half. */
+static enum menu_pane board_pane(const struct achievements_board* b, int h) {
+	return h >= 480 ? MENU_PANE_FULL
+		: b->owner == 0 ? MENU_PANE_TOP : MENU_PANE_BOTTOM;
+}
+void screen_achievements_layout_pane(struct achievements_layout* l,
+									 enum menu_pane pane, int x, int y, int w,
+									 int h) {
 	if(!l)
 		return;
 	*l = (struct achievements_layout) {.split = h < 480, .view = {x, y, w, h}};
+	l->pane = l->split ? (pane == MENU_PANE_BOTTOM ? MENU_PANE_BOTTOM
+												  : MENU_PANE_TOP)
+					   : MENU_PANE_FULL;
+	l->list_rows = l->split ? ACHIEVEMENTS_PANE_ROWS : ACHIEVEMENTS_LIST_ROWS;
 	int pw = w >= 854 ? 720 : 576, px = x + (w - pw) / 2;
 	int lw = w >= 854 ? 340 : 300;
 	l->panel = (struct menu_rect) {px, y + (l->split ? 12 : 24), pw,
@@ -187,38 +206,89 @@ void screen_achievements_layout(struct achievements_layout* l, int x, int y,
 		x + (w >= 854 ? (l->split ? 682 : 691) : (l->split ? 503 : 512)),
 		l->legend.y, 80, 44};
 	if(l->split) {
-		int size = w >= 854 ? 48 : 44, pitch = w >= 854 ? 60 : 54;
-		int start = x + (w >= 854 ? 223 : 136);
-		for(int i = 0; i < 7; i++)
-			l->tiles[i]
-				= (struct menu_rect) {start + i * pitch, y + 44, size, size};
-		l->arrows[0]
-			= (struct menu_rect) {start - 52, y + 44 + (size - 44) / 2, 44, 44};
-		l->arrows[1] = (struct menu_rect) {start + 6 * pitch + size + 8,
-										   y + 44 + (size - 44) / 2, 44, 44};
-		l->title = (struct menu_rect) {px + 16, y + 96, pw - 32, 24};
-		l->howto = (struct menu_rect) {px + 16, y + 120, pw - 32, 40};
-		l->
-			requires
-		= (struct menu_rect) {px + 16, y + 160, pw - 32, 20};
+		/* UI-HANDSON idea A (screen_achievements.h): the r20 screen at pane
+		 * size, in the 640 design frame at ox, rows from the pane base. */
+		static const int tab_w[4] = {98, 90, 110, 102};
+		int ox = x + menu_frame_ox(w), tx = ox + 52;
+		int b = y + menu_pane_base(l->pane);
+		(void)px;
+		(void)pw;
+		(void)lw;
+		for(int i = 0; i < 4; i++) {
+			l->tabs[i] = (struct menu_rect) {tx, b, tab_w[i], 28};
+			tx += tab_w[i] + 2;
+		}
+		l->panel = (struct menu_rect) {ox + 42, b + 28, 556, 144};
+		l->header = (struct menu_rect) {ox + 54, b + 36, 532, 24};
+		for(int i = 0; i < ACHIEVEMENTS_PANE_ROWS; i++)
+			l->rows[i] = (struct menu_rect) {ox + 56, b + 64 + 34 * i, 270, 32};
+		l->scroll = (struct menu_rect) {ox + 328, b + 64, 6, 100};
+		l->detail = (struct menu_rect) {ox + 336, b + 64, 248, 100};
+		l->title = (struct menu_rect) {ox + 346, b + 72, 228, 16};
+		l->legend = (struct menu_rect) {0, 0, 0, 0};
+		/* Back / Retry hint cells: set from the drawn hint row. */
+		l->requirement = l->back = (struct menu_rect) {0, 0, 0, 0};
 	} else {
-		l->chips[0] = (struct menu_rect) {px + 16, y + 78, 32, 32};
-		l->chips[1] = (struct menu_rect) {px + pw - 48, y + 78, 32, 32};
-		int tw = (pw - 112 - 24) / 4;
-		for(int i = 0; i < 4; i++)
-			l->tabs[i]
-				= (struct menu_rect) {px + 56 + i * (tw + 8), y + 76, tw, 36};
-		l->list_header = (struct menu_rect) {px + 16, y + 120, lw, 16};
-		for(int i = 0; i < 6; i++)
-			l->rows[i] = (struct menu_rect) {px + 16, y + 144 + i * 44, lw, 40};
-		l->detail
-			= (struct menu_rect) {px + lw + 32, y + 144, pw - lw - 48, 260};
-		l->title = (struct menu_rect) {l->detail.x, y + 144, l->detail.w, 48};
-		l->howto = (struct menu_rect) {l->detail.x, y + 204, l->detail.w, 60};
+		/* r20 "achievements" (DESIGN-BUILD 11-22, r20-fable-achievements.png):
+		 * the box {42,58,556,296} in the 640x480 design frame at ox (0 on a
+		 * 640 wide frame, 81 on the 802 wide one); nothing is stretched. Four
+		 * joined tabs stand on the box (rows 24..57); title strip; a list of
+		 * four 270x44 rows, pitch 48; the detail well; Back in the box. The
+		 * hint row is under the box and the hearts + hotbar (row 363 down)
+		 * stay clear. No "<" ">" chips and no list header (the picture). */
+		static const int tab_w[4] = {98, 90, 110, 102};
+		int ox = x + menu_frame_ox(w), tx = ox + 52;
+		(void)px;
+		(void)pw;
+		(void)lw;
+		l->panel = (struct menu_rect) {ox + 42, y + 58, 556, 296};
+		l->header = (struct menu_rect) {ox + 54, y + 70, 532, 30};
+		for(int i = 0; i < 4; i++) {
+			l->tabs[i] = (struct menu_rect) {tx, y + 24, tab_w[i], 34};
+			tx += tab_w[i] + 2;
+		}
+		for(int i = 0; i < ACHIEVEMENTS_LIST_ROWS; i++)
+			l->rows[i] = (struct menu_rect) {ox + 56, y + 110 + 48 * i, 270, 44};
+		l->scroll = (struct menu_rect) {ox + 328, y + 110, 6, 188};
+		l->detail = (struct menu_rect) {ox + 336, y + 110, 248, 188};
+		l->title = (struct menu_rect) {ox + 348, y + 122, 224, 16};
+		l->howto = (struct menu_rect) {ox + 348, y + 180, 224, 60};
 		l->
 			requires
-		= (struct menu_rect) {l->detail.x, y + 236, l->detail.w, 60};
+		= (struct menu_rect) {ox + 348, y + 224, 224, 40};
+		l->tab_count = (struct menu_rect) {ox + 348, y + 266, 224, 14};
+		l->back_button = (struct menu_rect) {ox + 56, y + 300, 528, 40};
+		l->legend = (struct menu_rect) {ox + 42, y + 430, 556, 24};
+		/* Requirement / Back hint cells: set from the drawn hint row. */
+		l->requirement = l->back = (struct menu_rect) {0, 0, 0, 0};
 	}
+}
+
+/* r20 full screen: the row of `id` in its tab. */
+static int tab_row_of(int id) {
+	int tab = screen_achievements_tab_of(id), row = 0;
+	if(tab < 0)
+		return 0;
+	while(row < branch_count[tab] && branches[tab][row] != id)
+		row++;
+	return row;
+}
+static int list_first_of(const struct achievements_board* b, int rows) {
+	if(!b || b->selected < 0 || b->selected >= 16)
+		return 0;
+	int tab = screen_achievements_tab_of(b->selected);
+	int row = tab_row_of(b->selected), first = b->list_first;
+	int last = branch_count[tab] - rows;
+	if(first > row)
+		first = row;
+	if(first < row - (rows - 1))
+		first = row - (rows - 1);
+	if(first > last)
+		first = last;
+	return first < 0 ? 0 : first;
+}
+int screen_achievements_list_first(const struct achievements_board* b) {
+	return list_first_of(b, ACHIEVEMENTS_LIST_ROWS);
 }
 
 struct achievements_glyphs
@@ -246,9 +316,26 @@ static bool achievements_row(const struct input_player_frame* f,
 		memset(row, 0, sizeof *row);
 		return false;
 	}
-	return gutil_hint_row_layout(f, l->view.x, l->view.y, l->view.w,
-								 l->view.h, l->split, GUTIL_HINT_ALIGN_CENTRE,
-								 ready ? items : items + 1, ready ? 3 : 2, row);
+	{
+		/* r20, full screen AND (UI-HANDSON idea A) a split pane: Move / Tab
+		 * / Back (the picture's row, the locked hint policy, style B, in
+		 * the pane's own safe rectangle); while the board cannot be read:
+		 * Retry / Back. Item ids keep ACH_ROW_MID (Retry) and ACH_ROW_BACK. */
+		const struct gutil_hint_item full[] = {
+			{{IB_GUI_UP}, 1, "Move", 1, false},
+			{{IB_GUI_PREVIOUS, IB_GUI_PAGE}, 2, "Tab", 2, false},
+			{{IB_INVENTORY}, 1, "Back", 0, true}};
+		struct menu_rect safe = menu_safe_local(l->pane, l->view.w, l->view.h);
+		struct gutil_button_bounds in = {l->view.x + safe.x,
+										 l->view.y + safe.y, safe.w, safe.h};
+		if(ready)
+			return gutil_hint_row_layout_locked(f, in, l->split,
+												GUTIL_HINT_ALIGN_CENTRE, full,
+												3, 1u /* Move */, row);
+		return gutil_hint_row_layout_locked(f, in, l->split,
+											GUTIL_HINT_ALIGN_CENTRE, items + 1,
+											2, 0u, row);
+	}
 }
 static struct menu_rect achievements_row_cell(const struct gutil_hint_row* row,
 											  int item) {
@@ -267,20 +354,12 @@ static void select_id(struct achievements_board* b, int id,
 					  enum menu_sound_event cue) {
 	if(id < 0 || id >= 16 || b->selected == id)
 		return;
+	if(screen_achievements_tab_of(id) != screen_achievements_tab_of(b->selected))
+		b->list_first = 0;
 	b->selected = id;
 	b->detail = false;
+	b->back_focus = false;
 	audio_menu_event(cue, time_get());
-}
-static void requirement(struct achievements_board* b,
-						const struct achievements_data* d) {
-	if(d->state != ACHIEVEMENTS_READY || b->depth >= 16)
-		return;
-	int parent = d->rows[b->selected].parent;
-	if(parent < 0 || parent >= 16)
-		return;
-	b->stack[b->depth] = b->selected;
-	b->stack_detail[b->depth++] = b->detail;
-	select_id(b, parent, MENU_SOUND_SECTION);
 }
 enum {
 	TARGET_REQUIREMENT = 16,
@@ -288,7 +367,8 @@ enum {
 	TARGET_PREV,
 	TARGET_NEXT,
 	TARGET_TAB0,
-	TARGET_RETRY = 24
+	TARGET_RETRY = 24,
+	TARGET_BACK_BUTTON /* r20 full screen: the Back button in the box */
 };
 
 enum achievements_action
@@ -315,7 +395,7 @@ screen_achievements_update_owned(struct achievements_board* b,
 		return ACHIEVEMENTS_BACK;
 	}
 	struct achievements_layout l;
-	screen_achievements_layout(&l, x, y, w, h);
+	screen_achievements_layout_pane(&l, board_pane(b, h), x, y, w, h);
 	struct achievements_data d;
 	screen_achievements_read(b->owner, &d);
 	{
@@ -325,10 +405,17 @@ screen_achievements_update_owned(struct achievements_board* b,
 		(void)achievements_row(f, &l, ready, &hint_row);
 		l.requirement = achievements_row_cell(&hint_row, ready ? ACH_ROW_MID : 0);
 		l.back = achievements_row_cell(&hint_row, ready ? ACH_ROW_BACK : 1);
+		/* r20, ready: the middle cell is "Tab", not a target. */
+		if(ready)
+			l.requirement = (struct menu_rect) {0, 0, 0, 0};
 	}
 	int tab = screen_achievements_tab_of(b->selected), row = 0;
 	while(row < branch_count[tab] && branches[tab][row] != b->selected)
 		row++;
+	/* r20: keep the selected row inside the list window (4 rows, 3 in a
+	 * pane). */
+	int first = list_first_of(b, l.list_rows);
+	b->list_first = first;
 	bool direction = f->pressed[IB_GUI_UP] || f->pressed[IB_GUI_DOWN]
 		|| f->pressed[IB_GUI_LEFT] || f->pressed[IB_GUI_RIGHT]
 		|| f->pressed[IB_GUI_PREVIOUS] || f->pressed[IB_GUI_PAGE];
@@ -346,26 +433,26 @@ screen_achievements_update_owned(struct achievements_board* b,
 	int target = -1;
 	if(b->pointer_available) {
 		if(d.state == ACHIEVEMENTS_READY) {
-			if(l.split) {
-				int first = screen_achievements_ribbon_first(b->selected);
-				for(int i = 0; i < 7; i++)
-					if(hit(l.tiles[i], px, py))
-						target = first + i;
-				for(int i = 0; i < 2; i++)
-					if(hit(l.arrows[i], px, py))
-						target = i ? TARGET_NEXT : TARGET_PREV;
-			} else {
-				for(int i = 0; i < branch_count[tab]; i++)
+			{
+				/* r20: the drawn rows (the window from `first`) and the tabs. */
+				for(int i = 0; i < l.list_rows
+					&& first + i < branch_count[tab];
+					i++)
 					if(hit(l.rows[i], px, py))
-						target = branches[tab][i];
-				for(int i = 0; i < 4; i++)
-					if(hit(l.tabs[i], px, py))
+						target = branches[tab][first + i];
+				/* a tab's hit rectangle is its drawn FACE (lane 3 review r1):
+				 * the kit paints a closed tab GUTIL_WORD_TAB_DROP rows lower, so
+				 * the empty rows above it open nothing; the open tab keeps
+				 * its whole rectangle (the kit's own rule: gutil_tab_face) */
+				for(int i = 0; i < 4; i++) {
+					/* round 3: the painted face -- the open tab's join rows
+					 * included, the notched top corners excluded */
+					struct gutil_button_bounds f0 = gutil_word_tab_face(
+						(struct gutil_button_bounds) {l.tabs[i].x, l.tabs[i].y,
+							l.tabs[i].w, l.tabs[i].h}, i == tab);
+					if(gutil_tab_face_hit(f0, px, py))
 						target = TARGET_TAB0 + i;
-				for(int i = 0; i < 2; i++)
-					if(hit(l.chips[i], px, py))
-						target = i ? TARGET_NEXT : TARGET_PREV;
-				if(hit(l.detail, px, py))
-					target = TARGET_REQUIREMENT;
+				}
 			}
 			if(hit(l.requirement, px, py))
 				target = TARGET_REQUIREMENT;
@@ -373,6 +460,8 @@ screen_achievements_update_owned(struct achievements_board* b,
 			target = TARGET_RETRY;
 		if(hit(l.back, px, py))
 			target = TARGET_BACK;
+		if(!l.split && hit(l.back_button, px, py))
+			target = TARGET_BACK_BUTTON;
 	}
 	b->pointer_target = target;
 	if(pointer_owns && target >= 0) {
@@ -380,6 +469,11 @@ screen_achievements_update_owned(struct achievements_board* b,
 		if(target < 16)
 			select_id(b, target, MENU_SOUND_FOCUS);
 		b->detail = target == TARGET_REQUIREMENT;
+		if(!l.split && b->back_focus != (target == TARGET_BACK_BUTTON)) {
+			b->back_focus = target == TARGET_BACK_BUTTON;
+			if(b->back_focus)
+				audio_menu_event(MENU_SOUND_FOCUS, time_get());
+		}
 	}
 	if(direction) {
 		b->origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
@@ -388,20 +482,36 @@ screen_achievements_update_owned(struct achievements_board* b,
 				select_id(b, branches[tab - 1][0], MENU_SOUND_SECTION);
 			else if(f->pressed[IB_GUI_PAGE] && tab < 3)
 				select_id(b, branches[tab + 1][0], MENU_SOUND_SECTION);
-			else if(l.split) {
-				if(f->pressed[IB_GUI_LEFT])
-					select_id(b, b->selected - 1, MENU_SOUND_FOCUS);
-				else if(f->pressed[IB_GUI_RIGHT])
-					select_id(b, b->selected + 1, MENU_SOUND_FOCUS);
+			else if(b->back_focus) {
+				/* r20: Up leaves the Back button for the remembered row. */
+				if(f->pressed[IB_GUI_UP]) {
+					b->back_focus = false;
+					audio_menu_event(MENU_SOUND_FOCUS, time_get());
+				}
 			} else {
-				if(f->pressed[IB_GUI_LEFT])
-					b->detail = false;
-				else if(f->pressed[IB_GUI_RIGHT])
-					b->detail = true;
-				else if(f->pressed[IB_GUI_UP] && row > 0)
+				/* r20: Up / Down walk the open tab's rows (the list scrolls
+				 * with the selection); Down from the last row is the Back
+				 * button. Left / Right do nothing: the detail well is not a
+				 * focus stop (the picture has no Requirement action). */
+				if(f->pressed[IB_GUI_UP] && row > 0)
 					select_id(b, branches[tab][row - 1], MENU_SOUND_FOCUS);
 				else if(f->pressed[IB_GUI_DOWN] && row + 1 < branch_count[tab])
 					select_id(b, branches[tab][row + 1], MENU_SOUND_FOCUS);
+				else if(f->pressed[IB_GUI_DOWN] && !l.split) {
+					/* a pane has no Back button: Back is in its hint row */
+					b->back_focus = true;
+					audio_menu_event(MENU_SOUND_FOCUS, time_get());
+				}
+				b->list_first = list_first_of(b, l.list_rows);
+			}
+		} else if(!l.split) {
+			/* Not ready: the Back button is the only focus stop below. */
+			if(f->pressed[IB_GUI_DOWN] && !b->back_focus) {
+				b->back_focus = true;
+				audio_menu_event(MENU_SOUND_FOCUS, time_get());
+			} else if(f->pressed[IB_GUI_UP] && b->back_focus) {
+				b->back_focus = false;
+				audio_menu_event(MENU_SOUND_FOCUS, time_get());
 			}
 		}
 	}
@@ -417,11 +527,13 @@ screen_achievements_update_owned(struct achievements_board* b,
 		return ACHIEVEMENTS_NONE;
 	}
 	int chosen = b->detail ? TARGET_REQUIREMENT : b->selected;
+	if(!l.split && b->back_focus)
+		chosen = TARGET_BACK_BUTTON;
 	/* Pointer owns an action only after deliberate movement. A stationary IR
 	 * sprite cannot replace the directional requirement/selection. */
 	if(b->pointer_available && b->origin != GUTIL_MENU_ORIGIN_DIRECTIONAL)
 		chosen = target;
-	if(chosen == TARGET_BACK) {
+	if(chosen == TARGET_BACK || chosen == TARGET_BACK_BUTTON) {
 		struct input_player_frame back = *f;
 		memset(back.pressed, 0, sizeof back.pressed);
 		back.pressed[IB_INVENTORY] = true;
@@ -431,16 +543,10 @@ screen_achievements_update_owned(struct achievements_board* b,
   if(achievements_slot_save_failed(b->owner)) achievements_request_save(b->owner);
   return ACHIEVEMENTS_NONE;
  }
-	if(chosen == TARGET_PREV || chosen == TARGET_NEXT) {
-		int dir = chosen == TARGET_PREV ? -1 : 1;
-		if(l.split)
-			select_id(b, b->selected + dir, MENU_SOUND_FOCUS);
-		else if(tab + dir >= 0 && tab + dir < 4)
-			select_id(b, branches[tab + dir][0], MENU_SOUND_SECTION);
-	} else if(chosen >= TARGET_TAB0 && chosen < TARGET_TAB0 + 4)
+	/* A on a row is not an action: r20 has no Requirement step (its hint
+	 * row is Move / Tab / Back; the detail well names the relation). */
+	if(chosen >= TARGET_TAB0 && chosen < TARGET_TAB0 + 4)
 		select_id(b, branches[chosen - TARGET_TAB0][0], MENU_SOUND_SECTION);
-	else if(chosen >= 0)
-		requirement(b, &d);
 	return ACHIEVEMENTS_NONE;
 }
 
@@ -450,31 +556,9 @@ static void solid(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b,
 	gutil_texquad_col(x, y, 0, 0, 0, 0, w, h, r, g, b, a);
 	gfx_texture(true);
 }
-static void panel(struct menu_rect r) {
-	solid(r.x - 2, r.y - 2, r.w + 4, r.h + 4, 17, 17, 17, 255);
-	gfx_bind_texture(&texture_gui_crafting);
-	for(int y = 0; y < r.h; y += 32)
-		for(int x = 0; x < r.w; x += 32) {
-			int w = r.w - x < 32 ? r.w - x : 32,
-				h = r.h - y < 32 ? r.h - y : 32;
-			gutil_texquad_col(r.x + x, r.y + y, 150, 62, (w + 1) / 2,
-							  (h + 1) / 2, w, h, 255, 255, 255, 255);
-		}
-	solid(r.x, r.y, r.w, 2, 255, 255, 255, 153);
-	solid(r.x, r.y, 2, r.h, 255, 255, 255, 153);
-	solid(r.x, r.y + r.h - 2, r.w, 2, 85, 85, 85, 255);
-	solid(r.x + r.w - 2, r.y, 2, r.h, 85, 85, 85, 255);
-}
-static void button(struct menu_rect r, bool focus) {
-	gfx_bind_texture(&texture_gui_widgets);
-	int half = r.w / 4, ty = focus ? 86 : 66;
-	gutil_texquad_col(r.x, r.y, 0, ty, half, 20, r.w / 2, r.h, 255, 255, 255,
-					  255);
-	gutil_texquad_col(r.x + r.w / 2, r.y, 200 - half, ty, half, 20,
-					  r.w - r.w / 2, r.h, 255, 255, 255, 255);
-}
 /* Wrap complete words at the approved font sizes. No truncation/ellipsis.
  * The caller reserves enough lines for every catalog string. */
+static bool copy_text_measure; /* true: count the lines, draw nothing */
 static int copy_text(int x, int y, int width, const char* str, int size,
 					 bool shadow, uint8_t r, uint8_t g, uint8_t b) {
 	char line[192];
@@ -494,7 +578,8 @@ static int copy_text(int x, int y, int width, const char* str, int size,
 		if(n
 		   && gutil_font_width(line, size) + gutil_font_width(trial, size)
 			   > width) {
-			gutil_text_rgb(x, y + lines * 20, line, size, shadow, r, g, b);
+			if(!copy_text_measure)
+				gutil_text_rgb(x, y + lines * 20, line, size, shadow, r, g, b);
 			lines++;
 			n = 0;
 		}
@@ -508,10 +593,57 @@ static int copy_text(int x, int y, int width, const char* str, int size,
 		str = end;
 	}
 	if(n) {
-		gutil_text_rgb(x, y + lines * 20, line, size, shadow, r, g, b);
+		if(!copy_text_measure)
+			gutil_text_rgb(x, y + lines * 20, line, size, shadow, r, g, b);
 		lines++;
 	}
 	return lines;
+}
+static int copy_lines(int width, const char* str, int size) {
+	copy_text_measure = true;
+	int lines = copy_text(0, 0, width, str, size, false, 0, 0, 0);
+	copy_text_measure = false;
+	return lines;
+}
+/* r20 full screen, the one relation line of the detail well: a locked
+ * achievement names what it needs ("Requires: <parent>"); otherwise the
+ * first achievement it opens ("Next: <child>", the picture's word; the
+ * lowest id when it opens several). Empty when there is neither. */
+static void relation_words(const struct achievements_data* d, int id, char* out,
+						   size_t cap) {
+	out[0] = 0;
+	int parent = d->rows[id].parent;
+	if(screen_achievements_state(d, id) == ACHIEVEMENT_LOCKED && parent >= 0
+	   && parent < 16) {
+		snprintf(out, cap, "Requires: %s", names[parent]);
+		return;
+	}
+	for(int i = 0; i < 16; i++)
+		if(d->rows[i].parent == id) {
+			snprintf(out, cap, "Next: %s", names[i]);
+			return;
+		}
+}
+bool screen_achievements_detail_flow(const struct achievements_data* d, int id,
+									 const struct achievements_layout* l,
+									 struct achievements_detail_flow* out) {
+	if(!d || !l || !out || d->state != ACHIEVEMENTS_READY || id < 0 || id >= 16)
+		return false;
+	char rel[64];
+	relation_words(d, id, rel, sizeof rel);
+	int w = l->title.w;
+	out->name_lines = copy_lines(w, names[id], 16);
+	int shift = (out->name_lines - 1) * 20, end;
+	out->state_y = l->detail.y + 38 + shift;
+	out->howto_y = l->detail.y + 70 + shift;
+	out->howto_lines = copy_lines(w, instructions[id], 16);
+	end = out->howto_y + out->howto_lines * 20;
+	out->relation_y = end > l->detail.y + 114 ? end : l->detail.y + 114;
+	out->relation_lines = rel[0] ? copy_lines(w, rel, 16) : 0;
+	if(out->relation_lines)
+		end = out->relation_y + out->relation_lines * 20;
+	out->count_y = end > l->detail.y + 156 ? end : l->detail.y + 156;
+	return true;
 }
 /* Private derived textures preserve native UVs, alpha, filtering and geometry.
  * No shared pack texture is changed. Reopening invalidates both copies;
@@ -777,74 +909,12 @@ static const char* state_word(enum achievement_visual_state state) {
 		state == ACHIEVEMENT_LOCKED	   ? "Locked" :
 										 "Unavailable";
 }
-static void float_rect(float x, float y, float w, float h, uint8_t r, uint8_t g,
-					   uint8_t b) {
-	gfx_texture(false);
-	gfx_draw_quads_flt(
-		4, (float[]) {x, y, -2, x + w, y, -2, x + w, y + h, -2, x, y + h, -2},
-		(uint8_t[]) {r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255},
-		(float[8]) {0});
-	gfx_texture(true);
-}
-static void lock_rect(float x, float y, float w, float h, bool shadow) {
-	float_rect(x, y, w, h, shadow ? 85 : 200, shadow ? 89 : 201,
-			   shadow ? 76 : 184);
-}
-static void padlock(struct menu_rect r) {
-	/* Prototype border-box 26x22, origin (13,4), scale .75. */
-	float x = r.x + r.w * .5F - 9.75F, y = r.y + r.h * .5F - 3;
-	lock_rect(x + 1.5F, y + 1.5F, 19.5F, 16.5F, true);
-	lock_rect(x, y, 19.5F, 2.25F, false);
-	lock_rect(x, y + 14.25F, 19.5F, 2.25F, false);
-	lock_rect(x, y + 2.25F, 2.25F, 12, false);
-	lock_rect(x + 17.25F, y + 2.25F, 2.25F, 12, false);
-	lock_rect(x + 6, y - 8.25F, 10.5F, 9, true);
-	lock_rect(x + 4.5F, y - 8.25F, 10.5F, 2.25F, false);
-	lock_rect(x + 4.5F, y - 6, 2.25F, 6.75F, false);
-	lock_rect(x + 12.75F, y - 6, 2.25F, 6.75F, false);
-	lock_rect(x + 8.25F, y + 6, 3, 5.25F, false);
-}
 static void icon(const struct achievements_data* d, int id, int x, int y,
 				 int size) {
 	if(id < 0 || id >= 16 || d->state != ACHIEVEMENTS_READY)
 		return;
 	struct item_data stack = {.id = d->rows[id].icon_item, .count = 1};
 	gutil_draw_item_sized(&stack, x, y, size, 1);
-}
-static void locked_art(const struct achievements_data* d, int id,
-					   struct menu_rect slot_rect) {
-	/* The original art is 32px; CSS centers it, then translates -4px and
-	 * scales 1.25 around its center. Clip without changing parent scissor. */
-	int x = slot_rect.x + (slot_rect.w - 32) / 2 - 8;
-	int y = slot_rect.y + (slot_rect.h - 32) / 2 - 8;
-	icon_art(d, id, x, y, 40, 89, &slot_rect);
-	padlock(slot_rect);
-}
-static void badge(int x, int y, enum achievement_visual_state state) {
-	if(state != ACHIEVEMENT_EARNED)
-		return;
-	/* Green check only: locked slots have the dominant centered padlock. */
-	for(int i = 0; i < 4; i++)
-		solid(x + 2 + i, y + 7 + i, 2, 2, 44, 117, 36, 255);
-	for(int i = 0; i < 7; i++)
-		solid(x + 5 + i, y + 10 - i, 2, 2, 44, 117, 36, 255);
-}
-static void slot(struct menu_rect r, bool special, bool locked, bool focus) {
-	if(special) {
-		solid(r.x - 2, r.y - 2, r.w + 4, r.h + 4, 96, 70, 24, 255);
-		solid(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 255, 222, 92, 255);
-	}
-	gfx_bind_texture(&texture_gui_crafting);
-	if(locked)
-		solid(r.x, r.y, r.w, r.h, 133, 133, 123, 255);
-	gfx_bind_texture(&texture_gui_crafting);
-	gutil_texquad(r.x, r.y, 29, 16, 18, 18, r.w, r.h);
-	if(focus) {
-		solid(r.x - 2, r.y - 2, r.w + 4, 2, 248, 244, 209, 255);
-		solid(r.x - 2, r.y + r.h, r.w + 4, 2, 248, 244, 209, 255);
-		solid(r.x - 2, r.y, 2, r.h, 248, 244, 209, 255);
-		solid(r.x + r.w, r.y, 2, r.h, 248, 244, 209, 255);
-	}
 }
 #ifdef CAVEWII_CLIENT_INTERFACE_TEST
 static struct gutil_hint_row s_test_row;
@@ -863,24 +933,267 @@ static void footer(const struct achievements_board* b,
 	s_test_row = row;
 #endif
 }
-static void relation(const struct achievements_data* d, int id,
-					 struct menu_rect r, bool split, bool focus) {
-	int parent = d->rows[id].parent;
-	if(parent < 0) {
-		gutil_text_rgb(r.x, r.y, "First achievement", 16, false, 64, 64, 64);
-		return;
+
+/* r20 "achievements", full screen (r20-fable-achievements.png). */
+static void tick20(int x, int y) {
+	/* the earned tick, 16 px: the green of "Earned" over its dark shadow */
+	for(int pass = 0; pass < 2; pass++) {
+		int o = pass ? 0 : 2;
+		uint8_t r = pass ? 0x80 : 0x20, g = pass ? 0xFF : 0x3F,
+				bl = pass ? 0x80 : 0x20;
+		for(int i = 0; i < 3; i++)
+			solid(x + o + i * 2, y + o + 6 + i * 2, 4, 2, r, g, bl, 255);
+		for(int i = 0; i < 5; i++)
+			solid(x + o + 6 + i * 2, y + o + 8 - i * 2, 4, 2, r, g, bl, 255);
 	}
-	if(!split) {
-		gutil_text_rgb(r.x, r.y, "Requires:", 16, false, 64, 64, 64);
-		icon(d, parent, r.x, r.y + 24, 16);
-		copy_text(r.x + 24, r.y + 24, r.w - 24, names[parent], 16, false,
-				  focus ? 32 : 64, focus ? 32 : 64, 64);
+}
+static void state_ink(enum achievement_visual_state st, uint8_t* c) {
+	c[0] = c[1] = c[2] = st == ACHIEVEMENT_AVAILABLE ? 0xFF : GUTIL_PALE;
+	if(st == ACHIEVEMENT_EARNED)
+		c[0] = 0x80, c[1] = 0xFF, c[2] = 0x80;
+}
+int screen_achievements_row_name_size(int id, int room) {
+	if(id < 0 || id >= 16)
+		return 16;
+	return gutil_font_width(names[id], 16) <= room ? 16 : 14;
+}
+bool screen_achievements_pane_flow(const struct achievements_data* d, int id,
+								   const struct achievements_layout* l,
+								   struct achievements_pane_flow* out) {
+	if(!d || !l || !out || d->state != ACHIEVEMENTS_READY || id < 0 || id >= 16)
+		return false;
+	int lines = copy_lines(l->title.w, instructions[id], 16);
+	int room = 4 - 1 - lines; /* four lines, less the state word and the copy */
+	int y = l->title.y;
+	bool name = room >= 1 && copy_lines(l->title.w, names[id], 16) == 1;
+	if(name)
+		room--;
+	int parent = d->rows[id].parent;
+	out->last_is_needs = screen_achievements_state(d, id) == ACHIEVEMENT_LOCKED
+		&& parent >= 0 && parent < 16;
+	out->name_y = name ? y : -1;
+	if(name)
+		y += 20;
+	out->state_y = y;
+	out->howto_y = y + 20;
+	out->howto_lines = lines;
+	out->last_y = room >= 1 ? out->howto_y + 20 * lines + 2 : -1;
+	return true;
+}
+/* UI-HANDSON idea A: the r20 achievements in a split pane. */
+static void render_pane20(const struct achievements_board* b,
+						  const struct input_player_frame* f,
+						  const struct achievements_layout* l,
+						  const struct achievements_data* d, int x, int y,
+						  int w, int h) {
+	bool ready = d->state == ACHIEVEMENTS_READY;
+	int tab = screen_achievements_tab_of(b->selected);
+	/* The pane's world is dimmed like the other split boxes; no hearts and
+	 * no hotbar in a split menu. */
+	solid(x, y, w, h, 0, 0, 0, 160);
+	struct gutil_button_bounds box
+		= {l->panel.x, l->panel.y, l->panel.w, l->panel.h};
+	struct gutil_button_bounds strip
+		= {l->header.x, l->header.y, l->header.w, l->header.h};
+	struct gutil_button_bounds tabs[4];
+	for(int i = 0; i < 4; i++)
+		tabs[i] = (struct gutil_button_bounds) {l->tabs[i].x, l->tabs[i].y,
+												l->tabs[i].w, l->tabs[i].h};
+	gutil_light_card(&box);
+	gutil_tab_strip_draw(&(struct gutil_tab_strip) {
+		.count = 4, .active = tab, .focus = -1, .tabs = tabs,
+		.labels = branch_names, .joined = true});
+	char count[48];
+	if(d->earned >= 0) /* an unknown count is never drawn as a number */
+		snprintf(count, sizeof count, "Player %u   %d of 16 earned",
+				 b->owner + 1, d->earned);
+	else
+		snprintf(count, sizeof count, "Player %u", b->owner + 1);
+	r20_strip(&strip, "Achievements", count, R20_PALE, R20_PALE, R20_PALE);
+	if(!ready) {
+		const struct menu_material* m = menu_material_get();
+		copy_text(l->rows[0].x + 2, l->rows[0].y + 6, l->panel.w - 32,
+				  d->message, 16, false, m->ink[0], m->ink[1], m->ink[2]);
 	} else {
-		int at = r.x;
-		gutil_text_rgb(at, r.y, "Requires:", 16, false, 64, 64, 64);
-		at += gutil_font_width("Requires:", 16) + 8;
-		icon(d, parent, at, r.y, 16);
-		gutil_text_rgb(at + 22, r.y, names[parent], 16, false, 64, 64, 64);
+		int first = list_first_of(b, l->list_rows);
+		int total = branch_count[tab];
+		for(int i = 0; i < l->list_rows && first + i < total; i++) {
+			int id = branches[tab][first + i];
+			struct menu_rect r = l->rows[i];
+			struct gutil_button_bounds well = {r.x, r.y, r.w, r.h};
+			enum achievement_visual_state st
+				= screen_achievements_state(d, id);
+			bool lit = id == b->selected;
+			gutil_well(&well);
+			if(lit) /* the ONE highlight: the hover blue inside the well */
+				r20_solid(r.x + 2, r.y + 2, r.w - 4, r.h - 4, 126, 136, 191,
+						  255);
+			icon(d, id, r.x + 8, r.y + 4, 24);
+			uint8_t c = st == ACHIEVEMENT_EARNED ? 0xFF : GUTIL_PALE;
+			int room = r.w - 40 - 34;
+			int size = screen_achievements_row_name_size(id, room);
+			gutil_text_rgb(r.x + 40, r.y + (r.h - size) / 2 + 1, names[id],
+						   size, true, lit ? 0xFF : c, lit ? 0xFF : c,
+						   lit ? 0xA0 : c);
+			if(st == ACHIEVEMENT_EARNED)
+				tick20(r.x + r.w - 26, r.y + 8);
+		}
+		if(total > l->list_rows) {
+			/* More rows than fit: a thumb in the gap beside the list. */
+			struct menu_rect t = l->scroll;
+			int th = t.h * l->list_rows / total;
+			int ty = t.y + (t.h - th) * first / (total - l->list_rows);
+			r20_solid(t.x, t.y, t.w, t.h, 0x8B, 0x8B, 0x8B, 255);
+			r20_solid(t.x, ty, t.w, th, 0xFF, 0xFF, 0xFF, 255);
+		}
+		int id = b->selected;
+		enum achievement_visual_state st = screen_achievements_state(d, id);
+		struct gutil_button_bounds well
+			= {l->detail.x, l->detail.y, l->detail.w, l->detail.h};
+		struct achievements_pane_flow fl;
+		gutil_well(&well);
+		if(screen_achievements_pane_flow(d, id, l, &fl)) {
+			char words[64];
+			uint8_t c[3];
+			int tx = l->title.x, tw = l->title.w;
+			if(fl.name_y >= 0)
+				gutil_text_rgb(tx, fl.name_y, names[id], 16, true, 0xFF, 0xFF,
+							   0xFF);
+			state_ink(st, c);
+			gutil_text_rgb(tx, fl.state_y, state_word(st), 16, true, c[0], c[1],
+						   c[2]);
+			copy_text(tx, fl.howto_y, tw, instructions[id], 16, true, 0xFF,
+					  0xFF, 0xFF);
+			if(fl.last_y >= 0) {
+				if(fl.last_is_needs) {
+					snprintf(words, sizeof words, "Needs: %s",
+							 names[d->rows[id].parent]);
+				} else {
+					int earned = 0;
+					for(int i = 0; i < total; i++)
+						earned += d->rows[branches[tab][i]].unlocked;
+					snprintf(words, sizeof words, "%s %d of %d",
+							 branch_names[tab], earned, total);
+				}
+				gutil_text_rgb(tx, fl.last_y, words, 14, true, GUTIL_PALE,
+							   GUTIL_PALE, GUTIL_PALE);
+			}
+		}
+	}
+	footer(b, f, l, ready);
+	if(b->pointer_available) {
+		gfx_bind_texture(&texture_pointer);
+		gutil_texquad_rt_any(b->pointer_x, b->pointer_y,
+							 glm_rad(b->pointer_angle), 0, 0, 256, 256, 48, 48);
+	}
+}
+
+static void render_full20(const struct achievements_board* b,
+						  const struct input_player_frame* f,
+						  const struct achievements_layout* l,
+						  const struct achievements_data* d, int x, int y,
+						  int w, int h) {
+	bool ready = d->state == ACHIEVEMENTS_READY;
+	int tab = screen_achievements_tab_of(b->selected);
+	/* The world is dimmed (150, as r20 Options); the hearts and the hotbar
+	 * stay visible under the box, which ends at row 353. */
+	solid(x, y, w, h, 0, 0, 0, 150);
+	struct gutil_button_bounds box
+		= {l->panel.x, l->panel.y, l->panel.w, l->panel.h};
+	struct gutil_button_bounds strip
+		= {l->header.x, l->header.y, l->header.w, l->header.h};
+	struct gutil_button_bounds tabs[4];
+	for(int i = 0; i < 4; i++)
+		tabs[i] = (struct gutil_button_bounds) {l->tabs[i].x, l->tabs[i].y,
+												l->tabs[i].w, l->tabs[i].h};
+	gutil_light_card(&box);
+	/* Joined tabs stand on the box and are drawn after it (the kit). */
+	gutil_tab_strip_draw(&(struct gutil_tab_strip) {
+		.count = 4, .active = tab, .focus = -1, .tabs = tabs,
+		.labels = branch_names, .joined = true});
+	char count[40] = "";
+	if(d->earned >= 0) /* an unknown count is never drawn as a number */
+		snprintf(count, sizeof count, "%d of 16 earned", d->earned);
+	r20_strip(&strip, "Achievements", count, R20_PALE, R20_PALE, R20_PALE);
+	struct gutil_button_bounds back = {l->back_button.x, l->back_button.y,
+									   l->back_button.w, l->back_button.h};
+	if(!ready) {
+		const struct menu_material* m = menu_material_get();
+		copy_text(l->rows[0].x + 2, l->rows[0].y + 6, l->back_button.w - 4,
+				  d->message, 16, false, m->ink[0], m->ink[1], m->ink[2]);
+	} else {
+		int first = screen_achievements_list_first(b);
+		int total = branch_count[tab];
+		for(int i = 0; i < ACHIEVEMENTS_LIST_ROWS && first + i < total; i++) {
+			int id = branches[tab][first + i];
+			struct menu_rect r = l->rows[i];
+			struct gutil_button_bounds well = {r.x, r.y, r.w, r.h};
+			enum achievement_visual_state st
+				= screen_achievements_state(d, id);
+			bool lit = id == b->selected && !b->back_focus;
+			gutil_well(&well);
+			if(lit) /* the ONE highlight: the hover blue inside the well */
+				r20_solid(r.x + 2, r.y + 2, r.w - 4, r.h - 4, 126, 136, 191,
+						  255);
+			icon(d, id, r.x + 8, r.y + 6, 32);
+			uint8_t c = st == ACHIEVEMENT_EARNED ? 0xFF : GUTIL_PALE;
+			int room = r.w - 48 - 40;
+			copy_text(r.x + 48,
+					  r.y + (gutil_font_width(names[id], 16) > room ? 4 : 14),
+					  room, names[id], 16, true, lit ? 0xFF : c, lit ? 0xFF : c,
+					  lit ? 0xA0 : c);
+			if(st == ACHIEVEMENT_EARNED)
+				tick20(r.x + r.w - 26, r.y + 14);
+		}
+		if(total > ACHIEVEMENTS_LIST_ROWS) {
+			/* More rows than fit (Mining has six): a thumb in the gap
+			 * between the list and the detail well shows the place. */
+			struct menu_rect t = l->scroll;
+			int th = t.h * ACHIEVEMENTS_LIST_ROWS / total;
+			int ty = t.y + (t.h - th) * first / (total - ACHIEVEMENTS_LIST_ROWS);
+			r20_solid(t.x, t.y, t.w, t.h, 0x8B, 0x8B, 0x8B, 255);
+			r20_solid(t.x, ty, t.w, th, 0xFF, 0xFF, 0xFF, 255);
+		}
+		int id = b->selected;
+		enum achievement_visual_state st = screen_achievements_state(d, id);
+		struct gutil_button_bounds well
+			= {l->detail.x, l->detail.y, l->detail.w, l->detail.h};
+		struct achievements_detail_flow fl;
+		gutil_well(&well);
+		if(screen_achievements_detail_flow(d, id, l, &fl)) {
+			char words[64];
+			uint8_t c[3];
+			int tx = l->title.x, tw = l->title.w, earned = 0;
+			copy_text(tx, l->title.y, tw, names[id], 16, true, 0xFF, 0xFF,
+					  0xFF);
+			state_ink(st, c);
+			gutil_text_rgb(tx, fl.state_y, state_word(st), 16, true, c[0], c[1],
+						   c[2]);
+			copy_text(tx, fl.howto_y, tw, instructions[id], 16, true, 0xFF,
+					  0xFF, 0xFF);
+			relation_words(d, id, words, sizeof words);
+			if(words[0])
+				copy_text(tx, fl.relation_y, tw, words, 16, true, GUTIL_PALE,
+						  GUTIL_PALE, GUTIL_PALE);
+			for(int i = 0; i < total; i++)
+				earned += d->rows[branches[tab][i]].unlocked;
+			snprintf(words, sizeof words, "%s %d of %d", branch_names[tab],
+					 earned, total);
+			gutil_text_rgb(tx, fl.count_y, words, 14, true, GUTIL_PALE,
+						   GUTIL_PALE, GUTIL_PALE);
+		}
+	}
+	r20_keycap(&back, "Back", 16, true, b->back_focus, 0);
+	footer(b, f, l, ready);
+	/* The owner's hearts and hotbar at their gameplay places (display only),
+	 * through screen_ingame.menu_hud, the no-hard-link hook: a narrow test
+	 * target that links this screen without screen_ingame.c draws no HUD. */
+	if(x == 0 && y == 0 && screen_ingame.menu_hud)
+		screen_ingame.menu_hud(&gstate.players[b->owner], w, h);
+	if(b->pointer_available) {
+		gfx_bind_texture(&texture_pointer);
+		gutil_texquad_rt_any(b->pointer_x, b->pointer_y,
+							 glm_rad(b->pointer_angle), 0, 0, 256, 256, 48, 48);
 	}
 }
 
@@ -891,186 +1204,16 @@ void screen_achievements_render_owned(const struct achievements_board* b,
 	   || h <= 0)
 		return;
 	struct achievements_layout l;
-	screen_achievements_layout(&l, x, y, w, h);
+	screen_achievements_layout_pane(&l, board_pane(b, h), x, y, w, h);
 	struct achievements_data d;
 	screen_achievements_read(b->owner, &d);
 	/* Layout stays within the supplied view. The caller's per-view scissor
 	 * also clips the rotated IR cursor at its edges, as in main's menu painter.
 	 * Do not clear or replace that caller-owned viewport/scissor state. */
-	solid(x, y, w, h, 0, 0, 0, 180);
-	panel(l.panel);
-	int title_x = l.split ? l.header.x :
-							x + (w - gutil_font_width("Achievements", 20)) / 2;
-	gutil_text_rgb(title_x, l.header.y + 2, "Achievements", 20, false, 64, 64,
-				   64);
-	char count[40];
-	if(d.earned < 0) {
-		/* The approved unknown count uses an em dash. The pack font is a byte
-		 * atlas, so draw that one punctuation mark with the existing primitive.
-		 */
-		snprintf(count, sizeof count, l.split ? "Player %u   " : "",
-				 b->owner + 1);
-		int prefix = gutil_font_width(count, 16);
-		int at = l.header.x + l.header.w - prefix - 16
-			- gutil_font_width("/16", 16);
-		gutil_text_rgb(at, l.header.y + 3, count, 16, false, 64, 64, 64);
-		solid(at + prefix, l.header.y + 11, 12, 2, 64, 64, 64, 255);
-		gutil_text_rgb(at + prefix + 16, l.header.y + 3, "/16", 16, false, 64,
-					   64, 64);
-	} else {
-		if(l.split)
-			snprintf(count, sizeof count, "Player %u   %d/16", b->owner + 1,
-					 d.earned);
-		else
-			snprintf(count, sizeof count, "%d/16", d.earned);
-		gutil_text_rgb(l.header.x + l.header.w - gutil_font_width(count, 16),
-					   l.header.y + 3, count, 16, false, 64, 64, 64);
-	}
-	if(d.state != ACHIEVEMENTS_READY) {
-		copy_text(l.panel.x + 24, l.panel.y + (l.split ? 84 : 160),
-				  l.panel.w - 48, d.message, 16, false, 64, 64, 64);
-		footer(b, f, &l, false);
-	} else if(l.split) {
-		int first = screen_achievements_ribbon_first(b->selected);
-		for(int i = 0; i < 7; i++) {
-			int id = first + i;
-			struct menu_rect r = l.tiles[i];
-			enum achievement_visual_state st
-				= screen_achievements_state(&d, id);
-			slot(r, d.rows[id].special, st == ACHIEVEMENT_LOCKED,
-				 b->selected == id);
-			if(st == ACHIEVEMENT_LOCKED)
-				locked_art(&d, id, r);
-			else
-				icon(&d, id, r.x + (r.w - 32) / 2, r.y + (r.h - 32) / 2, 32);
-			badge(r.x + r.w - 15, r.y + r.h - 15, st);
-		}
-		for(int i = 0; i < 2; i++) {
-			struct menu_rect r = l.arrows[i];
-			gfx_bind_texture(&texture_gui_crafting);
-			gutil_texquad_col(r.x + 10, r.y + 14, i ? 89 : 113, 35,
-							  i ? 24 : -24, 16, 24, 16, 255, 255, 255,
-							  (i ? b->selected < 15 : b->selected > 0) ? 255 :
-																		 85);
-		}
-		enum achievement_visual_state st
-			= screen_achievements_state(&d, b->selected);
-		const char* word = state_word(st);
-		int tw = gutil_font_width(names[b->selected], 20);
-		int at = l.title.x;
-		gutil_text_rgb(at, l.title.y, names[b->selected], 20, false, 64, 64,
-					   64);
-		solid(at + tw + 8, l.title.y + 10, 4, 4, 64, 64, 64, 255);
-		gutil_text_rgb(at + tw + 20, l.title.y + 2, word, 16, false,
-					   st == ACHIEVEMENT_EARNED		   ? 44 :
-						   st == ACHIEVEMENT_AVAILABLE ? 64 :
-														 85,
-					   st == ACHIEVEMENT_EARNED		   ? 117 :
-						   st == ACHIEVEMENT_AVAILABLE ? 64 :
-														 85,
-					   st == ACHIEVEMENT_EARNED		   ? 36 :
-						   st == ACHIEVEMENT_AVAILABLE ? 64 :
-														 85);
-		copy_text(l.howto.x, l.howto.y, l.howto.w, instructions[b->selected],
-				  16, false, 64, 64, 64);
-		relation(&d, b->selected, l.requires, true, false);
-		footer(b, f, &l, true);
-	} else {
-		int tab = screen_achievements_tab_of(b->selected);
-		/* The tab chips are plain "<" ">" click targets (10-31, Q2): the
-		 * page roles are not drawn inside the panel. */
-		for(int i = 0; i < 2; i++) {
-			slot(l.chips[i], false, false, false);
-			const char* arrow = i ? ">" : "<";
-			gutil_text_rgb(l.chips[i].x
-							   + (l.chips[i].w - gutil_font_width(arrow, 16)) / 2,
-						   l.chips[i].y + (l.chips[i].h - 16) / 2, arrow, 16,
-						   false, 64, 64, 64);
-		}
-		for(int t = 0; t < 4; t++) {
-			struct menu_rect r = l.tabs[t];
-			uint8_t bg = t == tab ? 198 : 139;
-			solid(r.x, r.y, r.w, r.h, bg, bg, bg, 255);
-			solid(r.x, r.y, r.w, 2, 255, 255, 255, 255);
-			solid(r.x, r.y, 2, r.h, 255, 255, 255, 255);
-			solid(r.x + r.w - 2, r.y, 2, r.h, 112, 112, 112, 255);
-			if(t != tab)
-				solid(r.x, r.y + r.h - 2, r.w, 2, 112, 112, 112, 255);
-			int at
-				= r.x + (r.w - 30 - gutil_font_width(branch_names[t], 16)) / 2;
-			icon(&d, branches[t][0], at, r.y + 6, 24);
-			gutil_text_rgb(at + 30, r.y + 10, branch_names[t], 16, false, 64,
-						   64, 64);
-		}
-		int earned = 0;
-		for(int i = 0; i < branch_count[tab]; i++)
-			earned += d.rows[branches[tab][i]].unlocked;
-		char label[48];
-		snprintf(label, sizeof label, "%s %d/%d", branch_names[tab], earned,
-				 branch_count[tab]);
-		gutil_text_rgb(l.list_header.x, l.list_header.y, label, 16, false, 64,
-					   64, 64);
-		for(int i = 0; i < branch_count[tab]; i++) {
-			int id = branches[tab][i];
-			struct menu_rect r = l.rows[i];
-			enum achievement_visual_state st
-				= screen_achievements_state(&d, id);
-			button(r, b->selected == id && !b->detail);
-			if(d.rows[id].special || st == ACHIEVEMENT_LOCKED)
-				slot((struct menu_rect) {r.x + 6, r.y + 4, 32, 32},
-					 d.rows[id].special, st == ACHIEVEMENT_LOCKED, false);
-			if(st == ACHIEVEMENT_LOCKED)
-				locked_art(&d, id,
-						   (struct menu_rect) {r.x + 6, r.y + 4, 32, 32});
-			else
-				icon(&d, id, r.x + 6, r.y + 4, 32);
-			copy_text(
-				r.x + 52,
-				r.y + (gutil_font_width(names[id], 16) > r.w - 82 ? 0 : 10),
-				r.w - 82, names[id], 16, true, 255, 255, 255);
-			badge(r.x + r.w - 22, r.y + 13, st);
-		}
-		int id = b->selected;
-		enum achievement_visual_state st = screen_achievements_state(&d, id);
-		int lines = copy_text(l.title.x, l.title.y, l.title.w, names[id], 20,
-							  false, 64, 64, 64);
-		gutil_text_rgb(l.detail.x, l.detail.y + lines * 20 + 8, state_word(st),
-					   16, false,
-					   st == ACHIEVEMENT_EARNED		   ? 44 :
-						   st == ACHIEVEMENT_AVAILABLE ? 64 :
-														 85,
-					   st == ACHIEVEMENT_EARNED		   ? 117 :
-						   st == ACHIEVEMENT_AVAILABLE ? 64 :
-														 85,
-					   st == ACHIEVEMENT_EARNED		   ? 36 :
-						   st == ACHIEVEMENT_AVAILABLE ? 64 :
-														 85);
-		int desc_y = l.detail.y + lines * 20 + 40;
-		int desc_lines = copy_text(l.detail.x, desc_y, l.detail.w,
-								   instructions[id], 16, false, 64, 64, 64);
-		struct menu_rect req
-			= {l.detail.x, desc_y + desc_lines * 20 + 12, l.detail.w, 60};
-		relation(&d, id, req, false, b->detail);
-		int kids_y = req.y + (d.rows[id].parent < 0 ? 32 : 64);
-		char kids[192] = "Leads to:";
-		bool any = false;
-		for(int i = 0; i < 16; i++)
-			if(d.rows[i].parent == id) {
-				size_t used = strlen(kids);
-				snprintf(kids + used, sizeof kids - used, "%s%s",
-						 any ? ", " : " ", names[i]);
-				any = true;
-			}
-		if(any)
-			copy_text(l.detail.x, kids_y, l.detail.w, kids, 16, false, 64, 64,
-					  64);
-		footer(b, f, &l, true);
-	}
-	if(b->pointer_available) {
-		gfx_bind_texture(&texture_pointer);
-		gutil_texquad_rt_any(b->pointer_x, b->pointer_y,
-							 glm_rad(b->pointer_angle), 0, 0, 256, 256, 48, 48);
-	}
+	if(l.split)
+		render_pane20(b, f, &l, &d, x, y, w, h);
+	else
+		render_full20(b, f, &l, &d, x, y, w, h);
 }
 
 void screen_achievements_return_pause(void) {

@@ -1,0 +1,23 @@
+/* SEASONAL-EASTER-LOGOS A2 compositing goldens: FNV-1a of each shipped frame's RGBA
+ * (class, frame, fnv). Frames rebuilt by tools/seasonal/make_logo_frames.py from
+ * the approved raws (its --check mode reproduces them); a moved golden is a STOP. */
+	{1, 0, 0xf43fa95eu},
+	{1, 1, 0x50496886u},
+	{1, 2, 0x5695b6abu},
+	{2, 0, 0xd65295b2u},
+	{3, 0, 0x3246e1f7u},
+	{4, 0, 0x06e69f71u},
+	{5, 0, 0x01743a94u},
+	{5, 1, 0x796f6bc4u},
+	{5, 2, 0x08c7063cu},
+	{5, 3, 0xfb642ab4u},
+	{6, 0, 0xa6e2e687u},
+	{6, 1, 0x303d016bu},
+	{7, 0, 0xfa2c4e81u},
+	{7, 1, 0xf334aee1u},
+	{7, 2, 0xf4a70361u},
+	{7, 3, 0x3fbea519u},
+	{8, 0, 0x6062ba0au},
+	{8, 1, 0xe6b33911u},
+	{8, 2, 0x2684cbc1u},
+	{8, 3, 0x83e03a1du},

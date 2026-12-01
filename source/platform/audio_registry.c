@@ -1103,8 +1103,9 @@ static int s_scan_order_n;
    audio), then apply a texture-only pack B -- audiopack stays A by design --
    then delete A from texturepacks/. Every later launch would then scan a root
    that is not there, and no screen can move the selection back, so audio is
-   silent forever (2026-09-17 DELTA review, HIGH). Fall back to the texture
-   pack's root, then to the bundled default.
+   silent forever (2026-09-17 DELTA review, HIGH). Fall back to the bundled
+   default (built-in sounds) -- SNDSTICK 2026-11-18: no longer the texture
+   pack first, whose own sounds were not the player's choice.
 
    Two things this deliberately does NOT do: it never rewrites the config at
    boot (a launch must not mutate settings the player did not touch), and when
@@ -1140,20 +1141,13 @@ static void audio_effective_pack(char* out, size_t out_size) {
 			 config_read_path(&gstate.config_user, "paths.audiopack", legacy));
 	if(audio_root_exists(out))
 		return;
-	s_effective_fallback = "texturepack";
-	fprintf(stderr,
-			"[audio] selected audio pack \"%s\" is gone; falling back to the "
-			"texture pack\n",
-			out);
-
-	snprintf(out, out_size, "%s",
-			 config_read_path(&gstate.config_user, "paths.texturepack",
-							  AUDIO_DEFAULT_PACK));
-	if(audio_root_exists(out))
-		return;
+	/* SNDSTICK (maintainer 2026-11-18): the explicit choice is gone or
+	   unreachable -> the BUILT-IN sounds for this session, never another
+	   pack's (the texture pack may carry its own). The choice itself is
+	   not touched, so the pack plays again once it is back. One line. */
 	s_effective_fallback = "default";
-	fprintf(stderr, "[audio] texture pack \"%s\" is gone too; using the bundled "
-					"default\n",
+	fprintf(stderr, "[audio] selected audio pack \"%s\" is missing; playing "
+					"built-in sounds this session (choice kept)\n",
 			out);
 	snprintf(out, out_size, "%s", AUDIO_DEFAULT_PACK);
 }
@@ -1478,7 +1472,7 @@ static bool audio_pack_cache_wanted(void) {
 }
 
 static void audio_cache_dir_for(const char* pack, char* out, size_t size) {
-	/* Bundled defaults live beside the application (sd:/apps/CavEX on
+	/* Bundled defaults live beside the application (sd:/apps/cavex-recrafted on
 	   the Wii, the working directory on PC), never inside assets/. */
 	if(strcmp(pack, AUDIO_DEFAULT_PACK) == 0)
 		snprintf(out, size, ".cavewii/bundled-audio");

@@ -1,0 +1,69 @@
+{
+  "source": "server-capture\\s2c.bin",
+  "source_sha256": "84479f17d79ced2c59588a416efc2f9f7a2dc20d5a425ff73e49b626ad94d4cf",
+  "packets": [
+    {
+      "name": "35",
+      "offset": 132967,
+      "length": 12,
+      "summary": "(9, 64, 8, 69, 13)",
+      "sha256": "6cffe90aab929539a08a5417bb481e2ff948bcc279a7b3339d3a6fe1b4ab7759"
+    },
+    {
+      "name": "33-35",
+      "offset": 687,
+      "length": 313,
+      "summary": "x=0 y=0 z=0 size=16x128x16 clen=295 raw=81920 col=(0,0)",
+      "sha256": "6b2e6643a282e5314b974f5364427a5784286b5194ccd280f58a8a41089d178f"
+    },
+    {
+      "name": "neighbor-35",
+      "offset": 1000,
+      "length": 271,
+      "summary": "x=16 y=0 z=0 size=16x128x16 clen=253 raw=81920 col=(1,0)",
+      "sha256": "673f8d4e375f4703049573b0505b76549a6b5a123e9a08ce02233685ff79d831"
+    },
+    {
+      "name": "34",
+      "offset": 133039,
+      "length": 19,
+      "summary": "cx=0 cz=0 n=2",
+      "sha256": "824f8e3c0b67e6a5330b57c1ecafb5aeee966924d297c4c038790252f0d68c1a"
+    },
+    {
+      "name": "33-34",
+      "offset": 687,
+      "length": 313,
+      "summary": "x=0 y=0 z=0 size=16x128x16 clen=295 raw=81920 col=(0,0)",
+      "sha256": "6b2e6643a282e5314b974f5364427a5784286b5194ccd280f58a8a41089d178f"
+    },
+    {
+      "name": "neighbor-34",
+      "offset": 1000,
+      "length": 271,
+      "summary": "x=16 y=0 z=0 size=16x128x16 clen=253 raw=81920 col=(1,0)",
+      "sha256": "673f8d4e375f4703049573b0505b76549a6b5a123e9a08ce02233685ff79d831"
+    },
+    {
+      "name": "36",
+      "offset": 132954,
+      "length": 13,
+      "summary": "",
+      "sha256": "1244dd3a9f6768a19a53d19fcbe4fc1b3a2489773b9726eea35381ae813a69d7"
+    },
+    {
+      "name": "33-36",
+      "offset": 687,
+      "length": 313,
+      "summary": "x=0 y=0 z=0 size=16x128x16 clen=295 raw=81920 col=(0,0)",
+      "sha256": "6b2e6643a282e5314b974f5364427a5784286b5194ccd280f58a8a41089d178f"
+    },
+    {
+      "name": "neighbor-36",
+      "offset": 1000,
+      "length": 271,
+      "summary": "x=16 y=0 z=0 size=16x128x16 clen=253 raw=81920 col=(1,0)",
+      "sha256": "673f8d4e375f4703049573b0505b76549a6b5a123e9a08ce02233685ff79d831"
+    }
+  ]
+}

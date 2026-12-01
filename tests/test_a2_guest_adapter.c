@@ -112,11 +112,11 @@ static void guest_over_portal(struct server_local* s, w_coord_t* fx, w_coord_t* 
 	*fz = (w_coord_t)floor(g->z);
 }
 
-/* flag OFF (the default): the guest keeps its position-only behaviour */
+/* flag OFF (unconfigured library): the guest keeps its position-only behaviour */
 static void case_dwell_off(void) {
 	const struct block_data portal = {.type = BLOCK_PORTAL};
 	w_coord_t fx, fy, fz;
-	check(!clin_world_payloads_enabled(), "flag OFF (the default)");
+	check(!clin_world_payloads_enabled(), "flag OFF (unconfigured library)");
 	struct server_local* s = admitted_fixture();
 	string_set_str(s->level_name, split_path);
 	struct server_player* g = s->guest_actor;
@@ -521,9 +521,10 @@ static void tiny_budget(struct clin_capacity_budget* out) {
 	out->mem1_free = 1024; /* far below CLIN_CAP_MEM1_MARGIN */
 	out->mem2_free = UINT64_MAX / 4;
 }
-/* The client's answer never reaches the server (a refused send): lane B's
- * client then returns the reservation it made itself (client_admission.c:
- * "the server never learns of this ticket: do not strand the bytes"). */
+/* The client's answer does not reach the server (a refused send). JOIN-BOUND
+ * (contract amendment 2026-11-25 (4)/(5), lossless capacity replies): the
+ * client KEEPS the reply with its grant and re-offers it every frame; it no
+ * longer returns the reservation itself and stays silent. */
 static bool drop_reply(uint32_t request_id, enum clin_capacity_result result,
 					   clin_capacity_ticket ticket) {
 	(void)request_id; (void)result; (void)ticket;
@@ -597,15 +598,27 @@ static void case_join_cap(int mode) {
 	snprintf(msg, sizeof(msg), "%s: the Join is REJECTED (no body, the client sees FAILED)", tag);
 	check(!s->guest_actor && !s->guest_owned && !s->guest_join_cap.pending
 			  && gstate.players[1].local_phase == CLIENT_GUEST_FAILED, msg);
-	snprintf(msg, sizeof(msg), "%s: VISIBLY (a host HUD toast names it)", tag);
-	check(hud_msgs >= 1 && strstr(last_hud, "cannot open") != NULL, msg);
+	/* JOIN-BOUND contract: the uncontracted host HUD toast is gone; the
+	 * failure screen names the contract reason instead. */
+	snprintf(msg, sizeof(msg), "%s: VISIBLY (the failure screen names the contract reason, no HUD toast)", tag);
+	check(strstr(last_hud, "cannot open") == NULL
+			  && !strcmp(client_session_local_admit_failure_reason(&gstate.players[1]),
+						 mode == 1 ? "Server busy" : "Join timed out"), msg);
 	snprintf(msg, sizeof(msg), "%s: the admitted Nether world is released (slot 1 EMPTY)", tag);
 	check(server_local_world_slot_state(s, 1) == SERVER_WORLD_SLOT_EMPTY, msg);
 	snprintf(msg, sizeof(msg), "%s: the record is byte-identical", tag);
 	check(record_hash(s) == rec, msg);
 	clin_capacity_held(&mem1, &mem2, &contexts);
-	snprintf(msg, sizeof(msg), "%s: the client holds no reservation", tag);
-	check(contexts == 0 && mem1 == 0 && mem2 == 0, msg);
+	if(mode == 2) {
+		/* lossless: the refused reply is kept WITH its grant until the
+		 * server takes it (it used to be dropped and the grant freed) */
+		snprintf(msg, sizeof(msg), "%s: the refused reply is kept with its one grant", tag);
+		check(contexts == 1 && mem1 != 0 && mem2 != 0
+				  && clin_capacity_join_replies_kept() == 1, msg);
+	} else {
+		snprintf(msg, sizeof(msg), "%s: the client holds no reservation", tag);
+		check(contexts == 0 && mem1 == 0 && mem2 == 0, msg);
+	}
 	check(server_local_world_of(s, &s->player) == &s->worlds[0]
 			  && s->player.dimension == WORLD_DIM_OVERWORLD, "the host is untouched");
 	clin_capacity_set_budget_provider(NULL);
@@ -614,8 +627,18 @@ static void case_join_cap(int mode) {
 	memset(&gstate.players[1], 0, sizeof(gstate.players[1]));
 	gstate.players[1].visible_window = -1;
 	join_pump(s, 6);
+	/* the Retry first waits for the kept reply of the old request (one
+	 * more round trip), inside its own budget */
+	for(int i = 0; mode == 2 && i < 12 && !guest_attached(s); i++)
+		pump_handshake(s);
 	snprintf(msg, sizeof(msg), "%s: the retry admits once the client can grant", tag);
 	check(guest_attached(s), msg);
+	if(mode == 2) {
+		clin_update_drain();
+		clin_capacity_held(&mem1, &mem2, &contexts);
+		snprintf(msg, sizeof(msg), "%s: the kept reply was delivered and its grant returned; only the new Join's is held", tag);
+		check(clin_capacity_join_replies_kept() == 0 && contexts == 1, msg);
+	}
 	if(mode == 1) {
 		uint32_t bound = 0;
 		clin_capacity_held(&mem1, &mem2, &contexts);

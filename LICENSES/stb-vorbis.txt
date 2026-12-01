@@ -3,7 +3,7 @@ Barrett, http://nothings.org/stb_vorbis/ -- see third_party/stb/PATCHES.md)
 
 Verified 2026-09-02 by reading the license text embedded verbatim at the
 bottom of the vendored stb_vorbis.c itself (no separate LICENSE file ships
-upstream). Dual-licensed; CaveWii uses it under Alternative B (Public
+upstream). Dual-licensed; CavEX: ReCrafted uses it under Alternative B (Public
 Domain).
 
 ------------------------------------------------------------------------------

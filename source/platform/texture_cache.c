@@ -21,6 +21,7 @@
 #include "../game/game_state.h"
 #include "../graphics/biome_color.h"
 #include "../graphics/texture_atlas.h"
+#include "../game/seasonal.h" /* SEASONAL-CODE: season in the cache key */
 #include "mem2.h"
 #include "pack_cache.h"
 #include "pack_manifest.h"
@@ -67,6 +68,7 @@ static const struct tex_slot s_slots[] = {
 	S(texture_items, "gui/items.png", TEX_FMT_RGBA16),
 	S(texture_arrow, "item/arrows.png", TEX_FMT_RGBA16),
 	S(texture_minecart, "item/cart.png", TEX_FMT_RGBA16),
+	S(texture_boat, "item/boat.png", TEX_FMT_RGBA16),
 	S(texture_painting, "art/kz.png", TEX_FMT_RGBA16),
 	S(texture_creeper, "mob/creeper.png", TEX_FMT_RGBA16),
 	S(texture_zombie, "mob/zombie.png", TEX_FMT_RGBA16),
@@ -104,6 +106,7 @@ static const struct tex_slot s_slots[] = {
 	S(texture_map_bg, "misc/mapbg.png", TEX_FMT_RGBA16),
 	S(texture_map_icons, "misc/mapicons.png", TEX_FMT_RGBA16),
 	S(texture_water, "misc/water.png", TEX_FMT_RGBA16),
+	{&texture_pumpkin_blur, "misc/pumpkinblur.png", TEX_FMT_RGBA16, true, false},
 	S(texture_dial, "misc/dial.png", TEX_FMT_RGBA16),
 	S(texture_armor_chain1, "armor/chain_1.png", TEX_FMT_RGBA16),
 	S(texture_armor_chain2, "armor/chain_2.png", TEX_FMT_RGBA16),
@@ -134,6 +137,7 @@ static struct pack_manifest s_manifest;
 static int s_touched[SLOT_COUNT + 1];
 static size_t s_touched_n;
 static bool s_touched_bad;
+static bool s_refused; /* tex_cache_refuse_publish */
 
 struct dep {
 	uint8_t tag;
@@ -142,6 +146,8 @@ struct dep {
 static struct dep* s_deps;
 static size_t s_deps_n;
 static bool s_deps_overflow;
+/* UI-HANDSON: the load itself says "do not publish me" (tex_cache_veto). */
+static const char* s_veto;
 
 /* One line per cache-on tex_init outcome (the field measurement hook). */
 static void report(void) {
@@ -207,6 +213,13 @@ static uint64_t key_for(uint32_t target) {
 																		: 0u));
 	}
 	h = pack_cache_fnv_u32(h, is_default() ? 1u : 0u);
+	/* SEASONAL-OVERLAY-GEN: the full season and the layout version
+	 * (tex_init refreshes the season first). NONE folds 0 -- the parent's
+	 * "not Christmas" value -- so Off keys and existing Off caches never
+	 * move; any season folds its own value (Halloween now changes the moon),
+	 * so an Off generation is never served in a season. A seasonal load is
+	 * never published either (tex_cache_try_restore). */
+	h = pack_cache_fnv_u32(h, seasonal_cache_fold(seasonal_current()));
 	/* astra-packkey-0927: a helper-managed pack is keyed by its manifest. */
 	h = pack_cache_fnv_u32(h, s_managed ? 1u : 0u);
 	if(s_managed) {
@@ -298,8 +311,20 @@ static void begin_recording(void) {
 	s_deps_overflow = s_deps == NULL;
 	s_touched_n = 0;
 	s_touched_bad = false;
+	s_refused = false;
+	s_veto = NULL;
 	s_recording = true;
 	tex_set_read_observer(observe);
+}
+
+void tex_cache_refuse_publish(void) {
+	if(s_recording)
+		s_refused = true;
+}
+
+void tex_cache_veto(const char* why) {
+	if(s_recording)
+		s_veto = why ? why : "vetoed";
 }
 
 void tex_cache_note_slot(struct tex_gfx* tex) {
@@ -471,7 +496,7 @@ static const char* read_generation(const struct pack_cache_record* rec,
 		}
 	}
 	if(gw) {
-		grass = mem2_tag(mem2_alloc((size_t)gw * gh * 4u),
+		grass = mem2_tag(mem2_alloc_tagged((size_t)gw * gh * 4u, CARVE_TEXTURE),
 						 (size_t)gw * gh * 4u, CARVE_TEXTURE);
 		if(!grass || !read_into(&rd, grass, (size_t)gw * gh * 4u)) {
 			why = grass ? "short payload" : "no memory for a colormap";
@@ -479,7 +504,7 @@ static const char* read_generation(const struct pack_cache_record* rec,
 		}
 	}
 	if(fw) {
-		foliage = mem2_tag(mem2_alloc((size_t)fw * fh * 4u),
+		foliage = mem2_tag(mem2_alloc_tagged((size_t)fw * fh * 4u, CARVE_TEXTURE),
 						   (size_t)fw * fh * 4u, CARVE_TEXTURE);
 		if(!foliage || !read_into(&rd, foliage, (size_t)fw * fh * 4u)) {
 			why = foliage ? "short payload" : "no memory for a colormap";
@@ -495,7 +520,10 @@ static const char* read_generation(const struct pack_cache_record* rec,
 	   replaces every slot again. */
 	for(size_t k = 0; k < SLOT_COUNT; k++) {
 		if(!recs[k].present) {
-			tex_gfx_clear(s_slots[k].tex);
+			/* UI-HANDSON r3: inside a world an absent backdrop slot keeps
+			 * the picture on screen, as a fresh load does (texture.h). */
+			if(!tex_backdrop_keep_absent(s_slots[k].tex))
+				tex_gfx_clear(s_slots[k].tex);
 			continue;
 		}
 		void* b = bufs[k];
@@ -530,6 +558,20 @@ out:
 bool tex_cache_try_restore(void) {
 	if(!session_begin())
 		return false;
+	/* SEASONAL-OVERLAY-GEN: a seasonal load is parsed fresh into memory and
+	 * never published (contract: no seasonal disk-cache publication, zero SD
+	 * mutations). Nothing is read from or written to the store, recording
+	 * stays off (tex_cache_after_load returns at once) and a host tool build
+	 * publishes no seasonal generation for any target. Because no seasonal
+	 * generation ever exists, no seasonal file change -- an added, edited or
+	 * removed file -- can be served stale. */
+	if(seasonal_current() != SEASON_NONE) {
+		s_tool_targets = 0;
+		s_state = "miss";
+		s_reason = "seasonal look: loaded fresh, never cached";
+		report();
+		return false;
+	}
 	uint32_t target = TEX_CACHE_HOST_TARGET;
 	if(s_tool_targets) {
 		s_state = "miss";
@@ -728,6 +770,17 @@ void tex_cache_after_load(bool loaded_ok) {
 	bool slots_match = !s_touched_bad && s_touched_n == SLOT_COUNT;
 	for(size_t k = 0; slots_match && k < SLOT_COUNT; k++)
 		slots_match = s_touched[k] == (int)k;
+	if(s_refused) {
+		fprintf(stderr, "[texture] pack cache: this load used a source "
+						"outside the pack (the player's jar); not published\n");
+		s_veto = NULL;
+		return;
+	}
+	if(s_veto) {
+		fprintf(stderr, "[texture] pack cache: %s; not published\n", s_veto);
+		s_veto = NULL;
+		return;
+	}
 	if(!loaded_ok || !slots_match || s_deps_overflow) {
 		/* Never publish an incomplete or unaccounted load. */
 		if(!slots_match)

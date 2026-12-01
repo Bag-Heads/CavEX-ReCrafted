@@ -9,6 +9,7 @@
 	(at your option) any later version.
 */
 
+#include "../util.h"
 #include "server_remote_internal.h"
 
 #ifdef CAVEWII_MP_CLIENT
@@ -46,7 +47,7 @@ static void cw_pump_lock_trace(const char* label, uint32_t call_n) {
 	if(budget == 0 || CW_SD_TRACE_OFF())
 		return;
 	budget--;
-	FILE* f = fopen("sd:/cw_boot_trace.txt", "a");
+	FILE* f = fopen(storage_file(STORAGE_BOOT_TRACE), "a");
 	if(!f)
 		return;
 	fprintf(f, "%s n=%lu\n", label, (unsigned long)call_n);

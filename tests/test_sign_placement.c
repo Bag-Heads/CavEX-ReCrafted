@@ -489,7 +489,7 @@ static void test_wall_metadata_old_new_equivalence(void) {
 	memset(light, 0xFF, sizeof light);
 	uint8_t glyph_width[256];
 	memset(glyph_width, 6, sizeof glyph_width);
-	glyph_width[(unsigned char)' '] = 4;
+	glyph_width[(unsigned char)' '] = 3; /* gui_util space: Beta advance 4 (PARITY-TEXT) */
 	glyph_width[(unsigned char)'X'] = 7;
 	char grid[64];
 	memset(grid, ' ', sizeof grid);

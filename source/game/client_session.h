@@ -35,6 +35,11 @@
 #define CLIENT_GUEST_ADMIT_RETRY_MAX 8
 #define CLIENT_GUEST_ADMIT_HUD_RETAIN_MAX 8
 #define CLIENT_GUEST_ADMIT_TIMEOUT_MS 10000
+/* JOIN-BOUND (2026-11-25): the client's own bound on an unadmitted Join,
+ * monotonic from the Join press: it ends a Join whose requests or replies went
+ * missing or whose server stopped progressing. The server's 600-update budget
+ * (LOCAL_GUEST_JOIN_DEADLINE_TICKS, nominally 30 s) normally ends it first. */
+#define CLIENT_GUEST_JOIN_DEADLINE_MS 30000
 #define CLIENT_GUEST_ADMIT_NOTICE_MS (10u * 60u * 1000u)
 /* HUD notices are presented one at a time with the existing toast timing
  * (CLIENT_HUD_NOTICE_MS). Retained (replayed) notices, and every notice that
@@ -70,7 +75,7 @@ struct client_guest_admit_recovery {
 	bool health_retained, sleep_retained, sleeping;
 	int16_t health;
 	int32_t sleep_timer;
-	char hud[CLIENT_GUEST_ADMIT_HUD_RETAIN_MAX][48];
+	char hud[CLIENT_GUEST_ADMIT_HUD_RETAIN_MAX][128];
 };
 
 enum client_guest_phase {
@@ -143,6 +148,10 @@ struct minecart_ride_client_state {
 	uint32_t action_request_seq;
 };
 
+/* RESPAWN-TIMING (0.1.2): struct client_respawn_timing and its row format
+ * (client_session_respawn_timing_format) live in respawn_timing_record.h. */
+#include "respawn_timing_record.h"
+
 struct client_session {
 	/* Menu-only conversion receipt; it never installs a body or enters Play.
 	 * Poll until settled even after Cancel, before destroying the UI owner. */
@@ -179,6 +188,13 @@ struct client_session {
 	 * this generation (LOCAL_GUEST_JOIN_LOADING_FAILED). No further GAMEPLAY
 	 * is asked; the UI releases the session (Leave) and its Retry re-Joins. */
 	bool local_join_failed;
+	/* JOIN-BOUND: the Join press (monotonic), whether any server reply for
+	 * this ticket arrived since, and the last refusal reason the server named
+	 * (enum local_guest_join_reason). Kept across the OFFER's generation bind;
+	 * reset by the next Join. */
+	ptime_t local_join_started;
+	bool local_join_clock, local_join_heard;
+	uint8_t local_join_reason;
 	/* split-dimensions-plan-0924/C2b: the last CRPC_LOCAL_PLAYER_FIRE this
 	 * generation's guest route delivered for the guest body, kept on the
 	 * SESSION so it survives a body that is not installed yet. The server
@@ -259,10 +275,10 @@ struct client_session {
 	} player_sync;
 	struct screen* current_screen;
 	// HUD toast (CRPC_HUD_MESSAGE): shown centered above the hotbar until the deadline.
-	char hud_message[48];
+	char hud_message[128];
 	ptime_t hud_message_until;
 	/* Notices waiting behind hud_message, oldest at hud_queue_head. */
-	char hud_queue[CLIENT_HUD_QUEUE_MAX][48];
+	char hud_queue[CLIENT_HUD_QUEUE_MAX][128];
 	uint8_t hud_queue_head, hud_queue_count;
 	bool hud_message_protected; /* showing a retained/queued notice's turn */
 	uint16_t hud_queue_dropped; /* overflow drops, shown as "(+N more)" */
@@ -316,6 +332,8 @@ bool client_session_sort_request(struct client_session*, uint8_t,
 /* False admission leaves the previous receipt intact. Poll consumes exactly
  * one matching completion; stale/repeated receipts cannot advance serial. */
 bool client_session_convert_start(struct client_session*, const char* path);
+bool client_session_convert_start_typed(struct client_session*,
+	const struct svin_convert_request* req);
 bool client_session_convert_cancel(struct client_session*);
 bool client_session_convert_poll(struct client_session*);
 
@@ -333,6 +351,23 @@ bool client_session_sort_start(struct client_session*, uint8_t,
 	container_send_fn, void*);
 void client_session_sort_tick(struct client_session*, uint8_t, ptime_t,
 	container_send_fn, void*);
+
+/* CONTAINER-REOPEN: the owner's own close of `window` (identity `wc`) was
+ * sent, so this session no longer shows that window. Beta's client drops its
+ * open container in the same call that sends the close
+ * [EntityClientPlayerMP.java:132-135 closeScreen() sends Packet101, then
+ * the inherited close; EntityPlayer.java:131-132 resets the open container
+ * to the player's own inventory]. Clears visible_window only when it still names
+ * this very window; the mirror (windows[window]) is kept for a late
+ * resync, and a refused close comes back as REOPEN, which re-installs it.
+ * Safe to repeat; NULL is a no-op. Inline: container_menu.c is linked into
+ * test targets that do not link client_session.c. */
+static inline void client_session_window_close_sent(struct client_session* session,
+	uint8_t window, const struct window_container* wc) {
+	if(session && wc && session->windows[window] == wc
+	   && session->visible_window == (int)window)
+		session->visible_window = -1;
+}
 
 /* Frees only this player's window snapshots, never the shared world/body.
  * Safe to repeat. Borrowed stack windows in tests must be detached first. */
@@ -409,6 +444,19 @@ bool client_session_local_admit_failure_present(struct client_session* guest,
 const char* client_session_local_admit_failure_reason(
 	const struct client_session* guest);
 void client_session_local_admit_failure_clear(struct client_session* guest);
+/* JOIN-BOUND: the join pane's stage line for an unadmitted Join -- "Waiting
+ * for server" before ATTACHED, "Waiting for terrain" only after the server
+ * named terrain, else "Waiting to join". NULL when no Join is waiting. */
+const char* client_session_local_join_stage(const struct client_session*);
+/* JOIN-BOUND: true only while a Join actually waits -- REQUESTED, INSTALLING,
+ * CONFIRMING or ATTACHED-but-unadmitted, and not failed. Never LEAVING,
+ * FAILED or a failed Join awaiting cleanup. Drives the guest_join row. */
+bool client_session_local_join_waiting(const struct client_session*);
+/* JOIN-BOUND: the 30 s client deadline (flush_local calls it with time_get()).
+ * At the bound an unadmitted Join fails with "Server did not respond" (no
+ * reply ever came) or the last named reason ("Join timed out" if none); the
+ * caller then releases it through the Leave. Inert once failed or admitted. */
+void client_session_local_join_tick(struct client_session*, ptime_t now);
 /* Advance the queued HUD notices once the showing one has expired. */
 void client_session_hud_tick(struct client_session*, ptime_t now);
 bool client_session_request_local_leave(struct client_session*);
@@ -424,6 +472,38 @@ void client_session_local_leave_tick(struct client_session*,ptime_t);
 void client_session_flush_local(struct client_session*);
 void client_session_flush_window_transactions(struct client_session*);
 void client_session_local_status(struct client_session*, const struct client_rpc*);
+/* GUEST-RESPAWN-STUCK: a respawn waits for its whole server-view ring
+ * (client_session_respawn_ring_radius: resident, every lod 0 chunk meshed at
+ * least once) and, strictly, for the arrival core inside it, in chunks
+ * (Chebyshev) around the respawn point: no dormant or never-meshed chunk of
+ * any tier, body clearance. The core equals
+ * SERVER_TRANSFER_LANDING_CORE_RADIUS (the core a transfer lands on). */
+#define CLIENT_RESPAWN_CORE_RADIUS 1
+int client_session_respawn_ring_radius(void);
+/* While a local respawn is LOADING: is `w` its target world? Then cx/cz is
+ * the respawn chunk, and the caller offers that ring's never-meshed chunks to
+ * the mesher first (world_set_respawn_build_focus with the ring radius and
+ * CLIENT_RESPAWN_CORE_RADIUS), so the chunks the readiness waits for cannot
+ * sit behind re-meshes elsewhere. Pure build ORDER. `host_world` is the host
+ * view's world (the host respawn is same-world). The guest respawn wins if
+ * both load in the same world. */
+struct world;
+bool client_session_respawn_build_focus(const struct world* w,
+	const struct world* host_world, w_coord_t* cx, w_coord_t* cz);
+/* RESPAWN-TIMING. _press (game_state.h, inline: it needs the per-owner
+ * store, and the death screen is also built alone in its tests) at an
+ * accepted local transactional Respawn press; main calls _frame once per
+ * main-loop frame (it stamps the press frame); _ready when the READY is
+ * sent; _alive at the respawn's GAMEPLAY_READY; _abandon drops an UNFINISHED
+ * record (a completed one is kept); _take hands a completed record out once.
+ * The row format is client_session_respawn_timing_format
+ * (respawn_timing_record.h, which also defines the frame counts). */
+void client_session_respawn_timing_frame(void);
+void client_session_respawn_timing_ready(struct client_session*);
+void client_session_respawn_timing_alive(struct client_session*);
+void client_session_respawn_timing_abandon(struct client_session*);
+bool client_session_respawn_timing_take(struct client_session*,
+	struct client_respawn_timing* out);
 bool client_session_local_respawn_readiness(struct client_session*,
 	struct world*, bool world_loaded, bool world_failed, bool terrain_hold);
 bool client_session_local_respawn_hidden_camera(const struct client_session*,

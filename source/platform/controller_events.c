@@ -119,6 +119,19 @@ void controller_recovery_commit(struct controller_recovery* recovery,
 	}
 }
 
+/* Wave 2 (AUDIT-A "Controller lost": bottom line "Reconnect your
+ * controller." / "Press 1+2 ...", approved bC-astra-lost.png "Press 1 and 2
+ * together on the Wii Remote." and bC-astra-lost-split-hb.png "Press 1 and 2
+ * on the Wii Remote."): what the player must DO to get the controller back,
+ * in the locked words. A GameCube controller has no 1 and 2: it is plugged
+ * back in (the words the split card already used). */
+const char* controller_reconnect_words(enum input_category family, bool split) {
+	if(family == INPUT_CAT_GAMECUBE)
+		return "Plug the controller back in.";
+	return split ? "Press 1 and 2 on the Wii Remote."
+				 : "Press 1 and 2 together on the Wii Remote.";
+}
+
 bool controller_recovery_card(const struct controller_recovery* recovery,
 							  enum input_category family, bool split,
 							  struct controller_recovery_card* out) {
@@ -143,8 +156,8 @@ bool controller_recovery_card(const struct controller_recovery* recovery,
 		} else {
 			snprintf(out->title, sizeof(out->title),
 					 "Controller disconnected");
-			snprintf(out->detail, sizeof(out->detail),
-					 "Reconnect your controller.");
+			snprintf(out->detail, sizeof(out->detail), "%s",
+					 controller_reconnect_words(family, split));
 		}
 		return true;
 	}

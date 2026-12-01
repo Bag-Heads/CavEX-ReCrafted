@@ -20,6 +20,7 @@
  * sign editor asks for, so the chat-scoped additions cannot have moved the
  * sign keyboard by one pixel. */
 #include <assert.h>
+#include "support/test_source_path.h" /* CCACHE-FILEPATH: fixtures via CW_SOURCE_DIR */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -154,39 +155,42 @@ static void test_rect_table(void) {
 	for(size_t k = 0; k < sizeof(offsets) / sizeof(offsets[0]); k++) {
 		int ox = offsets[k];
 		chat_geometry(&g, ox);
-		assert(same(&g.panel, ox + 44, 120, 552, 312));
-		assert(same(&g.header, ox + 56, 132, 528, 24));
-		assert(same(&g.input, ox + 56, 164, 528, 32));
-		assert(same(&g.tabs, ox + 56, 204, 528, 32));
-		assert(same(&g.grid, ox + 56, 244, 528, 128));
-		assert(same(&g.utility, ox + 56, 380, 528, 40));
-		assert(same(&g.keyboard, ox + 56, 204, 528, 216));
-		assert(same(&g.history, ox + 44, 60, 552, 54));
+		/* DESIGN-BUILD 11-22: the r20 "keyboard" picture's table
+		 * (r20-fable-keyboard.png; render_r20_fable.py keyboard()). */
+		assert(same(&g.panel, ox + 42, 58, 556, 298));
+		assert(same(&g.header, ox + 54, 70, 532, 30));
+		assert(same(&g.input, ox + 56, 108, 528, 36));
+		assert(same(&g.tabs, ox + 56, 150, 528, 26));
+		assert(same(&g.grid, ox + 56, 182, 528, 108));
+		assert(same(&g.utility, ox + 56, 297, 528, 36));
+		assert(same(&g.keyboard, ox + 56, 150, 528, 183));
+		assert(same(&g.history, ox + 44, 36, 552, 18));
 		assert(same(&g.notice, ox + 44, 24, 552, 28));
-		assert(same(&g.draft, ox + 64, 172, 416, 16));
-		assert(same(&g.counter, ox + 488, 172, 88, 16));
-		assert(g.title_x == ox + 56 && g.title_y == 136);
-		assert(g.type_hint_x == ox + 152 && g.type_hint_y == 132);
-		assert(g.hint_y == 132 && g.hint_right == ox + 584 && g.hint_gap == 16);
-		assert(g.history_newest_y == 98);
-		/* "panel adds 12 horizontal pixels and 24 bottom pixels of reserve" */
+		assert(same(&g.draft, ox + 68, 118, 504, 16));
+		assert(same(&g.counter, ox + 486, 78, 88, 16));
+		assert(g.title_x == ox + 64 && g.title_y == 78);
+		assert(g.type_hint_x == ox + 152 && g.type_hint_y == 70);
+		assert(g.hint_y == 70 && g.hint_right == ox + 586 && g.hint_gap == 16);
+		assert(g.history_newest_y == 36);
 		assert(g.panel.x + 12 == g.header.x);
-		assert(g.panel.y + g.panel.h == 432); /* Astra Q1: "bottom at 432" */
-		/* The reserved bands do not touch each other or the panel:
-		 * "notice band stays separate at y24..52; panel starts y120, history
-		 * ends y114." */
+		/* The box ends at row 355: the owner's hearts (363) and hotbar stay
+		 * visible under it. */
+		assert(g.panel.y + g.panel.h == 356);
+		/* The notice band (24..51) and the ONE history line (36..53) share
+		 * the 34 rows above the box: a controller notice, when there is one,
+		 * is drawn over the line. Neither touches the box. */
 		assert(g.notice.y + g.notice.h == 52);
-		assert(g.history.y == 60 && g.history.y + g.history.h == 114);
-		assert(!chat_rect_overlap(&g.notice, &g.history));
+		assert(g.history.y == 36 && g.history.y + g.history.h == 54);
+		assert(!chat_rect_overlap(&g.notice, &g.panel));
 		assert(!chat_rect_overlap(&g.history, &g.panel));
-		/* Draft and counter share the input line without colliding: "Draft
-		 * clip is (64,172,416,16), with 8 pixels between draft and counter"
-		 * and "reserve 88 pixels at x488..576". */
-		assert(g.draft.x + g.draft.w + 8 == g.counter.x);
-		assert(g.counter.x + g.counter.w == ox + 576);
-		assert(!chat_rect_overlap(&g.draft, &g.counter));
+		/* The draft has the whole field (12 px in on each side); the counter
+		 * is in the title strip, ending 12 px inside its right edge. */
 		assert(chat_rect_inside(&g.input, &g.draft));
-		assert(chat_rect_inside(&g.input, &g.counter));
+		assert(g.draft.x == g.input.x + 12
+			   && g.draft.x + g.draft.w == g.input.x + g.input.w - 12);
+		assert(chat_rect_inside(&g.header, &g.counter));
+		assert(g.counter.x + g.counter.w == g.header.x + g.header.w - 12);
+		assert(!chat_rect_overlap(&g.draft, &g.counter));
 		/* The keyboard envelope is exactly tabs..utility. */
 		assert(chat_rect_inside(&g.keyboard, &g.tabs));
 		assert(chat_rect_inside(&g.keyboard, &g.grid));
@@ -242,8 +246,9 @@ static void test_title_safe(void) {
 					assert(chat_rect_inside(&g.safe, &focus)
 						   && "a focused key's 2-px border leaves title-safe");
 				}
-		/* The bottom-most drawn pixel of the composer. */
-		assert(g.utility.y + g.utility.h == 420);
+		/* The bottom-most drawn pixel of the composer's ENVELOPE (the keys
+		 * themselves end at y360 since UI card 03; card 16 owns the rest). */
+		assert(g.utility.y + g.utility.h == 333);
 		assert(g.utility.y + g.utility.h + 2 <= g.safe.y + g.safe.h);
 	}
 	puts("  chat kb: every rect + focus border inside title-safe; the y=472 / "
@@ -252,52 +257,47 @@ static void test_title_safe(void) {
 
 /* ---- 3. the key grid: SPEC numbers, no overlaps, minimum sizes ----------- */
 static void test_key_grid(void) {
-	/* "Widths 49,49,49,49,50,49,49,49,49,50" and "Left positions:
-	 * 56,109,162,215,268,322,375,428,481,534". */
+	/* DESIGN-BUILD 11-22 (r20 "keyboard"): keys 50x34, 3 apart, from
+	 * (56,182); rows 37 apart. Was UI card 03's 49/50x28 column keyboard. */
 	static const int lefts[10]
-		= {56, 109, 162, 215, 268, 322, 375, 428, 481, 534};
-	static const int widths[10] = {49, 49, 49, 49, 50, 49, 49, 49, 49, 50};
-	static const int row_tops[3] = {244, 288, 332};
+		= {56, 109, 162, 215, 268, 321, 374, 427, 480, 533};
+	static const int row_tops[3] = {182, 219, 256};
 	struct gutil_button_bounds q;
 	for(int row = OSK_CHAT_GRID_ROW_FIRST; row <= OSK_CHAT_GRID_ROW_LAST; row++)
 		for(int col = 0; col < 10; col++) {
 			assert(osk_chat_key_bounds(0, row, col, &q));
-			assert(q.x == lefts[col] && q.width == widths[col]);
-			assert(q.y == row_tops[row - 1] && q.height == 40);
-			/* Astra Q1: "40-pixel key height"; the plan's floor was 49x34. */
-			assert(q.width >= 49 && q.height >= 40);
+			assert(q.x == lefts[col] && q.width == 50);
+			assert(q.y == row_tops[row - 1] && q.height == 34);
 			if(col > 0) {
 				struct gutil_button_bounds prev;
 				assert(osk_chat_key_bounds(0, row, col - 1, &prev));
-				assert(q.x - (prev.x + prev.width) == 4); /* "Horizontal gap 4" */
+				assert(q.x - (prev.x + prev.width) == 3); /* gap 3 */
 			}
 		}
-	/* Vertical gap 4 between the three character rows. */
-	assert(row_tops[1] - (row_tops[0] + 40) == 4);
-	assert(row_tops[2] - (row_tops[1] + 40) == 4);
-	/* "Three tabs: Letters (56,204,172,32), Numbers (234,204,172,32), Symbols
-	 * (412,204,172,32); gaps 6 pixels." */
-	static const int tab_x[OSK_CHAT_TABS] = {56, 234, 412};
+	/* Vertical gap 3 between the three character rows. */
+	assert(row_tops[1] - (row_tops[0] + 34) == 3);
+	assert(row_tops[2] - (row_tops[1] + 34) == 3);
+	/* r20: three boxed tabs 104x26 at x 56 / 164 / 272, y 150, 4 apart. */
+	static const int tab_x[OSK_CHAT_TABS] = {56, 164, 272};
 	for(int col = 0; col < OSK_CHAT_TABS; col++) {
 		assert(osk_chat_key_bounds(0, OSK_CHAT_ROW_TABS, col, &q));
-		assert(q.x == tab_x[col] && q.y == 204 && q.width == 172
-			   && q.height == 32);
+		assert(q.x == tab_x[col] && q.y == 150 && q.width == 104
+			   && q.height == 26);
 	}
-	assert(tab_x[1] - (tab_x[0] + 172) == 6);
-	assert(tab_x[2] - (tab_x[1] + 172) == 6);
-	assert(tab_x[2] + 172 == 584); /* the 528-wide envelope's right edge */
-	/* "Utility row: case (56,380,84,40), Space (144,380,220,40), Backspace
-	 * (368,380,216,40)" with gaps 4. */
-	static const int util_x[OSK_CHAT_UTILS] = {56, 144, 368};
-	static const int util_w[OSK_CHAT_UTILS] = {84, 220, 216};
+	/* Utility row at y297, 36 high, sized by its words. Without the inline
+	 * Send | Cancel (this stateless form): ABC 62 | Space 327 | Backspace
+	 * 132, gaps 3, ending on the last key's right edge (583). The shipping
+	 * composer's five cells are pinned by test_ui_lock_keyboard section Z. */
+	static const int util_x[OSK_CHAT_UTILS] = {56, 121, 451};
+	static const int util_w[OSK_CHAT_UTILS] = {62, 327, 132};
 	for(int col = 0; col < OSK_CHAT_UTILS; col++) {
 		assert(osk_chat_key_bounds(0, OSK_CHAT_ROW_UTILITY, col, &q));
-		assert(q.x == util_x[col] && q.y == 380 && q.width == util_w[col]
-			   && q.height == 40);
+		assert(q.x == util_x[col] && q.y == 297 && q.width == util_w[col]
+			   && q.height == 36);
 	}
-	assert(util_x[1] - (util_x[0] + util_w[0]) == 4);
-	assert(util_x[2] - (util_x[1] + util_w[1]) == 4);
-	assert(util_x[2] + util_w[2] == 584);
+	assert(util_x[1] - (util_x[0] + util_w[0]) == 3);
+	assert(util_x[2] - (util_x[1] + util_w[1]) == 3);
+	assert(util_x[2] + util_w[2] == 583);
 	/* No two live keys overlap, on any page. */
 	for(int page = 0; page < OSK_PAGES; page++) {
 		struct chat_rect all[OSK_CHAT_ROWS * OSK_COLS];
@@ -320,14 +320,21 @@ static void test_key_grid(void) {
 			struct gutil_button_bounds b;
 			assert(osk_chat_key_bounds(0, row, col, &b));
 			struct chat_rect r = of(&b);
-			const struct chat_rect* env = row == OSK_CHAT_ROW_TABS ? &g.tabs
-				: row == OSK_CHAT_ROW_UTILITY				  ? &g.utility
-															  : &g.grid;
-			assert(chat_rect_inside(env, &r));
+			/* UI card 03: the keys are the shared keyboard (y204..360) inside
+			 * the composer's keyboard envelope; its per-band split
+			 * (chat_composer_model.c, card 16) still describes the 10-17
+			 * SPEC rows. */
 			assert(chat_rect_inside(&g.keyboard, &r));
+			if(row == OSK_CHAT_ROW_TABS)
+				assert(chat_rect_inside(&g.tabs, &r));
+			if(row == OSK_CHAT_ROW_UTILITY)
+				assert(chat_rect_inside(&g.utility, &r));
+			else if(row != OSK_CHAT_ROW_TABS)
+				assert(chat_rect_inside(&g.grid, &r));
+			assert(r.y + r.h <= 333);
 		}
-	puts("  chat kb: 49/50x40 cells at the SPEC lefts, 172x32 tabs, "
-		 "84/220/216 utilities, no overlaps 1/1");
+	puts("  chat kb: r20 50x34 keys from (56,182), boxed 104x26 tabs at y150, "
+		 "utility 62/327/132 at y297, no overlaps 1/1");
 }
 
 /* ---- 4. pages, tabs and the case target --------------------------------- */
@@ -565,12 +572,16 @@ static void test_cap_and_replay(void) {
 		 "characters and Space but not navigation 1/1");
 }
 
-/* ---- 7. ISOLATION: the sign editor's keyboard did not move --------------- */
+/* ---- 7. ISOLATION: the sign editor's keyboard is the shared one --------- */
 
-/* A FROZEN copy of osk_sign_key_bounds as it stood before B1a (widget_osk.c
- * :414-420 at base faf1d16f). The chat profile is additive, so the sign rects
- * must still come out byte-identical for every rect the sign editor asks for.
- * If this ever disagrees, a chat change leaked into a frozen entry point. */
+/* REBASELINED for UI card 03 (one keyboard in two sizes): an independent copy
+ * of the shared geometry the sign editor now uses (widget_osk.h osk_kb_*), so
+ * a chat-only change still cannot move a sign key unnoticed. Full: a 528-wide
+ * grid centred in the frame, 28-px rows 4 apart (tabs = two columns each,
+ * Space = columns 0..4, Backspace = 5..9). Compact: the grid fills the frame
+ * less a side column of w*31/273 (+4 gap), 26-px rows, the four key-set tabs
+ * stacked in the side column beside the three character rows and the utility
+ * row. Was: four/ten/two equal cells across the frame (B1a, faf1d16f). */
 static bool sign_bounds_frozen(int ox, int oy, int width, bool compact, int row,
 							   int col, struct gutil_button_bounds* out) {
 	if(!out || row < 0 || row > 4)
@@ -578,11 +589,20 @@ static bool sign_bounds_frozen(int ox, int oy, int width, bool compact, int row,
 	int cols = row == 0 ? 4 : row == 4 ? 2 : 10;
 	if(col < 0 || col >= cols)
 		return false;
-	int gap = compact ? 2 : 4, rh = compact ? 25 : 28,
-		usable = width - (cols - 1) * gap;
-	int x0 = ox + col * gap + col * usable / cols,
-		x1 = ox + col * gap + (col + 1) * usable / cols;
-	*out = (struct gutil_button_bounds) {x0, oy + row * (rh + gap), x1 - x0, rh};
+	int side = width * 31 / 273;
+	int gw = compact ? width - side - 4 : (width < 528 ? width : 528);
+	int gx = compact ? ox : ox + (width - gw) / 2;
+	int kh = compact ? 26 : 28, pitch = kh + 4, span = gw - 36;
+	if(compact && row == 0) {
+		*out = (struct gutil_button_bounds) {ox + width - side, oy + col * pitch,
+											 side, kh};
+		return true;
+	}
+	int c0 = row == 0 ? 2 * col : row == 4 ? (col ? 5 : 0) : col;
+	int c1 = row == 0 ? 2 * col + 1 : row == 4 ? (col ? 9 : 4) : col;
+	int band = compact ? row - 1 : row;
+	int x0 = gx + 4 * c0 + span * c0 / 10, x1 = gx + 4 * c1 + span * (c1 + 1) / 10;
+	*out = (struct gutil_button_bounds) {x0, oy + band * pitch, x1 - x0, kh};
 	return true;
 }
 
@@ -610,7 +630,7 @@ static void test_sign_unchanged(void) {
 							assert(got.x == want.x && got.y == want.y
 								   && got.width == want.width
 								   && got.height == want.height
-								   && "the sign keyboard moved");
+								   && "the sign keyboard left the shared layout");
 							checked++;
 						}
 	assert(checked > 0);
@@ -1007,7 +1027,7 @@ static void test_text_alias_isolation(void) {
 	press_none();
 	step(&o, &v);
 	press(IB_GUI_CLICK);
-	osk_chat_update_owned(&o, &v, FRAME, true, 80, 264, true,
+	osk_chat_update_owned(&o, &v, FRAME, true, 80, 200, true,
 		&P0, true, &r);
 	assert(strcmp(buf, "ab") == 0 && !r.activated
 		   && "a printable click alias activated the hovered key");
@@ -1015,32 +1035,32 @@ static void test_text_alias_isolation(void) {
 	 * alternative keeps the merged action down and supplies no fresh edge. */
 	hold(IB_GUI_CLICK);
 	mouse_edges[IB_GUI_CLICK] = true;
-	osk_chat_update_owned(&o, &v, FRAME, true, 80, 264, true,
+	osk_chat_update_owned(&o, &v, FRAME, true, 80, 200, true,
 		&P0, true, &r);
 	assert(strcmp(buf, "abq") == 0 && r.activated);
 	mouse_edges[IB_GUI_CLICK] = false;
-	osk_chat_update_owned(&o, &v, FRAME, true, 80, 264, true,
+	osk_chat_update_owned(&o, &v, FRAME, true, 80, 200, true,
 		&P0, true, &r);
 	assert(strcmp(buf, "abq") == 0 && !r.activated);
 	/* This mouse-only edge path must still honor opening/disconnect re-arm. */
 	osk_chat_input_reset(&v);
 	mouse_edges[IB_GUI_CLICK] = true;
 	press(IB_GUI_CLICK);
-	osk_chat_update_owned(&o, &v, FRAME, true, 80, 264, true,
+	osk_chat_update_owned(&o, &v, FRAME, true, 80, 200, true,
 		&P0, true, &r);
 	assert(strcmp(buf, "abq") == 0 && !r.activated);
 	P0.connected = false;
-	osk_chat_update_owned(&o, &v, FRAME, true, 80, 264, true,
+	osk_chat_update_owned(&o, &v, FRAME, true, 80, 200, true,
 		&P0, true, &r);
 	assert(strcmp(buf, "abq") == 0 && !r.activated);
 	P0.connected = true;
-	osk_chat_update_owned(&o, &v, FRAME, true, 80, 264, true,
+	osk_chat_update_owned(&o, &v, FRAME, true, 80, 200, true,
 		&P0, true, &r);
 	assert(strcmp(buf, "abq") == 0 && !r.activated);
 	mouse_edges[IB_GUI_CLICK] = false;
 	press_none(); step(&o, &v);
 	press(IB_GUI_CLICK); mouse_edges[IB_GUI_CLICK] = true;
-	osk_chat_update_owned(&o, &v, FRAME, true, 80, 264, true,
+	osk_chat_update_owned(&o, &v, FRAME, true, 80, 200, true,
 		&P0, true, &r);
 	assert(strcmp(buf, "abqq") == 0 && r.activated);
 	mouse_edges[IB_GUI_CLICK] = false;
@@ -1264,10 +1284,7 @@ static void test_history_clip(void) {
  * wiring here; test_chat_login_script executes its real footer layout below. */
 static void test_screen_footer_wiring(void) {
 	char path[1024];
-	snprintf(path, sizeof path, "%s", __FILE__);
-	char* base = strstr(path, "tests");
-	assert(base);
-	strcpy(base, "source/game/gui/screen_chat.c");
+	TEST_SOURCE_PATH(path, "source/game/gui/screen_chat.c");
 	FILE* f = fopen(path, "rb");
 	assert(f);
 	assert(fseek(f, 0, SEEK_END) == 0);
@@ -1278,13 +1295,22 @@ static void test_screen_footer_wiring(void) {
 	src[size] = 0;
 	fclose(f);
 	assert(strstr(src, "GUTIL_HINT_ALIGN_CENTRE"));
-	assert(strstr(src, "gutil_hint_row_hit(&l.hints"));
+	/* UI card 16: the footer is the game's hint strip under the locked policy
+	 * and NAMES actions only -- no cell is a pointer target and no click is
+	 * forwarded to a key; Send / Cancel are the keyboard's own inline keys,
+	 * decided by the ruled widget path. */
+	assert(strstr(src, "gutil_hint_row_layout_locked("));
+	assert(strstr(src, "screen_ingame_row_band("));
+	assert(!strstr(src, "gutil_hint_row_hit("));
 	assert(strstr(src, "gutil_hint_row_draw(&l.hints)"));
-	assert(strstr(src, "chat_row_key(&l, decision.target, &key)"));
+	assert(!strstr(src, "chat_row_key("));
+	assert(!strstr(src, "gutil_menu_activate_decide("));
+	assert(strstr(src, "osk_chat_update_ruled("));
+	assert(strstr(src, "c->osk.inline_actions = OSK_INLINE_CHAT"));
 	assert(!strstr(src, "gutil_prompt_glyph("));
 	assert(!strstr(src, "gutil_menu_hint("));
 	free(src);
-	puts("  chat kb: centred clickable footer wiring, no in-panel glyph calls 1/1");
+	puts("  chat kb: footer names actions in the game strip, keys decide every click, no in-panel glyph calls 1/1");
 }
 
 /* Pointer page/backspace activations must keep the keyboard's existing edit,

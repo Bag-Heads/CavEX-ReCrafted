@@ -69,7 +69,7 @@ class InspectTests(unittest.TestCase):
             self.assertEqual(result["format"], "legacy-java")
             self.assertEqual(result["totals"]["images"], 2)
 
-    def test_rejects_traversal_absolute_backslash_and_case_collision(self):
+    def test_rejects_traversal_absolute_and_case_collision_normalizes_backslash(self):
         bad_names = ("../escape.png", "/absolute.png", "C:/drive.png")
         with tempfile.TemporaryDirectory() as td:
             for index, name in enumerate(bad_names):
@@ -83,7 +83,7 @@ class InspectTests(unittest.TestCase):
             slash = Path(td) / "slash.zip"
             legacy_zip(slash, {"a/b.png": png((1, 1))})
             slash.write_bytes(slash.read_bytes().replace(b"a/b.png", b"a\\b.png"))
-            self.assertFalse(core.inspect(slash)["ok"])
+            self.assertTrue(core.inspect(slash)["ok"])
             collision = Path(td) / "case.zip"
             legacy_zip(collision, {"GUI/TRAP.PNG": png((256, 256))})
             result = core.inspect(collision)
@@ -407,10 +407,10 @@ class InstallTests(unittest.TestCase):
                     else:
                         destination = self.sd(root)
                     config = {"paths": {"texturepack": "texturepacks/my-look"}, "video": {"fullscreen": True}}
-                    (destination / "config.json").write_text(json.dumps(config))
+                    (core.data_home(destination) / "config.json").write_text(json.dumps(config))
                     result = core.install(prepared, destination, audio_select=True)
                     self.assertTrue(result["ok"], result)
-                    updated = json.loads((destination / "config.json").read_text())
+                    updated = json.loads((core.data_home(destination) / "config.json").read_text())
                     self.assertEqual(updated["paths"]["texturepack"], "texturepacks/my-look")
                     self.assertEqual(updated["video"], config["video"])
                     self.assertEqual(updated["paths"]["audiopack"], "texturepacks/" + result["pack_name"])
@@ -426,13 +426,13 @@ class InstallTests(unittest.TestCase):
             sd = self.sd(root)
             result = core.install(prepared, sd, audio_select=True)
             self.assertTrue(result["ok"], result)
-            raw = (sd / "config.json").read_bytes()
+            raw = (sd / "apps/cavex-recrafted/config.json").read_bytes()
             paths = json.loads(raw)["paths"]
             self.assertEqual(paths["audiopack"], paths["texturepack"])
             second = core.install(prepared, sd, select=False, audio_select=True)
             self.assertTrue(second["ok"], second)
             self.assertFalse(second["selected"])
-            self.assertEqual((sd / "config.json").read_bytes(), raw)
+            self.assertEqual((sd / "apps/cavex-recrafted/config.json").read_bytes(), raw)
 
     def test_unsupported_audio_does_not_publish_empty_pack(self):
         with tempfile.TemporaryDirectory() as td:
@@ -462,21 +462,193 @@ class InstallTests(unittest.TestCase):
 
     def sd(self, root):
         sd = root / "sd"
-        boot = sd / "apps/CavEX/boot.dol"
+        boot = sd / "apps/cavex-recrafted/boot.dol"
         boot.parent.mkdir(parents=True)
-        boot.write_bytes(b"synthetic dol paths.audiopack\x00")
+        boot.write_bytes(b"CavEX: ReCrafted synthetic dol paths.audiopack\x00")
         return sd
+
+    @staticmethod
+    def boot_game_on(pack: Path):
+        """What a game boot leaves in every pack it loads (B40): its own cache
+        under <pack>/.cavewii/ (backdrop bake, plus manifest.cwm and audio)."""
+        backdrop = pack / ".cavewii" / "backdrop"
+        backdrop.mkdir(parents=True)
+        (backdrop / "menu-background.png").write_bytes(png((64, 36)))
+        (backdrop / "menu-background.id").write_bytes(b"bake-id 1\n")
+        (pack / ".cavewii" / "manifest.cwm").write_bytes(b"CWM synthetic")
+
+    def test_reimport_after_game_boot_replaces_and_drops_game_cache(self):
+        # PACKHELPER-BACKDROP-CACHE: the game's .cavewii/ cache is not a hand
+        # edit. Re-importing the same pack after a boot replaces it in place
+        # (no "-2" folder, no "(2)" name) and the stale cache goes with it.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prepared = self.prepare(root)
+            sd = self.sd(root)
+            first = core.install(prepared, sd)
+            self.assertTrue(first["ok"], first)
+            self.boot_game_on(Path(first["path"]))
+            second = core.install(prepared, sd)
+            self.assertTrue(second["ok"], second)
+            self.assertTrue(second.get("replaced"), second)
+            self.assertEqual(first["path"], second["path"])
+            packs = sd / "apps/cavex-recrafted/texturepacks"
+            self.assertEqual([p.name for p in packs.iterdir()], [first["pack_name"]])
+            installed = json.loads((Path(second["path"]) / core.MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.assertNotIn("(2)", installed["name"])
+            self.assertFalse((Path(second["path"]) / ".cavewii").exists())
+            self.assertEqual(list(core.data_home(sd).glob(".cavewii-*")), [])
+
+    def test_updated_pack_after_game_boot_follows_the_same_rule_as_without_cache(self):
+        # v2 (different source bytes) is "different source content" and is
+        # kept beside v1 by the documented policy; the game cache must not
+        # change that outcome either way, and v1's cache stays with v1.
+        outcomes = []
+        for booted in (False, True):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                prepared = self.prepare(root)
+                sd = self.sd(root)
+                first = core.install(prepared, sd)
+                self.assertTrue(first["ok"], first)
+                if booted:
+                    self.boot_game_on(Path(first["path"]))
+                v2 = root / "owned-v2.zip"
+                legacy_zip(v2, {"terrain.png": png((256, 256), (200, 10, 10, 255))})
+                prepared2 = core.prepare(v2, root / "prepared2")
+                self.assertTrue(prepared2["ok"], prepared2)
+                second = core.install(prepared2, sd)
+                self.assertTrue(second["ok"], second)
+                outcomes.append((bool(second.get("replaced")), Path(second["path"]).name,
+                                 sorted(p.name for p in (sd / "apps/cavex-recrafted/texturepacks").iterdir())))
+                if booted:
+                    self.assertTrue((Path(first["path"]) / ".cavewii/backdrop/menu-background.png").is_file())
+        self.assertEqual(outcomes[0], outcomes[1])
+
+    def test_folder_source_booted_by_the_game_has_the_same_identity(self):
+        # A PC player may import a pack folder the game already loaded: its
+        # .cavewii/ cache is neither inventoried, hashed, converted nor noted.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "MyPack"
+            (source / "gui").mkdir(parents=True)
+            (source / "terrain.png").write_bytes(png((256, 256)))
+            (source / "gui/trap.png").write_bytes(png((256, 256), (20, 30, 40, 255)))
+            (source / "pack.txt").write_bytes(b"Test pack\n")
+            clean = core.prepare(source, root / "clean")
+            self.assertTrue(clean["ok"], clean)
+            self.boot_game_on(source)
+            scan = core.inspect(source)
+            self.assertFalse(any(".cavewii" in row["path"].casefold() for row in scan["files"]), scan["files"])
+            booted = core.prepare(source, root / "booted")
+            self.assertTrue(booted["ok"], booted)
+            self.assertEqual(clean["manifest"]["source"], booted["manifest"]["source"])
+            self.assertEqual(clean["manifest"]["files"], booted["manifest"]["files"])
+            self.assertFalse((Path(booted["path"]) / ".cavewii").exists())
+            # The same holds for a zip made from that booted folder (wrapped).
+            zipped = root / "MyPack.zip"
+            with zipfile.ZipFile(zipped, "w") as archive:
+                for path in sorted(source.rglob("*")):
+                    if path.is_file():
+                        archive.write(path, "MyPack/" + path.relative_to(source).as_posix())
+            from_zip = core.prepare(zipped, root / "zipped")
+            self.assertTrue(from_zip["ok"], from_zip)
+            by_path = lambda rows: sorted(rows, key=lambda row: row["path"])
+            self.assertEqual(by_path(clean["manifest"]["files"]), by_path(from_zip["manifest"]["files"]))
+
+    def test_a_regular_file_named_cavewii_is_a_hand_edit_not_the_cache(self):
+        # R67 (1): only the DIRECTORY .cavewii/ is the game's cache. A file a
+        # player added under that name is kept, exactly as base did.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prepared = self.prepare(root)
+            sd = self.sd(root)
+            first = core.install(prepared, sd)
+            self.assertTrue(first["ok"], first)
+            (Path(first["path"]) / ".cavewii").write_bytes(b"handwritten notes")
+            second = core.install(prepared, sd)
+            self.assertTrue(second["ok"], second)
+            self.assertFalse(second.get("replaced"), second)
+            self.assertNotEqual(first["path"], second["path"])
+            self.assertEqual((Path(first["path"]) / ".cavewii").read_bytes(), b"handwritten notes")
+
+    def test_cache_entries_are_still_validated_in_zip_and_folder_sources(self):
+        # R67 (2): excluding the cache from identity/conversion never skips
+        # validation: a case clash inside .cavewii/ is still refused.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "clash.zip"
+            legacy_zip(source, {".cavewii/A.txt": b"1", ".cavewii/a.txt": b"2"})
+            scan = core.inspect(source)
+            self.assertFalse(scan["ok"], scan)
+            self.assertEqual(scan["errors"][0]["code"], "case_collision")
+            result = core.prepare(source, root / "out")
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(result["errors"][0]["code"], "case_collision")
+            # Unsafe paths inside the cache are refused as well.
+            unsafe = root / "unsafe.zip"
+            legacy_zip(unsafe, {".cavewii/../../evil.txt": b"x"})
+            self.assertFalse(core.inspect(unsafe)["ok"])
+
+    def test_zip_identity_is_the_exact_archive_bytes(self):
+        # R67 (3), documented choice: a ZIP's identity is the hash of its
+        # bytes, cache entries included. Excluding entries from a byte hash is
+        # impossible, a re-zip of identical content already changes it (ZIP
+        # timestamps), and a content hash would re-identify every existing
+        # zip import (one "-2" per pack on the first re-import after upgrade).
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plain, cached = root / "plain.zip", root / "cached.zip"
+            legacy_zip(plain)
+            legacy_zip(cached, {".cavewii/backdrop/menu-background.id": b"bake-id 1"})
+            for source in (plain, cached):
+                result = core.prepare(source, root / source.stem)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["manifest"]["source"]["sha256"],
+                                 hashlib.sha256(source.read_bytes()).hexdigest())
+                self.assertFalse(any(".cavewii/" in row["path"] for row in result["manifest"]["files"]))
+
+    def test_recrafted_install_leaves_upstream_and_card_root_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prepared = self.prepare(root)
+            sd = self.sd(root)
+            old = sd / "apps/cavex"
+            old.mkdir()
+            (old / "boot.dol").write_bytes(b"upstream")
+            (old / "config.json").write_bytes(b'{"paths":{"worlds":"saves"}}')
+            (sd / "config.json").write_bytes(b'{"upstream":true}')
+            witnesses = {p: p.read_bytes() for p in (old / "boot.dol", old / "config.json", sd / "config.json")}
+            result = core.install(prepared, sd)
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(Path(result["path"]).is_relative_to(sd / "apps/cavex-recrafted"))
+            self.assertFalse((sd / "texturepacks").exists())
+            self.assertFalse(any(sd.glob(".cavewii-*")))
+            for p, data in witnesses.items():
+                self.assertEqual(p.read_bytes(), data)
+
+    def test_upstream_only_is_not_a_recrafted_destination(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old = root / "apps/cavex"
+            old.mkdir(parents=True)
+            (old / "boot.dol").write_bytes(b"upstream paths.audiopack\x00")
+            before = list(root.rglob("*"))
+            with self.assertRaises(core.PackError):
+                core.validate_destination(root, select=False)
+            self.assertEqual(list(root.rglob("*")), before)
 
     def test_older_game_cannot_silently_change_audio(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             prepared = self.prepare(root)
             sd = self.sd(root)
-            (sd / "apps/CavEX/boot.dol").write_bytes(b"old game")
+            (sd / "apps/cavex-recrafted/boot.dol").write_bytes(b"CavEX: ReCrafted old game")
             result = core.install(prepared, sd)
             self.assertFalse(result["ok"])
             self.assertEqual(result["errors"][0]["code"], "game_update_required")
-            self.assertFalse((sd / "config.json").exists())
+            self.assertFalse((sd / "apps/cavex-recrafted/config.json").exists())
             self.assertTrue(core.install(prepared, sd, select=False)["ok"])
 
     def test_no_boot_returns_instructions_and_changes_nothing(self):
@@ -489,7 +661,7 @@ class InstallTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertEqual(result["errors"][0]["code"], "game_not_installed")
             self.assertTrue(result["instructions"])
-            self.assertFalse((sd / "texturepacks").exists())
+            self.assertFalse((sd / "apps/cavex-recrafted/texturepacks").exists())
 
     def test_install_unique_hash_verified_and_config_preserved(self):
         with tempfile.TemporaryDirectory() as td:
@@ -498,7 +670,7 @@ class InstallTests(unittest.TestCase):
             sd = self.sd(root)
             original = {"paths": {"texturepack": "texturepacks/old"},
                         "unrelated": {"keep": [1, 2, 3]}}
-            (sd / "config.json").write_text(json.dumps(original), encoding="utf-8")
+            (sd / "apps/cavex-recrafted/config.json").write_text(json.dumps(original), encoding="utf-8")
             first = core.install(prepared, sd)
             second = core.install(prepared, sd, audio_select=True)
             self.assertTrue(first["ok"], first)
@@ -506,15 +678,15 @@ class InstallTests(unittest.TestCase):
             # Same pack imported twice: ONE folder, replaced (2026-10-30 audit).
             self.assertEqual(first["path"], second["path"])
             self.assertTrue(second.get("replaced"))
-            self.assertEqual(sorted(p.name for p in (sd / "texturepacks").iterdir()),
+            self.assertEqual(sorted(p.name for p in (sd / "apps/cavex-recrafted/texturepacks").iterdir()),
                              [second["pack_name"]])
             self.assertEqual(list(sd.glob(".cavewii-*")), [])
-            config = json.loads((sd / "config.json").read_text(encoding="utf-8"))
+            config = json.loads((sd / "apps/cavex-recrafted/config.json").read_text(encoding="utf-8"))
             self.assertEqual(config["unrelated"], original["unrelated"])
             self.assertEqual(config["paths"]["texturepack"], "texturepacks/" + second["pack_name"])
             self.assertEqual(config["paths"]["audiopack"], "texturepacks/old")
             self.assertTrue(any("no imported audio" in warning for warning in second["warnings"]))
-            backup = json.loads((sd / "config.json.pack-helper.bak").read_text(encoding="utf-8"))
+            backup = json.loads((sd / "apps/cavex-recrafted/config.json.pack-helper.bak").read_text(encoding="utf-8"))
             self.assertEqual(backup["paths"]["audiopack"], "texturepacks/old")
 
     def test_never_overwrites_a_backup_it_did_not_write(self):
@@ -524,21 +696,21 @@ class InstallTests(unittest.TestCase):
             root = Path(td)
             prepared = self.prepare(root)
             sd = self.sd(root)
-            (sd / "config.json").write_text(
+            (sd / "apps/cavex-recrafted/config.json").write_text(
                 json.dumps({"paths": {"texturepack": "texturepacks/old"}}), encoding="utf-8")
             foreign = b'{"someone": "elses backup"}'
-            (sd / "config.json.bak").write_bytes(foreign)
+            (sd / "apps/cavex-recrafted/config.json.bak").write_bytes(foreign)
             result = core.install(prepared, sd)
             self.assertTrue(result["ok"], result)
-            self.assertEqual((sd / "config.json.bak").read_bytes(), foreign)
-            helper_backup = sd / "config.json.pack-helper.bak"
+            self.assertEqual((sd / "apps/cavex-recrafted/config.json.bak").read_bytes(), foreign)
+            helper_backup = sd / "apps/cavex-recrafted/config.json.pack-helper.bak"
             self.assertEqual(result["config"]["backup"], str(helper_backup))
             self.assertEqual(
                 json.loads(helper_backup.read_text(encoding="utf-8"))["paths"]["texturepack"],
                 "texturepacks/old")
             # A second install replaces only the helper's own copy.
             core.install(prepared, sd)
-            self.assertEqual((sd / "config.json.bak").read_bytes(), foreign)
+            self.assertEqual((sd / "apps/cavex-recrafted/config.json.bak").read_bytes(), foreign)
 
     def test_prefix_collision_checks_every_pair_not_just_neighbours(self):
         # L7: "a", "a-x", "a/b" sorts with "a-x" between the colliding pair,
@@ -565,7 +737,7 @@ class InstallTests(unittest.TestCase):
             with mock.patch.object(core.shutil, "copyfile", side_effect=OSError(errno.ENOSPC, "full")):
                 result = core.install(prepared, sd)
             self.assertFalse(result["ok"])
-            packs = sd / "texturepacks"
+            packs = sd / "apps/cavex-recrafted/texturepacks"
             self.assertEqual(list(packs.iterdir()), [])
             self.assertFalse(any(p.name.startswith(".cavewii-install-") for p in sd.iterdir()))
 
@@ -574,7 +746,7 @@ class InstallTests(unittest.TestCase):
             root = Path(td)
             prepared = self.prepare(root)
             sd = self.sd(root)
-            config_path = sd / "config.json"
+            config_path = sd / "apps/cavex-recrafted/config.json"
             config_path.write_text('{"paths":{"texturepack":"assets"}}', encoding="utf-8")
             real_load = core._load_config
 
@@ -599,19 +771,19 @@ class InstallTests(unittest.TestCase):
             root = Path(td)
             prepared = self.prepare(root)
             sd = self.sd(root)
-            config_path = sd / "config.json"
+            config_path = sd / "apps/cavex-recrafted/config.json"
             config_path.write_text("{broken", encoding="utf-8")
             backup = {"paths": {"texturepack": "texturepacks/safe"}, "keep": 9}
-            (sd / "config.json.bak").write_text(json.dumps(backup), encoding="utf-8")
+            (sd / "apps/cavex-recrafted/config.json.bak").write_text(json.dumps(backup), encoding="utf-8")
             result = core.install(prepared, sd)
             self.assertTrue(result["ok"], result)
             self.assertTrue(result["config"]["recovered_from_backup"])
             updated = json.loads(config_path.read_text(encoding="utf-8"))
             self.assertEqual(updated["keep"], 9)
             self.assertEqual(updated["paths"]["audiopack"], "texturepacks/safe")
-            self.assertEqual(json.loads((sd / "config.json.bak").read_text()), backup)
+            self.assertEqual(json.loads((sd / "apps/cavex-recrafted/config.json.bak").read_text()), backup)
             # The unreadable original survives, byte-for-byte...
-            corrupt = sd / "config.json.pack-helper.corrupt"
+            corrupt = sd / "apps/cavex-recrafted/config.json.pack-helper.corrupt"
             self.assertEqual(corrupt.read_bytes(), b"{broken")
             self.assertEqual(result["config"]["corrupt_copy"], str(corrupt))
             # ...and the player is told, rather than losing settings silently.
@@ -626,16 +798,16 @@ class InstallTests(unittest.TestCase):
             root = Path(td)
             prepared = self.prepare(root)
             sd = self.sd(root)
-            config_path = sd / "config.json"
+            config_path = sd / "apps/cavex-recrafted/config.json"
             config_path.write_text("{broken", encoding="utf-8")
-            (sd / "config.json.bak").write_text(
+            (sd / "apps/cavex-recrafted/config.json.bak").write_text(
                 json.dumps({"totally": "unrelated"}), encoding="utf-8")
             result = core.install(prepared, sd)
             self.assertFalse(result["ok"])
             self.assertEqual(result["errors"][0]["code"], "config_invalid")
             # The pack still installed, and the corrupt original is preserved.
             self.assertTrue(Path(result["path"]).is_dir())
-            self.assertEqual((sd / "config.json.pack-helper.corrupt").read_bytes(),
+            self.assertEqual((sd / "apps/cavex-recrafted/config.json.pack-helper.corrupt").read_bytes(),
                              b"{broken")
 
     def test_helper_backup_is_preferred_over_the_generic_one(self):
@@ -643,11 +815,11 @@ class InstallTests(unittest.TestCase):
             root = Path(td)
             prepared = self.prepare(root)
             sd = self.sd(root)
-            (sd / "config.json").write_text("{broken", encoding="utf-8")
-            (sd / "config.json.bak").write_text(
+            (sd / "apps/cavex-recrafted/config.json").write_text("{broken", encoding="utf-8")
+            (sd / "apps/cavex-recrafted/config.json.bak").write_text(
                 json.dumps({"paths": {"texturepack": "texturepacks/stale"}}),
                 encoding="utf-8")
-            (sd / "config.json.pack-helper.bak").write_text(
+            (sd / "apps/cavex-recrafted/config.json.pack-helper.bak").write_text(
                 json.dumps({"paths": {"texturepack": "texturepacks/mine"}}),
                 encoding="utf-8")
             result = core.install(prepared, sd)
@@ -664,6 +836,7 @@ def client_jar(path, drop=(), replace=None):
     replace = replace or {}
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("a.class", b"\xca\xfe\xba\xbe")
+        archive.writestr("net/minecraft/client/Minecraft.class", b"\xca\xfe\xba\xbe")
         archive.writestr("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n")
         if "title/splashes.txt" not in drop:
             archive.writestr("title/splashes.txt", b"Synthetic splash!\r\nAnother \xff splash\n")
@@ -680,6 +853,39 @@ def client_jar(path, drop=(), replace=None):
 class JarImportAuditTests(unittest.TestCase):
     """2026-10-30 jar-import audit: F1/F9 config location, F2/F5/F8
     validation, F3 colour maps + HUD composite, clear messages."""
+
+    def test_boat_texture_reaches_prepared_jar_and_hd_pack(self):
+        for jar_input in (True, False):
+            with self.subTest(jar=jar_input), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                source = root / ("beta.jar" if jar_input else "pack.zip")
+                boat = png((64, 32) if jar_input else (128, 64), (13, 71, 199, 255))
+                if jar_input:
+                    client_jar(source, replace={"item/boat.png": boat})
+                    with zipfile.ZipFile(source) as archive:
+                        self.assertEqual(archive.read("item/boat.png"), boat)
+                else:
+                    legacy_zip(source, {"item/boat.png": boat})
+                result = core.prepare(source, root / "prepared")
+                self.assertTrue(result["ok"], result)
+                output = Path(result["path"]) / "item/boat.png"
+                self.assertTrue(output.is_file())
+                self.assertIn("item/boat.png", [r["path"] for r in result["manifest"]["files"]])
+                if jar_input:
+                    self.assertEqual(output.read_bytes(), boat)
+                with Image.open(output) as image:
+                    self.assertEqual(image.size, (64, 32))
+                    self.assertEqual(image.convert("RGBA").getpixel((12, 8)), (13, 71, 199, 255))
+
+    def test_client_jar_missing_boat_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "missing-boat.jar"
+            client_jar(source, drop=("item/boat.png",))
+            result = core.prepare(source, root / "prepared")
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(result["errors"][0]["code"], "incomplete_jar")
+            self.assertEqual(result["errors"][0]["path"], "item/boat.png")
 
     def test_install_preserves_optional_jar_splashes(self):
         for missing in (False, True):
@@ -715,9 +921,9 @@ class JarImportAuditTests(unittest.TestCase):
 
     def sd(self, root, configs=True):
         sd = root / "sd"
-        app = sd / "apps/CavEX"
+        app = sd / "apps/cavex-recrafted"
         app.mkdir(parents=True)
-        (app / "boot.dol").write_bytes(b"synthetic dol paths.audiopack\x00")
+        (app / "boot.dol").write_bytes(b"CavEX: ReCrafted synthetic dol paths.audiopack\x00")
         default = {"paths": {"texturepack": "assets", "worlds": "saves"},
                    "input": {"wiimote": {"jump": 3}}, "video": {"vsync": True}}
         for folder in (sd, app):
@@ -727,7 +933,7 @@ class JarImportAuditTests(unittest.TestCase):
                 (folder / "config.json").write_text(json.dumps(mine), encoding="utf-8")
         return sd
 
-    def test_extracted_incomplete_client_jar_is_refused_by_name(self):
+    def test_extracted_client_code_is_refused_as_non_pack(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             jar = root / "missing-zombie.jar"
@@ -737,8 +943,9 @@ class JarImportAuditTests(unittest.TestCase):
                 archive.extractall(extracted)
             result = core.prepare(extracted, root / "prepared")
             self.assertFalse(result["ok"], result)
-            self.assertEqual(result["errors"][0]["code"], "incomplete_jar")
-            self.assertEqual(result["errors"][0]["path"], "mob/zombie.png")
+            self.assertEqual(result["errors"][0]["code"], "minecraft_game_code")
+            self.assertIn("contains Minecraft game code, not a texture pack",
+                          result["errors"][0]["message"])
 
     def test_full_client_jar_keeps_colour_maps_hud_and_anim(self):
         with tempfile.TemporaryDirectory() as td:
@@ -840,13 +1047,13 @@ class JarImportAuditTests(unittest.TestCase):
             result = core.install(prepared, sd)
             self.assertTrue(result["ok"], result)
             pack = "texturepacks/" + result["pack_name"]
-            for folder in (sd / "apps/CavEX", sd):
+            for folder in (sd / "apps/cavex-recrafted",):
                 config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
                 self.assertEqual(config["paths"]["texturepack"], pack, folder)
                 # Merged, never replaced: the player's own keys survive.
                 self.assertEqual(config["mine"], {"where": folder.name})
                 self.assertEqual(config["input"], {"wiimote": {"jump": 3}})
-            self.assertEqual(len(result["configs"]), 2)
+            self.assertEqual(len(result["configs"]), 1)
 
     def test_missing_config_starts_from_the_shipped_default(self):
         with tempfile.TemporaryDirectory() as td:
@@ -855,7 +1062,7 @@ class JarImportAuditTests(unittest.TestCase):
             sd = self.sd(root, configs=False)
             result = core.install(prepared, sd)
             self.assertTrue(result["ok"], result)
-            for folder in (sd / "apps/CavEX", sd):
+            for folder in (sd / "apps/cavex-recrafted",):
                 config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
                 self.assertEqual(config["paths"]["texturepack"], "texturepacks/" + result["pack_name"])
                 self.assertEqual(config["paths"]["worlds"], "saves")
@@ -870,7 +1077,7 @@ class JarImportAuditTests(unittest.TestCase):
                 leftover.unlink()
             result = core.install(prepared, sd)
             self.assertTrue(result["ok"], result)
-            config = json.loads((sd / "apps/CavEX/config.json").read_text(encoding="utf-8"))
+            config = json.loads((sd / "apps/cavex-recrafted/config.json").read_text(encoding="utf-8"))
             shipped = json.loads((Path(core.__file__).resolve().parents[2] / "config_wii.json")
                                  .read_text(encoding="utf-8-sig"))
             self.assertGreater(len(config), 1)
@@ -881,8 +1088,8 @@ class JarImportAuditTests(unittest.TestCase):
             root = Path(td)
             prepared = self._prepared(root)
             sd = self.sd(root)
-            locked = sd / "config.json"
-            app_before = (sd / "apps/CavEX/config.json").read_bytes()
+            locked = sd / "apps/cavex-recrafted/config.json"
+            app_before = (sd / "apps/cavex-recrafted/config.json").read_bytes()
             os.chmod(locked, 0o444)
             try:
                 result = core.install(prepared, sd)
@@ -893,14 +1100,14 @@ class JarImportAuditTests(unittest.TestCase):
             self.assertIn("untick Read-only", result["errors"][0]["message"])
             self.assertNotIn("WinError", result["errors"][0]["message"])
             # Planned first: the writable app config was not changed either.
-            self.assertEqual((sd / "apps/CavEX/config.json").read_bytes(), app_before)
+            self.assertEqual((sd / "apps/cavex-recrafted/config.json").read_bytes(), app_before)
 
     def test_player_folders_with_other_names_are_never_touched(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             prepared = self._prepared(root)
             sd = self.sd(root)
-            mine = sd / "texturepacks" / "My Beta look"
+            mine = sd / "apps/cavex-recrafted/texturepacks" / "My Beta look"
             mine.mkdir(parents=True)
             (mine / "terrain.png").write_bytes(b"player's own")
             result = core.install(prepared, sd)
@@ -1083,7 +1290,7 @@ class SoundImportAuditTests(unittest.TestCase):
             with mock.patch.object(_sys, "argv", argv):
                 self.assertEqual(cli.main(), 0)
             pack = "texturepacks/" + prepared["name"]
-            for folder in (sd / "apps/CavEX", sd):
+            for folder in (sd / "apps/cavex-recrafted",):
                 paths = json.loads((folder / "config.json").read_text(encoding="utf-8"))["paths"]
                 self.assertEqual(paths["audiopack"], pack, folder)
                 self.assertEqual(paths["texturepack"], pack, folder)
@@ -1195,12 +1402,9 @@ class AutoFindAndNameTests(unittest.TestCase):
             # minecraft.jar is still "Beta 1.7.3", never "minecraft".
             self.assertEqual(result["name"], core.BETA_PACK_NAME)
 
-    def test_beta_jar_pack_is_beta_1_7_3_and_replaces_every_earlier_import(self):
-        """Folder "Beta-1.7.3" (no space, same as the in-game importer), shown
-        as "Beta 1.7.3" via the manifest's display_name. Earlier Beta imports
-        ("Beta 1.7.3", "minecraft", "b1.7.3-<hash>", the command line's
-        lowercase "beta-1.7.3") are REPLACED, never merged; a player's other
-        folders and helper leftovers under other names are not."""
+    def test_beta_jar_name_and_reimport_preserve_unverified_earlier_imports(self):
+        """T3 lead decision: even Beta imports need content identity and an
+        intact tree before replacement. Older manifests cannot prove either."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             jar = root / "minecraft.jar"
@@ -1210,7 +1414,7 @@ class AutoFindAndNameTests(unittest.TestCase):
             # The in-game list shows the manifest "name" (beta_import.c).
             self.assertEqual(prepared["manifest"]["name"], "Beta 1.7.3")
             sd = JarImportAuditTests.sd(self, root)
-            packs = sd / "texturepacks"
+            packs = sd / "apps/cavex-recrafted/texturepacks"
             for old in ("Beta 1.7.3", "minecraft", "b1.7.3-f3268c66ea", "beta-1.7.3"):
                 (packs / old).mkdir(parents=True)
                 (packs / old / "stale.png").write_bytes(b"old")
@@ -1220,29 +1424,27 @@ class AutoFindAndNameTests(unittest.TestCase):
             (leftover / core.MANIFEST_NAME).write_text("{}", encoding="utf-8")
             result = core.install(prepared, sd)
             self.assertTrue(result["ok"], result)
-            self.assertEqual(result["pack_name"], "Beta-1.7.3")
-            self.assertEqual(sorted(p.name for p in packs.iterdir()),
-                             ["Beta-1.7.3", "b1.7.3-copy-0123456789"])
-            self.assertFalse((packs / "Beta-1.7.3" / "stale.png").exists())  # replaced, not merged
-            manifest = json.loads((packs / "Beta-1.7.3" / core.MANIFEST_NAME).read_text(encoding="utf-8"))
-            self.assertEqual(manifest["name"], "Beta 1.7.3")
-            for folder in (sd / "apps/CavEX", sd):
+            self.assertEqual(result["pack_name"], "Beta-1.7.3-2")
+            for old in ("Beta 1.7.3", "minecraft", "b1.7.3-f3268c66ea", "beta-1.7.3"):
+                self.assertEqual((packs / old / "stale.png").read_bytes(), b"old")
+            manifest = json.loads((Path(result["path"]) / core.MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["name"], "Beta 1.7.3 (2)")
+            for folder in (sd / "apps/cavex-recrafted",):
                 config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
-                self.assertEqual(config["paths"]["texturepack"], "texturepacks/Beta-1.7.3")
+                self.assertEqual(config["paths"]["texturepack"], "texturepacks/Beta-1.7.3-2")
             self.assertEqual(result["old_imports"], ["b1.7.3-copy-0123456789"])
             again = core.install(prepared, sd, remove_old=True)
             self.assertTrue(again["ok"], again)
             self.assertEqual(again["removed_old"], ["b1.7.3-copy-0123456789"])
-            self.assertEqual([p.name for p in packs.iterdir()], ["Beta-1.7.3"])
-            # A same-folder pack the helper did not write is kept, renamed.
-            (packs / "Beta-1.7.3" / core.MANIFEST_NAME).unlink()
-            (packs / "minecraft").mkdir()
-            (packs / "minecraft" / "terrain.png").write_bytes(b"player's raw unzip")
+            self.assertEqual(again["path"], result["path"])
+            self.assertTrue(again["replaced"])
+            # An edited helper import stays in place; the next intact copy is reused.
+            (Path(again["path"]) / core.MANIFEST_NAME).unlink()
             third = core.install(prepared, sd)
             self.assertTrue(third["ok"], third)
-            self.assertEqual(third["kept_as"], "Beta-1.7.3-old")
-            self.assertEqual(sorted(p.name for p in packs.iterdir()),
-                             ["Beta-1.7.3", "Beta-1.7.3-old", "minecraft"])
+            self.assertEqual(third["pack_name"], "Beta-1.7.3-3")
+            self.assertTrue(Path(again["path"]).is_dir())
+            self.assertEqual(core.install(prepared, sd)["path"], third["path"])
             no_game = root / "empty-card"
             no_game.mkdir()
             missing = core.install(prepared, no_game)

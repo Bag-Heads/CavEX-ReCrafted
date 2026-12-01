@@ -73,6 +73,15 @@ tps_light_callback world_tps_light;
 #include "server_local_state.h" // full server state (split from server_local.h)
 #include "server_spawner.h"
 #include "server_world.h"
+
+struct server_chunk_load_refusal {
+	w_coord_t x, z;
+	uint8_t attempts;
+	bool notice_sent;
+	bool failure_sent;
+	char reason[128];
+	struct server_chunk_load_refusal* next;
+};
 #ifdef PLATFORM_WII
 #include "save_path.h"
 #endif
@@ -201,6 +210,12 @@ void server_world_work_stats(uint32_t out[14]) {
 		out[i] = __atomic_load_n(&s_deep_us[i], __ATOMIC_RELAXED);
 	region_archive_work_stats(out + 8);
 }
+/* MAPFILL S0 (2026-11-06): per-stage chunk-work cost for the once-per-second
+ * "chunk_cost" telemetry event (hw_telemetry.h). Measurement only: a clock
+ * read and a counter add per stage; no branch below depends on it. */
+#define CC_DIM(w) ((w)->dimension == WORLD_DIM_NETHER ? 1u : 0u)
+#define CC_US(start) ((uint32_t)time_diff_us((start), time_get()))
+static uint32_t s_cc_populates_done; /* completed quadrant populates, for pops-per-call */
 static ptime_t deep_start(void) { return s_deep_profile_enabled ? time_get() : (ptime_t){0}; }
 static void deep_end(int part, ptime_t start) {
 	if(s_deep_profile_enabled)
@@ -475,7 +490,7 @@ void server_world_chunk_destroy(struct server_chunk* sc) {
 struct server_world_populate_scratch*
 server_world_populate_scratch_create(void) {
 	struct server_world_populate_scratch* storage
-		= mem2_tag(mem2_alloc(QUAD_POPULATE_SCRATCH_BYTES), QUAD_POPULATE_SCRATCH_BYTES, CARVE_POPULATE);
+		= mem2_tag(mem2_alloc_tagged(QUAD_POPULATE_SCRATCH_BYTES, CARVE_POPULATE), QUAD_POPULATE_SCRATCH_BYTES, CARVE_POPULATE);
 	if(storage) {
 		storage->attached = false;
 		storage->in_use = false;
@@ -521,6 +536,10 @@ static void server_world_create_impl(
 	/* Never read prior standalone storage. Owner slots are initialized by
 	 * server_local before any constructor or observer runs. */
 	w->session = session;
+	w->recovery_rebuilt = w->recovery_saved = 0;
+	w->recovery_rebuilt_notified = w->recovery_saved_notified = 0;
+	w->recovery_last_tick = 0;
+	w->recovery_load_refusals = NULL;
 	w->world_index = slot;
 	const bool inherited_stop = session && server_local_light_stopped(session);
 	/* Import existing legacy/publication state before exposing any new slot.
@@ -580,9 +599,9 @@ static void server_world_create_impl(
 	w->superflat = superflat;
 	w->editing_blocks = false; // Beta World.editingBlocks default
 	/* G9: an empty pending-light queue (server_world_light_free on destroy). */
-	w->light_seeds = NULL;
-	w->light_undo = NULL;
-	w->light_pins = NULL;
+	memset(&w->light_seeds, 0, sizeof w->light_seeds);
+	memset(&w->light_undo, 0, sizeof w->light_undo);
+	memset(&w->light_pins, 0, sizeof w->light_pins);
 	w->light_seed_n = w->light_seed_cap = 0;
 	w->generation_light_pages = NULL;
 	w->generation_light_backing = NULL;
@@ -594,8 +613,17 @@ static void server_world_create_impl(
 	w->light_undo_n = w->light_undo_cap = 0;
 	w->light_pin_n = w->light_pin_cap = 0;
 	w->light_resv_seeds = w->light_resv_cols = 0;
+	/* LIGHT-QUEUE-CARVE-STOP: reserve the page floor now, before display
+	 * lists fill the carve. A short floor never stops the world; it is
+	 * retried at the post-drain boundary's episode points. */
 	lighting_drain_queue_init(&w->light_frontier);
 	w->light_frontier_live = false;
+	w->light_frontier_busy = false;
+	w->light_frontier_quiet = 0;
+	w->light_floor_short_ticks = 0;
+	/* A short floor here is not an error: the world simulates with what it
+	 * holds and the tick boundary retries it (server_local_light_floor_boundary). */
+	(void)server_world_light_floor_ensure(w);
 	w->light_gen_hold = false;
 	w->light_gen_hold_age = 0;
 	w->light_gen_hold_x = w->light_gen_hold_z = 0;
@@ -829,6 +857,11 @@ static void server_world_destroy_impl(struct server_world* w, bool persist) {
 	server_world_chunk_cache_invalidate(w); // every chunk is gone
 	dict_server_chunks_clear(w->chunks);
 	dict_far_sent_clear(w->far_sent);
+	while(w->recovery_load_refusals) {
+		struct server_chunk_load_refusal* next = w->recovery_load_refusals->next;
+		free(w->recovery_load_refusals);
+		w->recovery_load_refusals = next;
+	}
 	/* m*lib's clear frees the index array and leaves index == NULL. Retract the
 	 * permission BEFORE anything else can observe the world again: from here to
 	 * the next create, reading `chunks` is a NULL dereference. */
@@ -1422,6 +1455,7 @@ static void server_world_light_set_light(void* user, w_coord_t x, w_coord_t y,
 #endif
 }
 
+static bool server_beta_light_near(struct server_world* w, int x, int z);
 #include "server_light_kernel.inc"
 #ifdef CAVEWII_SERVER_LOCAL_TEST
 lighting_drain_kernel_fn server_world_test_light_flood_override;
@@ -1617,8 +1651,6 @@ void server_world_light_drain_last(struct server_world_light_drain_rec* out) {
 	if(out)
 		*out = s_light_drain_last;
 }
-/* Queue / frontier bytes kept across ticks (more is freed after a drain). */
-#define SERVER_WORLD_LIGHT_SCRATCH_KEEP ((size_t)16384)
 
 void server_world_light_stats(struct server_world_light_stats* out) {
 	if(out)
@@ -1661,12 +1693,25 @@ static unsigned server_world_light_slot(const struct server_world* w) {
 /* Re-account w's allocated queue storage (after a grow, every flood --
  * completed or stopped -- and a drain's trim): each array's capacity peak
  * separately, the frontier (flood scratch) peak, and the totals. */
+/* LIGHT-QUEUE-CARVE-STOP: the REAL requested bytes of one paged buffer:
+ * whole 4 KiB pages (page slack included: 56 x 72 B undo entries use 4,032)
+ * and its directory sub-tables (the top directory is inline in the world). */
+static size_t server_world_light_pages_bytes(const struct server_light_pages* p) {
+	return p->pages * SERVER_LIGHT_PAGE_BYTES
+		+ p->subs * SERVER_LIGHT_SUB_PAGES * sizeof(void*);
+}
+size_t server_world_light_held_bytes(const struct server_world* w) {
+	return server_world_light_pages_bytes(&w->light_seeds)
+		+ server_world_light_pages_bytes(&w->light_undo)
+		+ server_world_light_pages_bytes(&w->light_pins)
+		+ stack_storage_bytes(&w->light_frontier); /* pages + headers + owner */
+}
 static void server_world_light_account(struct server_world* w) {
 	const unsigned k = server_world_light_slot(w);
-	const size_t sb = w->light_seed_cap * sizeof *w->light_seeds;
-	const size_t ub = w->light_undo_cap * sizeof *w->light_undo;
-	const size_t pb = w->light_pin_cap * sizeof *w->light_pins;
-	const size_t fb = lighting_drain_queue_bytes(&w->light_frontier);
+	const size_t sb = server_world_light_pages_bytes(&w->light_seeds);
+	const size_t ub = server_world_light_pages_bytes(&w->light_undo);
+	const size_t pb = server_world_light_pages_bytes(&w->light_pins);
+	const size_t fb = stack_storage_bytes(&w->light_frontier);
 	const uint32_t b32 = server_world_light_u32(sb + ub + pb + fb);
 	s_light_hb.bytes[k] = b32;
 	if(b32 > s_light_hb.peak[k])
@@ -1772,12 +1817,17 @@ void server_world_test_light_trial_eager(bool on) {
 	s_light_trial_eager_test = on;
 }
 #endif
-void server_world_stop_simulation(struct server_world* w, uint8_t reason) {
+static void server_world_stop_simulation_detail(struct server_world* w,
+	uint8_t reason, const char* site, uint32_t line, struct hw_light_stop detail) {
 	if(!w || w->light_fault_accounted) return;
 	const bool already_stopped = w->simulation_stopped;
 	/* Import a legacy first cause; a peer stop is not a new fault origin. */
 	if(!w->light_fault || w->light_fault_reason == SERVER_LIGHT_FAULT_NONE)
 		w->light_fault_reason = reason;
+	detail.reason = w->light_fault_reason;
+	detail.line = line;
+	snprintf(detail.site, sizeof detail.site, "%s", site);
+	hw_telemetry_light_stop(&detail);
 	w->light_fault = true;
 	w->light_fault_accounted = true;
 	w->simulation_stopped = true;
@@ -1795,6 +1845,12 @@ void server_world_stop_simulation(struct server_world* w, uint8_t reason) {
 	if(server_world_test_light_fault_hook)
 		server_world_test_light_fault_hook(w);
 #endif
+}
+
+void server_world_stop_simulation_at(struct server_world* w, uint8_t reason,
+	const char* site, uint32_t line) {
+	server_world_stop_simulation_detail(w, reason, site, line,
+		(struct hw_light_stop){0});
 }
 
 /* Slow server-thread import; never used in a hot neighbour loop. */
@@ -1825,26 +1881,287 @@ bool server_world_light_halted(const struct server_world* w) {
 	return w->simulation_stopped || session_stopped;
 }
 
-static bool server_world_light_grow(void** buf, size_t* cap, size_t need,
-									size_t elem) {
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+static size_t s_light_alloc_cap_test; /* 0 = off */
+static size_t s_light_alloc_n_test, s_light_alloc_max_test;
+static size_t s_light_alloc_attempts_test; /* every request, served or refused */
+size_t server_world_test_light_alloc_attempts(void) {
+	return s_light_alloc_attempts_test + stack_test_strict_alloc_attempts();
+}
+void server_world_test_light_alloc_stats(size_t* seed_n, size_t* seed_max,
+	size_t* front_n, size_t* front_max) {
+	*seed_n = s_light_alloc_n_test;
+	*seed_max = s_light_alloc_max_test;
+	stack_test_strict_alloc_stats(front_n, front_max);
+}
+void server_world_test_light_alloc_cap(size_t max_bytes) {
+	s_light_alloc_cap_test = max_bytes;
+	s_light_alloc_n_test = s_light_alloc_max_test = 0;
+	stack_test_strict_alloc_cap(max_bytes); /* the drain frontier too */
+}
+#endif
+/* One strict-carve allocation of gameplay light storage. The test cap models
+ * a fragmented carve: any single request above it is refused, as the real
+ * carve refuses a request above its largest free extent. */
+static size_t s_light_max_pages_test; /* 0 = SERVER_LIGHT_MAX_PAGES */
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+void server_world_test_light_max_pages(size_t pages) {
+	s_light_max_pages_test = pages < SERVER_LIGHT_MAX_PAGES ? pages : 0;
+}
+#endif
+static size_t server_world_light_max_pages(void) {
+	return s_light_max_pages_test ? s_light_max_pages_test : SERVER_LIGHT_MAX_PAGES;
+}
+static void* server_world_light_alloc(size_t bytes) {
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+	s_light_alloc_attempts_test++;
+	if(s_light_alloc_cap_test && bytes > s_light_alloc_cap_test)
+		return NULL;
+	if(s_light_alloc_cap_test) {
+		s_light_alloc_n_test++;
+		if(bytes > s_light_alloc_max_test) s_light_alloc_max_test = bytes;
+	}
+#endif
+	return mem2_alloc_strict_tagged(bytes, MEM2_T_SRV_MISC);
+}
+
+/* LIGHT-QUEUE-CARVE-STOP: grow one paged buffer to hold `need` entries.
+ * Storage only: pages are appended, existing pages never move, so entry order
+ * and contents are exactly those of the old contiguous array. Every
+ * allocation is one 4 KiB page (or a small page table), never a large
+ * contiguous block. A refusal keeps every page already held (capacity only)
+ * and refuses through the existing lossless fault path; it never truncates
+ * seeds or publishes a partial light drain. */
+static bool server_world_light_grow(struct server_light_pages* p, size_t* cap,
+	size_t need, size_t per_page, size_t elem, struct hw_light_stop* detail,
+	uint32_t buffer) {
 	if(need <= *cap)
 		return true;
-	size_t nc = *cap ? *cap : 16;
-	while(nc < need)
-		nc *= 2;
-	void* nb = realloc(*buf, nc * elem);
-	if(!nb)
+	detail->buffer = buffer;
+	detail->capacity = server_world_light_u32(*cap * elem);
+	detail->requested = server_world_light_u32(need * elem);
+	detail->result = 2; /* bound refused before any allocator call */
+	const size_t limit = MEM2_HEAP_SIZE;
+	if(!elem || need > limit / elem) {
+		HW_MEM2_REFUSAL();
+		fprintf(stderr, "[light] scratch bound refused (%zu x %zu)\n", need, elem);
 		return false;
-	*buf = nb;
-	*cap = nc;
+	}
+	const size_t pages = (need + per_page - 1) / per_page;
+	detail->requested = server_world_light_u32(pages * per_page * elem);
+	if(pages > server_world_light_max_pages()) {
+		HW_MEM2_REFUSAL();
+		fprintf(stderr, "[light] page directory bound refused (%zu pages > %zu)\n",
+			pages, server_world_light_max_pages());
+		return false; /* result 2: the bound, before any allocator call */
+	}
+	while(p->pages < pages) {
+		if(p->pages / SERVER_LIGHT_SUB_PAGES == p->subs) {
+			void** sub = server_world_light_alloc(SERVER_LIGHT_SUB_PAGES * sizeof *sub);
+			if(!sub) {
+				detail->result = 1;
+				HW_MEM2_REFUSAL();
+				fprintf(stderr, "[light] strict MEM2 page sub-table refused (%zu bytes)\n",
+					SERVER_LIGHT_SUB_PAGES * sizeof *sub);
+				*cap = p->pages * per_page;
+				return false;
+			}
+			p->dir[p->subs++] = sub;
+		}
+		void* page = server_world_light_alloc(SERVER_LIGHT_PAGE_BYTES);
+		if(!page) {
+			detail->result = 1;
+			HW_MEM2_REFUSAL();
+			fprintf(stderr, "[light] strict MEM2 page refused (%u bytes, %zu held); no heap fallback\n",
+				SERVER_LIGHT_PAGE_BYTES, p->pages);
+			*cap = p->pages * per_page;
+			return false;
+		}
+		p->dir[p->pages / SERVER_LIGHT_SUB_PAGES][p->pages % SERVER_LIGHT_SUB_PAGES] = page;
+		p->pages++;
+	}
+	*cap = p->pages * per_page;
+	detail->result = 0;
+	return true;
+}
+
+_Static_assert(sizeof(struct world_modification_entry) == SERVER_LIGHT_SEED_BYTES
+	&& SERVER_LIGHT_SEEDS_PER_PAGE * SERVER_LIGHT_SEED_BYTES == SERVER_LIGHT_PAGE_BYTES,
+	"seed page: 256 x 16 B");
+_Static_assert(sizeof(struct server_light_undo) == SERVER_LIGHT_UNDO_BYTES
+	&& SERVER_LIGHT_UNDO_PER_PAGE == SERVER_LIGHT_PAGE_BYTES / SERVER_LIGHT_UNDO_BYTES,
+	"undo page: 56 x 72 B (4,032 of 4,096 B used)");
+_Static_assert(SERVER_LIGHT_PINS_PER_PAGE * SERVER_LIGHT_PIN_BYTES == SERVER_LIGHT_PAGE_BYTES,
+	"pin page: 512 x 8 B");
+
+/* Free the pages above `keep`, and every sub-table no held page uses. */
+static void server_world_light_pages_trim(struct server_light_pages* p,
+	size_t* cap, size_t per_page, size_t keep) {
+	while(p->pages > keep) {
+		p->pages--;
+		mem2_free_sized(server_light_page(p, p->pages), SERVER_LIGHT_PAGE_BYTES);
+	}
+	while(p->subs > (p->pages + SERVER_LIGHT_SUB_PAGES - 1) / SERVER_LIGHT_SUB_PAGES) {
+		p->subs--;
+		mem2_free_sized(p->dir[p->subs], SERVER_LIGHT_SUB_PAGES * sizeof *p->dir[p->subs]);
+		p->dir[p->subs] = NULL;
+	}
+	*cap = p->pages * per_page;
+}
+
+/* The reserved floor, held across ticks: 32,576 B, inside the existing
+ * "queue storage held across ticks <= 2 x 16 KiB" bound
+ * (test_light_queue_equiv workloads). It holds a typical power-4 TNT blast's
+ * whole reservation without any allocation (test_light_queue_pages
+ * carve_explosion: 384 cells -> 768 seeds, 35 undo columns, 1 pin) plus
+ * ordinary per-tick edits. Beyond it, growth is one 4 KiB page at a time,
+ * which a fragmented carve still serves (largest extent 21,312 B). */
+#define LIGHT_FLOOR_SEED_PAGES 4u /* 1,024 seeds, 16,384 B */
+#define LIGHT_FLOOR_UNDO_PAGES 3u /* 168 columns, 12,096 B */
+#define LIGHT_FLOOR_PIN_PAGES 1u  /* 512 chunk ids, 4,096 B */
+/* The drain frontier's floor (<= 4 KiB pages of 254 entries): the measured
+ * power-4 blast flood peaks at 439 entries (test_light_queue_pages
+ * carve_explosion: 1,365 pops). A torch-grid relight peaks far higher
+ * (bench_g9_drain: 19,243 entries); that grows one page at a time. */
+#define LIGHT_FLOOR_FRONTIER_PAGES 2u /* 508 entries, 8,128 B payload */
+/* Delayed trim: frontier pages beyond the floor stay with the world after a
+ * drain and are freed only after this many consecutive world ticks in which
+ * no drain needed a page beyond the floor (40 ticks = 2 s). Freeing them at
+ * every drain end cost +2.0% on bench_g9_drain (the next big drain re-takes
+ * ~73 pages one reserve at a time); kept, +0.4%. No size cap while held:
+ * for the same peak the old contiguous stack needed one doubling block with
+ * both copies alive during the copy (bench_g9_drain: 19,243 entries = 301 KiB
+ * paged here; the old stack held a 512 KiB block plus its 256 KiB
+ * predecessor at the copy), so holding the paged peak for 2 s is less than
+ * the old momentary need. */
+#define LIGHT_FRONTIER_HOLD_TICKS 40u
+/* ...but never more than this many pages above the floor (128 KiB: the
+ * 16-128 KiB frontier peaks of the passing Wii perf_stress rows). The carve
+ * is the display-list arena: a larger burst is freed at the drain's end, as
+ * the old code freed everything above 16 KiB. */
+#define LIGHT_FRONTIER_HOLD_CAP_PAGES 32u
+/* A world that is not ticked (a paused server, an unticked secondary world)
+ * keeps at most floor + this cap (2 + 32 pages: 138,176 B of frontier PAYLOAD,
+ * 139,024 B real frontier bytes on PC; with the seed/undo/pin floor the world
+ * then holds 173,328 B in all on PC) until
+ * its next tick boundary, a loading drain, or its unload, which frees every
+ * page: bounded, and accepted by the lead (2026-11-26). */
+
+bool server_world_light_floor_whole(const struct server_world* w) {
+	return w->light_seeds.pages >= LIGHT_FLOOR_SEED_PAGES
+		&& w->light_undo.pages >= LIGHT_FLOOR_UNDO_PAGES
+		&& w->light_pins.pages >= LIGHT_FLOOR_PIN_PAGES
+		&& w->light_frontier.length
+			>= LIGHT_FLOOR_FRONTIER_PAGES * w->light_frontier.page_entries;
+}
+
+bool server_world_light_floor_ensure(struct server_world* w) {
+	struct hw_light_stop detail = {0};
+	w->light_seeds.floor = LIGHT_FLOOR_SEED_PAGES;
+	w->light_undo.floor = LIGHT_FLOOR_UNDO_PAGES;
+	w->light_pins.floor = LIGHT_FLOOR_PIN_PAGES;
+	if(server_world_light_floor_whole(w))
+		return true; /* nothing to allocate */
+	/* the frontier first (direct stack_reserve: no drain fault/lease hook;
+	 * the frontier is empty at every caller: world open, post-drain).
+	 * && short-circuits: a refused page leaves the rest for the next try;
+	 * the account is refreshed on every exit (a partial growth holds pages) */
+	const bool whole = (w->light_frontier_live || stack_reserve(&w->light_frontier,
+			LIGHT_FLOOR_FRONTIER_PAGES * w->light_frontier.page_entries))
+		&& server_world_light_grow(&w->light_seeds, &w->light_seed_cap,
+			LIGHT_FLOOR_SEED_PAGES * SERVER_LIGHT_SEEDS_PER_PAGE,
+			SERVER_LIGHT_SEEDS_PER_PAGE, SERVER_LIGHT_SEED_BYTES, &detail, 1)
+		&& server_world_light_grow(&w->light_undo, &w->light_undo_cap,
+			LIGHT_FLOOR_UNDO_PAGES * SERVER_LIGHT_UNDO_PER_PAGE,
+			SERVER_LIGHT_UNDO_PER_PAGE, SERVER_LIGHT_UNDO_BYTES, &detail, 2)
+		&& server_world_light_grow(&w->light_pins, &w->light_pin_cap,
+			LIGHT_FLOOR_PIN_PAGES * SERVER_LIGHT_PINS_PER_PAGE,
+			SERVER_LIGHT_PINS_PER_PAGE, SERVER_LIGHT_PIN_BYTES, &detail, 3);
+	server_world_light_account(w); /* creation and every floor restore */
+	return whole;
+}
+
+void server_world_light_release_held(struct server_world* w) {
+	const size_t floor = LIGHT_FLOOR_FRONTIER_PAGES * w->light_frontier.page_entries;
+	if(!w->light_frontier_live && stack_size(&w->light_frontier) <= floor
+	   && w->light_frontier.length > floor) {
+		stack_paged_trim(&w->light_frontier, floor);
+		server_world_light_account(w);
+	}
+	w->light_frontier_quiet = 0;
+}
+
+bool server_world_light_boundary(struct server_world* w, bool retry) {
+	const size_t floor = LIGHT_FLOOR_FRONTIER_PAGES * w->light_frontier.page_entries;
+	if(w->light_frontier_busy || w->light_frontier.length <= floor)
+		w->light_frontier_quiet = 0;
+	else if(++w->light_frontier_quiet >= LIGHT_FRONTIER_HOLD_TICKS)
+		server_world_light_release_held(w);
+	w->light_frontier_busy = false;
+	/* the per-tick check allocates nothing; a short floor is retried only
+	 * when the caller says so (an episode point: one honest refusal per
+	 * episode, not one per tick) */
+	if(server_world_light_floor_whole(w))
+		return true;
+	if(!retry)
+		return false;
+	/* give the held frontier pages back to the carve, then retry once */
+	server_world_light_release_held(w);
+	return server_world_light_floor_ensure(w);
+}
+
+/* G: a checkpoint trial drain (trim = false) completes or stops without the
+ * drain's own trim; its frontier is capped here (the trial rollback restores
+ * the seed/undo/pin entries, never the frontier). Pages holding retained
+ * entries of a stopped trial stay. */
+static void server_world_light_frontier_cap(struct server_world* w) {
+	const size_t cap = (LIGHT_FLOOR_FRONTIER_PAGES + LIGHT_FRONTIER_HOLD_CAP_PAGES)
+		* w->light_frontier.page_entries;
+	const size_t used = stack_size(&w->light_frontier);
+	if(w->light_frontier.length > cap && w->light_frontier.length > used) {
+		stack_paged_trim(&w->light_frontier, used > cap ? used : cap);
+		server_world_light_account(w);
+	}
+}
+
+/* After a completed drain (all = false): give back the pages above the floor.
+ * all = true (teardown, test seam): every page. */
+static void server_world_light_trim(struct server_world* w, bool all) {
+	server_world_light_pages_trim(&w->light_seeds, &w->light_seed_cap,
+		SERVER_LIGHT_SEEDS_PER_PAGE, all ? 0 : w->light_seeds.floor);
+	server_world_light_pages_trim(&w->light_undo, &w->light_undo_cap,
+		SERVER_LIGHT_UNDO_PER_PAGE, all ? 0 : w->light_undo.floor);
+	server_world_light_pages_trim(&w->light_pins, &w->light_pin_cap,
+		SERVER_LIGHT_PINS_PER_PAGE, all ? 0 : w->light_pins.floor);
+}
+
+/* Drain step 1, all or nothing: room for every seed first (one frontier
+ * reserve, as lighting_drain_seed makes), then the seeds pushed page by page
+ * in index order -- the same pushes, in the same order, as one
+ * lighting_drain_seed over the old contiguous array. */
+static bool server_world_light_seed_frontier(struct server_world* w) {
+	const size_t n = w->light_seed_n;
+	if(n <= SERVER_LIGHT_SEEDS_PER_PAGE) /* one page: the unchanged call */
+		return lighting_drain_seed(&w->light_frontier, server_light_page(&w->light_seeds, 0), n);
+	if(!lighting_drain_reserve(&w->light_frontier, stack_size(&w->light_frontier) + n))
+		return false;
+	for(size_t p = 0; p * SERVER_LIGHT_SEEDS_PER_PAGE < n; p++) {
+		const size_t k = n - p * SERVER_LIGHT_SEEDS_PER_PAGE;
+		const bool ok = lighting_drain_seed(&w->light_frontier, server_light_page(&w->light_seeds, p),
+			k < SERVER_LIGHT_SEEDS_PER_PAGE ? k : SERVER_LIGHT_SEEDS_PER_PAGE);
+		assert(ok); /* reserved above: no allocation, cannot fail */
+		(void)ok;
+	}
 	return true;
 }
 
 /* Reserve room for `seeds` more seeds and `cols` more undo columns BEFORE any
  * mutation. On failure nothing was written; the world is stopped
  * (light_fault) so no partial state is ever published (ruling 7). */
-static bool server_world_light_reserve(struct server_world* w, size_t seeds,
-									   size_t cols) {
+#define server_world_light_reserve(w, seeds, cols) \
+	server_world_light_reserve_at((w), (seeds), (cols), __func__, __LINE__)
+static bool server_world_light_reserve_at(struct server_world* w, size_t seeds,
+	 size_t cols, const char* site, uint32_t line) {
 	if(server_world_light_halted(w)) {
 		server_world_import_simulation_stop(w);
 		return false;
@@ -1856,23 +2173,31 @@ static bool server_world_light_reserve(struct server_world* w, size_t seeds,
 		s_light_fail_after--;
 	const size_t rs = w->light_resv_seeds + seeds;
 	const size_t rc = w->light_resv_cols + cols;
+	struct hw_light_stop detail = {
+		.requested = server_world_light_u32((w->light_seed_n + rs) * SERVER_LIGHT_SEED_BYTES),
+		.capacity = server_world_light_u32(w->light_seed_cap * SERVER_LIGHT_SEED_BYTES),
+		.result = 3, .buffer = 1 /* injected before allocation */
+	};
+	/* Pins: a seed pins its own chunk once; every reserving site's seeds lie
+	 * in the columns it reserves (set_block 1/1, a blast its distinct
+	 * columns), so `rc` columns bound the new pins. */
 	ok = ok
-		&& server_world_light_grow((void**)&w->light_seeds, &w->light_seed_cap,
-								   w->light_seed_n + rs,
-								   sizeof *w->light_seeds)
-		&& server_world_light_grow((void**)&w->light_undo, &w->light_undo_cap,
-								   w->light_undo_n + rc,
-								   sizeof *w->light_undo)
-		&& server_world_light_grow((void**)&w->light_pins, &w->light_pin_cap,
-								   w->light_pin_n + rs,
-								   sizeof *w->light_pins);
+		&& server_world_light_grow(&w->light_seeds, &w->light_seed_cap,
+								   w->light_seed_n + rs, SERVER_LIGHT_SEEDS_PER_PAGE,
+								   SERVER_LIGHT_SEED_BYTES, &detail, 1)
+		&& server_world_light_grow(&w->light_undo, &w->light_undo_cap,
+								   w->light_undo_n + rc, SERVER_LIGHT_UNDO_PER_PAGE,
+								   SERVER_LIGHT_UNDO_BYTES, &detail, 2)
+		&& server_world_light_grow(&w->light_pins, &w->light_pin_cap,
+								   w->light_pin_n + rc, SERVER_LIGHT_PINS_PER_PAGE,
+								   SERVER_LIGHT_PIN_BYTES, &detail, 3);
 	if(ok) {
 		w->light_resv_seeds = rs;
 		w->light_resv_cols = rc;
-		server_world_light_account(w);
 	}
+	server_world_light_account(w); /* also a refused growth that kept pages */
 	if(!ok) {
-		server_world_stop_simulation(w, SERVER_LIGHT_FAULT_RESERVE);
+		server_world_stop_simulation_detail(w, SERVER_LIGHT_FAULT_RESERVE, site, line, detail);
 		fprintf(stderr,
 				"[light] world %u: pending-light reservation failed (%u "
 				"seeds pending); world stopped before the write, nothing "
@@ -1901,8 +2226,9 @@ bool server_world_light_pinned(const struct server_world* w, w_coord_t cx,
 	if(!w)
 		return false;
 	for(size_t i = 0; i < w->light_pin_n; i++) {
-		w_coord_t px = S_CHUNK_X(w->light_pins[i]);
-		w_coord_t pz = S_CHUNK_Z(w->light_pins[i]);
+		const int64_t pin = *server_world_light_pin_at(w, i);
+		w_coord_t px = S_CHUNK_X(pin);
+		w_coord_t pz = S_CHUNK_Z(pin);
 		if(px - cx <= 1 && cx - px <= 1 && pz - cz <= 1 && cz - pz <= 1)
 			return true;
 	}
@@ -1913,7 +2239,7 @@ bool server_world_light_pinned(const struct server_world* w, w_coord_t cx,
 static void server_world_light_seed(struct server_world* w, w_coord_t x,
 									w_coord_t y, w_coord_t z) {
 	assert(w->light_seed_n < w->light_seed_cap);
-	w->light_seeds[w->light_seed_n++] = (struct world_modification_entry) {
+	*server_world_light_seed_at(w, w->light_seed_n++) = (struct world_modification_entry) {
 		.x = x, .y = y, .z = z};
 	if(w->light_seed_n > s_light_stats.seeds_peak)
 		s_light_stats.seeds_peak = (uint32_t)w->light_seed_n;
@@ -1923,10 +2249,10 @@ static void server_world_light_seed(struct server_world* w, w_coord_t x,
 	s_light_stats.seeds_total++;
 	int64_t id = S_CHUNK_ID(WCOORD_CHUNK_OFFSET(x), WCOORD_CHUNK_OFFSET(z));
 	for(size_t i = 0; i < w->light_pin_n; i++)
-		if(w->light_pins[i] == id)
+		if(*server_world_light_pin_at(w, i) == id)
 			return;
 	assert(w->light_pin_n < w->light_pin_cap);
-	w->light_pins[w->light_pin_n++] = id;
+	*server_world_light_pin_at(w, w->light_pin_n++) = id;
 }
 
 /* Block.lightOpacity as the engine stores it: an opaque block is 255, a
@@ -1953,17 +2279,24 @@ static void server_world_light_column_write_impl(struct server_world* w,
 	if(old_h == new_h || !sc)
 		return;
 	bool have = false;
-	for(size_t i = w->light_undo_n; i-- > 0;)
-		if(w->light_undo[i].x == x && w->light_undo[i].z == z) {
-			have = true;
-			break;
-		}
+	/* newest first, page by page (no per-entry divide) */
+	for(size_t p = (w->light_undo_n + SERVER_LIGHT_UNDO_PER_PAGE - 1)
+			/ SERVER_LIGHT_UNDO_PER_PAGE; !have && p-- > 0;) {
+		const struct server_light_undo* page = server_light_page(&w->light_undo, p);
+		size_t k = w->light_undo_n - p * SERVER_LIGHT_UNDO_PER_PAGE;
+		if(k > SERVER_LIGHT_UNDO_PER_PAGE) k = SERVER_LIGHT_UNDO_PER_PAGE;
+		while(k-- > 0)
+			if(page[k].x == x && page[k].z == z) {
+				have = true;
+				break;
+			}
+	}
 	const c_coord_t lx = W2C_COORD(x), lz = W2C_COORD(z);
 	/* Nether has no Sky queue; its direct setter stores survive Block drains.
 	 * CFR World.java:1300-1301. */
 	if(remember && !have && w->dimension != WORLD_DIM_NETHER) {
 		assert(w->light_undo_n < w->light_undo_cap);
-		struct server_light_undo* u = &w->light_undo[w->light_undo_n++];
+		struct server_light_undo* u = server_world_light_undo_at(w, w->light_undo_n++);
 		u->x = x;
 		u->z = z;
 		/* Y is the contiguous, even-aligned 128-cell axis: identical packed
@@ -2049,10 +2382,12 @@ static void server_world_plain_column_write(struct server_world* w,
  * seeds, pins and undo, records the cause and stops the world (light_fault):
  * the caller must not let an entity, tile entity, save or publication read
  * it. Nothing is dropped and nothing pinned is ever written or sent. */
-static void server_world_light_stop(struct server_world* w, uint8_t reason,
-									size_t pops) {
+#define server_world_light_stop(w, reason, pops) \
+	server_world_light_stop_at((w), (reason), (pops), __func__, __LINE__)
+static void server_world_light_stop_at(struct server_world* w, uint8_t reason,
+	size_t pops, const char* site, uint32_t line) {
 	if(w->light_fault_accounted) return;
-	server_world_stop_simulation(w, reason);
+	server_world_stop_simulation_at(w, reason, site, line);
 	fprintf(stderr,
 			"[light] world %u: drain stopped (%s) after %zu pops; %zu seeds, "
 			"%zu frontier cells retained; world stopped, nothing published\n",
@@ -2266,7 +2601,7 @@ static void server_world_publish_settled(struct server_world* w,
 
 static bool server_world_light_drain_history_impl(struct server_world* w) {
 	bool one = column_light_enabled() && w && w->light_seed_n == 1;
-	struct world_modification_entry source = one ? w->light_seeds[0]
+	struct world_modification_entry source = one ? *server_world_light_seed_at(w, 0)
 		: (struct world_modification_entry){0};
 	if(column_light_enabled() && w && w->light_seed_n > 1)
 		column_light_note_fallback(COLUMN_LIGHT_SEEDS);
@@ -2283,7 +2618,9 @@ static bool server_world_light_drain_history_impl(struct server_world* w) {
 
 bool server_world_light_drain(struct server_world* w) {
 	uint64_t request = G9B_BEGIN(w, "drain", 0, 0);
+	const ptime_t cc_start = time_get(); /* MAPFILL S0 */
 	bool ok = server_world_light_drain_history_impl(w);
+	hw_chunk_cost_note(HW_CC_LIGHT_DRAIN, CC_DIM(w), CC_US(cc_start));
 	G9B_END(w, "drain", request, ok ? "ok" : "failed", 0, 0);
 	return ok;
 }
@@ -2316,6 +2653,15 @@ static bool server_world_light_drain_ex(struct server_world* w, bool trim) {
 	if(w->light_seed_n == 0) {
 		w->light_undo_n = 0;
 		w->light_pin_n = 0;
+		/* LIGHT-QUEUE-CARVE-STOP: a reservation that produced no seed (a blast
+		 * entirely in air) may have grown pages; give those back too */
+		if(trim && !w->light_resv_seeds && !w->light_resv_cols
+		   && (w->light_seeds.pages > w->light_seeds.floor
+			   || w->light_undo.pages > w->light_undo.floor
+			   || w->light_pins.pages > w->light_pins.floor)) {
+			server_world_light_trim(w, false);
+			server_world_light_account(w);
+		}
 		return true;
 	}
 	ptime_t t0 = time_get();
@@ -2327,14 +2673,14 @@ static bool server_world_light_drain_ex(struct server_world* w, bool trim) {
 	if(s_light_lifo_test) {
 		/* test-only Beta LIFO single-seed order (equivalence proof) */
 		for(size_t i = w->light_undo_n; i-- > 0;) {
-			const struct server_light_undo* u = &w->light_undo[i];
+			const struct server_light_undo* u = server_world_light_undo_at(w, i);
 			struct server_chunk* sc = server_world_resolve_chunk(
 				w, WCOORD_CHUNK_OFFSET(u->x), WCOORD_CHUNK_OFFSET(u->z));
 			assert(sc);
 			server_world_light_undo_column(sc, u);
 		}
 		for(size_t i = w->light_seed_n; i-- > 0;)
-			lighting_update_at_block(w->light_seeds[i], nether,
+			lighting_update_at_block(*server_world_light_seed_at(w, i), nether,
 									 server_world_light_get_block,
 									 server_world_light_set_light, w);
 	} else {
@@ -2345,10 +2691,9 @@ static bool server_world_light_drain_ex(struct server_world* w, bool trim) {
 		thread_g9_lease_begin(); /* logical drain, before its first mutation */
 		if(!w->light_frontier_live) {
 			/* 1. seed first: a failure here has changed nothing */
-			if(!lighting_drain_seed(&w->light_frontier, w->light_seeds,
-									w->light_seed_n)) {
+			if(!server_world_light_seed_frontier(w)) {
 				s_light_frontier_address = (uintptr_t)w->light_frontier.data;
-				s_light_seeds_address = (uintptr_t)w->light_seeds;
+				s_light_seeds_address = (uintptr_t)server_light_page(&w->light_seeds, 0);
 				g9_capture_drain_final(0, LIGHTING_DRAIN_OOM);
 				server_world_light_drain_record(w, seeds, 0, &st, !s_light_trial_running);
 				server_world_light_stop(w, SERVER_LIGHT_FAULT_DRAIN_OOM, 0);
@@ -2357,7 +2702,7 @@ static bool server_world_light_drain_ex(struct server_world* w, bool trim) {
 			w->light_frontier_live = true;
 			/* 2. private restore: the flood starts from the pre-batch field */
 			for(size_t i = w->light_undo_n; i-- > 0;) {
-				const struct server_light_undo* u = &w->light_undo[i];
+				const struct server_light_undo* u = server_world_light_undo_at(w, i);
 				struct server_chunk* sc = server_world_resolve_chunk(
 					w, WCOORD_CHUNK_OFFSET(u->x), WCOORD_CHUNK_OFFSET(u->z));
 				assert(sc && "pending light pins its chunks through retirement");
@@ -2377,7 +2722,7 @@ static bool server_world_light_drain_ex(struct server_world* w, bool trim) {
 			ceiling = s_light_ceiling_test;
 #endif
 		s_light_frontier_address = (uintptr_t)w->light_frontier.data;
-		s_light_seeds_address = (uintptr_t)w->light_seeds;
+		s_light_seeds_address = (uintptr_t)server_light_page(&w->light_seeds, 0);
 
 		enum lighting_drain_result r;
 #ifdef CAVEWII_SERVER_LOCAL_TEST
@@ -2442,23 +2787,13 @@ static bool server_world_light_drain_ex(struct server_world* w, bool trim) {
 	 * to avoid per-tick churn. Values are unaffected (storage only). */
 	if(trim) {
 		assert(w->light_resv_seeds == 0 && w->light_resv_cols == 0);
-		if(lighting_drain_queue_bytes(&w->light_frontier)
-		   > SERVER_WORLD_LIGHT_SCRATCH_KEEP) {
-			stack_destroy(&w->light_frontier);
-			lighting_drain_queue_init(&w->light_frontier);
-		}
-		if(w->light_seed_cap * sizeof *w->light_seeds
-			   + w->light_undo_cap * sizeof *w->light_undo
-			   + w->light_pin_cap * sizeof *w->light_pins
-		   > SERVER_WORLD_LIGHT_SCRATCH_KEEP) {
-			free(w->light_seeds);
-			free(w->light_undo);
-			free(w->light_pins);
-			w->light_seeds = NULL;
-			w->light_undo = NULL;
-			w->light_pins = NULL;
-			w->light_seed_cap = w->light_undo_cap = w->light_pin_cap = 0;
-		}
+		/* LIGHT-QUEUE-CARVE-STOP: seed/undo/pin pages above their floor go
+		 * back now; the frontier's are held (delayed trim at the boundary). */
+		if(st.depth_peak + 5u > LIGHT_FLOOR_FRONTIER_PAGES * w->light_frontier.page_entries)
+			w->light_frontier_busy = true;
+		stack_paged_trim(&w->light_frontier, (LIGHT_FLOOR_FRONTIER_PAGES
+			+ LIGHT_FRONTIER_HOLD_CAP_PAGES) * w->light_frontier.page_entries);
+		server_world_light_trim(w, false);
 		server_world_light_account(w);
 	}
 	if(!s_light_lifo_test)
@@ -2466,26 +2801,36 @@ static bool server_world_light_drain_ex(struct server_world* w, bool trim) {
 	return true;
 }
 
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+void server_world_test_light_floor_drop(struct server_world* w) {
+	assert(!w->light_seed_n && !w->light_undo_n && !w->light_pin_n
+		&& !w->light_resv_seeds && !w->light_resv_cols
+		&& stack_empty(&w->light_frontier));
+	server_world_light_trim(w, true);
+	stack_paged_trim(&w->light_frontier, 0);
+}
+void server_world_test_light_frontier_reset(struct server_world* w) {
+	assert(!w->light_frontier_live && stack_empty(&w->light_frontier));
+	stack_destroy(&w->light_frontier);
+	lighting_drain_queue_init(&w->light_frontier);
+}
+#endif
+
 static void server_world_light_free(struct server_world* w) {
 	/* Free light storage, retaining terminal authority until session teardown. */
 	if(!w->light_fault_accounted) {
 		w->light_fault = false;
 		w->light_fault_reason = SERVER_LIGHT_FAULT_NONE;
 	}
-	free(w->light_seeds);
-	free(w->light_undo);
-	free(w->light_pins);
+	server_world_light_trim(w, true);
 	sbl_free(w); /* resident pages, the backing file (removed) */
 	server_world_light_journal_free(w); /* G9X-5b: the checkpoint journal */
 	stack_destroy(&w->light_frontier);
 	lighting_drain_queue_init(&w->light_frontier);
 	w->light_frontier_live = false;
-	w->light_seeds = NULL;
-	w->light_undo = NULL;
-	w->light_pins = NULL;
-	w->light_seed_n = w->light_seed_cap = 0;
-	w->light_undo_n = w->light_undo_cap = 0;
-	w->light_pin_n = w->light_pin_cap = 0;
+	w->light_seed_n = 0;
+	w->light_undo_n = 0;
+	w->light_pin_n = 0;
 }
 
 // --- P0 perf instruments (debug overlay) ------------------------------------
@@ -3388,6 +3733,8 @@ bool server_world_set_piston_moving(
 	return true;
 }
 
+bool (*server_world_evict_hold)(const struct server_world* w, w_coord_t cx,
+								w_coord_t cz);
 bool server_world_furthest_chunk_anchors(struct server_world* w, w_coord_t dist,
 										 w_coord_t pin_x, w_coord_t pin_z,
 										 w_coord_t pin_r,
@@ -3442,6 +3789,9 @@ bool server_world_furthest_chunk_anchors(struct server_world* w, w_coord_t dist,
 		if(pin_r >= 0 && abs(pin_x - S_CHUNK_X(id)) <= pin_r
 		   && abs(pin_z - S_CHUNK_Z(id)) <= pin_r)
 			continue;
+		if(server_world_evict_hold
+		   && server_world_evict_hold(w, S_CHUNK_X(id), S_CHUNK_Z(id)))
+			continue; /* MAPFILL S2: a held map's unsettled insertion */
 
 		/* Budgeted population must retain the same terrain/decoration state
 		 * until its next attempt. Otherwise the near evictor saves/frees the
@@ -3508,6 +3858,9 @@ bool server_world_furthest_chunk(struct server_world* w, w_coord_t dist,
 		if(pin_r >= 0 && abs(pin_x - S_CHUNK_X(id)) <= pin_r
 		   && abs(pin_z - S_CHUNK_Z(id)) <= pin_r)
 			continue;
+		if(server_world_evict_hold
+		   && server_world_evict_hold(w, S_CHUNK_X(id), S_CHUNK_Z(id)))
+			continue; /* MAPFILL S2: a held map's unsettled insertion */
 
 		if((abs(px - S_CHUNK_X(id)) > dist || abs(pz - S_CHUNK_Z(id)) > dist)
 		   && d > furthest_dist2) {
@@ -3706,6 +4059,17 @@ static uint32_t s_region_stat_calls = 0;
 uint32_t server_world_region_stat_count(void) {
 	return s_region_stat_calls;
 }
+/* MAPFILL S2 r3: the held map's S1 worker verdict for the next load, consumed
+ * once by server_world_load_chunk_impl (never inherited by a nested load). */
+static enum server_world_probe_hint s_probe_hint;
+static uint32_t s_probe_hint_skips;
+uint32_t server_world_probe_hint_skips(void) { return s_probe_hint_skips; }
+/* Every chunk record publication attempt (server_world_save_chunk_obj_impl)
+ * is reported here before any byte moves: the held map drops its worker
+ * verdict and retained record for that chunk (map_fill.c), so a verdict
+ * older than a save of the same chunk never skips the loader's own probe. */
+void (*server_world_save_observe)(const struct server_world* w, w_coord_t x,
+								  w_coord_t z);
 
 static bool server_world_region_file_status(const struct server_world* w,
 										 w_coord_t x, w_coord_t z,
@@ -3770,6 +4134,7 @@ static bool server_world_region_resident(struct server_world* w, w_coord_t x,
 static struct region_archive* server_world_region_probed(struct server_world* w,
 	w_coord_t x, w_coord_t z, bool exists) {
 	struct region_archive* ra = NULL;
+	region_archive_clear_open_failure();
 	enum storage_rc rc = region_pool_acquire_probed(server_world_region_pool(w),
 		w, CHUNK_REGION_COORD(x), CHUNK_REGION_COORD(z), exists, &ra);
 	return rc == STORAGE_OK ? ra : NULL;
@@ -3810,10 +4175,97 @@ static bool server_world_rz_fault_blocks(const struct server_world* w,
 
 static void server_world_population_storage_stop(struct server_world* w,
 	w_coord_t x, w_coord_t z, uint8_t site);
+static bool server_world_recovery_refusal_notice(struct server_world* w,
+	struct server_local* s, w_coord_t x, w_coord_t z) {
+	for(struct server_chunk_load_notice* n = s->chunk_load_notices; n; n = n->next)
+		if(n->dimension == w->dimension && n->x == x && n->z == z)
+			return true;
+	struct server_chunk_load_notice* n = malloc(sizeof *n);
+	if(!n) {
+		fprintf(stderr, "[chunk_recovery] notice tracking OOM; retry (%d,%d)\n",
+			(int)x, (int)z);
+		return false;
+	}
+	*n = (struct server_chunk_load_notice) {
+		.x = x, .z = z, .dimension = w->dimension, .next = s->chunk_load_notices};
+	s->chunk_load_notices = n;
+	/* Local-authority worlds only: this RPC uses the local player's HUD
+	 * queue and never sends chat or traffic to a remote server. */
+	server_local_send_hud_message(s,
+		"A damaged chunk could not load; it was kept safe");
+	return true;
+}
+/* Only initial primary-world entry may publish a terminal reason card.
+ * Runtime refusals keep retrying without taking input from a live world.
+ * Transient failures never spend this per-chunk budget; success resets it. */
+static bool server_world_recovery_load_failed(struct server_world* w,
+	w_coord_t x, w_coord_t z, const char* reason) {
+	struct server_local* s = w->session ? w->session : w->local;
+	struct server_chunk_load_refusal* entry = w->recovery_load_refusals;
+	while(entry && (entry->x != x || entry->z != z)) entry = entry->next;
+	if(!entry) {
+		entry = malloc(sizeof *entry);
+		if(!entry) {
+			fprintf(stderr, "[chunk_recovery] refusal tracking OOM; retry (%d,%d)\n",
+				(int)x, (int)z);
+			return server_world_gen_attempt_failed(w);
+		}
+		*entry = (struct server_chunk_load_refusal) {
+			.x = x, .z = z, .next = w->recovery_load_refusals};
+		w->recovery_load_refusals = entry;
+	}
+	if(entry->attempts < 3 && ++entry->attempts == 3) {
+		snprintf(entry->reason, sizeof entry->reason, "%s", reason);
+		fprintf(stderr,
+			"[chunk_recovery] dimension=%d load refused 3 times "
+			"at (%d,%d): %s; original retained; retrying\n",
+			(int)w->dimension, (int)x, (int)z, reason);
+	}
+	/* A synchronous spawn probe can exhaust the budget before WORLD_RESET.
+	 * Defer its one-shot card until streaming retries after that FIFO reset;
+	 * otherwise the reset would erase the card and the spent budget would
+	 * leave the player waiting for the watchdog. */
+	if(entry->attempts == 3 && !entry->failure_sent && s
+	   && w->world_index == 0 && !s->player.finished_loading
+	   && s->world_entry_pending && s->world_entry_reset_queued) {
+		struct client_rpc failed = {.type = CRPC_LOAD_FAILED};
+		snprintf(failed.payload.load_failed_reason,
+			sizeof failed.payload.load_failed_reason,
+			"Dimension %d chunk (%d,%d): %s", (int)w->dimension,
+			(int)x, (int)z, reason);
+		clin_rpc_send(&failed);
+		entry->failure_sent = true;
+	}
+	if(entry->attempts == 3 && s && !s->world_entry_pending && !entry->notice_sent)
+		entry->notice_sent = server_world_recovery_refusal_notice(w, s, x, z);
+	return server_world_gen_attempt_failed(w);
+}
+/* Server-thread-only observation. A refusal is persistent only after the
+ * existing three-attempt IO budget; a success removes the record. */
+const char* server_world_load_refusal(const struct server_world* w,
+	w_coord_t x, w_coord_t z) {
+	for(const struct server_chunk_load_refusal* entry = w->recovery_load_refusals;
+		entry; entry = entry->next)
+		if(entry->x == x && entry->z == z && entry->attempts == 3)
+			return entry->reason;
+	return NULL;
+}
+static void server_world_recovery_load_succeeded(struct server_world* w,
+	w_coord_t x, w_coord_t z) {
+	struct server_chunk_load_refusal** at = &w->recovery_load_refusals;
+	while(*at && ((*at)->x != x || (*at)->z != z)) at = &(*at)->next;
+	if(*at) {
+		struct server_chunk_load_refusal* entry = *at;
+		*at = entry->next;
+		free(entry);
+	}
+}
 static bool server_world_load_chunk_impl(struct server_world* w, w_coord_t x, w_coord_t z,
 	struct server_chunk** sc, bool structural_fixture) {
 	assert(w && sc);
 	*sc = NULL;
+	if(w->session && w->session->load_failure_terminal)
+		return false;
 
 	if(server_world_is_chunk_loaded(w, x, z))
 		return false;
@@ -3861,6 +4313,7 @@ static bool server_world_load_chunk_impl(struct server_world* w, w_coord_t x, w_
 	// without reopening it -- see test_region_load_stat_lru.c (byte-equal
 	// output plus a server_world_region_stat_count() pin proving the second
 	// load of a same-region neighbour issues zero additional stats).
+	bool recovering_chunk = false;
 	{
 		// WDS_REGION_IO (2026-09-08 wedge instrumentation lane): brackets the
 		// disk-touching span (stat/open + region_archive_get_chunk fread) --
@@ -3876,18 +4329,65 @@ static bool server_world_load_chunk_impl(struct server_world* w, w_coord_t x, w_
 		// an actual stall.
 		uint32_t wd_prev_phase = watchdog_phase_srv_current();
 		watchdog_phase_srv(WDS_REGION_IO);
-		bool resident = server_world_region_resident(w, x, z);
+		const ptime_t cc_io_start = time_get(); /* MAPFILL S0: disk span */
+		const enum server_world_probe_hint hint = s_probe_hint;
+		s_probe_hint = SERVER_WORLD_PROBE_DEFAULT;
+		/* MAPFILL S2 r3b (Astra B1): the record is already in memory and the
+		 * region's handle is NOT open: install from that record with no
+		 * handle at all (no stat, no fopen, no index read on the tick); the
+		 * handle opens later, when the evictor saves a modified chunk, on
+		 * walking's own save path. A retained (retiring) record for the
+		 * chunk outranks the served copy: refuse, the caller retries. */
+		/* WII1 (real-Wii b6: a 217 ms map step = 181 ms region_io_wait inside
+		 * the loader's index probe while the evictor's publication of that
+		 * region file was in flight): the map's own verdict is NEVER
+		 * re-checked against the handle on the tick, resident or not. Every
+		 * public region_archive entry (contains, get_chunk) waits for the
+		 * handle's in-flight publication first -- that wait is the SD write.
+		 * ABSENT -> no handle, no index, generate (a later save of this chunk
+		 * would have aged the verdict: server_world_save_observe). EXISTS
+		 * with the worker's record in memory -> decode that copy, no handle.
+		 * A retained (retiring) record for the chunk outranks the verdict:
+		 * refuse, the map waits for that publication to settle. */
+		const bool from_served = hint == SERVER_WORLD_PROBE_EXISTS
+			&& region_archive_served_record_for(x, z);
+		const bool from_absent = hint == SERVER_WORLD_PROBE_ABSENT;
+		/* WII1 (PC replay, sec.13 site counter): the residency sweep below
+		 * IS a public entry per resident handle (region_archive_contains),
+		 * and since Round 5 that entry waits for the handle's in-flight
+		 * publication -- the 181 ms. A map head never asks it. */
+		const bool resident = (from_served || from_absent)
+			? false : server_world_region_resident(w, x, z);
 		bool region_file_exists = resident;
-		if(!resident && !server_world_region_file_status(w, x, z, &region_file_exists)) {
+		if(from_served || from_absent) {
+			struct server_world_retiring* blocked_entry = NULL;
+			if(server_world_retiring_consume_for_load(w, NULL, x, z, &blocked_entry)
+			   != SERVER_WORLD_RETIRING_LOAD_NONE)
+				return server_world_gen_attempt_failed(w);
+			s_probe_hint_skips++;
+		}
+		if(from_served) {
+			region_file_exists = true; /* the worker read it; no probe */
+		} else if(from_absent) {
+			region_file_exists = false; /* the worker saw no record; no probe */
+		} else if(!resident && hint == SERVER_WORLD_PROBE_EXISTS) {
+			region_file_exists = true;
+			s_probe_hint_skips++;
+		} else if(!resident && !server_world_region_file_status(w, x, z, &region_file_exists)) {
 			fprintf(stderr, "[load %d,%d] region_file_status FAILED\n", (int)x,
 					(int)z);
 			return server_world_gen_attempt_failed(w);
 		}
-		struct region_archive* ra = server_world_region_probed(w, x, z, region_file_exists);
-		if(!ra && region_file_exists) {
+		struct region_archive* ra = (from_served || from_absent) ? NULL
+			: server_world_region_probed(w, x, z, region_file_exists);
+		if(!ra && region_file_exists && !from_served) {
 			fprintf(stderr, "[load %d,%d] region OPEN failed on an EXISTING file\n",
 					(int)x, (int)z);
-			return server_world_gen_attempt_failed(w); /* never regenerate corrupt data */
+			w_coord_t refused_x, refused_z;
+			if(region_archive_open_storage_refusal(&refused_x, &refused_z))
+				return server_world_recovery_load_failed(w, refused_x, refused_z,
+					region_archive_open_failure());
+			return server_world_gen_attempt_failed(w);
 		}
 
 		struct server_chunk tmp;
@@ -3907,14 +4407,33 @@ static bool server_world_load_chunk_impl(struct server_world* w, w_coord_t x, w_
 		if(retiring == SERVER_WORLD_RETIRING_LOAD_BLOCKED)
 			return server_world_gen_attempt_failed(w);
 		bool from_retiring = retiring == SERVER_WORLD_RETIRING_LOAD_CONSUMED;
-		bool chunk_exists = false;
+		bool chunk_exists = from_served;
 		if(ra && !region_archive_contains(ra, x, z, &chunk_exists))
 			return server_world_gen_attempt_failed(w);
 		assert(!(from_retiring && !chunk_exists)
 			   && "a consumed retained record is readable through the index");
-		if(ra && chunk_exists) {
-			if(!region_archive_get_chunk(ra, x, z, &tmp, te_sink, entity_sink))
-				return server_world_gen_attempt_failed(w); /* disk remains authoritative */
+		if(from_served
+		   && !region_archive_get_chunk_served(x, z, &tmp, te_sink, entity_sink)) {
+			/* a record the worker read but the parser refuses: the ordinary
+			 * (counted) loader path recovers it on the retry */
+			server_world_chunk_destroy(&tmp);
+			return server_world_gen_attempt_failed(w);
+		}
+		if(ra && chunk_exists
+		   && !region_archive_get_chunk(ra, x, z, &tmp, te_sink, entity_sink)) {
+			if(from_retiring || !region_archive_recover_chunk(ra, x, z)) {
+				if(ra->recovery_storage_refused) {
+					char reason[128];
+					snprintf(reason, sizeof reason, "%s: %s", ra->result_reason,
+						errno ? strerror(errno) : "operation refused");
+					return server_world_recovery_load_failed(w, x, z, reason);
+				}
+				return server_world_gen_attempt_failed(w);
+			}
+			chunk_exists = false;
+		}
+		recovering_chunk = ra && !chunk_exists && region_archive_chunk_recovered(ra, x, z);
+		if((ra || from_served) && chunk_exists) {
 			/* Transfer the pending job without rewriting its bytes. Beta
 			 * ChunkLoader.storeChunkInCompound stamps LastUpdate from world
 			 * time; re-dirtying this unchanged reload would restamp it. The
@@ -3971,6 +4490,13 @@ static bool server_world_load_chunk_impl(struct server_world* w, w_coord_t x, w_
 			tmp.sent = false;
 			tmp.load_ticks_rearmed = false;
 			tmp.load_tick_rearm_cursor = 0;
+			/* PICKUP-CHUNK: Beta's loader sets hasEntities for any Entities
+			 * element (ChunkLoader.java:181) and lastSaveTime to the world
+			 * time (ChunkProvider.java:84). A generated chunk keeps Beta's
+			 * constructor values (false, 0; Chunk.java:35-36). */
+			tmp.has_entities = tmp.persisted_entities_nonempty;
+			server_chunk_note_save_time(&tmp,
+				w->local ? w->local->world_time : 0);
 			// Insert can rehash the dict and move EVERY resident chunk ->
 			// the resolution cache's pointer dangles. Drop it first.
 			server_world_chunk_cache_invalidate(w);
@@ -4041,12 +4567,16 @@ static bool server_world_load_chunk_impl(struct server_world* w, w_coord_t x, w_
 			if(w->gen_throttle_armed)
 				w->gen_attempts_window++;
 			watchdog_phase_srv((enum wd_phase_srv)wd_prev_phase);
+			hw_chunk_cost_note(HW_CC_LOAD_DISK, CC_DIM(w), CC_US(cc_io_start));
+			hw_update_cost_note(HW_UC_LOAD, w->world_index, CC_DIM(w), CC_US(cc_io_start));
 			return true;
 		}
 		// A missing region file or a valid region with no indexed chunk is fresh
 		// terrain and may fall through to generation. Restore the caller's phase:
 		// the I/O span (stat + open + the contains() probe) is over either way.
 		watchdog_phase_srv((enum wd_phase_srv)wd_prev_phase);
+		hw_chunk_cost_note(HW_CC_LOAD_MISS, CC_DIM(w), CC_US(cc_io_start));
+		hw_update_cost_note(HW_UC_MISS, w->world_index, CC_DIM(w), CC_US(cc_io_start));
 	}
 
 	// Not on disk -> generate it with the Beta terrain generator. Freshly
@@ -4079,6 +4609,7 @@ static bool server_world_load_chunk_impl(struct server_world* w, w_coord_t x, w_
 		server_chunk_init(&tmp);
 		tps_note(world_tps_observe, TPS_ENTER, TPS_TERRAIN);
 		ptime_t terrain_start = deep_start();
+		const ptime_t cc_terrain_start = time_get(); /* MAPFILL S0 */
 		uint64_t history = G9B_BEGIN(w, "generate", x, z);
 		struct java_random rng_before = w->hell_populate_rng;
 		bool generated = worldgen_generate_chunk_provider(w->generator, &tmp,
@@ -4087,6 +4618,8 @@ static bool server_world_load_chunk_impl(struct server_world* w, w_coord_t x, w_
 		G9B_END(w, "generate", history, generated ? "ok" : "failed", x, z);
 		deep_end(1, terrain_start);
 		tps_note(world_tps_observe, TPS_LEAVE, TPS_TERRAIN);
+		hw_chunk_cost_note(HW_CC_TERRAIN, CC_DIM(w), CC_US(cc_terrain_start));
+		const ptime_t cc_light_start = time_get(); /* MAPFILL S0: edges+adopt+install */
 		if(generated) {
 			/* ChunkProviderGenerate.java:234 / Chunk.java:90-116: height
 			 * edges schedule BEFORE the new chunk is installed in the provider. */
@@ -4134,6 +4667,14 @@ static bool server_world_load_chunk_impl(struct server_world* w, w_coord_t x, w_
 			G9B_NOTE(w, "residency", "install", "ok", x, z, *sc);
 			server_world_refresh_chunk_tick_rearms(w, x, z);
 			w->gen_this_window++;
+			/* Beta ChunkProvider.prepareChunk:34-65 (../mcb173-retromcp):
+			 * failed disk load uses this ordinary provider path, with the same
+			 * neighbour-dependent population scheduling and decoration spill. */
+			if(recovering_chunk) {
+				w->recovery_rebuilt++;
+				w->recovery_last_tick = w->current_tick;
+			}
+			hw_chunk_cost_note(HW_CC_TERRAIN_LIGHT, CC_DIM(w), CC_US(cc_light_start));
 			return true;
 		}
 		if(w->gen_throttle_armed)
@@ -4154,6 +4695,7 @@ static bool server_world_load_chunk_history_impl(struct server_world* w, w_coord
 	tps_note(world_tps_observe, TPS_ENTER, TPS_LOAD);
 	ptime_t start = deep_start();
 	bool result = server_world_load_chunk_impl(w, x, z, sc, structural_fixture);
+	if(result) server_world_recovery_load_succeeded(w, x, z);
 	server_transfer_column_load_end(w, x, z, ephemeral);
 	if(result && server_column_observe_chunk)
 		server_column_observe_chunk(w, x, z, *sc, true);
@@ -4179,6 +4721,51 @@ bool server_world_test_load_structural_chunk(struct server_world* w,
 }
 #endif
 
+/* MAPFILL S2 r3: insertions whose population chain stopped at a deferred
+ * origin (the later origins wait for the retry, in order). */
+static uint32_t s_population_stopped_at;
+uint32_t server_world_population_stops(void) { return s_population_stopped_at; }
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+/* Test log: the origin of every population run, in order (ring of 256). */
+static w_coord_t s_test_pop_log[256][2];
+static void server_world_test_population_log_push(w_coord_t px, w_coord_t pz) {
+	s_test_pop_log[(server_world_test_population_calls - 1u) % 256u][0] = px;
+	s_test_pop_log[(server_world_test_population_calls - 1u) % 256u][1] = pz;
+}
+bool server_world_test_population_log(unsigned index, w_coord_t* px, w_coord_t* pz) {
+	if(index >= server_world_test_population_calls
+	   || server_world_test_population_calls - index > 256u)
+		return false;
+	*px = s_test_pop_log[index % 256u][0];
+	*pz = s_test_pop_log[index % 256u][1];
+	return true;
+}
+/* Test injection: defer the NEXT population of origin (x,z) once, before any
+ * transaction or RNG draw (exactly a quad_populate_tx_begin refusal). */
+static struct { bool armed; w_coord_t x, z; unsigned hits; } s_test_populate_defer;
+static struct { bool armed, chosen; w_coord_t fx, fz, sx, sz; } s_test_defer_multi;
+void server_world_test_populate_defer_once(w_coord_t x, w_coord_t z) {
+	s_test_populate_defer.armed = true;
+	s_test_populate_defer.x = x;
+	s_test_populate_defer.z = z;
+}
+unsigned server_world_test_populate_defer_hits(void) { return s_test_populate_defer.hits; }
+void server_world_test_populate_defer_multi_once(void) {
+	memset(&s_test_defer_multi, 0, sizeof s_test_defer_multi);
+	s_test_defer_multi.armed = true;
+}
+bool server_world_test_populate_defer_pair(w_coord_t* fx, w_coord_t* fz,
+										   w_coord_t* sx, w_coord_t* sz) {
+	if(!s_test_defer_multi.chosen) return false;
+	*fx = s_test_defer_multi.fx; *fz = s_test_defer_multi.fz;
+	*sx = s_test_defer_multi.sx; *sz = s_test_defer_multi.sz;
+	return true;
+}
+#endif
+bool (*server_world_populate_order_hold)(const struct server_world* w,
+										 w_coord_t px, w_coord_t pz);
+static uint32_t s_population_order_holds;
+uint32_t server_world_population_order_holds(void) { return s_population_order_holds; }
 /* CFR server ChunkProviderServer.java:67-95: install first, then populate
  * eligible resident quadrants in current, west, north, northwest order.
  * No neighbour is generated merely to satisfy an automatic population. */
@@ -4188,6 +4775,32 @@ static void server_world_populate_loaded_neighbours(struct server_world* w,
 	if(!w->generator
 	   || (w->dimension == WORLD_DIM_NETHER && w->light_gen_hold))
 		return;
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+	if(s_test_defer_multi.armed) {
+		/* arm the single-origin deferral on the first of >= 2 eligible */
+		w_coord_t ex[4], ez[4];
+		unsigned n = 0;
+		for(unsigned i = 0; i < 4; i++) {
+			w_coord_t px = x + offsets[i][0], pz = z + offsets[i][1];
+			struct server_chunk* origin = dict_server_chunks_get(w->chunks, S_CHUNK_ID(px, pz));
+			if(!origin || origin->populated)
+				continue;
+			bool ready = true;
+			for(int dz = 0; dz < 2; dz++)
+				for(int dx = 0; dx < 2; dx++)
+					ready &= server_world_is_chunk_loaded(w, px + dx, pz + dz)
+						&& !server_world_light_pinned(w, px + dx, pz + dz);
+			if(ready) { ex[n] = px; ez[n] = pz; n++; }
+		}
+		if(n >= 1) {
+			s_test_defer_multi.armed = false;
+			s_test_defer_multi.chosen = true;
+			s_test_defer_multi.fx = ex[0]; s_test_defer_multi.fz = ez[0];
+			s_test_defer_multi.sx = ex[n > 1 ? 1 : 0]; s_test_defer_multi.sz = ez[n > 1 ? 1 : 0];
+			server_world_test_populate_defer_once(ex[0], ez[0]);
+		}
+	}
+#endif
 	/* G9X-5a: once the sticky population storage stop latches (in an
 	 * earlier neighbour's population), no further neighbour is started. */
 	for(unsigned i = 0; i < 4 && !w->gen_storage_failed; i++) {
@@ -4202,19 +4815,72 @@ static void server_world_populate_loaded_neighbours(struct server_world* w,
 					&& !server_world_light_pinned(w, px + dx, pz + dz);
 		/* Retain lossless deferred-light/fault handling: ensure_populated's
 		 * retry owns a quadrant whose pending edit prevents generation. */
-		if(ready)
-			server_world_populate_quadrant(w, w->local, px, pz);
+		if(!ready)
+			continue;
+		server_world_populate_quadrant(w, w->local, px, pz);
+		/* MAPFILL S2 r3 (Sol r2 B6): Beta runs these four unconditionally in
+		 * one prepareChunk. When CaveWii DEFERS one (allocation, budget, a
+		 * light pin) the later origins must not run ahead of it: the Nether
+		 * draws them all from one shared hellRNG, so a later population first
+		 * is a different world than Beta's. Stop here; the retry (walking's
+		 * ensure_populated or the map's owed FIFO) resumes in this order. */
+		origin = dict_server_chunks_get(w->chunks, S_CHUNK_ID(px, pz));
+		if(!origin || !origin->populated) {
+			s_population_stopped_at++;
+			break;
+		}
 	}
 }
 
+
+bool server_world_populate_owed(struct server_world* w, w_coord_t px,
+								w_coord_t pz) {
+	assert(w);
+	if(!w->generator || w->gen_storage_failed
+	   || (w->dimension == WORLD_DIM_NETHER && w->light_gen_hold))
+		return false;
+	struct server_chunk* origin
+		= dict_server_chunks_get(w->chunks, S_CHUNK_ID(px, pz));
+	if(!origin || origin->populated)
+		return false;
+	for(int dz = 0; dz < 2; dz++)
+		for(int dx = 0; dx < 2; dx++)
+			if(!server_world_is_chunk_loaded(w, px + dx, pz + dz)
+			   || server_world_light_pinned(w, px + dx, pz + dz))
+				return false;
+	uint64_t request = G9B_BEGIN(w, "populate-owed", px, pz);
+	(void)server_world_populate_quadrant(w, w->local, px, pz);
+	origin = dict_server_chunks_get(w->chunks, S_CHUNK_ID(px, pz));
+	bool ran = origin && origin->populated;
+	G9B_END(w, "populate-owed", request, ran ? "ok" : "deferred", px, pz);
+	return ran;
+}
+
+bool server_world_load_chunk_hinted(struct server_world* w, w_coord_t x,
+	w_coord_t z, struct server_chunk** sc, enum server_world_probe_hint hint) {
+	s_probe_hint = hint;
+	bool ok = server_world_load_chunk(w, x, z, sc);
+	s_probe_hint = SERVER_WORLD_PROBE_DEFAULT;
+	return ok;
+}
+
 bool server_world_load_chunk(struct server_world* w, w_coord_t x, w_coord_t z, struct server_chunk** sc) {
+	hw_update_provider_enter();
 	uint64_t request = G9B_BEGIN(w, "load", x, z);
+	/* MAPFILL S0: one public provider call, and how many populations it ran
+	 * (ChunkProvider.java:52-66 can run up to four). A nested call (quadrant
+	 * terrain loads inside a populate) is counted as its own call too. */
+	const ptime_t cc_start = time_get();
+	const uint32_t cc_pops_before = s_cc_populates_done;
 	bool ok = server_world_load_chunk_history_impl(w, x, z, sc, false);
 	if(ok) {
 		server_world_populate_loaded_neighbours(w, x, z);
 		/* Population's loader may rehash the resident map. */
 		*sc = dict_server_chunks_get(w->chunks, S_CHUNK_ID(x, z));
 	}
+	hw_chunk_cost_note(HW_CC_PROVIDER_CALL, CC_DIM(w), CC_US(cc_start));
+	hw_update_provider_leave(w->world_index, CC_DIM(w), CC_US(cc_start));
+	hw_chunk_cost_note_pops(CC_DIM(w), s_cc_populates_done - cc_pops_before);
 	G9B_END(w, "load", request, ok ? "ok" : "deferred", x, z);
 	return ok;
 }
@@ -4435,7 +5101,7 @@ static bool quad_populate_tx_record(struct quad_ctx* q, struct server_chunk* sc)
 		captured = sc == e->chunk;
 	if(!captured) {
 		struct quad_populate_extra* e
-			= G9X_POP_FAULT() ? NULL : mem2_alloc(sizeof(*e));
+			= G9X_POP_FAULT() ? NULL : mem2_alloc_tagged(sizeof(*e), MEM2_T_SRV_MISC);
 		if(!e) { tx->failed = true; return false; }
 		e->chunk = sc; e->next = tx->extra; tx->extra = e;
 		memcpy(e->ids, sc->ids, sizeof e->ids);
@@ -4689,8 +5355,8 @@ static bool quad_populate_tx_reserve_chests(
 	size_t old_size = tx->chest_capacity * sizeof(*tx->chests);
 	size_t new_size = capacity * sizeof(*tx->chests);
 	void* grown = tx->chests
-		? mem2_realloc(tx->chests, old_size, new_size)
-		: mem2_alloc(new_size);
+		? mem2_realloc_tagged(tx->chests, old_size, new_size, MEM2_T_SRV_TX)
+		: mem2_alloc_tagged(new_size, MEM2_T_SRV_TX);
 	if(!grown) {
 		quad_populate_tx_fail(tx);
 		return false;
@@ -4735,8 +5401,8 @@ static bool quad_populate_tx_reserve_spawners(
 	size_t old_size = tx->spawner_capacity * sizeof(*tx->spawners);
 	size_t new_size = capacity * sizeof(*tx->spawners);
 	void* grown = tx->spawners
-		? mem2_realloc(tx->spawners, old_size, new_size)
-		: mem2_alloc(new_size);
+		? mem2_realloc_tagged(tx->spawners, old_size, new_size, MEM2_T_SRV_TX)
+		: mem2_alloc_tagged(new_size, MEM2_T_SRV_TX);
 	if(!grown) {
 		quad_populate_tx_fail(tx);
 		return false;
@@ -4787,8 +5453,8 @@ static bool quad_populate_tx_reserve_drops(
 	size_t old_size = tx->drop_capacity * sizeof(*tx->drops);
 	size_t new_size = capacity * sizeof(*tx->drops);
 	void* grown = tx->drops
-		? mem2_realloc(tx->drops, old_size, new_size)
-		: mem2_alloc(new_size);
+		? mem2_realloc_tagged(tx->drops, old_size, new_size, MEM2_T_SRV_TX)
+		: mem2_alloc_tagged(new_size, MEM2_T_SRV_TX);
 	if(!grown) {
 		quad_populate_tx_fail(tx);
 		return false;
@@ -5136,8 +5802,8 @@ static bool quad_fluid_driver_reserve(struct quad_fluid_driver* driver,
 	size_t old_size = driver->capacity * sizeof(*driver->actions);
 	size_t new_size = capacity * sizeof(*driver->actions);
 	void* grown = driver->actions
-		? mem2_realloc(driver->actions, old_size, new_size)
-		: mem2_alloc(new_size);
+		? mem2_realloc_tagged(driver->actions, old_size, new_size, MEM2_T_SRV_TX)
+		: mem2_alloc_tagged(new_size, MEM2_T_SRV_TX);
 	if(!grown) {
 		driver->failed = true;
 		quad_populate_tx_fail(driver->q->tx);
@@ -6635,6 +7301,15 @@ static bool server_world_populate_quadrant_history_impl(struct server_world* w,
 		w->gen_deferred_window++;
 		return false;
 	}
+	/* MAPFILL S2 r3b (Astra B2): the held map owes an earlier Nether
+	 * population (one shared hellRNG): this origin waits its turn, exactly
+	 * like a budget deferral (the caller's retry comes back). */
+	if(server_world_populate_order_hold
+	   && server_world_populate_order_hold(w, px, pz)) {
+		s_population_order_holds++;
+		w->gen_deferred_window++;
+		return false;
+	}
 
 	// Make sure all four quadrant chunks have terrain (no-op if resident).
 	/* G9X-5a: after EACH load, before the next load, pointer validation, an
@@ -6698,6 +7373,18 @@ static bool server_world_populate_quadrant_history_impl(struct server_world* w,
 	if(w->gen_throttle_armed)
 		w->gen_attempts_window++;
 	struct quad_populate_tx populate_tx;
+	const ptime_t cc_pop_start = time_get(); /* MAPFILL S0: whole transaction */
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+	if(s_test_populate_defer.armed && s_test_populate_defer.x == px
+	   && s_test_populate_defer.z == pz) {
+		/* MAPFILL S2 r3 injection: the transaction refuses to begin (nothing
+		 * touched, no RNG drawn), as an allocation refusal would. */
+		s_test_populate_defer.armed = false;
+		s_test_populate_defer.hits++;
+		w->gen_deferred_window++;
+		return false;
+	}
+#endif
 	if(!quad_populate_tx_begin(&populate_tx, &q, w)) {
 		/* G9X-5a: a backing I/O failure reloading the mergeable tail stops
 		 * the world (nothing began); any other cause defers as before. */
@@ -6724,19 +7411,24 @@ static bool server_world_populate_quadrant_history_impl(struct server_world* w,
 
 	tps_note(world_tps_observe, TPS_ENTER, TPS_DECORATE);
 	ptime_t decorate_start = deep_start();
+	const ptime_t cc_decorate_start = time_get(); /* MAPFILL S0 */
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+	/* MAPFILL S2: counted for BOTH dimensions (the Nether tape replay
+	 * compares populations per insertion; the count used to live only in
+	 * the Overworld branch below and read 0 for every Nether population). */
+	server_world_test_population_calls++;
+	server_world_test_population_log_push(px, pz);
+#endif
 	if(w->dimension == WORLD_DIM_NETHER)
 		// Beta ChunkProviderHell.populate: lava springs / fire / glowstone / brown
 		// + red mushrooms, drawn from the shared world-global hellRNG (NO per-chunk
 		// reseed -- so non-deterministic per chunk, a faithful Beta property).
 		worldgen_hell_populate(&w->hell_populate_rng, px, pz, &view);
-	else {
-#ifdef CAVEWII_SERVER_LOCAL_TEST
-		server_world_test_population_calls++;
-#endif
+	else
 		worldgen_populate(w->seed, px, pz, &view, corner_biome, tree_density);
-	}
 	deep_end(2, decorate_start);
 	tps_note(world_tps_observe, TPS_LEAVE, TPS_DECORATE);
+	hw_chunk_cost_note(HW_CC_DECORATE, CC_DIM(w), CC_US(cc_decorate_start));
 	if(populate_tx.failed) {
 		quad_populate_tx_rollback(&populate_tx);
 		/* G9X-5a: rolled back completely FIRST, then the sticky stop. */
@@ -6805,6 +7497,8 @@ static bool server_world_populate_quadrant_history_impl(struct server_world* w,
 		for(int dx = 0; dx < 2; dx++)
 			server_world_chunk_touch(q.c[dx][dz]);
 	q.c[0][0]->populated = true;
+	hw_chunk_cost_note(HW_CC_POPULATE, CC_DIM(w), CC_US(cc_pop_start));
+	s_cc_populates_done++;
 	return true; // a full populate ran -> ensure_populated should do its final relight
 }
 static bool quad_populated(struct server_world* w, w_coord_t px, w_coord_t pz);
@@ -6980,8 +7674,14 @@ static bool server_world_ensure_populated_history_impl(struct server_world* w,
 }
 
 bool server_world_ensure_populated(struct server_world* w, struct server_local* s, w_coord_t cx, w_coord_t cz, struct server_chunk** sc) {
+	hw_update_provider_enter();
 	uint64_t request = G9B_BEGIN(w, "provide", cx, cz);
+	const ptime_t cc_start = time_get(); /* MAPFILL S0 */
+	const uint32_t cc_pops_before = s_cc_populates_done;
 	bool ok = server_world_ensure_populated_history_impl(w, s, cx, cz, sc);
+	hw_chunk_cost_note(HW_CC_PROVIDER_CALL, CC_DIM(w), CC_US(cc_start));
+	hw_update_provider_leave(w->world_index, CC_DIM(w), CC_US(cc_start));
+	hw_chunk_cost_note_pops(CC_DIM(w), s_cc_populates_done - cc_pops_before);
 	G9B_END(w, "provide", request, ok ? "ok" : "deferred", cx, cz);
 	return ok;
 }
@@ -6996,8 +7696,14 @@ static bool server_world_ensure_populated_far_history_impl(struct server_world* 
 }
 
 bool server_world_ensure_populated_far(struct server_world* w, struct server_local* s, w_coord_t cx, w_coord_t cz, struct server_chunk** sc) {
+	hw_update_provider_enter();
 	uint64_t request = G9B_BEGIN(w, "provide-far", cx, cz);
+	const ptime_t cc_start = time_get(); /* MAPFILL S0 */
+	const uint32_t cc_pops_before = s_cc_populates_done;
 	bool ok = server_world_ensure_populated_far_history_impl(w, s, cx, cz, sc);
+	hw_chunk_cost_note(HW_CC_PROVIDER_CALL, CC_DIM(w), CC_US(cc_start));
+	hw_update_provider_leave(w->world_index, CC_DIM(w), CC_US(cc_start));
+	hw_chunk_cost_note_pops(CC_DIM(w), s_cc_populates_done - cc_pops_before);
 	G9B_END(w, "provide-far", request, ok ? "ok" : "deferred", cx, cz);
 	return ok;
 }
@@ -7430,6 +8136,40 @@ static void server_world_reconcile_retiring(struct server_world* w) {
 	server_world_reconcile_retiring_ex(w, true);
 }
 
+/* WII1 (Opus CHANGE 1): the map's head has a retained (retiring) record.
+ * The batch seams that normally release a DURABLE entry run only at save
+ * batch end / region sync, so a standing player could hold that head until
+ * the next autosave. Look once per tick, never waiting for the handle: the
+ * entry is released as soon as its publication is DURABLE; PENDING and
+ * FAILED are left to the seam (FAILED is re-appended there, retry_owner=
+ * retiring, exactly as before). */
+enum server_world_retiring_settle server_world_retiring_settle_nowait(
+	struct server_world* w, w_coord_t x, w_coord_t z) {
+	assert(w);
+	struct server_world_retiring* r = server_world_retiring_find(w, S_CHUNK_ID(x, z));
+	if(!r)
+		return SERVER_WORLD_RETIRING_SETTLE_NONE;
+	struct region_archive* ra = NULL;
+	for(size_t k = 0; k < server_world_region_count(w); k++) {
+		struct region_archive* cand = server_world_region_at(w, k);
+		if(CHUNK_REGION_COORD(x) == cand->x && CHUNK_REGION_COORD(z) == cand->z) {
+			ra = cand;
+			break;
+		}
+	}
+	if(ra && !region_archive_settled_nowait(ra))
+		return SERVER_WORLD_RETIRING_SETTLE_PENDING;
+	switch(server_world_retiring_state(w, r)) {
+	case REGION_SAVE_DURABLE:
+		server_world_retiring_release(w, r);
+		return SERVER_WORLD_RETIRING_SETTLE_RELEASED;
+	case REGION_SAVE_FAILED:
+		return SERVER_WORLD_RETIRING_SETTLE_FAILED;
+	default:
+		return SERVER_WORLD_RETIRING_SETTLE_PENDING;
+	}
+}
+
 /* Invariant keeper: a chunk about to be RELOADED from disk must not have a
  * retained record in flight. If its record FAILED, re-append it first so the
  * in-memory offsets (which region_archive_get_chunk reads through) name the
@@ -7471,6 +8211,8 @@ static bool server_world_save_chunk_obj_impl(struct server_world* w,
 	assert(w && c);
 	const char* failure_stage = "none";
 	w->evict_retire_deferred = false;
+	if(server_world_save_observe) /* MAPFILL S2 r3: ages the map's verdict */
+		server_world_save_observe(w, x, z);
 
 	// Gather this chunk's tile/dynamic entities -- they live outside the block
 	// arrays. A nonempty live set forces an NBT rewrite because contents, text,
@@ -7513,6 +8255,14 @@ static bool server_world_save_chunk_obj_impl(struct server_world* w,
 	/* A failed gather is never an empty snapshot. Even when no block write was
 	 * otherwise required, eviction/checkpoint must retain every live owner. */
 	bool save_succeeded = gathered && !write_required;
+	/* PICKUP-CHUNK: an entity-flagged chunk whose entities all left and that
+	 * has nothing on disk to clear is Beta's save of an empty Entities list:
+	 * hasEntities false, lastSaveTime stamped (ChunkLoader.java:119,
+	 * ChunkProvider.java:109); no bytes change, so nothing is written. */
+	if(save_succeeded && have_local && c->has_entities) {
+		c->has_entities = false;
+		server_chunk_note_save_time(c, w->local->world_time);
+	}
 	/* S5: set once the destroy batch has been admitted AND this chunk's
 	 * server entities freed, so the erase tail below never double-frees. */
 	bool entities_retired = false;
@@ -7552,8 +8302,8 @@ static bool server_world_save_chunk_obj_impl(struct server_world* w,
 				   ra, x, z, c->save_job, &record)) {
 				assert(!server_world_retiring_find(w, S_CHUNK_ID(x, z)));
 				if(record.cap > record.len) {
-					unsigned char* tight = realloc(record.data, record.len);
-					if(tight) { record.data = tight; record.cap = record.len; }
+					struct buffer tight = buffer_clone_exact(&record);
+					if(tight.data) { buffer_free(&record); record = tight; }
 				}
 				*slot = (struct server_world_retiring){
 					.id = S_CHUNK_ID(x, z), .save_job = c->save_job,
@@ -7666,6 +8416,10 @@ static bool server_world_save_chunk_obj_impl(struct server_world* w,
 				 * on THAT job (0 = durable), never on whichever id the
 				 * pre-write sample happened to name. */
 				save_job = region_archive_chunk_job(ra, x, z);
+			if(committed && ra->last_save_recovered) {
+				w->recovery_saved++;
+				w->recovery_last_tick = w->current_tick;
+			}
 			region_pool_unpin(server_world_region_pool(w), ra);
 			if(committed) {
 				/* M3. The record is IN THE FILE, so these two flags describe
@@ -7677,6 +8431,12 @@ static bool server_world_save_chunk_obj_impl(struct server_world* w,
 				 * no local owner, so this mirrors the just-committed raw structure. */
 				c->persisted_entities_nonempty
 					= have_local && live_entities_nonempty;
+				/* PICKUP-CHUNK: Beta's save recomputes hasEntities from the
+				 * entities written (ChunkLoader.java:119,129) and stamps
+				 * lastSaveTime (ChunkProvider.java:109). */
+				c->has_entities = have_local && live_entities_nonempty;
+				server_chunk_note_save_time(c,
+					have_local ? w->local->world_time : 0);
 				enum region_save_state state
 					= region_archive_save_state(ra, save_job);
 				if(state == REGION_SAVE_FAILED)
@@ -7789,13 +8549,10 @@ static bool server_world_save_chunk_obj_impl(struct server_world* w,
 				   && record.len && state != REGION_SAVE_DURABLE) {
 					assert(!server_world_retiring_find(w, S_CHUNK_ID(x, z))
 						   && "a resident id has no retained record");
-					/* Shrink the grow-doubled dump buffer to its length. */
+					/* Fresh exact copy releases the entire old heap block. */
 					if(record.cap > record.len) {
-						unsigned char* tight = realloc(record.data, record.len);
-						if(tight) {
-							record.data = tight;
-							record.cap = record.len;
-						}
+						struct buffer tight = buffer_clone_exact(&record);
+						if(tight.data) { buffer_free(&record); record = tight; }
 					}
 					slot->id = S_CHUNK_ID(x, z);
 					slot->save_job = save_job;
@@ -7879,7 +8636,7 @@ static bool server_world_save_chunk_obj_impl(struct server_world* w,
 	return save_succeeded;
 }
 
-static bool server_world_save_chunk_obj_checked(struct server_world* w,
+static bool server_world_save_chunk_obj_checked_uw_impl(struct server_world* w,
 	bool erase, w_coord_t x, w_coord_t z, struct server_chunk* c) {
 	/* G9 (ASTRA-G9-RULING 9, ASTRA-G9-REVIEW Required 1-2): pending light
 	 * pins this column, so its light is not coherent. It is NEVER written:
@@ -7907,6 +8664,16 @@ static bool server_world_save_chunk_obj_checked(struct server_world* w,
 	deep_end(6, start);
 	tps_note(world_tps_observe, TPS_LEAVE, TPS_SAVE);
 	return result;
+}
+
+static bool server_world_save_chunk_obj_checked(struct server_world* w,
+	bool erase, w_coord_t x, w_coord_t z, struct server_chunk* c) {
+	const ptime_t cc_start = time_get();
+	bool ok = server_world_save_chunk_obj_checked_uw_impl(w, erase, x, z, c);
+	uint32_t us = CC_US(cc_start);
+	hw_chunk_cost_note(HW_CC_SAVE, CC_DIM(w), us);
+	hw_update_cost_note(HW_UC_SAVE, w->world_index, CC_DIM(w), us);
+	return ok;
 }
 
 static bool server_world_save_chunk_obj_history_impl(struct server_world* w, bool erase,
@@ -8275,16 +9042,9 @@ void server_world_test_mem_last(struct server_world_test_mem_report* out) {
 #endif
 #define SWM_REPORT(field) (s_mem_report.field)
 
-/* A reserved, not-yet-resident column (server_transfer.c column_reserve)
- * takes a carved, free MEM2_POOL_COLUMN slot when the pool has one (no new
- * carve: the slab is already debited). Otherwise mem2_allocate_pooled
- * (mem2.c ~976-994) first calls mem2_pool_grow while the pool is below its
- * cap: a WHOLE slab (lead + MEM2_POOL_SLAB_SLOTS strides, ~2.64 MB) carved
- * from any one hole that fits it, regardless of the floor; only when that
- * fails does the column fall back to ONE unpooled MEM2_POOL_COLUMN_OBJECT
- * (server_chunk_arrays_alloc_slot; the Wii has no five-array shape). Both
- * paths are charged and the larger kept: a slab that fits is not a slab
- * that leaves the floor. */
+/* Reserve the larger of single-column fallback and logical slab growth.
+ * slab_request is the 32 slot strides, WITHOUT leads. The column pool buys
+ * four independent segments, each with its own 256 B lead and heap overhead. */
 size_t server_world_mem_column_reserve(size_t reservations, size_t pool_free_slots,
 	size_t slab_room, size_t slab_request) {
 	const size_t u = reservations > pool_free_slots ? reservations - pool_free_slots : 0;
@@ -8294,8 +9054,11 @@ size_t server_world_mem_column_reserve(size_t reservations, size_t pool_free_slo
 	size_t slabs = (u + MEM2_POOL_SLAB_SLOTS - 1u) / MEM2_POOL_SLAB_SLOTS;
 	if(slabs > slab_room) slabs = slab_room;
 	const size_t covered = slabs * MEM2_POOL_SLAB_SLOTS;
-	if(slab_request > SIZE_MAX - 256u - 80u
-	   || !swm_mul(slabs, SBL_WII_MEM2_COST(slab_request), &slab)
+	if(slab_request > SIZE_MAX - (MEM2_POOL_COLUMN_SEGMENTS - 1u)) return SIZE_MAX;
+	const size_t segment = (slab_request + MEM2_POOL_COLUMN_SEGMENTS - 1u)
+		/ MEM2_POOL_COLUMN_SEGMENTS;
+	if(segment > SIZE_MAX - 256u - 80u - 31u
+	   || !swm_mul(slabs * MEM2_POOL_COLUMN_SEGMENTS, SBL_WII_MEM2_COST(segment), &slab)
 	   || !swm_mul(u > covered ? u - covered : 0, SBL_WII_MEM2_COST(MEM2_POOL_COLUMN_OBJECT), &rest)
 	   || !swm_add(slab, rest, &t))
 		return SIZE_MAX;
@@ -8327,10 +9090,9 @@ static bool server_world_mem_sample(const struct server_world* w,
 	struct mem2_pool_stat ps;
 	mem2_pool_column_stats(&ps);
 	const size_t carved = (size_t)ps.slabs * MEM2_POOL_SLAB_SLOTS;
-	/* one slab request: the carved slab size when known, else a slab of
-	 * 32-byte-rounded objects; + 32 for the slab's alignment lead */
-	const size_t slab_req = (ps.slabs ? (size_t)(ps.bytes / ps.slabs)
-		: (size_t)MEM2_POOL_SLAB_SLOTS * ((MEM2_POOL_COLUMN_OBJECT + 31u) / 32u * 32u)) + 32u;
+	/* Full slot strides, including per-slot guards; reserve helper charges
+	 * each physical segment's lead/alignment/heap header separately. */
+	const size_t slab_req = (size_t)MEM2_POOL_SLAB_SLOTS * (MEM2_POOL_COLUMN_OBJECT + 256u);
 	out->carve_reserve = server_world_mem_column_reserve(
 		w->session ? w->session->transfer_column_reservation_n : 0,
 		carved > ps.used ? carved - ps.used : 0,
@@ -8351,12 +9113,12 @@ static size_t server_world_light_trial_columns(struct server_world* w) {
 	size_t n = 0;
 	const size_t k_n = w->light_pin_n * 9;
 	for(size_t k = 0; k < k_n; k++) {
-		const int64_t id = S_CHUNK_ID(S_CHUNK_X(w->light_pins[k / 9]) + (int)(k % 9 / 3) - 1,
-			S_CHUNK_Z(w->light_pins[k / 9]) + (int)(k % 3) - 1);
+		const int64_t id = S_CHUNK_ID(S_CHUNK_X(*server_world_light_pin_at(w, k / 9)) + (int)(k % 9 / 3) - 1,
+			S_CHUNK_Z(*server_world_light_pin_at(w, k / 9)) + (int)(k % 3) - 1);
 		bool first = true;
 		for(size_t j = 0; j < k && first; j++)
-			first = S_CHUNK_ID(S_CHUNK_X(w->light_pins[j / 9]) + (int)(j % 9 / 3) - 1,
-				S_CHUNK_Z(w->light_pins[j / 9]) + (int)(j % 3) - 1) != id;
+			first = S_CHUNK_ID(S_CHUNK_X(*server_world_light_pin_at(w, j / 9)) + (int)(j % 9 / 3) - 1,
+				S_CHUNK_Z(*server_world_light_pin_at(w, j / 9)) + (int)(j % 3) - 1) != id;
 		if(first && server_world_resolve_chunk(w, S_CHUNK_X(id), S_CHUNK_Z(id)))
 			n++;
 	}
@@ -8397,11 +9159,12 @@ static size_t server_world_light_trial_events(struct server_world* w, size_t cap
 	}
 	*lazy = m;
 	/* The gameplay flood frontier (lighting_drain_seed -> lighting_drain_
-	 * reserve, lighting.c:163 -> stack.c:102) grows by realloc doubling, old
-	 * and new coexisting. Allowance: the growth to hold the seeds (+5, the
-	 * first pop's reserve), then ONE further doubling. A flood that needs
-	 * more fails its reserve losslessly (DRAIN_OOM keeps the frontier), as
-	 * in HEAD; the allowance is a planning bound, not a cap. */
+	 * reserve) grows in strict MEM2. Since LIGHT-QUEUE-CARVE-STOP it grows in
+	 * 4 KiB pages that never move; this planner keeps its earlier, larger
+	 * doubling allowance (the growth to hold the seeds, +5, then ONE further
+	 * doubling) as a conservative bound. A flood that needs more fails its
+	 * reserve losslessly (DRAIN_OOM keeps the frontier); the allowance is a
+	 * planning bound, not a cap. */
 	if(w->light_seed_n || w->light_frontier_live) {
 		const struct stack* q = &w->light_frontier;
 		const size_t el = q->element_size ? q->element_size : sizeof(w_coord_t) * 3u;
@@ -8413,10 +9176,10 @@ static size_t server_world_light_trial_events(struct server_world* w, size_t cap
 		}
 		if(len > (q->data ? q->length : 0u)) {
 			if(!swm_mul(len, el, &b)) return 0;
-			ev[m++] = (struct server_world_mem_event) {SERVER_WORLD_MEM_EV_MALLOC, b, 1};
+			ev[m++] = (struct server_world_mem_event) {SERVER_WORLD_MEM_EV_MEM2, b, 1};
 		}
 		if(len > SIZE_MAX / 2u || !swm_mul(len * 2u, el, &b)) return 0;
-		ev[m++] = (struct server_world_mem_event) {SERVER_WORLD_MEM_EV_MALLOC, b, 1};
+		ev[m++] = (struct server_world_mem_event) {SERVER_WORLD_MEM_EV_MEM2, b, 1};
 	}
 	if(w->generation_light_n) {
 		const size_t free_slots = sbl_plan_free_slots(w);
@@ -8651,7 +9414,7 @@ static bool server_world_light_journal_reserve(struct server_world* w,
 		SWM_REPORT(journal_reserve_refused)++;
 		return false;
 	}
-	struct server_light_journal* j = SWJ_FAULT(RESERVE) ? NULL : mem2_alloc_strict(sizeof *j);
+	struct server_light_journal* j = SWJ_FAULT(RESERVE) ? NULL : mem2_alloc_strict_tagged(sizeof *j, MEM2_T_SRV_MISC);
 	if(!j) {
 		SWM_REPORT(journal_reserve_fail)++;
 		return false;
@@ -8842,12 +9605,12 @@ static bool server_world_light_journal_prepare(struct server_world* w,
 		 * server_world_light_trial_begin collects it */
 		const size_t k_n = w->light_pin_n * 9;
 		for(size_t k = 0; k < k_n; k++) {
-			const int64_t id = S_CHUNK_ID(S_CHUNK_X(w->light_pins[k / 9]) + (int)(k % 9 / 3) - 1,
-				S_CHUNK_Z(w->light_pins[k / 9]) + (int)(k % 3) - 1);
+			const int64_t id = S_CHUNK_ID(S_CHUNK_X(*server_world_light_pin_at(w, k / 9)) + (int)(k % 9 / 3) - 1,
+				S_CHUNK_Z(*server_world_light_pin_at(w, k / 9)) + (int)(k % 3) - 1);
 			bool first = true;
 			for(size_t i = 0; i < k && first; i++)
-				first = S_CHUNK_ID(S_CHUNK_X(w->light_pins[i / 9]) + (int)(i % 9 / 3) - 1,
-					S_CHUNK_Z(w->light_pins[i / 9]) + (int)(i % 3) - 1) != id;
+				first = S_CHUNK_ID(S_CHUNK_X(*server_world_light_pin_at(w, i / 9)) + (int)(i % 9 / 3) - 1,
+					S_CHUNK_Z(*server_world_light_pin_at(w, i / 9)) + (int)(i % 3) - 1) != id;
 			if(!first) continue;
 			struct server_chunk* sc = server_world_resolve_chunk(w, S_CHUNK_X(id), S_CHUNK_Z(id));
 			if(!sc) continue;
@@ -8974,7 +9737,7 @@ static bool server_world_light_journal_restore(struct server_world* w,
 }
 
 
-static bool server_world_light_trial_begin(struct server_world* w,
+static bool server_world_light_trial_begin_uw_impl(struct server_world* w,
 										   struct server_light_trial* t) {
 	memset(t, 0, sizeof *t);
 	if(server_world_light_halted(w))
@@ -9098,8 +9861,8 @@ head_path:
 	} else for(size_t i = 0; i < w->light_pin_n; i++)
 		for(int dx = -1; dx <= 1; dx++)
 			for(int dz = -1; dz <= 1; dz++) {
-				w_coord_t cx = S_CHUNK_X(w->light_pins[i]) + dx;
-				w_coord_t cz = S_CHUNK_Z(w->light_pins[i]) + dz;
+				w_coord_t cx = S_CHUNK_X(*server_world_light_pin_at(w, i)) + dx;
+				w_coord_t cz = S_CHUNK_Z(*server_world_light_pin_at(w, i)) + dz;
 				int64_t id = S_CHUNK_ID(cx, cz);
 				bool dup = false;
 				for(size_t k = 0; k < t->n && !dup; k++)
@@ -9242,6 +10005,7 @@ snapshot_done:
 	const bool drained = server_world_light_drain_ex(w, false);
 	s_pub_trial = false;
 	s_light_trial_running = false;
+	server_world_light_frontier_cap(w); /* success and failure */
 	if(!drained) {
 		/* the drain stopped (world stopped, its work retained): the trial
 		 * is abandoned and the checkpoint fails */
@@ -9263,9 +10027,17 @@ snapshot_done:
 	return true;
 }
 
+static bool server_world_light_trial_begin(struct server_world* w,
+										   struct server_light_trial* t) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_LIGHT_TRIAL);
+	bool uw_result = server_world_light_trial_begin_uw_impl(w, t);
+	hw_update_span_leave(uw_previous);
+	return uw_result;
+}
+
 /* false only when a journal restore failed: the world is then stopped
  * (sticky), the checkpoint must not report success. */
-static bool server_world_light_trial_end(struct server_world* w,
+static bool server_world_light_trial_end_uw_impl(struct server_world* w,
 										 struct server_light_trial* t) {
 	if(!t->active)
 		return true;
@@ -9360,6 +10132,14 @@ static bool server_world_light_trial_end(struct server_world* w,
 	return restored;
 }
 
+static bool server_world_light_trial_end(struct server_world* w,
+										 struct server_light_trial* t) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_LIGHT_TRIAL);
+	bool uw_result = server_world_light_trial_end_uw_impl(w, t);
+	hw_update_span_leave(uw_previous);
+	return uw_result;
+}
+
 /* One durable non-evicting save that must not wait for the drain (the death
  * journal base chunks): a pinned column is written from a settled trial and
  * the live world rolled back, exactly like a checkpoint. */
@@ -9371,6 +10151,7 @@ bool server_world_save_chunk_coherent(struct server_world* w, w_coord_t x,
 	struct server_light_trial trial;
 	if(!server_world_light_trial_begin(w, &trial))
 		return false;
+	unsigned uw_save = hw_update_span_enter(HW_US_SAVE_LOOP);
 	const ptime_t save_t0 = time_get();
 	g9_probe_begin((uint32_t)w->world_index, 3);
 	assert(!w->checkpoint_encode_active);
@@ -9382,6 +10163,7 @@ bool server_world_save_chunk_coherent(struct server_world* w, w_coord_t x,
 	w->checkpoint_encode_active = false;
 	g9_capture_stage(false, w->world_index, 3);
 	g9_probe_end(0, (uint32_t)time_diff_us(save_t0, time_get()));
+	hw_update_span_leave(uw_save);
 	server_world_light_ckpt_max(
 		&s_light_drain_hb.ckpt.save_us,
 		(uint32_t)(time_diff_s(save_t0, time_get()) * 1.0e6f));
@@ -9609,7 +10391,7 @@ void server_world_test_unsavable_chunk(bool on, w_coord_t x, w_coord_t z) {
 }
 #endif
 
-bool server_world_checkpoint_chunks(struct server_world* w) {
+static bool server_world_checkpoint_chunks_uw_impl(struct server_world* w) {
 	assert(w);
 	w->ckpt_unsaved_count = 0; /* IMP-QUIT-UNSAVABLE: this pass's record */
 	w->ckpt_light_failed = false;
@@ -9619,6 +10401,7 @@ bool server_world_checkpoint_chunks(struct server_world* w) {
 		return false; /* nothing written, nothing settled: retry later */
 	}
 	bool succeeded = true;
+	unsigned uw_save = hw_update_span_enter(HW_US_SAVE_LOOP);
 	const ptime_t save_t0 = time_get();
 	g9_probe_begin((uint32_t)w->world_index, 3);
 	dict_server_chunks_it_t it;
@@ -9659,6 +10442,7 @@ bool server_world_checkpoint_chunks(struct server_world* w) {
 		}
 		dict_server_chunks_next(it);
 	}
+	hw_update_span_leave(uw_save);
 	server_world_light_ckpt_max(
 		&s_light_drain_hb.ckpt.save_us,
 		(uint32_t)(time_diff_s(save_t0, time_get()) * 1.0e6f));
@@ -9671,13 +10455,20 @@ bool server_world_checkpoint_chunks(struct server_world* w) {
 	return succeeded;
 }
 
+bool server_world_checkpoint_chunks(struct server_world* w) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_CHECKPOINT);
+	bool uw_result = server_world_checkpoint_chunks_uw_impl(w);
+	hw_update_span_leave(uw_previous);
+	return uw_result;
+}
+
 // Sync every open region handle to the card (region_archive_sync): the
 // checkpoint's final durability barrier. The LRU keeps region FILE*s open
 // across checkpoints for write batching, which on the Wii leaves everything
 // since open in libfat's cache -- a power cut then tears the region files
 // (2026-07-27 cold-boot proof finding). Every dirty checkpoint path must end
 // with this before its result may be called durable.
-bool server_world_sync_regions(struct server_world* w) {
+static bool server_world_sync_regions_uw_impl(struct server_world* w) {
 	assert(w);
 	/* A failed eviction leaves its old handle resident so this loop can retry
 	 * the exact durability operation. Conservatively report the original
@@ -9712,6 +10503,13 @@ bool server_world_sync_regions(struct server_world* w) {
 		&& w->retiring_active == 0;
 }
 
+bool server_world_sync_regions(struct server_world* w) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_REGION_SYNC);
+	bool uw_result = server_world_sync_regions_uw_impl(w);
+	hw_update_span_leave(uw_previous);
+	return uw_result;
+}
+
 void server_world_save_batch_begin(struct server_world* w) {
 	assert(w);
 	w->save_batch_open = true;
@@ -9724,7 +10522,7 @@ void server_world_save_batch_begin(struct server_world* w) {
 		region_archive_batch_begin(server_world_region_at(w, k));
 }
 
-bool server_world_save_batch_end(struct server_world* w) {
+static bool server_world_save_batch_end_uw_impl(struct server_world* w) {
 	assert(w);
 	if(!w->save_batch_open)
 		return true;
@@ -9737,6 +10535,13 @@ bool server_world_save_batch_end(struct server_world* w) {
 	 * is durable already: settle it now rather than a window later. */
 	server_world_reconcile_pending_saves(w);
 	return ok;
+}
+
+bool server_world_save_batch_end(struct server_world* w) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_BATCH_END);
+	bool uw_result = server_world_save_batch_end_uw_impl(w);
+	hw_update_span_leave(uw_previous);
+	return uw_result;
 }
 
 bool server_world_disk_has_chunk(struct server_world* w, w_coord_t x,
@@ -9910,6 +10715,15 @@ static bool server_world_day_phase(uint64_t world_time) {
 static void server_world_run_phase_transition(struct server_world* w,
 											  struct server_local* s,
 											  bool is_day) {
+	// S7 (CAUSE-B8): Beta 1.7.3 has no per-block day/night callback -- World.tick
+	// (server World.java:1489-1527) only recomputes skylightSubtracted -- and no
+	// CaveWii block registers onDay/onNight, so the walk below (every loaded
+	// chunk x 16x16x128, ~290 ms per dawn/dusk on the Wii) could never fire one.
+	// It only reads blocks (no RNG, edit, RPC or alloc), so skipping it is
+	// byte-identical (test_day_night_transition_noop). A future callback makes
+	// block_any_day_night_callback() true and re-enables the walk.
+	if(!block_any_day_night_callback())
+		return;
 	dict_server_chunks_it_t it;
 	dict_server_chunks_it(it, w->chunks);
 
@@ -10870,6 +11684,31 @@ static void expl_place_fire_raw(struct server_world* w, int x, int y, int z) {
 	server_world_notify_block(w, x, y, z, blk, BLOCK_FIRE, sc);
 }
 
+/* LIGHT-QUEUE-CARVE-STOP: the distinct (x, z) columns of a blast's cells (the
+ * undo/pin reservation; undo is one entry per column). A bitmap over the
+ * cells' bounding box (a power-4 blast spans ~15 x 15 columns); a box wider
+ * than 64 x 64 keeps the old per-cell bound `fallback` (always sufficient). */
+static size_t expl_distinct_columns(const struct broken_coord* cells, size_t cc,
+	size_t fallback) {
+	if(!cc) return 0;
+	int x0 = cells[0].x, x1 = x0, z0 = cells[0].z, z1 = z0;
+	for(size_t i = 1; i < cc; i++) {
+		if(cells[i].x < x0) x0 = cells[i].x;
+		if(cells[i].x > x1) x1 = cells[i].x;
+		if(cells[i].z < z0) z0 = cells[i].z;
+		if(cells[i].z > z1) z1 = cells[i].z;
+	}
+	if(x1 - x0 >= 64 || z1 - z0 >= 64) return fallback;
+	uint64_t seen[64] = {0}; /* row = x - x0, bit = z - z0 */
+	size_t n = 0;
+	for(size_t i = 0; i < cc; i++) {
+		uint64_t* row = &seen[cells[i].x - x0];
+		const uint64_t bit = (uint64_t)1 << (cells[i].z - z0);
+		if(!(*row & bit)) { *row |= bit; n++; }
+	}
+	return n;
+}
+
 static void server_world_explode_now(struct server_world* w,
 									 const struct entity* exploder,
 									 const double center[3], float power, bool flaming) {
@@ -11030,8 +11869,12 @@ static void server_world_explode_now(struct server_world* w,
      * before any mutation. A failure stops this world (light_fault) with
      * nothing damaged, lit or written. */
     const size_t expl_light_resv = s_light_sync_test ? 0 : 2 * cc;
+    /* LIGHT-QUEUE-CARVE-STOP: undo (and pins) need one entry per DISTINCT
+     * column (server_world_light_column_write dedupes), not per cell. */
+    const size_t expl_light_cols = expl_light_resv
+        ? expl_distinct_columns(cells, cc, expl_light_resv) : 0;
     if(expl_light_resv
-       && !server_world_light_reserve(w, expl_light_resv, expl_light_resv)) {
+       && !server_world_light_reserve(w, expl_light_resv, expl_light_cols)) {
         free(expl_lit);
         free(expl_nw);
         free(expl_old);
@@ -11350,7 +12193,7 @@ static void server_world_explode_now(struct server_world* w,
         s_setblock_accum_us += time_diff_s(expl_t0, time_get()) * 1.0e6f;
     s_setblock_depth--;
     if(expl_light_resv)
-        server_world_light_release(w, expl_light_resv, expl_light_resv);
+        server_world_light_release(w, expl_light_resv, expl_light_cols);
 
     free(cells);
     free(broken);
@@ -11552,4 +12395,20 @@ bool server_world_g9_diagnostic(bool (*emit)(const char*)) {
 
 #ifdef CAVEWII_SERVER_LOCAL_TEST
 int server_world_test_notify_scope_depth(void) { return s_notify_depth; }
+#endif
+
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+/* FIXTURE-SEED: put the process-global runtime Random uniquifier (above,
+ * Beta's Random.seedUniquifier) back to its boot value and advance it
+ * `advances` times, exactly as that many server_world_runtime_jrand_seed
+ * draws would. A fixture that calls this right before it creates its world
+ * gets the same runtime streams whatever ran earlier in the process. Test
+ * builds only (appended at the end of the file so no product line moves);
+ * product seeding is untouched. The literals must equal the initializer and
+ * the multiplier used above. */
+void server_world_test_reset_jrand_uniquifier(uint32_t advances) {
+	uint64_t u = UINT64_C(8682522807148012);
+	while(advances--) u *= UINT64_C(181783497276652981);
+	__atomic_store_n(&s_jrand_seed_uniquifier, u, __ATOMIC_RELAXED);
+}
 #endif

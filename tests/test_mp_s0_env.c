@@ -29,6 +29,7 @@
 #include "platform/thread.h"
 #include "platform/time.h"
 #include "world.h"
+#include "settle_observer.h"
 
 #include <assert.h>
 #include <ctype.h>
@@ -40,20 +41,7 @@
 #include <string.h>
 #include <zlib.h>
 
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/time.h> /* struct timeval for SO_RCVTIMEO (EOF-ordering peers) */
-#include <unistd.h>
-#define SOCKET int
-#define INVALID_SOCKET (-1)
-#define closesocket close
-#endif
+#include "support/mp_loopback_peer.h"
 
 static void assert_frame(const struct mp_frame* frame, const uint8_t* expected,
 						 size_t expected_length) {
@@ -1250,52 +1238,12 @@ static void test_p2_codec_goldens(void) {
 		&& event.payload.entity_metadata.metadata.entries[0].value.byte_value == 9);
 }
 
-static bool socket_read_exact(SOCKET socket_value, uint8_t* data, size_t length) {
-	size_t have = 0;
-	while(have < length) {
-		int count = recv(socket_value, (char*)data + have, (int)(length - have), 0);
-		if(count <= 0)
-			return false;
-		have += (size_t)count;
-	}
-	return true;
-}
-
-static bool socket_write_fragmented(SOCKET socket_value, const uint8_t* data,
-									size_t length) {
-	/* This is the "server" side of every loopback fixture in this file,
-	 * where a client close mid-send() must surface as a failed send(),
-	 * never kill the test process. On Linux, writing to a
-	 * socket the client already closed raises SIGPIPE by default and kills
-	 * the whole test process before this can return false -- MSG_NOSIGNAL
-	 * (same fix, same reasoning as net_socket_send in
-	 * source/platform/pc/net_socket.c) keeps that failure as a normal
-	 * return value instead. Windows has no MSG_NOSIGNAL and never raises
-	 * SIGPIPE on send(), so it is unaffected by the #ifdef. */
-	for(size_t i = 0; i < length; i++) {
-#ifdef MSG_NOSIGNAL
-		if(send(socket_value, (const char*)data + i, 1, MSG_NOSIGNAL) != 1)
-#else
-		if(send(socket_value, (const char*)data + i, 1, 0) != 1)
-#endif
-			return false;
-	}
-	return true;
-}
-
 struct peer_fixture {
 	SOCKET listener;
 	bool cancel_only;
 	bool ok;
 };
 
-static void put_i16(uint8_t* p, int16_t value) {
-	uint16_t v = (uint16_t)value; p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v;
-}
-static void put_i32(uint8_t* p, int32_t value) {
-	uint32_t v = (uint32_t)value;
-	p[0]=(uint8_t)(v>>24); p[1]=(uint8_t)(v>>16); p[2]=(uint8_t)(v>>8); p[3]=(uint8_t)v;
-}
 static void put_f32(uint8_t* p, float value) {
 	uint32_t bits;
 	memcpy(&bits, &value, sizeof(bits));
@@ -1592,20 +1540,6 @@ static void fault_peer_recv_timeout(SOCKET peer, unsigned ms) {
 	value.tv_usec = (long)((ms % 1000u) * 1000u);
 	setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value));
 #endif
-}
-
-static bool peer_login(SOCKET peer) {
-	static const uint8_t expected_handshake[]
-		= {0x02,0x00,0x04,0x00,'C',0x00,'a',0x00,'v',0x00,'e'};
-	static const uint8_t offline_reply[] = {0x02,0x00,0x01,0x00,'-'};
-	static const uint8_t expected_login[] = {0x01,0,0,0,0x0E,
-		0,4,0,'C',0,'a',0,'v',0,'e', 0,0,0,0,0,0,0,0,0};
-	uint8_t input[64];
-	return socket_read_exact(peer, input, sizeof(expected_handshake))
-		&& memcmp(input, expected_handshake, sizeof(expected_handshake)) == 0
-		&& socket_write_fragmented(peer, offline_reply, sizeof(offline_reply))
-		&& socket_read_exact(peer, input, sizeof(expected_login))
-		&& memcmp(input, expected_login, sizeof(expected_login)) == 0;
 }
 
 static void* s1_peer_entry(void* user) {
@@ -2131,52 +2065,6 @@ done:
 	closesocket(peer);
 	closesocket(fixture->listener);
 	return NULL;
-}
-
-static SOCKET make_listener(uint16_t* port_out) {
-	struct sockaddr_in address;
-	memset(&address, 0, sizeof(address));
-	address.sin_family = AF_INET;
-	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	address.sin_port = 0;
-	SOCKET listener = INVALID_SOCKET;
-	int bind_error = 0;
-	/* The fault matrix tears down and recreates loopback peers quickly. Windows
-	 * can briefly report its ephemeral allocator busy while a prior socket
-	 * finishes closing, even though port zero was requested. Retry only those
-	 * transient resource/address results; every other socket error remains a
-	 * hard and diagnosed test failure. */
-	for(size_t attempt = 0; attempt < 64; attempt++) {
-		listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		assert(listener != INVALID_SOCKET);
-		if(bind(listener, (struct sockaddr*)&address, sizeof(address)) == 0)
-			break;
-#ifdef _WIN32
-		bind_error = WSAGetLastError();
-		bool transient = bind_error == WSAEADDRINUSE || bind_error == WSAENOBUFS;
-#else
-		bind_error = errno;
-		bool transient = bind_error == EADDRINUSE || bind_error == ENOBUFS;
-#endif
-		closesocket(listener);
-		listener = INVALID_SOCKET;
-		if(!transient)
-			break;
-		thread_msleep(2);
-	}
-	if(listener == INVALID_SOCKET) {
-		fprintf(stderr, "make_listener: bind(port=0) failed: %d\n", bind_error);
-		assert(listener != INVALID_SOCKET);
-	}
-	assert(listen(listener, 1) == 0);
-#ifdef _WIN32
-	int length = sizeof(address);
-#else
-	socklen_t length = sizeof(address);
-#endif
-	assert(getsockname(listener, (struct sockaddr*)&address, &length) == 0);
-	*port_out = ntohs(address.sin_port);
-	return listener;
 }
 
 static bool wait_for(struct server_remote* remote,
@@ -3228,7 +3116,18 @@ static bool s1_ready(const struct server_remote_status* status) {
 		&& status->promotion_backlog == 0;
 }
 
-static void test_s1_world_stream(void) {
+/* Observe the real retirement inside a pump: time-bounded promotion may
+ * publish the replacement in that SAME pump, without an absent frame. */
+static const struct chunk* s1_retiring_shell;
+static bool s1_retirement_seen;
+static void s1_retire_observe(const struct settle_input* in) {
+	if(in->stage == SET_RETIRE && in->chunk == s1_retiring_shell)
+		s1_retirement_seen = true;
+}
+
+static void test_s1_world_stream_policy(bool single_slice) {
+	printf("MPFILL S1 policy=%s\n", single_slice ? "single32KiB" : "deadline1ms");
+	remote_test_promotion_single_slice(single_slice);
 	struct chunk_rpc_slot* held[32];
 	size_t held_count = 0;
 	while(held_count < 32
@@ -3261,7 +3160,11 @@ static void test_s1_world_stream(void) {
 	server_remote_get_status(&remote, &status);
 	assert(status.retained_bytes <= status.retained_byte_cap);
 	assert(status.retained_entries <= status.retained_entry_cap);
-	assert(status.inflated_bytes_frame <= 32u * 1024u);
+	/* MPFILL R2 replaces the per-pump 32KiB slice with a clock deadline.
+	 * This peer sends one full 16x128x16 body; one pump never starts a
+	 * second body, and the output still cannot exceed that body's bytes. */
+	assert(status.inflated_bytes_frame <= (single_slice ? 32u * 1024u
+		: 16u * 128u * 16u * 5u / 2u));
 	assert(status.forced_reconnects == 0);
 	assert(gstate.world_spawn_x == 0 && gstate.world_spawn_y == 100
 		&& gstate.world_spawn_z == 0);
@@ -3285,24 +3188,29 @@ static void test_s1_world_stream(void) {
 			.on_ground=true,.correction_seq=1,
 		},
 	};
+	s1_retiring_shell = world_find_chunk(&gstate.world, 0, 0, 0);
+	assert(s1_retiring_shell && !world_settle_observe);
+	s1_retirement_seen = false;
+	world_settle_observe = s1_retire_observe;
 	assert(svin_rpc_send(&walk));
 	/* The peer now sends unload -> reload -> Packet51 without waiting for a pump.
 	 * Observe both ordered client states; a dropped replacement never reloads. */
 	bool unloaded = false, reloaded = false;
-	for(size_t elapsed=0; elapsed<10000 && !reloaded; elapsed++) {
+	ptime_t reload_start = time_get();
+	for(size_t elapsed=0; time_diff_ms(reload_start, time_get())<10000 && !reloaded; elapsed++) {
 		server_remote_pump(&remote);
 		clin_update();
 		struct chunk* chunk = world_find_chunk(&gstate.world,0,0,0);
-		if(!chunk)
-			unloaded = true;
-		else if(unloaded) {
+		unloaded = unloaded || s1_retirement_seen || !chunk;
+		if(chunk && unloaded) {
 			server_remote_get_status(&remote, &status);
 			reloaded = world_get_block(&gstate.world,0,0,0).type == BLOCK_STONE
 				&& status.promotion_backlog == 0 && status.retained_bytes == 0;
 		}
 		thread_msleep(1);
 	}
-	assert(unloaded && reloaded);
+	world_settle_observe = NULL;
+	assert(s1_retirement_seen && unloaded && reloaded);
 	/* Marker tells the peer the replacement has crossed the pump boundary; it
 	 * skips any legitimate automatic movement frames, then sends final unload. */
 	assert(server_remote_send_keep_alive(&remote));
@@ -3333,6 +3241,13 @@ static void test_s1_world_stream(void) {
 		status.retention_evictions,status.forced_reconnects);
 	server_remote_cancel(&remote);
 	server_remote_destroy(&remote);
+}
+
+/* Keep the original byte-cap assertion under its original policy AND run
+ * the same unload/reload/edit/light checks under the new default policy. */
+static void test_s1_world_stream(void) {
+	test_s1_world_stream_policy(true);
+	test_s1_world_stream_policy(false);
 }
 
 /* S2 loopback fixture: open window -> click -> transaction reject ->
@@ -6026,18 +5941,11 @@ struct deferred_edit_fixture {
  * confirmed residency before firing its edit, to avoid the very bug this
  * fixture exists to prove is fixed), this peer fires its Packet53 block
  * change immediately behind the Packet51 chunk bytes on the SAME TCP
- * stream, on purpose, with no gate at all. A full 16x128x16 column is
- * 16*128*16 + 3*(16*128*16/2) == 81920 inflated bytes, which takes
- * ceil(81920 / REMOTE_PROMOTION_OUTPUT_BUDGET) == 3 server_remote_pump()
- * calls to finish decoding (REMOTE_PROMOTION_OUTPUT_BUDGET is 32KiB,
- * server_remote_chunks.c) -- so the read thread's block-change event is
- * queued and dequeued by process_event (server_remote_protocol.c) long
- * before the chunk reaches REMOTE_CHUNK_RESIDENT, reliably landing the edit
- * on the deferred path instead of the live one. This is exactly the race
- * remote_apply_block_change used to lose silently (deferred_edits++, never
- * retried, see server_remote_chunks.c's git history) -- the driver below
- * confirms the race was actually hit (not dodged by scheduling luck) before
- * asserting recovery. */
+ * stream, on purpose. The driver holds the real chunk-slot pool until it
+ * observes the edit parked in the deferred log, then releases the pool and
+ * requires the exact value/metadata and applied/drained counters below.
+ * This remains deterministic when a full body completes within one pump;
+ * it no longer relies on the former three-frame byte-slicing policy. */
 static void* deferred_edit_peer_entry(void* user) {
 	struct deferred_edit_fixture* fixture = user;
 	uint8_t* packet = NULL;
@@ -6121,6 +6029,12 @@ done:
 }
 
 static void test_deferred_edit_replay(void) {
+	struct chunk_rpc_slot* held[32];
+	size_t held_count = 0;
+	while(held_count < 32
+	      && (held[held_count] = clin_chunk_slot_try_acquire()) != NULL)
+		held_count++;
+	assert(held_count > 0 && held_count < 32);
 	struct server_remote remote = {0};
 	assert(server_remote_init(&remote));
 	uint16_t port;
@@ -6141,8 +6055,11 @@ static void test_deferred_edit_replay(void) {
 		clin_update();
 		struct server_remote_status status;
 		server_remote_get_status(&remote, &status);
-		if(status.deferred_edits >= 1)
+		if(status.deferred_edits >= 1 && !saw_deferred) {
 			saw_deferred = true;
+			for(size_t i = 0; i < held_count; i++) clin_chunk_slot_release(held[i]);
+			held_count = 0;
+		}
 		if(world_find_chunk(&gstate.world, 0, 0, 0) != NULL
 		   && world_get_block(&gstate.world, 0, 0, 0).type == BLOCK_STONE) {
 			struct block_data edited = world_get_block(&gstate.world, 5, 10, 5);

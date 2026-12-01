@@ -36,12 +36,15 @@ void (*mesher_tps_boundary)(bool);
 #include "chunk_mesher.h"
 #include "column_observer.h"
 #include "column_view.h"
+#include "game/game_state.h"
 #include "network/server_world.h"
 #include "platform/displaylist.h"
 #include "platform/thread.h"
 #include "platform/g9_probe.h"
 #include "platform/g9_capture.h"
 #include "platform/time.h"
+#include "platform/mem2.h"
+#include "platform/hw_telemetry.h"
 #include "platform/watchdog.h"
 #include "stack.h"
 #include "world.h"
@@ -118,13 +121,16 @@ static void* mesher_scratch_alloc(struct arena* arena, size_t size,
 		return NULL;
 	}
 
+	mem1_churn_acquire(MEM1_CHURN_MESH, m, size);
 	*fallback_out = true;
 	return m;
 }
 
 static void mesher_scratch_free(void* ptr, bool fallback) {
-	if(fallback)
+	if(fallback) {
+		mem1_churn_release(MEM1_CHURN_MESH, ptr);
 		free(ptr);
+	}
 }
 
 #define BLK_INDEX(x, y, z)                                                     \
@@ -141,6 +147,10 @@ static void mesher_scratch_free(void* ptr, bool fallback) {
 struct chunk_mesher_rpc {
 	struct chunk* chunk;
 	uint32_t dirty_generation;
+	struct hw_mp_trace_record mp_trace; /* immutable submitted lineage */
+#ifdef PLATFORM_WII
+	uint32_t mp_fill_queued_us, mp_fill_completed_us;
+#endif
 	/* Split-dims B1: the mesher lease this job holds against its world's
 	 * client context (lease_owner NULL = the world has no owner: no lease).
 	 * Taken in send, given back on the owner thread in receive/shutdown. */
@@ -198,6 +208,9 @@ struct chunk_mesher_rpc {
 };
 
 static struct chunk_mesher_rpc rpc_msg[CHUNK_MESHER_QLENGTH];
+#ifdef PLATFORM_WII
+static bool s_mp_fill_worker; /* worker only, current job has a socket origin */
+#endif
 static struct thread_channel mesher_requests;
 static struct thread_channel mesher_results;
 static struct thread_channel mesher_empty_msg;
@@ -1129,7 +1142,13 @@ static inline void mesher_emit_slice_tick(ptime_t* slice_mark) {
 	float elapsed_ms = time_diff_s(*slice_mark, time_get()) * 1000.0F;
 	if(elapsed_ms > (float)mesher_slice_threshold_ms()) {
 		SETTLE(mesher_settle_observe, SET_SLEEP_BEGIN, NULL, NULL, 0, 0, 0, 0);
+#ifdef PLATFORM_WII
+		uint32_t mp_fill_sleep = s_mp_fill_worker ? hw_mp_fill_stamp() : 0;
+#endif
 		thread_msleep(1);
+#ifdef PLATFORM_WII
+		if(mp_fill_sleep) hw_mp_fill_note(HW_MF_YIELD, hw_mp_fill_stamp() - mp_fill_sleep);
+#endif
 		SETTLE(mesher_settle_observe, SET_SLEEP_END, NULL, NULL, 0, 0, 0, 0);
 		*slice_mark = time_get();
 	}
@@ -1157,6 +1176,8 @@ static bool chunk_mesher_rebuild(struct arena* arena, struct block_data* bd,
 	// arena reset + per-list displaylist_init_presized calls that precede this
 	// call are a fixed, sub-microsecond cost that never needs to yield.
 	ptime_t slice_mark = time_get();
+	// EASTER-TEXTURES grass-top flowers: the same rule, read once per rebuild.
+	const bool grass_lights = tex_atlas_grass_lights();
 
 	// Snapshot-backed neighbour accessor for connection-aware renderers (redstone wire). Points
 	// at this build's `bd`; valid for the whole rebuild (the render calls are synchronous below).
@@ -1499,6 +1520,10 @@ static bool chunk_mesher_rebuild(struct arena* arena, struct block_data* bd,
 						// The emitted vertices carry the exact same tint either
 						// way, so output is byte-identical.
 						uint32_t tint = 0xFFFFFFu;
+						/* EASTER-TEXTURES: a grass block's top (raw tile 0,
+						 * holes at the flowers while grass_lights) */
+						bool grass_raw = grass_lights && s == SIDE_TOP
+							&& local.type == BLOCK_GRASS;
 						switch(lb->biome_tint) {
 							case BIOME_TINT_GRASS:
 								if(s == SIDE_TOP)
@@ -1569,7 +1594,47 @@ static bool chunk_mesher_rebuild(struct arena* arena, struct block_data* bd,
 						// need re-auditing against this assumption.
 						bool geomip_anchor = lod_skin && s == SIDE_TOP
 							&& geomip_anchor_size[x * CHUNK_SIZE + z] > 0;
+
+						// SEASONAL leaf lights (approved addition, cosmetic): ONE
+						// quad per raw-oak face. In December the RAW oak cell
+						// carries the light texels and the tinted draw leaves
+						// them untinted through the atlas light mask
+						// (gfx_tint_mask, texture_atlas.c); the mesher emits
+						// nothing extra. (Until SEASONAL-PERF-FIX it emitted a
+						// second, untinted quad under every raw-oak face: +50%
+						// leaf quads in memory and fill, which exhausted the
+						// MEM2 carve in a December forest on the Wii.) So the
+						// mesh is the same in every season, byte for byte.
+						// EASTER-TEXTURES: the grass top the same way -- its
+						// baked cell (TEXAT_GRASS_TOP_ITEM, flowers untinted)
+						// first, untinted, then the tinted raw top with holes
+						// at the flowers. Off / outside Easter: grass_raw is
+						// false, nothing is emitted (byte-identical mesh).
+						if(grass_raw && face_visible && !geomip_anchor)
+							vertices[dp_index]
+								+= render_block_full_tex(
+									   d + dp_index, &local_info, s,
+									   vertex_light,
+									   tex_atlas_lookup(TEXAT_GRASS_TOP_ITEM),
+									   count_only)
+								* 4;
 						if(geomip_anchor) {
+							if(face_visible && grass_raw) {
+								uint8_t flat_under[24];
+								memset(flat_under, vertex_light[4],
+									  sizeof flat_under);
+								uint16_t under_sz = (uint16_t)(
+									geomip_anchor_size[x * CHUNK_SIZE + z]
+									* LOD_BLK_LEN);
+								vertices[dp_index]
+									+= render_block_lod_patch_top(
+										   d + dp_index, (int16_t)(x * LOD_BLK_LEN),
+										   (int16_t)((y + 1) * LOD_BLK_LEN),
+										   (int16_t)(z * LOD_BLK_LEN), under_sz,
+										   tex_atlas_lookup(TEXAT_GRASS_TOP_ITEM),
+										   flat_under, lb->luminance)
+									* 4;
+							}
 							if(face_visible) {
 								uint8_t flat_light[24];
 								memset(flat_light, vertex_light[4],
@@ -1896,7 +1961,17 @@ static void* chunk_mesher_local_thread(void* user) {
 		SETTLE(mesher_settle_observe, SET_WORKER, NULL, request, 0, 0, 0, 0);
 		watchdog_phase_worker(WDW_BUILD);
 		g9_probe_mesh((unsigned)(request - rpc_msg), 2, false);
+#ifdef PLATFORM_WII
+		s_mp_fill_worker = request->mp_fill_queued_us != 0;
+		uint32_t mp_fill_work = s_mp_fill_worker ? hw_mp_fill_stamp() : 0;
+		if(mp_fill_work) hw_mp_fill_note(HW_MF_WQUEUE, mp_fill_work - request->mp_fill_queued_us);
+#endif
 		chunk_mesher_build(request);
+#ifdef PLATFORM_WII
+		request->mp_fill_completed_us = mp_fill_work ? hw_mp_fill_stamp() : 0;
+		if(mp_fill_work) hw_mp_fill_note(HW_MF_WORK, request->mp_fill_completed_us - mp_fill_work);
+		s_mp_fill_worker = false;
+#endif
 		// Never full: results only ever holds rpc_msg pool tokens (QLENGTH total
 		// == its capacity) and this thread holds one of them right now.
 		watchdog_phase_worker(WDW_SEND);
@@ -2043,7 +2118,32 @@ static bool chunk_mesher_receive_bounded(uint32_t budget_us, unsigned max_result
 		bool current = epoch_current
 			&& chunk_dirty_generation_matches(result->chunk,
 											  result->dirty_generation);
-		if(current && !result->result.retry_required) {
+		/* GUEST-RESPAWN-STUCK (2026-11-25): a complete result for a chunk that
+		 * has NO mesh installed yet is installed even when it is stale (the
+		 * chunk was re-dirtied while the build was in flight). Discarding it
+		 * left a chunk that changes more often than one mesher round trip
+		 * with nothing to draw for as long as the changes lasted, and its
+		 * endless first-mesh retries held the in-flight room other unmeshed
+		 * chunks needed -- the respawn arrival core could then never become
+		 * ready. The chunk then draws an old mesh under the SAME rule as any
+		 * chunk with a mesh while a re-mesh is owed: the next result that is
+		 * current when it lands replaces it; while the chunk keeps changing
+		 * faster than one round trip the old mesh stays (before this, such a
+		 * chunk drew nothing at all). Only for work that is still wanted: the
+		 * chunk must be a drawn tier (never lod 2, whose lists were released
+		 * on purpose and which never builds) and a replacement must be owed
+		 * (rebuild_displist). That is owed work, not a promise of service:
+		 * the old mesh can stay while the chunk keeps changing, the mesher
+		 * is starved or allocations fail, like any installed mesh. Local
+		 * sessions only; a remote (online) session keeps the discard. It is
+		 * not a discard (mesh_stale_discards is not counted) and not a
+		 * current result (no allocator-recovery proof; the telemetry below
+		 * still reports it as stale). */
+		const bool provisional = epoch_current && !current
+			&& !gstate.remote_session && !result->result.retry_required
+			&& result->chunk->lod != 2 && result->chunk->rebuild_displist
+			&& !chunk_mesh_installed(result->chunk);
+		if((current || provisional) && !result->result.retry_required) {
 			for(int k = 0; k < CHUNK_MESH_LISTS; k++) {
 				if(result->chunk->has_displist[k])
 					displaylist_destroy(result->chunk->mesh + k);
@@ -2062,11 +2162,14 @@ static bool chunk_mesher_receive_bounded(uint32_t budget_us, unsigned max_result
 			for(int k = 0; k < 6; k++)
 				result->chunk->reachable[k] = result->result.reachable[k];
 			result->chunk->mesh_installed_ms = chunk_mesher_clock_ms();
+			chunk_mesh_note_installed(result->chunk, result->dirty_generation);
 
 			// Only a complete current-generation replacement proves allocator
 			// recovery. Stale successes leave the existing OOM state untouched.
-			result->chunk->mesh_oom_streak = 0;
-			result->chunk->mesh_retry_skip_checks = 0;
+			if(current) {
+				result->chunk->mesh_oom_streak = 0;
+				result->chunk->mesh_retry_skip_checks = 0;
+			}
 		} else {
 			// A stale result is obsolete; an allocation-truncated result is an
 			// incomplete replacement. In both cases release every successful new
@@ -2109,6 +2212,11 @@ static bool chunk_mesher_receive_bounded(uint32_t budget_us, unsigned max_result
 						}
 					}
 					chunk_mesh_block_release(result->chunk);
+					// GUEST-RESPAWN-STUCK: nothing is installed any more, so
+					// respawn readiness (world_near_ring_unbuilt) waits for
+					// the replacement instead of releasing the player over
+					// terrain that is not drawn.
+					chunk_mesh_note_removed(result->chunk);
 					// With no mesh, stale restrictive connectivity must not hide
 					// otherwise visible chunks behind this one during the cooldown.
 					memset(result->chunk->reachable, 0x3F,
@@ -2126,6 +2234,48 @@ static bool chunk_mesher_receive_bounded(uint32_t budget_us, unsigned max_result
 		// This chunk's build is done (integrated or discarded); allow the next send.
 		// If it was re-dirtied while in flight, rebuild_displist is still set and
 		// chunk_check_built re-sends next frame at the latest generation.
+#ifdef PLATFORM_WII
+		if(result->mp_fill_completed_us) {
+			uint32_t now = hw_mp_fill_stamp();
+			hw_mp_fill_outcome(!current ? 1 : result->result.retry_required ? 2 : 0);
+			hw_mp_fill_note(HW_MF_RESULT, now - result->mp_fill_completed_us);
+			struct hw_mp_fill_chunk* fill = hw_mp_fill_find(result->chunk);
+			if(current && !result->result.retry_required && fill && !fill->accepted_us)
+				fill->accepted_us = now;
+		}
+#endif
+		bool trace_empty = false;
+		if(hw_mp_trace_enabled() && current && !result->result.retry_required) {
+			trace_empty = true;
+			for(unsigned k = 0; k < CHUNK_MESH_LISTS; k++)
+				if(result->chunk->has_displist[k]) {
+					trace_empty = false;
+					break;
+				}
+		}
+		if(result->mp_trace.packet && hw_mp_trace_enabled()) {
+			enum hw_mp_trace_stage stage
+				= current && !result->result.retry_required ? HW_MT_ACCEPT :
+															  HW_MT_WAIT;
+			enum hw_mp_trace_reason reason = !current ? HW_MR_STALE :
+				result->result.retry_required		  ? HW_MR_RETRY :
+				trace_empty							  ? HW_MR_EMPTY :
+														HW_MR_NONE;
+			struct hw_mp_trace_chunk* fill = hw_mp_trace_find(result->chunk);
+			if(fill && fill->packet == result->mp_trace.packet
+			   && fill->connection == result->mp_trace.connection
+			   && fill->epoch == result->mp_trace.epoch
+			   && fill->trace_incarnation == result->mp_trace.incarnation)
+				hw_mp_trace_chunk(result->chunk, stage, reason,
+								  result->dirty_generation);
+			else {
+				struct hw_mp_trace_record record = result->mp_trace;
+				record.us = 0;
+				record.stage = stage;
+				record.reason = reason;
+				hw_mp_trace_push(record);
+			}
+		}
 		result->chunk->mesh_in_flight = false;
 		SETTLE_DETAIL(
 			mesher_settle_observe,
@@ -2154,6 +2304,11 @@ void chunk_mesher_receive(void) {
 	g9_capture_main(13, true, 0);
 	(void)chunk_mesher_receive_bounded(0, CHUNK_MESHER_QLENGTH);
 	g9_capture_main(13, false, 1);
+}
+void chunk_mesher_frame(void (*receive)(void*), void (*dispatch)(void*),
+	void* context) {
+	receive(context);
+	dispatch(context);
 }
 bool chunk_mesher_receive_budget(uint32_t budget_us) {
 	g9_capture_main(13, true, 0);
@@ -2271,6 +2426,7 @@ bool chunk_mesher_send(struct chunk* c) {
 	// CHUNK_MESHER_QLENGTH (a no-op), so this only ever refuses under the
 	// test-only override above.
 	if(chunk_mesher_pending() >= mesher_enqueue_cap()) {
+		hw_mp_trace_chunk(c, HW_MT_WAIT, HW_MR_MESH_CAP, c->dirty_generation);
 		SETTLE(mesher_settle_observe, SET_GATE_TOKEN, c, NULL, 0, 0, 0, 0);
 		return false;
 	}
@@ -2284,12 +2440,14 @@ bool chunk_mesher_send(struct chunk* c) {
 	struct world_lease lease = {0};
 	if(lease_owner
 	   && !lease_owner->acquire(lease_owner->user, WORLD_LEASE_MESHER, &lease)) {
+		hw_mp_trace_chunk(c, HW_MT_WAIT, HW_MR_LEASE, c->dirty_generation);
 		SETTLE(mesher_settle_observe, SET_GATE_TOKEN, c, NULL, 0, 0, 0, 0);
 		return false;
 	}
 
 	struct chunk_mesher_rpc* request;
 	if(!tchannel_receive(&mesher_empty_msg, (void**)&request, false)) {
+		hw_mp_trace_chunk(c, HW_MT_WAIT, HW_MR_TOKEN, c->dirty_generation);
 		if(lease_owner)
 			(void)lease_owner->release(lease_owner->user, WORLD_LEASE_MESHER,
 									   &lease);
@@ -2326,7 +2484,32 @@ bool chunk_mesher_send(struct chunk* c) {
 	if(c->ownership == FAR_SKIN)
 		SETTLE(mesher_settle_observe, SET_SKIN_BEGIN, NULL, NULL, 0, 0, 0, 0);
 	g9_probe_main_mark(5, true, 0, 0, 0);
+#ifdef PLATFORM_WII
+	/* Main thread snapshots session identity; worker reads only its RPC stamp. */
+	uint32_t mp_fill_gather = gstate.remote_session ? hw_mp_fill_stamp() : 0;
+	struct hw_mp_fill_chunk* fill = mp_fill_gather ? hw_mp_fill_find(c) : NULL;
+	if(fill && fill->arrived_us && !c->first_meshed)
+		hw_mp_fill_note(HW_MF_ADMIT, mp_fill_gather - fill->installed_us);
+#endif
+	request->mp_trace.packet = 0;
+	if(hw_mp_trace_enabled()) {
+		struct hw_mp_trace_chunk* trace = hw_mp_trace_find(c);
+		if(trace)
+			request->mp_trace = (struct hw_mp_trace_record) {
+				.packet = trace->packet,
+				.connection = trace->connection,
+				.epoch = trace->epoch,
+				.incarnation = trace->trace_incarnation,
+				.x = trace->x,
+				.y = trace->y,
+				.z = trace->z,
+				.generation = c->dirty_generation};
+	}
+	hw_mp_trace_chunk(c, HW_MT_ADMIT, HW_MR_NONE, c->dirty_generation);
 	chunk_mesher_gather(c, request->request.blocks);
+#ifdef PLATFORM_WII
+	if(mp_fill_gather) hw_mp_fill_note(HW_MF_GATHER, hw_mp_fill_stamp() - mp_fill_gather);
+#endif
 	g9_probe_main_mark(5, false, 1, 0, 0);
 	if(c->ownership == FAR_SKIN)
 		SETTLE(mesher_settle_observe, SET_SKIN_END, NULL, NULL, 0, 0, 0, 0);
@@ -2343,6 +2526,10 @@ bool chunk_mesher_send(struct chunk* c) {
 	SETTLE(mesher_settle_observe, SET_SUBMIT, NULL, request, 0, 0, 0, 0);
 	g9_probe_mesh((unsigned)(request - rpc_msg), 1, false);
 	g9_probe_main_mark(6, true, 0, 0, 0);
+#ifdef PLATFORM_WII
+	request->mp_fill_queued_us = mp_fill_gather ? hw_mp_fill_stamp() : 0;
+	request->mp_fill_completed_us = 0;
+#endif
 	tchannel_send(&mesher_requests, request, true);
 	g9_probe_main_mark(6, false, 1, 0, 0);
 	// CR-08: main-thread-only writer, plain increment (see the matching note
@@ -2350,6 +2537,9 @@ bool chunk_mesher_send(struct chunk* c) {
 	__atomic_store_n(&mesher_pending,
 					 __atomic_load_n(&mesher_pending, __ATOMIC_RELAXED) + 1,
 					 __ATOMIC_RELAXED);
+#ifdef PLATFORM_WII
+	if(mp_fill_gather) hw_mp_fill_queue(4, chunk_mesher_pending());
+#endif
 	return true;
 }
 

@@ -19,20 +19,17 @@
 	    A=(int)(i*100+155)  [the purple ramp; alpha 155..255 = translucent core].
 	  - texel index y*16+x.
 
-	Like lava_fx/flame_fx this is engine-free and app-UNUSED at runtime: the
-	offline generator (tools/gen_anim_fx) bakes the frames into a pack's anim.png
-	filmstrip (portal cell = columns 0 & 7), which world.c's matrix_anim scroll
-	plays back. The 28-frame strip samples the 32-frame cycle evenly (floor(f*8/7),
-	skipping every 8th frame) so the strip spans EXACTLY one full spiral revolution
-	-- a seamless loop. Documented T2 cadence deviation (shared with the fire/lava
-	strips' STRIDE): the scroll runs 28 frames at 8.75 fps (3.2 s/rev) vs Beta's
-	32 at 20 fps (1.6 s/rev); every FRAME shown is a byte-authentic Beta frame.
+	The runtime texture layer generates these frames once and replaces the
+	portal cell used by the translucent world pass at 20 Hz. Pack reloads retain
+	the frame clock. Vanilla Beta's procedural FX overrides pack pixels.
+	The offline generator can also bake these frames into anim.png.
 */
 
 #ifndef GRAPHICS_PORTAL_FX_H
 #define GRAPHICS_PORTAL_FX_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #define PORTAL_FX_DIM 16
 #define PORTAL_FX_TEXELS (PORTAL_FX_DIM * PORTAL_FX_DIM)
@@ -41,7 +38,8 @@
 
 // Generate all 32 frames exactly as Beta's constructor does (fixed seed 100).
 // `out` receives PORTAL_FX_FRAMES * PORTAL_FX_BYTES bytes, frame-major RGBA.
-void portal_fx_generate(uint8_t* out);
+// Returns false on scratch allocation failure, leaving out unchanged.
+bool portal_fx_generate(uint8_t* out);
 
 // Same constructor field before colouring: PORTAL_FX_FRAMES * PORTAL_FX_TEXELS
 // floats, frame-major, texel y*16+x. Intensities above 1 are preserved.

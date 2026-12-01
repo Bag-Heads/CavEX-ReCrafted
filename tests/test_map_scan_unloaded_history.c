@@ -42,14 +42,15 @@ int main(void) {
 	assert(!server_world_get_height(&s.worlds[0], 0, 0, &height));
 	uint8_t skipped = scan();
 	assert(md.colors[64 + 64 * MAP_DATA_DIM] == 37);
-	/* Skip z=0..15 entirely: previous read is height 65 at z=-1.
-	 * Target height 65 => (65-65)*4/5 - .2 = -.2 => grass*4+1=5. */
-	printf("unloaded-gap target=%u; previous-loaded-height oracle=5\n", (unsigned)skipped);
+	/* Beta has every predecessor. Until those sources are available defer
+	 * the first ready successor: do not invent height history across the gap. */
+	printf("unloaded-gap target=%u; deferred-successor oracle=0\n", (unsigned)skipped);
 	fflush(stdout);
-	assert(skipped == 5);
+	assert(skipped == 0);
+	assert(md.colors[64 + 81 * MAP_DATA_DIM] == 4); /* (4-65)*4/5: shade0 */
 	assert(server_world_load_chunk(&s.worlds[0], 0, 0, &chunk));
 	for(int z = 0; z < 16; z++) grass(z);
-	assert(scan() == skipped); /* equal-height resident predecessors */
+	assert(scan() == 5); /* immediate predecessor is now ready */
 	server_world_discard(&s.worlds[0]);
 	string_clear(s.level_name);
 	test_fixture_dir_cleanup(path);

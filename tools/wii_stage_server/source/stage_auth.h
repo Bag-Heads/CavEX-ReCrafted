@@ -12,7 +12,7 @@
  *       IP+netmask already parsed to host-order uint32_t by main.c's
  *       existing parse_ipv4()/configure_network()).
  *   (b) TOKEN gate -- constant-time match against the shared secret loaded
- *       from sd:/apps/CavEX/stage_token.txt (CW_STAGE_TOKEN_PATH) when
+ *       from sd:/apps/cavex-recrafted/stage_token.txt (CW_STAGE_TOKEN_PATH) when
  *       that file is present on the card; a SOFT-LAUNCH no-op (never refuse,
  *       but say so via the CWAUTH1 reply) when the file is absent, because
  *       the live rig currently has no token provisioned -- see main.c's
@@ -29,9 +29,10 @@
 #include "stage_manifest_paths.h"
 
 #define CW_STAGE_TOKEN_MAX_BYTES 128
-#define CW_STAGE_TOKEN_PATH "sd:/apps/CavEX/stage_token.txt"
+#define CW_STAGE_TOKEN_PATH "sd:/apps/cavex-recrafted/stage_token.txt"
 /* Keep the old card secret protected throughout the folder migration. */
 #define CW_STAGE_TOKEN_LEGACY_PATH "sd:/apps/CaveWii_v2/stage_token.txt"
+#define CW_STAGE_TOKEN_OLD_CAVEX_PATH "sd:/apps/CavEX/stage_token.txt"
 
 /* True iff `ip` is inside the same network as `local_ip` under `netmask`,
  * all as 32-bit host-order IPv4 addresses (e.g. from main.c's existing
@@ -93,7 +94,7 @@ static inline void cw_stage_token_trim(char* s) {
 /* Case-insensitive byte compare -- FAT (this server's only filesystem) is
  * case-insensitive, so "SD:/APPS/x" and "sd:/apps/x" name the same file. A
  * case-SENSITIVE gate here would be a real bypass of the allow-list below,
- * not just a cosmetic gap: an attacker who can't write sd:/config.json can
+ * not just a cosmetic gap: an attacker who can't write sd:/apps/cavex-recrafted/config.json can
  * still write sd:/CONFIG.JSON and land on the same inode. */
 static inline int ci_eq(char a, char b) {
 	return tolower((unsigned char)a) == tolower((unsigned char)b);
@@ -128,18 +129,18 @@ static inline int ci_streq(const char* a, const char* b) {
  * table and prepare_run_ready() defaults:
  *
  *   sd:/apps/<name>/...   stage_wii_dol.ps1's -TargetPath default
- *                         sd:/apps/CavEX/boot.dol, its
- *                         sd:/apps/CavEX/cw_run_args.txt (also this
+ *                         sd:/apps/cavex-recrafted/boot.dol, its
+ *                         sd:/apps/cavex-recrafted/cw_run_args.txt (also this
  *                         file's own CWRUNPREP1/CWRUN1 fallback dol/args
  *                         paths), and run_staged_wii_hardware.ps1's app-dir
- *                         fallback telemetry (sd:/apps/CavEX/
- *                         hang_report_N.txt, sd:/apps/CavEX/
+ *                         fallback telemetry (sd:/apps/cavex-recrafted/
+ *                         hang_report_N.txt, sd:/apps/cavex-recrafted/
  *                         fbguard_report.txt); run_wii_lighting_bench.ps1's
  *                         -TargetPath default sd:/apps/CaveWiiLightingBench/
  *                         boot.dol (a DIFFERENT app dir than CaveWii_v2 --
  *                         this is why the allow-list is the whole
  *                         sd:/apps/ tree, not literally just
- *                         sd:/apps/CavEX/); install_wii_proof_
+ *                         sd:/apps/cavex-recrafted/); install_wii_proof_
  *                         launcher.ps1's own sd:/apps/CaveWiiStage/ tree
  *                         (today written by a direct card-reader copy, not
  *                         over this protocol, but kept open for a future
@@ -158,7 +159,7 @@ static inline int ci_streq(const char* a, const char* b) {
  *                         above (shipped pack contents, never a secret), so
  *                         it needs the same CWSTAGE-write / CWFETCH1-read
  *                         access; added 2026-09-02 after the painting atlas
- *                         staged fine under sd:/apps/CavEX/assets/art/
+ *                         staged fine under sd:/apps/cavex-recrafted/assets/art/
  *                         but the game never looked there.
  *   exact root files      everything in CW_STAGE_MANIFEST_PATHS
  *                         (stage_manifest_paths.h) -- the boot-trace/hang/
@@ -167,9 +168,9 @@ static inline int ci_streq(const char* a, const char* b) {
  *                         the single source of truth instead of a second,
  *                         driftable copy of the same filename list. Covers
  *                         sd:/CAVEWII_PROOF_LAUNCHER.json,
- *                         sd:/cw_boot_trace.txt, sd:/hang_report.txt (plus
+ *                         sd:/apps/cavex-recrafted/cw_boot_trace.txt, sd:/apps/cavex-recrafted/hang_report.txt (plus
  *                         the numbered seq-suffix reports up to
- *                         WD_REPORT_SEQ_MAX), sd:/fbguard_report.txt, and
+ *                         WD_REPORT_SEQ_MAX), sd:/apps/cavex-recrafted/fbguard_report.txt, and
  *                         sd:/lighting_bench.txt.
  *
  * The ".." substring check is kept as a cheap belt-and-braces layer even
@@ -188,7 +189,8 @@ static inline int valid_sd_path(const char* path) {
 	 * plant a known one, once it IS provisioned. Checked ahead of the
 	 * sd:/apps/ prefix below, which would otherwise allow it. */
 	if(ci_streq(path, CW_STAGE_TOKEN_PATH) ||
-	   ci_streq(path, CW_STAGE_TOKEN_LEGACY_PATH))
+	   ci_streq(path, CW_STAGE_TOKEN_LEGACY_PATH) ||
+	   ci_streq(path, CW_STAGE_TOKEN_OLD_CAVEX_PATH))
 		return 0;
 
 	if(ci_has_prefix(path, "sd:/apps/") ||
@@ -202,6 +204,139 @@ static inline int valid_sd_path(const char* path) {
 			return 1;
 	}
 	return 0;
+}
+
+/* Canonical FAT names only: aliases and alternate separators could bypass
+ * the app/credential checks. Neither libfat nor this protocol uses symlinks. */
+static inline int cw_stage_path_syntax(const char* path) {
+    if(!path || strlen(path) > 255) return 0;
+    const char* segment;
+    if(!strncmp(path, "sd:/", 4)) segment = path + 4;
+    else if(!strncmp(path, "usb:/", 5)) segment = path + 5;
+    else return 0;
+    if(strstr(segment, "..") || strstr(segment, "//")) return 0;
+    for(const char* p = segment;; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if(c && (c < 32 || c == 127 || strchr("\\:*?\"<>|~", c))) return 0;
+        if(c == '/' || !c) {
+            size_t n = (size_t)(p - segment);
+            if(!n || segment[n-1] == '.' || segment[n-1] == ' ' ||
+               (n == 15 && ci_has_prefix(segment, "stage_token.txt"))) return 0;
+            if(!c) break;
+            segment = p + 1;
+        }
+    }
+    return 1;
+}
+
+static inline int cw_stage_usb_path(const char* path) {
+    if(!cw_stage_path_syntax(path) || strncmp(path, "usb:/", 5)) return 0;
+    return ci_has_prefix(path, "usb:/apps/cavex-recrafted/") ||
+        ci_has_prefix(path, "usb:/apps/CavEX/") ||
+        ci_streq(path, "usb:/config_wii.json") || ci_streq(path, "usb:/config.json") ||
+        ci_has_prefix(path, "usb:/saves/") ||
+        ci_has_prefix(path, "usb:/texturepacks/") || ci_has_prefix(path, "usb:/assets/");
+}
+
+enum cw_stage_legacy_scope {
+    CW_STAGE_LEGACY_NONE, CW_STAGE_LEGACY_ROOT, CW_STAGE_LEGACY_CHILD,
+    CW_STAGE_LEGACY_FILE
+};
+
+/* Root files are the union of the 0.1.0 and 0.1.1 public packages. */
+static inline enum cw_stage_legacy_scope cw_stage_legacy_path(const char* path) {
+    if(!cw_stage_path_syntax(path) || strncmp(path, "sd:/", 4))
+        return CW_STAGE_LEGACY_NONE;
+    static const char* const roots[] = {
+        "sd:/apps/CavEX", "sd:/saves", "sd:/assets", "sd:/texturepacks", "sd:/stats"
+    };
+    static const char* const files[] = {
+        "sd:/config.json", "sd:/config_wii.json", "sd:/LICENSE", "sd:/NOTICE",
+        "sd:/provenance.json", "sd:/README-RELEASE.txt", "sd:/SHA256SUMS"
+    };
+    for(size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); ++i) {
+        if(ci_has_prefix(path, roots[i])) {
+            char boundary = path[strlen(roots[i])];
+            if(!boundary) return CW_STAGE_LEGACY_ROOT;
+            if(boundary == '/') return CW_STAGE_LEGACY_CHILD;
+        }
+    }
+    for(size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        if(ci_streq(path, files[i])) return CW_STAGE_LEGACY_FILE;
+    }
+    return CW_STAGE_LEGACY_NONE;
+}
+
+static inline int cw_stage_read_path(const char* path) {
+    enum cw_stage_legacy_scope legacy = cw_stage_legacy_path(path);
+    return legacy == CW_STAGE_LEGACY_CHILD || legacy == CW_STAGE_LEGACY_FILE ||
+        (valid_sd_path(path) && cw_stage_path_syntax(path)) || cw_stage_usb_path(path);
+}
+
+/* NULL authorizes a read. The caller probes only the selected USB root. */
+static inline const char* cw_stage_read_reason(const char* path, int usb_ready) {
+    if(!cw_stage_read_path(path)) return "bad_target";
+    if(!strncmp(path, "usb:/", 5) && !usb_ready) return "device_missing";
+    return NULL;
+}
+
+/* Mutations are confined to the current app on either device. */
+static inline int cw_recrafted_write_path(const char* path) {
+    return cw_stage_path_syntax(path) &&
+        ((valid_sd_path(path) && ci_has_prefix(path, "sd:/apps/cavex-recrafted/")) ||
+         ci_has_prefix(path, "usb:/apps/cavex-recrafted/"));
+}
+
+/* B5 fixture requests are explicit per request, never a session-wide grant.
+ * Upstream binaries are data only: this scope is never used by RUN. */
+static inline int cw_upstream_fixture_path(const char* path, int root_ok) {
+    if(!cw_stage_path_syntax(path)) return 0;
+    return ci_has_prefix(path, "sd:/apps/cavex/") ||
+        ci_has_prefix(path, "usb:/apps/cavex/") ||
+        (root_ok && (ci_streq(path, "sd:/apps/cavex") ||
+                     ci_streq(path, "usb:/apps/cavex")));
+}
+
+static inline const char* cw_upstream_fixture_reason(const char* path, int usb_ready, int root_ok) {
+    if(!cw_upstream_fixture_path(path, root_ok)) return "bad_target";
+    if(!strncmp(path, "usb:/", 5) && !usb_ready) return "device_missing";
+    return NULL;
+}
+
+/* PUT and DELETE may also access the legacy SD package. RUN checks its
+ * ReCrafted-only paths separately. */
+/* The app's data roots are directories, never PUT targets (STAGELIST-TP r2:
+ * the read-only texturepacks tree root must not be replaceable by a file).
+ * CWDELETE1 protects the same roots (stage_delete.h). */
+static inline int cw_stage_recrafted_data_root(const char* path) {
+    static const char* const roots[] = {"assets", "texturepacks", "beta"};
+    const char* rest;
+    if(ci_has_prefix(path, "sd:/apps/cavex-recrafted/")) rest = path + 25;
+    else if(ci_has_prefix(path, "usb:/apps/cavex-recrafted/")) rest = path + 26;
+    else return 0;
+    for(size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); ++i) {
+        size_t n = strlen(roots[i]);
+        if(ci_has_prefix(rest, roots[i]) && (!rest[n] || (rest[n] == '/' && !rest[n + 1])))
+            return 1;
+    }
+    return 0;
+}
+
+static inline const char* cw_stage_write_reason(const char* path, int usb_ready) {
+    enum cw_stage_legacy_scope legacy = cw_stage_legacy_path(path);
+    if(!cw_recrafted_write_path(path) &&
+       legacy != CW_STAGE_LEGACY_CHILD && legacy != CW_STAGE_LEGACY_FILE)
+        return "bad_target";
+    if(cw_stage_recrafted_data_root(path)) return "bad_target";
+    if(!strncmp(path, "usb:/", 5) && !usb_ready) return "device_missing";
+    return NULL;
+}
+
+static inline const char* cw_stage_run_paths_reason(const char* dol_path,
+        const char* args_path, int usb_ready) {
+    if(!cw_recrafted_write_path(dol_path) || !cw_recrafted_write_path(args_path)) return "bad_target";
+    if((strncmp(dol_path, "usb:/", 5) == 0) != (strncmp(args_path, "usb:/", 5) == 0)) return "bad_target";
+    return cw_stage_write_reason(dol_path, usb_ready);
 }
 
 #endif

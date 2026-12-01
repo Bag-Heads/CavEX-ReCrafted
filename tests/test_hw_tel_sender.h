@@ -101,6 +101,7 @@ static pthread_t tel_stop_sender;
 static bool tel_cancel_entered, tel_cancel_release;
 static bool tel_expect_drained;
 static unsigned tel_cancel_calls, tel_join_calls;
+static uint64_t tel_cancel_start_ms, tel_cancel_done_ms, tel_join_done_ms;
 static struct hw_telemetry_send_fail_state tel_stop_fail;
 
 static uint64_t tel_now_ms(void* unused) {
@@ -141,6 +142,7 @@ static void* tel_stop_consumer(void* unused) {
 }
 static void tel_cancel_socket(void* unused) {
 	(void)unused;
+	__atomic_store_n(&tel_cancel_start_ms, tel_now_ms(NULL), __ATOMIC_RELEASE);
 	if(tel_expect_drained) assert(cw_tel_drained(&tel_test_ring));
 	pthread_mutex_lock(&tel_stall_lock);
 	tel_cancel_calls++;
@@ -150,12 +152,14 @@ static void tel_cancel_socket(void* unused) {
 	tel_release = true;
 	pthread_cond_broadcast(&tel_stall_cond);
 	pthread_mutex_unlock(&tel_stall_lock);
+	__atomic_store_n(&tel_cancel_done_ms, tel_now_ms(NULL), __ATOMIC_RELEASE);
 }
 static void tel_join_sender(void* unused) {
 	(void)unused;
 	assert(__atomic_load_n(&tel_stop_state.cancelled, __ATOMIC_ACQUIRE));
 	assert(pthread_join(tel_stop_sender, NULL) == 0);
 	tel_join_calls++;
+	__atomic_store_n(&tel_join_done_ms, tel_now_ms(NULL), __ATOMIC_RELEASE);
 }
 static void* tel_stop_worker(void* unused) {
 	(void)unused;
@@ -205,6 +209,7 @@ static void test_stop_blocked_sender(void) {
 		tel_entered = tel_release = tel_cancel_entered = false;
 		tel_cancel_release = !stuck_cancel;
 		tel_cancel_calls = tel_join_calls = 0; tel_order_size = 0;
+		tel_cancel_start_ms = tel_cancel_done_ms = tel_join_done_ms = 0;
 		assert(pthread_create(&tel_stop_sender, NULL, tel_stop_consumer, NULL) == 0);
 		pthread_t worker;
 		assert(pthread_create(&worker, NULL, tel_stop_worker, NULL) == 0);
@@ -215,6 +220,15 @@ static void test_stop_blocked_sender(void) {
 		bool joined = cw_tel_stop_orderly(&tel_stop_state, tel_never_drained,
 			tel_now_ms, tel_sleep_ms, NULL);
 		uint64_t elapsed = tel_now_ms(NULL) - start;
+		fprintf(stderr, "stop diagnostic: stuck_cancel=%u joined=%u elapsed_ms=%llu requested=%u cancelled=%u worker_joined=%u start_ms=%llu cancel_start_ms=%llu cancel_done_ms=%llu join_done_ms=%llu\n",
+			stuck_cancel, (unsigned)joined, (unsigned long long)elapsed,
+			(unsigned)__atomic_load_n(&tel_stop_state.requested, __ATOMIC_ACQUIRE),
+			(unsigned)__atomic_load_n(&tel_stop_state.cancelled, __ATOMIC_ACQUIRE),
+			(unsigned)__atomic_load_n(&tel_stop_state.joined, __ATOMIC_ACQUIRE),
+			(unsigned long long)start,
+			(unsigned long long)__atomic_load_n(&tel_cancel_start_ms, __ATOMIC_ACQUIRE),
+			(unsigned long long)__atomic_load_n(&tel_cancel_done_ms, __ATOMIC_ACQUIRE),
+			(unsigned long long)__atomic_load_n(&tel_join_done_ms, __ATOMIC_ACQUIRE));
 		assert(elapsed >= CW_TEL_DRAIN_MS);
 		assert(joined == !stuck_cancel);
 		if(!stuck_cancel) assert(elapsed < CW_TEL_STOP_MS);

@@ -17,7 +17,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "CaveWii_v2 is a modified fork; files keep their ByteBit/xtreme8000 GPL-3.0-or-later headers.",
    "evidence": "source/block/aabb.c header (GPL v3 or later); root LICENSE is GPL v3 text.",
@@ -40,7 +40,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "none recorded in-tree (source/cglm/README.md); not byte-compared to upstream in this task",
    "blocks_r18": false,
@@ -815,7 +815,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "subset only (files used by the NBT archive code), per source/cNBT/README.md",
    "blocks_r18": false,
@@ -878,7 +878,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "upstream lodepng.cpp renamed to lodepng.c (source/lodepng/README.md)",
    "blocks_r18": false,
@@ -917,7 +917,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "none recorded in-tree",
    "blocks_r18": false,
@@ -956,7 +956,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "m-dict.h carries two CAVEWII PATCH OOM-transaction patches (third_party/m-lib/PATCHES.md, tests/test_vendor_patches.c)",
    "blocks_r18": false,
@@ -1103,7 +1103,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "none (pristine upstream, third_party/stb/PATCHES.md); compiled via #include in source/platform/audio_registry.c",
    "blocks_r18": false,
@@ -1225,7 +1225,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "rebuilt with third_party/libogc-kernel-heap patches (altered version, marked there)",
    "evidence": "LICENSES/libogc.txt byte-identical (CRLF-normalised) to /opt/devkitpro/libogc/LICENSE of pacman libogc-3.1.0-1 on 2026-10-20",
@@ -1243,7 +1243,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "none by CaveWii",
    "evidence": "libogc v3.1.0 sources (devkitPro/libogc @ c70bdf2f, local clone ../_libogc_audit used by tools/build_libogc_sidecar.sh): lwbt/hci.c, hci.h EISLAB BSD-3 notice (same as installed libogc/include/bte/bd_addr.h); lwbt/bt.h, btarch.h, btopt.h Adam Dunkels BSD-3 notice. Both copied to LICENSES/libbte.txt 2026-10-30.",
@@ -1261,7 +1261,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "none by CaveWii",
    "evidence": "libogc v3.1.0 sources (devkitPro/libogc @ c70bdf2f): wiiuse/*.c headers 'GNU General Public License ... version 3 ... or (at your option) any later version', Copyright 2006-2007 Michael Laforest; wiiuse/license_libogc.txt (GPLv3 + section 18 linking exception) copied unchanged to LICENSES/wiiuse.txt 2026-10-30; wpad.c is libogc's zlib-style licence.",
@@ -1279,7 +1279,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "none",
    "evidence": "pacman libfat-ogc-2.1.0-4 desc \"libdvm\"; installed fat.h byte-identical to libdvm v2.1.0 include/fat.h; COPYING (ZPL 2.1) fetched from https://raw.githubusercontent.com/devkitPro/libdvm/v2.1.0/COPYING and the FatFs notice from fatfs-mod source/ff.c on 2026-10-30",
@@ -1297,7 +1297,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "none",
    "evidence": "pacman LICENSE zlib; LICENSES/zlib.txt is the licence header of the installed devkitPro ppc-zlib 1.3.1 zlib.h (Copyright (C) 1995-2024), replaced 2026-10-30",
@@ -1315,7 +1315,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "none by CaveWii",
    "evidence": "COPYING.NEWLIB fetched 2026-10-30 from https://sourceware.org/git/?p=newlib-cygwin.git;a=blob_plain;f=COPYING.NEWLIB (byte-identical at tag newlib-4.6.0 and HEAD b097f95233d2); the devkitPro install carries no copy",
@@ -1333,7 +1333,7 @@
     "binary:boot.dol"
    ],
    "package_paths": [
-    "apps/CavEX/boot.dol"
+    "apps/cavex-recrafted/boot.dol"
    ],
    "modifications": "none",
    "evidence": "GCC Runtime Library Exception 3.1: the MSYS2 gcc-libs RUNTIME.LIBRARY.EXCEPTION and COPYING.RUNTIME are byte-identical to https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-15/COPYING.RUNTIME (fetched 2026-10-30; gcc.gnu.org gitweb returned HTTP 429); maintainer Q6 = ship it. GPL-3.0 text: LICENSE",

@@ -22,14 +22,20 @@
 // TEXTURES writes paths.texturepack and HOT-RELOADS all textures (tex_init(),
 // which is re-entrant); SOUNDS writes paths.audiopack and rescans the music and
 // effect registries. The two choices are INDEPENDENT -- neither apply touches
-// the other's key, whatever files the pack happens to ship -- and a pack is
-// applied only by the explicit Apply button, never by pressing its row.
-// No world is loaded for a texture change, so nothing needs re-meshing; a real
+// the other's key, whatever files the pack happens to ship. A on a pack row
+// uses that pack at once (r20, maintainer pick 2026-11-20); there is no Apply
+// button.
+// A texture change re-meshes nothing: the atlas cell layout is the same for
+// every pack, so chunk meshes built before an IN-GAME Apply (the pause menu,
+// the split pane) stay valid. The one mesh-relevant atlas state, the December
+// leaf lights, is HELD across an in-game reload (tex_atlas_leaf_lights_hold)
+// so no loaded mesh ever samples a hole it has no under-quad for. A real
 // Beta 1.7.3 pack dropped into texturepacks/ thus "fully refreshes" the
 // textures like a Minecraft resource pack, and missing files fall back to the
 // bundled assets. Sounds are title-screen only (see the in-game note below).
 
 #include "../../graphics/gui_util.h"
+#include "../../graphics/texture_atlas.h" /* leaf-light hold (round 3) */
 #include "../../graphics/gfx_settings.h"
 #include "../../platform/audio.h" // S0: GUI click (playSoundFX parity path)
 #include "../../platform/audio_music.h" // H1: music/ pack live-swap
@@ -38,11 +44,12 @@
 #include "../../platform/input.h"
 #include "../../platform/input_glyph.h" // input_prompt_frame: the DETECTED footer bindings
 #include "../../platform/input_owner.h" // struct input_player_frame
+#include "../../platform/menu_sound.h" /* UI-HANDSON 3: the split pane's cues */
 #include "../../platform/time.h"
 #include "../../platform/texture.h"
 #include "../../platform/watchdog.h" // the reload is a declared multi-second main-thread stall
 #include "../../texturepacks.h"
-#include "../../util.h" // path_from_sd_root: launcher-independent pack compare/scan
+#include "../../util.h" // path_from_root: launcher-independent pack compare/scan
 #include "../game_state.h"
 #include "frontend_presentation.h" // gate 2: the approved front-end's materials
 #include "loading_notice.h"
@@ -50,13 +57,17 @@
 #include "backdrop_bake.h" /* BG-BAKE-1028/3: job hooks + bake states only */
 #include "screen_beta_import.h" /* ingame-import-1030: Import Beta 1.7.3 */
 #include "widget_slotlist.h"
+#include "menu_header.h" /* menu_safe_rect: the locked hint row */
 #include "loading_indicator.h" /* pack-lag-1030: live reload frame */
+#include "r20_paint.h" /* DESIGN-GAPS-2: the r20 title strip */
 
 #include <m-lib/m-string.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 
 #define TEXPACKS_DIR "texturepacks"
 /* Apply runs one rendered frame after the click so the loading strip is on
@@ -72,8 +83,8 @@ static int apply_failed_frames;
 
 // The config may hold either the relative form this screen writes
 // ("texturepacks/<name>") or the absolute field-mitigation form
-// ("sd:/texturepacks/<name>") -- both name the same pack. Compare via
-// path_from_sd_root so the active-row highlight matches either spelling.
+// ("<root>/texturepacks/<name>") -- both name the same pack. Compare via
+// path_from_root so the active-row highlight matches either spelling.
 // (Unconditional on purpose: both sides get the same normalization, so
 // equality is unaffected on PC.)
 /* ONE comparison, shared with the transactions (texturepacks.c): the buffered
@@ -85,17 +96,25 @@ static bool texpacks_value_eq(const char* a, const char* b) {
 }
 #define TEXPACKS_DEFAULT "assets" // the bundled fCavEX pack (== TEX_DEFAULT_PACK)
 #define TEXPACKS_DEFAULT_NAME "Earth & Ash (default)"
+#define TEXPACKS_IMPORT_HINT "Copy the jar and resources (or assets) only. Help: docs/beta_sounds_help.md"
 /* A dropped-in copy of the default art (texturepacks/earth-and-ash): hidden
  * when it is the bundled default byte for byte, else listed under this name
  * (maintainer ruling 2026-10-30). */
 #define TEXPACKS_EA_FOLDER "earth-and-ash"
+/* Maintainer call 8 (2026-11-23, DESIGN-GAPS-2): the list reads Earth & Ash
+ * (default), Beta 1.7.3, Isabella II. The shipped Isabella pack names itself
+ * "Isabella II" (packs/isabella-ii/.cavewii-pack.json; it said "Isabella II
+ * (CavEX Legacy)"), and its folder falls back to the same name. */
+#define TEXPACKS_ISABELLA_FOLDER "isabella-ii"
+#define TEXPACKS_ISABELLA_NAME "Isabella II"
 #define TEXPACKS_EA_PACK_NAME "Earth & Ash (pack)"
-#define MAX_PACKS 32
+#define MAX_PACKS 128
 
 struct pack_option {
 	string_t name;	// shown in the list
 	string_t value; // written to paths.texturepack / paths.audiopack
 	bool has_audio; // eligible for the Sounds category (files present)
+	bool disabled; // zip or explicit list-overflow notice
 	bool has_music; // claims a music/ directory (for the honest row label)
 };
 
@@ -140,6 +159,14 @@ static int pointer_button = -1;
  * menu does, plus the one activation rule. */
 static struct gutil_menu_focus focus;
 static bool texpacks_pointer_owns;
+/* WALKER-REAL: row activations since boot and the last one's row (screen.h
+ * screen_texpacks_row_presses). Never reset: the walker reads a difference. */
+static unsigned s_row_presses;
+static int s_pressed_row = -1;
+/* POINTER-FOCUS: the sprite re-appeared somewhere new after the last
+ * direction press (menu_focus.h). Only ROWS read it. */
+static struct gutil_menu_arrival texpacks_arrival;
+static bool texpacks_pointer_arrived;
 /* drift-1030: frames the resting pointer has stayed inside the threshold. */
 #define TEXPACKS_DRIFT_FRAMES 15
 static int texpacks_drift_frames;
@@ -165,30 +192,32 @@ struct texpacks_canvas {
 static struct texpacks_canvas texpacks_canvas_of(int width, int height);
 static int tp_d(const struct texpacks_canvas* c, int v);
 
-/* THE APPROVED COMPOSITION's canvas numbers (see the block comment further
- * down for what each one means and where it comes from). They live here, above
- * the reset, because screen_texpacks_reset builds the list viewport out of
- * TP_LIST_TOP / TP_LIST_BOTTOM / TP_ROW_PITCH -- values unchanged. */
-#define TP_HEAD_X 32
-#define TP_HEAD_Y 22
-#define TP_HEAD_FONT 28
-#define TP_NOTE_Y 58
-#define TP_NOTE_FONT 16
-#define TP_CAT_W 140
-#define TP_CAT_H 32
-#define TP_CAT_Y 18
-#define TP_PANEL_X 32
-#define TP_PANEL_Y 86
-#define TP_PANEL_W 576
-#define TP_PANEL_H 276
-#define TP_LIST_TOP 94
-#define TP_LIST_BOTTOM 312
-#define TP_ROW_X 48
-#define TP_ROW_W 544
-#define TP_ROW_PITCH 70
-#define TP_ROW_ACTION 60
-#define TP_ROW_ICON 40
-#define TP_ROW_PAD 10
+/* THE r20 COMPOSITION's canvas numbers (DESIGN-BUILD 11-22; pictures P20
+ * packs / packs-sounds / packs-in-world; see the block comment further down).
+ * They live here, above the reset, because screen_texpacks_reset builds the
+ * list viewport out of them. The box sits 30 rows higher and is 30 rows
+ * shorter when the screen is opened in a world (tp_panel_y / tp_panel_h). */
+#define TP_PANEL_X 42
+#define TP_PANEL_W 556
+#define TP_PANEL_Y_TITLE 88
+#define TP_PANEL_H_TITLE 330
+#define TP_PANEL_Y_WORLD 58
+#define TP_PANEL_H_WORLD 300
+#define TP_TAB_DX 10 /* first tab, from the box's left edge (_draw_tabs: x + 10) */
+#define TP_TAB_H 34
+#define TP_TAB_GAP 2
+#define TP_TAB_PAD 34 /* a tab is its label + 34 wide (the Load tabs' rule) */
+#define TP_STRIP_DX 12
+#define TP_STRIP_DY 12 /* U.strip: the well at (x + 12, y + 12), 30 high */
+#define TP_STRIP_H 30
+#define TP_ROW_X 56
+#define TP_ROW_W 528
+#define TP_ROWS_DY 52 /* first row, from the box's top edge */
+#define TP_ROW_PITCH 48
+#define TP_ROW_ACTION 44
+#define TP_ROWS_VISIBLE 3
+#define TP_ROW_ICON 32
+#define TP_ROW_PAD 8
 /* "<folder> (Beta jar)", with a trailing ".jar"/".zip" dropped from the
  * folder name (an archive tool's "extract to b1.7.3.jar/" folder). */
 static void texpacks_raw_jar_name(string_t out, const char* folder) {
@@ -202,23 +231,19 @@ static void texpacks_raw_jar_name(string_t out, const char* folder) {
 	string_init_printf(out, "%.*s (Beta jar)", (int)n, folder);
 }
 
-/* The approved card's icon-to-name gap is 18, NOT the 10 px card padding the
- * first wiring reused for both. Named so the two can never be confused again. */
-#define TP_ROW_ICON_GAP 18
-#define TP_NAME_FONT 20
-#define TP_BADGE_FONT 14
-#define TP_DESC_X 56
-#define TP_DESC_Y 322
-#define TP_DESC_W 528
+#define TP_NAME_FONT 16
+#define TP_NAME_DX 50 /* name, from the row's left edge */
+#define TP_NAME_DY 14
+#define TP_RIGHT_PAD 14
+#define TP_DESC_X 58
+#define TP_DESC_W 524
 #define TP_DESC_FONT 16
-#define TP_APPLY_X 168
-#define TP_APPLY_Y 378
-#define TP_APPLY_W 304
-#define TP_APPLY_H 44
-#define TP_FOOTER_Y 432
-#define TP_FOOTER_H 36
-#define TP_FOOTER_GAP 24
-#define TP_SCROLL_W 6
+#define TP_DESC_STEP 20
+#define TP_BUTTON_DY 54 /* button row top, up from the box's bottom edge */
+#define TP_BUTTON_H 40
+#define TP_BUTTON_W 260
+#define TP_BUTTON_GAP 8
+#define TP_SCROLL_W 4
 
 /* ===== the per-pack PREVIEW cache =======================================
  *
@@ -234,7 +259,7 @@ static void texpacks_raw_jar_name(string_t out, const char* folder) {
  *     absent or empty draws the neutral tile; it does not trigger a load.
  *
  * A slot with a real `pack` and loaded == false is a REMEMBERED MISS: that
- * pack has no usable preview, and we must not go back to the SD card for it
+ * pack has no usable preview, and we must not go back to the selected device for it
  * on the next frame. The key is the packs[] inventory index, so the Textures
  * and Sounds tabs share one image per pack, and a category rebuild that
  * renumbers the visible rows cannot mis-attribute one. */
@@ -269,12 +294,20 @@ static bool ingame_mode;
 void screen_texturepacks_set_ingame(bool on) {
 	ingame_mode = on;
 }
+/* The box of this entry: title side {42,88,556,330}, in a world {42,58,556,300}
+ * (the hearts and the hotbar stay visible under it). */
+static int tp_panel_y(void) {
+	return ingame_mode ? TP_PANEL_Y_WORLD : TP_PANEL_Y_TITLE;
+}
+static int tp_panel_h(void) {
+	return ingame_mode ? TP_PANEL_H_WORLD : TP_PANEL_H_TITLE;
+}
 
 /* ===== "Import Beta 1.7.3" (ingame-import-1030, coder C) ==================
  * The button is offered only at the title side (never in-game: the importer
  * decodes sounds, which the maintainer ruling allows at import only, never
  * during play) and only when beta_import_available() found a jar in
- * sd:/beta/. That check touches the SD card, so it runs once per screen
+ * <root>/beta/. That check touches the selected device, so it runs once per screen
  * entry (reset), never per frame. Without a jar the header's note line says
  * where to put one.
  *
@@ -286,6 +319,7 @@ void screen_texturepacks_set_ingame(bool on) {
  * NO_CHANGE for the transaction, so that one case forces the texture reload:
  * the files on the card changed under the same name. */
 static bool s_import_available;
+static bool s_no_jar_message_drawn;
 static char s_import_queued[256];
 static bool s_import_force_reload;
 /* After the imported textures applied: the pack index whose SOUNDS apply
@@ -293,10 +327,11 @@ static bool s_import_force_reload;
  * it, core.py install(audio_select) / _plan_select), MAX_PACKS for none. */
 static size_t s_import_audio_planned, s_import_audio_next;
 static bool s_import_audio_running, s_import_both_applied;
+static int s_import_skipped_memory;
 
-/* The Import card is the FIRST row of the list (out of game, jar present).
- * It lives in rows[] as this sentinel, which is never a packs[] index, so
- * every packs[] consumer's "idx < pack_count" guard already skips it. */
+/* DESIGN-BUILD 11-22 (P20 packs): Import is the left BUTTON under the list
+ * (TEXPACKS_BUTTON_IMPORT), no longer the first row. The old row sentinel is
+ * kept only as "never a packs[] index" for the observers below. */
 #define TEXPACKS_IMPORT_ROW ((size_t)MAX_PACKS + 1)
 static bool texpacks_import_shown(void) {
 	return s_import_available && !ingame_mode;
@@ -391,8 +426,6 @@ static const char* texpacks_current_value(enum texpacks_category cat) {
 static bool texpacks_import_shown(void);
 static void texpacks_build_rows(void) {
 	row_count = 0;
-	if(texpacks_import_shown())
-		rows[row_count++] = TEXPACKS_IMPORT_ROW;
 	for(size_t i = 0; i < pack_count; i++) {
 		if(category == TEXPACKS_CAT_SOUNDS && !packs[i].has_audio
 		   && i != 0) /* entry 0 is the bundled default: always selectable */
@@ -422,16 +455,10 @@ static void texpacks_build_rows(void) {
 	slotlist_select(&pack_slots, gui_selection, true);
 }
 
-static void screen_texpacks_reset(struct screen* s, int width, int height) {
-	/* In-game: keep drawing the paused world behind the list (the pause
-	 * screen's own contract) so an applied pack previews immediately. */
-	s->render_world = ingame_mode;
-	s->render3D = ingame_mode ? screen_ingame.render3D : NULL;
-	input_pointer_enable(true);
-
-	if(gstate.players[0].local_player)
-		gstate.players[0].local_player->data.local_player.capture_input = false;
-
+/* The pack list: the bundled default, then every folder of texturepacks/.
+ * UI-HANDSON 3: its own function so the split pane's list (below) scans
+ * exactly as the full screen's reset does. */
+static void texpacks_scan(void) {
 	/* BEFORE packs_free(): every cached preview is keyed by a packs[] index
 	 * that is about to be renumbered by the rescan. */
 	texpacks_previews_clear();
@@ -448,6 +475,7 @@ static void screen_texpacks_reset(struct screen* s, int width, int height) {
 	string_init_set_str(packs[0].value, TEXPACKS_DEFAULT);
 	/* The bundled pack ships sound/ but no music/ -- a truthful sound-only
 	 * choice, not a pack that promises music and delivers none. */
+	packs[0].disabled = false;
 	packs[0].has_audio = texturepacks_has_audio(TEXPACKS_DEFAULT);
 	packs[0].has_music = texturepacks_claims_music(TEXPACKS_DEFAULT);
 	pack_count = 1;
@@ -455,14 +483,14 @@ static void screen_texpacks_reset(struct screen* s, int width, int height) {
 	// Then every subdirectory of texturepacks/ (e.g. a dropped-in Beta pack),
 	// each addressed as paths=texturepacks/<name>.
 	string_t names[MAX_PACKS];
-	// Scan the SD-root texturepacks/ dir on Wii regardless of launch CWD
-	// (HBC-direct CWD is sd:/apps/CavEX/, where a relative scan finds
+	// Scan the selected-root texturepacks/ dir on Wii regardless of launch CWD
+	// (HBC-direct CWD is <root>/apps/cavex-recrafted/, where a relative scan finds
 	// nothing); PC keeps the CWD-relative scan.
 	const char* packs_dir = TEXPACKS_DIR;
 #ifdef PLATFORM_WII
 	char packs_dir_buf[64];
-	packs_dir = path_from_sd_root(TEXPACKS_DIR, packs_dir_buf,
-								  sizeof(packs_dir_buf));
+	packs_dir
+		= path_from_root(TEXPACKS_DIR, packs_dir_buf, sizeof(packs_dir_buf));
 #endif
 	size_t n = texturepacks_list(packs_dir, names, MAX_PACKS - pack_count);
 	for(size_t i = 0; i < n && pack_count < MAX_PACKS; i++) {
@@ -484,12 +512,29 @@ static void screen_texpacks_reset(struct screen* s, int width, int height) {
 		/* A pack that names itself (.cavewii-pack.json "name", written by the
 		 * Pack Helper and the in-game importer) is listed by that name --
 		 * "Beta-1.7.3" reads "Beta 1.7.3"; the value stays the folder. */
+		const char* entry = string_get_cstr(names[i]);
+		const char* ext = strrchr(entry, '.');
+		string_t entry_path;
+		string_init_printf(entry_path, "%s/%s", packs_dir, entry);
+		struct stat entry_st;
+		bool zipped = ext && !strcasecmp(ext, ".zip")
+			&& stat(string_get_cstr(entry_path), &entry_st) == 0 && S_ISREG(entry_st.st_mode);
+		string_clear(entry_path);
+		bool overflow = !strcmp(entry, ".pack-list-full");
+		packs[pack_count].disabled = zipped || overflow;
 		char shown[64];
-		if(texturepacks_display_name(string_get_cstr(packs[pack_count].value),
+		if(overflow)
+			string_init_set_str(packs[pack_count].name, "More packs: list limit reached");
+		else if(texturepacks_display_name(string_get_cstr(packs[pack_count].value),
 									 shown, sizeof(shown)))
 			string_init_set_str(packs[pack_count].name, shown);
 		else if(ea_copy)
 			string_init_set_str(packs[pack_count].name, TEXPACKS_EA_PACK_NAME);
+		else if(!strcasecmp(entry, TEXPACKS_ISABELLA_FOLDER))
+			/* Maintainer call 8 (2026-11-23): the shipped pack reads
+			 * "Isabella II" even when its name file is missing (a copy made
+			 * by hand): never the folder's lowercase "isabella-ii" */
+			string_init_set_str(packs[pack_count].name, TEXPACKS_ISABELLA_NAME);
 		else if(texturepacks_is_raw_jar(
 					string_get_cstr(packs[pack_count].value)))
 			texpacks_raw_jar_name(packs[pack_count].name,
@@ -503,6 +548,21 @@ static void screen_texpacks_reset(struct screen* s, int width, int height) {
 		pack_count++;
 		string_clear(names[i]);
 	}
+
+}
+
+static void screen_texpacks_reset(struct screen* s, int width, int height) {
+	s_no_jar_message_drawn = false;
+	/* In-game: keep drawing the paused world behind the list (the pause
+	 * screen's own contract) so an applied pack previews immediately. */
+	s->render_world = ingame_mode;
+	s->render3D = ingame_mode ? screen_ingame.render3D : NULL;
+	input_pointer_enable(true);
+
+	if(gstate.players[0].local_player)
+		gstate.players[0].local_player->data.local_player.capture_input = false;
+
+	texpacks_scan();
 
 	/* Entry state (gate 1 item 7): no pending choice, no armed apply, no stale
 	 * error. A screen re-entered while an apply was armed used to fire it on
@@ -520,22 +580,30 @@ static void screen_texpacks_reset(struct screen* s, int width, int height) {
 	focus = (struct gutil_menu_focus) {0};
 	texpacks_drift_frames = 0;
 	texpacks_pointer_owns = false;
+	texpacks_arrival = (struct gutil_menu_arrival) {0};
+	texpacks_pointer_arrived = false;
 	texpacks_focus_button = -1;
 	texpacks_origin = GUTIL_MENU_ORIGIN_DEFAULT;
-	/* GATE 2: the approved composition's viewport and pitch, in canvas pixels
-	 * (studio.js:77-85) -- 94..312 with a 70 px row pitch, replacing Beta's
-	 * GuiTexturePackSlot 32 / h-51 / 36 for THIS screen only. The three other
-	 * list screens keep the Beta geometry untouched. */
+	/* The r20 viewport: three 44 px rows on a 48 px pitch from the box's top
+	 * + 52 (140 / 188 / 236 at the title). widget_slotlist places row 0 four
+	 * GUI units under its top, so the top is that much higher; the bottom is
+	 * three whole pitches down, so the reveal scrolls by whole rows. */
 	{
 		struct texpacks_canvas c = texpacks_canvas_of(width, height);
-		slotlist_reset(&pack_slots, width, tp_d(&c, TP_LIST_TOP),
-					   tp_d(&c, TP_LIST_BOTTOM), tp_d(&c, TP_ROW_PITCH), 0, 0);
+		int rows_y = tp_panel_y() + TP_ROWS_DY;
+		slotlist_reset(&pack_slots, width, tp_d(&c, rows_y) - 4 * GFX_GUI_SCALE,
+					   tp_d(&c, rows_y + TP_ROWS_VISIBLE * TP_ROW_PITCH),
+					   tp_d(&c, TP_ROW_PITCH), 0, 0);
 	}
 	s_import_available = !ingame_mode && texpacks_import_probe();
 	s_import_audio_planned = s_import_audio_next = MAX_PACKS;
 	s_import_audio_running = s_import_both_applied = false;
+	s_import_skipped_memory = 0;
 	texpacks_build_rows();
 	if(s_import_queued[0]) {
+		bi_progress imported;
+		beta_import_poll(&imported);
+		s_import_skipped_memory = imported.sounds_skipped_memory;
 		/* Back from a finished import: select the imported pack and apply it
 		 * through the ordinary deferred Apply (the loading strip shows on the
 		 * next frame). The queue is consumed here whatever happens, so it can
@@ -550,7 +618,16 @@ static void screen_texpacks_reset(struct screen* s, int width, int height) {
 			 * does for an imported pack (install(audio_select=True) applies
 			 * the audio key only when the pack has audio). The audio half
 			 * is the ordinary Sounds Apply, chained after the textures. */
-			if(packs[i].has_audio)
+			/* SNDSTICK r2: ...but a re-import that brought no NEW sounds
+			 * (it only carried the old ones) never takes an explicit choice
+			 * of another pack, e.g. Built-in sounds. It still reloads its own
+			 * pack when that pack is the choice, and selects it when the
+			 * player never chose. */
+			const char* chosen = json_object_dotget_string(
+				json_object(gstate.config_user.root), "paths.audiopack");
+			if(packs[i].has_audio
+			   && (imported.sounds_imported || !chosen
+				   || texpacks_value_eq(chosen, string_get_cstr(packs[i].value))))
 				s_import_audio_planned = i;
 			texpacks_build_rows();
 			s_import_force_reload = true;
@@ -566,41 +643,43 @@ static void screen_texpacks_reset(struct screen* s, int width, int height) {
 	texpacks_previews_sync(width, height);
 }
 
-/* ===== THE APPROVED COMPOSITION (gate 2) ================================
+/* ===== THE r20 COMPOSITION (DESIGN-BUILD 11-22) ==========================
  *
- * front-end-refined/studio.js:77-85 + proofs/{beta,isabella,earth}--packs--
- * default.png compose this screen in a 640x480 canvas, in PIXELS (not Beta's
- * logical GUI units): a heading at 32,22; a paper panel at 32,86 576x276 with
- * the list viewport 94..312 inside it and the description line at 56,322; full
- * -width pack cards at x 48, width 544, on a 70 px pitch with 60 px of action
- * art and a 10 px gap; the primary Apply at 168,378 304x44; and the approved
- * glyph footer row at y 432, height 36.
+ * Pictures: r20-fable-packs.png, -packs-sounds.png, -packs-in-world.png
+ * (maintainer pick 2026-11-20, binding by the 11-22 ruling). A 640x480 canvas
+ * in PIXELS, centred on wider surfaces (ox 81 at 802); everything scales with
+ * HEIGHT through ONE rounding helper, so a 640x480 screen reproduces the
+ * pinned numbers exactly.
+ *   box           {42,88,556,330}; opened in a world {42,58,556,300}
+ *   tabs          "Textures" / "Sounds", joined to the box (the kit's strip),
+ *                 34 high, each its label + 34 wide, 2 apart, from box x + 12
+ *   title strip   box x+12, y+10, 532x28: "Texture packs" + "3 packs"
+ *   rows          {56, box y + 52 + 48k, 528, 44}, three visible: the pack's
+ *                 own picture 32 px at +8,+6, the name at +50,+14, and at the
+ *                 right a green tick + "In use", or a pale "Built in"
+ *   status line   x 58, 14 px under the rows (in a world 4 px, two lines)
+ *   buttons       box bottom - 54, 40 high: "Import Beta 1.7.3..." 260 wide
+ *                 at x 56 and "Back" 260 wide at x 324; in a world one "Back"
+ *                 528 wide
+ *   hint row      the locked row: Move / A Use pack / -+ Tab / Back
  *
- * WIDER-THAN-4:3 surfaces keep the 640-wide canvas and CENTRE it; everything
- * scales with HEIGHT (u = height/480) through ONE rounding helper, so a
- * 640x480 screen reproduces the pinned numbers exactly (u == 1, ox == 0) and
- * nothing rounds twice.
+ * A ON A ROW USES THAT PACK AT ONCE (through the unchanged deferred
+ * transaction: the loading strip one frame first, then the reload). There is
+ * no Apply button and no "Selected" state.
  *
- * THE THREE CONTROLS keep their enum values and their declaration order --
- * every reachability/activation contract in tests/test_frontend_no_pointer.c
- * is written against them -- but they are no longer one bottom strip:
- *   CATEGORY  a compact toggle in the header's right half (Textures / Sounds),
- *             the DISCLOSED adaptation for the sound category the preview does
- *             not have (GATE2-VISUAL.md line 3);
- *   APPLY     the composition's primary button;
- *   DONE      the footer's "Back" action, drawn as an approved glyph prompt
- *             and clickable there. Its Close/HOME semantics are unchanged.
+ * THE THREE CONTROLS keep their enum values and their declaration order:
+ *   CATEGORY  the CLOSED tab (pressing it opens it; -/+ do the same from
+ *             anywhere). Not a D-pad stop. Disabled in a world.
+ *   IMPORT    "Import Beta 1.7.3..." (was APPLY's slot; title side only,
+ *             disabled without a jar).
+ *   DONE      "Back". Its Close/HOME semantics are unchanged.
  */
 enum texpacks_button {
 	TEXPACKS_BUTTON_CATEGORY,
-	TEXPACKS_BUTTON_APPLY,
+	TEXPACKS_BUTTON_IMPORT,
 	TEXPACKS_BUTTON_DONE,
 	TEXPACKS_BUTTON_COUNT,
 };
-
-/* (The canvas numbers themselves are declared above screen_texpacks_reset --
- * it sizes the list viewport from TP_LIST_TOP/TP_LIST_BOTTOM/TP_ROW_PITCH, so
- * they have to exist before it, not after. Values unchanged.) */
 
 /* The one canvas->pixel mapping, so render and hit test cannot round apart.
  * (The struct is declared above, where screen_texpacks_reset needs it.) */
@@ -622,69 +701,84 @@ static int tp_x(const struct texpacks_canvas* c, int v) {
 	return c->ox + tp_d(c, v);
 }
 
-/* The category SELECTOR's label is the category it is showing; pressing it
- * toggles (unchanged semantics -- only its place in the composition moved). */
 static const char* texpacks_button_label(int button) {
 	switch(button) {
 		case TEXPACKS_BUTTON_CATEGORY:
-			return category == TEXPACKS_CAT_SOUNDS ? "Sounds" : "Textures";
-		case TEXPACKS_BUTTON_APPLY: return "Apply Pack";
+			return category == TEXPACKS_CAT_SOUNDS ? "Textures" : "Sounds";
+		case TEXPACKS_BUTTON_IMPORT: return "Import Beta 1.7.3...";
 		default: return "Back";
 	}
 }
 
-/* The approved footer: three prompts (Move / Select / Back) built from the
- * ORIGINAL gutil helpers and the DETECTED bindings -- no forked glyph art, no
- * invented binding. Measured, then centred on the canvas, so the Back prompt's
- * clickable rect is exactly the prompt the player can see. */
-#define TP_FOOTER_HINTS 3
-static const enum input_button texpacks_footer_button[TP_FOOTER_HINTS] = {
-	IB_GUI_UP, IB_GUI_CLICK, IB_INVENTORY,
-};
-static const char* const texpacks_footer_label[TP_FOOTER_HINTS] = {
-	"Move", "Select", "Back",
-};
-
-/* The centred hint row (controller UI redesign 10-31, A1 helper). Back is
- * the DONE target: its hit rect is the row's own Back cell (drawn == hit). */
-static struct gutil_hint_row texpacks_footer_layout(int width, int height) {
-	struct input_player_frame prompts;
-	input_prompt_frame(0, &prompts);
-	struct gutil_hint_item items[TP_FOOTER_HINTS];
-	for(int k = 0; k < TP_FOOTER_HINTS; k++)
-		items[k] = (struct gutil_hint_item) {
-			{texpacks_footer_button[k]}, 1, texpacks_footer_label[k], k,
-			k == TP_FOOTER_HINTS - 1};
-	struct gutil_hint_row row;
-	(void)gutil_hint_row_layout(&prompts, 0, 0, width, height, false,
-								GUTIL_HINT_ALIGN_CENTRE, items,
-								TP_FOOTER_HINTS, &row);
-	return row;
+/* The two tabs, one layout for draw and hit: [0] Textures, [1] Sounds. */
+static const char* const texpacks_tab_labels[2] = {"Textures", "Sounds"};
+static void texpacks_tab_rects(int width, int height,
+							   struct gutil_button_bounds out[2]) {
+	struct texpacks_canvas c = texpacks_canvas_of(width, height);
+	int x = tp_x(&c, TP_PANEL_X + TP_TAB_DX);
+	for(int k = 0; k < 2; k++) {
+		int w = gutil_font_width(texpacks_tab_labels[k], tp_d(&c, TP_NAME_FONT))
+			+ tp_d(&c, TP_TAB_PAD);
+		out[k] = (struct gutil_button_bounds) {
+			x, tp_d(&c, tp_panel_y() - TP_TAB_H), w, tp_d(&c, TP_TAB_H)};
+		x += w + tp_d(&c, TP_TAB_GAP);
+	}
 }
 
+static bool texpacks_focus_on_row(void);
+/* The locked hint row (card 01's policy, the Load tab's shape): Move (the
+ * D-pad legend) / A "Use pack" on a row, "Select" on a button / -+ Tab (title
+ * side only: a world has no Sounds tab) / Back. */
+#define TEXPACKS_HINT_LEGENDS (1u << 0)
+static bool texpacks_hint_row(int width, int height, struct gutil_hint_row* row) {
+	struct input_player_frame prompts;
+	input_prompt_frame(0, &prompts);
+	bool one = prompts.glyphs[IB_GUI_UP] == prompts.glyphs[IB_GUI_DOWN];
+	struct gutil_hint_item items[4];
+	int n = 0;
+	items[n++] = (struct gutil_hint_item) {
+		{IB_GUI_UP, IB_GUI_DOWN}, one ? 1 : 2, "Move", 0, false};
+	items[n++] = (struct gutil_hint_item) {
+		{IB_GUI_CLICK}, 1, texpacks_focus_on_row() ? "Use pack" : "Select", 2,
+		false};
+	if(!ingame_mode)
+		items[n++] = (struct gutil_hint_item) {
+			{IB_GUI_PREVIOUS, IB_GUI_PAGE}, 2, "Tab", 1, false};
+	items[n++] = (struct gutil_hint_item) {{IB_INVENTORY}, 1, "Back", 3, true};
+	struct menu_rect safe = menu_safe_rect(MENU_PANE_FULL, 0, 0, width, height);
+	return gutil_hint_row_layout_locked(
+		&prompts, (struct gutil_button_bounds) {safe.x, safe.y, safe.w, safe.h},
+		false, GUTIL_HINT_ALIGN_CENTRE, items, n, TEXPACKS_HINT_LEGENDS, row);
+}
+
+/* The ONE rect per control: what render2D paints and what the pointer is
+ * tested against. A control that is not on this entry has a zero rect. */
 static struct gutil_button_bounds texpacks_button_rect(int width, int height,
-											int button) {
+												int button) {
 	struct texpacks_canvas c = texpacks_canvas_of(width, height);
+	int by = tp_d(&c, tp_panel_y() + tp_panel_h() - TP_BUTTON_DY);
 	switch(button) {
-		case TEXPACKS_BUTTON_CATEGORY:
-			/* Right-aligned on the panel's own right edge, so it uses the full
-			 * header width the heading leaves free and cannot reach the title. */
-			return (struct gutil_button_bounds) {
-				tp_x(&c, TP_PANEL_X + TP_PANEL_W - TP_CAT_W), tp_d(&c, TP_CAT_Y),
-				tp_d(&c, TP_CAT_W), tp_d(&c, TP_CAT_H)};
-		case TEXPACKS_BUTTON_APPLY:
-			return (struct gutil_button_bounds) {
-				tp_x(&c, TP_APPLY_X), tp_d(&c, TP_APPLY_Y), tp_d(&c, TP_APPLY_W),
-				tp_d(&c, TP_APPLY_H)};
-		default: {
-			/* The footer's Back prompt -- its drawn extent, so pointing at the
-			 * glyph the player sees is what activates it. */
-			struct gutil_hint_row f = texpacks_footer_layout(width, height);
-			for(int k = 0; k < f.count; k++)
-				if(f.cells[k].item == TP_FOOTER_HINTS - 1)
-					return f.cells[k].rect;
-			return (struct gutil_button_bounds) {0, 0, 0, 0};
+		case TEXPACKS_BUTTON_CATEGORY: {
+			struct gutil_button_bounds tabs[2];
+			texpacks_tab_rects(width, height, tabs);
+			/* the CLOSED tab's drawn face (it starts 8 rows lower) */
+			return gutil_word_tab_face(
+				tabs[category == TEXPACKS_CAT_SOUNDS ? 0 : 1], false);
 		}
+		case TEXPACKS_BUTTON_IMPORT:
+			if(ingame_mode)
+				return (struct gutil_button_bounds) {0, 0, 0, 0};
+			return (struct gutil_button_bounds) {
+				tp_x(&c, TP_ROW_X), by, tp_d(&c, TP_BUTTON_W),
+				tp_d(&c, TP_BUTTON_H)};
+		default:
+			if(ingame_mode)
+				return (struct gutil_button_bounds) {
+					tp_x(&c, TP_ROW_X), by, tp_d(&c, TP_ROW_W),
+					tp_d(&c, TP_BUTTON_H)};
+			return (struct gutil_button_bounds) {
+				tp_x(&c, TP_ROW_X + TP_BUTTON_W + TP_BUTTON_GAP), by,
+				tp_d(&c, TP_BUTTON_W), tp_d(&c, TP_BUTTON_H)};
 	}
 }
 
@@ -744,7 +838,10 @@ static int texpacks_pointer_button(int width, int height) {
 	for(int button = 0; button < TEXPACKS_BUTTON_COUNT; button++) {
 		struct gutil_button_bounds bounds
 			= texpacks_button_rect(width, height, button);
-		if(gutil_button_hit(&bounds, pointer_x, pointer_y))
+		/* round 3: the closed tab is hit only on its painted pixels */
+		if(button == TEXPACKS_BUTTON_CATEGORY
+			   ? gutil_tab_face_hit(bounds, pointer_x, pointer_y)
+			   : gutil_button_hit(&bounds, pointer_x, pointer_y))
 			return button;
 	}
 	return -1;
@@ -797,6 +894,7 @@ static void texpacks_previews_clear(void) {
  * pack identities are unchanged does no I/O, no allocation and no GX work: it
  * walks at most row_count rects and four slots and finds every wanted pack
  * already present (a remembered miss counts as present). */
+static void texpacks_previews_want(const size_t* want, size_t want_count);
 static void texpacks_previews_sync(int width, int height) {
 	size_t want[TEXPACKS_PREVIEW_SLOTS];
 	size_t want_count = 0;
@@ -806,9 +904,14 @@ static void texpacks_previews_sync(int width, int height) {
 		if(r.y + r.h <= pack_slots.top || r.y >= pack_slots.bottom)
 			continue; /* the same visibility test the render clips with */
 		size_t idx = texpacks_row_pack(row);
-		if(idx < pack_count)
+		if(idx < pack_count && !packs[idx].disabled)
 			want[want_count++] = idx;
 	}
+	texpacks_previews_want(want, want_count);
+}
+/* UI-HANDSON 3: the cache reconciled with a given set of visible packs (the
+ * full screen's rows above, or the split pane's three). */
+static void texpacks_previews_want(const size_t* want, size_t want_count) {
 
 	/* EVICT first, so a slot is free for whatever scrolled in. */
 	bool fenced = false;
@@ -839,22 +942,22 @@ static void texpacks_previews_sync(int width, int height) {
 			if(previews[k].pack < MAX_PACKS)
 				continue;
 			/* THIS row's own installed root, resolved the way the directory
-			 * scan above resolves it (HBC-direct CWD is not the SD root). The
+			 * scan above resolves it (HBC-direct CWD is not the selected device root). The
 			 * active pack's config key is never consulted. */
 			const char* root = string_get_cstr(packs[want[w]].value);
 #ifdef PLATFORM_WII
-			/* path_from_sd_root's semantic, without its fixed buffer: a folder
+			/* path_from_root's semantic, without its fixed buffer: a folder
 			 * name long enough to overflow a stack char[] would be TRUNCATED
 			 * there, and a truncated root either misses or -- worse -- names a
 			 * DIFFERENT installed pack, so the card would show the wrong art.
 			 * An already-anchored path ("dev:/..." or "/...") is launcher-
 			 * independent already and is passed through untouched; a relative
-			 * one gets the literal "sd:/" prefix in an owned string, cleared
+			 * one gets the literal "<root>/" prefix in an owned string, cleared
 			 * the moment the loader returns (it copies nothing). */
 			string_t anchored;
 			bool anchored_owned = !strchr(root, ':') && root[0] != '/';
 			if(anchored_owned) {
-				string_init_printf(anchored, "sd:/%s", root);
+				string_init_printf(anchored, "%s/%s", storage_home(), root);
 				root = string_get_cstr(anchored);
 			}
 #endif
@@ -937,6 +1040,32 @@ static void texpacks_bd_fail(const char* reason) {
 	snprintf(s_bd_reason, sizeof(s_bd_reason), "%s", reason);
 }
 
+/* UI-HANDSON (2026-11-23, maintainer hands-on: "switching packs: the menu
+ * background reverts to dirt"): after a texture Apply the pack's backdrop is
+ * AVAILABLE (cache state below MISSING: bundled, author art or a verified
+ * generated one) but NOT on the GPU -- the reload that just ran lost it (in
+ * a world: not enough memory to decode it beside the world). No bake is
+ * needed and none was queued, so nothing loaded it again and every menu
+ * showed dirt until the next boot. It is loaded again at the title (the
+ * existing s_bd_reload_pending step: no world alive, one attempt). */
+static void texpacks_bd_reload_if_lost(void) {
+	/* r2: whatever the job's state. A pack with no backdrop yet whose slot
+	 * still holds the previous pack's picture (kept inside a world) is put
+	 * right at the title first, then baked. */
+	if(!s_bd_hooks || !s_bd_hooks->uploaded || s_bd_hooks->uploaded())
+		return;
+	s_bd_reload_pending = true;
+}
+/* r2: an in-world reload keeps the picture that is on screen where the new
+ * pack's cannot be shown (texture.h tex_backdrop_keep_previous). */
+static void texpacks_bd_keep(bool on) {
+	if(s_bd_hooks && s_bd_hooks->keep_previous)
+		s_bd_hooks->keep_previous(on);
+}
+bool screen_texturepacks_backdrop_reload_pending(void) {
+	return s_bd_reload_pending;
+}
+
 enum backdrop_job_readiness screen_texturepacks_backdrop_ready_state(void) {
 	if(s_bd == TEXPACKS_BD_FAILED) return BACKDROP_JOB_FAILED;
 	if(!s_bd_hooks || !s_bd_boot_checked || s_bd != TEXPACKS_BD_IDLE || s_bd_reload_pending
@@ -1006,8 +1135,16 @@ void screen_texturepacks_backdrop_service(bool at_title_idle) {
 	}
 	if(s_bd_reload_pending && at_title_idle) {
 		s_bd_reload_pending = false;
+		/* Decode + upload of a 1024x576 picture: a declared main-thread
+		 * stall, like the publish below (UI-HANDSON: this step now also
+		 * runs after an in-game pack switch, on the way back to the title). */
+		watchdog_phase_main(WDM_PACK_RELOAD);
+		watchdog_expect_stall_ms(TEXPACKS_RELOAD_GRACE_MS);
 		s_bd_hooks->reload();
-		if(s_bd_hooks->uploaded && !s_bd_hooks->uploaded())
+		watchdog_phase_main(WDM_SCREEN_UPDATE);
+		/* A scene that still has to be BAKED has nothing to upload yet. */
+		if(!texpacks_bd_needed() && s_bd_hooks->uploaded
+		   && !s_bd_hooks->uploaded())
 			texpacks_bd_fail("The background couldn't be uploaded.");
 	}
 	/* A scene deferred during boot/Apply becomes eligible at the title. */
@@ -1097,7 +1234,7 @@ static bool texpacks_apply_enabled(void) {
 	if(apply_pending_frames > 0 || s_apply_wait)
 		return false;
 	size_t choice = pending[category];
-	if(choice >= pack_count)
+	if(choice >= pack_count || packs[choice].disabled)
 		return false;
 	if(texpacks_bd_retry_offered(choice))
 		return true; /* BG-BAKE-1028/3: explicit backdrop retry */
@@ -1106,11 +1243,10 @@ static bool texpacks_apply_enabled(void) {
 }
 
 /* In-game the SOUNDS category is unavailable: the live sound and music sets
- * are not swapped under a running world (Astra ui9 / gate 1 item 6), and a
- * selection recorded as "current" that only takes effect next launch would be
- * a lie. The selector is therefore a DISABLED target in-game, which under the
- * activation rule consumes its own press instead of falling through to the
- * selected pack. */
+ * are not swapped under a running world (Astra ui9 / gate 1 item 6). The tab
+ * is therefore a DISABLED target in-game, which under the activation rule
+ * consumes its own press instead of falling through to the selected pack.
+ * Import needs a jar and the title side, and never starts behind an apply. */
 static bool texpacks_target_enabled(int target) {
 	if(target == GUTIL_MENU_TARGET_NONE)
 		return false;
@@ -1118,33 +1254,32 @@ static bool texpacks_target_enabled(int target) {
 		return (size_t)(target - TEXPACKS_BUTTON_COUNT) < row_count;
 	switch(target) {
 		case TEXPACKS_BUTTON_CATEGORY: return !ingame_mode;
-		case TEXPACKS_BUTTON_APPLY: return texpacks_apply_enabled();
+		case TEXPACKS_BUTTON_IMPORT:
+			return texpacks_import_shown() && apply_pending_frames == 0
+				&& !s_apply_wait;
 		case TEXPACKS_BUTTON_DONE: return true;
 		default: return false;
 	}
 }
 
-/* The first / next ENABLED strip button, skipping disabled ones and clamping
- * at both ends -- screen_select_world.c's sworld_focus_first/_step for this
- * screen's two-button strip (review A16-10). "Open texture pack folder" is
- * permanently disabled, so the first enabled button is Done and LEFT clamps
- * there rather than dropping the ring back into the pack list. The strip is
- * walked in its declaration order, which IS its visual order here (Open on
- * the left, Done on the right -- texpacks_button_rect). Returns -1 only if
- * NOTHING is enabled, which cannot happen (Done is unconditional) but is the
- * "stay in the list" answer if it ever did. */
+/* The BUTTON ROW under the list, for the D-pad: Import (when enabled) then
+ * Back, left to right, clamped at both ends. The tab is not in it: -/+ own
+ * the tabs, as on Load. Returns -1 only if NOTHING is enabled, which cannot
+ * happen (Back is unconditional). */
 static int texpacks_focus_first(void) {
-	for(int button = 0; button < TEXPACKS_BUTTON_COUNT; button++)
+	for(int button = TEXPACKS_BUTTON_IMPORT; button < TEXPACKS_BUTTON_COUNT;
+		button++)
 		if(texpacks_target_enabled(button))
 			return button;
 	return -1;
 }
 
 static int texpacks_focus_step(int button, int dir) {
-	for(int k = button + dir; k >= 0 && k < TEXPACKS_BUTTON_COUNT; k += dir)
+	for(int k = button + dir;
+		k >= TEXPACKS_BUTTON_IMPORT && k < TEXPACKS_BUTTON_COUNT; k += dir)
 		if(texpacks_target_enabled(k))
 			return k;
-	return button; /* clamp at both ends; the strip does not wrap */
+	return button; /* clamp at both ends; the row does not wrap */
 }
 
 /* The target the ring rests on -- a strip button if the pointer has put it
@@ -1156,6 +1291,9 @@ static int texpacks_focus_target(void) {
 		return texpacks_focus_button;
 	return gui_selection < row_count ? TEXPACKS_TARGET_ROW(gui_selection)
 									 : GUTIL_MENU_TARGET_NONE;
+}
+static bool texpacks_focus_on_row(void) {
+	return texpacks_target_is_row(texpacks_focus_target());
 }
 
 /* The target the SPRITE rests on. */
@@ -1181,6 +1319,24 @@ static void texpacks_done(void) {
 	screen_texpacks_closed = true;
 	ingame_mode = false;
 	screen_set(screen_texpacks_return);
+}
+
+/* The other tab. A SELECTOR, not an action: it switches which choice the
+ * list shows and applies nothing. Title side only. */
+static void texpacks_switch_category(void) {
+	if(ingame_mode)
+		return;
+	category = category == TEXPACKS_CAT_SOUNDS ? TEXPACKS_CAT_TEXTURES
+											   : TEXPACKS_CAT_SOUNDS;
+	last_result_valid = false;
+	apply_failed_frames = 0;
+	texpacks_focus_button = -1;
+	/* The other category shows a different set of rows; drop the images
+	 * here, under the fence, and let the sync at the end of this update load
+	 * the new page's. */
+	texpacks_previews_clear();
+	texpacks_build_rows();
+	audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
 }
 
 /* The EFFECTIVE audio root, resolved exactly the way audio_registry_load()
@@ -1422,9 +1578,13 @@ static ptime_t s_reload_t0;
 static bool s_reload_live;
 static unsigned s_reload_frames;
 
+/* UI-HANDSON 3: the split pane's switch keeps its "Loading textures..." box
+ * (drawn in both panes just before) on the TV for the reload: no black
+ * activity frame replaces it. */
+static bool s_pane_apply;
 void screen_texturepacks_reload_frame(void);
 void screen_texturepacks_reload_frame(void) {
-	if(!s_reload_live)
+	if(!s_reload_live || s_pane_apply)
 		return;
 	s_reload_frames++;
 	if(!gfx_can_present())
@@ -1434,6 +1594,12 @@ void screen_texturepacks_reload_frame(void) {
 	gfx_clear_buffers(0, 0, 0);
 	gfx_mode_gui();
 	gfx_texture(false);
+	/* B48-SMALLBUGS 4: on the Wii gfx_clear_buffers only sets the colour of
+	 * the NEXT copy-clear (wii/gfx.c GX_SetCopyClear); this frame draws on a
+	 * buffer the previous menu frame's copy already cleared grey, which showed
+	 * as one grey frame per menu -> reload switch. Paint the black background
+	 * ourselves, first, opaque and untextured. */
+	gutil_texquad_col(0, 0, 0, 0, 0, 0, w, h, 0, 0, 0, 255);
 	int band_h = 20 * GFX_GUI_SCALE + 24;
 	int band_y = h / 2 - band_h / 2;
 	gutil_texquad_col(0, band_y, 0, 0, 0, 0, w, band_h, 0, 0, 0, 200);
@@ -1465,7 +1631,7 @@ unsigned screen_texpacks_test_reload_frames(void) { return s_reload_frames; }
 #endif
 
 static void texpacks_apply_now(size_t idx) {
-	if(idx >= pack_count)
+	if(idx >= pack_count || packs[idx].disabled)
 		return;
 	if(texpacks_bd_retry_offered(idx)) {
 		/* Explicit retry of this pack's failed backdrop: nothing is reloaded;
@@ -1516,6 +1682,10 @@ static void texpacks_apply_now(size_t idx) {
 	 * Neither can move the other's selection, whatever the pack directory
 	 * happens to ship (gate 1 item 2). */
 	enum texturepacks_result result;
+	texpacks_bd_keep(ingame_mode && category == TEXPACKS_CAT_TEXTURES);
+	/* SEASONAL leaf lights (round 3, B1): an in-world reload keeps the
+	 * leaf-light state the loaded meshes were built for. */
+	tex_atlas_leaf_lights_hold(ingame_mode && category == TEXPACKS_CAT_TEXTURES);
 	if(category == TEXPACKS_CAT_SOUNDS && ingame_mode) {
 		/* The UI disables the Sounds category in-game; this is the second
 		 * lock, on the transaction itself, so no caller can swap the live
@@ -1551,6 +1721,9 @@ static void texpacks_apply_now(size_t idx) {
 		result = TEXTUREPACKS_OK;
 	}
 	s_import_force_reload = false;
+	if(ingame_mode && category == TEXPACKS_CAT_TEXTURES)
+		texpacks_bd_keep(false);
+	tex_atlas_leaf_lights_hold(false);
 	bool applied = result == TEXTUREPACKS_OK || result == TEXTUREPACKS_NO_CHANGE;
 	if(category == TEXPACKS_CAT_TEXTURES) {
 		/* The import's textures stood: its sounds are next. A failed texture
@@ -1560,8 +1733,12 @@ static void texpacks_apply_now(size_t idx) {
 	}
 	/* BG-BAKE-1028/3: a texture pack without its own backdrop gets one baked
 	 * at the title (in-game: deferred until the world is gone). */
-	if(result == TEXTUREPACKS_OK && category == TEXPACKS_CAT_TEXTURES)
+	if(result == TEXTUREPACKS_OK && category == TEXPACKS_CAT_TEXTURES) {
+		/* Import can replace this directory without changing its path. */
+		if(s_bd_hooks && s_bd_hooks->invalidate) s_bd_hooks->invalidate();
 		texpacks_bd_queue();
+		texpacks_bd_reload_if_lost();
+	}
 	/* Once the task-3 adapter is registered, Apply stays opaque through the
 	 * existing audio generation, any missing bake, upload AND retirement.
 	 * In-game texture Apply retains the signed deferred-until-title policy. */
@@ -1640,7 +1817,7 @@ static void texpacks_apply_now(size_t idx) {
 #ifdef CAVEWII_TESTING
 /* Test entry points (tests/test_pack_helper_audio.c). These do not
  * re-implement the seam -- they aim the two production-external dependencies
- * (the GL texture loader and the SD-root config path) at the test's own, then
+ * (the GL texture loader and the selected-root config path) at the test's own, then
  * run the REAL texpacks_apply_now on a one-entry pack list. Declared here
  * rather than in screen.h because no production caller may ever see them; the
  * test declares the matching externs itself (the audio_music_test_* shape). */
@@ -1783,6 +1960,9 @@ static void screen_texpacks_update_input(struct screen* s, float dt) {
 	}
 	texpacks_pointer_owns = gutil_menu_pointer_focus(
 		&focus, pointer_available, pointer_x, pointer_y, navigating);
+	texpacks_pointer_arrived = gutil_menu_pointer_arrived(
+		&texpacks_arrival, pointer_available, pointer_x, pointer_y,
+		navigating);
 
 	if(apply_pending_frames == 0 && s_import_audio_next < pack_count) {
 		/* The import's audio half: the ordinary Sounds Apply of the same
@@ -1817,53 +1997,55 @@ static void screen_texpacks_update_input(struct screen* s, float dt) {
 	if(apply_failed_frames > 0)
 		apply_failed_frames--;
 
-	/* UP/DOWN always belong to the LIST (unchanged), so they take the ring
-	 * back from any strip button -- whether the pointer or the A16-10 RIGHT
-	 * entry below put it there. */
-	if(gui_up || gui_down)
-		texpacks_focus_button = -1;
+	/* THE r20 FOCUS ORDER: UP/DOWN walk the pack rows; DOWN on the last row
+	 * goes to the button row under the list (Import when it is enabled, else
+	 * Back); there LEFT/RIGHT walk the buttons and clamp, and UP returns to the
+	 * SELECTED row, which does not move. Every enabled action is reachable by
+	 * direction + activate; the tabs are -/+ (and the pointer). */
 	if(navigating)
 		texpacks_origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
-	size_t next = gui_selection;
-	if(gui_up && next > 0)
-		next--;
-	if(gui_down && next + 1 < row_count)
-		next++;
-	if(next != gui_selection) {
-		gui_selection = next;
-		slotlist_select(&pack_slots, gui_selection, true);
-	}
-	/* THE STRIP ENTRY (review A16-10), the same one-line rule the two list
-	 * screens got in A15: RIGHT from a pack row puts the ring on the strip's
-	 * first ENABLED button without moving the selection, and reveals the
-	 * selected row (A16-7's reason applies here too -- the page roles move the
-	 * viewport and keep the selection). Inside the strip LEFT/RIGHT walk the
-	 * enabled buttons and CLAMP, so LEFT at the leftmost one does not fall
-	 * back into the list; UP/DOWN above are the way back, exactly as before.
-	 *
-	 * The practical effect today is small -- "Open texture pack folder" is a
-	 * named parity gap and permanently disabled, so the strip's only enabled
-	 * button is Done, which the Close role also reaches -- but the suite's
-	 * per-screen banner claims every enabled action is reachable by direction
-	 * + activate on all three list screens, and before this it was true of
-	 * only two of them (case_reach_texture_packs now backs it). */
-	if(texpacks_focus_button < 0) {
-		if(gui_right) {
-			texpacks_focus_button = texpacks_focus_first();
+	if(texpacks_focus_button >= 0) {
+		if(gui_up) {
+			texpacks_focus_button = -1;
 			if(gui_selection < row_count)
 				slotlist_select(&pack_slots, gui_selection, true);
+		} else if(gui_left) {
+			texpacks_focus_button = texpacks_focus_step(
+				texpacks_focus_button < TEXPACKS_BUTTON_IMPORT
+					? TEXPACKS_BUTTON_COUNT : texpacks_focus_button, -1);
+		} else if(gui_right) {
+			texpacks_focus_button = texpacks_focus_step(
+				texpacks_focus_button < TEXPACKS_BUTTON_IMPORT
+					? TEXPACKS_BUTTON_IMPORT - 1 : texpacks_focus_button, 1);
 		}
-	} else if(gui_left) {
-		texpacks_focus_button = texpacks_focus_step(texpacks_focus_button, -1);
-	} else if(gui_right) {
-		texpacks_focus_button = texpacks_focus_step(texpacks_focus_button, 1);
+	} else {
+		size_t next = gui_selection;
+		if(gui_up && next > 0)
+			next--;
+		if(gui_down) {
+			if(next + 1 < row_count)
+				next++;
+			else
+				texpacks_focus_button = texpacks_focus_first();
+		}
+		if(next != gui_selection) {
+			gui_selection = next;
+			slotlist_select(&pack_slots, gui_selection, true);
+		}
 	}
 	/* While the pointer OWNS focus the ring follows it across the strip (the
 	 * unchanged Options arbitration), but never onto a list ROW: Beta's
 	 * GuiSlot selects on the CLICK, not on hover. */
 	{
 		int over = texpacks_pointer_target();
-		if(texpacks_pointer_owns && over != GUTIL_MENU_TARGET_NONE
+		/* POINTER-FOCUS: a Remote pointed AWAY during the direction presses
+		 * and then aimed at a ROW is pointer intent as well, or one click
+		 * fired the focused Apply instead of choosing that row (see
+		 * screen_select_world.c's matching note). Rows only; drift-1030's
+		 * resting sprite never left, so it is not an arrival. */
+		if((texpacks_pointer_owns
+			|| (texpacks_pointer_arrived && texpacks_target_is_row(over)))
+		   && over != GUTIL_MENU_TARGET_NONE
 		   && texpacks_target_enabled(over)) {
 			/* Hover keeps row selection unchanged, but takes activation ownership. */
 			texpacks_origin = GUTIL_MENU_ORIGIN_POINTER;
@@ -1872,23 +2054,13 @@ static void screen_texpacks_update_input(struct screen* s, float dt) {
 		}
 	}
 
-	/* The CANONICAL menu page roles. The hotbar roles this used to read are
-	 * bound to the SAME physical buttons as the page roles on the Wii Remote
-	 * (Minus/Plus) and the Classic (full L/R), so one press paged twice; a
-	 * role read is not per-family, so the alias goes entirely. The motion is
-	 * unchanged -- Beta's GuiSlot scroll step [740c583
-	 * GuiSlot.actionPerformed]. See screen_select_world.c's matching note. */
-	bool apply_selected = false;
 	bool click_pressed = input_pressed(IB_GUI_CLICK);
 	slotlist_pointer_scroll(
 		&pack_slots, pointer_y,
 		pointer_available && pointer_button < 0
 			&& (click_pressed || input_held(IB_GUI_CLICK)));
 
-	/* The ONE activation path (ruling 2 item 1). A press on a row only ever
-	 * SELECTS here -- Beta's 250 ms double click [740c583
-	 * GuiTexturePackSlot.elementClicked] has no equivalent; applying is the
-	 * explicit Apply button. */
+	/* The ONE activation path (ruling 2 item 1). */
 	int hovered = texpacks_pointer_target();
 	struct gutil_menu_decision decision
 		= gutil_menu_activate_decide((struct gutil_menu_activate_state) {
@@ -1901,13 +2073,11 @@ static void screen_texpacks_update_input(struct screen* s, float dt) {
 			.selected = texpacks_focus_target(),
 			.selected_enabled
 			= texpacks_target_enabled(texpacks_focus_target()),
-			/* R-D: this screen's targets open screens, they do not destroy
-			 * anything by themselves. Select World's Delete and Multiplayer's
-			 * Delete open a CONFIRMATION -- the destructive answer lives
-			 * there, and that dialog declares it. */
+			/* R-D: nothing here destroys anything: a pack switch is undone by
+			 * choosing the other pack again. */
 			.selected_destructive = false,
-			/* T01: a row press only SELECTS the pack (never applies), so ONE
-			 * click on a row chooses it. */
+			/* T01: ONE click on the row the pointer rests on chooses it (and,
+			 * since r20, uses it). */
 			.hovered_selects_only = texpacks_target_is_row(hovered),
 		});
 	if(decision.action == GUTIL_MENU_FOCUS_ONLY) {
@@ -1922,103 +2092,82 @@ static void screen_texpacks_update_input(struct screen* s, float dt) {
 	texpacks_origin = decision.selection_origin;
 	if(decision.action == GUTIL_MENU_ACTIVATE) {
 		if(decision.target == TEXPACKS_BUTTON_DONE) {
-			/* Done DISCARDS an unapplied selection: nothing here writes
-			 * pending[] out, and the next entry resets it (gate 1 item 7). */
 			texpacks_done();
 			return;
 		}
 		if(decision.target == TEXPACKS_BUTTON_CATEGORY) {
-			/* A SELECTOR, not an action: it switches which choice the list is
-			 * editing and applies nothing. Each category keeps its own pending
-			 * row (item 9), so switching back finds the player's choice where
-			 * they left it. */
-			category = category == TEXPACKS_CAT_SOUNDS ? TEXPACKS_CAT_TEXTURES
-													   : TEXPACKS_CAT_SOUNDS;
-			last_result_valid = false;
-			apply_failed_frames = 0;
-			/* The other category shows a different set of rows; drop the
-			 * images here, under the fence, and let the sync at the end of
-			 * this update load the new page's. */
-			texpacks_previews_clear();
-			texpacks_build_rows();
-			audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+			texpacks_switch_category();
 			return;
 		}
-		if(texpacks_target_is_row(decision.target)
-		   && texpacks_row_pack((size_t)(decision.target - TEXPACKS_BUTTON_COUNT))
-			   == TEXPACKS_IMPORT_ROW) {
-			/* The Import card: opens the progress screen, which starts the
-			 * worker and comes back here when the player leaves it. The
-			 * previews go back to the heap first (fenced), as Back does. */
+		if(decision.target == TEXPACKS_BUTTON_IMPORT) {
+			/* Opens the progress screen, which starts the worker and comes
+			 * back here when the player leaves it. The previews go back to
+			 * the heap first (fenced), as Back does. */
 			audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
 			texpacks_previews_clear();
 			screen_texpacks_closed = true;
 			screen_beta_import_open();
 			return;
 		}
-		if(decision.target == TEXPACKS_BUTTON_APPLY) {
-			apply_selected = texpacks_apply_enabled();
-		} else if(texpacks_target_is_row(decision.target)) {
-			/* A row press SELECTS and nothing else (gate 1 item 7). Beta's
-			 * double-click-to-apply is replaced by the explicit Apply button:
-			 * on a controller the second press of a double click is how a
-			 * player scrolls, and a 3-to-25 s reload is not something to
-			 * trigger by accident. */
+		if(texpacks_target_is_row(decision.target)) {
+			/* r20 (maintainer pick 2026-11-20): A on a pack USES it at once.
+			 * The transaction is the same deferred one the Apply button armed
+			 * (the loading strip is on screen one frame before the reload
+			 * blocks; the previous pack stays live and persisted if the
+			 * validation, the reload or the config write fails). A press on
+			 * the pack already in use changes nothing -- unless its backdrop
+			 * bake failed, where the same press is the explicit retry. */
 			size_t row = (size_t)(decision.target - TEXPACKS_BUTTON_COUNT);
+			/* WALKER-REAL: the press landed on a row (screen.h). Counted
+			 * before anything can return, also for a row that then refuses. */
+			s_row_presses++;
+			s_pressed_row = (int)row;
+			texpacks_focus_button = -1;
 			gui_selection = row;
 			slotlist_select(&pack_slots, gui_selection, true);
-			pending[category] = texpacks_row_pack(row);
-			texpacks_focus_button = texpacks_apply_enabled()
-				? TEXPACKS_BUTTON_APPLY : -1;
+			size_t chosen = texpacks_row_pack(row);
+			if(chosen >= pack_count || packs[chosen].disabled) return;
+			pending[category] = chosen;
 			last_result_valid = false;
 			apply_failed_frames = 0;
-			audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+			if(texpacks_apply_enabled()) {
+				s_import_skipped_memory = 0;
+				apply_pending_frames = TEXPACKS_APPLY_DEFER_FRAMES;
+				apply_pending_index = chosen;
+			} else {
+				audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+			}
 			return;
 		}
 	}
-	/* R-C: a consumed press reaches nothing else this frame -- not the page
-	 * roles below, not Close. */
+	/* R-C: a consumed press reaches nothing else this frame -- not the tab
+	 * keys below, not Close. */
 	if(click_pressed && decision.action != GUTIL_MENU_ACTIVATE)
 		return;
 
-	/* The CANONICAL menu page roles; see the note above. */
-	if(input_pressed(IB_GUI_PREVIOUS))
-		slotlist_scroll(&pack_slots, -1);
-	if(input_pressed(IB_GUI_PAGE))
-		slotlist_scroll(&pack_slots, 1);
-
-	// The PENDING choice, applied as a transaction (texpacks_apply_now,
-	// deferred behind the loading strip). The previous pack remains both live
-	// and persisted if validation, the reload, or the config write fails.
-	if(apply_selected && pending[category] < pack_count) {
-		apply_pending_frames = TEXPACKS_APPLY_DEFER_FRAMES;
-		apply_pending_index = pending[category];
-		apply_failed_frames = 0;
+	/* -/+ (IB_GUI_PREVIOUS / IB_GUI_PAGE) are the TAB keys, as on the play
+	 * tabs: with two tabs either one opens the other. In a world there is no
+	 * second tab, and the roles keep their old job there (Beta's GuiSlot
+	 * scroll step [740c583 GuiSlot.actionPerformed]) for a long list. */
+	bool tab_prev = input_pressed(IB_GUI_PREVIOUS);
+	bool tab_next = input_pressed(IB_GUI_PAGE);
+	if(ingame_mode) {
+		if(tab_prev)
+			slotlist_scroll(&pack_slots, -1);
+		if(tab_next)
+			slotlist_scroll(&pack_slots, 1);
+	} else if(tab_prev != tab_next) {
+		texpacks_switch_category();
 		return;
 	}
 
 	/* HOME remains the Wii-native alias for Beta's Done id 6; the Close role
-	 * joins it (Astra Lane A item 1 -- this screen read no Close at all).
-	 * IB_HOME's own behaviour is untouched. GUI_LEFT is freed with the
-	 * interim hint-row binding. */
+	 * joins it (Astra Lane A item 1). */
 	if(input_pressed(IB_HOME) || input_pressed(IB_INVENTORY))
 		texpacks_done();
 }
 
-/* ===== the approved PACK CARD ==========================================
- *
- * proofs/earth--packs--default.png, left to right: a 40 px pack tile, the pack
- * NAME at 20 px, and -- right-aligned -- the "Current" badge at 14 px, whose
- * width the name reserves so the two can never collide. The card's surface is
- * the pack's own widget material, FLAT -- the atlas art carries its own edge,
- * so the card draws no bevel of its own.
- *
- * FOCUS and SELECTION are two different marks, and neither invents a colour:
- * FOCUSED takes the focus row and the bright inset ring; SELECTED (pending),
- * when the ring is elsewhere, takes the approved narrow 3 px left accent
- * (#d4d1b4); CURRENT has no outline at all and is identified purely by its
- * badge. Both badges use the one muted metadata ink (#d5d6ca) -- the WORD is
- * the distinction, not a green/amber palette this design never had.
+/* ===== the r20 PACK ROW ==================================================
  *
  * THE PACK TILE IS THAT PACK'S OWN PICTURE, from the bounded preview cache
  * above -- never the LIVE terrain atlas, which is the CURRENT pack's art and
@@ -2028,10 +2177,14 @@ static void screen_texpacks_update_input(struct screen* s, float dt) {
  * never substituted from another pack. This LOOKS UP only -- the cache is
  * filled by the reset and the update (texpacks_previews_sync). */
 static void texpacks_draw_icon(struct fep_rect r, size_t idx) {
-	fep_paper(r);
 	int e = GFX_GUI_SCALE;
 	const struct texpacks_preview* p = texpacks_preview_of(idx);
 	if(p && p->loaded && p->tex.data) {
+		/* DESIGN-GAPS-2 round 2: no paper square under a loaded picture --
+		 * the baked grass block has transparent corners and stands on the
+		 * row itself, as the picture draws it (blended: its alpha is 0 or
+		 * full) */
+		gfx_blending(MODE_BLEND);
 		/* The FULL approved 40x40 tile -- no bevel and no inset. The pack art
 		 * carries its own edge (Beta and Earth both do; Isabella's cards are
 		 * deliberately flat), so a drawn frame was an invention that also stole
@@ -2044,8 +2197,10 @@ static void texpacks_draw_icon(struct fep_rect r, size_t idx) {
 		 * range whatever the preview's real pixel size is. */
 		gfx_bind_texture((struct tex_gfx*)&p->tex);
 		gutil_texquad(r.x, r.y, 0, 0, 256, 256, r.w, r.h);
+		gfx_blending(MODE_OFF);
 		return;
 	}
+	fep_paper(r);
 	/* A neutral "stack of pages" mark: two inset bars, pack-independent. */
 	gfx_texture(false);
 	fep_solid(fep_rect(r.x + 3 * e, r.y + 3 * e, r.w - 6 * e, 2 * e), 0x55, 0x55,
@@ -2055,108 +2210,119 @@ static void texpacks_draw_icon(struct fep_rect r, size_t idx) {
 	gfx_texture(true);
 }
 
-/* The Import card: the pack card's own material, focus ring and type, with a
- * "+" tile, the action as its name and where the jar goes under it. */
-static void texpacks_draw_import_row(int width, int height, size_t row) {
-	struct texpacks_canvas c = texpacks_canvas_of(width, height);
-	struct fep_rect r = texpacks_row_rect(width, height, row);
-	bool focused = texpacks_focus_target() == TEXPACKS_TARGET_ROW(row);
-	fep_widget_row(r, focused);
-	if(focused)
-		fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
-	int pad = tp_d(&c, TP_ROW_PAD);
-	int icon = tp_d(&c, TP_ROW_ICON);
-	struct fep_rect t = fep_rect(r.x + pad, r.y + (r.h - icon) / 2, icon, icon);
-	fep_paper(t);
-	gfx_texture(false);
-	int bar = tp_d(&c, 4), arm = tp_d(&c, 24);
-	fep_solid(fep_rect(t.x + (t.w - arm) / 2, t.y + (t.h - bar) / 2, arm, bar),
-			  0x30, 0x30, 0x30, 0xFF);
-	fep_solid(fep_rect(t.x + (t.w - bar) / 2, t.y + (t.h - arm) / 2, bar, arm),
-			  0x30, 0x30, 0x30, 0xFF);
-	gfx_texture(true);
-	int name_font = tp_d(&c, TP_NAME_FONT);
-	int sub_font = tp_d(&c, TP_BADGE_FONT);
-	int name_x = r.x + pad + icon + tp_d(&c, TP_ROW_ICON_GAP);
-	int room = r.x + r.w - pad - name_x;
-	char name[64], sub[64];
-	fep_text_fit(name, sizeof(name), "Import Beta 1.7.3", name_font, room);
-	fep_text_fit(sub, sizeof(sub), "From your b1.7.3.jar in sd:/beta/",
-				 sub_font, room);
-	gutil_text(name_x, r.y + pad, name, name_font, true);
-	gutil_text_rgb(name_x, r.y + r.h - pad - sub_font, sub, sub_font, true,
-				   0xC8, 0xC8, 0xC8);
+
+/* The name a pack row shows. SNDSTICK (maintainer 2026-11-18): in SOUNDS the
+ * bundled entry is the fallback to the game's own sounds, so it is named for
+ * that plainly; TEXTURES keeps the art's name. */
+#define TEXPACKS_BUILTIN_SOUNDS_NAME "Built-in sounds"
+static const char* texpacks_row_label(size_t idx) {
+	if(idx == 0 && category == TEXPACKS_CAT_SOUNDS)
+		return TEXPACKS_BUILTIN_SOUNDS_NAME;
+	return string_get_cstr(packs[idx].name);
 }
 
+static const char* texpacks_row_note(size_t idx) {
+	if(packs[idx].disabled)
+		return strstr(string_get_cstr(packs[idx].value), ".pack-list-full")
+			? "Remove packs to see remaining entries" : "Unzip this pack on a PC first";
+	return packs[idx].has_music ? "sounds + music" : "sounds only";
+}
+
+/* Shipped with the game: the bundled default, and Isabella II, which the
+ * release puts in texturepacks/isabella-ii. Everything else was added by the
+ * player (an import, a dropped-in folder). */
+static bool texpacks_built_in(size_t idx) {
+	if(idx == 0)
+		return true;
+	const char* value = string_get_cstr(packs[idx].value);
+	const char* leaf = strrchr(value, '/');
+	return strcasecmp(leaf ? leaf + 1 : value, "isabella-ii") == 0;
+}
+
+/* The green "in use" tick of the picture (DESIGN-GAPS-2: render_skins.py
+ * tick, as r20-fable-packs.png draws it): seven 4 x 4 squares in a 16 x 12
+ * box, the picture's green 128,255,128, no dark twin. It was 14 x 10 with
+ * 2 x 4 strokes in 85,255,85 over a black copy. Untextured quads only. */
+#define TP_GOOD_R 128
+#define TP_GOOD_G 255
+#define TP_GOOD_B 128
+static void texpacks_draw_tick(int x, int y, int u) {
+	static const signed char pts[7][2] = {
+		{0, 2}, {1, 3}, {2, 4}, {3, 3}, {4, 2}, {5, 1}, {6, 0}};
+	gfx_texture(false);
+	for(int k = 0; k < 7; k++)
+		fep_solid(fep_rect(x + pts[k][0] * 2 * u, y + pts[k][1] * 2 * u, 4 * u,
+						   4 * u),
+				  TP_GOOD_R, TP_GOOD_G, TP_GOOD_B, 0xFF);
+	gfx_texture(true);
+}
+
+/* One pack row (P20 packs): the kit's well; the highlighted row is the blue
+ * fill with the yellow name. At the right: the pack in use carries a green
+ * tick and "In use"; otherwise a pale fact about the row ("Built in", in
+ * Sounds what the pack carries, or why a row cannot be used). */
 static void texpacks_draw_row(int width, int height, size_t row,
 							  const char* active) {
 	size_t idx = texpacks_row_pack(row);
-	if(idx == TEXPACKS_IMPORT_ROW) {
-		texpacks_draw_import_row(width, height, row);
-		return;
-	}
 	if(idx >= pack_count)
 		return;
 	struct texpacks_canvas c = texpacks_canvas_of(width, height);
 	struct fep_rect r = texpacks_row_rect(width, height, row);
 	bool is_active = texpacks_value_eq(string_get_cstr(packs[idx].value), active);
-	bool is_pending = pending[category] == idx && !is_active;
 	bool focused = texpacks_focus_target() == TEXPACKS_TARGET_ROW(row);
+	bool selected = row == gui_selection;
+	int u = tp_d(&c, 1) > 0 ? tp_d(&c, 1) : 1;
 
-	/* A pack ROW, not a button: the approved card base (#383A37) under the
-	 * pack's own -- for Isabella, fully transparent -- button material. */
-	fep_widget_row(r, focused);
-	/* KEYBOARD/pointer FOCUS keeps the bright inset ring -- that is the only
-	 * full outline on a card. SELECTION is the approved narrow 3 px LEFT
-	 * ACCENT (#d4d1b4, studio.css .studio-pack[aria-pressed="true"]:not(
-	 * [data-focused="true"])), drawn only when the ring is elsewhere so the two
-	 * never stack. CURRENT has no outline style of its own at all: it is
-	 * identified by its badge, exactly as the approved card does. */
+	gutil_well(&(struct gutil_button_bounds) {r.x, r.y, r.w, r.h});
 	if(focused)
-		fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
-	else if(is_pending)
-		fep_fill(fep_rect(r.x, r.y, tp_d(&c, 3), r.h), 0xD4, 0xD1, 0xB4, 0xFF);
+		fep_fill(fep_rect(r.x + 2 * u, r.y + 2 * u, r.w - 4 * u, r.h - 4 * u),
+				 0x7E, 0x88, 0xBF, 0xFF);
+	else if(selected)
+		/* The selected row while the highlight is on a button: a plain white
+		 * edge, never the blue highlight (the Load rows' rule). */
+		fep_outline(r, u, 0xFF, 0xFF, 0xFF, 0xFF);
 
-	int pad = tp_d(&c, TP_ROW_PAD);
 	int icon = tp_d(&c, TP_ROW_ICON);
-	texpacks_draw_icon(fep_rect(r.x + pad, r.y + (r.h - icon) / 2, icon, icon),
+	texpacks_draw_icon(fep_rect(r.x + tp_d(&c, TP_ROW_PAD),
+								r.y + (r.h - icon) / 2, icon, icon),
 					   idx);
 
-	/* The badge FIRST, because the name's room is what the badge leaves. */
-	int badge_font = tp_d(&c, TP_BADGE_FONT);
-	const char* badge = is_active ? "Current" : is_pending ? "Selected" : NULL;
-	int badge_w = badge ? gutil_font_width(badge, badge_font) : 0;
-	/* BOTH badges carry the approved MUTED METADATA ink (#d5d6ca); neither gets
-	 * a colour of its own. The words -- "Current" vs "Selected" -- are what
-	 * separate the live pack from the pending one. */
-	if(badge) {
-		gutil_text_rgb(r.x + r.w - pad - badge_w,
-					   r.y + (r.h - badge_font) / 2, badge, badge_font, true,
-					   0xD5, 0xD6, 0xCA);
-	}
-
-	int name_font = tp_d(&c, TP_NAME_FONT);
-	int name_x = r.x + pad + icon + tp_d(&c, TP_ROW_ICON_GAP);
-	int room = r.x + r.w - pad - badge_w - (badge_w ? pad : 0) - name_x;
-	char name[64];
-	fep_text_fit(name, sizeof(name), string_get_cstr(packs[idx].name),
-				 name_font, room);
-
-	/* In SOUNDS the card also says truthfully what the pack actually carries
-	 * (gate 1 item 4), so the name rides the card's upper half with the fact
-	 * under it; in TEXTURES there is only the name, and it is centred. */
-	if(category == TEXPACKS_CAT_SOUNDS) {
-		int sub_font = tp_d(&c, TP_BADGE_FONT);
-		char sub[64];
-		fep_text_fit(sub, sizeof(sub),
-					 packs[idx].has_music ? "sounds + music" : "sounds only",
-					 sub_font, room);
-		gutil_text(name_x, r.y + pad, name, name_font, true);
-		gutil_text_rgb(name_x, r.y + r.h - pad - sub_font, sub, sub_font, true,
-					   0xC8, 0xC8, 0xC8);
+	int f = tp_d(&c, TP_NAME_FONT);
+	int ty = r.y + tp_d(&c, TP_NAME_DY);
+	int right = r.x + r.w - tp_d(&c, TP_RIGHT_PAD);
+	int right_w = 0;
+	if(is_active) {
+		const char* word = "In use";
+		int ww = gutil_font_width(word, f);
+		/* the picture: the tick's 16 x 12 box 24 px left of the words, 2
+		 * rows under their top; the words in the same green */
+		int tick_w = 16 * u, gap = 8 * u;
+		right_w = ww + gap + tick_w;
+		texpacks_draw_tick(right - right_w, ty + 2 * u, u);
+		gutil_text_rgb(right - ww, ty, word, f, true, TP_GOOD_R, TP_GOOD_G,
+					   TP_GOOD_B);
 	} else {
-		gutil_text(name_x, r.y + (r.h - name_font) / 2, name, name_font, true);
+		const char* fact = packs[idx].disabled
+				|| category == TEXPACKS_CAT_SOUNDS ? texpacks_row_note(idx)
+			: texpacks_built_in(idx) ? "Built in" : NULL;
+		if(category == TEXPACKS_CAT_SOUNDS && idx == 0 && !packs[idx].disabled)
+			fact = "Built in";
+		if(fact) {
+			char fitted[48];
+			fep_text_fit(fitted, sizeof(fitted), fact, f, r.w / 2);
+			right_w = gutil_font_width(fitted, f);
+			gutil_text_rgb(right - right_w, ty, fitted, f, true, GUTIL_PALE,
+						   GUTIL_PALE, GUTIL_PALE);
+		}
 	}
+
+	int name_x = r.x + tp_d(&c, TP_NAME_DX);
+	int room = right - right_w - (right_w ? 12 * u : 0) - name_x;
+	char name[64];
+	fep_text_fit(name, sizeof(name), texpacks_row_label(idx), f, room);
+	uint8_t ink = packs[idx].disabled ? 0xA0 : 0xFF;
+	gutil_text_rgb(name_x, ty, name, f, true, ink, ink,
+				   focused && !packs[idx].disabled ? 0xA0 : ink);
 }
 
 /* A page indication for a list that overflows -- a track and a proportional
@@ -2165,17 +2331,18 @@ static void texpacks_draw_row(int width, int height, size_t row,
  * screen already reads; this only makes their effect visible. */
 static void texpacks_draw_scrollbar(int width, int height) {
 	struct texpacks_canvas c = texpacks_canvas_of(width, height);
-	int track_top = pack_slots.top;
-	int track_h = pack_slots.bottom - pack_slots.top;
+	int track_top = pack_slots.top + 4 * GFX_GUI_SCALE;
+	int track_h = pack_slots.bottom - track_top - tp_d(&c, TP_ROW_PITCH - TP_ROW_ACTION);
 	int content = (int)row_count * pack_slots.row_height;
-	if(track_h <= 0 || content <= track_h)
+	int view = pack_slots.bottom - track_top;
+	if(track_h <= 0 || content <= view)
 		return;
 	int bar_w = tp_d(&c, TP_SCROLL_W);
-	int bar_x = tp_x(&c, TP_ROW_X + TP_ROW_W) + tp_d(&c, TP_ROW_PAD) / 2;
-	int thumb_h = track_h * track_h / content;
+	int bar_x = tp_x(&c, TP_ROW_X + TP_ROW_W) + tp_d(&c, 2);
+	int thumb_h = track_h * view / content;
 	if(thumb_h < bar_w * 2)
 		thumb_h = bar_w * 2;
-	int span = content - track_h;
+	int span = content - view;
 	int scroll = texpacks_scroll();
 	if(scroll > span)
 		scroll = span;
@@ -2186,8 +2353,10 @@ static void texpacks_draw_scrollbar(int width, int height) {
 }
 
 /* The status line: ONE truthful sentence for the state the screen is really
- * in, fitted to the panel's own 528 px column (never centred off the panel,
- * never overflowing it). */
+ * in, fitted to the box's own 524 px column. At rest it is the picture's
+ * "Choosing a pack switches to it right away." */
+#define TEXPACKS_REST_LINE "Choosing a pack switches to it right away."
+#define TEXPACKS_WORLD_LINE "Sounds are changed from the title screen."
 static const char* texpacks_status_text(void) {
 	bool sounds = category == TEXPACKS_CAT_SOUNDS;
 	if(apply_pending_frames > 0 || s_sound_phase || s_apply_wait)
@@ -2198,31 +2367,30 @@ static const char* texpacks_status_text(void) {
 			: "Couldn't load texture pack.";
 	if(ingame_mode && sounds)
 		return "Sounds can't change while a world is loaded.";
-	if(gui_selection < row_count && rows[gui_selection] == TEXPACKS_IMPORT_ROW
-	   && texpacks_focus_button < 0)
-		return "Makes a Beta 1.7.3 pack from your own b1.7.3.jar.";
+	if(texpacks_focus_button == TEXPACKS_BUTTON_IMPORT)
+		return TEXPACKS_IMPORT_HINT;
+	if(s_import_skipped_memory > 0 && last_result_valid
+	   && last_result_category == category
+	   && (last_result == TEXTUREPACKS_OK || last_result == TEXTUREPACKS_NO_CHANGE)) {
+		static char skipped[80];
+		snprintf(skipped, sizeof(skipped),
+			"Imported. %d sounds skipped: the Wii ran out of memory.", s_import_skipped_memory);
+		return skipped;
+	}
 	if(s_import_both_applied && last_result_valid
 	   && last_result_category == category)
 		return "Beta 1.7.3 textures and sounds applied.";
 	if(s_bd == TEXPACKS_BD_FAILED && (!sounds || s_apply_failure_audio)) {
 		/* The visible reason + the explicit retry it offers. */
 		static char line[160];
-		snprintf(line, sizeof(line), "%s Apply Pack retries.", s_bd_reason);
+		snprintf(line, sizeof(line), "%s Choose the pack again to retry.",
+				 s_bd_reason);
 		return line;
 	}
-	if(!sounds && !texpacks_apply_enabled()
-	   && (s_bd == TEXPACKS_BD_QUEUED || s_bd == TEXPACKS_BD_BAKING))
+	if(!sounds && (s_bd == TEXPACKS_BD_QUEUED || s_bd == TEXPACKS_BD_BAKING))
 		return ingame_mode ? "This pack's background is made at the title."
 						   : "Making this pack's background at the title...";
-	if(texpacks_apply_enabled())
-		return sounds ? "Press Apply Pack to use these sounds."
-					  : "Press Apply Pack to use these textures.";
-	if(last_result_valid && last_result_category == category
-	   && (last_result == TEXTUREPACKS_OK
-		   || last_result == TEXTUREPACKS_NO_CHANGE))
-		return sounds ? "Sound pack applied." : "Texture pack applied.";
-	return sounds ? "Changes the sounds and music."
-				  : "Changes the look of blocks and items.";
+	return TEXPACKS_REST_LINE;
 }
 
 /* Up to two lines at `font` within `width`: break at the last space that
@@ -2255,13 +2423,18 @@ static void texpacks_wrap2(const char* text, int font, int width,
 	fep_text_fit(out[1], sizeof(out[1]), text + cut + 1, font, width);
 }
 
-/* toast-1030: the controller-notice mount, 32,57 576x28 on the canvas --
- * a 28 px card clear of the heading and its shadow (22 + 28 + 3 = 53, plus a
- * 4 px gap) and above the panel (86). */
+/* toast-1030: the controller-notice mount, a 28 px card in the header field
+ * right of the tabs and above the box (the Load tab's place for it), never
+ * over a tab. */
 static struct gutil_button_bounds texpacks_notice_rect(int width, int height) {
 	struct texpacks_canvas c = texpacks_canvas_of(width, height);
-	return (struct gutil_button_bounds) {tp_x(&c, TP_HEAD_X), tp_d(&c, 57),
-										 tp_d(&c, TP_PANEL_W), tp_d(&c, 28)};
+	struct gutil_button_bounds tabs[2];
+	texpacks_tab_rects(width, height, tabs);
+	int x = tabs[1].x + tabs[1].width + tp_d(&c, 8);
+	int right = tp_x(&c, TP_PANEL_X + TP_PANEL_W);
+	return (struct gutil_button_bounds) {
+		x, tp_d(&c, tp_panel_y() - TP_TAB_H + 2), right > x ? right - x : 0,
+		tp_d(&c, 28)};
 }
 
 #ifdef CAVEWII_CLIENT_INTERFACE_TEST
@@ -2278,10 +2451,11 @@ void screen_texpacks_test_notice_rect(int width, int height, int* x, int* y,
 #endif
 
 static const char* texpacks_heading(void) {
-	return category == TEXPACKS_CAT_SOUNDS ? "Sound Packs" : "Texture Packs";
+	return category == TEXPACKS_CAT_SOUNDS ? "Sound packs" : "Texture packs";
 }
 
 static void screen_texpacks_render2D(struct screen* s, int width, int height) {
+	s_no_jar_message_drawn = false;
 	(void)s;
 	if(apply_pending_frames > 0 || s_sound_phase || s_apply_wait || s_apply_running) {
 		/* No new-pack scenery is revealed until the transaction gate opens. */
@@ -2292,139 +2466,174 @@ static void screen_texpacks_render2D(struct screen* s, int width, int height) {
 		return;
 	}
 	struct texpacks_canvas c = texpacks_canvas_of(width, height);
+	int u = tp_d(&c, 1) > 0 ? tp_d(&c, 1) : 1;
 	if(ingame_mode) {
-		/* IN-GAME the backdrop is the ACTUAL WORLD (render_world is on): the
-		 * pause screen's own contract, so an applied pack previews immediately.
-		 * Only the dark overlay Options uses is drawn over it. */
+		/* IN A WORLD the backdrop is the ACTUAL WORLD (render_world is on),
+		 * under the dark overlay Options uses, and the player's hearts and
+		 * hotbar stay where they are in play (P20 packs-in-world), so an
+		 * applied pack shows at once in the world AND in the hotbar. */
 		fep_fill(fep_rect(0, 0, width, height), 0, 0, 0, 180);
-	} else if(!fep_backdrop(width, height, 90)) {
+		/* Through screen_ingame's pointer (screen.h, card 10 r2): a narrow
+		 * target with its own zeroed screen_ingame simply draws no HUD. */
+		if(screen_ingame.menu_hud)
+			screen_ingame.menu_hud(&gstate.players[0], width, height);
+	} else if(!fep_backdrop(width, height, FEP_BACKDROP_WASH_MENU)) {
 		/* No scenic asset in this pack or the bundled one -- the ordinary
 		 * tiled-dirt menu background, disclosed rather than faked. */
 		gutil_bg();
 	}
 
-	/* The heading, at the composition's own 32,22 in the 28 px face. */
-	const char* title = texpacks_heading();
-	gutil_text(tp_x(&c, TP_HEAD_X), tp_d(&c, TP_HEAD_Y), title,
-			   tp_d(&c, TP_HEAD_FONT), true);
-	/* toast-1030 (round2 bug 02/14): controller notices used the shared
-	 * whole-screen corner and covered the heading. This screen mounts them in
-	 * the note row between the heading (ends y 50) and the panel (y 86); while
-	 * one is up, the row's own line steps aside for it. */
-	bool notice_up = gutil_connection_notice_width(
-						 0, gstate.players[1].local_player != NULL, false) > 0;
+	/* toast-1030: controller notices mount right of the tabs, above the box. */
 	{
 		struct gutil_button_bounds n = texpacks_notice_rect(width, height);
-		screen_notice_compose(n.x, n.y, n.width, n.height, false);
-	}
-	if(!notice_up && !ingame_mode && !s_import_available) {
-		/* ingame-import-1030: no jar on the card -> one line saying where to
-		 * put it, in the header band the in-game note uses. */
-		char note[96];
-		fep_text_fit(note, sizeof(note),
-					 "To import Beta 1.7.3, put your b1.7.3.jar in sd:/beta/",
-					 tp_d(&c, TP_NOTE_FONT), tp_d(&c, TP_PANEL_W));
-		gutil_text_rgb(tp_x(&c, TP_HEAD_X), tp_d(&c, TP_NOTE_Y), note,
-					   tp_d(&c, TP_NOTE_FONT), true, 0xD0, 0xD0, 0xD0);
-	}
-	if(!notice_up && ingame_mode) {
-		/* The in-game explanation the ruling asks for (gate 1 item 6): WHY the
-		 * Sounds selector is disabled here, and what to do about it. It sits in
-		 * the header band between the heading and the panel, fitted to the
-		 * panel's width so it cannot run off the composition. */
-		char note[96];
-		fep_text_fit(note, sizeof(note),
-					 "Textures only here - return to the title to change sounds.",
-					 tp_d(&c, TP_NOTE_FONT), tp_d(&c, TP_PANEL_W));
-		gutil_text_rgb(tp_x(&c, TP_HEAD_X), tp_d(&c, TP_NOTE_Y), note,
-					   tp_d(&c, TP_NOTE_FONT), true, 0xD0, 0xD0, 0xD0);
+		if(n.width > 0)
+			screen_notice_compose(n.x, n.y, n.width, n.height, false);
 	}
 
-	/* The paper panel, then the list viewport recessed into it. */
-	struct fep_rect panel = fep_rect(tp_x(&c, TP_PANEL_X), tp_d(&c, TP_PANEL_Y),
-									 tp_d(&c, TP_PANEL_W), tp_d(&c, TP_PANEL_H));
-	fep_paper(panel);
-	fep_bevel(panel);
+	/* The box, then the tabs joined to it (the open tab paints over the box's
+	 * top edge: no line under it), then the title strip with the count. */
+	struct gutil_button_bounds panel = {tp_x(&c, TP_PANEL_X), tp_d(&c, tp_panel_y()),
+										 tp_d(&c, TP_PANEL_W),
+										 tp_d(&c, tp_panel_h())};
+	gutil_light_card(&panel);
+	{
+		struct gutil_button_bounds tabs[2];
+		texpacks_tab_rects(width, height, tabs);
+		int open = category == TEXPACKS_CAT_SOUNDS ? 1 : 0;
+		gutil_tab_strip_draw(&(struct gutil_tab_strip) {
+			.count = 2,
+			.active = open,
+			.focus = texpacks_focus_target() == TEXPACKS_BUTTON_CATEGORY
+				? 1 - open : -1,
+			.tabs = tabs,
+			.labels = texpacks_tab_labels,
+			.joined = true});
+	}
+	int f = tp_d(&c, TP_DESC_FONT);
+	{
+		struct gutil_button_bounds strip = {
+			panel.x + tp_d(&c, TP_STRIP_DX), panel.y + tp_d(&c, TP_STRIP_DY),
+			panel.width - 2 * tp_d(&c, TP_STRIP_DX), tp_d(&c, TP_STRIP_H)};
+		size_t usable = 0;
+		for(size_t r = 0; r < row_count; r++)
+			usable += rows[r] < pack_count && !packs[rows[r]].disabled;
+		char count[24];
+		snprintf(count, sizeof(count), usable == 1 ? "%u pack" : "%u packs",
+				 (unsigned)usable);
+		int cw = gutil_font_width(count, f);
+		char title[32];
+		/* DESIGN-GAPS-2: the picture's strip (U.strip) -- the title at (+10,
+		 * +8), the pale count's letters ending 10 px inside the well's right
+		 * edge (text_r at x + w - 22; the font's width carries a trailing 2
+		 * px column) */
+		fep_text_fit(title, sizeof(title), texpacks_heading(), f,
+					 strip.width - 20 - cw - 8 * u);
+		r20_strip(&strip, title, NULL, 0, 0, 0);
+		gutil_text_rgb(strip.x + strip.width - 8 - cw, strip.y + 8, count, f, true,
+					   GUTIL_PALE, GUTIL_PALE, GUTIL_PALE);
+	}
 
-	/* The cards, clipped to the viewport -- the local renderer (widget_slotlist
-	 * is still the scroll/selection model; only its 220-unit row drawing is
-	 * bypassed, and only on this screen). */
+	/* The rows, clipped to the viewport (widget_slotlist is the scroll and
+	 * selection model; the rows are this screen's own). */
 	const char* active = texpacks_current_value(category);
 	gfx_scissor(true, (uint32_t)(c.ox > 0 ? c.ox : 0),
 				(uint32_t)pack_slots.top, (uint32_t)tp_d(&c, 640),
 				(uint32_t)(pack_slots.bottom - pack_slots.top));
+	size_t shown = 0;
 	for(size_t row = 0; row < row_count; row++) {
 		struct fep_rect r = texpacks_row_rect(width, height, row);
 		if(r.y + r.h <= pack_slots.top || r.y >= pack_slots.bottom)
 			continue;
 		texpacks_draw_row(width, height, row, active);
+		shown++;
 	}
 	gfx_scissor(false, 0, 0, 0, 0);
 	texpacks_draw_scrollbar(width, height);
 
-	/* The status line, inside the panel at 56,322. */
-	const char* status = texpacks_status_text();
-	char lines[2][160];
-	texpacks_wrap2(status, tp_d(&c, TP_DESC_FONT), tp_d(&c, TP_DESC_W), lines);
-	bool bad = apply_failed_frames > 0;
-	/* Shadow OFF: this line is DARK ink on the paper panel, and a dark drop
-	 * shadow under dark text reads as a heavy blur rather than as lift.
-	 * critique-1030 #7: a long reason ("Making the background was
-	 * cancelled. Apply Pack retries.") was cut off at the panel edge; it now
-	 * takes a second line (322 + 18, inside the panel's 362 bottom). */
-	for(int k = 0; k < 2; k++)
-		if(lines[k][0])
-			gutil_text_rgb(tp_x(&c, TP_DESC_X),
-						   tp_d(&c, TP_DESC_Y + k * (TP_DESC_FONT + 2)),
-						   lines[k], tp_d(&c, TP_DESC_FONT), false,
-						   bad ? 0xC0 : 0x30, 0x30, 0x30);
+	/* The status line(s), dark ink on the box, no shadow. Title side: one
+	 * sentence 14 px under the last row (a short list keeps it close, as
+	 * P20 packs-sounds draws it), wrapped onto a second line when it is
+	 * long; without a jar the second line says where one goes. In a world:
+	 * the sentence 4 px under the three rows and, at rest, "Sounds are
+	 * changed from the title screen." under it. */
+	{
+		const struct menu_material* m = menu_material_get();
+		const char* status = texpacks_status_text();
+		char lines[2][160];
+		texpacks_wrap2(status, f, tp_d(&c, TP_DESC_W), lines);
+		bool bad = apply_failed_frames > 0;
+		size_t band = ingame_mode || row_count > TP_ROWS_VISIBLE
+			? TP_ROWS_VISIBLE : shown > 0 ? shown : 1;
+		int ly = tp_d(&c, tp_panel_y() + TP_ROWS_DY + (int)band * TP_ROW_PITCH
+						  + (ingame_mode ? 4 : 14));
+		bool no_jar_line = false; /* line 2 is the "where the jar goes" line */
+		if(!lines[1][0]) {
+			const char* second = NULL;
+			if(ingame_mode && !strcmp(status, TEXPACKS_REST_LINE))
+				second = TEXPACKS_WORLD_LINE;
+			else if(!ingame_mode && !s_import_available
+					&& !strcmp(status, TEXPACKS_REST_LINE)) {
+				/* ingame-import-1030: no jar on the card -> where to put it. */
+				second = storage_message(
+					"Put b1.7.3.jar in sd:/apps/cavex-recrafted/beta/",
+					"Put b1.7.3.jar in usb:/apps/cavex-recrafted/beta/");
+				no_jar_line = true;
+			}
+			if(second)
+				fep_text_fit(lines[1], sizeof(lines[1]), second, f,
+							 tp_d(&c, TP_DESC_W));
+		}
+		for(int k = 0; k < 2; k++)
+			if(lines[k][0])
+				gutil_text_rgb(tp_x(&c, TP_DESC_X), ly + k * tp_d(&c, TP_DESC_STEP),
+							   lines[k], f, false, bad ? 0xC0 : m->ink[0],
+							   bad ? 0x30 : m->ink[1], bad ? 0x30 : m->ink[2]);
+		/* The new_player_journey observer (screen_texpacks_no_jar_message_
+		 * drawn): true only once the no-jar line has really been DRAWN this
+		 * frame -- after the text call, and only when the fitted line is not
+		 * empty (tests/test_new_player_collector.py pins this order). */
+		if(no_jar_line && lines[1][0])
+			s_no_jar_message_drawn = true;
+	}
 
-	/* The category toggle and the primary Apply, both drawn from the pack's own
-	 * widget material. The ONE pure predicate the activation decision reads
-	 * (A3 NEW-7) still decides enabled/focused, so the highlight and the press
-	 * cannot drift apart. */
-	for(int button = TEXPACKS_BUTTON_CATEGORY; button <= TEXPACKS_BUTTON_APPLY;
+	/* The buttons: the pack's own Beta button rows at the SAME bounds the
+	 * pointer hit-tests; the highlighted one is the blue row, yellow ink. */
+	for(int button = TEXPACKS_BUTTON_IMPORT; button <= TEXPACKS_BUTTON_DONE;
 		button++) {
-		struct gutil_button_bounds b
-			= texpacks_button_rect(width, height, button);
-		struct fep_rect r = fep_rect(b.x, b.y, b.width, b.height);
+		struct gutil_button_bounds b = texpacks_button_rect(width, height, button);
+		if(b.width <= 0)
+			continue;
 		bool enabled = texpacks_target_enabled(button);
-		bool focused = texpacks_focus_target() == button;
-		fep_widget(r, enabled && focused);
-		fep_bevel(r);
-		if(focused)
-			fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
-		if(!enabled)
-			fep_fill(r, 0, 0, 0, 0x70);
-		const char* label = texpacks_button_label(button);
-		int font = tp_d(&c, button == TEXPACKS_BUTTON_APPLY ? TP_NAME_FONT
-															: TP_DESC_FONT);
-		char text[32];
-		fep_text_fit(text, sizeof(text), label, font, r.w - 2 * GFX_GUI_SCALE);
-		int tw = gutil_font_width(text, font);
-		uint8_t ink = enabled ? (focused ? 0xFF : 0xE0) : 0xA0;
-		gutil_text_rgb(r.x + (r.w - tw) / 2, r.y + (r.h - font) / 2, text, font,
-					   true, ink, ink, enabled && focused ? 0xE0 : ink);
+		char text[40];
+		fep_text_fit(text, sizeof(text), texpacks_button_label(button), f,
+					 b.width - 6 * GFX_GUI_SCALE);
+		bool focused = enabled && texpacks_focus_target() == button;
+		int units = b.width / GFX_GUI_SCALE;
+		if(b.width == units * GFX_GUI_SCALE && gutil_button_even_width(units)
+		   && units <= 200) {
+			gutil_menu_row_draw(&b, text, enabled, focused);
+		} else {
+			/* Wider than Beta's 200-texel button row (the one "Back" in a
+			 * world is 528 px): the same pack row, split into its two halves
+			 * and stretched (fep_widget), with the same three inks. */
+			struct fep_rect r = fep_rect(b.x, b.y, b.width, b.height);
+			fep_widget(r, focused);
+			if(!enabled)
+				fep_fill(r, 0, 0, 0, 0x70);
+			int tw = gutil_font_width(text, f);
+			uint8_t ink = enabled ? (focused ? 0xFF : 0xE0) : 0xA0;
+			gutil_text_rgb(b.x + (b.width - tw) / 2, b.y + (b.height - f) / 2,
+						   text, f, true, ink, ink, focused ? 0xA0 : ink);
+		}
 	}
 
-	/* The approved glyph footer: Move / Select / Back, drawn by the ORIGINAL
-	 * gutil prompt helper from the DETECTED bindings. Back is the same target
-	 * the Close/HOME roles reach -- one action, two ways in. */
-	struct gutil_hint_row f = texpacks_footer_layout(width, height);
-	if(texpacks_focus_target() == TEXPACKS_BUTTON_DONE) {
-		struct gutil_button_bounds b
-			= texpacks_button_rect(width, height, TEXPACKS_BUTTON_DONE);
-		fep_outline(fep_rect(b.x, b.y, b.width, b.height), GFX_GUI_SCALE, 0xFF,
-					0xFF, 0xA0, 0xFF);
+	{
+		struct gutil_hint_row row;
+		if(texpacks_hint_row(width, height, &row))
+			gutil_hint_row_draw(&row);
 	}
-	gutil_hint_row_draw(&f);
 
-	/* pointer-1030 (maintainer, real Wii): this screen never drew the IR
-	 * cursor, so a live, drifting pointer was INVISIBLE while it still owned
-	 * hover and activation -- after a D-pad move the hidden sprite drifted
-	 * past the 4-unit threshold, took focus back, and A re-chose the row (or
-	 * Apply) under it: "buttons won't make a new selection". Every sibling
-	 * menu draws it; so does this one now. */
+	/* pointer-1030 (maintainer, real Wii): a live pointer is always drawn. */
 	if(pointer_available) {
 		gfx_bind_texture(&texture_pointer);
 		gutil_texquad_rt_any(pointer_x, pointer_y, glm_rad(pointer_angle), 0,
@@ -2434,32 +2643,70 @@ static void screen_texpacks_render2D(struct screen* s, int width, int height) {
 
 }
 
-/* ui-build-1026 T15: menus_dwell walker observers (screen.h). Reads only. */
+/* ui-build-1026 T15: menus_dwell walker observers (screen.h). Reads only.
+ * DESIGN-BUILD 11-22: there is no Apply button (A on a row uses the pack),
+ * and Import is a button. The observers keep their names and shapes for
+ * their two readers (the walker, the new-player journey):
+ *   focused_row   the highlighted row; row_count() while the highlight is on
+ *                 the Import button (the "row" import_row() names);
+ *   apply_focused never (no such button);
+ *   apply_enabled choosing the selected row again would change something;
+ *   pending_selected the selected row is the pack last chosen here or the
+ *                 one in use. */
 int screen_texpacks_row_count(void) { return (int)row_count; }
 int screen_texpacks_selected_row(void) {
 	return gui_selection < row_count ? (int)gui_selection : -1;
 }
 int screen_texpacks_focused_row(void) {
 	int t = texpacks_focus_target();
+	if(t == TEXPACKS_BUTTON_IMPORT)
+		return (int)row_count;
 	return texpacks_target_is_row(t) ? t - TEXPACKS_BUTTON_COUNT : -1;
 }
-bool screen_texpacks_apply_focused(void) {
-	return texpacks_focus_target() == TEXPACKS_BUTTON_APPLY;
-}
+bool screen_texpacks_apply_focused(void) { return false; }
 bool screen_texpacks_apply_enabled(void) { return texpacks_apply_enabled(); }
 bool screen_texpacks_pending_selected(void) {
-	return gui_selection < row_count
-		&& pending[category] == texpacks_row_pack(gui_selection);
+	if(gui_selection >= row_count)
+		return false;
+	size_t idx = texpacks_row_pack(gui_selection);
+	if(idx >= pack_count)
+		return false;
+	return pending[category] == idx
+		|| (pending[category] >= pack_count
+			&& texpacks_value_eq(string_get_cstr(packs[idx].value),
+								 texpacks_current_value(category)));
 }
 bool screen_texpacks_busy(void) {
 	return apply_pending_frames > 0 || s_sound_phase || s_apply_wait || s_apply_running;
+}
+unsigned screen_texpacks_row_presses(void) { return s_row_presses; }
+int screen_texpacks_active_row(void) {
+	const char* active = texpacks_current_value(category);
+	for(size_t row = 0; row < row_count; row++) {
+		size_t idx = texpacks_row_pack(row);
+		if(idx < pack_count
+		   && texpacks_value_eq(string_get_cstr(packs[idx].value), active))
+			return (int)row;
+	}
+	return -1;
+}
+int screen_texpacks_pressed_row(void) { return s_pressed_row; }
+int screen_texpacks_import_row(void) {
+	return texpacks_target_enabled(TEXPACKS_BUTTON_IMPORT) ? (int)row_count : -1;
+}
+bool screen_texpacks_no_jar_message_drawn(void) {
+	return s_no_jar_message_drawn;
+}
+bool screen_texpacks_import_applied(void) {
+	return last_result_valid && (last_result == TEXTUREPACKS_OK
+		|| last_result == TEXTUREPACKS_NO_CHANGE) && !s_import_force_reload
+		&& texpacks_value_eq(config_read_string(&gstate.config_user,
+			"paths.texturepack", ""), "texturepacks/Beta-1.7.3");
 }
 bool screen_texpacks_row_center(int row, int width, int height, float* cx,
 								float* cy) {
 	if(row < 0 || (size_t)row >= row_count || !cx || !cy)
 		return false;
-	if(rows[row] == TEXPACKS_IMPORT_ROW)
-		return false; /* menus_dwell must never start an import */
 	struct fep_rect r = texpacks_row_rect(width, height, (size_t)row);
 	if(r.y < pack_slots.top || r.y + r.h > pack_slots.bottom)
 		return false;
@@ -2471,7 +2718,7 @@ bool screen_texpacks_row_center(int row, int width, int height, float* cx,
 #ifdef CAVEWII_CLIENT_INTERFACE_TEST
 /* Read-only observation points for tests/test_frontend_no_pointer.c, plus the
  * one fixture it cannot build from the filesystem: screen_texpacks_reset
- * scans path_from_sd_root(TEXPACKS_DIR), i.e. "sd:/texturepacks", which no
+ * scans path_from_root(TEXPACKS_DIR), i.e. "<root>/texturepacks", which no
  * host has -- so a headless run always sees the one bundled default row and a
  * multi-page pack list is otherwise unreachable. The seed appends exactly the
  * rows the directory scan above would have appended (same name/value shape,
@@ -2507,9 +2754,10 @@ void screen_texpacks_test_seed(size_t extra) {
 		string_init_printf(packs[pack_count].value, "%s/%s", TEXPACKS_DIR,
 						   name);
 		/* Seeded rows stand in for the directory scan, which on a host finds
-		 * nothing under "sd:/texturepacks". They are texture-only: no host
+		 * nothing under "<root>/texturepacks". They are texture-only: no host
 		 * directory backs them, so nothing could load audio from one. The
 		 * audio-eligible fixture is seeded by the case that needs it. */
+		packs[pack_count].disabled = false;
 		packs[pack_count].has_audio = false;
 		packs[pack_count].has_music = false;
 		pack_count++;
@@ -2529,6 +2777,7 @@ void screen_texpacks_test_seed_audio(size_t extra, bool with_music) {
 		string_init_set_str(packs[pack_count].name, name);
 		string_init_printf(packs[pack_count].value, "%s/%s", TEXPACKS_DIR,
 						   name);
+		packs[pack_count].disabled = false;
 		packs[pack_count].has_audio = true;
 		packs[pack_count].has_music = with_music;
 		pack_count++;
@@ -2572,13 +2821,109 @@ const char* screen_texpacks_test_pack_name(size_t i);
 const char* screen_texpacks_test_pack_name(size_t i) {
 	return i < pack_count ? string_get_cstr(packs[i].name) : NULL;
 }
-/* The visible row that is the Import card, or -1. */
+/* The name the list DRAWS for packs[i] in the current category. */
+const char* screen_texpacks_test_row_label(size_t i);
+const char* screen_texpacks_test_row_label(size_t i) {
+	return i < pack_count ? texpacks_row_label(i) : NULL;
+}
+/* The Import card's status hint, and whether the status line's own two-line
+ * wrap (font 16, 528 px column) shows it whole, with nothing cut. */
+const char* screen_texpacks_test_import_hint(bool* fits);
+const char* screen_texpacks_test_import_hint(bool* fits) {
+	char lines[2][160];
+	texpacks_wrap2(TEXPACKS_IMPORT_HINT, TP_DESC_FONT, TP_DESC_W, lines);
+	char joined[330];
+	snprintf(joined, sizeof(joined), "%s%s%s", lines[0], lines[1][0] ? " " : "",
+			 lines[1]);
+	*fits = strcmp(joined, TEXPACKS_IMPORT_HINT) == 0;
+	return TEXPACKS_IMPORT_HINT;
+}
+const char* screen_texpacks_test_pack_note(size_t i) {
+	return i < pack_count ? texpacks_row_note(i) : NULL;
+}
+/* Where the Import control is: the value screen_texpacks_import_row()
+ * gives its readers (row_count() = "one past the list"), or -1. */
 int screen_texpacks_test_import_row(void);
-int screen_texpacks_test_import_row(void) {
-	for(size_t r = 0; r < row_count; r++)
-		if(rows[r] == TEXPACKS_IMPORT_ROW)
-			return (int)r;
-	return -1;
+int screen_texpacks_test_import_row(void) { return screen_texpacks_import_row(); }
+/* A pack row's rectangle as render and hit test use it (false = outside the
+ * viewport), the two tab rectangles, and the canvas numbers of this entry. */
+bool screen_texpacks_test_row_rect(size_t row, int width, int height, int* x,
+								   int* y, int* w, int* h);
+bool screen_texpacks_test_row_rect(size_t row, int width, int height, int* x,
+								   int* y, int* w, int* h) {
+	if(row >= row_count)
+		return false;
+	struct fep_rect r = texpacks_row_rect(width, height, row);
+	*x = r.x;
+	*y = r.y;
+	*w = r.w;
+	*h = r.h;
+	return r.y >= pack_slots.top && r.y + r.h <= pack_slots.bottom;
+}
+void screen_texpacks_test_tab_rect(int tab, int width, int height, int* x,
+								   int* y, int* w, int* h);
+void screen_texpacks_test_tab_rect(int tab, int width, int height, int* x,
+								   int* y, int* w, int* h) {
+	struct gutil_button_bounds tabs[2];
+	texpacks_tab_rects(width, height, tabs);
+	*x = tabs[tab & 1].x;
+	*y = tabs[tab & 1].y;
+	*w = tabs[tab & 1].width;
+	*h = tabs[tab & 1].height;
+}
+/* DESIGN-GAPS-2: the title strip's rectangle (the well the render paints). */
+void screen_texpacks_test_strip_rect(int width, int height, int r[4]);
+void screen_texpacks_test_strip_rect(int width, int height, int r[4]) {
+	struct texpacks_canvas c = texpacks_canvas_of(width, height);
+	r[0] = tp_x(&c, TP_PANEL_X) + tp_d(&c, TP_STRIP_DX);
+	r[1] = tp_d(&c, tp_panel_y()) + tp_d(&c, TP_STRIP_DY);
+	r[2] = tp_d(&c, TP_PANEL_W) - 2 * tp_d(&c, TP_STRIP_DX);
+	r[3] = tp_d(&c, TP_STRIP_H);
+}
+void screen_texpacks_test_panel_rect(int width, int height, int* x, int* y,
+									 int* w, int* h);
+void screen_texpacks_test_panel_rect(int width, int height, int* x, int* y,
+									 int* w, int* h) {
+	struct texpacks_canvas c = texpacks_canvas_of(width, height);
+	*x = tp_x(&c, TP_PANEL_X);
+	*y = tp_d(&c, tp_panel_y());
+	*w = tp_d(&c, TP_PANEL_W);
+	*h = tp_d(&c, tp_panel_h());
+}
+/* The words of the hint row, in order, joined by '|'. */
+const char* screen_texpacks_test_hint_words(void);
+const char* screen_texpacks_test_hint_words(void) {
+	static char words[96];
+	struct gutil_hint_row row;
+	words[0] = '\0';
+	if(!texpacks_hint_row(gfx_width(), gfx_height(), &row))
+		return words;
+	for(int k = 0; k < row.count; k++)
+		snprintf(words + strlen(words), sizeof(words) - strlen(words), "%s%s",
+				 k ? "|" : "", row.cells[k].label);
+	return words;
+}
+const char* screen_texpacks_test_status(void);
+const char* screen_texpacks_test_status(void) { return texpacks_status_text(); }
+/* Capture harness / geometry tests: put the highlight on a target (a row
+ * TEXPACKS_BUTTON_COUNT + i, or a button) and open a tab, with no input. */
+void screen_texpacks_test_set_focus(int target);
+void screen_texpacks_test_set_focus(int target) {
+	if(texpacks_target_is_row(target)) {
+		size_t row = (size_t)(target - TEXPACKS_BUTTON_COUNT);
+		if(row >= row_count)
+			return;
+		texpacks_focus_button = -1;
+		gui_selection = row;
+		slotlist_select(&pack_slots, gui_selection, true);
+	} else if(target >= 0 && target < TEXPACKS_BUTTON_COUNT) {
+		texpacks_focus_button = target;
+	}
+}
+void screen_texpacks_test_set_category(int cat);
+void screen_texpacks_test_set_category(int cat) {
+	if((int)category != cat)
+		texpacks_switch_category();
 }
 
 /* The preview cache exactly as the render reads it: how many slots exist, and
@@ -2608,3 +2953,375 @@ struct screen screen_texturepacks = {
 	.render3D = NULL,
 	.render_world = false,
 };
+
+/* ==== UI-HANDSON 3 (maintainer ruling 2026-11-23, idea 1): texture packs
+ * from split play. Player 1 opens "Texture packs..." in Game options and
+ * gets the pack list IN THEIR OWN PANE (merge/ui-handson/out/
+ * packs-split-1-pane-list.png); Player 2 keeps playing. A on a pack that is
+ * not in use switches the WHOLE game to it: for two frames, and then for the
+ * reload itself (the main thread is busy for a few seconds), BOTH panes show
+ * one "Loading textures..." box (packs-split-switching.png). The reload is
+ * the in-game Apply (texpacks_apply_now with ingame_mode: textures only,
+ * sounds untouched, the backdrop kept, the bake deferred to the title).
+ *
+ * In the 640 frame, rows from the pane base b: box (42,b+2,556,168), strip
+ * (54,b+12,532,28) "Texture packs" + "N packs", three rows (56,b+48+38k,528,
+ * 34) that follow the highlight, hint row Move / Use pack / Back. The box
+ * over both panes: the r20 saving box (110,160,420,150) in screen rows. */
+#define PP_ROWS SCREEN_PACKS_PANE_ROWS
+#define PP_ARM_FRAMES TEXPACKS_APPLY_DEFER_FRAMES
+static struct {
+	bool open;
+	int sel, first;      /* index into pp_list, and the first row shown */
+	int arm;             /* > 0: the box is up, the switch runs at 0 */
+	int arm_pack;        /* packs[] index the armed switch is for */
+	bool failed;         /* the last switch did not load */
+	struct gutil_menu_focus focus;
+	enum gutil_menu_origin origin;
+	bool pointer_available;
+	float pointer_x, pointer_y, pointer_angle; /* pane-local */
+	int pointer_target;  /* row (0..2), PP_HIT_BACK or -1 */
+} pp;
+enum { PP_HIT_BACK = 8 };
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+static struct gutil_hint_row pp_test_row;
+#endif
+static size_t pp_list[MAX_PACKS]; /* packs[] indices a pane row may show */
+static int pp_count;
+
+static void pp_build(void) {
+	pp_count = 0;
+	for(size_t i = 0; i < pack_count; i++)
+		if(!packs[i].disabled)
+			pp_list[pp_count++] = i;
+}
+static int pp_active_row(void) {
+	const char* active = texpacks_current_value(TEXPACKS_CAT_TEXTURES);
+	for(int r = 0; r < pp_count; r++)
+		if(texpacks_value_eq(string_get_cstr(packs[pp_list[r]].value), active))
+			return r;
+	return -1;
+}
+static void pp_reveal(void) {
+	if(pp.sel < pp.first)
+		pp.first = pp.sel;
+	if(pp.sel >= pp.first + PP_ROWS)
+		pp.first = pp.sel - (PP_ROWS - 1);
+	if(pp.first > pp_count - PP_ROWS)
+		pp.first = pp_count - PP_ROWS;
+	if(pp.first < 0)
+		pp.first = 0;
+}
+static void pp_previews(void) {
+	size_t want[TEXPACKS_PREVIEW_SLOTS];
+	size_t n = 0;
+	for(int k = 0; k < PP_ROWS && pp.first + k < pp_count
+		&& n < TEXPACKS_PREVIEW_SLOTS; k++)
+		want[n++] = pp_list[pp.first + k];
+	texpacks_previews_want(want, n);
+}
+
+void screen_packs_pane_layout(struct packs_pane_layout* l, enum menu_pane pane,
+							  int x, int y, int w, int h) {
+	if(!l)
+		return;
+	*l = (struct packs_pane_layout) {0};
+	int ox = x + menu_frame_ox(w), b = y + menu_pane_base(pane);
+	l->box = (struct menu_rect) {ox + 42, b + 2, 556, 168};
+	l->strip = (struct menu_rect) {ox + 54, b + 12, 532, 28};
+	for(int k = 0; k < PP_ROWS; k++)
+		l->rows[k] = (struct menu_rect) {ox + 56, b + 48 + 38 * k, 528, 34};
+	struct menu_rect safe = menu_safe_local(pane, w, h);
+	l->safe = (struct menu_rect) {x + safe.x, y + safe.y, safe.w, safe.h};
+}
+struct menu_rect screen_packs_pane_switch_box(unsigned viewport, int w) {
+	return (struct menu_rect) {menu_frame_ox(w) + 110,
+		160 - (viewport ? 240 : 0), R20_SAVING_W, R20_SAVING_H};
+}
+static bool pp_hint_row(const struct input_player_frame* f,
+						const struct packs_pane_layout* l,
+						struct gutil_hint_row* row) {
+	const struct gutil_hint_item items[] = {
+		{{IB_GUI_UP}, 1, "Move", 1, false},
+		{{IB_GUI_CLICK}, 1, "Use pack", 2, false},
+		{{IB_INVENTORY}, 1, "Back", 0, true}};
+	if(!f) {
+		memset(row, 0, sizeof *row);
+		return false;
+	}
+	return gutil_hint_row_layout_locked(
+		f, (struct gutil_button_bounds) {l->safe.x, l->safe.y, l->safe.w,
+										 l->safe.h},
+		true, GUTIL_HINT_ALIGN_CENTRE, items, 3, 1u /* Move */, row);
+}
+
+bool screen_packs_pane_open(void) {
+	/* The same scan the full screen's reset does. The full screen's own row
+	 * list is not touched (its viewport belongs to its reset, which rebuilds
+	 * it from this scan whenever that screen opens); its pending choice and
+	 * any armed apply are dropped, as its reset would. */
+	texpacks_scan();
+	pending[TEXPACKS_CAT_TEXTURES] = MAX_PACKS;
+	pending[TEXPACKS_CAT_SOUNDS] = MAX_PACKS;
+	category = TEXPACKS_CAT_TEXTURES;
+	apply_pending_frames = 0;
+	row_count = 0;
+	pp_build();
+	if(pp_count <= 0)
+		return false;
+	memset(&pp, 0, sizeof pp);
+	pp.open = true;
+	pp.sel = pp_active_row() >= 0 ? pp_active_row() : 0;
+	pp.focus = (struct gutil_menu_focus) {.initialized = true};
+	pp.origin = GUTIL_MENU_ORIGIN_DEFAULT;
+	pp.pointer_target = -1;
+	pp_reveal();
+	pp_previews();
+	return true;
+}
+void screen_packs_pane_close(void) {
+	if(!pp.open)
+		return;
+	pp.open = false;
+	pp.arm = 0;
+	texpacks_previews_clear();
+}
+bool screen_packs_pane_active(void) { return pp.open; }
+bool screen_packs_pane_switching(void) { return pp.open && pp.arm > 0; }
+
+/* The switch itself: the in-game Apply of packs[idx]. */
+static void pp_switch(size_t idx) {
+	bool was_ingame = ingame_mode;
+	enum texpacks_category was_category = category;
+	ingame_mode = true;
+	category = TEXPACKS_CAT_TEXTURES;
+	s_pane_apply = true;
+	texpacks_apply_now(idx);
+	s_pane_apply = false;
+	ingame_mode = was_ingame;
+	category = was_category;
+	pp.failed = last_result_valid && last_result != TEXTUREPACKS_OK
+		&& last_result != TEXTUREPACKS_NO_CHANGE;
+	apply_failed_frames = 0; /* the full screen's own failure line */
+	pp_build();
+	if(pp.sel >= pp_count)
+		pp.sel = pp_count - 1;
+	pp_reveal();
+	pp_previews();
+}
+
+enum packs_pane_result
+screen_packs_pane_update(const struct input_player_frame* f, int x, int y,
+						 int w, int h) {
+	if(!pp.open)
+		return PACKS_PANE_BACK;
+	if(pp.arm > 0) {
+		/* The box has been presented in both panes: now the reload. No
+		 * input moves anything while it is up. */
+		if(--pp.arm == 0)
+			pp_switch((size_t)pp.arm_pack);
+		return PACKS_PANE_STAY;
+	}
+	if(!f || !f->connected)
+		return PACKS_PANE_STAY;
+	if(f->pressed[IB_INVENTORY] || f->pressed[IB_GUI_CLICK_ALT]) {
+		audio_menu_event(MENU_SOUND_BACK, time_get());
+		screen_packs_pane_close();
+		return PACKS_PANE_BACK;
+	}
+	struct packs_pane_layout l;
+	screen_packs_pane_layout(&l, MENU_PANE_TOP, 0, 0, w, h);
+	struct gutil_hint_row hints;
+	struct menu_rect back = {0, 0, 0, 0};
+	if(pp_hint_row(f, &l, &hints))
+		for(int k = 0; k < hints.count; k++)
+			if(hints.cells[k].item == 2)
+				back = (struct menu_rect) {hints.cells[k].rect.x,
+					hints.cells[k].rect.y, hints.cells[k].rect.width,
+					hints.cells[k].rect.height};
+	bool direction = f->pressed[IB_GUI_UP] || f->pressed[IB_GUI_DOWN];
+	float px, py, a;
+	pp.pointer_available = input_owner_pointer(f, x, y, w, h, &px, &py, &a);
+	pp.pointer_x = px;
+	pp.pointer_y = py;
+	pp.pointer_angle = a;
+	bool pointer_owns = gutil_menu_pointer_focus(&pp.focus,
+		pp.pointer_available, px, py, direction);
+	int target = -1;
+	if(pp.pointer_available) {
+		for(int k = 0; k < PP_ROWS && pp.first + k < pp_count; k++) {
+			struct gutil_button_bounds r = {l.rows[k].x, l.rows[k].y,
+				l.rows[k].w, l.rows[k].h};
+			if(gutil_button_hit(&r, px, py))
+				target = k;
+		}
+		struct gutil_button_bounds br = {back.x, back.y, back.w, back.h};
+		if(back.w > 0 && gutil_button_hit(&br, px, py))
+			target = PP_HIT_BACK;
+	}
+	pp.pointer_target = target;
+	if(pointer_owns && target >= 0) {
+		pp.origin = GUTIL_MENU_ORIGIN_POINTER;
+		if(target < PP_ROWS && pp.sel != pp.first + target) {
+			pp.sel = pp.first + target;
+			audio_menu_event(MENU_SOUND_FOCUS, time_get());
+		}
+	}
+	if(direction) {
+		pp.origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
+		int was = pp.sel;
+		if(f->pressed[IB_GUI_UP] && pp.sel > 0)
+			pp.sel--;
+		else if(f->pressed[IB_GUI_DOWN] && pp.sel + 1 < pp_count)
+			pp.sel++;
+		if(pp.sel != was)
+			audio_menu_event(MENU_SOUND_FOCUS, time_get());
+		pp_reveal();
+		pp_previews();
+		return PACKS_PANE_STAY;
+	}
+	pp_previews();
+	if(!f->pressed[IB_GUI_CLICK])
+		return PACKS_PANE_STAY;
+	/* A. With the pointer on screen and in charge it acts on what it rests
+	 * on (blank space: nothing); with the D-pad on the lit row. The frame a
+	 * pointer first appears never acts through it. */
+	int chosen = pp.sel;
+	if(pp.pointer_available && pp.origin != GUTIL_MENU_ORIGIN_DIRECTIONAL) {
+		if(pp.origin == GUTIL_MENU_ORIGIN_DEFAULT || target < 0)
+			return PACKS_PANE_STAY;
+		if(target == PP_HIT_BACK) {
+			audio_menu_event(MENU_SOUND_BACK, time_get());
+			screen_packs_pane_close();
+			return PACKS_PANE_BACK;
+		}
+		chosen = pp.first + target;
+	}
+	if(chosen < 0 || chosen >= pp_count || chosen == pp_active_row())
+		return PACKS_PANE_STAY; /* the pack in use: nothing to switch */
+	pp.arm = PP_ARM_FRAMES;
+	pp.arm_pack = (int)pp_list[chosen];
+	pp.failed = false;
+	return PACKS_PANE_STAY;
+}
+
+void screen_packs_pane_render(const struct input_player_frame* f, int x, int y,
+							  int w, int h) {
+	if(!pp.open || w <= 0 || h <= 0)
+		return;
+	if(pp.arm > 0)
+		return; /* the box over both panes is main's (switch_render) */
+	struct packs_pane_layout l;
+	screen_packs_pane_layout(&l, MENU_PANE_TOP, x, y, w, h);
+	fep_fill(fep_rect(x, y, w, h), 0, 0, 0, 160);
+	struct gutil_button_bounds box = {l.box.x, l.box.y, l.box.w, l.box.h};
+	struct gutil_button_bounds strip = {l.strip.x, l.strip.y, l.strip.w,
+		l.strip.h};
+	gutil_light_card(&box);
+	char count[40];
+	if(pp.failed)
+		snprintf(count, sizeof count, "Couldn't load that pack");
+	else
+		snprintf(count, sizeof count, pp_count == 1 ? "%d pack" : "%d packs",
+				 pp_count);
+	if(pp.failed)
+		r20_strip(&strip, "Texture packs", count, 0xFF, 0x60, 0x60);
+	else
+		r20_strip(&strip, "Texture packs", count, R20_PALE, R20_PALE,
+				  R20_PALE);
+	int active = pp_active_row();
+	for(int k = 0; k < PP_ROWS && pp.first + k < pp_count; k++) {
+		int r = pp.first + k;
+		size_t idx = pp_list[r];
+		struct menu_rect q = l.rows[k];
+		bool lit = r == pp.sel;
+		gutil_well(&(struct gutil_button_bounds) {q.x, q.y, q.w, q.h});
+		if(lit) /* the ONE highlight: the blue fill inside the well */
+			fep_fill(fep_rect(q.x + 2, q.y + 2, q.w - 4, q.h - 4), 0x7E, 0x88,
+					 0xBF, 0xFF);
+		texpacks_draw_icon(fep_rect(q.x + 8, q.y + (q.h - 24) / 2, 24, 24),
+						   idx);
+		int ty = q.y + (q.h - 16) / 2 + 1;
+		const char* right = r == active ? "In use"
+			: texpacks_built_in(idx) ? "Built in" : "";
+		int rw = gutil_font_width(right, 16);
+		char name[96];
+		fep_text_fit(name, sizeof name, string_get_cstr(packs[idx].name), 16,
+					 q.w - 42 - 14 - rw - (r == active ? 30 : 8));
+		gutil_text_rgb(q.x + 42, ty, name, 16, true, 0xFF, 0xFF,
+					   lit ? 0xA0 : 0xFF);
+		if(r == active) {
+			texpacks_draw_tick(q.x + q.w - 14 - rw - 22, ty + 2, 1);
+			gutil_text_rgb(q.x + q.w - 14 - rw, ty, right, 16, true, TP_GOOD_R,
+						   TP_GOOD_G, TP_GOOD_B);
+		} else if(right[0])
+			gutil_text_rgb(q.x + q.w - 14 - rw, ty, right, 16, true, GUTIL_PALE,
+						   GUTIL_PALE, GUTIL_PALE);
+	}
+	struct gutil_hint_row hints;
+	if(pp_hint_row(f, &l, &hints))
+		gutil_hint_row_draw(&hints);
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	pp_test_row = hints;
+#endif
+	if(pp.pointer_available) {
+		gfx_bind_texture(&texture_pointer);
+		gutil_texquad_rt_any(x + pp.pointer_x, y + pp.pointer_y,
+							 glm_rad(pp.pointer_angle), 0, 0, 256, 256, 48, 48);
+	}
+}
+
+void screen_packs_pane_switch_render(unsigned viewport, int w, int h) {
+	if(!screen_packs_pane_switching() || w <= 0 || h <= 0)
+		return;
+	/* One box in screen rows 160..309, drawn in each pane's own rows (the
+	 * pane's scissor keeps its half): the title and "Loading textures..."
+	 * stand above the seam, the bar and the note below it. */
+	struct menu_rect b = screen_packs_pane_switch_box(viewport, w);
+	fep_fill(fep_rect(0, 0, w, h), 0, 0, 0, 215);
+	/* The busy bar (no measurable progress). The frame then stands still
+	 * for the reload, so the block starts mid-track, in view. */
+	r20_saving_box(b.x, b.y, "Texture packs", SCREEN_PACKS_PANE_LINE,
+				   SCREEN_PACKS_PANE_NOTE, -1.0F, R20_SAVING_SWEEP_MS / 2);
+}
+
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+void screen_packs_pane_test_reseed(void);
+void screen_packs_pane_test_reseed(void) {
+	pp_build();
+	pp.sel = pp_active_row() >= 0 ? pp_active_row() : 0;
+	pp.first = 0;
+	pp_reveal();
+}
+/* A pack that lives outside texturepacks/ (the repo's packs/isabella-ii, read
+ * in place by tests/test_split_pack_switch.c), appended to the open list. */
+void screen_packs_pane_test_add(const char* name, const char* value);
+void screen_packs_pane_test_add(const char* name, const char* value) {
+	if(pack_count >= MAX_PACKS)
+		return;
+	string_init_set_str(packs[pack_count].name, name);
+	string_init_set_str(packs[pack_count].value, value);
+	packs[pack_count].disabled = false;
+	packs[pack_count].has_audio = false;
+	packs[pack_count].has_music = false;
+	pack_count++;
+	int sel = pp.sel;
+	pp_build();
+	pp.sel = sel;
+	pp_reveal();
+}
+int screen_packs_pane_test_selected(void);
+int screen_packs_pane_test_first(void);
+int screen_packs_pane_test_count(void);
+int screen_packs_pane_test_active(void);
+bool screen_packs_pane_test_failed(void);
+const struct gutil_hint_row* screen_packs_pane_test_hints(void);
+int screen_packs_pane_test_selected(void) { return pp.sel; }
+int screen_packs_pane_test_first(void) { return pp.first; }
+int screen_packs_pane_test_count(void) { return pp_count; }
+int screen_packs_pane_test_active(void) { return pp_active_row(); }
+bool screen_packs_pane_test_failed(void) { return pp.failed; }
+const struct gutil_hint_row* screen_packs_pane_test_hints(void) {
+	return &pp_test_row;
+}
+#endif

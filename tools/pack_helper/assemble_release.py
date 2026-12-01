@@ -75,9 +75,9 @@ def assemble(game_zip, helper_dir, output, platform):
                 except UnicodeDecodeError as exc:
                     raise ValueError("Game release symlink target is not UTF-8") from exc
 
-    if "apps/CavEX/boot.dol" not in files or "provenance.json" not in files:
+    if "apps/cavex-recrafted/boot.dol" not in files or "provenance.json" not in files:
         raise ValueError("Use the complete game ZIP produced by make_release.sh")
-    if b"paths.audiopack\x00" not in files["apps/CavEX/boot.dol"]:
+    if b"paths.audiopack\x00" not in files["apps/cavex-recrafted/boot.dol"]:
         raise ValueError("The game release predates independent audio selection; build the matching game before bundling this helper")
     original_sums = files.get("SHA256SUMS", b"")
     try:

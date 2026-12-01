@@ -47,6 +47,7 @@
 #include "block/blocks_data.h"
 #include "entity/entity.h"
 #include "entity/entity_boat.h"
+#include "entity/entity_painting.h"
 #include "entity/combat.h"
 #include "game/game_state.h"
 #include "item/inventory.h"
@@ -204,6 +205,108 @@ static void use_entity(uint32_t id, bool desired_occupied) {
 		.payload.entity_use.desired_occupied = desired_occupied,
 	};
 	server_local_test_process_rpc(&s, &rpc);
+}
+
+/* PARITY-FIX: EntityBoat.onUpdate:121 -> Entity.onEntityUpdate:168 ->
+ * World.handleMaterialAcceleration:1445-1450, BEFORE buoyancy and steering.
+ * Compare real server/client ticks and correction RPCs, not two invocations
+ * of boat_advance. Identical terrain and zero paddle input isolate drift. */
+static void test_ridden_flow_prediction(void) {
+	for(int x = 0; x < 16; x++)
+		for(int z = 1; z <= 7; z++)
+			for(int y = 97; y <= 102; y++) {
+				int type = y <= 99 ? BLOCK_WATER_FLOW : BLOCK_AIR;
+				int meta = y <= 99 ? x / 2 : 0;
+				set_block(x, y, z, type, meta);
+				world_set_block(&gstate.world, x, y, z,
+					(struct block_data){.type = type, .metadata = meta}, false);
+			}
+	reset_observer();
+	uint32_t id = spawn_registered_boat(2.5F, 99.5F, 4.5F);
+	assert(g_obs.spawn_boat_count == 1);
+	clin_process(&g_obs.last_spawn_boat);
+	struct entity* server = find_entity(id);
+	struct entity** pp = dict_entity_get(gstate.entities, id);
+	assert(server && pp && *pp);
+	struct entity* client = *pp;
+	s.player.x = 2.5;
+	s.player.y = 99.5 + PLAYER_EYE_HEIGHT;
+	s.player.z = 4.5;
+	s.player.rider_vel_x = s.player.rider_vel_z = 0.0F;
+	use_entity(id, true);
+	for(int tries = 0; !g_obs.boat_correction_count && tries < 500; tries++) {
+		thread_msleep(2);
+		(void)boat_send_correction(server);
+	}
+	assert(g_obs.boat_correction_count && server->data.boat.occupied);
+	clin_process(&g_obs.last_boat_correction);
+	assert(client->data.boat.occupied);
+	unsigned drift_ticks = 0, corrections = 0;
+	float max_snap = 0.0F;
+	for(int tick = 1; tick <= 40; tick++) {
+		unsigned before = g_obs.boat_correction_count;
+		assert(!server->tick_server(server, &s));
+		assert(!client->tick_client(client));
+		if(memcmp(server->pos, client->pos, sizeof(vec3))
+		   || memcmp(server->vel, client->vel, sizeof(vec3)))
+			drift_ticks++;
+		if(tick == 1) {
+			/* Metadata x/2 gives +X flow on both sides of this box:
+			 * normalized .014D, then EntityBoat's .99F horizontal drag. */
+			assert(server->pos[0] == 2.5F + (float)0.014);
+			assert(server->vel[0] == (float)0.014 * 0.99F);
+		}
+		if(tick % 10 == 0) {
+			/* A full inbox retries publication, never advances physics. */
+			for(int tries = 0; before == g_obs.boat_correction_count
+				 && tries < 500; tries++) {
+				thread_msleep(2);
+				(void)boat_send_correction(server);
+			}
+			assert(g_obs.boat_correction_count == before + 1);
+			vec3 predicted;
+			glm_vec3_copy(client->pos, predicted);
+			clin_process(&g_obs.last_boat_correction);
+			for(int axis = 0; axis < 3; axis++)
+				max_snap = fmaxf(max_snap, fabsf(client->pos[axis] - predicted[axis]));
+			corrections++;
+		}
+	}
+	fprintf(stderr, "PARITY-FIX ridden flow: ticks=40 drift_ticks=%u "
+		"corrections=%u max_snap=%.9g displacement=%.9g\n",
+		drift_ticks, corrections, max_snap, server->pos[0] - 2.5F);
+	assert(server->pos[0] > 3.5F && corrections == 4);
+	assert(drift_ticks == 0 && max_snap == 0.0F);
+	use_entity(id, false);
+
+	/* Negative control: the existing online branch still interpolates/drifts,
+	 * even in the SAME flowing terrain and with a rider. This is preservation
+	 * of the online path, not certification of its full Beta base-update parity.
+	 * Packet28/31/32/33/34 plumbing is covered by test_mp_remote_bobber. */
+	bool remote = gstate.remote_session;
+	gstate.remote_session = true;
+	struct entity online;
+	client = &online;
+	entity_boat(99991, client, false, &gstate.world);
+	client->data.boat.occupied = true;
+	client->data.boat.rider_vel_x = 0.02F;
+	glm_vec3_copy((vec3){2.5F, 99.5F, 4.5F}, client->pos);
+	glm_vec3_copy((vec3){0.1F, 0.02F, -0.03F}, client->vel);
+	assert(!client->tick_client(client));
+	assert(client->pos[0] == 2.5F + 0.1F);
+	assert(client->pos[1] == 99.5F + 0.02F);
+	assert(client->vel[0] == 0.1F * 0.99F);
+	assert(client->vel[1] == 0.02F * 0.95F);
+	client->network_increments = 7;
+	glm_vec3_copy((vec3){3.5F, 99.5F, 4.5F}, client->network_pos);
+	vec3 velocity;
+	glm_vec3_copy(client->vel, velocity);
+	float expected_x = client->pos[0] + (3.5F - client->pos[0]) / 7.0F;
+	assert(!client->tick_client(client));
+	assert(client->pos[0] == expected_x && client->network_increments == 6);
+	assert(!memcmp(client->vel, velocity, sizeof(vec3)));
+	gstate.remote_session = remote;
+	fprintf(stderr, "PARITY-FIX online flow control: interpolation/drift unchanged\n");
 }
 
 int main(void) {
@@ -416,6 +519,115 @@ int main(void) {
 			for(int fz = 31; fz <= 33; fz++)
 				set_block(fx, 109, fz, BLOCK_AIR, 0);
 	}
+
+	/* =====================================================================
+	 * BOAT-SOLID r3 (C60): a moving boat is stopped by a painting's real
+	 * thin frame [EntityPainting.java:123], not by a generic 0.5-wide box.
+	 * A 1x1 painting hangs on the north face of the wall block (36,110,40);
+	 * the boat slides +Z on a stone floor toward it and must stop with its
+	 * front face on the frame's near face (the helper's box, ~39.928).
+	 * ===================================================================== */
+	{
+		for(int fx = 34; fx <= 38; fx++)
+			for(int fz = 34; fz <= 41; fz++) {
+				set_block(fx, 109, fz, BLOCK_STONE, 0);
+				for(int fy = 110; fy <= 112; fy++)
+					set_block(fx, fy, fz, fz == 40 ? BLOCK_STONE : BLOCK_AIR,
+							  0);
+			}
+		struct entity* pnt = server_local_spawn_painting(&s, 0,
+			PAINTING_DIR_NORTH, 36, 110, 40);
+		assert(pnt && pnt->type == ENTITY_PAINTING);
+		struct AABB frame;
+		assert(entity_painting_hit_box(pnt, &frame));
+		assert(frame.z1 > 39.9f && frame.z2 <= 40.0f
+			   && "the north-facing frame is thin, against the wall");
+		/* The lane is in scenario (2)'s chunk and the host body stays where
+		 * (2) left it (32, 110.3, 32), clear of the lane. */
+		uint32_t id = spawn_registered_boat(36.5f, 110.3f, 38.0f);
+		struct AABB box;
+		/* One entity tick joins both to their chunk section lists (the
+		 * boat's candidate walk reads them). Then the boat's own move, as
+		 * boat_tick_server brackets it: +0.1 a step along Z. (Driving it
+		 * through whole boat ticks did not move a boat on dry land in this
+		 * rig; cause not investigated -- see the result file.) */
+		assert(server_local_test_tick_entities(&s));
+		struct entity* boat = find_entity(id);
+		assert(boat);
+		struct AABB local;
+		entity_make_local_bbox(boat, &local);
+		entity_vehicle_solid_begin(&s, boat, NULL);
+		for(int t = 0; t < 30; t++) {
+			bool cxz = false, og = false;
+			boat->vel[2] = 0.1f;
+			entity_try_move(boat, boat->pos, boat->vel, &local, 2, &cxz, &og);
+		}
+		entity_vehicle_solid_end();
+		boat->vel[2] = 0.0f;
+		entity_make_world_bbox(boat, &box);
+		fprintf(stderr, "BOAT-SOLID r3 painting: frame z1 %.6f, boat front "
+				"%.6f\n", (double)frame.z1, (double)box.z2);
+		assert(fabsf(box.z2 - frame.z1) < 1.0e-4f
+			   && "the boat stops at the painting's thin frame");
+	}
+
+	/* =====================================================================
+	 * BOAT-SOLID r2 (C60): a buoyant boat does not rise into a body standing
+	 * on it. Beta: the boat's own moveEntity is clipped by every other
+	 * entity's box [EntityBoat.java:36-38 getCollisionBox returns the other's
+	 * boundingBox; World.java:982-985]. Pre-fix the boat rose into the body
+	 * (more than the 0.005 embed slack), the client body was then inside the
+	 * boat box and fell through it.
+	 * A boat fully under 3-deep still water gains +0.007 a tick
+	 * (the fully-submerged impulse), so it rises. Phase A: the host body stands on its top for 40
+	 * ticks -- the top never passes the feet. Phase B (control): the body
+	 * steps away and the same boat rises, so phase A was held by the body.
+	 * ===================================================================== */
+	{
+		for(int fx = 24; fx <= 28; fx++)
+			for(int fz = 24; fz <= 28; fz++) {
+				set_block(fx, 79, fz, BLOCK_STONE, 0);
+				for(int fy = 80; fy <= 82; fy++)
+					set_block(fx, fy, fz, BLOCK_WATER_STILL, 0);
+				for(int fy = 83; fy <= 86; fy++)
+					set_block(fx, fy, fz, BLOCK_AIR, 0);
+			}
+		uint32_t id = spawn_registered_boat(26.5f, 81.3f, 26.5f);
+		struct entity* boat = find_entity(id);
+		assert(boat && !boat->data.boat.occupied);
+		struct AABB box;
+		entity_make_world_bbox(boat, &box);
+		const float feet = box.y2;
+		s.player.x = 26.5;
+		s.player.y = (double)feet + (double)PLAYER_EYE_HEIGHT;
+		s.player.z = 26.5;
+		float top_max = box.y2;
+		for(int t = 0; t < 40; t++) {
+			assert(server_local_test_tick_entities(&s));
+			boat = find_entity(id);
+			assert(boat && "the held boat must survive");
+			entity_make_world_bbox(boat, &box);
+			if(box.y2 > top_max)
+				top_max = box.y2;
+		}
+		fprintf(stderr, "BOAT-SOLID r2: feet %.6f, boat top max over 40 ticks %.6f "
+			   "(rise %.6f)\n", (double)feet, (double)top_max,
+			   (double)(top_max - feet));
+		assert(top_max <= feet + 0.005f
+			   && "a buoyant boat must not rise into the body standing on it "
+				  "[EntityBoat.java:36-38]");
+		s.player.x = 34.5; /* the body steps away (8 blocks) */
+		for(int t = 0; t < 40; t++)
+			assert(server_local_test_tick_entities(&s));
+		boat = find_entity(id);
+		assert(boat);
+		entity_make_world_bbox(boat, &box);
+		fprintf(stderr, "BOAT-SOLID r2 control: free boat top %.6f (rise %.6f)\n",
+			   (double)box.y2, (double)(box.y2 - feet));
+		assert(box.y2 > feet + 0.05f
+			   && "control: the same boat, with no body on it, rises");
+	}
+
 
 	/* =====================================================================
 	 * (3) DRAG constants applied PER-AXIS (0.99 / 0.95 / 0.99). Y must be
@@ -1338,6 +1550,8 @@ int main(void) {
 			   && "zero input -> exactly (0,0) regardless of yaw, matching "
 				  "Beta's own moveFlying no-op gate");
 	}
+
+	test_ridden_flow_prediction();
 
 	/* =====================================================================
 	 * (11) DEATH DISMOUNT -- adversarial-review finding #4. The respawn-

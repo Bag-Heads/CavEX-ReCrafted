@@ -247,6 +247,10 @@ void lighting_test_client_fail_reserve_after(long n);
 // n times this (saturating), so batching never tightens the old budget.
 #define LIGHTING_DRAIN_CEILING_PER_SEED 500000u
 // An empty drain queue with no storage yet (grows on demand).
+/* The drain frontier's fixed page: 254 entries x 16 B = 4,064 B, so one page
+ * allocation (with stack.c's page header: 24 B on PC, 12 B on the Wii) stays
+ * within 4 KiB. */
+#define LIGHTING_DRAIN_PAGE_ENTRIES 254u
 void lighting_drain_queue_init(struct stack* q);
 size_t lighting_drain_queue_bytes(const struct stack* q);
 // Push n forced seeds, all or nothing (false = nothing pushed).
@@ -344,6 +348,9 @@ extern lighting_drain_kernel_fn server_world_test_light_flood_override;
 extern void (*lighting_test_drain_yield_hook)(void);
 // Fail the n-th following drain-queue grow (0 = the next one; -1 = off).
 void lighting_test_drain_fail_reserve_after(long n);
+// Page size (entries) of drain queues initialised from now on (0 = default):
+// small pages make a small flood grow, so a grow fault can land mid-flood.
+void lighting_test_drain_page_entries(size_t n);
 #endif
 
 #endif

@@ -175,7 +175,7 @@ def main() -> int:
             failures.append(what)
             print("FAIL:", what)
 
-    with tempfile.TemporaryDirectory(prefix="bi_sound_") as td:
+    with tempfile.TemporaryDirectory(prefix="bi_sound_", dir=driver.resolve().parent) as td:
         td = Path(td)
         res = td / "resources"
         build_resources(res)
@@ -273,7 +273,7 @@ def main() -> int:
         rm = run_driver(driver, only_music, om)
         check(rm["RESULT"] == "2" and sorted(tree(om)) == ["music/Calm2.OGG", "music/calm1.ogg"]
               and "copied 2 music files" in rm["MSG"], "music without any sound/: %s %s" % (rm["RESULT"], rm["MSG"]))
-        check("textures only" in r0["MSG"].lower() and "sd:/beta/resources" in r0["MSG"],
+        check("textures only" in r0["MSG"].lower() and "sd:/apps/cavex-recrafted/beta/resources" in r0["MSG"],
               "missing folder message: %s" % r0["MSG"])
         check(tree(c) == {}, "missing folder wrote files")
         r1 = run_driver(driver, td / "does_not_exist", c)
@@ -285,6 +285,47 @@ def main() -> int:
         check(r2["RESULT"] == "0" and "textures only" in r2["MSG"].lower(),
               "empty sound folder: %s %s" % (r2["RESULT"], r2["MSG"]))
         check(tree(c) == {}, "empty folder wrote files")
+
+        # T19: AppleDouble music must not be copied, and one decode OOM
+        # must leave subsequent sounds and music importable.
+        junk = res / "music" / "._calm1.ogg"
+        junk.write_bytes(b"AppleDouble junk")
+        apple = td / "staging_apple"
+        apple.mkdir()
+        ra = run_driver(driver, res, apple)
+        check(not (apple / "music" / junk.name).exists(), "AppleDouble music skipped")
+        check(ra["RESULT"] != "-1", "AppleDouble does not fail import")
+        check(ra["SKIPPED_MEMORY"] == "0", "corrupt/duplicate/overflow files are not memory skips")
+        junk.unlink()
+        oom = td / "staging_oom"
+        oom.mkdir()
+        proc = subprocess.run([str(driver), "--oom-decode", str(res), str(oom)],
+                              capture_output=True, text=True)
+        check(proc.returncode == 0 and "PCM_OOM_INJECTED 1" in proc.stdout
+              and "out of memory decoding sound, skipped" in proc.stderr,
+              "injected PCM allocation failure reached decode")
+        check(f"RESULT {int(ra['RESULT']) - 1}\n" in proc.stdout and (oom / "music/calm1.ogg").is_file()
+              and len(list((oom / "sound").rglob("*.wav"))) > 1,
+              "OOM skips one sound and imports remaining sounds/music")
+        check("SKIPPED_MEMORY 1\n" in proc.stdout,
+              "D3: exact memory skip count reaches progress, import still succeeds")
+        cap_res, cap_out = td / "cap_resources", td / "cap_oom"
+        make_wav(cap_res / "sound/random/click.wav", 44100, 4410, 440.0)
+        cap_out.mkdir()
+        cap = subprocess.run([str(driver), "--oom-cap", str(cap_res), str(cap_out)],
+                             capture_output=True, text=True)
+        check(cap.returncode == 0 and "RATE_CAP_OOM_INJECTED" in cap.stdout
+              and "out of memory converting sound, skipped" in cap.stderr,
+              "D3 resampling allocation failure reached")
+        check("RESULT 0\n" in cap.stdout and "SKIPPED_MEMORY 1\n" in cap.stdout
+              and tree(cap_out) == {}, "all sounds skipped for memory remains successful")
+        subprocess.run([str(driver), "--pcm-capacity"], check=True)
+        huge = td / "staging_huge_hint"
+        huge.mkdir()
+        proc = subprocess.run([str(driver), "--huge-hint", str(res), str(huge)],
+                              capture_output=True, text=True)
+        check(proc.returncode == 0 and "PASS huge Ogg hint" in proc.stdout
+              and tree(huge) == tree(apple), "huge Ogg hint clamped; decoded bytes unchanged")
 
         # 4. Cancel after 3 progress steps: -1, BI_CANCELLED, bounded output,
         #    and every file that IS there is a complete helper-identical one.

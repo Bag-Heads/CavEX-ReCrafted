@@ -1,0 +1,112 @@
+{
+  "0.1.0-initial": {
+    "source_commit": "305ea88b3f07ab4cb83042eff886346e2d14bc47",
+    "source_sha256": {
+      "source/network/level_archive.c": "63d317cabd6d54919b0f4392db0762ff3f6ea156a47d2e0ec7a6fb6ebbd68e3e",
+      "source/network/region_archive.c": "1a875920fb4ac5d2a4a256e3c2e39170b300147079d55dc228481b84426313ea",
+      "source/network/server_local_guest.c": null,
+      "source/game/achievements/achievements_persist.c": null,
+      "source/network/level_template.h": "374d602d7e91061c8645d9c3422c7c8c68cd36d8ed1e1e5c58431389449cfb35"
+    },
+    "level_template_gzip_hex": "1f8b08000000000002ff75505d4ec240101ebaa574571f8c27f000de41880da04120d488fa36a113d95076cd7629c1d378100fe301bc83ee4237f0e2bccc7cdf7cf32b0004c4195a8c41cc50157a9d1315d0580cf1a35cd3118a1156765ae2ee542372f9411395c96a15480649fe8e5bf57c0a5e5cdc0de0d5675a20ec72a30a3252bd39d43128950f19a43e0cc3199c35ba23d3a9c954522b80fb2f0617b758d35cca01293268b5f1dd195c3674eedc53d0439c021f514de5185d373ea6edd55c9bb21090ec6f33112443c2d22ee13302d1b31617abc3e408d2e1c6d8007846689701b19e34adeb08e2be34f4fbd386f33e96a5fb8b45b568d6e69913ab661177723a5103a3dd6d2d0e6caaabc4ab6ebe0f6fec4e0f3e600ee94c5bb4aeba0d7e22043e79d09edd57c33fc681dfa99a94fbce4e34e41f8330644101020000",
+    "save_version": 4,
+    "guest": false,
+    "guest_private": false,
+    "stats": false,
+    "health_marker": false,
+    "empty_list_type": 10,
+    "fixture_sha256": "ea5a7015299cf868bd55b878327a8545ea117d9f5af7cf297561f89e7321a735"
+  },
+  "0.1.0": {
+    "source_commit": "8f926adfcfa1dad22e1e064548348d34122f5b73",
+    "source_sha256": {
+      "source/network/level_archive.c": "91322ba474c504f01de39170564efd07e29cd782d1b1a47c6ff0bda7a7394457",
+      "source/network/region_archive.c": "53d7e62c53f0a43b5f9747a2520abe46978c4d0878390dbd78d84be18c174fc1",
+      "source/network/server_local_guest.c": "ad8caa557fa988f37ce0cad95f6cfed74afafe8ea0aca9681c24fdac3fb00fdf",
+      "source/game/achievements/achievements_persist.c": "7528fa6091ce18ac9ab70ec206e8d33b1301524c880bb25d56a9a61050c676c8",
+      "source/network/level_template.h": "374d602d7e91061c8645d9c3422c7c8c68cd36d8ed1e1e5c58431389449cfb35"
+    },
+    "level_template_gzip_hex": "1f8b08000000000002ff75505d4ec240101ebaa574571f8c27f000de41880da04120d488fa36a113d95076cd7629c1d378100fe301bc83ee4237f0e2bccc7cdf7cf32b0004c4195a8c41cc50157a9d1315d0580cf1a35cd3118a1156765ae2ee542372f9411395c96a15480649fe8e5bf57c0a5e5cdc0de0d5675a20ec72a30a3252bd39d43128950f19a43e0cc3199c35ba23d3a9c954522b80fb2f0617b758d35cca01293268b5f1dd195c3674eedc53d0439c021f514de5185d373ea6edd55c9bb21090ec6f33112443c2d22ee13302d1b31617abc3e408d2e1c6d8007846689701b19e34adeb08e2be34f4fbd386f33e96a5fb8b45b568d6e69913ab661177723a5103a3dd6d2d0e6caaabc4ab6ebe0f6fec4e0f3e600ee94c5bb4aeba0d7e22043e79d09edd57c33fc681dfa99a94fbce4e34e41f8330644101020000",
+    "save_version": 5,
+    "guest": true,
+    "guest_private": true,
+    "stats": true,
+    "health_marker": true,
+    "empty_list_type": 1,
+    "fixture_sha256": "5334f0f9c3993240c6e4ae453cc1038c74fbf309ab1b45a5a612dc46920f6ffd"
+  },
+  "0.1.1": {
+    "source_commit": "6900161abadc004d96ab884974a37ef5cfa9f5e5",
+    "source_sha256": {
+      "source/network/level_archive.c": "eba3527645dd32b200aeaaa3ef8f7aadb5c7f614252f081f787688e97b542103",
+      "source/network/region_archive.c": "7f96a88d27c1b80f04ca3ca4eb60b6474d5883cdac0afc28a526bf9d08c6d2c6",
+      "source/network/server_local_guest.c": "ad8caa557fa988f37ce0cad95f6cfed74afafe8ea0aca9681c24fdac3fb00fdf",
+      "source/game/achievements/achievements_persist.c": "7528fa6091ce18ac9ab70ec206e8d33b1301524c880bb25d56a9a61050c676c8",
+      "source/network/level_template.h": "374d602d7e91061c8645d9c3422c7c8c68cd36d8ed1e1e5c58431389449cfb35"
+    },
+    "level_template_gzip_hex": "1f8b08000000000002ff75505d4ec240101ebaa574571f8c27f000de41880da04120d488fa36a113d95076cd7629c1d378100fe301bc83ee4237f0e2bccc7cdf7cf32b0004c4195a8c41cc50157a9d1315d0580cf1a35cd3118a1156765ae2ee542372f9411395c96a15480649fe8e5bf57c0a5e5cdc0de0d5675a20ec72a30a3252bd39d43128950f19a43e0cc3199c35ba23d3a9c954522b80fb2f0617b758d35cca01293268b5f1dd195c3674eedc53d0439c021f514de5185d373ea6edd55c9bb21090ec6f33112443c2d22ee13302d1b31617abc3e408d2e1c6d8007846689701b19e34adeb08e2be34f4fbd386f33e96a5fb8b45b568d6e69913ab661177723a5103a3dd6d2d0e6caaabc4ab6ebe0f6fec4e0f3e600ee94c5bb4aeba0d7e22043e79d09edd57c33fc681dfa99a94fbce4e34e41f8330644101020000",
+    "save_version": 5,
+    "guest": true,
+    "guest_private": true,
+    "stats": true,
+    "health_marker": true,
+    "empty_list_type": 1,
+    "fixture_sha256": "77f4ff90123f4a803a76afedb6a53089f239c8a9394d8177f38dd45c384d6b75"
+  },
+  "current": {
+    "source_commit": "5cb3853df289a35fb70ad0113ddb657c1bbecf5a",
+    "source_sha256": {
+      "source/network/level_archive.c": "fb979faaa3f9337acfc51d9cb9871e5a74733f5fb75d087771255415429e0776",
+      "source/network/region_archive.c": "61e086936de0fe8c4abdfcf7332a4eb85d737cddf65f5b3d04ad76025b379365",
+      "source/network/server_local_guest.c": "34424d53cd1b780793756d0dec1f5f5513ecfa61530862e49a41ed55ee820753",
+      "source/game/achievements/achievements_persist.c": "7528fa6091ce18ac9ab70ec206e8d33b1301524c880bb25d56a9a61050c676c8",
+      "source/network/level_template.h": "374d602d7e91061c8645d9c3422c7c8c68cd36d8ed1e1e5c58431389449cfb35"
+    },
+    "level_template_gzip_hex": "1f8b08000000000002ff75505d4ec240101ebaa574571f8c27f000de41880da04120d488fa36a113d95076cd7629c1d378100fe301bc83ee4237f0e2bccc7cdf7cf32b0004c4195a8c41cc50157a9d1315d0580cf1a35cd3118a1156765ae2ee542372f9411395c96a15480649fe8e5bf57c0a5e5cdc0de0d5675a20ec72a30a3252bd39d43128950f19a43e0cc3199c35ba23d3a9c954522b80fb2f0617b758d35cca01293268b5f1dd195c3674eedc53d0439c021f514de5185d373ea6edd55c9bb21090ec6f33112443c2d22ee13302d1b31617abc3e408d2e1c6d8007846689701b19e34adeb08e2be34f4fbd386f33e96a5fb8b45b568d6e69913ab661177723a5103a3dd6d2d0e6caaabc4ab6ebe0f6fec4e0f3e600ee94c5bb4aeba0d7e22043e79d09edd57c33fc681dfa99a94fbce4e34e41f8330644101020000",
+    "save_version": 5,
+    "guest": true,
+    "guest_private": true,
+    "stats": true,
+    "health_marker": true,
+    "empty_list_type": 1,
+    "fixture_sha256": "77f4ff90123f4a803a76afedb6a53089f239c8a9394d8177f38dd45c384d6b75"
+  },
+  "current-item-tag": {
+    "source_commit": "5cb3853df289a35fb70ad0113ddb657c1bbecf5a",
+    "source_sha256": {
+      "source/network/level_archive.c": "fb979faaa3f9337acfc51d9cb9871e5a74733f5fb75d087771255415429e0776",
+      "source/network/region_archive.c": "61e086936de0fe8c4abdfcf7332a4eb85d737cddf65f5b3d04ad76025b379365",
+      "source/network/server_local_guest.c": "34424d53cd1b780793756d0dec1f5f5513ecfa61530862e49a41ed55ee820753",
+      "source/game/achievements/achievements_persist.c": "7528fa6091ce18ac9ab70ec206e8d33b1301524c880bb25d56a9a61050c676c8",
+      "source/network/level_template.h": "374d602d7e91061c8645d9c3422c7c8c68cd36d8ed1e1e5c58431389449cfb35"
+    },
+    "level_template_gzip_hex": "1f8b08000000000002ff75505d4ec240101ebaa574571f8c27f000de41880da04120d488fa36a113d95076cd7629c1d378100fe301bc83ee4237f0e2bccc7cdf7cf32b0004c4195a8c41cc50157a9d1315d0580cf1a35cd3118a1156765ae2ee542372f9411395c96a15480649fe8e5bf57c0a5e5cdc0de0d5675a20ec72a30a3252bd39d43128950f19a43e0cc3199c35ba23d3a9c954522b80fb2f0617b758d35cca01293268b5f1dd195c3674eedc53d0439c021f514de5185d373ea6edd55c9bb21090ec6f33112443c2d22ee13302d1b31617abc3e408d2e1c6d8007846689701b19e34adeb08e2be34f4fbd386f33e96a5fb8b45b568d6e69913ab661177723a5103a3dd6d2d0e6caaabc4ab6ebe0f6fec4e0f3e600ee94c5bb4aeba0d7e22043e79d09edd57c33fc681dfa99a94fbce4e34e41f8330644101020000",
+    "save_version": 5,
+    "guest": true,
+    "guest_private": true,
+    "stats": true,
+    "health_marker": true,
+    "empty_list_type": 1,
+    "item_extra_tag": true,
+    "fixture_sha256": "60e4fe5a0fad12e6dcde6aeaa76248d6e09a783db35e0360cfa39e65325d7a8d"
+  },
+  "current-item-shapes": {
+    "source_commit": "5cb3853df289a35fb70ad0113ddb657c1bbecf5a",
+    "source_sha256": {
+      "source/network/level_archive.c": "fb979faaa3f9337acfc51d9cb9871e5a74733f5fb75d087771255415429e0776",
+      "source/network/region_archive.c": "61e086936de0fe8c4abdfcf7332a4eb85d737cddf65f5b3d04ad76025b379365",
+      "source/network/server_local_guest.c": "34424d53cd1b780793756d0dec1f5f5513ecfa61530862e49a41ed55ee820753",
+      "source/game/achievements/achievements_persist.c": "7528fa6091ce18ac9ab70ec206e8d33b1301524c880bb25d56a9a61050c676c8",
+      "source/network/level_template.h": "374d602d7e91061c8645d9c3422c7c8c68cd36d8ed1e1e5c58431389449cfb35"
+    },
+    "level_template_gzip_hex": "1f8b08000000000002ff75505d4ec240101ebaa574571f8c27f000de41880da04120d488fa36a113d95076cd7629c1d378100fe301bc83ee4237f0e2bccc7cdf7cf32b0004c4195a8c41cc50157a9d1315d0580cf1a35cd3118a1156765ae2ee542372f9411395c96a15480649fe8e5bf57c0a5e5cdc0de0d5675a20ec72a30a3252bd39d43128950f19a43e0cc3199c35ba23d3a9c954522b80fb2f0617b758d35cca01293268b5f1dd195c3674eedc53d0439c021f514de5185d373ea6edd55c9bb21090ec6f33112443c2d22ee13302d1b31617abc3e408d2e1c6d8007846689701b19e34adeb08e2be34f4fbd386f33e96a5fb8b45b568d6e69913ab661177723a5103a3dd6d2d0e6caaabc4ab6ebe0f6fec4e0f3e600ee94c5bb4aeba0d7e22043e79d09edd57c33fc681dfa99a94fbce4e34e41f8330644101020000",
+    "save_version": 5,
+    "guest": true,
+    "guest_private": true,
+    "stats": true,
+    "health_marker": true,
+    "empty_list_type": 1,
+    "item_shapes": true,
+    "fixture_sha256": "dd939607baa4023bd317c2c9d9d0d22048c0412ecbccffa14df4151e890139a8"
+  }
+}

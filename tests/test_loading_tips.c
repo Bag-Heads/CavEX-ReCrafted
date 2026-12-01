@@ -1,9 +1,11 @@
 /* Copyright (c) 2026 CaveWii_v2 contributors. GPL-3.0-or-later. */
 #include <assert.h>
+#include "support/beta_font_widths.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "game/gui/loading_indicator.h"
 #include "game/gui/loading_tips.h"
 #include "lodepng/lodepng.h"
 
@@ -18,22 +20,7 @@ static void load_metrics(const char* path) {
 	unsigned w = 0, h = 0;
 	assert(lodepng_decode32_file(&pixels, &w, &h, path) == 0);
 	assert(w >= 128 && h >= 128 && w % 16 == 0 && h % 16 == 0);
-	unsigned cw = w / 16, ch = h / 16;
-	for(unsigned cell = 0; cell < 256; cell++) {
-		unsigned ink = 0;
-		for(unsigned x = 0; x < cw; x++) {
-			bool present = false;
-			for(unsigned y = 0; y < ch; y++) {
-				const unsigned char* p = pixels + 4 *
-					((cell / 16 * ch + y) * w + cell % 16 * cw + x);
-				if(p[0] || p[1] || p[2]) { present = true; break; }
-			}
-			if(!present) break;
-			ink++;
-		}
-		context.font[cell] = (uint8_t)(ink * 8 / cw);
-	}
-	context.font[' '] = 4;
+	beta_font_widths_rgba(pixels, w, h, context.font); /* gutil_reset_font's rule */
 	free(pixels);
 	context.width = 640;
 	context.visible = context.enabled = true;
@@ -270,7 +257,7 @@ static void test_hidden_and_owners(void) {
 
 static void test_fit(void) {
 	static const int widths[] = {640,854};
-	unsigned cases = 0;
+	unsigned cases = 0, lines_seen[LOADING_TIP_LINES_MAX] = {0};
 	for(unsigned width = 0; width < 2; width++)
 		for(unsigned split = 0; split < 2; split++)
 			for(unsigned chord = 0; chord < 2; chord++) {
@@ -284,9 +271,20 @@ static void test_fit(void) {
 					struct loading_tip_layout l;
 					assert(loading_tips_layout(&loading_tips[k], &c, &l));
 					assert(l.x >= 32 && l.x + l.width <= c.width - 32);
-					assert(l.y >= (split ? 128 : 360));
-					assert(l.y + l.height == (split ? 224 : 448));
-					assert(l.icon == (!split && loading_tips[k].item != 0));
+					/* UI card 12: directly under the loading column's bar,
+					 * at its x and width (loading_column_layout). */
+					struct loading_column column;
+					loading_column_layout(c.width, split ? 240 : 480, &column);
+					assert(l.x == column.x && l.width == column.width);
+					assert(l.y == column.tip_y);
+					assert(l.y + l.height <= column.bottom);
+					/* r2 (the lock): the item icon shows in a split pane
+					 * too; a long tip takes more lines, never more width. */
+					assert(l.icon == (loading_tips[k].item != 0));
+					assert(l.lines >= 1 && l.lines <= LOADING_TIP_LINES_MAX);
+					lines_seen[l.lines - 1]++;
+					assert(l.height == 32 + (int)(l.lines - 1) * 24 + 24
+						   || l.height == 32 + (int)(l.lines - 1) * 24 + 28);
 					int room = l.width - 32 - (l.icon ? 56 : 0);
 					for(unsigned line = 0; line < l.lines; line++) {
 						unsigned words = 0;
@@ -303,7 +301,8 @@ static void test_fit(void) {
 	unbound.glyph[LOADING_TIP_INVENTORY] = -1;
 	struct loading_tip_layout l;
 	assert(!loading_tips_layout(&loading_tips[53], &unbound, &l));
-	printf("PASS fit: %u cases, actual font PNG metrics, no overflow/widows at 640/854 and panes\n",cases);
+	printf("PASS fit: %u cases, actual font PNG metrics, no overflow/widows at 640/854 and panes; lines 1/2/3/4: %u/%u/%u/%u\n",
+		cases, lines_seen[0], lines_seen[1], lines_seen[2], lines_seen[3]);
 }
 
 int main(int argc, char** argv) {

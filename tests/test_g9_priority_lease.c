@@ -383,6 +383,17 @@ static void cow_allocation(enum carve_action action, uintptr_t a, uintptr_t b,
 static void fault_hook(struct server_world* w) {
 	(void)w; restored();
 }
+static bool recovery_gate_seen;
+static void recovery_gate(unsigned event, void* unused) {
+	(void)unused;
+	if(event != THREAD_STRIPE_TEST_UNLOCKED || recovery_gate_seen
+		|| !column_view_recovery_pending()) return;
+	recovery_gate_seen = true;
+	/* Hold the real recovery window before its 25 ms expiry can finish the
+	 * write. Yield preserves the lease under inspection; sleeping would park it. */
+	__atomic_store_n(&stage,74,__ATOMIC_RELEASE);
+	boosted_host_barrier(75);
+}
 static void* drain_worker(void* arg) {
 	(void)arg;
 	thread_g9_lease_local(true, 63);
@@ -441,6 +452,9 @@ static void* drain_worker(void* arg) {
 	puts("PASS: MAIN defers at boost, resumes during real COW exhaustion, accepts recovery; server write completes");
 	uint8_t height; assert(server_world_get_height(w,8,8,&height));
 	server_world_test_light_fault_hook=fault_hook;
+	/* LIGHT-QUEUE-CARVE-STOP: 16-entry frontier pages, so this torch flood
+	 * grows after its seed reserve and fault 2 lands mid-flood as before */
+	lighting_test_drain_page_entries(16);
 	for(unsigned fault=0;fault<5;fault++) {
 		struct column_view* drain_view = fault==0 ? column_view_create(shared->backing,
 			shared->ids,shared->metadata,shared->lighting_sky,shared->lighting_torch) : NULL;
@@ -483,6 +497,7 @@ static void* drain_worker(void* arg) {
 			assert(server_world_light_drain(w)); restored();
 		}
 	}
+	lighting_test_drain_page_entries(0);
 	/* Real settled-trial save rolls the live trial field back, preserving debt. */
 	assert(server_world_set_block(w,9,height,8,(struct block_data){.type=BLOCK_TORCH}));
 	size_t debt=w->light_seed_n;
@@ -617,6 +632,7 @@ int main(int argc, char** argv) {
 	thread_g9_lease_configure(true,8000,500);
 	thread_g9_lease_sender(sender); thread_g9_lease_audio(UINT32_MAX,false);
 	struct thread worker;
+	thread_stripe_test_hook_set(recovery_gate,NULL);
 	assert(thread_create(&worker,drain_worker,NULL,63));
 	stage_wait(70);
 	assert(thread_g9_lease_defer());
@@ -626,13 +642,16 @@ int main(int argc, char** argv) {
 		assert(time_diff_us(start,time_get()) < 2000000);
 		thread_msleep(1);
 	}
+	stage_wait(74);
 	struct g9_priority_lease s; uint32_t depth;
 	thread_g9_lease_state(&s,&depth);
 	assert(s.active && s.parked && depth && !s.boosted && !thread_g9_lease_defer());
 	assert(column_view_recovery_begin()); /* Production recovery, no replacement handler. */
+	__atomic_store_n(&stage,75,__ATOMIC_RELEASE);
 	stage_wait(72);
 	__atomic_store_n(&stage,73,__ATOMIC_RELEASE);
 	thread_join(&worker); restored();
+	thread_stripe_test_hook_set(NULL,NULL);
 	assert(g9_capture_configure(true)); g9_capture_arm();
 	g9_capture_tick_begin();
 	client_light_equivalence();

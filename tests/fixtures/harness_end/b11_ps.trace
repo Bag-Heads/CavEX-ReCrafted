@@ -1,0 +1,1 @@
+run=b11_ps_s1205 reason=1 errno=-104 net_send=-104 syscall_errno=0 queued=0 partial_unknown=1 pending=4 kind=heartbeat length=5324 stalls=0 frame_counter=18181 tick=347 OSGetTime=51486615995633528 mem2_free_kb=1371 last3=[305,1,-104]

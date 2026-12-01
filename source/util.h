@@ -77,15 +77,50 @@ float rand_gen_gaussian(struct random_gen* g);
 // strips from release/app builds.
 void* file_read(const char* name);
 
-// Anchors a relative path to the Wii SD root: returns `path` unchanged if it
-// is already absolute (a "dev:/" device prefix or a leading '/'), otherwise
-// writes "sd:/<path>" into buf and returns buf. Pure and platform-agnostic so
-// it is unit-testable headless; the PLATFORM_WII gating lives in the callers
-// (config_read_path). Rationale: the launch CWD differs by launcher (sd:/ for
-// chainloaded/staged runs, sd:/apps/CavEX/ for HBC-direct), so a
-// CWD-relative pack path silently resolves differently per launcher -- the
-// two-config/two-CWD trap (PROJECT_MEMORY parts 9-11).
-const char* path_from_sd_root(const char* path, char* buf, size_t buf_len);
+/* Startup only: explicit sd:/ or usb:/ argv[0] wins even when absent;
+ * without a device prefix choose mounted SD first, then USB. select returns
+ * readiness of that device, never the other device. Stop calling it before
+ * starting workers or installing fault handlers. Pure chooser supports tests. */
+const char* storage_choose_root(const char* argv0, bool sd_ready, bool usb_ready);
+bool storage_select(const char* argv0, bool sd_ready, bool usb_ready);
+enum storage_mount_plan {
+	STORAGE_MOUNT_NONE = 0,
+	STORAGE_MOUNT_SD = 1,
+	STORAGE_MOUNT_USB = 2,
+};
+/* After the single fatInitDefault probe: registered devices are never mounted
+ * again, even if stat fails. Before fallback selection, probe missing devices;
+ * pretend USB instead retries only its SD backing device. */
+unsigned storage_retry_mounts(const char* argv0, bool sd_mounted,
+							  bool usb_mounted, bool pretend_usb);
+/* Selected-device dirname of argv[0], or its root for a bare filename. */
+bool storage_launch_directory(const char* argv0, char* buf, size_t buf_len);
+/* Wii startup enters only the canonical app home; no shared-root fallback.
+ * Without an explicit device, try the other ready device if home is missing. */
+bool storage_enter_launch_directory(const char* argv0,
+								   int (*change_directory)(const char*));
+const char* storage_root(void); /* "sd:" or "usb:"; initial SD for legacy callers */
+const char* storage_home(void); /* selected device/apps/cavex-recrafted */
+/* UPGFIX: "usb:" when the game runs from SD (and the reverse) if that device
+ * was mounted at startup, else NULL. Read-only source for old worlds. */
+const char* storage_other_root(void);
+bool storage_relative_path(const char* path);
+const char* storage_device_name(void); /* "SD card" or "USB drive" */
+/* Device-specific copy, retaining the existing SD/PC wording. */
+const char* storage_message(const char* sd, const char* usb);
+
+enum storage_file {
+	STORAGE_BOOT_TRACE, STORAGE_TRACE_READ, STORAGE_TRACE_WRITE,
+	STORAGE_TRACE_CONNECTOR, STORAGE_TEL_TRACE, STORAGE_HANG_REPORT,
+	STORAGE_FBGUARD_REPORT, STORAGE_HANG_FALLBACK, STORAGE_FBGUARD_FALLBACK,
+	STORAGE_ASSETS, STORAGE_FILE_COUNT
+};
+/* Immutable, precomputed diagnostic/asset filenames; exception-safe lookup. */
+const char* storage_file(enum storage_file file);
+/* Wii managed paths anchor to app home; absolute paths must stay inside it.
+ * Both forms must fit the caller's capacity (absolute returns its original
+ * pointer). NULL on escape or truncation. PC callers retain their platform gate. */
+const char* path_from_root(const char* path, char* buf, size_t buf_len);
 
 uint32_t hash_u32(uint32_t x);
 
@@ -113,6 +148,9 @@ uint32_t rand_test_seed(void);
  * for explicit regression-seed replay only. */
 uint32_t rand_test_scenario_seed(uint32_t pinned);
 #define RAND_GEN_CLOCK_SEED() (rand_test_seed())
+/* Every rand_gen() draw on ANY stream, for the no-rule-change gates; test pools
+ * only (no counter exists in production builds). */
+extern uint64_t rand_test_draws;
 #define CLOCK_SEED_TIME() ((time_t)rand_test_seed())
 #else
 #define RAND_GEN_CLOCK_SEED() ((uint32_t)time(NULL) | 1u)

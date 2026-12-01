@@ -149,6 +149,422 @@ static void make_beta_record(nbt_node* compound, bool item) {
 	}
 }
 
+/* DUPCLASS (FABLE-DUPCLASS-1111): a row CaveWii cannot write back is never
+ * admitted to the runtime (entity_archive.c entity_row_admit). The loader
+ * leaves it out, and a save keeps it byte-for-byte next to every admitted
+ * row and never refuses -- so nothing can be taken from it and come back.
+ * (Before DUPCLASS such a row was admitted and every save of its chunk
+ * failed closed: the root of the R25b duplication class.) */
+static void assert_unwritable_opaque(nbt_node* old_node, nbt_node* row) {
+	size_t rows = nbt_list_count(old_node);
+	struct chunk_entities live = {0};
+	assert(chunk_entities_parse(old_node, 0, 0, &live));
+	assert(live.count == rows - 1);
+	void* arena = NULL;
+	/* chunk_entities_build has no empty form: an empty Entities list. */
+	nbt_node elem = {.type = TAG_COMPOUND};
+	struct nbt_list empty = {.data = &elem};
+	INIT_LIST_HEAD(&empty.entry);
+	struct nbt_list* gen = live.count ? chunk_entities_build(&live, &arena) : &empty;
+	assert(gen);
+	nbt_node gen_node = {
+		.type = TAG_LIST, .name = "Entities", .payload.tag_list = gen,
+	};
+	nbt_node* exact = item_nbt_clone_lossless(row);
+	assert(exact);
+	nbt_node* merged = chunk_entities_preserve(
+		old_node, &gen_node, &live, false, 0, 0);
+	assert(merged && nbt_list_count(merged) == rows);
+	bool found = false;
+	for(size_t i = 0; i < rows; i++)
+		found = found || item_nbt_equal(
+			list_compound_at(merged->payload.tag_list, i), exact);
+	assert(found);
+	nbt_free(merged);
+	nbt_free(exact);
+	chunk_entities_build_free(arena);
+	chunk_entities_free(&live);
+}
+
+/* DUPCLASS 2/2: a repeated key loads as Beta reads it -- the LAST one wins
+ * (NBTTagCompound.java:35-41, HashMap put in stream order) -- and the saved
+ * list is Beta-shaped: no row in it repeats a key. Returns the live set. */
+static void assert_beta_last_wins(nbt_node* old_node,
+								  struct chunk_entities* live) {
+	size_t rows = nbt_list_count(old_node);
+	assert(chunk_entities_parse(old_node, 0, 0, live));
+	assert(live->count == rows);
+	void* arena = NULL;
+	struct nbt_list* gen = chunk_entities_build(live, &arena);
+	assert(gen);
+	nbt_node gen_node = {
+		.type = TAG_LIST, .name = "Entities", .payload.tag_list = gen,
+	};
+	nbt_node* merged = chunk_entities_preserve(
+		old_node, &gen_node, live, false, 0, 0);
+	assert(merged && nbt_list_count(merged) == rows);
+	for(size_t i = 0; i < rows; i++) {
+		nbt_node* c = list_compound_at(merged->payload.tag_list, i);
+		struct list_head *a, *b;
+		list_for_each(a, &c->payload.tag_compound->entry)
+			for(b = a->flink; b != &c->payload.tag_compound->entry; b = b->flink)
+				assert(strcmp(list_entry(a, struct nbt_list, entry)->data->name,
+							  list_entry(b, struct nbt_list, entry)->data->name));
+	}
+	nbt_free(merged);
+	chunk_entities_build_free(arena);
+}
+
+/* DUPCLASS r2 (R29 #1): whether a row is live must not depend on whether an
+ * allocation succeeded. A pure-Beta sheep with a repeated OnGround is live
+ * (Beta's last-key reading). With its normalisation copy failing, the load
+ * must fail (no runtime is built from a guess) and so must the save, instead
+ * of skipping it at load and then deleting its row at a later save. */
+static void test_normalise_oom_never_reclassifies(void) {
+	struct archived_entity sheep = {0};
+	sheep.kind = ARCHIVED_ENTITY_MONSTER;
+	sheep.source_id = 5;
+	sheep.health = 8;
+	sheep.fire = -1;
+	sheep.air = 300;
+	glm_vec3_copy((vec3) {2.25f, 65.0f, 2.25f}, sheep.pos);
+	sheep.data.monster = (struct archived_monster_state) {
+		.monster_id = MONSTER_SHEEP, .fire_time = -1, .air = 300, .fuse = -1,
+	};
+	void* arena = NULL;
+	struct nbt_list* list = chunk_entities_build(
+		&(struct chunk_entities) {.entities = &sheep, .count = 1}, &arena);
+	assert(list);
+	nbt_node* row = list_compound_at(list, 0);
+	make_beta_record(row, false);
+	nbt_node dup = {.type = TAG_BYTE, .name = "OnGround", .payload.tag_byte = 1};
+	struct nbt_list dup_wrap = {.data = &dup};
+	INIT_LIST_HEAD(&dup_wrap.entry);
+	list_add_tail(&dup_wrap.entry, &row->payload.tag_compound->entry);
+	nbt_node node = {.type = TAG_LIST, .name = "Entities", .payload.tag_list = list};
+	nbt_node* exact = item_nbt_clone_lossless(row);
+	assert(exact);
+
+	struct chunk_entities live = {0};
+	chunk_entities_test_fail_normalise(1);
+	assert(!chunk_entities_parse(&node, 0, 0, &live)); /* load fails closed */
+	chunk_entities_test_fail_normalise(0);
+	assert(chunk_entities_parse(&node, 0, 0, &live) && live.count == 1);
+	chunk_entities_free(&live);
+
+	/* A save that cannot classify the row fails closed and keeps it. */
+	nbt_node elem = {.type = TAG_COMPOUND};
+	struct nbt_list empty = {.data = &elem};
+	INIT_LIST_HEAD(&empty.entry);
+	nbt_node gen = {.type = TAG_LIST, .name = "Entities", .payload.tag_list = &empty};
+	struct chunk_entities none = {0};
+	chunk_entities_test_fail_normalise(1000);
+	nbt_node* merged = chunk_entities_preserve(&node, &gen, &none, false, 0, 0);
+	chunk_entities_test_fail_normalise(0);
+	assert(!merged || (nbt_list_count(merged) == 1 && item_nbt_equal(
+		list_compound_at(merged->payload.tag_list, 0), exact)));
+	nbt_free(merged);
+	nbt_free(exact);
+	list_del(&dup_wrap.entry);
+	chunk_entities_build_free(arena);
+}
+
+/* DUPCLASS r2 (R29 #2): a CaveWii record with runtime id 0 (a death-journal
+ * drop, death_drop_recovery.c) in an IMPORTED chunk is judged by the same
+ * predicate at load and at save: byte-provable -> live and owned by the set
+ * (moving it saves); not provable -> opaque and verbatim. */
+static void test_runtime_id_zero_row_in_imported_chunk(void) {
+	struct archived_entity rows[2] = {0};
+	for(int i = 0; i < 2; i++) {
+		rows[i].kind = ARCHIVED_ENTITY_ITEM;
+		rows[i].health = 5;
+		rows[i].fire = -1;
+		rows[i].data.item.item = (struct item_data) {.id = 264, .count = 3};
+		glm_vec3_copy((vec3) {3.25f + (float)i * 4.0f, 65.0f, 3.25f}, rows[i].pos);
+	}
+	void* arena = NULL;
+	struct nbt_list* list = chunk_entities_build(
+		&(struct chunk_entities) {.entities = rows, .count = 2}, &arena);
+	assert(list);
+	make_beta_record(list_compound_at(list, 1), true); /* row 1: pure Beta */
+	nbt_node node = {.type = TAG_LIST, .name = "Entities", .payload.tag_list = list};
+	struct chunk_entities live = {0};
+	assert(chunk_entities_parse(&node, 0, 0, &live) && live.count == 2);
+	/* The id-0 drop moved (it got a runtime id), the Beta item stayed. */
+	live.entities[0].source_id = 41;
+	live.entities[0].pos[0] += 0.5f;
+	void* gen_arena = NULL;
+	struct nbt_list* gen = chunk_entities_build(&live, &gen_arena);
+	assert(gen);
+	nbt_node gen_node = {.type = TAG_LIST, .name = "Entities", .payload.tag_list = gen};
+	nbt_node* merged = chunk_entities_preserve(&node, &gen_node, &live, false, 0, 0);
+	assert(merged && nbt_list_count(merged) == 2);
+	nbt_free(merged);
+	chunk_entities_build_free(gen_arena);
+	chunk_entities_free(&live);
+
+	/* Not byte-provable (an extra key): opaque, verbatim, never refuses. */
+	nbt_node extra = {.type = TAG_INT, .name = "ModState", .payload.tag_int = 3};
+	struct nbt_list extra_wrap = {.data = &extra};
+	INIT_LIST_HEAD(&extra_wrap.entry);
+	list_add_tail(&extra_wrap.entry,
+		&list_compound_at(list, 0)->payload.tag_compound->entry);
+	assert_unwritable_opaque(&node, list_compound_at(list, 0));
+	list_del(&extra_wrap.entry);
+	chunk_entities_build_free(arena);
+}
+
+/* DUPCLASS r3 helpers: write an Entities list to bytes and parse it back, as
+ * a region load does (item compounds then carry nbt_parse's byte image). The
+ * returned root owns everything; its "Entities" child is the loaded list. */
+static nbt_node* reparse_entities(struct nbt_list* list) {
+	nbt_node lnode = {.type = TAG_LIST, .name = "Entities", .payload.tag_list = list};
+	struct nbt_list head = {.data = NULL};
+	INIT_LIST_HEAD(&head.entry);
+	struct nbt_list w = {.data = &lnode};
+	list_add_tail(&w.entry, &head.entry);
+	nbt_node root = {.type = TAG_COMPOUND, .name = "", .payload.tag_compound = &head};
+	struct buffer b = nbt_dump_binary(&root);
+	assert(b.data);
+	nbt_node* tree = nbt_parse(b.data, b.len);
+	buffer_free(&b);
+	assert(tree && child_named(tree, "Entities"));
+	return tree;
+}
+/* Keep only what Beta's EntityMinecart.writeEntityToNBT writes for a chest
+ * cart (Entity.writeToNBT's eight tags + Type + Items, EntityMinecart.java:
+ * 598-617). */
+static void make_beta_chest_cart(nbt_node* compound) {
+	struct list_head *pos, *next;
+	list_for_each_safe(pos, next, &compound->payload.tag_compound->entry) {
+		nbt_node* c = list_entry(pos, struct nbt_list, entry)->data;
+		if(!(c && c->name && (beta_common_name(c->name)
+			 || !strcmp(c->name, "Type") || !strcmp(c->name, "Items"))))
+			list_del(pos);
+	}
+}
+/* Both r3 tests report every failing case before the run fails. */
+static int s_r3_fail;
+#define R3_CHECK(cond, ...) do { if(!(cond)) { s_r3_fail++; \
+	fprintf(stderr, "R3 FAIL: " __VA_ARGS__); fputc('\n', stderr); } } while(0)
+static size_t rows_with_id(const nbt_node* list, const char* id) {
+	size_t n = 0;
+	for(size_t i = 0; i < nbt_list_count(list); i++) {
+		nbt_node* id_node = child_named(list_compound_at(list->payload.tag_list, i), "id");
+		n += id_node && id_node->type == TAG_STRING && !strcmp(id_node->payload.tag_string, id);
+	}
+	return n;
+}
+
+/* DUPCLASS r3 (R29b #1): EVERY allocation inside the admission/ownership
+ * probe -- here the record reads of a chest cart's cargo and of an
+ * EntityItem's Item (item_nbt_capture, item_nbt_read_list) -- must fail the
+ * load (and the save) when it fails, never turn a live row opaque (load
+ * skips it, a later save deletes it) or an opaque row live. Each k fails the
+ * k-th record-read allocation of one load / one save, until none is left. */
+static void test_capture_oom_never_reclassifies(void) {
+	struct archived_entity e[2] = {0};
+	e[0].kind = ARCHIVED_ENTITY_MINECART;
+	e[0].air = 300;
+	glm_vec3_copy((vec3) {4.5f, 65.0f, 4.5f}, e[0].pos);
+	e[0].data.minecart.minecart_type = 1;
+	e[0].data.minecart.inventory[0] = (struct item_data) {.id = 264, .count = 3};
+	e[0].data.minecart.inventory[4] = (struct item_data) {.id = 1, .count = 64};
+	e[1].kind = ARCHIVED_ENTITY_ITEM;
+	e[1].health = 5;
+	e[1].fire = -1;
+	e[1].data.item.item = (struct item_data) {.id = 264, .count = 3};
+	glm_vec3_copy((vec3) {9.25f, 65.0f, 3.25f}, e[1].pos);
+	void* arena = NULL;
+	struct nbt_list* list = chunk_entities_build(
+		&(struct chunk_entities) {.entities = e, .count = 2}, &arena);
+	assert(list);
+	make_beta_chest_cart(list_compound_at(list, 0));
+	make_beta_record(list_compound_at(list, 1), true);
+	nbt_node* tree = reparse_entities(list);
+	chunk_entities_build_free(arena);
+	nbt_node* ents = child_named(tree, "Entities");
+	struct chunk_entities live = {0};
+	assert(chunk_entities_parse(ents, 0, 0, &live) && live.count == 2);
+	assert(live.entities[0].kind == ARCHIVED_ENTITY_MINECART
+		&& live.entities[0].data.minecart.inventory[4].count == 64);
+
+	int k;
+	for(k = 1;; k++) { /* load */
+		struct chunk_entities got = {0};
+		item_nbt_test_fail_alloc_at(k);
+		bool ok = chunk_entities_parse(ents, 0, 0, &got);
+		bool fired = item_nbt_test_fail_alloc_at(0) == 0;
+		if(!fired) {
+			assert(ok && got.count == 2);
+			chunk_entities_free(&got);
+			break;
+		}
+		/* fail closed: no runtime built from a guess */
+		R3_CHECK(!ok, "#1 load k=%d: load succeeded, %zu of 2 rows live%s", k,
+				 got.count, got.count == 2 && got.entities[0].kind == ARCHIVED_ENTITY_MINECART
+				 && (item_data_pinned(&got.entities[0].data.minecart.inventory[0])
+					 || item_data_pinned(&got.entities[0].data.minecart.inventory[4]))
+				 ? " (cart live with an OOM-pinned slot)" : "");
+		chunk_entities_free(&got);
+	}
+	assert(k > 4); /* the cargo reads ran (2 slots) at least twice */
+
+	void* gen_arena = NULL;
+	struct nbt_list* gen = chunk_entities_build(&live, &gen_arena);
+	assert(gen);
+	nbt_node gen_node = {.type = TAG_LIST, .name = "Entities", .payload.tag_list = gen};
+	for(k = 1;; k++) { /* save of the unchanged chunk */
+		item_nbt_test_fail_alloc_at(k);
+		nbt_node* merged = chunk_entities_preserve(ents, &gen_node, &live, false, 0, 0);
+		bool fired = item_nbt_test_fail_alloc_at(0) == 0;
+		R3_CHECK(!merged || (nbt_list_count(merged) == 2
+			&& rows_with_id(merged, "Minecart") == 1),
+			"#1 save k=%d: %zu rows, %zu carts (want refusal or 2 rows, 1 cart)",
+			k, merged ? nbt_list_count(merged) : 0,
+			merged ? rows_with_id(merged, "Minecart") : 0);
+		nbt_free(merged);
+		if(!fired)
+			break;
+	}
+	chunk_entities_build_free(gen_arena);
+	chunk_entities_free(&live);
+	nbt_free(tree);
+}
+
+/* MEM1-HEADROOM R126 P1: the item-NBT template table is allocated (boot MEM2
+ * block, else a lazy heap table). When neither exists, capturing a valid
+ * non-canonical Item is a lack of memory: *oom must be set so the entity
+ * admission probe fails closed (ROW_OOM), the stack stays pinned and no
+ * saturation exhaustion is counted. A canonical Item needs no table. */
+static void test_template_table_unavailable_is_oom(void) {
+	static const unsigned char extra[] = {
+		0x0A, 0x00, 0x00,
+		0x01, 0x00, 0x04, 'S', 'l', 'o', 't', 0x00,
+		0x02, 0x00, 0x02, 'i', 'd', 0x00, 0x05,
+		0x01, 0x00, 0x05, 'C', 'o', 'u', 'n', 't', 0x08,
+		0x02, 0x00, 0x06, 'D', 'a', 'm', 'a', 'g', 'e', 0x00, 0x00,
+		0x03, 0x00, 0x09, 'R', '1', '2', '6', 'E', 'x', 't', 'r', 'a',
+		0x12, 0x34, 0x56, 0x78,
+		0x00,
+	};
+	nbt_node* n = nbt_parse(extra, sizeof extra);
+	assert(n);
+	const unsigned exhausted = item_nbt_exhaustions();
+	item_nbt_test_table_unavailable(true);
+	bool oom = false;
+	struct item_data it = {.id = 5, .count = 8};
+	item_nbt_capture_checked(n, &it, &oom);
+	assert(oom && item_data_pinned(&it));
+	assert(item_nbt_exhaustions() == exhausted);
+	/* canonical {Slot,id,Count,Damage}: handle 0, no table, no OOM */
+	struct item_data canon = {.id = 5, .count = 8};
+	nbt_node emitted;
+	assert(item_nbt_emit(&emitted, &canon, 0));
+	oom = false;
+	item_nbt_capture_checked(&emitted, &canon, &oom);
+	assert(!oom && canon.nbt_record == 0);
+	free(emitted.payload.tag_byte_array.data);
+	item_nbt_test_table_unavailable(false);
+	/* the table back: the same Item interns, no OOM */
+	oom = false;
+	it = (struct item_data) {.id = 5, .count = 8};
+	item_nbt_capture_checked(n, &it, &oom);
+	assert(!oom && !item_data_pinned(&it) && it.nbt_record != 0);
+	nbt_free(n);
+	printf("PASS template table unavailable -> oom (R126)\n");
+}
+
+/* DUPCLASS r3 (R29b #2): a byte-provable runtime-id-0 CaveWii row (a
+ * death-journal drop) is owned by the snapshot on its own, whether or not
+ * another row (here a CaveWii record with a runtime id and an extra ModState
+ * key, which is not byte-provable) disables the imported set: collecting the
+ * drop and saving must not refuse (CEP_IMPORTED_UNMATCHED) and must keep the
+ * opaque neighbour verbatim; two drops sharing a position must not collapse
+ * into one owner. */
+static void test_runtime_id_zero_row_without_imported_set(void) {
+	struct archived_entity e[4] = {0};
+	for(int i = 0; i < 4; i++) {
+		e[i].kind = ARCHIVED_ENTITY_ITEM;
+		e[i].health = 5;
+		e[i].fire = -1;
+		e[i].data.item.item = (struct item_data) {.id = (uint16_t)(264 + i), .count = 3};
+		glm_vec3_copy((vec3) {3.25f + (float)i * 4.0f, 65.0f, 3.25f}, e[i].pos);
+	}
+	glm_vec3_copy(e[0].pos, e[3].pos); /* row 3: a second drop at row 0's spot */
+	e[1].source_id = 7;
+	void* arena = NULL;
+	struct nbt_list* list = chunk_entities_build(
+		&(struct chunk_entities) {.entities = e, .count = 4}, &arena);
+	assert(list);
+	nbt_node mod = {.type = TAG_INT, .name = "ModState", .payload.tag_int = 3};
+	struct nbt_list mod_wrap = {.data = &mod};
+	INIT_LIST_HEAD(&mod_wrap.entry);
+	list_add_tail(&mod_wrap.entry, &list_compound_at(list, 1)->payload.tag_compound->entry);
+	make_beta_record(list_compound_at(list, 2), true);
+	child_named(list_compound_at(list, 2), "OnGround")->payload.tag_byte = 2; /* opaque */
+	nbt_node* tree = reparse_entities(list);
+	list_del(&mod_wrap.entry);
+	chunk_entities_build_free(arena);
+	nbt_node* ents = child_named(tree, "Entities");
+	nbt_node* opaque = item_nbt_clone_lossless(list_compound_at(ents->payload.tag_list, 2));
+	assert(opaque);
+
+	struct chunk_entities live = {0};
+	assert(chunk_entities_parse(ents, 0, 0, &live) && live.count == 3);
+	assert(live.entities[0].source_id == 0 && live.entities[1].source_id == 7
+		&& live.entities[2].source_id == 0);
+	for(int scene = 0; scene < 2; scene++) {
+		struct chunk_entities cur = live;
+		struct archived_entity keep[3];
+		memcpy(keep, live.entities, sizeof(keep));
+		if(scene == 0) { /* drop 0 collected; drop 3 moved and got an id */
+			keep[0] = keep[1];
+			keep[1] = keep[2];
+			keep[1].source_id = 42;
+			keep[1].pos[0] += 0.5f;
+			cur.count = 2;
+		} else { /* both drops still lie on their shared spot, now with ids */
+			keep[0].source_id = 41;
+			keep[2].source_id = 42;
+		}
+		cur.entities = keep;
+		void* gen_arena = NULL;
+		struct nbt_list* gen = chunk_entities_build(&cur, &gen_arena);
+		assert(gen);
+		nbt_node gen_node = {.type = TAG_LIST, .name = "Entities", .payload.tag_list = gen};
+		nbt_node* merged = chunk_entities_preserve(ents, &gen_node, &cur, false, 0, 0);
+		R3_CHECK(merged && nbt_list_count(merged) == cur.count + 1,
+			"#2 scene %d: preserve %s, sub %d", scene, merged ? "wrong count" : "refused",
+			(int)chunk_entities_preserve_last_fail());
+		if(!merged) {
+			chunk_entities_build_free(gen_arena);
+			continue;
+		}
+		bool found = false, mod_kept = false;
+		for(size_t i = 0; i < nbt_list_count(merged); i++) {
+			nbt_node* c = list_compound_at(merged->payload.tag_list, i);
+			found = found || item_nbt_equal(c, opaque);
+			mod_kept = mod_kept || child_named(c, "ModState");
+		}
+		assert(found && mod_kept);
+		/* Reload what was saved (from bytes, as the region read does): every
+		 * live entity once, the opaque row still not loaded. */
+		nbt_node* saved = reparse_entities(merged->payload.tag_list);
+		struct chunk_entities back = {0};
+		R3_CHECK(chunk_entities_parse(child_named(saved, "Entities"), 0, 0, &back)
+			&& back.count == cur.count, "#2 scene %d: reload has %zu of %zu live",
+			scene, back.count, cur.count);
+		chunk_entities_free(&back);
+		nbt_free(saved);
+		nbt_free(merged);
+		chunk_entities_build_free(gen_arena);
+	}
+	chunk_entities_free(&live);
+	nbt_free(opaque);
+	nbt_free(tree);
+}
+
 static void test_beta_supported_species_set(void) {
 	const int ids[] = {
 		MONSTER_SPIDER, MONSTER_COW, MONSTER_SQUID,
@@ -218,13 +634,12 @@ static void test_beta_supported_species_set(void) {
 	struct chunk_entities stationary = {.entities = old, .count = 6};
 
 	/* Every species-specific scalar is part of the exact-owned certificate.
-	 * Invalid values must abort the recovery-cohort pre-scan, even at unchanged
-	 * positions, instead of normalizing state and deleting the originals. */
+	 * An invalid value makes the row unwritable: DUPCLASS keeps it out of the
+	 * runtime and byte-exact on disk, never normalized away or deleted. */
 	nbt_node* saddle = child_named(list_compound_at(old_list, 3), "Saddle");
 	assert(saddle);
 	saddle->payload.tag_byte = 2;
-	assert(!chunk_entities_preserve(
-		&old_node, &stationary_node, &stationary, false, 0, 0));
+	assert_unwritable_opaque(&old_node, list_compound_at(old_list, 3));
 	/* Arbitrary, partial, or malformed CaveWii markers are not provenance and
 	 * cannot let an invalid Beta scalar reach the normalizing Pos rewrite. */
 	nbt_node marker = {
@@ -234,10 +649,7 @@ static void test_beta_supported_species_set(void) {
 	INIT_LIST_HEAD(&marker_wrap.entry);
 	list_add_tail(&marker_wrap.entry,
 		&list_compound_at(old_list, 3)->payload.tag_compound->entry);
-	assert(!chunk_entities_preserve(
-		&old_node, &stationary_node, &stationary, false, 0, 0));
-	assert(!chunk_entities_preserve(
-		&old_node, &new_node, &snapshot, false, 0, 0));
+	assert_unwritable_opaque(&old_node, list_compound_at(old_list, 3));
 	list_del(&marker_wrap.entry);
 
 	marker.name = "CaveWiiRuntimeId";
@@ -245,8 +657,7 @@ static void test_beta_supported_species_set(void) {
 	marker.payload.tag_long = 1234;
 	list_add_tail(&marker_wrap.entry,
 		&list_compound_at(old_list, 3)->payload.tag_compound->entry);
-	assert(!chunk_entities_preserve(
-		&old_node, &stationary_node, &stationary, false, 0, 0));
+	assert_unwritable_opaque(&old_node, list_compound_at(old_list, 3));
 	list_del(&marker_wrap.entry);
 
 	nbt_node runtime_marker = {
@@ -297,8 +708,7 @@ static void test_beta_supported_species_set(void) {
 	runtime_marker.payload.tag_string = "1234";
 	list_add_tail(&runtime_wrap.entry,
 		&list_compound_at(old_list, 3)->payload.tag_compound->entry);
-	assert(!chunk_entities_preserve(
-		&old_node, &stationary_node, &stationary, false, 0, 0));
+	assert_unwritable_opaque(&old_node, list_compound_at(old_list, 3));
 	list_del(&runtime_wrap.entry);
 	saddle->payload.tag_byte = 1;
 
@@ -306,12 +716,10 @@ static void test_beta_supported_species_set(void) {
 	nbt_node* sheared = child_named(list_compound_at(old_list, 4), "Sheared");
 	assert(color && sheared);
 	color->payload.tag_byte = 16;
-	assert(!chunk_entities_preserve(
-		&old_node, &stationary_node, &stationary, false, 0, 0));
+	assert_unwritable_opaque(&old_node, list_compound_at(old_list, 4));
 	color->payload.tag_byte = 12;
 	sheared->payload.tag_byte = 2;
-	assert(!chunk_entities_preserve(
-		&old_node, &stationary_node, &stationary, false, 0, 0));
+	assert_unwritable_opaque(&old_node, list_compound_at(old_list, 4));
 	sheared->payload.tag_byte = 1;
 
 	nbt_node* angry = child_named(list_compound_at(old_list, 5), "Angry");
@@ -319,31 +727,34 @@ static void test_beta_supported_species_set(void) {
 	nbt_node* owner = child_named(list_compound_at(old_list, 5), "Owner");
 	assert(angry && sitting && owner);
 	angry->payload.tag_byte = 2;
-	assert(!chunk_entities_preserve(
-		&old_node, &stationary_node, &stationary, false, 0, 0));
+	assert_unwritable_opaque(&old_node, list_compound_at(old_list, 5));
 	angry->payload.tag_byte = 1;
 	sitting->payload.tag_byte = 2;
-	assert(!chunk_entities_preserve(
-		&old_node, &stationary_node, &stationary, false, 0, 0));
+	assert_unwritable_opaque(&old_node, list_compound_at(old_list, 5));
 	sitting->payload.tag_byte = 0;
 	char* saved_owner = owner->payload.tag_string;
 	owner->payload.tag_string =
 		"owner-name-that-does-not-fit-the-runtime-wolf-owner-buffer";
-	assert(!chunk_entities_preserve(
-		&old_node, &stationary_node, &stationary, false, 0, 0));
+	assert_unwritable_opaque(&old_node, list_compound_at(old_list, 5));
 	owner->payload.tag_string = saved_owner;
 
 	/* A duplicate species tag is not an exact schema even when both values are
 	 * individually valid. */
 	nbt_node duplicate_saddle = {
-		.type = TAG_BYTE, .name = "Saddle", .payload.tag_byte = 1,
+		.type = TAG_BYTE, .name = "Saddle", .payload.tag_byte = 0,
 	};
 	struct nbt_list duplicate_wrap = {.data = &duplicate_saddle};
 	INIT_LIST_HEAD(&duplicate_wrap.entry);
 	list_add_tail(&duplicate_wrap.entry,
 		&list_compound_at(old_list, 3)->payload.tag_compound->entry);
-	assert(!chunk_entities_preserve(
-		&old_node, &stationary_node, &stationary, false, 0, 0));
+	/* DUPCLASS 2/2: Beta keeps the last Saddle (0): an unsaddled pig. */
+	struct chunk_entities last = {0};
+	assert_beta_last_wins(&old_node, &last);
+	assert(!last.entities[3].data.monster.saddled);
+	chunk_entities_free(&last);
+	/* A repeated key whose LAST value is invalid stays unwritable. */
+	duplicate_saddle.payload.tag_byte = 2;
+	assert_unwritable_opaque(&old_node, list_compound_at(old_list, 3));
 	list_del(&duplicate_wrap.entry);
 	chunk_entities_build_free(stationary_arena);
 	chunk_entities_build_free(new_arena);
@@ -367,6 +778,10 @@ static void make_beta_arrow(nbt_node* compound) {
 		{"shake", "shake", TAG_BYTE, 5},
 		{"player", "player", TAG_BYTE, 0},
 	};
+	/* SAVE-C: the codec now writes Beta's common Air for arrows itself
+	 * (Entity.java:838); set that one instead of renaming CaveWiiType. */
+	if(child_named(compound, "Air"))
+		fields[0].from = "Air";
 	for(size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
 		nbt_node* n = child_named(compound, fields[i].from);
 		assert(n);
@@ -504,8 +919,11 @@ static void test_beta_mob_fire_and_unowned_fail_closed(void) {
 		&old_node, &new_node, &current, false, 0, 0);
 	assert(merged && item_nbt_equal(merged, &new_node));
 	nbt_free(merged);
-	/* A moved parse-admitted mob with an unknown field is equally unsafe: the
-	 * preserving fallback must refuse rather than retain old + append current. */
+	/* SAVE-C: a moved pure-Beta mob carrying a key Beta does not know (a
+	 * plugin/server field) saves exactly like Beta: Entity.readFromNBT never
+	 * reads it (Entity.java:843-874) and ChunkLoader writes a fresh compound
+	 * (ChunkLoader.java:150-165), so the moved row is regenerated without it.
+	 * (Before SAVE-C this refused the whole chunk save.) */
 	nbt_node mob_unknown = {
 		.type = TAG_INT, .name = "ModState", .payload.tag_int = 77,
 	};
@@ -513,8 +931,10 @@ static void test_beta_mob_fire_and_unowned_fail_closed(void) {
 	INIT_LIST_HEAD(&mob_unknown_wrap.entry);
 	list_add_tail(&mob_unknown_wrap.entry,
 		&list_compound_at(old_list, 0)->payload.tag_compound->entry);
-	assert(!chunk_entities_preserve(
-		&old_node, &new_node, &current, false, 0, 0));
+	merged = chunk_entities_preserve(
+		&old_node, &new_node, &current, false, 0, 0);
+	assert(merged && item_nbt_equal(merged, &new_node));
+	nbt_free(merged);
 	list_del(&mob_unknown_wrap.entry);
 	const char* required_timers[] = {"HurtTime", "DeathTime", "AttackTime"};
 	for(size_t i = 0; i < sizeof(required_timers) / sizeof(required_timers[0]); i++) {
@@ -531,17 +951,18 @@ static void test_beta_mob_fire_and_unowned_fail_closed(void) {
 		}
 		assert(removed);
 		list_del(&removed->entry);
-		assert(!chunk_entities_preserve(
-			&old_node, &new_node, &current, false, 0, 0));
+		assert_unwritable_opaque(&old_node, list_compound_at(old_list, 0));
 		list_add_tail(&removed->entry,
 			&list_compound_at(old_list, 0)->payload.tag_compound->entry);
 	}
 	chunk_entities_build_free(new_arena);
 	chunk_entities_build_free(old_arena);
 
-	/* A parseable known row with an unknown outer field is not owned. Once it
-	 * moves and loses its unique preserving match, fail the checkpoint instead
-	 * of keeping the old ghost and appending a second live copy. */
+	/* SAVE-C: a parseable known row with an unknown outer field (a Bukkit
+	 * WorldUUID, a plugin key) is owned like Beta owns it: Beta never reads
+	 * the key (Entity.java:843-874) and rewrites the entity fresh
+	 * (ChunkLoader.java:150-165). Once it moves, the row is regenerated from
+	 * the live entity -- no ghost, no second copy, no refused checkpoint. */
 	struct archived_entity old_item = {0};
 	old_item.kind = ARCHIVED_ENTITY_ITEM;
 	old_item.source_id = 8;
@@ -576,43 +997,48 @@ static void test_beta_mob_fire_and_unowned_fail_closed(void) {
 	current = (struct chunk_entities) {
 		.entities = &moved_item, .count = 1,
 	};
-	assert(!chunk_entities_preserve(
-		&old_node, &new_node, &current, false, 0, 0));
-	/* Duplicate known names and unknown nested Item payload bytes are also
-	 * outside the exact-owned schema and remain fail-closed after movement. */
+	merged = chunk_entities_preserve(
+		&old_node, &new_node, &current, false, 0, 0);
+	assert(merged && item_nbt_equal(merged, &new_node));
+	nbt_free(merged);
+	/* A duplicate known name loads as Beta reads it (last wins). */
 	unknown.name = "Age";
 	unknown.type = TAG_SHORT;
-	unknown.payload.tag_short = 250;
-	assert(!chunk_entities_preserve(
-		&old_node, &new_node, &current, false, 0, 0));
+	unknown.payload.tag_short = 300;
+	/* DUPCLASS 2/2: Beta keeps the last Age (300) and saves it fresh. */
+	struct chunk_entities last = {0};
+	assert_beta_last_wins(&old_node, &last);
+	assert(last.entities[0].data.item.age == 300);
+	chunk_entities_free(&last);
 	list_del(&unknown_wrap.entry);
 	unknown.name = "ModItemState";
 	unknown.type = TAG_INT;
 	unknown.payload.tag_int = 9;
 	list_add_tail(&unknown_wrap.entry,
 		&child_named(old_compound, "Item")->payload.tag_compound->entry);
-	assert(!chunk_entities_preserve(
-		&old_node, &new_node, &current, false, 0, 0));
+	/* SAVE-C: extra Item keys (a later version's tag/ench) are the stack's
+	 * import template, which the live entity carries; Beta reads only
+	 * id/Count/Damage (ItemStack.java:103-108). The moved row saves. */
+	merged = chunk_entities_preserve(
+		&old_node, &new_node, &current, false, 0, 0);
+	assert(merged && item_nbt_equal(merged, &new_node));
+	nbt_free(merged);
 	list_del(&unknown_wrap.entry);
 	nbt_node* age = child_named(old_compound, "Age");
 	age->payload.tag_short = -1;
-	assert(!chunk_entities_preserve(
-		&old_node, &new_node, &current, false, 0, 0));
+	assert_unwritable_opaque(&old_node, old_compound);
 	age->payload.tag_short = 250;
 	nbt_node* health = child_named(old_compound, "Health");
 	health->payload.tag_short = 0;
-	assert(!chunk_entities_preserve(
-		&old_node, &new_node, &current, false, 0, 0));
+	assert_unwritable_opaque(&old_node, old_compound);
 	health->payload.tag_short = 5;
 	nbt_node* on_ground = child_named(old_compound, "OnGround");
 	on_ground->payload.tag_byte = 2;
-	assert(!chunk_entities_preserve(
-		&old_node, &new_node, &current, false, 0, 0));
+	assert_unwritable_opaque(&old_node, old_compound);
 	on_ground->payload.tag_byte = 0;
 	nbt_node* fall = child_named(old_compound, "FallDistance");
 	fall->payload.tag_float = NAN;
-	assert(!chunk_entities_preserve(
-		&old_node, &new_node, &current, false, 0, 0));
+	assert_unwritable_opaque(&old_node, old_compound);
 	chunk_entities_build_free(new_arena);
 	chunk_entities_build_free(old_arena);
 }
@@ -1547,8 +1973,438 @@ static void test_writer_has_no_legacy_608_cap(void) {
 	free(records);
 }
 
+/* C35 IMPPROJ: exact pure-Beta PrimedTnt / FallingSand / Snowball rows (and
+ * the Egg / Fireball ids Beta itself never loads), built as raw Beta NBT bytes
+ * so nothing CaveWii-shaped leaks in. Beta tag shapes [McBetaCpp/srcorigjava]:
+ * Entity.writeToNBT :825-841 (Pos/Motion doubles, Rotation floats,
+ * FallDistance, Fire, Air, OnGround), EntityTNTPrimed.java:89-97 (Fuse byte,
+ * read signed), EntityFallingSand.java:94-102 (Tile byte, read & 0xff),
+ * EntitySnowball.java:236-254 (xTile/yTile/zTile short, inTile/shake/
+ * inGround byte). */
+struct c35_bytes { uint8_t b[512]; size_t n; };
+static void c35_put(struct c35_bytes* r, uint64_t v, int bytes) {
+	assert(r->n + (size_t)bytes <= sizeof(r->b));
+	for(int i = bytes - 1; i >= 0; i--)
+		r->b[r->n++] = (uint8_t)(v >> (8 * i));
+}
+static void c35_name(struct c35_bytes* r, uint8_t type, const char* name) {
+	c35_put(r, type, 1);
+	c35_put(r, strlen(name), 2);
+	for(const char* c = name; *c; c++)
+		c35_put(r, (uint8_t)*c, 1);
+}
+static void c35_double(struct c35_bytes* r, double d) {
+	uint64_t u;
+	memcpy(&u, &d, sizeof(u));
+	c35_put(r, u, 8);
+}
+static void c35_float(struct c35_bytes* r, float f) {
+	uint32_t u;
+	memcpy(&u, &f, sizeof(u));
+	c35_put(r, u, 4);
+}
+struct c35_tag { const char* name; uint8_t type; int value; };
+/* Root { Entities: [ {id, Pos, Motion, Rotation, FallDistance, Fire, Air,
+ * OnGround, <class tags>} ] } in Beta's own key order. */
+static nbt_node* c35_beta_row(const char* id, double y, double vy,
+							  const struct c35_tag* tags, size_t ntags) {
+	struct c35_bytes r = {0};
+	c35_name(&r, TAG_COMPOUND, "");
+	c35_name(&r, TAG_LIST, "Entities");
+	c35_put(&r, TAG_COMPOUND, 1);
+	c35_put(&r, 1, 4);
+	c35_name(&r, TAG_STRING, "id");
+	c35_put(&r, strlen(id), 2);
+	for(const char* c = id; *c; c++)
+		c35_put(&r, (uint8_t)*c, 1);
+	c35_name(&r, TAG_LIST, "Pos");
+	c35_put(&r, TAG_DOUBLE, 1); c35_put(&r, 3, 4);
+	c35_double(&r, 8.25); c35_double(&r, y); c35_double(&r, 8.75);
+	c35_name(&r, TAG_LIST, "Motion");
+	c35_put(&r, TAG_DOUBLE, 1); c35_put(&r, 3, 4);
+	c35_double(&r, 0.0); c35_double(&r, vy); c35_double(&r, 0.0);
+	c35_name(&r, TAG_LIST, "Rotation");
+	c35_put(&r, TAG_FLOAT, 1); c35_put(&r, 2, 4);
+	c35_float(&r, 0.0f); c35_float(&r, 0.0f);
+	c35_name(&r, TAG_FLOAT, "FallDistance"); c35_float(&r, 0.0f);
+	c35_name(&r, TAG_SHORT, "Fire"); c35_put(&r, (uint16_t)-1, 2);
+	c35_name(&r, TAG_SHORT, "Air"); c35_put(&r, 300, 2);
+	c35_name(&r, TAG_BYTE, "OnGround"); c35_put(&r, 0, 1);
+	for(size_t i = 0; i < ntags; i++) {
+		c35_name(&r, tags[i].type, tags[i].name);
+		c35_put(&r, (uint64_t)(int64_t)tags[i].value,
+				tags[i].type == TAG_SHORT ? 2 : 1);
+	}
+	c35_put(&r, 0, 1); /* TAG_End: entity compound */
+	c35_put(&r, 0, 1); /* TAG_End: root */
+	nbt_node* root = nbt_parse(r.b, r.n);
+	assert(root);
+	return root;
+}
+static const nbt_node* c35_child(const nbt_node* comp, const char* name) {
+	return child_named((nbt_node*)comp, name);
+}
+static nbt_node* c35_list(nbt_node* root) {
+	nbt_node* list = child_named(root, "Entities");
+	assert(list && list->type == TAG_LIST);
+	return list;
+}
+
+struct c35_case {
+	const char* name;
+	const char* id;
+	struct c35_tag tags[6];
+	size_t ntags;
+	bool live; /* Beta loads it AND CaveWii can write it back */
+};
+
+static void test_c35_beta_projectiles(void) {
+	static const struct c35_case cases[] = {
+		{"tnt_fuse80", "PrimedTnt", {{"Fuse", TAG_BYTE, 80}}, 1, true},
+		/* EntityTNTPrimed.java:96 fuse = getByte("Fuse") (signed);
+		 * onUpdate :67 explodes (post-decrement test, <= 0) on the first tick for
+		 * 0 and for any negative value alike: -5 loads as 0. */
+		{"tnt_fuse0", "PrimedTnt", {{"Fuse", TAG_BYTE, 0}}, 1, true},
+		{"tnt_fuse-5", "PrimedTnt", {{"Fuse", TAG_BYTE, -5}}, 1, true},
+		/* r2: any positive byte counts down (server_entity_archive_kind
+		 * now archives Beta's whole byte range). */
+		{"tnt_fuse127", "PrimedTnt", {{"Fuse", TAG_BYTE, 127}}, 1, true},
+		{"sand_tile12", "FallingSand", {{"Tile", TAG_BYTE, 12}}, 1, true},
+		{"gravel_tile13", "FallingSand", {{"Tile", TAG_BYTE, 13}}, 1, true},
+		/* EntityFallingSand.java:55-59: Tile 0 dies on its first update
+		 * (live, then gone). Any block whose class keeps Block's default
+		 * placement rule falls and lands like sand (stone). A torch
+		 * (BlockTorch.canPlaceBlockAt) has its own rule: opaque for now.
+		 * Tile 200 names no block: Beta NPEs rendering/landing it
+		 * (RenderFallingSand, World.canBlockBePlacedAt). */
+		{"sand_tile0", "FallingSand", {{"Tile", TAG_BYTE, 0}}, 1, true},
+		{"stone_tile1", "FallingSand", {{"Tile", TAG_BYTE, 1}}, 1, true},
+		{"torch_tile50", "FallingSand", {{"Tile", TAG_BYTE, 50}}, 1, false},
+		/* C41 FALLTEX: the falling render is Beta's for all 57
+		 * default-placement ids (tests/test_falling_block_render.c), so the
+		 * 18 ids C35 r4/r5 hid load live again. */
+		{"web_tile30", "FallingSand", {{"Tile", TAG_BYTE, 30}}, 1, true},
+		{"dispenser_tile23", "FallingSand", {{"Tile", TAG_BYTE, 23}}, 1, true},
+		{"bed_tile26", "FallingSand", {{"Tile", TAG_BYTE, 26}}, 1, true},
+		{"grass_tile2", "FallingSand", {{"Tile", TAG_BYTE, 2}}, 1, true},
+		{"log_tile17", "FallingSand", {{"Tile", TAG_BYTE, 17}}, 1, true},
+		{"leaves_tile18", "FallingSand", {{"Tile", TAG_BYTE, 18}}, 1, true},
+		{"piston_tile29", "FallingSand", {{"Tile", TAG_BYTE, 29}}, 1, true},
+		{"sticky_tile33", "FallingSand", {{"Tile", TAG_BYTE, 33}}, 1, true},
+		{"water_tile8", "FallingSand", {{"Tile", TAG_BYTE, 8}}, 1, true},
+		{"water_tile9", "FallingSand", {{"Tile", TAG_BYTE, 9}}, 1, true},
+		{"lava_tile10", "FallingSand", {{"Tile", TAG_BYTE, 10}}, 1, true},
+		{"lava_tile11", "FallingSand", {{"Tile", TAG_BYTE, 11}}, 1, true},
+		{"step_tile44", "FallingSand", {{"Tile", TAG_BYTE, 44}}, 1, true},
+		{"farmland_tile60", "FallingSand", {{"Tile", TAG_BYTE, 60}}, 1, true},
+		{"furnace_tile61", "FallingSand", {{"Tile", TAG_BYTE, 61}}, 1, true},
+		{"furnace_lit_tile62", "FallingSand", {{"Tile", TAG_BYTE, 62}}, 1, true},
+		{"sign_tile63", "FallingSand", {{"Tile", TAG_BYTE, 63}}, 1, true},
+		{"wallsign_tile68", "FallingSand", {{"Tile", TAG_BYTE, 68}}, 1, true},
+		{"portal_tile90", "FallingSand", {{"Tile", TAG_BYTE, 90}}, 1, true},
+		{"unknown_tile200", "FallingSand", {{"Tile", TAG_BYTE, -56}}, 1, false},
+		{"snowball", "Snowball", {{"xTile", TAG_SHORT, -1},
+			{"yTile", TAG_SHORT, -1}, {"zTile", TAG_SHORT, -1},
+			{"inTile", TAG_BYTE, 0}, {"shake", TAG_BYTE, 0},
+			{"inGround", TAG_BYTE, 0}}, 6, true},
+		/* EntitySnowball.java:124-146: inGround=1 sits on its tile, shake
+		 * counts down; both live since r2. */
+		{"snowball_inground", "Snowball", {{"xTile", TAG_SHORT, 8},
+			{"yTile", TAG_SHORT, 63}, {"zTile", TAG_SHORT, 8},
+			{"inTile", TAG_BYTE, 1}, {"shake", TAG_BYTE, 0},
+			{"inGround", TAG_BYTE, 1}}, 6, true},
+		{"snowball_shake", "Snowball", {{"xTile", TAG_SHORT, -1},
+			{"yTile", TAG_SHORT, -1}, {"zTile", TAG_SHORT, -1},
+			{"inTile", TAG_BYTE, 0}, {"shake", TAG_BYTE, 5},
+			{"inGround", TAG_BYTE, 0}}, 6, true},
+		/* EntityList.java:130-153 maps no "Egg" and no "Fireball": Beta's
+		 * createEntityFromNBT skips both (:77-83). */
+		{"egg", "Egg", {{"xTile", TAG_SHORT, -1}, {"yTile", TAG_SHORT, -1},
+			{"zTile", TAG_SHORT, -1}, {"inTile", TAG_BYTE, 0},
+			{"shake", TAG_BYTE, 0}, {"inGround", TAG_BYTE, 0}}, 6, false},
+		{"fireball", "Fireball", {{"xTile", TAG_SHORT, -1},
+			{"yTile", TAG_SHORT, -1}, {"zTile", TAG_SHORT, -1},
+			{"inTile", TAG_BYTE, 0}, {"shake", TAG_BYTE, 0},
+			{"inGround", TAG_BYTE, 0}}, 6, false},
+	};
+	const size_t ncases = sizeof(cases) / sizeof(cases[0]);
+	size_t wrong = 0;
+	for(size_t c = 0; c < ncases; c++) {
+		nbt_node* root = c35_beta_row(cases[c].id, 100.5, -0.25,
+									  cases[c].tags, cases[c].ntags);
+		struct chunk_entities live = {0};
+		assert(chunk_entities_parse(c35_list(root), 0, 0, &live));
+		printf("C35 %s live=%zu (want %d)\n", cases[c].name, live.count,
+			   cases[c].live ? 1 : 0);
+		if(live.count != (cases[c].live ? 1u : 0u))
+			wrong++;
+		chunk_entities_free(&live);
+		nbt_free(root);
+	}
+	if(wrong) {
+		fprintf(stderr, "C35 RED: %zu of %zu cases load wrong\n", wrong,
+				ncases);
+		assert(!"C35 imported projectile admission");
+	}
+
+	for(size_t c = 0; c < ncases; c++) {
+		nbt_node* root = c35_beta_row(cases[c].id, 100.5, -0.25,
+									  cases[c].tags, cases[c].ntags);
+		nbt_node* old = c35_list(root);
+		struct chunk_entities live = {0};
+		assert(chunk_entities_parse(old, 0, 0, &live));
+		if(!cases[c].live) {
+			/* DUPCLASS: not live -> kept verbatim, never refused. */
+			struct nbt_list empty = {.data = &(nbt_node) {.type = TAG_COMPOUND}};
+			INIT_LIST_HEAD(&empty.entry);
+			nbt_node empty_node = {.type = TAG_LIST, .name = "Entities",
+				.payload.tag_list = &empty};
+			struct chunk_entities none = {0};
+			nbt_node* merged = chunk_entities_preserve(old, &empty_node, &none,
+													   false, 0, 0);
+			assert(merged && nbt_eq(merged, old));
+			nbt_free(merged);
+			nbt_free(root);
+			continue;
+		}
+		const struct archived_entity* e = &live.entities[0];
+		assert(e->source_id == 0 && feq(e->pos[1], 100.5f)
+			   && feq(e->vel[1], -0.25f) && e->fire == -1 && e->air == 300);
+		int value = cases[c].tags[0].value;
+		if(e->kind == ARCHIVED_ENTITY_PRIMED_TNT)
+			assert((int)e->data.primed_tnt.fuse == (value < 0 ? 0 : value)
+				   && !e->data.primed_tnt.explosion_pending
+				   && !e->data.primed_tnt.legacy_block_backed);
+		else if(e->kind == ARCHIVED_ENTITY_FALLING_SAND)
+			assert(e->data.falling_sand.block_id == (uint8_t)value);
+		else {
+			/* EntitySnowball.java:236-254: the thrower is not persisted
+			 * (null owner, never the host's id 0); ticksInAir restarts. */
+			assert(e->kind == ARCHIVED_ENTITY_SNOWBALL);
+			assert(e->data.egg.owner_source_id == UINT32_MAX
+				   && e->data.egg.age == 0);
+		}
+
+		/* Unchanged: the exact Beta bytes are kept (retain plan). */
+		void* arena = NULL;
+		struct nbt_list* gen = chunk_entities_build(&live, &arena);
+		assert(gen);
+		nbt_node gen_node = {.type = TAG_LIST, .name = "Entities",
+			.payload.tag_list = gen};
+		nbt_node* merged = chunk_entities_preserve(old, &gen_node, &live,
+												   false, 0, 0);
+		assert(merged && nbt_eq(merged, old));
+		nbt_free(merged);
+		chunk_entities_build_free(arena);
+
+		/* Changed (one Beta tick later): regenerated Beta-shaped, reload
+		 * equal. */
+		struct archived_entity moved = *e;
+		moved.source_id = 77;
+		moved.pos[1] -= 0.5f;
+		if(moved.kind == ARCHIVED_ENTITY_PRIMED_TNT && moved.data.primed_tnt.fuse > 0)
+			moved.data.primed_tnt.fuse--;
+		struct chunk_entities cur = {.entities = &moved, .count = 1};
+		arena = NULL;
+		gen = chunk_entities_build(&cur, &arena);
+		assert(gen);
+		gen_node.payload.tag_list = gen;
+		merged = chunk_entities_preserve(old, &gen_node, &cur, false, 0, 0);
+		assert(merged && nbt_list_count(merged) == 1);
+		const nbt_node* row = list_compound_at(merged->payload.tag_list, 0);
+		static const struct { const char* name; nbt_type type; } common[] = {
+			{"id", TAG_STRING}, {"Pos", TAG_LIST}, {"Motion", TAG_LIST},
+			{"Rotation", TAG_LIST}, {"FallDistance", TAG_FLOAT},
+			{"Fire", TAG_SHORT}, {"Air", TAG_SHORT}, {"OnGround", TAG_BYTE},
+		};
+		for(size_t k = 0; k < sizeof(common) / sizeof(common[0]); k++) {
+			const nbt_node* n = c35_child(row, common[k].name);
+			assert(n && n->type == common[k].type);
+		}
+		for(size_t k = 0; k < cases[c].ntags; k++) {
+			const nbt_node* n = c35_child(row, cases[c].tags[k].name);
+			assert(n && n->type == cases[c].tags[k].type);
+			int want = cases[c].tags[k].value;
+			if(!strcmp(cases[c].tags[k].name, "Fuse"))
+				want = moved.data.primed_tnt.fuse;
+			assert((n->type == TAG_SHORT ? n->payload.tag_short
+										 : n->payload.tag_byte) == want);
+		}
+		assert(c35_child(row, "Fire")->payload.tag_short == -1
+			   && c35_child(row, "Air")->payload.tag_short == 300);
+		struct chunk_entities back = {0};
+		assert(chunk_entities_parse(merged, 0, 0, &back) && back.count == 1);
+		assert(back.entities[0].kind == moved.kind
+			   && back.entities[0].source_id == 77
+			   && feq(back.entities[0].pos[1], moved.pos[1])
+			   && memcmp(&back.entities[0].data, &moved.data,
+						 sizeof(moved.data)) == 0);
+		chunk_entities_free(&back);
+		nbt_free(merged);
+		chunk_entities_build_free(arena);
+		chunk_entities_free(&live);
+		nbt_free(root);
+	}
+	printf("C35 imported PrimedTnt/FallingSand/Snowball: live, Beta-shaped, reload equal\n");
+
+	/* A CaveWii snowball saved before C35 (no Beta tile tags) is still
+	 * byte-proven, so its departure saves (never CEP_NATIVE_UNSAFE). */
+	struct archived_entity sb = {0};
+	sb.kind = ARCHIVED_ENTITY_SNOWBALL;
+	sb.source_id = 9;
+	glm_vec3_copy((vec3) {8.25f, 100.5f, 8.75f}, sb.pos);
+	sb.air = 300;
+	sb.data.egg.age = 3;
+	void* arena = NULL;
+	struct nbt_list* pre = chunk_entities_build(
+		&(struct chunk_entities) {.entities = &sb, .count = 1}, &arena);
+	assert(pre);
+	nbt_node* rec = list_compound_at(pre, 0);
+	struct list_head *pos, *next;
+	list_for_each_safe(pos, next, &rec->payload.tag_compound->entry) {
+		nbt_node* n = list_entry(pos, struct nbt_list, entry)->data;
+		if(n && n->name && (!strcmp(n->name, "xTile") || !strcmp(n->name, "yTile")
+			|| !strcmp(n->name, "zTile") || !strcmp(n->name, "inTile")
+			|| !strcmp(n->name, "shake") || !strcmp(n->name, "inGround")))
+			list_del(pos);
+	}
+	nbt_node pre_node = {.type = TAG_LIST, .name = "Entities",
+		.payload.tag_list = pre};
+	struct nbt_list empty = {.data = &(nbt_node) {.type = TAG_COMPOUND}};
+	INIT_LIST_HEAD(&empty.entry);
+	nbt_node empty_node = {.type = TAG_LIST, .name = "Entities",
+		.payload.tag_list = &empty};
+	struct chunk_entities none = {0};
+	nbt_node* gone = chunk_entities_preserve(&pre_node, &empty_node, &none,
+											 true, 0, 0);
+	assert(gone && nbt_list_count(gone) == 0);
+	nbt_free(gone);
+	chunk_entities_build_free(arena);
+}
+
+/* C40 BETAFAT gap 1: a real Beta 1.7.3 server world holds Boats and
+ * PigZombies with FallDistance far above 4096 (a boat bobbing on water and a
+ * pig zombie floating in a lava sea never land, so Entity.updateFallState
+ * keeps adding to it, Entity.java:534-547). Beta reads the float as is
+ * (Entity.java:868 getFloat, no range) and writes it back (Entity.java:836).
+ * Values quoted from BetaFat: Boat chunk (-3,-7) FallDistance 15870.177734375,
+ * PigZombie Nether chunk (-2,-5) FallDistance 220377.0 with Fire 1. */
+struct c40_case {
+	const char* name;
+	const char* id;
+	float fall;
+	bool live;
+};
+
+static void test_c40_beta_fall_distance(void) {
+	static const struct c35_tag pig_tags[] = {
+		{"Anger", TAG_SHORT, 0}, {"Health", TAG_SHORT, 15},
+		{"HurtTime", TAG_SHORT, 0}, {"DeathTime", TAG_SHORT, 0},
+		{"AttackTime", TAG_SHORT, 0},
+	};
+	const struct c40_case cases[] = {
+		{"boat_fall15870", "Boat", 15870.177734375f, true},
+		{"boat_fall26398", "Boat", 26398.16015625f, true},
+		{"pigzombie_fall220377", "PigZombie", 220377.0f, true},
+		{"pigzombie_fall223132", "PigZombie", 223132.015625f, true},
+		/* Not a finite value Beta could have accumulated: stays opaque
+		 * (infinity, not NaN, so nbt_eq can prove the verbatim keep). */
+		{"boat_fall_inf", "Boat", INFINITY, false},
+		/* (int)ceilf(f - 3) (combat.h mob/player fall damage) is defined
+		 * only below 2^31; Java's (int) saturates there, C does not. */
+		{"pigzombie_fall3e9", "PigZombie", 3.0e9f, false},
+	};
+	const size_t ncases = sizeof(cases) / sizeof(cases[0]);
+	size_t wrong = 0;
+	for(size_t c = 0; c < ncases; c++) {
+		bool pig = !strcmp(cases[c].id, "PigZombie");
+		nbt_node* root = c35_beta_row(cases[c].id, 31.4386180759,
+			-0.0306094988782428, pig ? pig_tags : NULL, pig ? 5 : 0);
+		nbt_node* old = c35_list(root);
+		nbt_node* row = list_compound_at(old->payload.tag_list, 0);
+		child_named(row, "FallDistance")->payload.tag_float = cases[c].fall;
+		if(pig)
+			child_named(row, "Fire")->payload.tag_short = 1;
+		struct chunk_entities live = {0};
+		assert(chunk_entities_parse(old, 0, 0, &live));
+		printf("C40 %s live=%zu (want %d)\n", cases[c].name, live.count,
+			   cases[c].live ? 1 : 0);
+		if(live.count != (cases[c].live ? 1u : 0u)) {
+			wrong++;
+			chunk_entities_free(&live);
+			nbt_free(root);
+			continue;
+		}
+		if(!cases[c].live) {
+			/* DUPCLASS: not live -> kept verbatim, never refused. */
+			struct nbt_list empty = {.data = &(nbt_node) {.type = TAG_COMPOUND}};
+			INIT_LIST_HEAD(&empty.entry);
+			nbt_node empty_node = {.type = TAG_LIST, .name = "Entities",
+				.payload.tag_list = &empty};
+			struct chunk_entities none = {0};
+			nbt_node* merged = chunk_entities_preserve(old, &empty_node, &none,
+													   false, 0, 0);
+			assert(merged && nbt_eq(merged, old));
+			nbt_free(merged);
+			chunk_entities_free(&live);
+			nbt_free(root);
+			continue;
+		}
+		const struct archived_entity* e = &live.entities[0];
+		assert(e->source_id == 0 && e->fall_distance == cases[c].fall);
+		assert(e->kind == (pig ? ARCHIVED_ENTITY_MONSTER : ARCHIVED_ENTITY_BOAT));
+
+		/* Unchanged: the exact Beta bytes are kept. */
+		void* arena = NULL;
+		struct nbt_list* gen = chunk_entities_build(&live, &arena);
+		assert(gen);
+		nbt_node gen_node = {.type = TAG_LIST, .name = "Entities",
+			.payload.tag_list = gen};
+		nbt_node* merged = chunk_entities_preserve(old, &gen_node, &live,
+												   false, 0, 0);
+		assert(merged && nbt_eq(merged, old));
+		nbt_free(merged);
+		chunk_entities_build_free(arena);
+
+		/* Changed: regenerated Beta-shaped with the same FallDistance, and
+		 * the reload is equal. */
+		struct archived_entity moved = *e;
+		moved.source_id = 77;
+		moved.pos[1] -= 0.5f;
+		if(moved.has_pos_d)
+			moved.pos_d[1] -= 0.5;
+		struct chunk_entities cur = {.entities = &moved, .count = 1};
+		arena = NULL;
+		gen = chunk_entities_build(&cur, &arena);
+		assert(gen);
+		gen_node.payload.tag_list = gen;
+		merged = chunk_entities_preserve(old, &gen_node, &cur, false, 0, 0);
+		assert(merged && nbt_list_count(merged) == 1);
+		const nbt_node* out = list_compound_at(merged->payload.tag_list, 0);
+		const nbt_node* f = c35_child(out, "FallDistance");
+		assert(f && f->type == TAG_FLOAT && f->payload.tag_float == cases[c].fall);
+		struct chunk_entities back = {0};
+		assert(chunk_entities_parse(merged, 0, 0, &back) && back.count == 1);
+		assert(back.entities[0].kind == moved.kind
+			   && back.entities[0].fall_distance == cases[c].fall);
+		chunk_entities_free(&back);
+		nbt_free(merged);
+		chunk_entities_build_free(arena);
+		chunk_entities_free(&live);
+		nbt_free(root);
+	}
+	if(wrong) {
+		fprintf(stderr, "C40 RED: %zu of %zu FallDistance cases load wrong\n",
+				wrong, ncases);
+		assert(!"C40 imported FallDistance admission");
+	}
+	printf("C40 imported Boat/PigZombie with Beta FallDistance: live, kept, reload equal\n");
+}
+
 int main(void) {
 	test_fixture_dir("test_region_entities_tmp", s_fixture_TMP_WORLD, sizeof s_fixture_TMP_WORLD);
+	test_c40_beta_fall_distance();
+	test_c35_beta_projectiles();
 	assert(region_archive_tile_entities_shape_valid(false, false, false));
 	assert(region_archive_tile_entities_shape_valid(false, false, true));
 	assert(!region_archive_tile_entities_shape_valid(true, false, false));
@@ -1583,6 +2439,12 @@ int main(void) {
 	assert(memcmp(sc.ids, loaded.ids, IDS_SIZE) == 0);
 	assert(memcmp(sc.metadata, loaded.metadata, NIB_SIZE) == 0);
 
+	test_runtime_id_zero_row_in_imported_chunk();
+	test_normalise_oom_never_reclassifies();
+	test_capture_oom_never_reclassifies();
+	test_template_table_unavailable_is_oom();
+	test_runtime_id_zero_row_without_imported_set();
+	assert(s_r3_fail == 0);
 	test_malformed_record_is_skipped(&input);
 	test_structural_nonempty_survives_unknown_record_filter();
 	test_parse_attempts_are_bounded(&input);

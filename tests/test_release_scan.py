@@ -27,12 +27,12 @@ TREE = {"LICENSE": b"MIT\n", "LICENSES/greatest.txt": b"ISC\n", "third_party/gre
         b"#define MAX_TOKEN_LEN 64\nstatic const float DWELL = 0.0125F; // World.java:169 clock seed\n"
         b"void f(struct cfg *c) { c->password = getenv(\"CW_PW\"); c->api_key = c->password_len; }\n",
         "docs/notes.md": b"Cite `BlockTNT.java:41-53`.\n\n```c\nint a = 1;\nif (a) b();\nreturn;\n```\n"}
-PKG = {"apps/CavEX/boot.dol": b"\x00DOL\x01" * 40, "apps/CavEX/assets/sound/click.wav": WAV,
+PKG = {"apps/cavex-recrafted/boot.dol": b"\x00DOL\x01" * 40, "apps/cavex-recrafted/assets/sound/click.wav": WAV,
        "LICENSE": b"MIT\n", "README-RELEASE.txt": b"Unzip onto the SD card root.\n"}
 D0 = {"name": "greatest", "version": "1.5.0", "origin": "https://github.com/silentbicycle/greatest", "licence": "ISC",
       "licence_file": "LICENSES/greatest.txt", "files": [{"path": "third_party/greatest/greatest.h",
                                                          "sha256": H(b"#pragma once\n")}]}
-A0 = {"sha256": H(WAV), "paths": ["assets/sound/click.wav", "apps/CavEX/assets/sound/click.wav"],
+A0 = {"sha256": H(WAV), "paths": ["assets/sound/click.wav", "apps/cavex-recrafted/assets/sound/click.wav"],
       "licence": "CC0-1.0", "licence_url": "https://creativecommons.org/publicdomain/zero/1.0/",
       "author": "CaveWii", "source": "synthesized (test)"}
 JAVA = b"/* ported:\n * public void updateTick(World var1, int var2) {\n *   int var5 = var1.getBlockId(var2);\n" \

@@ -1403,6 +1403,50 @@ int main(int argc, char** argv) {
 		  && (*dict_entity_get(client_payload(1).entities,
 			nether_fireball_id))->data.arrow.fireball,
 		  "resident snapshot restores fireball visual kind and exact world stamp");
+	{
+		/* ARROW-BUBBLE r2: the secondary-world column publisher's snapshot
+		 * carries a stuck arrow's inGround to the client copy. */
+		const unsigned saved_spawns = projectile_spawns;
+		const struct client_rpc saved_spawn = projectile_spawn;
+		const uint16_t saved_watch = projectile_watch_item;
+		projectile_watch_item = ITEM_ARROW;
+		for(int stuck = 0; stuck < 2; stuck++) {
+			const uint32_t arrow_id = 0x7A000000u + (uint32_t)stuck;
+			struct entity** slot = dict_entity_safe_get(s->entities, arrow_id);
+			*slot = calloc(1, sizeof(struct entity));
+			struct entity* arrow = *slot;
+			assert(arrow);
+			entity_arrow(arrow_id, arrow, true, ne, UINT32_MAX, ITEM_ARROW,
+						 ARROW_DAMAGE, false);
+			arrow->teleport(arrow, (vec3){5.5F, 70.2F, 5.5F});
+			arrow->data.arrow.in_ground = stuck != 0;
+			const unsigned before = projectile_spawns;
+			check(server_local_try_publish_entity_w(s, ne, arrow),
+				  "arrow snapshot admitted to secondary publisher");
+			clin_update_drain();
+			struct entity** copy = dict_entity_get(client_payload(1).entities,
+												   arrow_id);
+			printf("ARROW-BUBBLE r2 column publisher stuck=%d spawns=%u "
+				   "wire in_ground=%d client in_ground=%d\n", stuck,
+				   projectile_spawns - before,
+				   (int)projectile_spawn.payload.spawn_arrow.in_ground,
+				   copy && *copy ? (int)(*copy)->data.arrow.in_ground : -1);
+			check(projectile_spawns == before + 1
+				  && projectile_spawn.payload.spawn_arrow.in_ground == (stuck != 0)
+				  && copy && *copy
+				  && (*copy)->data.arrow.in_ground == (stuck != 0),
+				  "column publisher carries the arrow's inGround to the client copy");
+			struct client_rpc gone = {.type = CRPC_ENTITY_DESTROY};
+			clin_rpc_stamp(&gone, 1, pub_gen);
+			gone.payload.entity_destroy.entity_id = arrow_id;
+			clin_process(&gone);
+			dict_entity_erase(s->entities, arrow_id);
+			free(arrow);
+		}
+		projectile_watch_item = saved_watch;
+		projectile_spawn = saved_spawn;
+		projectile_spawns = saved_spawns;
+	}
 	struct client_rpc stale_fireball = {.type = CRPC_SPAWN_ARROW};
 	clin_rpc_stamp(&stale_fireball, 1, pub_gen - 1);
 	stale_fireball.payload.spawn_arrow.entity_id = nether_fireball_id + 1000000;

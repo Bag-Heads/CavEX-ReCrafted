@@ -8,7 +8,8 @@
 #include "../platform/time.h"
 #include "../world.h"
 
-/* Split-dims B2 (PREPARATION, default OFF): world-bound client payloads.
+/* Split-dims B2: world-bound client payloads (startup defaults ON per the
+ * maintainer ruling 2026-11-15; the library starts disabled until configured).
  *
  * B1 gave the client one world CONTEXT per server world slot but kept ONE
  * payload (gstate.world, gstate.entities, the particle rings) that only the
@@ -26,7 +27,7 @@
  * carries a lease owner bound to its own slot, so mesher/GPU leases drain to
  * the exact context they came from in either world.
  *
- * With the flag OFF (the default) every slot maps to the single gstate
+ * With the flag explicitly OFF every slot maps to the single gstate
  * storage and the client behaves byte-for-byte as B1 (single-payload rule,
  * FOREIGN drops, one lease owner following the payload slot).
  *
@@ -34,8 +35,8 @@
  * + weather (slot 0: the primary stores and the gstate clock fields main.c
  * reads; slot 1: its own), so they are reset with, and follow, their world.
  *
- * NOT ACTIVATION-READY -- gates that must close before set_enabled(true) is
- * called outside a test (Fable B2 review, 2026-09-26):
+ * Historical preparation gates from the Fable B2 review, 2026-09-26
+ * (implementation snapshot, not the current startup-default policy):
  *  - producers are unstamped: unstamped traffic with two live slots is
  *    AMBIGUOUS and dropped;
  *  - an ordinary WORLD_RESET is player 0's world switch; the IN-PLACE guest
@@ -258,6 +259,12 @@ struct clin_world_payload_memory {
 	size_t entities, entity_mem1;
 	size_t particle_mem2;
 	size_t mem1_bytes, mem2_bytes;
+	/* C43: the slot's terrain bytes in exactly the classes the capacity need
+	 * counts (world_local_shared_capacity_mem1_need, world.c): chunk shells
+	 * (chunk_alloc's exact request, as world_memory_usage), the section
+	 * dictionary capacity and the render-view pointer lists. No light
+	 * stacks, far skins, entities or fixed storage. Part of mem1_bytes. */
+	size_t need_class_mem1;
 };
 bool clin_world_payload_memory(unsigned slot,
 							   struct clin_world_payload_memory* out);

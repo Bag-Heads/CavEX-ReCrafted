@@ -56,6 +56,10 @@ static bool s_gpu_open, s_gpu_aborting;
 struct displaylist_backing {
 	void* data;
 	size_t bytes, refs;
+	/* PACKCAP: the next block of the same generation (NULL = last). Set
+	 * once at pack, before the generation is published; read by the
+	 * owner's block_free and the chain accessor. */
+	struct displaylist_backing* next;
 	uint32_t last_submit;
 	uint32_t retired_lists, retired_slack, retired_pad, retired_bytes;
 	uint16_t magic;
@@ -74,6 +78,17 @@ static size_t dl_backing_allocation_bytes(size_t bytes) {
 }
 size_t displaylist_block_allocation_bytes(size_t stream_bytes) {
 	return dl_backing_allocation_bytes(stream_bytes);
+}
+size_t displaylist_block_chain_allocation_bytes(const void* block,
+												size_t bytes) {
+	if(!block) return 0;
+	const struct displaylist_backing* b = (const struct displaylist_backing*)
+		((const uint8_t*)block + dl_backing_offset(bytes));
+	assert(b->magic == DL_BACKING_MAGIC && b->data == block && b->bytes == bytes);
+	size_t total = 0;
+	for(; b; b = b->next)
+		total += dl_backing_allocation_bytes(b->bytes);
+	return total;
 }
 uint32_t displaylist_block_bad_free_count(void) {
 	return __atomic_load_n(&s_backing_bad_free, __ATOMIC_RELAXED);
@@ -226,7 +241,7 @@ static void dl_retire(struct displaylist* l) {
 		struct dl_retire_batch* extra = s_retire_free;
 		if(extra) s_retire_free = extra->next;
 		dl_unlock();
-		if(!extra) extra = mem2_alloc(sizeof(*extra));
+		if(!extra) extra = mem2_alloc_tagged(sizeof(*extra), MEM2_T_DL_EXTRA);
 		if(extra) {
 			extra->count = 0; extra->next = NULL;
 			dl_lock();
@@ -329,24 +344,40 @@ static void dl_backing_unref(struct displaylist* l) {
 	dl_backing_retire(b);
 	l->backing = NULL;
 }
+/* PACKCAP: the owner pair names the FIRST block of a generation; release
+ * walks its chain. Each block keeps its OWN fence (last_submit/submitted of
+ * its own member lists, set by dl_submit through l->backing): GX reads a
+ * block's bytes only through its members, so a later block's draw never
+ * holds an earlier one, and a block retires exactly as a lone block did
+ * (owner released AND last member unref'd). `next` is read before the
+ * retire, which may free this record's memory at once. */
 static void dl_backing_free(void* block, size_t bytes) {
 	if(!block) return;
-	dl_lock();
 	struct displaylist_backing* b = (struct displaylist_backing*)
 		((uint8_t*)block + dl_backing_offset(bytes));
-	/* This guard is active under NDEBUG too. An invalid owner release must
-	 * never mutate the candidate record (including an already retired slab). */
-	if(b->magic != DL_BACKING_MAGIC || b->data != block
-	   || b->bytes != bytes || b->released) {
-		__atomic_fetch_add(&s_backing_bad_free, 1, __ATOMIC_RELAXED);
+	bool first = true;
+	while(b) {
+		dl_lock();
+		/* This guard is active under NDEBUG too. An invalid owner release must
+		 * never mutate the candidate record (including an already retired
+		 * slab). A chained record must be its own block's record. */
+		if(b->magic != DL_BACKING_MAGIC || b->released
+		   || (first ? (b->data != block || b->bytes != bytes)
+				   : (uint8_t*)b->data + dl_backing_offset(b->bytes)
+					   != (uint8_t*)b)) {
+			__atomic_fetch_add(&s_backing_bad_free, 1, __ATOMIC_RELAXED);
+			dl_unlock();
+			return;
+		}
+		struct displaylist_backing* next = b->next;
+		b->magic = 0;
+		b->released = true;
+		struct displaylist_backing* done = dl_backing_detach(b);
 		dl_unlock();
-		return;
+		dl_backing_retire(done);
+		b = next;
+		first = false;
 	}
-	b->magic = 0;
-	b->released = true;
-	b = dl_backing_detach(b);
-	dl_unlock();
-	dl_backing_retire(b);
 }
 
 static void dl_backing_release_accounting(struct displaylist* l) {
@@ -412,7 +443,7 @@ static void* dl_alloc_list(struct displaylist* l, size_t size) {
 		__atomic_fetch_add(&s_block_overflow, 1, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&s_block_spill_bytes, (uint32_t)size, __ATOMIC_RELAXED);
 	}
-	return mem2_tag(mem2_alloc(size), size, CARVE_LIST);
+	return mem2_tag(mem2_alloc_tagged(size, CARVE_LIST), size, CARVE_LIST);
 }
 
 /* Grow: scratch-resident lists bump a new region and copy (the old region is
@@ -438,7 +469,7 @@ static void* dl_grow_list(struct displaylist* l, size_t old_total,
 			__atomic_fetch_add(&s_block_overflow, 1, __ATOMIC_RELAXED);
 			__atomic_fetch_add(&s_block_spill_bytes, (uint32_t)new_total,
 							   __ATOMIC_RELAXED);
-			p = mem2_tag(mem2_alloc(new_total), new_total, CARVE_LIST);
+			p = mem2_tag(mem2_alloc_tagged(new_total, CARVE_LIST), new_total, CARVE_LIST);
 			if(!p)
 				return NULL;
 		} else {
@@ -447,7 +478,7 @@ static void* dl_grow_list(struct displaylist* l, size_t old_total,
 		memcpy(p, old, old_total < new_total ? old_total : new_total);
 		return p;
 	}
-	return mem2_realloc(old, old_total, new_total);
+	return mem2_realloc_tagged(old, old_total, new_total, CARVE_LIST);
 }
 
 void displaylist_set_block_mode(bool enabled) {
@@ -524,50 +555,94 @@ bool displaylist_pack_block(struct displaylist* lists, const bool* has,
 	assert(lists && has && out_block && out_bytes);
 	*out_block = NULL;
 	*out_bytes = 0;
-	size_t total = 0, refs = 0;
+	/* PACKCAP plan (displaylist.h): the same lists in the same order, split
+	 * greedily into blocks of <= DISPLAYLIST_BLOCK_CAP_BYTES stream bytes; a
+	 * list over the cap is alone in its block. The plan is ~0.8 KB on the
+	 * mesher worker's 64 KB stack; the mesher passes CHUNK_MESH_LISTS (26). */
+	struct {
+		uint8_t* block;
+		size_t bytes, refs, used;
+	} piece[DISPLAYLIST_PACK_MAX_LISTS];
+	uint8_t piece_of[DISPLAYLIST_PACK_MAX_LISTS];
+	if(n > DISPLAYLIST_PACK_MAX_LISTS) {
+		/* No caller does this; refuse it as a counted pack failure rather
+		 * than overrun the plan. The lists are untouched (contract). */
+		assert(!"displaylist_pack_block: n over DISPLAYLIST_PACK_MAX_LISTS");
+		__atomic_fetch_add(&s_block_pack_fail, 1, __ATOMIC_RELAXED);
+		return false;
+	}
+	size_t pieces = 0, total = 0;
 	for(size_t k = 0; k < n; k++) {
 		struct displaylist* l = &lists[k];
 		if(!has[k] || !l->data || !l->finished || !dl_in_scratch(l->data))
 			continue;
 		assert(l->length % DISPLAYLIST_CLL == 0);
+		if(!pieces
+		   || piece[pieces - 1].bytes + l->length > DISPLAYLIST_BLOCK_CAP_BYTES) {
+			piece[pieces].block = NULL;
+			piece[pieces].bytes = piece[pieces].refs = piece[pieces].used = 0;
+			pieces++;
+		}
+		piece_of[k] = (uint8_t)(pieces - 1);
+		piece[pieces - 1].bytes += l->length;
+		piece[pieces - 1].refs++;
 		total += l->length;
-		refs++;
 	}
 	if(!total)
 		return true;
-	size_t allocated = dl_backing_allocation_bytes(total);
-	uint8_t* block = mem2_tag(mem2_alloc(allocated), allocated, CARVE_LIST);
-	if(!block) {
-		__atomic_fetch_add(&s_block_pack_fail, 1, __ATOMIC_RELAXED);
-		return false;
+	/* Every block before any list moves: a failure of piece p frees pieces
+	 * 0..p-1 (each once, no ownership record exists yet) and leaves the lists
+	 * scratch-resident -- exactly the single-block failure contract. */
+	for(size_t p = 0; p < pieces; p++) {
+		size_t allocated = dl_backing_allocation_bytes(piece[p].bytes);
+		piece[p].block = mem2_tag(mem2_alloc_tagged(allocated, CARVE_LIST),
+								  allocated, CARVE_LIST);
+		if(!piece[p].block) {
+			for(size_t q = 0; q < p; q++)
+				mem2_free_sized(piece[q].block,
+								dl_backing_allocation_bytes(piece[q].bytes));
+			__atomic_fetch_add(&s_block_pack_fail, 1, __ATOMIC_RELAXED);
+			return false;
+		}
 	}
-	struct displaylist_backing* backing = dl_backing_new(block, total, refs);
-	size_t off = 0, gx_used = 0;
+	struct displaylist_backing* backing[DISPLAYLIST_PACK_MAX_LISTS];
+	for(size_t p = 0; p < pieces; p++) {
+		backing[p] = dl_backing_new(piece[p].block, piece[p].bytes, piece[p].refs);
+		if(p)
+			backing[p - 1]->next = backing[p];
+	}
+	size_t gx_used[DISPLAYLIST_PACK_MAX_LISTS] = {0};
 	for(size_t k = 0; k < n; k++) {
 		struct displaylist* l = &lists[k];
 		if(!has[k] || !l->data || !l->finished || !dl_in_scratch(l->data))
 			continue;
-		memcpy(block + off, l->data, l->length);
-		l->data = block + off;
+		size_t p = piece_of[k];
+		memcpy(piece[p].block + piece[p].used, l->data, l->length);
+		l->data = piece[p].block + piece[p].used;
 		l->block_owned = true;
-		l->backing = backing;
-		off += l->length;
-		gx_used += l->index;
+		l->backing = backing[p];
+		piece[p].used += l->length;
+		gx_used[p] += l->index;
 	}
-	assert(off == total);
-	DCStoreRange(block, total);
-	/* ONE finalize note for the block record (the ledger keys records by
-	 * their base address; per-list notes at block+offset would no-op and
-	 * leave the record reporting the whole block minus the first list as
-	 * slack). Include the ownership tail in resident bytes; gx_used remains
-	 * only the summed vertex-stream length, with no metadata sent to GX. */
-	carve_note(displaylist_carve_observe, CARVE_BEGIN, 0, 0, 0, 0);
-	carve_note(displaylist_carve_observe, CARVE_FINAL, block, 0, allocated, gx_used);
-	carve_note(displaylist_carve_observe, CARVE_END, 0, 0, 0, 0);
+	for(size_t p = 0; p < pieces; p++) {
+		assert(piece[p].used == piece[p].bytes);
+		DCStoreRange(piece[p].block, piece[p].bytes);
+		/* ONE finalize note per block record (the ledger keys records by
+		 * their base address; per-list notes at block+offset would no-op and
+		 * leave the record reporting the whole block minus the first list as
+		 * slack). Include the ownership tail in resident bytes; gx_used remains
+		 * only the summed vertex-stream length, with no metadata sent to GX. */
+		carve_note(displaylist_carve_observe, CARVE_BEGIN, 0, 0, 0, 0);
+		carve_note(displaylist_carve_observe, CARVE_FINAL, piece[p].block, 0,
+				   dl_backing_allocation_bytes(piece[p].bytes), gx_used[p]);
+		carve_note(displaylist_carve_observe, CARVE_END, 0, 0, 0, 0);
+	}
+	/* dlbp stays one count per packed GENERATION (heartbeat meaning kept);
+	 * the block count is visible in the carve ledger's live.list. */
 	__atomic_fetch_add(&s_block_packed, 1, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&s_block_copy_bytes, (uint32_t)total, __ATOMIC_RELAXED);
-	*out_block = block;
-	*out_bytes = total;
+	*out_block = piece[0].block;
+	*out_bytes = piece[0].bytes;
 	return true;
 }
 #define DISPLAYLIST_CACHE_LINES(v, s)                                          \
@@ -801,7 +876,27 @@ void displaylist_finalize(struct displaylist* l, uint16_t vtxcnt) {
 	// conclusion is that the switch should stay OFF (its default) -- the ladder
 	// removes the interleave compaction was trying to buy back, without paying
 	// the splice.
-	void* compact = displaylist_compact_enabled()
+	//
+	// SEASONAL-FANCY-OOM (2026-11-25): the one exception is a BLOCK-MODE mesh
+	// list that is carve-resident here (scratch_ok, yet not in the scratch):
+	// in practice one that OVERFLOWED the per-build scratch; equally one
+	// built with scratch allowed but no scratch window open. The pack step
+	// leaves such a list carve-owned, so without a tail release it kept its
+	// whole 1.5x grow capacity for as long as the chunk stayed meshed -- the
+	// only lists in block mode that were not exact-size. Any large or
+	// interleaved generation can overflow; the one seen on hardware: real
+	// Wii, r5forest, December fancy leaves (every raw oak leaf face is
+	// emitted twice, alternately into two lists, which defeats the scratch's
+	// grow-in-place): 159 overflows, 1,337,152 B of dead capacity (heartbeat
+	// dls), carve free 3,482 KiB (June) -> 1 KiB at world install, and the
+	// next strict-MEM2 light-queue reservation was refused, stopping the
+	// world (rows r5_ab_dec_fancy, r5_ab_dec_fancy2; the MEM1 rise there is
+	// other tenants falling back, not the stop). Overflows are few (dlbo 0
+	// in June and in December fast/mipmapped), so this is a few tail
+	// releases per affected build, not the ~15 k splices measured above;
+	// what it does to the largest free block is measured on the Wii row.
+	const bool block_mode_list = l->scratch_ok;
+	void* compact = displaylist_compact_enabled() || block_mode_list
 		? mem2_shrink(l->data, allocated, call_len) : NULL;
 	if(compact) {
 		l->data = compact;

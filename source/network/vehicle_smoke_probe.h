@@ -48,6 +48,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../game/test_profiles.h"
+
 struct server_local;
 struct server_player;
 struct server_world;
@@ -132,6 +134,9 @@ enum vsp_action {
 	VSP_ACT_GUEST_USE,
 	VSP_ACT_GUEST_CART_INTENT,
 	VSP_ACT_GUEST_CART_CONTROL,
+	/* C52 r3: P2 getting off a vehicle it was EXPECTED to mount (maintainer
+	 * ruling 2026-11-12), its own operation and authority result */
+	VSP_ACT_GUEST_DISMOUNT,
 };
 enum vsp_channel { VSP_CH_HOST_BUTTONS = 0, VSP_CH_GUEST_FRAME, VSP_CH_OWNED_RPC };
 enum vsp_button {
@@ -494,10 +499,18 @@ struct vsp_record {
 };
 
 /* ---- arming / identity -------------------------------------------------- */
+#if CW_TEST_PROFILES
 extern bool vsp_g_armed; /* written only by vsp_arm/vsp_disarm */
 static inline bool vsp_armed(void) {
 	return __atomic_load_n(&vsp_g_armed, __ATOMIC_RELAXED);
 }
+#else
+/* CW_TEST_PROFILES=0 (game/test_profiles.h): the probe is not in this build;
+ * every `if(vsp_armed())` producer site folds away. */
+static inline bool vsp_armed(void) {
+	return false;
+}
+#endif
 
 #define VSP_HOOK_FIXTURE 0x1u
 #define VSP_HOOK_LETHAL 0x2u
@@ -592,6 +605,12 @@ uint32_t vsp_checkpoint_id(void); /* last checkpoint begin id (server) */
 /* The fixture origin (block anchor) and the three targets the server built,
  * readable on main once rig_ready was pushed. */
 bool vsp_fixture_targets(struct vsp_r out[3], int32_t anchor[3]);
+/* r11: the reload rematch's per-kind footprint (dx, dz from the anchor) */
+bool vsp_fixture_footprint(uint8_t kind, float dx, float dz);
+/* r11b: the fixture pig among the pigs near the fixture: saddled + inside the
+ * pen; returns the count the rematch reports, *pick its index or -1 */
+unsigned vsp_fixture_pig_pick(unsigned n, const bool* in_pen,
+							  const bool* saddled, int* pick);
 uint32_t vsp_fixture_hash_now(void);
 
 /* Ride windows and isolation brackets: opened/closed by the script; each
@@ -611,13 +630,29 @@ bool vsp_server_host_at_rest(uint32_t min_updates);
 #define VSP_PICKUP_REACH_EUCLID_M 2.016
 #define VSP_DROP_N_M 11.0
 #define VSP_DROP_FALL_MAX_M 3.5
+#if VSP_CART_OPEN_END
 #define VSP_DEATH_D_X0 (-2.0)
 #define VSP_DEATH_D_X1 4.0
 #define VSP_DEATH_D_Z0 0.0
 #define VSP_DEATH_D_Z1 2.5
+#define VSP_HOME2_DZ (-12.5F)
+#else
+/* r10 layout (server_local.c vsp_sl_plan): the seats are the boat (x -1.65..
+ * -0.35, z -0.65..0.65), the pig (x -1.55..-0.45, z 2.5) and the cart
+ * (x 0.5, z 0.49..1.51). */
+#define VSP_DEATH_D_X0 (-2.0)
+#define VSP_DEATH_D_X1 1.0
+#define VSP_DEATH_D_Z0 (-1.0)
+#define VSP_DEATH_D_Z1 3.0
+#define VSP_HOME2_DZ (-13.5F)
+#endif
 /* H2 = (ax + VSP_HOME2_DX, az + VSP_HOME2_DZ): 12.5 m from D's nearest point. */
 #define VSP_HOME2_DX (-0.5F)
-#define VSP_HOME2_DZ (-12.5F)
+/* r10: H1, the guest's p0 cell beside the host, east of the track (the old
+ * (-0.5, -1.0) is the stone stop's corner now). x .6: the walk grid centred
+ * on it has a column through the middle of each door opening. */
+#define VSP_HOME1_DX 1.6F
+#define VSP_HOME1_DZ 0.5F
 /* Horizontal distance from (x, z) to D for the fixture anchored at (ax, az). */
 double vsp_death_region_distance(int32_t ax, int32_t az, double x, double z);
 /* True once the SERVER's authoritative guest body has moved < 0.0001 m for
@@ -753,12 +788,20 @@ struct vsp_cw_pre {
 	uint32_t guest_rel;  /* bitmask of native guest relations before */
 	float guest_pos[3];
 	bool guest_pred;     /* guest cart prediction before */
+	/* C70: the guest's pending cart MOUNT before (target cart, echoed
+	 * epoch/sequence), so a correlated server answer that CONFIRMS it is
+	 * still counted as that mount's one route / one attach. */
+	uint32_t pred_target, pred_epoch, pred_seq;
+	uint32_t occ_applied;  /* C70: consumer-applied occupancy serial before */
 	bool valid;
 };
 void vsp_client_witness_begin(const struct client_rpc* call,
 							  struct vsp_cw_pre* pre);
 void vsp_client_witness_end(const struct client_rpc* call,
 							const struct vsp_cw_pre* pre);
+/* client_interface.c CRPC_MINECART_OCCUPANCY: called once, only after every
+ * consumer check passed and the answer was written (C70 R69b). */
+void vsp_client_occupancy_applied(const struct client_rpc* call);
 /* entity_local_player.c: one ACTUAL mounted follow/pin application. */
 void vsp_client_follow(const struct client_session* session,
 					   const struct entity* body, const struct entity* vehicle,
@@ -840,5 +883,14 @@ uint32_t vsp_client_inventory_hash(const struct client_session* session,
 /* FNV-1a helpers (exported for the tests). */
 uint32_t vsp_fnv_begin(void);
 uint32_t vsp_fnv_bytes(uint32_t h, const void* data, size_t n);
+
+#if !CW_TEST_PROFILES
+/* CW_TEST_PROFILES=0: the two receipt calls product code makes outside a
+ * vsp_armed() test (client_session.c local-guest send, main.c Save & Exit).
+ * Disarmed, the real ones return 0 / return at once, so these are the same
+ * behaviour with no probe linked. sizeof keeps `action` unevaluated. */
+#define vsp_dispatch_reserve() (0u)
+#define vsp_dispatch_sent(action, order) ((void)sizeof(action), (void)(order))
+#endif
 
 #endif

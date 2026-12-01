@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CONTRACT-v1.2 synthetic unit tapes, NOT collector qualification/calibration.
+"""CONTRACT-v1.3 synthetic unit tapes, NOT collector qualification/calibration.
 
 These are independent hand-authored wire fixtures. Astra step 11 still requires
 verbatim authentic Wii calibration and independent live-parser negative replay.
@@ -59,10 +59,10 @@ class Tape:
                     ride_exit_lift_pending=False, ride_exit_repin_eligible=False, steer=[0., 0.],
                     inv_hash=200 if guest else 100, inv_used=2 if guest else 1)
 
-    def v(self, kind=None, occupied=False, world=None, control=0):
+    def v(self, kind=None, occupied=False, world=None, control=0, guest_rider=False):
         k = kind or self.kind
         return dict(target=self.target(k, world), alive=True, pos=[0., 64., 0.], occupied=occupied,
-                    rider=self.a(), ride_epoch=9 if k == "cart" and occupied else 0,
+                    rider=self.a(guest_rider), ride_epoch=9 if k == "cart" and occupied else 0,
                     control_seq=control if k == "cart" else 0, positive_steps=control if k == "cart" else 0,
                     negative_steps=0, pending_throttle=0, saddled=k == "pig", steer=[0., 0.])
 
@@ -112,7 +112,10 @@ class Tape:
                          button="IB_GUI_CLICK" if screen != "none" else "none", held_ms=1200,
                          edge_seq=op, delivered=True, input_epoch=self.a(player == 1)["input_epoch"])
 
-    def isolation(self, op, stage, kind=None, mounted=False, guest=None):
+    def isolation(self, op, stage, kind=None, mounted=False, guest=None, guest_mount=False):
+        # guest_mount: the bracket of an expected P2 mount (maintainer ruling
+        # 2026-11-12): the after rows count the guest's attach/follow/route
+        # and its excursion; P2 is detached again at both ends.
         for owner in ("server", "client"):
             server = owner == "server"
             payload = dict(stage=stage, owner=owner, attempt_op=op,
@@ -120,24 +123,30 @@ class Tape:
                            guest=guest[owner] if guest else (self.s(guest=True) if server else self.c(guest=True)),
                            vehicle=self.v(kind, mounted) if server else self.vc(kind, mounted),
                            guest_pose_delta_max_m=0., guest_follow_count=0, unexpected_attach_count=0)
+            if guest_mount and stage == "after":
+                # as on the real PC o04 tapes: ONE attach, delivered by ONE routed RPC
+                payload.update(guest_pose_delta_max_m=1.25, guest_follow_count=40, unexpected_attach_count=1)
             if not server:
-                payload["unexpected_route_count"] = 0
+                payload["unexpected_route_count"] = 1 if guest_mount and stage == "after" else 0
             self.emit("isolation", op, **payload)
 
     def attempt(self, op, kind, action="mount", guest=False, channel="host_buttons", occupied=True):
         button = ("none" if channel == "owned_rpc" else
-                  "IB_JUMP" if action == "dismount" and kind == "cart" else "IB_ACTION2")
+                  "IB_JUMP" if action in ("dismount", "guest_dismount") and kind == "cart" else "IB_ACTION2")
         return self.emit("action_attempt", op, "synthetic", action=action, channel=channel,
                          source=self.a(guest), target=self.target(kind), button=button, edge_seq=op,
                          held_ms=20, request_seq=op if kind == "cart" else 0, desired_occupied=occupied,
                          reach_m=2., los=True, camera_hit=self.target(kind)["id"])
 
-    def result(self, a, site, status="applied", occupied=True, serial=None):
+    def result(self, a, site, status="applied", occupied=True, serial=None, guest_rider=False):
+        # guest_rider: the authority record of an expected P2 mount: the vehicle
+        # is occupied and names P2 as its rider; the host stays off it.
         k = a["target"]["kind"]
         payload = dict(action=a["action"], source=a["source"], target=a["target"], site=site,
                        status=status, request_seq=a["request_seq"], ride_epoch=9 if k == "cart" and occupied else 0)
         if site == "authority":
-            payload.update(serial=serial or self.next_serial(), host=self.s(k, occupied), vehicle=self.v(k, occupied))
+            payload.update(serial=serial or self.next_serial(), host=self.s(k, occupied),
+                           vehicle=self.v(k, occupied or guest_rider, guest_rider=guest_rider))
         elif site == "client":
             payload.update(host=self.c(k, occupied, request=a["request_seq"]), vehicle=self.vc(k, occupied))
         else:
@@ -174,14 +183,30 @@ class Tape:
             op = self.next_op()
             self.isolation(op, "before", kind, occupied)
             a = self.attempt(op, kind, action, True, "guest_frame" if action == "guest_ui" else "owned_rpc")
-            if action == "guest_ui" and kind == "cart":
+            mount = self.guest_mounts(kind, occupied, action)
+            if action == "guest_ui" and kind == "cart" and not mount:
                 self.result(a, "client", "client_noop", occupied)
             else:
-                self.result(a, "ingress", "refused" if action.startswith("guest_cart") else "sent", occupied)
-                if not action.startswith("guest_cart"):
-                    self.result(a, "authority", "refused", occupied)
+                # MINECART-P2: the cart verbs now pass ingress like guest_use.
+                self.result(a, "ingress", "sent", occupied)
+                self.result(a, "authority", "applied" if mount else "refused", occupied, guest_rider=mount)
+            if mount:  # r3: P2 gets off: its own op, attempt, release, result
+                off = self.next_op()
+                g = self.attempt(off, kind, "guest_dismount", True, "guest_frame", occupied=False)
+                release = self.next_serial()
+                self.emit("dismount", off, host=self.s(guest=True), old=self.v(kind), serial=release)
+                self.result(g, "ingress", "sent", False)
+                self.result(g, "authority", "applied", False, serial=release)
             self.active += 10
-            self.isolation(op, "after", kind, occupied)
+            self.isolation(op, "after", kind, occupied, guest_mount=mount)
+
+    # Maintainer ruling 2026-11-12: P2's use on an EMPTY boat / saddled pig
+    # mounts it (the 10-08 split riding ruling); set False to replay the
+    # retired v1.2 refusal.
+    expect_guest_mount = True
+
+    def guest_mounts(self, kind, occupied, action):
+        return self.expect_guest_mount and mod.vs_guest_mount_expected(kind, occupied, action)
 
     def build(self):
         self.emit("run_start", origin="fixture", seed="12345", difficulty=0, game_mode="survival",
@@ -341,16 +366,28 @@ def rig_op(rows):
 
 
 def make_manifest(root):
-    manifest = dict(contract="CONTRACT-v1.2", build_id="test_10.04", release_sha256="1"*64,
+    manifest = dict(contract="CONTRACT-v1.3", build_id="test_10.04", release_sha256="1"*64,
+                    fixture_hash=300,
                     source_sha256="2"*64, collector_sha256=hashlib.sha256((ROOT/"tools/wii_telemetry_server.py").read_bytes()).hexdigest(), kinds={})
     for kind in KINDS:
         config = root / (kind + ".json")
         config.write_text(json.dumps(dict(profile=PROFILE, kind=kind, seed=12345)), encoding="utf-8")
         manifest["kinds"][kind] = dict(transfer_mode="fixture_request", geometry_proven=True,
             config_path=str(config), config_sha256=hashlib.sha256(config.read_bytes()).hexdigest())
+    # Synthetic geometry exercises bindings only, never real geometry review.
+    geometry = dict(contract="CONTRACT-v1.3", source_sha256=manifest["source_sha256"],
+                    fixture_hash=manifest["fixture_hash"], kinds={})
+    for kind in KINDS:
+        evidence = root / (kind + "-geometry.txt")
+        evidence.write_text("SYNTHETIC geometry unit fixture; not certification")
+        geometry["kinds"][kind] = dict(reviewed=True, transfer_mode="fixture_request",
+            path=str(evidence), sha256=hashlib.sha256(evidence.read_bytes()).hexdigest())
+    receipt = root / "geometry.json"
+    receipt.write_text(json.dumps(geometry), encoding="utf-8")
+    manifest["geometry_receipt"] = dict(path=str(receipt), sha256=hashlib.sha256(receipt.read_bytes()).hexdigest())
     # Deliberately synthetic report: exercises structural proof gates only.
     # It does not supply authentic producer coverage or certify any execution.
-    proof = dict(contract="CONTRACT-v1.2", provenance="production_real_handler_tests", reviewed=True,
+    proof = dict(contract="CONTRACT-v1.3", provenance="production_real_handler_tests", reviewed=True,
                  status="PASS", source_sha256=manifest["source_sha256"], kinds={})
     for kind in KINDS:
         proof["kinds"][kind] = dict(cases={case: True for case in mod.VS_ACK_PROOF_CASES},
@@ -384,7 +421,261 @@ def heartbeat(**changes):
     return row
 
 
+def guest_mount_row(r):
+    """The after row of an expected P2 mount bracket (maintainer ruling
+    2026-11-12): its attach/follow/route/excursion counts are the mount itself,
+    so the clean-bracket mutations below target the other brackets."""
+    return (r["event"] == "vehicle_smoke.isolation" and r.get("stage") == "after"
+            and (r.get("unexpected_attach_count") or r.get("guest_follow_count")))
+
+
 class EvidenceTests(unittest.TestCase):
+    def test_v13_geometry_receipt_is_mandatory(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = make_manifest(root)
+            manifest = json.loads(path.read_text())
+            for kind in KINDS:
+                mod.vehicle_manifest(path, kind, "test_10.04")
+            for forged in (None, {}, dict(path="missing", sha256="0"*64)):
+                path.write_text(json.dumps(dict(manifest, geometry_receipt=forged)), encoding="utf-8")
+                with self.assertRaisesRegex(mod.VehicleSmokeError, "vehicle_manifest_geometry_receipt"):
+                    mod.vehicle_manifest(path, "boat", "test_10.04")
+            del manifest["geometry_receipt"]
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            for kind in KINDS:
+                with self.subTest(kind=kind), self.assertRaisesRegex(
+                        mod.VehicleSmokeError, "vehicle_manifest_geometry_receipt"):
+                    mod.vehicle_manifest(path, kind, "test_10.04")
+
+    def test_v13_manifest_generator_requires_reviewed_geometry_and_new_output(self):
+        spec = importlib.util.spec_from_file_location("manifest_generator", ROOT/"tools/vehicle_smoke/make_vehicle_manifest.py")
+        generator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(generator)
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            root = Path(td)
+            dol, config, freeze, evidence = [root/name for name in ("fake.dol", "config.json", "freeze", "geometry.txt")]
+            dol.write_bytes(b"synthetic unit fixture CaveWii (impl. B1.7.3) test_10.04\0")
+            config.write_text("{}")
+            freeze.write_text("synthetic source identity")
+            evidence.write_text("synthetic geometry proxy; no hardware claim")
+            args = ["--dol", str(dol), "--config", str(config), "--source-freeze", str(freeze), "--out", str(root/"packet")]
+            with self.assertRaises(SystemExit):
+                generator.main(args)
+            receipt = dict(contract="CONTRACT-v1.3", source_sha256=generator.sha256(freeze), fixture_hash=300,
+                kinds={k: dict(reviewed=True, transfer_mode="fixture_request", path=str(evidence),
+                                sha256=generator.sha256(evidence)) for k in KINDS})
+            geometry = root/"geometry.json"
+            geometry.write_text(json.dumps(receipt))
+            args += ["--geometry", str(geometry)]
+            for key, value in (("reviewed", False), ("transfer_mode", "contact"), ("sha256", "0"*64)):
+                broken = copy.deepcopy(receipt)
+                broken["kinds"]["boat"][key] = value
+                geometry.write_text(json.dumps(broken))
+                with self.assertRaises(SystemExit):
+                    generator.main(args)
+                self.assertFalse((root/"packet").exists())
+            geometry.write_text(json.dumps(receipt))
+            self.assertEqual(generator.main(args), 0)
+            manifest = root/"packet/vehicle-manifest.json"
+            original = manifest.read_bytes()
+            packet, _ = mod.vehicle_manifest(manifest, "boat", "test_10.04", str(dol))
+            self.assertEqual(packet["fixture_hash"], 300)
+            self.assertNotIn("calibration", packet)
+            self.assertNotIn("transfer_ack_proof", packet)
+            with self.assertRaises(FileExistsError):
+                generator.main(args)
+            self.assertEqual(manifest.read_bytes(), original)
+
+    def test_v13_qualification_runner_retains_inputs_and_specific_rejections(self):
+        spec = importlib.util.spec_from_file_location("qualifier", ROOT/"tools/vehicle_smoke/qualify_vehicle_collector.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        runner.collector = mod
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(td)
+            source_dir = root/"source"
+            source_dir.mkdir()
+            manifest = make_manifest(source_dir)
+            tape = source_dir/"telemetry.ndjson"
+            rows = [heartbeat(tick=i+1) for i in range(100)] + Tape("boat").build()
+            tape.write_text("".join(json.dumps(r)+"\n" for r in rows), encoding="utf-8")
+            raw = tape.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()
+            mutation = [dict(line=100, op="replace_line", text="{\n")]
+            plan = dict(contract="CONTRACT-v1.3", requirements=["schema.malformed"], sources=[dict(
+                path=str(tape), sha256=sha, kind="boat", run_id="synthetic_boat", build_id="test_10.04")],
+                cases=[dict(id="malformed", requirements=["schema.malformed"], source_sha256=sha,
+                    mutation=mutation, expected_reason="PLACEHOLDER")])
+            # Structural runner tests deliberately narrow the campaign inventory;
+            # this mock and synthetic sources cannot qualify the real checker.
+            plan["cases"][0]["expected_reason"] = runner.grade(mod.vehicle_negative_mutate(raw, mutation),
+                plan["sources"][0], manifest)["reason"]
+            inventory = root/"inventory.json"
+            inventory.write_text(json.dumps(plan), encoding="utf-8")
+            with patch.object(mod, "vehicle_negative_requirements", return_value=["schema.malformed"]):
+                out = root/"qualification"
+                self.assertEqual(runner.run(inventory, manifest, out), 0)
+                report = json.loads((out/"negative-report.json").read_text())
+                self.assertEqual(report["status"], "PASS")
+                frozen = json.loads(manifest.read_text())
+                report_path = out/"negative-report.json"
+                frozen["calibration"] = dict(contract="CONTRACT-v1.3", provenance="real_wii", reviewed=True,
+                    tape=str(tape), tape_sha256=sha, negative_report=str(report_path),
+                    negative_report_sha256=hashlib.sha256(report_path.read_bytes()).hexdigest())
+                self.assertIsNone(mod.vehicle_calibration_error(frozen, root))
+                for version in (None, "CONTRACT-v1.2", "CONTRACT-v1.3-draft", "CONTRACT-v1.4"):
+                    frozen["calibration"]["contract"] = version
+                    self.assertEqual(mod.vehicle_calibration_error(frozen, root), "vehicle_calibration_required")
+                frozen["calibration"]["contract"] = "CONTRACT-v1.3"
+                bad_report = dict(report, contract="CONTRACT-v1.2")
+                report_path.write_text(json.dumps(bad_report))
+                frozen["calibration"]["negative_report_sha256"] = hashlib.sha256(report_path.read_bytes()).hexdigest()
+                self.assertEqual(mod.vehicle_calibration_error(frozen, root), "vehicle_calibration_negative_replay")
+                report_path.write_text(json.dumps(report))
+                frozen["calibration"]["negative_report_sha256"] = hashlib.sha256(report_path.read_bytes()).hexdigest()
+                frozen["collector_sha256"] = "0"*64
+                self.assertEqual(mod.vehicle_calibration_error(frozen, root), "vehicle_calibration_negative_replay")
+                self.assertEqual(tape.read_bytes(), raw)
+                self.assertFalse(list(out.rglob("PASS.json")))
+                self.assertFalse(list(out.rglob("FAIL.json")))
+                with self.assertRaisesRegex(mod.VehicleSmokeError, "output_isolation"):
+                    runner.run(inventory, manifest, out)
+                with self.assertRaisesRegex(mod.VehicleSmokeError, "output_isolation"):
+                    runner.run(inventory, manifest, source_dir/"nested")
+                original = copy.deepcopy(report)
+                for field, value, reason in (("cases", [], "cases"),
+                    ("cases", report["cases"]*2, "cases")):
+                    broken = dict(original, **{field: value})
+                    with self.assertRaisesRegex(mod.VehicleSmokeError, reason):
+                        mod.vehicle_negative_report_check(broken, out, sha)
+                case = report["cases"][0]
+                for field, value, reason in (("reason", "wrong", "rejection"),
+                    ("rejected", False, "rejection"), ("source_sha256", "0"*64, "plan_mismatch"),
+                    ("input", dict(path="missing", sha256="0"*64), "input"),
+                    ("log", dict(path="missing", sha256="0"*64), "log")):
+                    broken = copy.deepcopy(original)
+                    broken["cases"][0][field] = value
+                    with self.assertRaisesRegex(mod.VehicleSmokeError, reason):
+                        mod.vehicle_negative_report_check(broken, out, sha)
+                plan["cases"][0]["expected_reason"] = "wrong"
+                inventory.write_text(json.dumps(plan), encoding="utf-8")
+                self.assertEqual(runner.run(inventory, manifest, root/"wrong-reason"), 1)
+                self.assertEqual(tape.read_bytes(), raw)
+                requirement = "schema.remove:boat:vehicle_smoke.run_start:::/seed"
+                plan["requirements"] = [requirement]
+                plan["cases"][0]["requirements"] = [requirement]
+                plan["cases"][0]["expected_reason"] = report["cases"][0]["reason"]
+                inventory.write_text(json.dumps(plan))
+                with patch.object(mod, "vehicle_negative_requirements", return_value=[requirement]):
+                    self.assertEqual(runner.run(inventory, manifest, root/"unrelated-parse-error"), 1)
+                    rejected = json.loads((root/"unrelated-parse-error/negative-report.json").read_text())
+                    self.assertEqual(rejected["error"], "vehicle_negative_field_coverage")
+            self.assertIn("progress.15001ms", mod.vehicle_negative_requirements([tape]))
+            self.assertTrue(any(r.startswith("schema.remove:") for r in mod.vehicle_negative_requirements([tape])))
+            with self.assertRaisesRegex(mod.VehicleSmokeError, "vehicle_negative_inventory"):
+                mod.vehicle_negative_report_check(report, out, sha)
+
+    def test_v13_manifest_versions_and_fixture_binding(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = make_manifest(root)
+            original = json.loads(path.read_text())
+            for version in (None, "CONTRACT-v1", "CONTRACT-v1.1", "CONTRACT-v1.2",
+                            "CONTRACT-v1.3-draft", "CONTRACT-v1.4", "unknown"):
+                changed = dict(original, contract=version)
+                path.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(mod.VehicleSmokeError, "vehicle_manifest_contract"):
+                    mod.vehicle_manifest(path, "boat", "test_10.04")
+            for value in (None, True, -1, 4294967296, "300"):
+                path.write_text(json.dumps(dict(original, fixture_hash=value)))
+                with self.assertRaisesRegex(mod.VehicleSmokeError, "vehicle_manifest_fixture_hash"):
+                    mod.vehicle_manifest(path, "boat", "test_10.04")
+            # Keep the synthetic receipt bound so the runtime readback gate,
+            # rather than the earlier metadata gate, sees the wrong hash.
+            receipt = Path(original["geometry_receipt"]["path"])
+            geometry = json.loads(receipt.read_text())
+            geometry["fixture_hash"] = 301
+            receipt.write_text(json.dumps(geometry), encoding="utf-8")
+            changed = copy.deepcopy(original)
+            changed["fixture_hash"] = 301
+            changed["geometry_receipt"]["sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
+            path.write_text(json.dumps(changed))
+            c = mod.Collector(mod._selftest_args(root/"out", "synthetic_boat", PROFILE,
+                expected_build="test_10.04", cw_vehicle_kind="boat", vehicle_manifest=str(path)))
+            for row in Tape("boat").build():
+                if mod.ingest_telemetry_line(c, json.dumps(row)):
+                    break
+            self.assertEqual(c.fail_reason, "vehicle_rig_fixture_hash")
+
+    def test_v13_phase_duration_is_retained_and_p1_budget_is_exact(self):
+        for duration in (100000, 100001):
+            rows = Tape("boat").build()
+            begin = next(r for r in rows if r["event"] == "vehicle_smoke.phase_begin" and r["phase"] == "p1")
+            end = next(r for r in rows if r["event"] == "vehicle_smoke.phase_end" and r["phase"] == "p1")
+            delta = duration - (end["ms"] - begin["ms"])
+            for row in rows[rows.index(end):]:
+                if "ms" in row:
+                    row["ms"] += delta
+            evidence = grade(rows)
+            self.assertEqual(evidence.summary()["phase_durations_ms"]["p1"], duration)
+            self.assertEqual(evidence.complete_error(), None if duration == 100000 else "vehicle_phase_deadline")
+
+    def test_pigwin_two_90_second_windows_keep_census_floors(self):
+        rows = Tape("pig").build()
+        delay = 0
+        windows = 0
+        for row in rows:
+            if (row.get("event") == "vehicle_smoke.ride_sample"
+                    and row.get("phase") == "p1" and row["stage"] == "server"
+                    and row["target"]["kind"] == "pig"):
+                delay += 90000
+                windows += 1
+            if "ms" in row:
+                row["ms"] += delay
+        self.assertEqual(windows, 2)
+        evidence = grade(rows, "pig")
+        self.assertIsNone(evidence.complete_error())
+        self.assertLessEqual(max(r["ms"] for r in rows if "ms" in r), 480000)
+        short = copy.deepcopy(rows)
+        sample = next(r for r in short if r["event"] == "vehicle_smoke.ride_sample"
+                      and r["phase"] == "p1" and r["target"]["kind"] == "pig")
+        sample["eligible_updates"] = sample["tick_calls"] = sample["samples"] = 99
+        self.assert_live_rejected(short, "pig", "vehicle_ride_tick_census")
+        motion = copy.deepcopy(rows)
+        next(r for r in motion if r["event"] == "vehicle_smoke.ride_sample"
+             and r["phase"] == "p1" and r["target"]["kind"] == "pig")["displacement_m"] = .249
+        self.assert_live_rejected(motion, "pig", "vehicle_ride_motion")
+        late = copy.deepcopy(rows)
+        # A long pig p1 does not buy a longer profile/global deadline.
+        next(r for r in late if r["event"] == "vehicle_smoke.run_ok")["ms"] = 480001
+        self.assert_live_rejected(late, "pig", "vehicle_deadline")
+
+    def test_pigwin_phase_ceiling_is_kind_specific(self):
+        for kind in KINDS:
+            limit = 280000 if kind == "pig" else 100000
+            for duration in (limit, limit + 1):
+                rows = Tape(kind).build()
+                begin = next(r for r in rows if r["event"] == "vehicle_smoke.phase_begin" and r["phase"] == "p1")
+                end = next(r for r in rows if r["event"] == "vehicle_smoke.phase_end" and r["phase"] == "p1")
+                delta = duration - (end["ms"] - begin["ms"])
+                for row in rows[rows.index(end):]:
+                    if "ms" in row:
+                        row["ms"] += delta
+                evidence = grade(rows, kind)
+                self.assertEqual(evidence.complete_error(), None if duration == limit else "vehicle_phase_deadline")
+
+    def test_v13_bootstrap_does_not_mask_missing_heartbeats(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = make_manifest(root)
+            c = mod.Collector(mod._selftest_args(root/"out", "synthetic_boat", PROFILE,
+                expected_build="test_10.04", cw_vehicle_kind="boat", vehicle_manifest=str(manifest)))
+            for row in Tape("boat").build():
+                mod.ingest_telemetry_line(c, json.dumps(row))
+            c._finish_normal("synthetic bootstrap")
+            self.assertEqual(c.failure_class, "too_few_heartbeats")
+
     def assert_live_rejected(self, rows, kind, reason, transfer_mode="fixture_request"):
         self.assertIn(reason, grade(rows, kind, transfer_mode).complete_error() or "GREEN")
         with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
@@ -401,7 +692,125 @@ class EvidenceTests(unittest.TestCase):
             evidence = grade(rows, kind)
             self.assertIsNone(evidence.complete_error(), (kind, evidence.complete_error()))
             self.assertEqual(evidence.summary()["certification"], "calibration_required")
-            self.assertEqual(evidence.summary()["contract"], "CONTRACT-v1.2")
+            self.assertEqual(evidence.summary()["contract"], "CONTRACT-v1.3")
+
+    def test_guest_mount_on_empty_boat_pig_is_the_pass_outcome(self):
+        # Maintainer ruling 2026-11-12: the retired v1.2 refusal on an EMPTY
+        # boat / saddled pig now fails, the applied mount passes (test_green),
+        # occupied targets and the cart keep their refusal.
+        for kind in KINDS:
+            old = Tape(kind)
+            old.expect_guest_mount = False
+            self.assertIn("vehicle_guest_mount_missing", grade(old.build(), kind).complete_error() or "GREEN")
+            rows = Tape(kind).build()
+            for r in rows:  # an applied guest use on an OCCUPIED target stays a FAIL
+                if (r.get("event") == "vehicle_smoke.action_result" and r.get("site") == "authority"
+                        and r["action"] == "guest_use" and r["target"]["kind"] == "pig" and r["host"]["mount_count"]):
+                    r["status"] = "applied"
+                    break
+            else:
+                self.fail("no occupied pig guest_use row")
+            self.assertIn("vehicle_negative_refusal", grade(rows, kind).complete_error() or "GREEN")
+            rows = Tape(kind).build()
+            for r in rows:  # the expected mount must be seen inside its bracket
+                if (r.get("event") == "vehicle_smoke.isolation" and r["stage"] == "after"
+                        and r["owner"] == "server" and r["unexpected_attach_count"]):
+                    r["unexpected_attach_count"] = 0
+                    break
+            self.assertIn("vehicle_guest_mount_unobserved", grade(rows, kind).complete_error() or "GREEN")
+            # r3: P2's get-off is its own operation with its own applied result
+            rows = Tape(kind).build()
+            offs = {r["op_id"] for r in rows if r.get("event") == "vehicle_smoke.action_attempt"
+                    and r["action"] == "guest_dismount"}
+            self.assertEqual(len(offs), 6)  # empty boat ui/use, pig ui/use, cart ui/intent
+            rows = resequence([r for r in rows if not (r.get("op_id") == min(offs)
+                               and r.get("event") in ("vehicle_smoke.action_attempt", "vehicle_smoke.action_result",
+                                                      "vehicle_smoke.dismount"))])
+            self.assertIn("vehicle_guest_dismount", grade(rows, kind).complete_error() or "GREEN")
+            rows = Tape(kind).build()
+            for r in rows:
+                if (r.get("event") == "vehicle_smoke.action_result" and r.get("action") == "guest_dismount"
+                        and r["site"] == "authority"):
+                    r["status"] = "refused"
+                    break
+            self.assertIn("vehicle_guest_dismount_result", grade(rows, kind).complete_error() or "GREEN")
+
+    def test_guest_mount_waives_only_its_own_route_rider_and_release(self):
+        # R54 (Sol) BLOCK: the 2026-11-12 ruling changes ONE thing (P2 may mount
+        # an EMPTY boat / pig / cart); nothing else in the old contract loosens.
+        def mount_results(rows):
+            return [r for r in rows if r.get("event") == "vehicle_smoke.action_result"
+                    and r["site"] == "authority" and r["status"] == "applied"
+                    and r["source"]["slot"] == 1 and r["action"] != "guest_dismount"]
+
+        def guest_releases(rows):
+            offs = {r["op_id"] for r in rows if r.get("event") == "vehicle_smoke.action_attempt"
+                    and r["action"] == "guest_dismount"}
+            return [r for r in rows if r.get("event") == "vehicle_smoke.dismount" and r["op_id"] in offs]
+
+        def error(rows, kind):
+            return grade(rows, kind).complete_error() or "GREEN"
+
+        for kind in KINDS:
+            # (1) a host correction misrouted to P2 inside the mount bracket
+            rows = Tape(kind).build()
+            r = next(r for r in rows if guest_mount_row(r) and r["owner"] == "client")
+            self.assertEqual((r["unexpected_route_count"], r["unexpected_attach_count"]), (1, 1))
+            r["unexpected_route_count"] += 1
+            self.assert_live_rejected(rows, kind, "vehicle_unexpected_route")
+            rows = Tape(kind).build()  # a second attach is not this mount's either
+            r = next(r for r in rows if guest_mount_row(r) and r["owner"] == "client")
+            r["unexpected_attach_count"] += 1
+            self.assert_live_rejected(rows, kind, "vehicle_guest_mount_unobserved")
+            rows = Tape(kind).build()  # nor is an attach that no routed RPC delivered
+            r = next(r for r in rows if guest_mount_row(r) and r["owner"] == "client")
+            r["unexpected_route_count"] = 0
+            self.assert_live_rejected(rows, kind, "vehicle_unexpected_route")
+            # C70: a P2 cart prediction the server REJECTED (or redirected) is
+            # never counted by the probe: route 0 / attach 0 still fails
+            rows = Tape(kind).build()
+            r = next(r for r in rows if guest_mount_row(r) and r["owner"] == "client")
+            r["unexpected_route_count"] = r["unexpected_attach_count"] = 0
+            self.assert_live_rejected(rows, kind, "vehicle_unexpected_route")
+            # (2) the server's record must name PLAYER 2 as rider of THAT vehicle
+            self.assertEqual(len(mount_results(Tape(kind).build())), 6)
+            for i in range(6):
+                rows = Tape(kind).build()
+                r = mount_results(rows)[i]
+                self.assertEqual(r["vehicle"]["rider"]["slot"], 1)
+                r["vehicle"]["rider"] = dict(slot=0, generation="0", wire_id=0, input_epoch=1)  # P1
+                self.assertIn("vehicle_guest_mount_rider", error(rows, kind), (kind, i))
+                rows = Tape(kind).build()
+                mount_results(rows)[i]["vehicle"]["occupied"] = False  # applied, yet nobody on it
+                self.assertIn("vehicle_guest_mount_rider", error(rows, kind), (kind, i))
+            rows = Tape(kind).build()
+            mount_results(rows)[0]["vehicle"]["rider"]["wire_id"] += 1  # some other slot-1 body
+            self.assertIn("vehicle_guest_mount_rider", error(rows, kind))
+            # (3) the get-off needs the release witness and its shared serial
+            rows = Tape(kind).build()
+            gone = guest_releases(rows)
+            self.assertEqual(len(gone), 6)
+            rows = resequence([r for r in rows if not any(r is g for g in gone)])  # Sol: all six removed
+            self.assertIn("vehicle_guest_dismount_release", error(rows, kind))
+            for i in range(6):
+                rows = Tape(kind).build()
+                g = guest_releases(rows)[i]
+                rows = resequence([r for r in rows if r is not g])
+                self.assertIn("vehicle_guest_dismount_release", error(rows, kind), (kind, i))
+            rows = Tape(kind).build()  # a witness with its own, unshared serial
+            guest_releases(rows)[0]["serial"] = "900000"
+            self.assertIn("vehicle_guest_dismount_release", error(rows, kind))
+            rows = Tape(kind).build()  # a witness that releases the HOST, not P2
+            guest_releases(rows)[0]["host"]["actor"] = dict(slot=0, generation="0", wire_id=0, input_epoch=1)
+            self.assertIn("vehicle_guest_dismount_release", error(rows, kind))
+            rows = Tape(kind).build()  # a witness that leaves the vehicle occupied
+            guest_releases(rows)[0]["old"]["occupied"] = True
+            self.assertIn("vehicle_guest_dismount_release", error(rows, kind))
+            rows = Tape(kind).build()  # an applied get-off whose vehicle is still ridden
+            r = next(r for r in rows if r.get("event") == "vehicle_smoke.action_result"
+                     and r["action"] == "guest_dismount" and r["site"] == "authority")
+            r["vehicle"]["occupied"] = True
+            self.assertIn("vehicle_guest_dismount_result", error(rows, kind))
 
     def test_client_dispatch_ticks_are_independent_of_follow(self):
         for kind in KINDS:
@@ -566,7 +975,7 @@ class EvidenceTests(unittest.TestCase):
                     report = copy.deepcopy(original)
                     report["kinds"][kind]["first_accepted_ack"][key] = value
                     check(report, "vehicle_transfer_ack_handler_proof_exact_first")
-            for key, value in (("contract", "CONTRACT-v1.1"), ("reviewed", False), ("status", "FAIL"),
+            for key, value in (("contract", "CONTRACT-v1.1"), ("contract", "CONTRACT-v1.2"), ("reviewed", False), ("status", "FAIL"),
                                ("provenance", "snapshots"), ("source_sha256", "9"*64)):
                 report = copy.deepcopy(original)
                 report[key] = value
@@ -671,7 +1080,7 @@ class EvidenceTests(unittest.TestCase):
                 result = json.loads((out/"PC_REPLAY.json").read_text())
                 self.assertEqual(result["status"], "PC_REPLAY_FAIL")
                 self.assertTrue("vehicle_heartbeat_schema" in result["reason"] or "vehicle_malformed_line" in result["reason"])
-                self.assertEqual(result["contract"], "CONTRACT-v1.2")
+                self.assertEqual(result["contract"], "CONTRACT-v1.3")
                 self.assertTrue(result["noncertifying"])
                 self.assertEqual(result["source_tape_sha256"], hashlib.sha256(raw).hexdigest())
                 self.assertEqual((out/"source-tape.ndjson").read_bytes(), raw)
@@ -700,6 +1109,7 @@ class EvidenceTests(unittest.TestCase):
             self.assertFalse(Path(args.vehicle_replay_out).exists())
             args, source, raw = pc_fixture(root, "strict-no-fallback", body, manifest)
             (source/"vehicle-wire.ndjson").write_bytes(body)
+            shutil.copyfile(manifest, source/"vehicle-manifest.json")
             args.vehicle_pc_replay = False
             with patch.object(mod, "vehicle_calibration_error", return_value=None):
                 self.assertEqual(mod.replay_run_dir(args), 1)
@@ -833,10 +1243,10 @@ $ast=[System.Management.Automation.Language.Parser]::ParseFile($Stage,[ref]$toke
 if($parseErrors.Count) { throw 'stage parse failed' }
 $comparison=$ast.Find({ param($n) $n -is [System.Management.Automation.Language.BinaryExpressionAst] -and $n.Left.Extent.Text -eq '$vehiclePacket.contract' },$true)
 if($null -eq $comparison) { throw 'contract comparison missing' }
-foreach($version in @('CONTRACT-v1','CONTRACT-v1.1','CONTRACT-v1.2','CONTRACT-v1.2-proposal')) {
+foreach($version in @('CONTRACT-v1','CONTRACT-v1.1','CONTRACT-v1.2','CONTRACT-v1.2-proposal','CONTRACT-v1.3','CONTRACT-v1.3-draft','CONTRACT-v1.4')) {
     $vehiclePacket=@{contract=$version}
     $rejected=& ([scriptblock]::Create($comparison.Extent.Text))
-    if($rejected -ne ($version -ne 'CONTRACT-v1.2')) { throw "stage accepted/rejected wrong version: $version" }
+    if($rejected -ne ($version -ne 'CONTRACT-v1.3')) { throw "stage accepted/rejected wrong version: $version" }
 }
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($Validator,[ref]$tokens,[ref]$parseErrors)
 if($parseErrors.Count) { throw 'validator parse failed' }
@@ -849,13 +1259,13 @@ foreach($path in (Get-Content -Raw -LiteralPath $Cases | ConvertFrom-Json)) {
     }
     if(-not $rejected) { throw "validator admitted replay provenance: $path" }
 }
-Write-Output 'PASS native v1.2-only stage guard and renamed/relabelled replay rejection'
+Write-Output 'PASS native v1.3-only stage guard and renamed/relabelled replay rejection'
 """, encoding="utf-8")
             result = subprocess.run([powershell,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),
                 str(ROOT/"tools/stage_wii_dol.ps1"),str(ROOT/"tools/validate_wii_pass.ps1"),str(case_file)],
                 text=True,capture_output=True)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-            self.assertIn("PASS native v1.2-only",result.stdout)
+            self.assertIn("PASS native v1.3-only",result.stdout)
 
     def test_progress_pause_hold_requires_real_retained_observation(self):
         for kind in KINDS:
@@ -972,6 +1382,10 @@ Write-Output 'PASS native v1.2-only stage guard and renamed/relabelled replay re
                 installed = next(r for r in rows if r["event"] == "vehicle_smoke.installed")
                 for row in (installed, server, client):
                     row["active_update"] = barrier["active_update"] + 201
+                delta = barrier["ms"] + 15000 - client["ms"]
+                for later in rows[rows.index(client):]:
+                    if "ms" in later:
+                        later["ms"] += delta
                 self.assertIsNone(grade(rows, kind).complete_error())
                 with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
                     c = mod.Collector(mod._selftest_args(Path(td), "synthetic_" + kind, PROFILE,
@@ -993,7 +1407,7 @@ Write-Output 'PASS native v1.2-only stage guard and renamed/relabelled replay re
             for owner in ("server", "client"):
                 rows = Tape(kind).build()
                 after = next(r for r in rows if r["event"] == "vehicle_smoke.isolation"
-                             and r["stage"] == "after" and r["owner"] == owner)
+                             and r["stage"] == "after" and r["owner"] == owner and not guest_mount_row(r))
                 after["guest"]["pos"][0] = .04
                 self.assert_live_rejected(rows, kind, "vehicle_isolation_accumulation")
                 after["guest_pose_delta_max_m"] = .04
@@ -1005,7 +1419,7 @@ Write-Output 'PASS native v1.2-only stage guard and renamed/relabelled replay re
                                   ("unexpected_attach_count", "vehicle_isolation_violation")):
                 rows = Tape(kind).build()
                 index = next(i for i, r in enumerate(rows) if r["event"] == "vehicle_smoke.isolation"
-                             and r["stage"] == "after" and r["owner"] == "client")
+                             and r["stage"] == "after" and r["owner"] == "client" and not guest_mount_row(r))
                 rows[index][field] = 1
                 repaired = copy.deepcopy(rows[index])
                 repaired[field] = 0
@@ -1306,7 +1720,8 @@ Write-Output 'PASS native v1.2-only stage guard and renamed/relabelled replay re
         ]
         for name, filters, path, value, reason in cases:
             rows = Tape("boat").build()
-            r = next(r for r in rows if r["event"] == "vehicle_smoke." + name and all(r.get(k) == v for k, v in filters.items()))
+            r = next(r for r in rows if r["event"] == "vehicle_smoke." + name and all(r.get(k) == v for k, v in filters.items())
+                     and not guest_mount_row(r))
             parent = r
             parts = path.split(".")
             for part in parts[:-1]:
@@ -1446,13 +1861,39 @@ Write-Output 'PASS native v1.2-only stage guard and renamed/relabelled replay re
                     vehicle_manifest=str(mp), vehicle_replay_out=str(replay_out))
                 self.assertEqual(mod.replay_run_dir(args), 0)
                 self.assertTrue((replay_out / "PASS.json").is_file())
+                regraded = json.loads((replay_out / "PASS.json").read_text())
+                self.assertEqual(regraded["vehicle_regrade"]["build_id"], "test_10.04")
+                self.assertEqual(regraded["vehicle_regrade"]["release_sha256"], manifest["release_sha256"])
+                self.assertEqual(regraded["vehicle_regrade"]["status_ceiling"], "proven-candidate")
                 mod.vehicle_validate_packet([replay_out / "PASS.json"], str(mp), "boat", "test_10.04")
+                broken_regrade = copy.deepcopy(regraded)
+                broken_regrade["vehicle_regrade"]["build_id"] = "later-build"
+                (replay_out / "PASS.json").write_text(json.dumps(broken_regrade))
+                with self.assertRaisesRegex(mod.VehicleSmokeError, "vehicle_packet_regrade_identity"):
+                    mod.vehicle_validate_packet([replay_out / "PASS.json"], str(mp), "boat", "test_10.04")
+                (replay_out / "PASS.json").write_text(json.dumps(regraded))
                 self.assertEqual(mod.replay_run_dir(args), 2)  # no clobbering an existing evidence directory
+                wrong_manifest = root/"wrong-release.json"
+                wrong_manifest.write_text(json.dumps(dict(manifest, release_sha256="9"*64)), encoding="utf-8")
+                args.vehicle_manifest = str(wrong_manifest)
+                args.vehicle_replay_out = str(root/"wrong-release-replay")
+                self.assertEqual(mod.replay_run_dir(args), 1)
+                self.assertEqual(json.loads((root/"wrong-release-replay/FAIL.json").read_text())["reason"],
+                                 "vehicle_regrade_original_release")
+                args.vehicle_manifest = str(mp)
                 with self.assertRaisesRegex(mod.VehicleSmokeError, "three_kinds_required"):
                     mod.vehicle_validate_packet(passes[:2], str(mp), build_id="test_10.04")
                 with self.assertRaisesRegex(mod.VehicleSmokeError, "packet_kind"):
                     mod.vehicle_validate_packet([passes[0], passes[0], passes[2]], str(mp), build_id="test_10.04")
                 artifact = json.loads(passes[0].read_text())
+                original_artifact = copy.deepcopy(artifact)
+                for level in ("verdict", "summary"):
+                    broken = copy.deepcopy(original_artifact)
+                    (broken if level == "verdict" else broken["vehicle_smoke"])["contract"] = "CONTRACT-v1.2"
+                    passes[0].write_text(json.dumps(broken))
+                    with self.assertRaisesRegex(mod.VehicleSmokeError, "packet_contract"):
+                        mod.vehicle_validate_packet(passes, str(mp), build_id="test_10.04")
+                passes[0].write_text(json.dumps(original_artifact))
                 artifact["vehicle_manifest_sha256"] = "0"*64
                 passes[0].write_text(json.dumps(artifact), encoding="utf-8")
                 with self.assertRaisesRegex(mod.VehicleSmokeError, "manifest_mismatch"):

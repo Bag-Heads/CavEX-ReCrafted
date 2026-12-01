@@ -9,7 +9,9 @@
 	(at your option) any later version.
 */
 
+#include "../util.h"
 #include "server_remote_internal.h"
+#include "../platform/hw_telemetry.h"
 
 /* W2: the MP backing reservation (mp_backing_configure / _stats) and the
  * `mp.backing_mib` dial it is sized from -- gstate.config_user is the same
@@ -64,7 +66,7 @@ static void cw_decode_trace(int event_type) {
 	// ROUND 8: cw_mp_trace.txt -> cw_trace_read.txt (own file per OS thread;
 	// see net_socket.c's net_socket_connect/_receive/_send comments for the
 	// full inventory of who used to share this filename).
-	FILE* f = fopen("sd:/cw_trace_read.txt", "a");
+	FILE* f = fopen(storage_file(STORAGE_TRACE_READ), "a");
 	if(!f)
 		return;
 	fprintf(f, "decode_event type=%d\n", event_type);
@@ -86,7 +88,8 @@ static void cw_lock_trace(const char* label, int event_type) {
 	if(budget == 0 || CW_SD_TRACE_OFF())
 		return;
 	budget--;
-	FILE* f = fopen("sd:/cw_trace_read.txt", "a"); // ROUND 8: own file, see cw_decode_trace
+	FILE* f = fopen(storage_file(STORAGE_TRACE_READ),
+					"a"); // ROUND 8: own file, see cw_decode_trace
 	if(!f)
 		return;
 	fprintf(f, "%s type=%d\n", label, event_type);
@@ -102,7 +105,8 @@ static void cw_read_canary_scan(struct server_remote_impl* remote,
 	static unsigned budget = 20;
 	char tag[64];
 	snprintf(tag, sizeof(tag), "read_scratch@%s", label ? label : "?");
-	cw_canary_scan("sd:/cw_trace_read.txt", tag, &remote->read_scratch_canary,
+	cw_canary_scan(storage_file(STORAGE_TRACE_READ), tag,
+				   &remote->read_scratch_canary,
 				   &budget); // ROUND 8: own file, see cw_decode_trace
 }
 // S5.3 hunt PROBE (ROUND 6 introduced, ROUND 7 REMOVED): a per-LWP stack
@@ -153,7 +157,7 @@ static void cw_write_trace(const char* label, uint32_t detail_a,
 	// with net_socket_send's first_send log (net_socket.c), which turned out
 	// to be misrouted to the read/connector threads' file -- both now share
 	// THIS file instead, correctly (same write thread, single writer).
-	FILE* f = fopen("sd:/cw_trace_write.txt", "a");
+	FILE* f = fopen(storage_file(STORAGE_TRACE_WRITE), "a");
 	if(!f)
 		return;
 	fprintf(f, "%s a=%lu b=%lu\n", label, (unsigned long)detail_a,
@@ -884,6 +888,7 @@ static void* remote_read_thread(void* user) {
 	uint8_t* const receive_buffer = remote->read_receive_buffer;
 	uint8_t packet_bytes[MP_S0_FRAME_CAPACITY];
 	size_t packet_length = 0;
+	bool mp_trace_packet_start = true;
 	bool done = false;
 	while(!done) {
 		/* Fix A (2026-08-31, S1 re-review finding 6 closure -- crash-class,
@@ -1006,7 +1011,12 @@ static void* remote_read_thread(void* user) {
 			}
 			break;
 		}
+		uint32_t mp_trace_recv_us = hw_mp_trace_stamp();
 		for(int i = 0; i < count; i++) {
+			if(mp_trace_packet_start) {
+				remote->mp_trace_first_us = mp_trace_recv_us;
+				mp_trace_packet_start = false;
+			}
 			/* The trace ring records a bounded prefix for large Packet51 bodies;
 			 * framing itself remains in the unbounded-by-recv incremental decoder. */
 			if(packet_length < sizeof(packet_bytes))
@@ -1040,6 +1050,13 @@ static void* remote_read_thread(void* user) {
 				break;
 			}
 			if(result == MP_DECODE_EVENT) {
+				remote->mp_trace_last_us = mp_trace_recv_us;
+				remote->mp_trace_event_us = hw_mp_trace_stamp();
+				mp_trace_packet_start = true;
+#ifdef PLATFORM_WII
+				if(packet->type == MP_EVENT_MAP_CHUNK)
+					packet->payload.map_chunk.mp_fill_arrived_us = hw_mp_fill_stamp();
+#endif
 #ifdef PLATFORM_WII
 				cw_decode_trace((int)packet->type);
 				cw_lock_trace("read_lock_acquire", (int)packet->type);
@@ -1086,7 +1103,11 @@ static void* remote_read_thread(void* user) {
 					/* Receive-order stamp, same counter as a retained
 					 * Packet51 body (struct remote_event::seq). */
 					event->seq = ++remote->arrival_sequence;
-					retained = push_event_locked(remote, event);
+					event->block_action_registered = false;
+					retained = packet->type != MP_EVENT_NOTE_BLOCK
+						|| remote_block_action_locked(remote, event, false);
+					if(retained)
+						retained = push_event_locked(remote, event);
 					if(retained) {
 						/* push_event_locked copies the struct shallowly: the
 						 * queued entry now independently owns any heap
@@ -1395,6 +1416,10 @@ bool server_remote_test_push_event(struct server_remote* remote,
 bool server_remote_init(struct server_remote* remote) {
 	if(!remote)
 		return false;
+	const char* mp_trace_env = getenv("CAVEWII_MP_TRACE");
+	if(config_read_int(&gstate.config_user, "debug.mp_fill_attribution_int", 0) == 1
+	   || (mp_trace_env && mp_trace_env[0] == '1'))
+		(void)hw_mp_trace_enable(true);
 	/* Like server_local, production may place this handle in uninitialized
 	 * automatic storage. Initialization must not inspect stack garbage. */
 	remote->impl = NULL;
@@ -1468,6 +1493,7 @@ bool server_remote_init(struct server_remote* remote) {
 		return false;
 	}
 	impl->platform_ready = true;
+	impl->mp_trace_connection = hw_mp_trace_connection();
 	remote->impl = impl;
 	return true;
 }
@@ -1671,6 +1697,7 @@ bool server_remote_start(struct server_remote* remote, const char* host,
 	if(impl->generation == 0)
 		impl->generation = 1;
 	thread_cond_broadcast(&impl->event_space); /* REL-MP-FIX5 */
+	impl->mp_trace_connection = hw_mp_trace_connection();
 	impl->state = REMOTE_CONNECTING;
 	impl->stop_now = false;
 	impl->graceful_stop = false;
@@ -1701,6 +1728,10 @@ bool server_remote_start(struct server_remote* remote, const char* host,
 	impl->applied_epoch = 0;
 	impl->keep_alives_received = 0;
 	impl->arrival_sequence = 0;
+	impl->block_actions_applied = impl->block_actions_dropped = 0;
+	impl->block_actions_exhausted = impl->block_action_timeouts = 0;
+	impl->block_actions_degraded = 0;
+	impl->block_action_report_dirty = impl->block_action_report_waiting = false;
 	impl->have_authoritative_position = false;
 	impl->have_authoritative_look = false;
 	impl->authoritative_on_ground = false;

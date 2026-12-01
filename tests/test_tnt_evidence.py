@@ -22,6 +22,16 @@ class TntEvidenceTest(unittest.TestCase):
         row.update(changes)
         return row
 
+    @staticmethod
+    def final_tail(c):
+        # Synthetic terminal fixture state: these tests isolate TNT finalization
+        # routes; test_tooling_completion covers actual tail admission/reordering.
+        c.process(dict(event="mem2_census", run_id=c.args.run_id,
+                       profile=c.args.profile, build_id=c.args.expected_build,
+                       up_ms=0, mem2_refusals=0))
+        c.completion_done = dict(event="profile_done", run_id=c.args.run_id,
+                                 profile=c.args.profile, status="ok")
+
     def grade(self, rows, route="direct"):
         with tempfile.TemporaryDirectory() as td:
             args = telemetry._selftest_args(Path(td), "tnt-run",
@@ -35,9 +45,10 @@ class TntEvidenceTest(unittest.TestCase):
                     break
             c.hb_count = max(c.hb_count, c.profile["min_hb"])
             if not c.done:
+                self.final_tail(c)
                 if route == "profile_done":
                     c.process(dict(event="profile_done", run_id="tnt-run",
-                                   status="ok"))
+                                   profile=c.args.profile, status="ok"))
                 elif route == "tps_seal":
                     c.tps_profile_done = True
                     c.process(dict(event="tps_end", run_id="tnt-run",
@@ -55,6 +66,7 @@ class TntEvidenceTest(unittest.TestCase):
             collector = telemetry.Collector(args)
             collector.hb_count = collector.profile["min_hb"]
             collector.world_loaded_seen = True
+            self.final_tail(collector)
             collector._finish_normal("test completion")
             self.assertEqual(collector.failure_class, "tnt_evidence_failed")
             self.assertFalse((Path(td) / "PASS.json").exists())

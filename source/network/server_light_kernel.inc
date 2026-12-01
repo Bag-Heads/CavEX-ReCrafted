@@ -109,6 +109,22 @@ static inline void server_light_pop_set(struct server_chunk* c, unsigned index,
  (void)x; (void)y; (void)z;
 #endif
 }
+/* LIGHT-QUEUE-CARVE-STOP: the frontier is a paged stack (fixed 254-entry
+ * 4 KiB pages, lighting_drain_queue_init). The flood keeps the page holding
+ * the top of the stack in locals -- qd its entries, qi the index inside it,
+ * qlen its capacity, qbase its first global index -- so a push or pop is the
+ * old array access plus one predictable page-edge branch; no per-entry table
+ * lookup. Depth n's page is the page of entry n - 1 (qi == qlen when it is
+ * full); depth 0 uses the first page. Entries never move. */
+static inline void server_light_page_at(struct stack* queue, size_t n,
+ struct server_light_entry** qd, size_t* qi, size_t* qlen, size_t* qbase) {
+ if(!queue->length) { *qd = NULL; *qi = *qlen = *qbase = 0; return; }
+ size_t base, cap;
+ *qd = stack_paged_page(queue, n ? n - 1 : 0, &base, &cap);
+ *qbase = base;
+ *qlen = cap;
+ *qi = n - base;
+}
 static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
  size_t max_pops, size_t ceiling, enum lighting_drain_result* status,
  struct lighting_drain_stats* st, struct server_world* w) {
@@ -122,7 +138,8 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 		*status = LIGHTING_DRAIN_DONE;
 	/* proto-light-1008 P2: direct LIFO access to the same stack storage
 	 * (same element layout as lighting_drain_seed / the frozen kernel) */
-	assert(queue->element_size == sizeof(struct server_light_entry));
+	assert(queue->element_size == sizeof(struct server_light_entry)
+		&& queue->client_paged && queue->page_entries);
 	struct server_light_pop pop = {.center = NULL}; /* no memo across floods */
 	/* g9-trial-1009 (T1): the depth peak (compared on every pop) lives in a
 	 * local (st is only this call's out-parameter; nothing reads it before
@@ -137,13 +154,14 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 	struct thread_mutex* held = NULL;
 	struct thread_mutex** const hold = lease_on ? NULL : &held;
 #define SERVER_LIGHT_RELEASE() ((void)(held ? (thread_stripe_unlock(held), held = NULL) : NULL))
-	/* g9-trial-1009 (T1): the frontier's data/index/length in locals.
-	 * queue->index is stored on every change (as before), so the queue is
-	 * always current for anyone who looks; the locals are re-read after
-	 * every call that may change the storage (reserve, push fallback) and
-	 * after the yield. */
-	struct server_light_entry* qd = queue->data;
-	size_t qi = queue->index, qlen = queue->length;
+	/* g9-trial-1009 (T1): the frontier's top page in locals (see
+	 * server_light_page_at), qcap the total capacity. queue->index is stored
+	 * on every change (as before), so the queue is always current for anyone
+	 * who looks; the locals are re-derived after every call that may change
+	 * the storage (reserve, push fallback) and after the yield. */
+	struct server_light_entry* qd;
+	size_t qi, qlen, qbase, qcap = queue->length;
+	server_light_page_at(queue, queue->index, &qd, &qi, &qlen, &qbase);
 	const bool hooks = capture || lease_on;
 	/* g9-trial-1009 (T1): the three block properties a pop reads, per id,
 	 * copied from blocks[] at the start of every flood (blocks[] and the
@@ -159,7 +177,7 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 			| (unsigned)(31 - opacity) << 8
 			| (!b || b->can_see_through ? SERVER_LIGHT_READS : 0u));
 	}
-	while(qi != 0) {
+	while(qbase + qi != 0) {
 
 		if(max_pops && pops >= max_pops)
 			break;
@@ -174,11 +192,11 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 			}
 			break;
 		}
-		if(status && !(qi + 5 <= qlen && qd)) {
+		if(status && !(qbase + qi + 5 <= qcap && qd)) {
 			SERVER_LIGHT_RELEASE();
-			const bool reserved = lighting_drain_reserve(queue, qi + 5);
-			qd = queue->data;
-			qlen = queue->length;
+			/* pages are appended, never moved: the top page stays current */
+			const bool reserved = lighting_drain_reserve(queue, qbase + qi + 5);
+			qcap = queue->length;
 			if(!reserved) {
 				thread_g9_lease_end();
 				*status = LIGHTING_DRAIN_OOM; /* frontier intact, nothing dropped */
@@ -187,14 +205,16 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 			}
 		}
 
-		if(st && qi > st_depth)
-			st_depth = (uint32_t)qi;
+		if(st && qbase + qi > st_depth)
+			st_depth = (uint32_t)(qbase + qi);
 
+		if(!qi) /* page edge: the previous page is full */
+			server_light_page_at(queue, qbase, &qd, &qi, &qlen, &qbase);
 		/* the popped slot is overwritten by this pop's pushes: copy it */
 		const struct server_light_entry current = qd[--qi];
-		queue->index = qi;
+		queue->index = qbase + qi;
 		G9B_QUEUE("pop", queue, current.x, current.y, current.z,
-			current.forced, qi + 1, qi);
+			current.forced, qbase + qi + 1, qbase + qi);
 		if(hooks) {
 			if(capture) g9_capture_pop(); /* exact last-pop time when armed */
 			if(lease_on) thread_g9_lease_pops(1); /* before any dependency or expiry */
@@ -204,9 +224,8 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 			SERVER_LIGHT_RELEASE();
 			lighting_drain_yield();
 			pop.memo = pop.center = NULL; /* the yield may run other server work */
-			qd = queue->data;
-			qi = queue->index;
-			qlen = queue->length;
+			qcap = queue->length;
+			server_light_page_at(queue, queue->index, &qd, &qi, &qlen, &qbase);
 		}
 
 		/* g9-trial-1009 (T1): the former server_light_pop_begin, inline:
@@ -214,7 +233,7 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 		 * local coordinates; the same reads of the same cells. */
 		if(current.y < 0 || current.y >= WORLD_HEIGHT) {
 			G9B_QUEUE("skip-height", queue, current.x, current.y, current.z,
-				current.forced, qi, qi);
+				current.forced, qbase + qi, qbase + qi);
 			continue;
 		}
 		const w_coord_t cx = current.x >> 4, cz = current.z >> 4;
@@ -229,10 +248,16 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 			pop.memo = census ? NULL : c;
 			if(!c) {
 				G9B_QUEUE("skip-absent", queue, current.x, current.y, current.z,
-					current.forced, qi, qi);
+					current.forced, qbase + qi, qbase + qi);
 				continue;
 			}
 		}
+		/* Beta MetadataChunkBlock.func_4107_a (RetroMCP server, lines 41-62)
+		 * skips columns without the radius-one chunk neighbourhood. Resolving
+		 * just the centre lets a runtime seed wake dark generated lava beyond
+		 * that boundary, although Beta leaves those cells untouched. */
+		if(!server_beta_light_near(w, current.x, current.z))
+			continue;
 		const unsigned lx = W2C_COORD(current.x), lz = W2C_COORD(current.z),
 					   y = (unsigned)current.y;
 		const unsigned index = S_CHUNK_IDX(lx, y, lz);
@@ -351,7 +376,7 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 		uint8_t new_light = (new_light_torch << 4) | new_light_sky;
 		if(old_light == new_light && !current.forced)
 			G9B_QUEUE("noop", queue, current.x, current.y, current.z,
-				false, qi, qi);
+				false, qbase + qi, qbase + qi);
 
 		if(old_light != new_light || current.forced) {
 			server_light_pop_set(c, index, current.x, current.y, current.z,
@@ -367,7 +392,8 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 				for(unsigned k = 0; k < SIDE_MAX; k++) {
 					G9B_QUEUE("push", queue, current.x + SERVER_LIGHT_SIDE[k][0],
 						current.y + SERVER_LIGHT_SIDE[k][1],
-						current.z + SERVER_LIGHT_SIDE[k][2], false, qi + k, qi + k + 1);
+						current.z + SERVER_LIGHT_SIDE[k][2], false, qbase + qi + k,
+						qbase + qi + k + 1);
 					q[k] = (struct server_light_entry) {
 						.x = current.x + SERVER_LIGHT_SIDE[k][0],
 						.y = current.y + SERVER_LIGHT_SIDE[k][1],
@@ -375,7 +401,7 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 						.forced = false};
 				}
 				qi += SIDE_MAX;
-				queue->index = qi;
+				queue->index = qbase + qi;
 				if(st)
 					st->pushes += SIDE_MAX;
 			} else {
@@ -390,7 +416,7 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 						server_light_pop_neighbour(&pop, s, NULL, NULL);
 					if(exists) {
 						G9B_QUEUE("push", queue, current.x + dx, current.y + dy,
-							current.z + dz, false, qi, qi + 1);
+							current.z + dz, false, qbase + qi, qbase + qi + 1);
 						if(st)
 							st->pushes++;
 						const struct server_light_entry next = {
@@ -399,15 +425,18 @@ static size_t server_light_flood(struct stack* queue, bool ignore_sky_light,
 							.z = current.z + dz,
 							.forced = false,
 						};
+						if(qi == qlen && qbase + qi < qcap) { /* page edge: next page */
+							qd = stack_paged_page(queue, qbase + qi, &qbase, &qlen);
+							qi = 0;
+						}
 						if(qi < qlen && qd) {
 							qd[qi++] = next;
-							queue->index = qi;
+							queue->index = qbase + qi;
 						} else { /* only without a reserve (status NULL) */
 							SERVER_LIGHT_RELEASE(); /* may allocate */
 							stack_push(queue, (void*)&next);
-							qd = queue->data;
-							qi = queue->index;
-							qlen = queue->length;
+							qcap = queue->length;
+							server_light_page_at(queue, queue->index, &qd, &qi, &qlen, &qbase);
 						}
 					}
 				}

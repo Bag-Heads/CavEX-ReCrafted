@@ -14,6 +14,7 @@
  * numbers. */
 #define DWELL_MENU 3.0f		/* liveness-proof dwell on a simple menu screen */
 #define DWELL_SIGN 3.0f
+#define DWELL_SIGN_PROMPT 2.0f /* UI card 16: the sign's keep / discard prompt */
 #define SETTLE_INGAME 2.0f
 #define AIM_HOLD 0.5f /* how long to hold the synthetic pointer before clicking */
 #define WAIT_MENU 15.0f		/* menu -> menu transition (screen_set is synchronous; ample margin) */
@@ -22,6 +23,15 @@
 #define WAIT_CONTAINER 6.0f	/* SOFT: aimed empty-hand right-click -> container screen (menu_dwell_demo.h) */
 #define WAIT_QUIT 20.0f		/* SOFT: Save and quit -> title (the checkpoint can take seconds on the card) */
 #define RELOAD_DWELL 6.0f		/* texture-pack apply: one deferred frame + the reload itself */
+/* WALKER-REAL r2. WAIT_PACK_APPLY: an opt-in pack leg's press -> the screen
+ * counted it, the reload is over and that row's pack is in use (3-5+ s of
+ * main-thread stall on the card, then the sounds); under STALL_LIMIT so the
+ * leg's own name is what fails. FRONT_END_HOLD_MAX: the longest the boot
+ * cards may own input in one stretch before the hold is a named failure
+ * (the cold bake behind them was ~36 s on the console, 60 s in the test:
+ * three times that). */
+#define WAIT_PACK_APPLY 25.0f
+#define FRONT_END_HOLD_MAX 180.0f
 /* HARD: bound on STEP_CWORLD_MODE_CONFIRM's retry loop. Each retry attempt is
  * a fresh press+idle pair (2 ticks minimum), so at 20Hz this budgets ~30
  * attempts -- generous for a bug that (per the 2026-09-02 hardware review)
@@ -59,14 +69,14 @@
  * presses (the footer wraps to Name). Like the NP bounds this is never a
  * correctness parameter: Create is only ever activated on an observation. */
 #define CWORLD_WALK_MAX 8
-/* Press bound for STEP_CWORLD_NAV_MODE's observed probe (ui-build-1026 T05).
- * The approved Create screen walks DOWN in Beta's field order, Name -> Seed ->
- * Game mode -> Create world, and the walker has no focus observer for it --
- * but Game mode is the ONLY row on which GUI_RIGHT changes
- * screen_cworld_mode_is_survival(). So the probe alternates DOWN, RIGHT and
- * stops on the first RIGHT that leaves Survival: from a fresh form that is
- * DOWN (Seed), RIGHT (New seed focus, inert), DOWN (Game mode), RIGHT
- * (Creative) = 4 presses. A RIGHT never activates anything; A is never sent. */
+/* Press bound for STEP_CWORLD_NAV_MODE's observed probe (ui-build-1026 T05;
+ * UI card 04). The locked Create tab walks DOWN in Beta's field order, Name ->
+ * Seed -> Game mode -> Create world, and A on the ONE Game mode row switches
+ * the mode (LEFT/RIGHT no longer do). So the probe reads the real focus
+ * (obs.cworld_focus): DOWN until it is on Game mode, then ONE activate, and
+ * it stops on the first activate that leaves Survival: from a fresh form that
+ * is DOWN (Seed), DOWN (Game mode), A (Creative) = 3 presses. The activate is
+ * only ever sent with the focus observed ON Game mode. */
 #define CWORLD_MODE_WALK_MAX 8
 /* THE STALL GUARD (hw1026c follow-up; Sol round-3 review). It measures
  * PROGRESS, not step age: the clock resets on any step change, on any tick
@@ -96,7 +106,12 @@ static unsigned stall_signature(enum menu_ap_screen screen,
 		obs.texpacks_apply_focused, obs.texpacks_pending_selected,
 		obs.texpacks_busy, obs.cworld_focus, obs.cworld_details_open,
 		obs.cworld_osk_profile, obs.cworld_osk_target,
-		(int)obs.cworld_text_sig, obs.inv_page, obs.inv_tab};
+		(int)obs.cworld_text_sig, obs.inv_page, obs.inv_tab,
+		(int)obs.texpacks_row_presses, obs.texpacks_active_row,
+		(int)obs.sign_text_sig, obs.sign_prompt_open, (int)obs.sign_saves,
+		obs.sign_focus_kind, obs.sign_focus_x, obs.sign_focus_y,
+		obs.picker_tab, obs.picker_cell, obs.picker_slot,
+		(int)obs.picker_takes, obs.picker_free_slots, obs.picker_take_slots};
 	for(unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++)
 		h = (h ^ (unsigned)v[i]) * 16777619u;
 	return h;
@@ -129,7 +144,7 @@ enum {
 	 * discards the pending choice. Every miss ends the run at
 	 * STEP_WALK_FAILED naming the step. */
 	STEP_TEXPACKS_PICK_AIM,	   /* hold the pointer on texpacks_pick_row's card, then GUI_CLICK once */
-	STEP_TEXPACKS_PICK_WAIT,   /* bounded: selected == pick, pending == pick, focus on Apply, no apply */
+	STEP_TEXPACKS_PICK_WAIT,   /* bounded: the screen counted ONE row press on the pick, selected == pick, pending == pick, no reload */
 	STEP_TEXPACKS_PICK_DWELL,  /* capture dwell; the same facts re-checked every tick */
 	STEP_TEXPACKS_NAV,		   /* GUI_DOWN once (a no-op if only one pack is installed; still exercises the input) */
 	STEP_TEXPACKS_UP_A,		   /* GUI_UP x3: onto row 0 = the bundled default pack, whatever was active */
@@ -238,8 +253,8 @@ enum {
 	STEP_WAIT_SIGN,			   /* SOFT: see header. Times out to STEP_PAUSE_OPEN, not abandonment. */
 	STEP_SIGN_DWELL,
 	STEP_SIGN_NAV,			   /* GUI_RIGHT x2: cell navigation */
-	STEP_SIGN_EDIT_CHAR,	   /* GUI_UP once: one character edit (SRPC_WINDOW_CLICK) */
-	STEP_SIGN_LEAVE,		   /* INVENTORY -> back to screen_ingame */
+	STEP_SIGN_EDIT_CHAR,	   /* UI card 16: GUI_CLICK once: types the focused key ('E'; one SRPC_SIGN_SET) */
+	STEP_SIGN_LEAVE,		   /* UI card 16: Cancel -> keep/discard prompt, dwell, Back (keep), then the Done key (save) */
 	STEP_WAIT_INGAME_2,
 	/* Inventory leg (2026-09-11): the approved 372x332 inventory panel with
 	 * its footer prompts is the screen the maintainer most wants to SEE on
@@ -277,6 +292,32 @@ enum {
 	STEP_INV_WAIT_INV,		   /* bounded: page == Inventory */
 	STEP_INVENTORY_LEAVE,	   /* INVENTORY -> back to screen_ingame (container close) */
 	STEP_WAIT_INGAME_INV,
+	/* ---- WALKER-CREATIVE: the CREATIVE leg ------------------------------
+	 * A target_creative run's inventory button opens the Creative item
+	 * picker (screen_ingame.c: config_creative -> screen_creative_picker),
+	 * not screen_inventory, so STEP_WAIT_INVENTORY hands such a run here and
+	 * the survival inventory steps above are not walked. Everything is read
+	 * from the picker itself (screen_creative_picker_walk_view): one tab
+	 * switch (PAGE / PREVIOUS, the tab observed to move by one), ONE Take on
+	 * the highlighted catalogue entry (the picker counts exactly one Take and
+	 * window 0 then holds that item in one more hotbar/bag slot, one fewer
+	 * empty), the Inventory tab and the armour column focused by observed
+	 * walks, then Close back to the game. Every press is gated on what the
+	 * picker shows that frame, every wait is bounded, and every miss ends the
+	 * run at STEP_WALK_FAILED with walk_failed_step = the step. A survival
+	 * run never enters these ordinals (max_step jumps over them). */
+	STEP_CPK_DWELL,			   /* capture dwell on the picker as it opened */
+	STEP_CPK_TAB,			   /* gate: a group tab; PAGE (PREVIOUS on the last group) */
+	STEP_CPK_WAIT_TAB,		   /* bounded: the tab moved by exactly one */
+	STEP_CPK_TAB_DWELL,		   /* capture dwell on the new tab, re-checked */
+	STEP_CPK_TAKE,			   /* gate: entry highlighted, a free slot; GUI_CLICK = Take */
+	STEP_CPK_WAIT_TAKE,		   /* bounded: ONE Take counted, the item landed in window 0 */
+	STEP_CPK_TAKE_DWELL,	   /* capture dwell, the Take re-checked */
+	STEP_CPK_INV_TAB,		   /* OBSERVED walk: PAGE until the Inventory tab is open */
+	STEP_CPK_ARMOUR,		   /* OBSERVED walk: the focus onto the armour column */
+	STEP_CPK_ARMOUR_DWELL,	   /* capture dwell, focus still on armour */
+	STEP_CPK_CLOSE,			   /* Close (IB_INVENTORY) */
+	STEP_CPK_WAIT_INGAME,	   /* bounded: back in the game */
 	/* Container legs (2026-09-11, menu_dwell_demo.h): the server placed a
 	 * furnace, a chest, a double chest and a dispenser on the ground around
 	 * spawn; each leg aims the held look at one, requests one place pulse (an
@@ -429,8 +470,12 @@ static const struct np_sub_def np_subs[MENU_AP_SUB_COUNT] = {
 	[MENU_AP_SUB_MPS_ADD] = {MENU_AP_SCREEN_MULTIPLAYER,
 							 MENU_AP_MPS_ADD, 0, MENU_AP_SCREEN_MULTIPLAYER,
 							 MENU_AP_MPS_VIEW_ADD, 1, 0},
+	/* UI card 05 r2/r3: "Edit server..." (MENU_AP_MPS_OPTIONS) opens the Edit
+	 * server form directly -- there is no Server options card -- so this is a
+	 * ONE-stage sub-leg (no parent action). Disabled without a saved server:
+	 * the walk exhausts with mps_rows == 0, the named row-gated skip. */
 	[MENU_AP_SUB_MPS_EDIT] = {MENU_AP_SCREEN_MULTIPLAYER,
-							  MENU_AP_MPS_EDIT, MENU_AP_MPS_OPTIONS,
+							  MENU_AP_MPS_OPTIONS, 0,
 							  MENU_AP_SCREEN_MULTIPLAYER,
 							  MENU_AP_MPS_VIEW_EDIT, 1, 1},
 	[MENU_AP_SUB_MPS_NAME] = {MENU_AP_SCREEN_MULTIPLAYER,
@@ -483,35 +528,26 @@ static enum input_button np_route_button(const struct np_sub_def* def,
 		return IB_GUI_UP;
 	}
 
+	/* The Join tab (UI card 05), top to bottom: tabs, Player name, the server
+	 * rows, the Add row, then Direct connect / Edit server... / Back. There
+	 * is no Options modal: Edit / Delete / Refresh are never reported as a
+	 * focus (Edit and Remove live in the Edit server form, Refresh is a hint
+	 * row action that takes no highlight). */
 	if(focus == MENU_AP_MPS_NAME)
 		return target == MENU_AP_MPS_NAME ? IB_GUI_UP : IB_GUI_DOWN;
-	if((focus == MENU_AP_MPS_EDIT || focus == MENU_AP_MPS_DELETE
-		|| focus == MENU_AP_MPS_REFRESH)
-	   && target != MENU_AP_MPS_EDIT && target != MENU_AP_MPS_DELETE
-	   && target != MENU_AP_MPS_REFRESH && target != MENU_AP_MPS_BACK)
-		return IB_INVENTORY;
+	/* The tabs are ABOVE the Player name row: DOWN is the only way in (UP on
+	 * a tab does nothing, so the old "UP toward the name" could never land). */
+	if(focus >= MENU_AP_MPS_TAB_LOAD && focus <= MENU_AP_MPS_TAB_JOIN)
+		return IB_GUI_DOWN;
 	if(target == MENU_AP_MPS_NAME)
 		return IB_GUI_UP;
 	if(focus == MENU_AP_MPS_LIST)
 		return target == MENU_AP_MPS_NAME ? IB_GUI_UP : IB_GUI_RIGHT;
-	if(focus >= MENU_AP_MPS_TAB_LOAD && focus <= MENU_AP_MPS_TAB_JOIN)
-		return target == MENU_AP_MPS_NAME ? IB_GUI_UP : IB_GUI_DOWN;
 	if(focus == MENU_AP_MPS_JOIN)
 		return target == MENU_AP_MPS_OPTIONS ? IB_GUI_RIGHT : IB_GUI_LEFT;
 	if(focus == MENU_AP_MPS_DIRECT)
 		return target == MENU_AP_MPS_ADD ? IB_GUI_LEFT : IB_GUI_RIGHT;
-	if(focus == MENU_AP_MPS_ADD)
-		return IB_GUI_RIGHT;
-	/* The Options modal is a linear Edit/Delete/Refresh/Back list; walk
-	 * TOWARD the target (a clamping list never wraps -- the Select World
-	 * modal's hw1026c lesson), which converges whether it clamps or wraps. */
-	if(focus == MENU_AP_MPS_EDIT || focus == MENU_AP_MPS_DELETE
-	   || focus == MENU_AP_MPS_REFRESH) {
-		if(target != MENU_AP_MPS_EDIT && target != MENU_AP_MPS_DELETE
-		   && target != MENU_AP_MPS_REFRESH && target != MENU_AP_MPS_BACK)
-			return IB_INVENTORY;
-		return focus > target ? IB_GUI_UP : IB_GUI_DOWN;
-	}
+	/* The Add row, and Edit server... / Back (RIGHT wraps along the row). */
 	return IB_GUI_RIGHT;
 }
 
@@ -570,39 +606,46 @@ static bool np_sub_outside(const struct np_sub_def* def,
 /* ---- ui-build-1026 T15: the Create World sub-leg table ------------------ */
 struct cw_sub_def {
 	int target;	 /* enum menu_ap_cworld_focus to activate */
-	int profile; /* the OSK profile the editor must report, or 0 = the Details card */
+	int profile; /* the OSK profile the editor must report */
 };
+/* UI card 04: the Details card is gone (its sub-leg is RETIRED, never
+ * walked: MODE_CONFIRM starts the loop at the name editor), and both editors
+ * are card 03's shared keyboard (OSK_FRONT_PROFILE_DEFAULT). */
+#define CW_SUB_FIRST MENU_AP_CWORLD_SUB_NAME_OSK
 static const struct cw_sub_def cw_subs[MENU_AP_CWORLD_SUB_COUNT] = {
-	[MENU_AP_CWORLD_SUB_DETAILS] = {MENU_AP_CWORLD_DETAILS, 0},
+	[MENU_AP_CWORLD_SUB_DETAILS] = {MENU_AP_CWORLD_DETAILS, -1},
+	/* DESIGN-BUILD 11-22: the name is typed on the r21 world-name keyboard */
 	[MENU_AP_CWORLD_SUB_NAME_OSK] = {MENU_AP_CWORLD_NAME,
-									 MENU_AP_OSK_PROFILE_CREATE_NAME},
+									 MENU_AP_OSK_PROFILE_NAME20},
 	[MENU_AP_CWORLD_SUB_SEED_OSK] = {MENU_AP_CWORLD_SEED,
-									 MENU_AP_OSK_PROFILE_CREATE_SEED},
+									 MENU_AP_OSK_PROFILE_DEFAULT},
 };
 
-/* The approved form's rows: Name / Seed + New seed / Game mode / Create +
- * Details + Cancel; -1 for anything else (the Details card's Back). */
+/* The locked form's rows (UI card 04): the tab strip / Name / Seed / Game
+ * mode / Create world + Back; CW_ROW_UNKNOWN for anything else. */
+#define CW_ROW_UNKNOWN 99
 static int cw_row(int focus) {
 	switch(focus) {
+		case MENU_AP_CWORLD_TAB_LOAD:
+		case MENU_AP_CWORLD_TAB_CREATE:
+		case MENU_AP_CWORLD_TAB_JOIN: return -1;
 		case MENU_AP_CWORLD_NAME: return 0;
-		case MENU_AP_CWORLD_SEED:
-		case MENU_AP_CWORLD_NEW_SEED: return 1;
+		case MENU_AP_CWORLD_SEED: return 1;
 		case MENU_AP_CWORLD_MODE_SURVIVAL:
 		case MENU_AP_CWORLD_MODE_CREATIVE: return 2;
 		case MENU_AP_CWORLD_CREATE:
-		case MENU_AP_CWORLD_DETAILS:
 		case MENU_AP_CWORLD_CANCEL: return 3;
-		default: return -1;
+		default: return CW_ROW_UNKNOWN;
 	}
 }
 
 /* One step toward `target`: UP/DOWN between rows (every target is reached
  * without the ring's wrap), LEFT/RIGHT only within the target's OWN row --
- * never the Game mode row, so the walk cannot change the mode. -1 = no safe
- * press (an unknown focus). */
+ * never an activate, so the walk cannot change the mode. -1 = no safe press
+ * (an unknown focus). */
 static int cw_route(int focus, int target) {
 	int from = cw_row(focus), to = cw_row(target);
-	if(from < 0 || to < 0)
+	if(from == CW_ROW_UNKNOWN || to == CW_ROW_UNKNOWN)
 		return -1;
 	if(from != to)
 		return to < from ? IB_GUI_UP : IB_GUI_DOWN;
@@ -615,9 +658,6 @@ static bool cw_sub_inside(const struct cw_sub_def* def,
 						  struct menu_ap_observation obs) {
 	if(screen != MENU_AP_SCREEN_CREATE_WORLD)
 		return false;
-	if(!def->profile)
-		return obs.cworld_details_open && !obs.cworld_editing
-			&& obs.cworld_focus == MENU_AP_CWORLD_DETAILS_BACK;
 	return obs.cworld_editing && !obs.cworld_details_open
 		&& obs.cworld_osk_profile == def->profile;
 }
@@ -644,6 +684,52 @@ int menu_ap_script_step_count(void) {
 
 int menu_ap_script_step_awaiting_sign(void) {
 	return STEP_WAIT_SIGN;
+}
+
+int menu_ap_script_step_sign_leave(void) {
+	return STEP_SIGN_LEAVE;
+}
+
+int menu_ap_script_step_sign_saved(void) {
+	return STEP_WAIT_INGAME_2;
+}
+
+int menu_ap_script_step_after_sign(void) {
+	return STEP_INVENTORY_OPEN;
+}
+
+int menu_ap_script_step_wait_inventory(void) {
+	return STEP_WAIT_INVENTORY;
+}
+
+int menu_ap_script_step_creative_first(void) {
+	return STEP_CPK_DWELL;
+}
+
+int menu_ap_script_step_creative_last(void) {
+	return STEP_CPK_WAIT_INGAME;
+}
+
+int menu_ap_script_step_after_creative(void) {
+	return STEP_FURNACE_AIM;
+}
+
+int menu_ap_sign_done_button(const struct menu_ap_observation* obs) {
+	if(!obs || obs->sign_focus_kind == MENU_AP_SIGN_FOCUS_NONE
+	   || obs->sign_focus_w <= 0 || obs->sign_focus_h <= 0
+	   || obs->sign_done_w <= 0 || obs->sign_done_h <= 0)
+		return MENU_AP_SIGN_DONE_BLIND;
+	if(obs->sign_focus_kind == MENU_AP_SIGN_FOCUS_DONE)
+		return MENU_AP_SIGN_DONE_REACHED;
+	/* doubled centres, so a half pixel never decides */
+	int fy = obs->sign_focus_y * 2 + obs->sign_focus_h;
+	int fx = obs->sign_focus_x * 2 + obs->sign_focus_w;
+	if(fy < obs->sign_done_y * 2)
+		return IB_GUI_DOWN;
+	if(fy >= (obs->sign_done_y + obs->sign_done_h) * 2)
+		return IB_GUI_UP;
+	return fx < obs->sign_done_x * 2 + obs->sign_done_w ? IB_GUI_RIGHT
+														: IB_GUI_LEFT;
 }
 
 int menu_ap_script_step_cworld_entry(void) {
@@ -750,6 +836,11 @@ static void cworld_fail(struct menu_ap_state* s, int failed_step) {
 	s->finished = true;
 }
 
+void menu_ap_script_set_sign_optional(struct menu_ap_state* s, bool on) {
+	if(s)
+		s->sign_optional = on;
+}
+
 void menu_ap_script_enable_pack_legs(struct menu_ap_state* s, bool on) {
 	s->pack_legs = on;
 }
@@ -840,6 +931,59 @@ static bool step_press_repeat(struct menu_ap_state* s,
 		s->repeat_done++;
 	}
 	return false;
+}
+
+/* WALKER-REAL r2: one opt-in pack leg, CONFIRMED BY THE SCREEN. The apply
+ * step (pack_leg_apply) presses A only with the selection observed on the
+ * leg's row and latches the screen's row-press count; the reload step
+ * (pack_leg_reload) then needs exactly ONE counted press on that row, no
+ * reload in flight and that row's pack IN USE before the capture dwell may
+ * start. A dropped press, a refused switch or a reload that never ends is a
+ * named failure at that step within WAIT_PACK_APPLY; a press on another row
+ * or a second press fails at once. pack_applies counts confirmed legs. */
+static void pack_leg_apply(struct menu_ap_state* s, struct menu_ap_output* out,
+						   enum menu_ap_screen screen,
+						   struct menu_ap_observation obs, int row, int step,
+						   int next) {
+	if(screen != MENU_AP_SCREEN_TEXTUREPACKS || obs.texpacks_busy
+	   || obs.texpacks_selected != row) {
+		walk_fail(s, step);
+		return;
+	}
+	out->press = true;
+	out->button = IB_GUI_CLICK;
+	s->texpacks_press_base = obs.texpacks_row_presses;
+	s->pack_leg_ok = false;
+	goto_step(s, next);
+}
+static void pack_leg_reload(struct menu_ap_state* s, enum menu_ap_screen screen,
+							struct menu_ap_observation obs, float dt, int row,
+							int step, int next) {
+	unsigned landed = obs.texpacks_row_presses - s->texpacks_press_base;
+	if(landed > 1 || (landed == 1 && obs.texpacks_pressed_row != row)) {
+		walk_fail(s, step);
+		return;
+	}
+	if(!s->pack_leg_ok) {
+		if(screen == MENU_AP_SCREEN_TEXTUREPACKS && landed == 1
+		   && !obs.texpacks_busy && obs.texpacks_active_row == row) {
+			s->pack_leg_ok = true;
+			s->pack_applies++;
+			s->timer = 0.0f;
+			return;
+		}
+		s->timer += dt;
+		if(s->timer >= WAIT_PACK_APPLY)
+			walk_fail(s, step);
+		return;
+	}
+	/* confirmed: the capture dwell, the same facts held every tick */
+	if(obs.texpacks_busy || obs.texpacks_active_row != row) {
+		walk_fail(s, step);
+		return;
+	}
+	if(step_dwell(s, screen, MENU_AP_SCREEN_TEXTUREPACKS, dt, RELOAD_DWELL))
+		goto_step(s, next);
 }
 
 /* ---- no-pointer-leg helpers (push-0921 A7 part 1) ---------------------- */
@@ -964,6 +1108,56 @@ static void np_close(struct menu_ap_state* s, struct menu_ap_output* out,
 /* ---- container-leg helpers (2026-09-11) -------------------------------- */
 /* Face a demo target and hold the look for AIM_HOLD so the crosshair ray has
  * settled on it before the pulse (the camera applies the aim on its next frame). */
+/* ---- WALKER-CREATIVE helpers ------------------------------------------ */
+/* The armour column walk: one D-pad press from the OBSERVED focus toward the
+ * column's rectangle (doubled centres, as the sign's Done walk), -1 once the
+ * focused wire slot IS an armour slot (5..8), -2 when the picker reports no
+ * Inventory-tab focus at all (the walk is blind and must not press). */
+int menu_ap_cpk_armour_button(const struct menu_ap_observation* obs) {
+	if(!obs || obs->picker_slot < 0 || obs->picker_slot_w <= 0
+	   || obs->picker_armour_w <= 0 || obs->picker_armour_h <= 0)
+		return -2;
+	if(obs->picker_slot >= 5 && obs->picker_slot <= 8)
+		return -1;
+	int fy = obs->picker_slot_y * 2 + obs->picker_slot_w;
+	int fx = obs->picker_slot_x * 2 + obs->picker_slot_w;
+	if(fy >= (obs->picker_armour_y + obs->picker_armour_h) * 2)
+		return IB_GUI_UP;
+	if(fy < obs->picker_armour_y * 2)
+		return IB_GUI_DOWN;
+	return fx > obs->picker_armour_x * 2 + obs->picker_armour_w ? IB_GUI_LEFT
+																: IB_GUI_RIGHT;
+}
+
+/* The picker is up and its tab model answers (tab and tab count). */
+static bool cpk_up(enum menu_ap_screen screen, struct menu_ap_observation obs) {
+	return screen == MENU_AP_SCREEN_CREATIVE_PICKER && obs.picker_tab >= 0
+		&& obs.picker_tabs > 1;
+}
+
+/* A Creative-leg capture dwell: `holds` must be true EVERY tick (else the
+ * run fails naming `step`), DWELL_MENU seconds of it moves on to `next`. */
+static void cpk_dwell(struct menu_ap_state* s, bool holds, float dt, int step,
+					  int next) {
+	if(!holds) {
+		walk_fail(s, step);
+		return;
+	}
+	s->timer += dt;
+	if(s->timer >= DWELL_MENU)
+		goto_step(s, next);
+}
+
+/* The Take is in window 0: the picker counted exactly the one Take, of the
+ * latched item, and window 0 holds it in one more slot with one fewer free. */
+static bool cpk_take_landed(const struct menu_ap_state* s,
+							struct menu_ap_observation obs) {
+	return obs.picker_takes - s->cpk_takes_base == 1
+		&& obs.picker_take_id == s->cpk_take_item
+		&& obs.picker_take_slots == s->cpk_item_base + 1
+		&& obs.picker_free_slots == s->cpk_free_base - 1;
+}
+
 static void container_aim(struct menu_ap_state* s, struct menu_ap_output* out,
 						  float dt, int yaw_deg, int pitch_deg, int next) {
 	out->aim_set = true;
@@ -1032,8 +1226,19 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 
 	if(s->finished)
 		return false;
-	if(obs.front_end_blocked) /* the cards own input: hold, inert */
-		return true;
+	if(obs.front_end_blocked) {
+		/* The cards own input: hold, inert -- but never for ever (WALKER-REAL
+		 * r2: this return had no bound and no name). One stretch longer than
+		 * FRONT_END_HOLD_MAX ends the run, naming the step that was held. */
+		s->front_end_hold += dt;
+		if(s->front_end_hold < FRONT_END_HOLD_MAX)
+			return true;
+		s->front_end_hold_failed = true;
+		s->finished = true;
+		s->map_fail = s->step + 1;
+		return false;
+	}
+	s->front_end_hold = 0.0f;
 	const int step_at_entry = s->step;
 
 	/* THE NO-POINTER ASSERTION, decided ONCE per tick from the step this tick
@@ -1132,22 +1337,38 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 			if(s->timer >= AIM_HOLD) {
 				out->press = true;
 				out->button = IB_GUI_CLICK;
+				s->texpacks_press_base = obs.texpacks_row_presses;
 				goto_step(s, STEP_TEXPACKS_PICK_WAIT);
 			}
 			break;
 		case STEP_TEXPACKS_PICK_WAIT: {
 			/* The pointer stays on the card through the wait (the input skew
-			 * STEP_WAIT_CWORLD documents). A reload starting is an Apply the
-			 * walker never asked for: a named failure, at once. */
+			 * STEP_WAIT_CWORLD documents). A reload starting is a pack switch
+			 * the walker never asked for (r20: a row press uses the pack, and
+			 * the pick aims at the pack in use): a named failure, at once. */
 			if(screen != MENU_AP_SCREEN_TEXTUREPACKS || obs.texpacks_busy) {
 				walk_fail(s, STEP_TEXPACKS_PICK_WAIT);
 				break;
 			}
-			bool picked = obs.texpacks_selected == s->texpacks_pick_target
+			/* WALKER-REAL (lane 2 review, Opus 2026-11-22): the pick aims at
+			 * the pack in use, which is selected, "pending selected" and
+			 * highlighted BEFORE the click, so those three prove nothing
+			 * about the click. The proof is the screen's own count of row
+			 * presses: exactly ONE more than when the click was issued, on
+			 * the aimed row. None yet: keep waiting (bounded below, named).
+			 * A second press, or one on another row: a named failure now. */
+			unsigned landed = obs.texpacks_row_presses - s->texpacks_press_base;
+			if(landed > 1
+			   || (landed == 1
+				   && obs.texpacks_pressed_row != s->texpacks_pick_target)) {
+				walk_fail(s, STEP_TEXPACKS_PICK_WAIT);
+				break;
+			}
+			/* r20: selected + the pack chosen + the highlight on the row */
+			bool picked = landed == 1
+				&& obs.texpacks_selected == s->texpacks_pick_target
 				&& obs.texpacks_pending_selected
-				&& (obs.texpacks_apply_enabled
-						? obs.texpacks_apply_focused
-						: obs.texpacks_focused_row == s->texpacks_pick_target);
+				&& obs.texpacks_focused_row == s->texpacks_pick_target;
 			if(picked) {
 				goto_step(s, STEP_TEXPACKS_PICK_DWELL);
 				break;
@@ -1161,17 +1382,17 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 		}
 		case STEP_TEXPACKS_PICK_DWELL:
 			/* No pointer and no press: the pick must simply HOLD -- still
-			 * selected, still pending, and never applied. */
-			/* ...and the ring stays where the pick put it, every tick: on
-			 * Apply when Apply is enabled, else on the picked row (Sol T15
-			 * review: a ring drifting to another strip button must not earn
-			 * texpacks_pick_seen). */
+			 * selected, still the chosen pack, and no reload. */
+			/* ...and the highlight stays on the picked row, every tick (Sol
+			 * T15 review: a ring drifting to another button must not earn
+			 * texpacks_pick_seen). r20: there is no Apply button to hold. */
+			/* WALKER-REAL: ...and the screen still counts that ONE press (a
+			 * second press during the dwell is not the walker's). */
 			if(screen != MENU_AP_SCREEN_TEXTUREPACKS || obs.texpacks_busy
 			   || obs.texpacks_selected != s->texpacks_pick_target
 			   || !obs.texpacks_pending_selected
-			   || !(obs.texpacks_apply_enabled
-						? obs.texpacks_apply_focused
-						: obs.texpacks_focused_row == s->texpacks_pick_target)) {
+			   || obs.texpacks_focused_row != s->texpacks_pick_target
+			   || obs.texpacks_row_presses - s->texpacks_press_base != 1) {
 				walk_fail(s, STEP_TEXPACKS_PICK_DWELL);
 				break;
 			}
@@ -1195,14 +1416,12 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 				goto_step(s, STEP_TEXPACKS_APPLY_A);
 			break;
 		case STEP_TEXPACKS_APPLY_A:
-			out->press = true;
-			out->button = IB_GUI_CLICK;
-			s->pack_applies++;
-			goto_step(s, STEP_TEXPACKS_RELOAD_A);
+			pack_leg_apply(s, out, screen, obs, 0, STEP_TEXPACKS_APPLY_A,
+						   STEP_TEXPACKS_RELOAD_A);
 			break;
 		case STEP_TEXPACKS_RELOAD_A:
-			if(step_dwell(s, screen, MENU_AP_SCREEN_TEXTUREPACKS, dt, RELOAD_DWELL))
-				goto_step(s, STEP_TEXPACKS_DOWN_B);
+			pack_leg_reload(s, screen, obs, dt, 0, STEP_TEXPACKS_RELOAD_A,
+							STEP_TEXPACKS_DOWN_B);
 			break;
 		case STEP_TEXPACKS_DOWN_B:
 			out->press = true;
@@ -1210,14 +1429,12 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 			goto_step(s, STEP_TEXPACKS_APPLY_B);
 			break;
 		case STEP_TEXPACKS_APPLY_B:
-			out->press = true;
-			out->button = IB_GUI_CLICK;
-			s->pack_applies++;
-			goto_step(s, STEP_TEXPACKS_RELOAD_B);
+			pack_leg_apply(s, out, screen, obs, 1, STEP_TEXPACKS_APPLY_B,
+						   STEP_TEXPACKS_RELOAD_B);
 			break;
 		case STEP_TEXPACKS_RELOAD_B:
-			if(step_dwell(s, screen, MENU_AP_SCREEN_TEXTUREPACKS, dt, RELOAD_DWELL))
-				goto_step(s, STEP_TEXPACKS_UP_C);
+			pack_leg_reload(s, screen, obs, dt, 1, STEP_TEXPACKS_RELOAD_B,
+							STEP_TEXPACKS_UP_C);
 			break;
 		case STEP_TEXPACKS_UP_C:
 			out->press = true;
@@ -1225,14 +1442,12 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 			goto_step(s, STEP_TEXPACKS_APPLY_C);
 			break;
 		case STEP_TEXPACKS_APPLY_C:
-			out->press = true;
-			out->button = IB_GUI_CLICK;
-			s->pack_applies++;
-			goto_step(s, STEP_TEXPACKS_RELOAD_C);
+			pack_leg_apply(s, out, screen, obs, 0, STEP_TEXPACKS_APPLY_C,
+						   STEP_TEXPACKS_RELOAD_C);
 			break;
 		case STEP_TEXPACKS_RELOAD_C:
-			if(step_dwell(s, screen, MENU_AP_SCREEN_TEXTUREPACKS, dt, RELOAD_DWELL))
-				goto_step(s, STEP_TEXPACKS_LEAVE);
+			pack_leg_reload(s, screen, obs, dt, 0, STEP_TEXPACKS_RELOAD_C,
+							STEP_TEXPACKS_LEAVE);
 			break;
 		case STEP_TEXPACKS_LEAVE:
 			out->press = true;
@@ -1320,12 +1535,13 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 						  DWELL_MENU))
 				goto_step(s, STEP_CWORLD_NAV_MODE);
 			break;
-		case STEP_CWORLD_NAV_MODE:
-			/* OBSERVED probe (see CWORLD_MODE_WALK_MAX). Even presses are
-			 * DOWN, odd ones RIGHT, each followed by one released tick; after
-			 * every RIGHT the real screen's mode is re-read. Leaving the
-			 * screen or an open editor is a named failure, as is running out
-			 * of presses -- never a blind walk onward. */
+		case STEP_CWORLD_NAV_MODE: {
+			/* OBSERVED probe (see CWORLD_MODE_WALK_MAX; UI card 04). DOWN
+			 * until the real focus is on Game mode, then ONE activate there
+			 * (A switches the mode), each press followed by one released
+			 * tick; after the activate the real screen's mode is re-read.
+			 * Leaving the screen or an open editor is a named failure, as is
+			 * running out of presses -- never a blind walk onward. */
 			if(screen != MENU_AP_SCREEN_CREATE_WORLD || obs.cworld_editing) {
 				cworld_fail(s, STEP_CWORLD_NAV_MODE);
 				break;
@@ -1335,9 +1551,10 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 				s->repeat_done++;
 				break;
 			}
-			if(s->repeat_done > 0 && s->repeat_done % 2 == 0
-			   && !obs.cworld_mode_survival) {
-				/* RIGHT just flipped Survival -> Creative: the ring is on
+			bool on_mode = obs.cworld_focus == MENU_AP_CWORLD_MODE_SURVIVAL
+				|| obs.cworld_focus == MENU_AP_CWORLD_MODE_CREATIVE;
+			if(on_mode && !obs.cworld_mode_survival) {
+				/* The activate flipped Survival -> Creative: the ring is on
 				 * Game mode and the capture hop is already done. */
 				goto_step(s, STEP_CWORLD_MODE_CREATIVE);
 				break;
@@ -1347,16 +1564,21 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 				break;
 			}
 			out->press = true;
-			out->button = s->repeat_done % 2 == 0 ? IB_GUI_DOWN : IB_GUI_RIGHT;
+			out->button = on_mode ? IB_GUI_CLICK : IB_GUI_DOWN;
 			s->repeat_phase = true;
 			break;
+		}
 		case STEP_CWORLD_MODE_CREATIVE:
 			/* The probe above ends ON Creative (that hop is the :8099 capture
 			 * moment), so this step only re-presses if something knocked the
-			 * selector back to Survival in between. */
-			if(obs.cworld_mode_survival) {
+			 * selector back to Survival in between -- and only with the
+			 * focus observed on Game mode (A anywhere else would act on
+			 * another control). */
+			if(obs.cworld_mode_survival
+			   && (obs.cworld_focus == MENU_AP_CWORLD_MODE_SURVIVAL
+				   || obs.cworld_focus == MENU_AP_CWORLD_MODE_CREATIVE)) {
 				out->press = true;
-				out->button = IB_GUI_RIGHT;
+				out->button = IB_GUI_CLICK;
 			}
 			goto_step(s, STEP_CWORLD_MODE_DWELL);
 			break;
@@ -1389,7 +1611,7 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 			bool confirmed = s->target_creative ? !cworld_mode_survival
 												 : cworld_mode_survival;
 			if(confirmed) {
-				s->cworld_sub = MENU_AP_CWORLD_SUB_DETAILS;
+				s->cworld_sub = CW_SUB_FIRST;
 				goto_step(s, STEP_CW_SUB_BEGIN);
 				break;
 			}
@@ -1398,9 +1620,13 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 				goto_step(s, STEP_CWORLD_MODE_FAILED);
 				break;
 			}
-			enum input_button retry_button =
-				s->target_creative ? IB_GUI_RIGHT : IB_GUI_LEFT;
-			(void)step_press_repeat(s, out, retry_button, s->repeat_done + 1);
+			/* UI card 04: A on the Game mode row switches the mode, one
+			 * press per fresh edge (two modes: each press flips it), sent
+			 * only with the focus observed on that row. */
+			if(obs.cworld_focus != MENU_AP_CWORLD_MODE_SURVIVAL
+			   && obs.cworld_focus != MENU_AP_CWORLD_MODE_CREATIVE)
+				break;
+			(void)step_press_repeat(s, out, IB_GUI_CLICK, s->repeat_done + 1);
 			break;
 		}
 		case STEP_CWORLD_MODE_FAILED:
@@ -1420,7 +1646,7 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 			/* Where a real keyboard owns the open editor (PC), the walker's
 			 * Close cannot reach it: the editors are skipped BY NAME rather
 			 * than opened and abandoned. Never true on the console. */
-			if(def->profile && s->text_input_owns_close) {
+			if(def->profile >= 0 && s->text_input_owns_close) {
 				s->cworld_osk_skipped = true;
 				goto_step(s, STEP_CW_SUB_NEXT);
 				break;
@@ -1491,7 +1717,7 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 			}
 			s->timer += dt;
 			if(s->timer >= DWELL_MENU)
-				goto_step(s, def->profile ? STEP_CW_SUB_KEY : STEP_CW_SUB_CLOSE);
+				goto_step(s, STEP_CW_SUB_KEY); /* every sub-leg is an editor */
 			break;
 		}
 		case STEP_CW_SUB_KEY:
@@ -1548,7 +1774,7 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 			break;
 		}
 		case STEP_CW_SUB_NEXT:
-			if(!(cw_subs[s->cworld_sub].profile && s->text_input_owns_close))
+			if(!(cw_subs[s->cworld_sub].profile >= 0 && s->text_input_owns_close))
 				s->cworld_subs_done |= 1u << (unsigned)s->cworld_sub;
 			if(s->cworld_sub + 1 < MENU_AP_CWORLD_SUB_COUNT) {
 				s->cworld_sub++;
@@ -1633,7 +1859,8 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 			 * debug.autopilot "aim" + one-shot place-pulse mechanism (armed
 			 * independently by hw_run) is what opens the sign, once its
 			 * server-side demo block exists and the fixed aim lands on it.
-			 * A timeout is not a failure of THIS script; it skips ahead. */
+			 * WALKER-REAL r2: a timeout IS a failure (named, below) unless
+			 * the run opted out with sign_optional; then it skips ahead. */
 			switch(
 				step_wait(s, screen, MENU_AP_SCREEN_SIGN, dt, WAIT_SIGN)) {
 				case WAIT_REACHED: goto_step(s, STEP_SIGN_DWELL); break;
@@ -1643,7 +1870,14 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 					 * menu_autopilot_script.h's design note and main.c's
 					 * hw_boot_trace_write call site). */
 					s->sign_wait_timed_out = true;
-					goto_step(s, STEP_INVENTORY_OPEN);
+					/* WALKER-REAL r2: a sign that never opens is a NAMED
+					 * FAILURE here. Only a run that explicitly allows it
+					 * (sign_optional: debug.menus_dwell_sign_optional, no
+					 * shipped profile) skips the leg instead. */
+					if(s->sign_optional)
+						goto_step(s, STEP_INVENTORY_OPEN);
+					else
+						walk_fail(s, STEP_WAIT_SIGN);
 					break;
 				case WAIT_PENDING: break;
 			}
@@ -1657,23 +1891,161 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 				goto_step(s, STEP_SIGN_EDIT_CHAR);
 			break;
 		case STEP_SIGN_EDIT_CHAR:
-			out->press = true;
-			out->button = IB_GUI_UP;
-			goto_step(s, STEP_SIGN_LEAVE);
-			break;
-		case STEP_SIGN_LEAVE:
-			out->press = true;
-			out->button = IB_INVENTORY;
-			goto_step(s, STEP_WAIT_INGAME_2);
-			break;
-		case STEP_WAIT_INGAME_2:
-			switch(step_wait(s, screen, MENU_AP_SCREEN_INGAME, dt,
-							  WAIT_MENU)) {
-				case WAIT_REACHED: goto_step(s, STEP_INVENTORY_OPEN); break;
-				case WAIT_TIMEOUT: s->finished = true; break;
-				case WAIT_PENDING: break;
+			/* UI card 16 (was the legacy "GUI_UP = one character edit", which
+			 * since the approved keyboard only moved the highlight to the
+			 * key-set tabs and edited nothing): A types the focused key. The
+			 * walker owns the pointer (unavailable), so this is the D-pad
+			 * focus + A path of the pointer rule. */
+			/* WALKER-REAL r2: the click is issued ONCE, then the step waits
+			 * until the editor itself shows the edit: another text and
+			 * exactly one more character. A dropped click ends here by name
+			 * (WAIT_MENU); before, the leg went on, its first Cancel closed
+			 * the UNCHANGED sign and the leave step accepted that. */
+			if(screen != MENU_AP_SCREEN_SIGN) {
+				walk_fail(s, STEP_SIGN_EDIT_CHAR);
+				break;
 			}
+			if(!s->repeat_phase) {
+				/* WALKER-SIGN-B: A goes out only with the highlight OBSERVED
+				 * on a character key (the editor's own focus model). On
+				 * anything else -- a line button, Done, Cancel, a tab -- it
+				 * is a named failure, not a press. */
+				if(obs.sign_focus_kind != MENU_AP_SIGN_FOCUS_CHAR) {
+					walk_fail(s, STEP_SIGN_EDIT_CHAR);
+					break;
+				}
+				out->press = true;
+				out->button = IB_GUI_CLICK;
+				s->repeat_phase = true;
+				s->sign_sig_base = obs.sign_text_sig;
+				s->sign_cells_base = obs.sign_text_cells;
+				s->sign_saves_base = obs.sign_saves;
+				s->sign_edit_seen = s->sign_prompt_seen = s->sign_save_seen = false;
+				s->sign_done_presses = 0;
+				s->sign_done_issued = false;
+				break;
+			}
+			if(obs.sign_text_sig != 0 && obs.sign_text_sig != s->sign_sig_base) {
+				if(obs.sign_text_cells != s->sign_cells_base + 1) {
+					walk_fail(s, STEP_SIGN_EDIT_CHAR); /* not ONE typed character */
+					break;
+				}
+				s->sign_edit_sig = obs.sign_text_sig;
+				s->sign_edit_seen = true;
+				goto_step(s, STEP_SIGN_LEAVE);
+				break;
+			}
+			s->timer += dt;
+			if(s->timer >= WAIT_MENU)
+				walk_fail(s, STEP_SIGN_EDIT_CHAR);
 			break;
+		case STEP_SIGN_LEAVE: {
+			/* UI card 16 (was one INVENTORY, which closed the UNCHANGED sign
+			 * at once and so never showed the prompt or saved anything):
+			 *   INVENTORY  Cancel on changed text -> the keep / discard prompt
+			 *   (dwell)    the prompt on screen for the capture
+			 *   INVENTORY  Back: keeps the edit, prompt closed
+			 *   (walk)     the highlight to the Done key
+			 *   GUI_CLICK  Done: saves through the real sign transaction
+			 * One press per tick with an idle tick between (step_press_repeat).
+			 * Never QUICK_MOVE: the walker's no-transfer guard stays whole.
+			 * WALKER-REAL r2, every stage observed:
+			 *   - the sign going away before the Done press was issued (a
+			 *     clean Cancel closed it: the edit was lost) is a named
+			 *     failure here, not a skip;
+			 *   - the prompt must have been SEEN during its dwell;
+			 *   - after Back the prompt is closed and the text is still the
+			 *     edited text;
+			 *   - the save itself is proven in STEP_WAIT_INGAME_2.
+			 * WALKER-SIGN-B: the walk to Done was a fixed list (UP, UP, RIGHT,
+			 * RIGHT) written for the older keyboard. On the r20 full-screen
+			 * editor UP from the key-set tabs goes to Prev line / Next line,
+			 * so the "Done" press landed on Next line: "Line 2 of 4", nothing
+			 * saved (real Wii, 4466e16e2, both packs). The walk now reads the
+			 * editor's own focus model every tick (the highlight's rectangle
+			 * and the Done key's, menu_ap_sign_done_button): one press toward
+			 * Done, an idle tick, look again. A is pressed ONLY on a tick that
+			 * observes the highlight ON the Done key, with the prompt closed
+			 * and the text still the edited text. No model, or Done not
+			 * reached within MENU_AP_SIGN_DONE_WALK_MAX presses: a named
+			 * failure here, never a blind press. */
+			if(screen != MENU_AP_SCREEN_SIGN) {
+				if(s->sign_done_issued)
+					goto_step(s, STEP_WAIT_INGAME_2);
+				else
+					walk_fail(s, STEP_SIGN_LEAVE);
+				break;
+			}
+			if(s->sign_done_issued) {
+				/* Done is out; the editor closes once the server has
+				 * accepted the write. STEP_WAIT_INGAME_2 bounds it. */
+				goto_step(s, STEP_WAIT_INGAME_2);
+				break;
+			}
+			if(s->repeat_done == 1 && !s->repeat_phase) {
+				if(obs.sign_prompt_open)
+					s->sign_prompt_seen = true;
+				if(s->timer < DWELL_SIGN_PROMPT) {
+					s->timer += dt;
+					break;
+				}
+				if(!s->sign_prompt_seen) {
+					walk_fail(s, STEP_SIGN_LEAVE);
+					break;
+				}
+			}
+			if(s->repeat_done < 2) { /* Cancel, then Back */
+				(void)step_press_repeat(s, out, IB_INVENTORY, 2);
+				break;
+			}
+			if(obs.sign_prompt_open || obs.sign_text_sig != s->sign_edit_sig) {
+				walk_fail(s, STEP_SIGN_LEAVE); /* Back did not keep the edit */
+				break;
+			}
+			if(s->repeat_phase) { /* the idle tick after a walk press */
+				s->repeat_phase = false;
+				break;
+			}
+			int button = menu_ap_sign_done_button(&obs);
+			if(button == MENU_AP_SIGN_DONE_REACHED) {
+				out->press = true;
+				out->button = IB_GUI_CLICK;
+				s->sign_done_issued = true;
+				break;
+			}
+			if(button == MENU_AP_SIGN_DONE_BLIND
+			   || s->sign_done_presses >= MENU_AP_SIGN_DONE_WALK_MAX) {
+				walk_fail(s, STEP_SIGN_LEAVE);
+				break;
+			}
+			out->press = true;
+			out->button = (enum input_button)button;
+			s->sign_done_presses++;
+			s->repeat_phase = true;
+			break;
+		}
+		case STEP_WAIT_INGAME_2: {
+			/* WALKER-REAL r2: back in the game is not enough. The editor
+			 * itself must have counted exactly ONE save since the edit (Done
+			 * on changed text, every write accepted by the server, the close
+			 * sent) and the saved text must be the text the walker saw after
+			 * its one typed character. Bounded by WAIT_MENU, named. */
+			unsigned saves = obs.sign_saves - s->sign_saves_base;
+			if(saves > 1
+			   || (saves == 1 && obs.sign_saved_sig != s->sign_edit_sig)) {
+				walk_fail(s, STEP_WAIT_INGAME_2);
+				break;
+			}
+			if(screen == MENU_AP_SCREEN_INGAME && saves == 1) {
+				s->sign_save_seen = true;
+				goto_step(s, STEP_INVENTORY_OPEN);
+				break;
+			}
+			s->timer += dt;
+			if(s->timer >= WAIT_MENU)
+				walk_fail(s, STEP_WAIT_INGAME_2);
+			break;
+		}
 		case STEP_INVENTORY_OPEN:
 			if(screen != MENU_AP_SCREEN_INGAME) {
 				/* Same bounded wait as STEP_PAUSE_OPEN below: the WAIT_SIGN soft
@@ -1691,6 +2063,29 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 			goto_step(s, STEP_WAIT_INVENTORY);
 			break;
 		case STEP_WAIT_INVENTORY:
+			/* WALKER-CREATIVE: the inventory button opens the Creative
+			 * picker in a Creative world (screen_ingame.c), and only there.
+			 * A Creative run waits for the picker -- the survival inventory
+			 * instead is a named failure at once, as is the picker in a
+			 * Survival run. */
+			if(s->target_creative) {
+				if(screen == MENU_AP_SCREEN_INVENTORY) {
+					walk_fail(s, STEP_WAIT_INVENTORY);
+					break;
+				}
+				if(cpk_up(screen, obs)) {
+					goto_step(s, STEP_CPK_DWELL);
+					break;
+				}
+				s->timer += dt;
+				if(s->timer >= WAIT_MENU)
+					walk_fail(s, STEP_WAIT_INVENTORY);
+				break;
+			}
+			if(screen == MENU_AP_SCREEN_CREATIVE_PICKER) {
+				walk_fail(s, STEP_WAIT_INVENTORY);
+				break;
+			}
 			switch(step_wait(s, screen, MENU_AP_SCREEN_INVENTORY, dt,
 							  WAIT_MENU)) {
 				case WAIT_REACHED: goto_step(s, STEP_INVENTORY_DWELL); break;
@@ -1730,6 +2125,15 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 		 * is discarded, halved or transferred -- there is deliberately no
 		 * Drop, Split or Quick Move press anywhere in this script. */
 		case STEP_INVENTORY_PICK:
+			/* WALKER-SIGN-B (the same old-layout assumption, found by the
+			 * audit): since UI card 13 the inventory is the crafting
+			 * station, where A on the RECIPE box crafts. It opens on the
+			 * slots today, but the click is no longer blind: it goes out
+			 * only with the focus OBSERVED on the slots (inv_page 0). */
+			if(screen != MENU_AP_SCREEN_INVENTORY || obs.inv_page != 0) {
+				walk_fail(s, STEP_INVENTORY_PICK);
+				break;
+			}
 			out->press = true;
 			out->button = IB_GUI_CLICK;
 			goto_step(s, STEP_INVENTORY_HOLD_DWELL);
@@ -1744,6 +2148,10 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 			/* The same slot: the dwell above issues no press at all, so the
 			 * focus has not moved since the pick. A fresh rising edge is
 			 * guaranteed by that dwell (input_pressed needs prev=false). */
+			if(screen != MENU_AP_SCREEN_INVENTORY || obs.inv_page != 0) {
+				walk_fail(s, STEP_INVENTORY_PLACE); /* WALKER-SIGN-B, as the pick */
+				break;
+			}
 			out->press = true;
 			out->button = IB_GUI_CLICK;
 			goto_step(s, STEP_INV_SWAP_TO_CRAFT);
@@ -1850,6 +2258,169 @@ bool menu_ap_script_tick(struct menu_ap_state* s, enum menu_ap_screen screen,
 				case WAIT_TIMEOUT: s->finished = true; break;
 				case WAIT_PENDING: break;
 			}
+			break;
+		/* ---- WALKER-CREATIVE: the Creative leg ------------------------ */
+		case STEP_CPK_DWELL:
+			cpk_dwell(s, cpk_up(screen, obs), dt, STEP_CPK_DWELL, STEP_CPK_TAB);
+			break;
+		case STEP_CPK_TAB: {
+			/* ONE tab press: PAGE onto the next group, or PREVIOUS from the
+			 * last group or from the Inventory tab (the picker reopens on the
+			 * tab it was left on, which can be the Inventory tab). Either way
+			 * the tab it lands on is a catalogue GROUP for the Take. */
+			int last_group = obs.picker_tabs - 2;
+			if(!cpk_up(screen, obs) || obs.picker_tab > last_group + 1
+			   || last_group < 1) {
+				walk_fail(s, STEP_CPK_TAB);
+				break;
+			}
+			s->cpk_tab_before = obs.picker_tab;
+			out->press = true;
+			if(obs.picker_tab < last_group) {
+				out->button = IB_GUI_PAGE;
+				s->cpk_tab_expect = obs.picker_tab + 1;
+			} else {
+				out->button = IB_GUI_PREVIOUS;
+				s->cpk_tab_expect = obs.picker_tab - 1;
+			}
+			goto_step(s, STEP_CPK_WAIT_TAB);
+			break;
+		}
+		case STEP_CPK_WAIT_TAB:
+			if(!cpk_up(screen, obs)
+			   || (obs.picker_tab != s->cpk_tab_before
+				   && obs.picker_tab != s->cpk_tab_expect)) {
+				walk_fail(s, STEP_CPK_WAIT_TAB);
+				break;
+			}
+			if(obs.picker_tab == s->cpk_tab_expect) {
+				s->cpk_tab_seen = true;
+				goto_step(s, STEP_CPK_TAB_DWELL);
+				break;
+			}
+			s->timer += dt;
+			if(s->timer >= WAIT_MENU)
+				walk_fail(s, STEP_CPK_WAIT_TAB);
+			break;
+		case STEP_CPK_TAB_DWELL:
+			cpk_dwell(s, cpk_up(screen, obs) && obs.picker_tab == s->cpk_tab_expect,
+					  dt, STEP_CPK_TAB_DWELL, STEP_CPK_TAKE);
+			break;
+		case STEP_CPK_TAKE:
+			/* A = Take on the highlighted catalogue entry: only with the
+			 * entry observed under the highlight on the switched-to tab and
+			 * a free hotbar/bag slot for the server to put it in. */
+			if(!cpk_up(screen, obs) || obs.picker_tab != s->cpk_tab_expect
+			   || obs.picker_cell < 0 || obs.picker_item <= 0
+			   || obs.picker_free_slots <= 0 || obs.picker_item_slots < 0) {
+				walk_fail(s, STEP_CPK_TAKE);
+				break;
+			}
+			s->cpk_takes_base = obs.picker_takes;
+			s->cpk_take_item = obs.picker_item;
+			s->cpk_free_base = obs.picker_free_slots;
+			s->cpk_item_base = obs.picker_item_slots;
+			out->press = true;
+			out->button = IB_GUI_CLICK;
+			goto_step(s, STEP_CPK_WAIT_TAKE);
+			break;
+		case STEP_CPK_WAIT_TAKE:
+			if(!cpk_up(screen, obs)
+			   || obs.picker_takes - s->cpk_takes_base > 1) {
+				walk_fail(s, STEP_CPK_WAIT_TAKE);
+				break;
+			}
+			if(cpk_take_landed(s, obs)) {
+				s->cpk_take_seen = true;
+				goto_step(s, STEP_CPK_TAKE_DWELL);
+				break;
+			}
+			s->timer += dt;
+			if(s->timer >= WAIT_MENU)
+				walk_fail(s, STEP_CPK_WAIT_TAKE);
+			break;
+		case STEP_CPK_TAKE_DWELL:
+			cpk_dwell(s, cpk_up(screen, obs) && cpk_take_landed(s, obs), dt,
+					  STEP_CPK_TAKE_DWELL, STEP_CPK_INV_TAB);
+			break;
+		case STEP_CPK_INV_TAB:
+			/* PAGE, one press and one released frame at a time, until the
+			 * picker shows its LAST tab (the Inventory tab) with a focused
+			 * window-0 slot; the Take count must not move. */
+			if(!cpk_up(screen, obs) || !cpk_take_landed(s, obs)) {
+				walk_fail(s, STEP_CPK_INV_TAB);
+				break;
+			}
+			if(s->repeat_phase) {
+				s->repeat_phase = false;
+				break;
+			}
+			if(obs.picker_tab == obs.picker_tabs - 1 && obs.picker_slot >= 0) {
+				goto_step(s, STEP_CPK_ARMOUR);
+				break;
+			}
+			if(s->repeat_done >= MENU_AP_CPK_WALK_MAX) {
+				walk_fail(s, STEP_CPK_INV_TAB);
+				break;
+			}
+			out->press = true;
+			out->button = IB_GUI_PAGE;
+			s->repeat_phase = true;
+			s->repeat_done++;
+			break;
+		case STEP_CPK_ARMOUR: {
+			if(!cpk_up(screen, obs) || obs.picker_tab != obs.picker_tabs - 1) {
+				walk_fail(s, STEP_CPK_ARMOUR);
+				break;
+			}
+			if(s->repeat_phase) {
+				s->repeat_phase = false;
+				break;
+			}
+			int b = menu_ap_cpk_armour_button(&obs);
+			if(b == -1) {
+				s->cpk_armour_seen = true;
+				goto_step(s, STEP_CPK_ARMOUR_DWELL);
+				break;
+			}
+			if(b == -2 || s->repeat_done >= MENU_AP_CPK_WALK_MAX) {
+				walk_fail(s, STEP_CPK_ARMOUR);
+				break;
+			}
+			out->press = true;
+			out->button = (enum input_button)b;
+			s->repeat_phase = true;
+			s->repeat_done++;
+			s->cpk_presses++;
+			break;
+		}
+		case STEP_CPK_ARMOUR_DWELL:
+			cpk_dwell(s, cpk_up(screen, obs) && obs.picker_tab == obs.picker_tabs - 1
+						  && obs.picker_slot >= 5 && obs.picker_slot <= 8,
+					  dt, STEP_CPK_ARMOUR_DWELL, STEP_CPK_CLOSE);
+			break;
+		case STEP_CPK_CLOSE:
+			if(!cpk_up(screen, obs)) {
+				walk_fail(s, STEP_CPK_CLOSE);
+				break;
+			}
+			out->press = true;
+			out->button = IB_INVENTORY;
+			goto_step(s, STEP_CPK_WAIT_INGAME);
+			break;
+		case STEP_CPK_WAIT_INGAME:
+			if(screen == MENU_AP_SCREEN_INGAME) {
+				s->cpk_leg_done = true;
+				goto_step(s, STEP_FURNACE_AIM);
+				break;
+			}
+			if(screen != MENU_AP_SCREEN_CREATIVE_PICKER) {
+				walk_fail(s, STEP_CPK_WAIT_INGAME);
+				break;
+			}
+			s->timer += dt;
+			if(s->timer >= WAIT_MENU)
+				walk_fail(s, STEP_CPK_WAIT_INGAME);
 			break;
 		/* ---- container legs (menu_dwell_demo.h) ---------------------- */
 		case STEP_FURNACE_AIM:
@@ -2915,9 +3486,11 @@ bool menu_ap_copy_tick(struct menu_ap_copy_state* s, enum menu_ap_screen screen,
 			else if(obs.sworld_focus == MENU_AP_SWORLD_LIST)
 				copy_press(s, out, obs.sworld_selected < obs.fixture_row
 								   ? IB_GUI_DOWN : IB_GUI_UP);
-			else if(obs.sworld_focus == MENU_AP_SWORLD_PLAY)
-				copy_press(s, out, IB_GUI_LEFT); /* Play -> the row list */
 			else
+				/* any control -> UP: from the action row (Play, World
+				 * options..., Back) UP returns to the selected row.
+				 * DESIGN-GAPS-2 round 2: this was "Play -> LEFT", which
+				 * now stays on Play (the leftmost button) for ever. */
 				copy_press(s, out, IB_GUI_UP);
 			break;
 		case MENU_AP_COPY_STEP_SEEK_PLAY:
@@ -2937,10 +3510,11 @@ bool menu_ap_copy_tick(struct menu_ap_copy_state* s, enum menu_ap_screen screen,
 			if(obs.sworld_selected != obs.fixture_row || obs.fixture_row < 0
 			   || !obs.fixture_needs_convert)
 				copy_finish(s, false, at);
-			else if(obs.sworld_focus == MENU_AP_SWORLD_PLAY)
+			/* UI card 04: the selected ROW is the Play (A on the selected
+			 * world plays it); PLAY stays accepted for older observers. */
+			else if(obs.sworld_focus == MENU_AP_SWORLD_PLAY
+					|| obs.sworld_focus == MENU_AP_SWORLD_LIST)
 				copy_press(s, out, IB_GUI_CLICK);
-			else if(obs.sworld_focus == MENU_AP_SWORLD_LIST)
-				copy_press(s, out, IB_GUI_RIGHT); /* row -> Play */
 			else
 				copy_finish(s, false, at);
 			break;

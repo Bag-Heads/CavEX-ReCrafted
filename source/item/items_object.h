@@ -398,7 +398,7 @@ static struct item item_diamond_hoe = {
 };
 
 static struct item item_gold_sword = {
-	.name = "Gold Sword",
+	.name = "Golden Sword",
 	.has_damage = true,
 	.max_damage = 32, // Beta EnumToolMaterial GOLD maxUses; 32 survivable uses, 33rd breaks
 	.max_stack = 1,
@@ -416,7 +416,7 @@ static struct item item_gold_sword = {
 };
 
 static struct item item_gold_shovel = {
-	.name = "Gold Shovel",
+	.name = "Golden Shovel",
 	.has_damage = true,
 	.max_damage = 32, // Beta EnumToolMaterial GOLD maxUses; 32 survivable uses, 33rd breaks
 	.max_stack = 1,
@@ -434,7 +434,7 @@ static struct item item_gold_shovel = {
 };
 
 static struct item item_gold_pickaxe = {
-	.name = "Gold Pickaxe",
+	.name = "Golden Pickaxe",
 	.has_damage = true,
 	.max_damage = 32, // Beta EnumToolMaterial GOLD maxUses; 32 survivable uses, 33rd breaks
 	.max_stack = 1,
@@ -452,7 +452,7 @@ static struct item item_gold_pickaxe = {
 };
 
 static struct item item_gold_axe = {
-	.name = "Gold Axe",
+	.name = "Golden Axe",
 	.has_damage = true,
 	.max_damage = 32, // Beta EnumToolMaterial GOLD maxUses; 32 survivable uses, 33rd breaks
 	.max_stack = 1,
@@ -470,7 +470,7 @@ static struct item item_gold_axe = {
 };
 
 static struct item item_gold_hoe = {
-	.name = "Gold Hoe",
+	.name = "Golden Hoe",
 	.has_damage = true,
 	.max_damage = 32, // Beta EnumToolMaterial GOLD maxUses; 32 survivable uses, 33rd breaks
 	.max_stack = 1,
@@ -681,7 +681,7 @@ static struct item item_diamond_boots = {
 };
 
 static struct item item_leather_helmet = {
-	.name = "Leather Helmet",
+	.name = "Leather Cap",
 	.has_damage = true,
 	.max_damage = 33, // [740c583: ItemArmor] helmet base 11 * 3 << leather level 0
 	.max_stack = 1,
@@ -700,7 +700,7 @@ static struct item item_leather_helmet = {
 };
 
 static struct item item_leather_chestplate = {
-	.name = "Leather Chestplate",
+	.name = "Leather Tunic",
 	.has_damage = true,
 	.max_damage = 48, // [740c583: ItemArmor] chest base 16 * 3 << leather level 0
 	.max_stack = 1,
@@ -719,7 +719,7 @@ static struct item item_leather_chestplate = {
 };
 
 static struct item item_leather_leggings = {
-	.name = "Leather Leggings",
+	.name = "Leather Pants",
 	.has_damage = true,
 	.max_damage = 45, // [740c583: ItemArmor] legs base 15 * 3 << leather level 0
 	.max_stack = 1,
@@ -909,7 +909,7 @@ static struct item item_iron_boots = {
 };
 
 static struct item item_gold_helmet = {
-	.name = "Gold Helmet",
+	.name = "Golden Helmet",
 	.has_damage = true,
 	.max_damage = 66, // [740c583: ItemArmor] helmet base 11 * 3 << gold level 1
 	.max_stack = 1,
@@ -928,7 +928,7 @@ static struct item item_gold_helmet = {
 };
 
 static struct item item_gold_chestplate = {
-	.name = "Gold Chestplate",
+	.name = "Golden Chestplate",
 	.has_damage = true,
 	.max_damage = 96, // [740c583: ItemArmor] chest base 16 * 3 << gold level 1
 	.max_stack = 1,
@@ -947,7 +947,7 @@ static struct item item_gold_chestplate = {
 };
 
 static struct item item_gold_leggings = {
-	.name = "Gold Leggings",
+	.name = "Golden Leggings",
 	.has_damage = true,
 	.max_damage = 90, // [740c583: ItemArmor] legs base 15 * 3 << gold level 1
 	.max_stack = 1,
@@ -966,7 +966,7 @@ static struct item item_gold_leggings = {
 };
 
 static struct item item_gold_boots = {
-	.name = "Gold Boots",
+	.name = "Golden boots",
 	.has_damage = true,
 	.max_damage = 78, // [740c583: ItemArmor] boots base 13 * 3 << gold level 1
 	.max_stack = 1,
@@ -1418,7 +1418,10 @@ static bool item_sign_onItemPlace(struct server_local* s, struct server_player* 
 	// ANY item's onItemPlace (server_local.c), reapplied here so this function
 	// stays correct when called directly (as the test does, bypassing the
 	// dispatcher).
-	if(blocks[where->block->type] && !blocks[where->block->type]->place_ignore)
+	// Beta Block.canPlaceBlockAt:471-474, Material.snow:23:
+	// snow is ground cover even though it is not generic place_ignore.
+	if(where->block->type != BLOCK_SNOW && blocks[where->block->type]
+	   && !blocks[where->block->type]->place_ignore)
 		return false;
 
 	if(on_side == SIDE_TOP) {
@@ -1562,7 +1565,7 @@ extern bool item_record_onUseOnBlock(struct server_local*, struct server_player*
 									 struct block_info*, enum side);
 
 static struct item item_record_13 = {
-	.name = "13", // Beta names records by track title
+	.name = "Music Disc", // item.record.name [en_US.lang]; the track title is not the item name
 	.has_damage = false,
 	.max_stack = 1,
 	.fuel = 0,
@@ -1579,7 +1582,7 @@ static struct item item_record_13 = {
 };
 
 static struct item item_record_cat = {
-	.name = "Cat",
+	.name = "Music Disc", // item.record.name [en_US.lang]
 	.has_damage = false,
 	.max_stack = 1,
 	.fuel = 0,

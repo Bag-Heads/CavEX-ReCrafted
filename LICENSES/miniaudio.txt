@@ -3,7 +3,7 @@ David Reid, https://miniaud.io -- see third_party/miniaudio/PATCHES.md)
 
 Verified 2026-09-02 by reading the license text embedded verbatim at the
 bottom of the vendored miniaudio.h itself (no separate LICENSE file ships
-upstream). Dual-licensed; CaveWii uses it under Alternative 1 (Public
+upstream). Dual-licensed; CavEX: ReCrafted uses it under Alternative 1 (Public
 Domain).
 
 ===============================================================================

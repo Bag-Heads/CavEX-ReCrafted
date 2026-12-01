@@ -24,6 +24,11 @@
 #include "spawner_mob_id.h" // struct spawner_te (dependency-light; not spawner.h's burst core)
 
 struct server_local;
+struct server_world;
+struct client_rpc;
+/* Copy current TE/active countdown into an owning, world-stamped message. */
+void server_spawner_visual_rpc(struct server_world* w, w_coord_t x, w_coord_t y,
+	w_coord_t z, int bursts, struct client_rpc* out);
 
 // FH-17: position-keyed MobSpawner tile-entity table (mirrors
 // dispenser_te_register/lookup/free in server_dispenser.c / noteblock_te_

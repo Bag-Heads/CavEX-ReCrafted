@@ -8,11 +8,132 @@
  * -----------------------------------------------------------------------------
  */
 #include "nbt.h"
+#include "nbt_pool.h"
 
 #include <assert.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+
+static uint32_t mem1_tree_frees;
+static uint32_t mem1_tree_diag_active;
+void nbt_mem1_tree_diag_enable(bool active) {
+    __atomic_store_n(&mem1_tree_diag_active, active, __ATOMIC_RELAXED);
+}
+uint32_t nbt_mem1_tree_frees(void)
+{
+    return __atomic_load_n(&mem1_tree_frees, __ATOMIC_RELAXED);
+}
+void nbt_mem1_tree_free(void* ptr)
+{
+    if(!__atomic_load_n(&mem1_tree_diag_active, __ATOMIC_RELAXED)) {
+        free(ptr); return;
+    }
+#ifdef PLATFORM_WII
+    uintptr_t address = (uintptr_t)ptr;
+    bool counted = address >= UINT32_C(0x80000000) && address < UINT32_C(0x81800000);
+#else
+    bool counted = ptr != NULL;
+#endif
+    if(counted)
+        __atomic_fetch_add(&mem1_tree_frees, 1u, __ATOMIC_RELAXED);
+    free(ptr);
+}
+
+/* Slot ownership follows the parsed TAG_BYTE_ARRAY until its data is freed.
+ * Retained trees hold their slots; competing parsers use the existing heap. */
+static uint8_t s_nbt_scratch[81920] __attribute__((aligned(32)));
+static volatile uint8_t s_nbt_scratch_busy[4];
+static struct nbt_scratch_stats s_nbt_scratch_stats;
+#ifdef CAVEWII_NBT_SCRATCH_TEST
+static bool s_nbt_scratch_enabled = true;
+#endif
+
+static void nbt_scratch_note_live(void)
+{
+    uint32_t live = __atomic_add_fetch(&s_nbt_scratch_stats.live, 1u, __ATOMIC_RELAXED);
+    uint32_t peak = __atomic_load_n(&s_nbt_scratch_stats.peak_live, __ATOMIC_RELAXED);
+    while(live > peak && !__atomic_compare_exchange_n(&s_nbt_scratch_stats.peak_live,
+          &peak, live, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+unsigned char* nbt_scratch_claim(size_t n)
+{
+    if(n != 32768 && n != 16384) {
+        __atomic_fetch_add(&s_nbt_scratch_stats.ineligible, 1u, __ATOMIC_RELAXED);
+        return NULL;
+    }
+#ifdef CAVEWII_NBT_SCRATCH_TEST
+    if(!s_nbt_scratch_enabled) goto busy;
+#endif
+    unsigned first = n == 32768 ? 0 : 1;
+    unsigned end = n == 32768 ? 1 : 4;
+    for(unsigned i = first; i < end; i++) {
+        if(!__atomic_test_and_set(&s_nbt_scratch_busy[i], __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&s_nbt_scratch_stats.hits, 1u, __ATOMIC_RELAXED);
+            nbt_scratch_note_live();
+            return s_nbt_scratch + (i == 0 ? 0 : 32768 + (i - 1) * 16384);
+        }
+    }
+#ifdef CAVEWII_NBT_SCRATCH_TEST
+busy:
+#endif
+    __atomic_fetch_add(&s_nbt_scratch_stats.fallback_busy, 1u, __ATOMIC_RELAXED);
+    return NULL;
+}
+
+bool nbt_scratch_owns(const void* p)
+{
+    uintptr_t address = (uintptr_t)p, base = (uintptr_t)s_nbt_scratch;
+    return address >= base && address < base + sizeof s_nbt_scratch;
+}
+
+void nbt_array_free(void* p)
+{
+    if(!nbt_scratch_owns(p)) {
+        nbt_mem1_tree_free(p);
+        return;
+    }
+    size_t offset = (uintptr_t)p - (uintptr_t)s_nbt_scratch;
+    unsigned slot = offset < 32768 ? 0 : 1 + (offset - 32768) / 16384;
+    assert(__atomic_load_n(&s_nbt_scratch_busy[slot], __ATOMIC_RELAXED));
+    __atomic_fetch_sub(&s_nbt_scratch_stats.live, 1u, __ATOMIC_RELAXED);
+    __atomic_clear(&s_nbt_scratch_busy[slot], __ATOMIC_RELEASE);
+}
+
+void nbt_scratch_stats(struct nbt_scratch_stats* out)
+{
+#define SNAPSHOT(field) out->field = __atomic_load_n(&s_nbt_scratch_stats.field, __ATOMIC_RELAXED)
+    SNAPSHOT(hits);
+    SNAPSHOT(fallback_busy);
+    SNAPSHOT(fallback_size);
+    SNAPSHOT(live);
+    SNAPSHOT(peak_live);
+    SNAPSHOT(ineligible);
+#undef SNAPSHOT
+}
+
+#ifdef CAVEWII_NBT_SCRATCH_TEST
+/* Test controls are used only while parser threads are quiescent. */
+void nbt_scratch_set_enabled(bool enabled) { s_nbt_scratch_enabled = enabled; }
+void nbt_scratch_test_hold(int slot, bool hold)
+{
+    assert(slot >= 0 && slot < 4);
+    if(hold) {
+        bool busy = __atomic_test_and_set(&s_nbt_scratch_busy[slot], __ATOMIC_ACQUIRE);
+        assert(!busy);
+        nbt_scratch_note_live();
+    } else {
+        nbt_array_free(s_nbt_scratch + (slot == 0 ? 0 : 32768 + (slot - 1) * 16384));
+    }
+}
+void nbt_scratch_stats_reset(void)
+{
+    assert(__atomic_load_n(&s_nbt_scratch_stats.live, __ATOMIC_RELAXED) == 0);
+    memset(&s_nbt_scratch_stats, 0, sizeof s_nbt_scratch_stats);
+}
+#endif
 
 /* strdup isn't standard. GNU extension. */
 static inline char* _nbt_strdup(const char* s)
@@ -32,6 +153,37 @@ static inline char* _nbt_strdup(const char* s)
     }                                         \
 } while(0)
 
+void nbt_free_scope_sentinel(nbt_node* node)
+{
+    if(node && node->type == TAG_RAW_COMPOUND
+       && node->payload.tag_byte_array.data == (unsigned char*)(node + 1))
+        nbt_scoped_free(node, sizeof(*node) + (size_t)node->payload.tag_byte_array.length);
+    else nbt_mem1_tree_free(node);
+}
+
+/* SAVE-ON-CARVE-EMPTY: a retained root image parsed inside a save scope sits
+ * in the save reserve; one that outlives the save (level.dat's committed
+ * snapshot) moves to an exact strict-MEM2 block. Same bytes, same layout;
+ * NULL (input untouched) when that block is refused. */
+nbt_node* nbt_scope_sentinel_unreserve(nbt_node* node)
+{
+    if(!node || node->type != TAG_RAW_COMPOUND
+       || node->payload.tag_byte_array.data != (unsigned char*)(node + 1)
+       || !nbt_save_reserve_owns(node))
+        return node;
+    size_t n = sizeof(*node) + (size_t)node->payload.tag_byte_array.length;
+    nbt_node* copy = nbt_pool_alloc(n);
+    if(!copy) {
+        HW_MEM2_REFUSAL();
+        fprintf(stderr, "[nbt] retained image copy out of the save reserve refused (%zu bytes)\n", n);
+        return NULL;
+    }
+    memcpy(copy, node, n);
+    copy->payload.tag_byte_array.data = (unsigned char*)(copy + 1);
+    nbt_scoped_free(node, n);
+    return copy;
+}
+
 void nbt_free_list(struct nbt_list* list)
 {
     if (!list)
@@ -44,11 +196,13 @@ void nbt_free_list(struct nbt_list* list)
         struct nbt_list* entry = list_entry(current, struct nbt_list, entry);
 
         nbt_free(entry->data);
-        free(entry);
+        nbt_mem1_tree_free(entry);
     }
 
-    free(list->data);
-    free(list);
+    /* Only a compound scope sentinel with its inline image uses MEM2.
+     * List type sentinels and ordinary raw item nodes retain libc ownership. */
+    nbt_free_scope_sentinel(list->data);
+    nbt_mem1_tree_free(list);
 }
 
 void nbt_free(nbt_node* tree)
@@ -61,20 +215,23 @@ void nbt_free(nbt_node* tree)
     else if (tree->type == TAG_COMPOUND)
         nbt_free_list(tree->payload.tag_compound);
 
-    else if(tree->type == TAG_BYTE_ARRAY || tree->type == TAG_RAW_COMPOUND)
-        free(tree->payload.tag_byte_array.data);
+    else if(tree->type == TAG_BYTE_ARRAY)
+        nbt_array_free(tree->payload.tag_byte_array.data);
+
+    else if(tree->type == TAG_RAW_COMPOUND)
+        nbt_mem1_tree_free(tree->payload.tag_byte_array.data);
 
     else if(tree->type == TAG_INT_ARRAY)
-        free(tree->payload.tag_int_array.data);
+        nbt_mem1_tree_free(tree->payload.tag_int_array.data);
 
     else if(tree->type == TAG_LONG_ARRAY)
-        free(tree->payload.tag_long_array.data);
+        nbt_mem1_tree_free(tree->payload.tag_long_array.data);
 
     else if(tree->type == TAG_STRING)
-        free(tree->payload.tag_string);
+        nbt_mem1_tree_free(tree->payload.tag_string);
 
-    free(tree->name);
-    free(tree);
+    nbt_mem1_tree_free(tree->name);
+    nbt_mem1_tree_free(tree);
 }
 
 static struct nbt_list* clone_list(struct nbt_list* list, bool compound)
@@ -94,6 +251,7 @@ static struct nbt_list* clone_list(struct nbt_list* list, bool compound)
         size_t bytes = compound && list->data->type == TAG_BYTE_ARRAY
             ? (size_t)list->data->payload.tag_byte_array.length : 0;
         CHECKED_MALLOC(ret->data, sizeof *ret->data + bytes, goto clone_error);
+        memset(ret->data, 0, sizeof *ret->data + bytes);
         ret->data->type = list->data->type;
         if(bytes) {
             ret->data->payload.tag_byte_array.length = (int32_t)bytes;
@@ -114,7 +272,7 @@ static struct nbt_list* clone_list(struct nbt_list* list, bool compound)
 
         if(new->data == NULL)
         {
-            free(new);
+            nbt_mem1_tree_free(new);
             goto clone_error;
         }
 
@@ -212,9 +370,9 @@ nbt_node* nbt_clone(nbt_node* tree)
     return ret;
 
 clone_error:
-    if(ret) free(ret->name);
+    if(ret) nbt_mem1_tree_free(ret->name);
 
-    free(ret);
+    nbt_mem1_tree_free(ret);
     return NULL;
 }
 
@@ -370,9 +528,9 @@ filter_error:
     if(errno == NBT_OK)
         errno = NBT_EMEM;
 
-    if(ret) free(ret->name);
+    if(ret) nbt_mem1_tree_free(ret->name);
 
-    free(ret);
+    nbt_mem1_tree_free(ret);
     return NULL;
 }
 
@@ -398,7 +556,7 @@ nbt_node* nbt_filter_inplace(nbt_node* tree, nbt_predicate_t filter, void* aux)
         if(cur->data == NULL)
         {
             list_del(pos);
-            free(cur);
+            nbt_mem1_tree_free(cur);
         }
     }
 

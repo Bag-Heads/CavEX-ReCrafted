@@ -168,6 +168,8 @@ struct autopilot_route_state {
 	float x, y, z;
 	unsigned ticks, count, next;
 	int32_t recent_x[AUTOPILOT_ROUTE_HISTORY], recent_z[AUTOPILOT_ROUTE_HISTORY];
+	bool escape_target, missing_terrain;
+	unsigned stuck_ticks;
 };
 
 // Rung 1 -- jump hold, heading unchanged (clears a 1-block step / a lip the

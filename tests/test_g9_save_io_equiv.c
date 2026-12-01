@@ -53,6 +53,7 @@
 #include "network/server_world.h"
 #include "platform/mem2.h"
 #include "platform/time.h"
+#include "platform/hw_telemetry.h"
 
 #include <m-lib/m-string.h>
 
@@ -80,10 +81,38 @@ static struct arm_record* s_rec;
 static const char* s_root;
 static struct g9io_trace* s_trace;
 
+/* DIAGNOSTIC (output only, SAVE-ON-CARVE-EMPTY equiv-diag): each barrier
+ * keeps a byte copy of the arm's level.dat next to its record, so a level.dat
+ * mismatch can print BOTH arms' decoded trees. Plain stdio, never traced,
+ * no decode in the arm itself. */
+static char s_sidecar[160];
+static bool s_sidecar_child;
+static void record_path(char* out, size_t n, int arm);
+static void sidecar_name(char* out, size_t n, const char* prefix, size_t k) {
+	snprintf(out, n, "%s.level%zu.dat", prefix, k);
+}
+static void sidecar_keep(size_t k) {
+	if(!s_sidecar[0]) return;
+	char from[300], to[220];
+	snprintf(from, sizeof from, "%s/level.dat", s_root);
+	sidecar_name(to, sizeof to, s_sidecar, k);
+	FILE* in = fopen(from, "rb");
+	if(!in) return;
+	FILE* out = fopen(to, "wb");
+	if(out) {
+		uint8_t buf[4096];
+		size_t got;
+		while((got = fread(buf, 1, sizeof buf, in)) > 0)
+			if(fwrite(buf, 1, got, out) != got) break;
+		fclose(out);
+	}
+	fclose(in);
+}
 static void barrier(const char* label) {
 	struct arm_record* r = s_rec;
 	assert(r->barriers < MAX_BARRIERS);
 	size_t k = r->barriers++;
+	sidecar_keep(k);
 	snprintf(r->label[k], sizeof r->label[k], "%s", label);
 	g9io_snap_take(&r->snap[k], s_root);
 	r->trace[k] = malloc(sizeof(struct g9io_trace));
@@ -144,7 +173,29 @@ static void run_world(void) {
 		check(server_world_save_chunk(&ow, false, 0, 0), "reopened region");
 	}
 	check(server_world_save_batch_end(&ow), "window-2 end");
+	/* SDSTALL: checked checkpoint saves bypassed the public save wrapper.
+	 * Pin the actual production seam in every sync/helper/deferred arm. The
+	 * artificial pre-roll closes a window without a host sleep. */
+	hw_update_reset();
+	struct hw_chunk_cost cc_before, cc_after;
+	hw_chunk_cost_snapshot(&cc_before);
+	hw_update_begin_at(hw_update_now_us() - 1000000u, 0, 0, 50000);
 	check(server_world_checkpoint_chunks(&ow), "checkpoint");
+	hw_update_end_at(hw_update_now_us(), 0, 0);
+	struct hw_update_window observed;
+	check(hw_update_snapshot(&observed), "checkpoint worst update published");
+	unsigned slot = ow.world_index < HW_UW_SLOTS ? ow.world_index : HW_UW_SLOTS - 1;
+	uint32_t saves = observed.worst.cost[HW_UC_SAVE][slot][0].count;
+	check(saves == dict_server_chunks_size(ow.chunks) && saves > 0,
+		"checkpoint checked save counts every resident once");
+	hw_chunk_cost_snapshot(&cc_after);
+	check(cc_after.stage[HW_CC_SAVE][0].count - cc_before.stage[HW_CC_SAVE][0].count == saves,
+		"checkpoint cumulative save counter counts once");
+	uint32_t exclusive = 0;
+	for(unsigned i = 0; i < HW_US_SPANS; i++) exclusive += observed.worst.span_us[i];
+	check(exclusive == observed.worst.elapsed_us, "checkpoint exclusive partition");
+	check(observed.worst.span_us[HW_US_SAVE_LOOP] > 0,
+		"production save-loop span uses strong recorder");
 	check(server_world_sync_regions(&ow), "sync barrier");
 	barrier("overworld checkpoint+sync");
 
@@ -155,7 +206,17 @@ static void run_world(void) {
 		edit(sc, 300, BLOCK_BRICKS);
 		check(server_world_save_chunk(&ow, false, 64, 0), "open-window save");
 		/* the reload-after-evict read path: (32,0) was erased above */
+		hw_update_reset();
+		hw_update_begin_at(hw_update_now_us() - 1000000u, 0, 0, 50000);
 		sc = load(&ow, 32, 0);
+		hw_update_end_at(hw_update_now_us(), 0, 0);
+		check(hw_update_snapshot(&observed), "saved provider update published");
+		check(observed.worst.cost[HW_UC_LOAD][slot][0].count == 1,
+			"saved disk load counted in its update");
+		check(observed.dispatch[0].count == 1,
+			"whole outer provider dispatch counted once");
+		check(observed.dispatch[0].max_us >= observed.worst.cost[HW_UC_LOAD][slot][0].max_us,
+			"whole provider includes saved read/install");
 		check(sc && sc->ids[(201 * 37) % (CHUNK_SIZE * CHUNK_SIZE * WORLD_HEIGHT)]
 				  == BLOCK_GLASS,
 			  "an evicted chunk reloads its newest record");
@@ -292,13 +353,17 @@ static void session_observe(struct server_local* s, unsigned tick, bool dirty) {
 	OBS(1, w->light_seed_n); OBS(1, w->light_undo_n); OBS(1, w->light_pin_n);
 	OBS(1, w->light_frontier_live); OBS(1, w->light_fault); OBS(1, w->light_fault_reason);
 	for(size_t k = 0; k < w->light_seed_n; k++) {
-		OBS(1, w->light_seeds[k].x); OBS(1, w->light_seeds[k].y); OBS(1, w->light_seeds[k].z);
+		const struct world_modification_entry* sk = server_world_light_seed_at(w, k);
+		OBS(1, sk->x); OBS(1, sk->y); OBS(1, sk->z);
 	}
 	for(size_t k = 0; k < w->light_undo_n; k++) {
-		OBS(1, w->light_undo[k].x); OBS(1, w->light_undo[k].z);
-		h[1] = g9io_fnv(h[1], w->light_undo[k].sky, WORLD_HEIGHT / 2);
+		const struct server_light_undo* uk = server_world_light_undo_at(w, k);
+		OBS(1, uk->x); OBS(1, uk->z);
+		h[1] = g9io_fnv(h[1], uk->sky, WORLD_HEIGHT / 2);
 	}
-	h[1] = g9io_fnv(h[1], w->light_pins, w->light_pin_n * sizeof *w->light_pins);
+	/* byte-sequential FNV: the same digest as over the old contiguous array */
+	for(size_t k = 0; k < w->light_pin_n; k++)
+		h[1] = g9io_fnv(h[1], server_world_light_pin_at(w, k), sizeof(int64_t));
 	dict_server_chunks_it_t it;
 	for(dict_server_chunks_it(it, w->chunks); !dict_server_chunks_end_p(it); dict_server_chunks_next(it)) {
 		struct server_chunk* c = &dict_server_chunks_ref(it)->value;
@@ -459,6 +524,7 @@ static void run_arm(int arm, void (*body)(void), struct arm_record* rec,
 	s_root = root;
 	s_rec = rec;
 	memset(rec, 0, sizeof(*rec));
+	if(!s_sidecar_child) record_path(s_sidecar, sizeof s_sidecar, arm);
 	g9io_arm(arm);
 	region_archive_test_clock(CLOCK_STAMP);
 	s_trace = calloc(1, sizeof(struct g9io_trace));
@@ -474,6 +540,25 @@ static void run_arm(int arm, void (*body)(void), struct arm_record* rec,
 		test_fixture_dir_cleanup(root);
 }
 
+static void sidecar_print(int arm, size_t k) {
+	char prefix[96], path[220];
+	record_path(prefix, sizeof prefix, arm);
+	sidecar_name(path, sizeof path, prefix, k);
+	nbt_node* tree = nbt_parse_path(path);
+	char* text = tree ? nbt_dump_ascii(tree) : NULL;
+	printf("  ---- decoded level.dat, %s arm, barrier %zu (%s) ----\n%s\n",
+		   G9IO_ARM_NAME[arm], k, path, text ? text : "(unreadable)");
+	free(text);
+	nbt_free(tree);
+}
+static void sidecar_remove(int arm, size_t barriers) {
+	char prefix[96], path[220];
+	record_path(prefix, sizeof prefix, arm);
+	for(size_t k = 0; k < barriers; k++) {
+		sidecar_name(path, sizeof path, prefix, k);
+		remove(path);
+	}
+}
 static void compare(const struct arm_record* ref, const struct arm_record* x,
 					int arm) {
 	char label[96];
@@ -496,6 +581,15 @@ static void compare(const struct arm_record* ref, const struct arm_record* x,
 			   k, ref->label[k], G9IO_ARM_NAME[arm], x->snap[k].n,
 			   g9io_snap_digest(&x->snap[k]), bytes ? "EQUAL" : "DIFFERENT",
 			   x->trace[k]->total, trace ? "EQUAL" : "DIFFERENT");
+		if(!bytes) { /* equiv-diag: show what differs inside level.dat */
+			for(size_t f = 0; f < ref->snap[k].n && f < x->snap[k].n; f++)
+				if(!strcmp(ref->snap[k].f[f].path, "/level.dat")
+				   && (ref->snap[k].f[f].hash != x->snap[k].f[f].hash
+					   || ref->snap[k].f[f].size != x->snap[k].f[f].size)) {
+					sidecar_print(0, k);
+					sidecar_print(arm, k);
+				}
+		}
 		check(bytes, "save directory bytes identical at the barrier");
 		check(trace, "per-file ordered mutation trace identical");
 	}
@@ -576,6 +670,7 @@ static int run_case(const char* name, void (*body)(void)) {
 	compare(rec[0], rec[1], 1);
 	compare(rec[0], rec[2], 2);
 	for(int arm = 0; arm < 3; arm++) {
+		sidecar_remove(arm, rec[arm]->barriers);
 		for(size_t k = 0; k < rec[arm]->barriers; k++)
 			free(rec[arm]->trace[k]);
 		free(rec[arm]);
@@ -617,6 +712,8 @@ int main(int argc, char** argv) {
 		struct arm_record* rec = calloc(1, sizeof(struct arm_record));
 		assert(rec);
 		int arm = atoi(argv[2]);
+		snprintf(s_sidecar, sizeof s_sidecar, "%s", argv[3]);
+		s_sidecar_child = true;
 		run_arm(arm, !strcmp(which, "session_arm") ? run_session : run_stress_steps, rec, "test_g9_save_io_session");
 		uint32_t st[REGION_DEFERRED_STATS];
 		region_archive_deferred_stats(st);

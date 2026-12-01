@@ -294,7 +294,7 @@ def decode_summary(row):
     # stop), so an in-session record reads 0/0 by construction -- which is the
     # answer to "did the stall reach a teardown?", not a missing number. The
     # world-reset path never drains: it retires in place, and its cost is a
-    # single memset reported out of band on sd:/cw_boot_trace.txt as
+    # single memset reported out of band on sd:/apps/cavex-recrafted/cw_boot_trace.txt as
     # "settle_retire_in_place n=<count> us=<memset>".
     deferred, drain_ms = (struct.unpack_from("<BB", raw, 436)
                           if len(raw) == 438 else (None, None))

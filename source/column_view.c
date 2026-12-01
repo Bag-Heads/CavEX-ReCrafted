@@ -38,6 +38,9 @@ struct column_view {
 _Static_assert(sizeof(struct column_view) == COLUMN_VIEW_INDEX_BYTES,
 	"census index/header budget");
 
+_Static_assert(COLUMN_VIEW_POOL_PAGES % 32 == 0, "pool bitmap covers every slot");
+_Static_assert(COLUMN_VIEW_POOL_PAGES <= SLOT_MASK, "slot + 1 fits low 16 bits");
+
 static uint8_t* s_pool; // created on main before any view can be registered
 static uint32_t s_used[COLUMN_VIEW_POOL_PAGES / 32];
 static uint32_t s_hint;
@@ -111,6 +114,7 @@ struct column_light_publication* column_light_publication_alloc(void) {
 	light_peak(&s_light_stats.peak_live, live + 1);
 	light_peak(&s_light_stats.peak_bytes, bytes);
 	struct column_light_publication* p = calloc(1, sizeof(*p));
+	mem1_owner_acquire(MEM1_PUBLICATION, p, sizeof(*p));
 	if(!p) {
 		__atomic_fetch_sub(&s_light_stats.bytes, sizeof(*p), __ATOMIC_RELAXED);
 		__atomic_fetch_sub(&s_light_stats.live, 1, __ATOMIC_RELEASE);
@@ -122,6 +126,7 @@ void column_light_publication_release(struct column_light_publication* p) {
 	if(!p) return;
 	for(unsigned n = 0; n < p->dependencies; n++)
 		column_backing_unref(p->dependency[n].backing);
+	mem1_owner_release(MEM1_PUBLICATION, p, sizeof(*p));
 	free(p);
 	__atomic_fetch_sub(&s_light_stats.bytes, sizeof(*p), __ATOMIC_RELAXED);
 	__atomic_fetch_sub(&s_light_stats.live, 1, __ATOMIC_RELEASE);
@@ -243,7 +248,15 @@ static uint8_t* emergency_take(void) {
 static void fallback_free(uint8_t* data) {
 	if(data && data == s_emergency)
 		__atomic_store_n(&s_emergency_used, 0, __ATOMIC_RELEASE);
-	else mem2_free_sized(data, COLUMN_VIEW_PRIVATE_BYTES);
+	else {
+		mem2_free_sized(data, COLUMN_VIEW_PRIVATE_BYTES);
+		if(data) __atomic_fetch_add(&s_stats.private_frees, 1, __ATOMIC_RELAXED);
+	}
+}
+static uint8_t* fallback_alloc(void) {
+	uint8_t* data = mem2_tag(mem2_alloc_tagged(COLUMN_VIEW_PRIVATE_BYTES, CARVE_PRIVATE), COLUMN_VIEW_PRIVATE_BYTES, CARVE_PRIVATE);
+	if(data) __atomic_fetch_add(&s_stats.private_allocs, 1, __ATOMIC_RELAXED);
+	return data;
 }
 #ifdef CAVEWII_SERVER_LOCAL_TEST
 static unsigned s_page_limit = COLUMN_VIEW_POOL_PAGES;
@@ -261,10 +274,12 @@ void column_view_get_stats(struct column_view_stats* out) {
 	GET(live_views); GET(pages); GET(peak_pages); GET(fallback_live); GET(fallback_total);
 	GET(page_failures); GET(emergency_uses); GET(recovery_entries);
 	GET(recovery_cycles); GET(recovery_expiries); GET(recovery_wait_max_us);
+	GET(page_takes); GET(page_returns); GET(private_allocs); GET(private_frees);
+	for(unsigned p = 0; p < 4; p++) GET(pages_by_plane[p]);
 #undef GET
 }
 
-static unsigned pool_take(void) {
+static unsigned pool_take(unsigned plane) {
 #ifdef CAVEWII_SERVER_LOCAL_TEST
 	if(__atomic_load_n(&s_stats.pages, __ATOMIC_RELAXED) >= s_page_limit) {
 		stat_add(&s_stats.page_failures, 1);
@@ -281,6 +296,8 @@ static unsigned pool_take(void) {
 			if(__atomic_compare_exchange_n(&s_used[word], &used, next, false,
 				__ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
 				uint32_t n = __atomic_add_fetch(&s_stats.pages, 1, __ATOMIC_RELAXED);
+				stat_add(&s_stats.pages_by_plane[plane], 1);
+				stat_add(&s_stats.page_takes, 1);
 				uint32_t peak = __atomic_load_n(&s_stats.peak_pages, __ATOMIC_RELAXED);
 				while(n > peak && !__atomic_compare_exchange_n(&s_stats.peak_pages,
 					&peak, n, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
@@ -294,10 +311,12 @@ static unsigned pool_take(void) {
 static uint8_t* pool_data(unsigned entry) {
 	return s_pool + ((entry & SLOT_MASK) - 1) * COLUMN_VIEW_PAGE_CELLS;
 }
-static void pool_release(uint32_t* entry) {
+static void pool_release(uint32_t* entry, unsigned plane) {
 	unsigned slot = (*entry & SLOT_MASK) - 1;
 	*entry = 0;
 	stat_add(&s_stats.pages, -1); // retire accounting before the slot can be reused
+	stat_add(&s_stats.pages_by_plane[plane], -1);
+	stat_add(&s_stats.page_returns, 1);
 	__atomic_fetch_and(&s_used[slot / 32], ~(UINT32_C(1) << (slot % 32)),
 		__ATOMIC_RELEASE);
 }
@@ -343,7 +362,7 @@ static bool view_obsolete(struct column_view* v) {
 static bool preserve_page(struct column_view* v, unsigned page) {
 	if(view_obsolete(v)) return true;
 	if(v->private_data || v->pages[page]) return true;
-	unsigned slot = pool_take();
+	unsigned slot = pool_take(page / PAGES_PER_PLANE);
 	if(!slot) return false;
 	unsigned plane = page / PAGES_PER_PLANE, first = (page % PAGES_PER_PLANE) * 256;
 	uint8_t* dst = pool_data(slot);
@@ -359,7 +378,7 @@ static void rejoin_page(struct column_view* v, unsigned page) {
 	const uint8_t* base = base_plane(v->backing, plane);
 	unsigned differences = 0;
 	for(unsigned i = 0; i < 256; i++) differences += data[i] != read_plane(base, plane, first + i);
-	if(!differences) pool_release(&v->pages[page]);
+	if(!differences) pool_release(&v->pages[page], plane);
 	else v->pages[page] = (v->pages[page] & SLOT_MASK) | (differences << 16);
 }
 static void materialize(struct column_view* v, uint8_t* private_data) {
@@ -372,7 +391,7 @@ static void materialize(struct column_view* v, uint8_t* private_data) {
 			if(!*entry) continue;
 			const uint8_t* src = pool_data(*entry);
 			for(unsigned i = 0; i < 256; i++) write_plane(dst, p, page * 256 + i, src[i]);
-			pool_release(entry);
+			pool_release(entry, p);
 		}
 	}
 	v->private_data = private_data;
@@ -443,7 +462,7 @@ void column_backing_write_begin(struct column_backing* b, unsigned planes,
 		thread_stripe_unlock(b->mutex);
 		if(reserve) { fallback_free(reserve); reserve = NULL; attempted = false; }
 		else if(!attempted) {
-			reserve = mem2_tag(mem2_alloc(COLUMN_VIEW_PRIVATE_BYTES), COLUMN_VIEW_PRIVATE_BYTES, CARVE_PRIVATE); // NULL is recoverable
+			reserve = fallback_alloc(); // NULL is recoverable
 			attempted = reserve == NULL; // emergency token requires a fresh failure
 		} else {
 			request_recovery();
@@ -500,7 +519,7 @@ static inline void backing_set_cell_locked(struct column_backing* b,
 		uint8_t presented = pool_data(v->pages[page])[index % 256];
 		int delta = (presented != value) - (presented != old);
 		v->pages[page] += delta * 65536;
-		if(!(v->pages[page] >> 16)) pool_release(&v->pages[page]);
+		if(!(v->pages[page] >> 16)) pool_release(&v->pages[page], plane);
 	}
 	write_plane(base, plane, index, value);
 	column_light_mutated(b, plane >= COLUMN_SKY);
@@ -541,9 +560,9 @@ struct column_view* column_view_create(struct column_backing* b,
 	 * first view is published. MEM2 allocations use the carve, then general MEM2. */
 	if(column_view_recovery_pending()) return NULL;
 	if(!s_pool) {
-		s_pool = mem2_tag(mem2_alloc(COLUMN_VIEW_POOL_PAGES * COLUMN_VIEW_PAGE_CELLS), COLUMN_VIEW_POOL_PAGES * COLUMN_VIEW_PAGE_CELLS, CARVE_OVERLAY);
+		s_pool = mem2_tag(mem2_alloc_tagged(COLUMN_VIEW_POOL_PAGES * COLUMN_VIEW_PAGE_CELLS, CARVE_OVERLAY), COLUMN_VIEW_POOL_PAGES * COLUMN_VIEW_PAGE_CELLS, CARVE_OVERLAY);
 		if(!s_pool) return NULL;
-		s_emergency = mem2_tag(mem2_alloc(COLUMN_VIEW_PRIVATE_BYTES), COLUMN_VIEW_PRIVATE_BYTES, CARVE_PRIVATE);
+		s_emergency = mem2_tag(mem2_alloc_tagged(COLUMN_VIEW_PRIVATE_BYTES, CARVE_PRIVATE), COLUMN_VIEW_PRIVATE_BYTES, CARVE_PRIVATE);
 		if(!s_emergency) { column_view_pool_shutdown(); return NULL; }
 	}
 	/* VIEW-SLOT STORE (platform/mem2.h, FIXED-TENANT POOLS): this call site is
@@ -552,7 +571,7 @@ struct column_view* column_view_create(struct column_backing* b,
 	 * pool falls through to the shared heap and is counted (pool_view_over).
 	 * Freed by the ordinary mem2_free_sized calls below -- a pooled pointer is
 	 * recognised by range. */
-	struct column_view* v = mem2_tag(mem2_alloc_pooled(sizeof(*v), MEM2_POOL_VIEW), sizeof(*v), CARVE_VIEW);
+	struct column_view* v = mem2_tag(mem2_alloc_pooled_tagged(sizeof(*v), MEM2_POOL_VIEW, CARVE_VIEW), sizeof(*v), CARVE_VIEW);
 	if(!v) return NULL;
 	memset(v, 0, sizeof(*v));
 	v->backing = b;
@@ -568,14 +587,14 @@ struct column_view* column_view_create(struct column_backing* b,
 			for(unsigned i = 0; i < 256; i++)
 				differences += read_plane(src[p], p, first + i) != read_plane(base, p, first + i);
 			if(!differences) continue;
-			unsigned slot = pool_take();
+			unsigned slot = pool_take(p);
 			if(!slot) {
 				/* Not registered yet: slot snapshot is immutable, so allocation
 				 * can leave the stripe without retaining any presentation state. */
 				for(unsigned j = 0; j < COLUMN_VIEW_PAGES; j++)
-					if(v->pages[j]) pool_release(&v->pages[j]);
+					if(v->pages[j]) pool_release(&v->pages[j], j / PAGES_PER_PLANE);
 				thread_stripe_unlock(b->mutex);
-				v->private_data = mem2_tag(mem2_alloc(COLUMN_VIEW_PRIVATE_BYTES), COLUMN_VIEW_PRIVATE_BYTES, CARVE_PRIVATE);
+				v->private_data = fallback_alloc();
 				if(!v->private_data) { mem2_free_sized(v, sizeof(*v)); column_backing_unref(b); return NULL; }
 				for(unsigned k = 0; k < 4; k++)
 					memcpy(private_plane(v, k), src[k], k ? CELLS / 2 : CELLS);
@@ -610,7 +629,7 @@ void column_view_unref(struct column_view* v) {
 		struct column_view** at = &b->views;
 		while(*at != v) at = &(*at)->next;
 		*at = v->next;
-		for(unsigned i = 0; i < COLUMN_VIEW_PAGES; i++) if(v->pages[i]) pool_release(&v->pages[i]);
+		for(unsigned i = 0; i < COLUMN_VIEW_PAGES; i++) if(v->pages[i]) pool_release(&v->pages[i], i / PAGES_PER_PLANE);
 		stat_add(&s_stats.live_views, -1);
 		if(v->private_data) stat_add(&s_stats.fallback_live, -1);
 	}
@@ -742,7 +761,7 @@ retry:
 			}
 			thread_stripe_unlock(b->mutex);
 			if(attempted) { request_recovery(); return; }
-			reserve = mem2_tag(mem2_alloc(COLUMN_VIEW_PRIVATE_BYTES), COLUMN_VIEW_PRIVATE_BYTES, CARVE_PRIVATE);
+			reserve = fallback_alloc();
 			attempted = reserve == NULL;
 			goto retry; // server may have freed pages or satisfied this write
 		}
@@ -750,7 +769,7 @@ retry:
 		int delta = (values[p] != base) - (old != base);
 		v->pages[page] += delta * 65536;
 		pool_data(v->pages[page])[index % 256] = values[p];
-		if(!(v->pages[page] >> 16)) pool_release(&v->pages[page]);
+		if(!(v->pages[page] >> 16)) pool_release(&v->pages[page], p);
 	}
 	thread_stripe_unlock(b->mutex);
 	fallback_free(reserve);

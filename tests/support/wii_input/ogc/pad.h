@@ -25,6 +25,8 @@ u32 PAD_ScanPads(void);
 u32 PAD_Reset(u32 mask);
 u16 PAD_ButtonsDown(int channel);
 u16 PAD_ButtonsHeld(int channel);
+uint8_t PAD_TriggerL(int channel);
+uint8_t PAD_TriggerR(int channel);
 s8 PAD_StickX(int channel);
 s8 PAD_StickY(int channel);
 s8 PAD_SubStickX(int channel);

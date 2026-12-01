@@ -18,21 +18,29 @@
 #include "../item/items.h"
 #include "client_interface.h"
 
-/* First empty slot in hotbar-then-main order, or SIZE_MAX when full. */
-static size_t creative_find_empty_slot(struct inventory* inv) {
-	for(size_t i = 0; i < INVENTORY_SIZE_HOTBAR; i++) {
+/* First empty slot of the `count` slots from `first`, or SIZE_MAX. */
+static size_t creative_first_empty(struct inventory* inv, size_t first,
+								   size_t count) {
+	for(size_t i = 0; i < count; i++) {
 		struct item_data cur;
-		size_t slot = INVENTORY_SLOT_HOTBAR + i;
-		if(!inventory_get_slot(inv, slot, &cur) || !item_get(&cur))
-			return slot;
-	}
-	for(size_t i = 0; i < INVENTORY_SIZE_MAIN; i++) {
-		struct item_data cur;
-		size_t slot = INVENTORY_SLOT_MAIN + i;
-		if(!inventory_get_slot(inv, slot, &cur) || !item_get(&cur))
-			return slot;
+		if(!inventory_get_slot(inv, first + i, &cur) || !item_get(&cur))
+			return first + i;
 	}
 	return SIZE_MAX;
+}
+
+/* Take: the hotbar first, then the bag. "To inventory" (DESIGN-BUILD 11-22,
+ * r21 creative B): the bag first, then the hotbar. SIZE_MAX when all 36 are
+ * taken. Armour and the 2x2 are never a target. */
+static size_t creative_find_empty_slot(struct inventory* inv,
+									   bool to_inventory) {
+	size_t hotbar = creative_first_empty(inv, INVENTORY_SLOT_HOTBAR,
+										 INVENTORY_SIZE_HOTBAR);
+	size_t bag = creative_first_empty(inv, INVENTORY_SLOT_MAIN,
+									  INVENTORY_SIZE_MAIN);
+	if(to_inventory)
+		return bag != SIZE_MAX ? bag : hotbar;
+	return hotbar != SIZE_MAX ? hotbar : bag;
 }
 
 void server_creative_handle_give(struct server_local* s,
@@ -62,7 +70,8 @@ void server_creative_handle_give_for(struct server_local* s,
 		return;
 	give.count = it->max_stack;
 
-	size_t slot = creative_find_empty_slot(&actor->inventory);
+	size_t slot = creative_find_empty_slot(&actor->inventory,
+		call->payload.creative_give.to_inventory);
 	if(slot == SIZE_MAX)
 		return; /* inventory full: predictable no-op */
 

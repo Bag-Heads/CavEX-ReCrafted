@@ -59,6 +59,13 @@ struct audio_voice {
 	bool positional; /* false = playSoundFX-path voice: fixed gain, no pan */
 	vec3 pos;
 	float vol; /* the EVENT volume (range multiplier), NOT the gain */
+	/* SPLIT-SOUND: the world the sound happened in (NULL = any) and, while
+	   two listeners are live, the stealing inputs: the listener hearing it
+	   loudest (-1 = none / UI), that loudest gain, and its start order. */
+	const void* world_tag;
+	int owner;
+	float gain;
+	uint32_t seq;
 };
 
 static struct audio_voice s_voices[AUDIO_VOICES];
@@ -75,6 +82,19 @@ static float s_master = 1.0F;
 static float s_music_master = 0.0F;
 static vec3 s_cam_pos = {0.0F, 0.0F, 0.0F};
 static float s_cam_yaw_rad = 0.0F;
+/* SPLIT-SOUND: one listener per split pane, tagged by the world it shows
+   (audio_split_listeners_set). ls[0].pos/yaw mirror s_cam_* at use. Inactive
+   = the original single-camera code, untouched behind one branch. */
+static struct {
+	bool active;
+	struct audio_listener ls[AUDIO_SPLIT_LISTENERS];
+} s_split;
+static uint32_t s_voice_seq;
+/* The world a client-local audio_play3d belongs to (main.c registers the
+   selected world view); consulted only while split is active. */
+static const void* (*s_world_fn)(void);
+/* The world of the ONE in-flight deferred request (audio_deferred.h). */
+static const void* s_deferred_world;
 static int s_voice_rr = 0;
 static ptime_t s_menu_nav_deadline, s_menu_confirm_deadline;
 static ptime_t s_menu_repeat_deadline, s_menu_post_confirm_deadline;
@@ -380,6 +400,41 @@ uint32_t audio_voice_music_native_rate(void) {
 	return audio_backend_music_native_rate();
 }
 
+void audio_split_listeners_set(bool active, const void* world0, vec3 pos1,
+								float yaw1_deg, const void* world1) {
+	s_split.active = active;
+	if(active) {
+		s_split.ls[0].world_tag = world0;
+		s_split.ls[1].pos[0] = pos1[0];
+		s_split.ls[1].pos[1] = pos1[1];
+		s_split.ls[1].pos[2] = pos1[2];
+		s_split.ls[1].yaw_rad = glm_rad(yaw1_deg);
+		s_split.ls[1].world_tag = world1;
+	}
+}
+
+bool audio_split_listeners_active(void) {
+	return s_split.active;
+}
+
+void audio_set_world_resolver(const void* (*fn)(void)) {
+	s_world_fn = fn;
+}
+
+/* Split only: listener 0 follows the audio_update camera. */
+static struct audio_listener_pick audio_split_pick(const void* world,
+												   const float pos[3],
+												   float vol) {
+	s_split.ls[0].pos[0] = s_cam_pos[0];
+	s_split.ls[0].pos[1] = s_cam_pos[1];
+	s_split.ls[0].pos[2] = s_cam_pos[2];
+	s_split.ls[0].yaw_rad = s_cam_yaw_rad;
+	return audio_listeners_pick(s_split.ls, AUDIO_SPLIT_LISTENERS, world, pos,
+								vol, s_master);
+}
+
+static int audio_take_slot_split(int requester);
+
 static int audio_take_slot(void) {
 	for(int k = 0; k < AUDIO_VOICES; k++)
 		if(!s_voices[k].active) {
@@ -405,11 +460,45 @@ static int audio_take_slot(void) {
 	return k;
 }
 
+/* Split only, POSITIONAL starts: priority steal (audio_mix.h
+   audio_steal_pick), with the same slot bookkeeping as the round-robin steal
+   above; nothing eligible (UI/global voices are never picked) -> exactly the
+   round-robin steal. UI/global starts always use audio_take_slot. */
+static int audio_take_slot_split(int requester) {
+	struct audio_steal_voice v[AUDIO_VOICES];
+	for(int k = 0; k < AUDIO_VOICES; k++)
+		v[k] = (struct audio_steal_voice) {
+			.active = s_voices[k].active,
+			.global = !s_voices[k].positional,
+			.owner = s_voices[k].owner,
+			.gain = s_voices[k].gain,
+			.seq = s_voices[k].seq,
+		};
+	int k = audio_steal_pick(v, AUDIO_VOICES, requester,
+							 AUDIO_SPLIT_VOICE_SHARE);
+	if(k < 0)
+		return audio_take_slot();
+	if(s_achievement_voice == k)
+		s_achievement_voice = -1;
+	if(s_voices[k].active)
+		audio_deferred_note_voice_released(k, AUDIO_DEFERRED_OUT_STOLEN);
+	if(s_menu_voice == k) {
+		s_menu_voice = -1;
+		s_menu_voice_committed = false;
+	}
+	return k;
+}
+
 static int audio_start_positional(const struct audio_sample* smp, vec3 pos,
-								  float vol, float pitch);
+								  float vol, float pitch, const void* world);
 static void audio_play3d_sample(uint16_t sound_id,
 								const struct audio_sample* smp, vec3 pos,
-								float vol, float pitch);
+								float vol, float pitch, const void* world);
+
+/* The world of a client-local play: the selected world view, split only. */
+static const void* audio_local_world(void) {
+	return s_split.active && s_world_fn ? s_world_fn() : NULL;
+}
 
 void audio_play3d(uint16_t sound_id, vec3 pos, float vol, float pitch) {
 	s_audio_generation++;
@@ -420,7 +509,18 @@ void audio_play3d(uint16_t sound_id, vec3 pos, float vol, float pitch) {
 	   || sound_id >= AUDIO_SOUND_COUNT)
 		return;
 	audio_play3d_sample(sound_id, audio_registry_pick(sound_id), pos, vol,
-						pitch);
+						pitch, audio_local_world());
+}
+
+void audio_play3d_world(const void* world, uint16_t sound_id, vec3 pos,
+						float vol, float pitch) {
+	s_audio_generation++;
+	s_audio_cursor.active = false;
+	if(!s_backend_live || s_master <= 0.0F || vol <= 0.0F
+	   || sound_id >= AUDIO_SOUND_COUNT)
+		return;
+	audio_play3d_sample(sound_id, audio_registry_pick(sound_id), pos, vol,
+						pitch, s_split.active ? world : NULL);
 }
 
 void audio_debug_play_variant(uint16_t sound_id, int n, vec3 pos, float vol,
@@ -435,23 +535,29 @@ void audio_debug_play_variant(uint16_t sound_id, int n, vec3 pos, float vol,
 	if(count <= 0 || n < 0)
 		return;
 	audio_play3d_sample(sound_id, audio_registry_variant(sound_id, n % count),
-						pos, vol, pitch);
+						pos, vol, pitch, audio_local_world());
 }
 
 /* Everything audio_play3d does AFTER the variant is chosen. */
 static void audio_play3d_sample(uint16_t sound_id,
 								const struct audio_sample* smp, vec3 pos,
-								float vol, float pitch) {
+								float vol, float pitch, const void* world) {
 	if(!smp)
 		return;
 
-	float dx = pos[0] - s_cam_pos[0];
-	float dy = pos[1] - s_cam_pos[1];
-	float dz = pos[2] - s_cam_pos[2];
-	float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-	/* The RenderGlobal.playSound distance cull at 16*max(1,vol). */
-	if(dist >= audio_range(vol))
+	if(!s_split.active) {
+		float dx = pos[0] - s_cam_pos[0];
+		float dy = pos[1] - s_cam_pos[1];
+		float dz = pos[2] - s_cam_pos[2];
+		float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+		/* The RenderGlobal.playSound distance cull at 16*max(1,vol). */
+		if(dist >= audio_range(vol))
+			return;
+	} else if(!audio_split_pick(world, pos, vol).heard) {
+		/* SPLIT-SOUND: the same cull against every listener of the sound's
+		   world (gain only, no pan). */
 		return;
+	}
 
 	if(!smp->pcm) {
 		/* C2 P2 (opt-in): a DEFERRED variant. The pick above and the cull
@@ -462,12 +568,13 @@ static void audio_play3d_sample(uint16_t sound_id,
 		int variant = -1;
 		const struct audio_deferred_source* src
 			= audio_registry_deferred_source(sound_id, smp, &variant);
-		if(src)
-			audio_deferred_request(src, sound_id, variant, pos, vol, pitch);
+		if(src && audio_deferred_request(src, sound_id, variant, pos, vol,
+										 pitch))
+			s_deferred_world = world;
 		return;
 	}
 
-	int slot = audio_start_positional(smp, pos, vol, pitch);
+	int slot = audio_start_positional(smp, pos, vol, pitch, world);
 	/* Diagnostics only (audio.h): the ONE point a positional play really
 	   becomes a started voice -- everything above this line can still return
 	   without one, the distance cull most of all. */
@@ -477,16 +584,31 @@ static void audio_play3d_sample(uint16_t sound_id,
 /* The voice-start tail of audio_play3d, shared with the deferred start so the
    two cannot drift: gain/pan from the listener NOW, slot, unclamped pitch. */
 static int audio_start_positional(const struct audio_sample* smp, vec3 pos,
-								  float vol, float pitch) {
-	float dx = pos[0] - s_cam_pos[0];
-	float dy = pos[1] - s_cam_pos[1];
-	float dz = pos[2] - s_cam_pos[2];
-	float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-	float gain = audio_loudness(vol, s_master) * audio_distance_gain(dist, vol);
+								  float vol, float pitch, const void* world) {
 	float l, r;
-	audio_pan_gains(audio_pan(dx, dz, s_cam_yaw_rad), gain, &l, &r);
-
-	int slot = audio_take_slot();
+	int slot;
+	if(!s_split.active) {
+		float dx = pos[0] - s_cam_pos[0];
+		float dy = pos[1] - s_cam_pos[1];
+		float dz = pos[2] - s_cam_pos[2];
+		float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+		float gain = audio_loudness(vol, s_master) * audio_distance_gain(dist, vol);
+		audio_pan_gains(audio_pan(dx, dz, s_cam_yaw_rad), gain, &l, &r);
+		slot = audio_take_slot();
+	} else {
+		/* SPLIT-SOUND: the loudest listener of the sound's world, its pan;
+		   the slot by priority steal on behalf of that listener. */
+		struct audio_listener_pick p = audio_split_pick(world, pos, vol);
+		if(p.winner >= 0)
+			audio_pan_gains(audio_pan(p.dx, p.dz, p.yaw_rad), p.gain, &l, &r);
+		else
+			l = r = 0.0F;
+		slot = audio_take_slot_split(p.winner);
+		s_voices[slot].owner = p.winner;
+		s_voices[slot].gain = p.gain;
+		s_voices[slot].seq = ++s_voice_seq;
+	}
+	s_voices[slot].world_tag = world;
 	s_voices[slot].active = true;
 	s_voices[slot].positional = true;
 	glm_vec3_copy(pos, s_voices[slot].pos);
@@ -514,7 +636,8 @@ static void audio_deferred_pump(void) {
 		} else {
 			struct audio_sample smp = {rdy.pcm, rdy.frames, rdy.rate};
 			vec3 pos = {rdy.pos[0], rdy.pos[1], rdy.pos[2]};
-			int slot = audio_start_positional(&smp, pos, rdy.vol, rdy.pitch);
+			int slot = audio_start_positional(&smp, pos, rdy.vol, rdy.pitch,
+											  s_deferred_world);
 			audio_deferred_note_started(rdy.req_id, slot);
 			audio_registry_note_deferred_started(slot, rdy.sound_id,
 												 rdy.variant, &smp);
@@ -543,6 +666,10 @@ static int audio_start_ui(uint16_t sound_id, float vol, float pitch, int slot) {
 	if(slot < 0) slot = audio_take_slot();
 	s_voices[slot].active = true;
 	s_voices[slot].positional = false;
+	s_voices[slot].world_tag = NULL;
+	s_voices[slot].owner = -1;
+	s_voices[slot].gain = gain;
+	s_voices[slot].seq = ++s_voice_seq;
 	glm_vec3_zero(s_voices[slot].pos);
 	s_voices[slot].vol = vol;
 	audio_backend_voice_start(slot, smp,
@@ -814,6 +941,20 @@ static void audio_menu_flush(void) {
 
 /* One expression sequence shared by OFF and the finite per-voice cursor. */
 static void audio_update_voice_gain(unsigned k) {
+	if(s_split.active) {
+		/* SPLIT-SOUND: re-pick the loudest listener of the voice's world
+		   every frame (players move); owner/gain feed the priority steal. */
+		struct audio_listener_pick p
+			= audio_split_pick(s_voices[k].world_tag, s_voices[k].pos,
+							   s_voices[k].vol);
+		float sl = 0.0F, sr = 0.0F;
+		if(p.winner >= 0)
+			audio_pan_gains(audio_pan(p.dx, p.dz, p.yaw_rad), p.gain, &sl, &sr);
+		s_voices[k].owner = p.winner;
+		s_voices[k].gain = p.gain;
+		audio_backend_voice_gain(k, sl, sr);
+		return;
+	}
 	float dx = s_voices[k].pos[0] - s_cam_pos[0];
 	float dy = s_voices[k].pos[1] - s_cam_pos[1];
 	float dz = s_voices[k].pos[2] - s_cam_pos[2];
@@ -926,7 +1067,10 @@ enum audio_service_result audio_update_service(vec3 cam_pos, float yaw,
 	while(s_audio_cursor.voice < AUDIO_VOICES && s_backend_live) {
 		unsigned next = s_audio_cursor.voice;
 		if(!b->ordinary && s_voices[next].active && s_voices[next].positional
-			&& !audio_service_voice_math_finite(s_cam_yaw_rad)) return AUDIO_SERVICE_UNSAFE;
+			&& (!audio_service_voice_math_finite(s_cam_yaw_rad)
+				|| (s_split.active
+					&& !audio_service_voice_math_finite(s_split.ls[1].yaw_rad))))
+			return AUDIO_SERVICE_UNSAFE;
 		r = audio_service_enter(b, AUDIO_UNIT_VOICE);
 		if(r != AUDIO_SERVICE_DONE) return r;
 		entered = time_get();

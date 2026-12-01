@@ -13,8 +13,16 @@
 enum vehicle_kind { V_BOAT, V_PIG, V_CART };
 
 static void guest_mount(struct server_local* s, struct entity* e) {
-	struct server_rpc rpc = {.type = SRPC_ENTITY_USE,
-		.payload.entity_use = {.entity_id = e->id, .desired_occupied = true}};
+	/* MINECART-P2: a guest cart mount is the guest's own ride intent. */
+	static uint32_t guest_seq;
+	struct server_rpc rpc = e->type == ENTITY_MINECART
+		? (struct server_rpc){.type = SRPC_MINECART_RIDE_INTENT,
+			.payload.minecart_ride_intent = {.entity_id = e->id,
+				.input_epoch = (uint32_t)s->guest_generation
+					| SRPC_GUEST_RIDE_EPOCH_BIT,
+				.request_seq = ++guest_seq, .desired_occupied = true}}
+		: (struct server_rpc){.type = SRPC_ENTITY_USE,
+			.payload.entity_use = {.entity_id = e->id, .desired_occupied = true}};
 	assert(guest_send(s, &rpc));
 }
 
@@ -33,7 +41,7 @@ static struct entity* prop(struct server_local* s, enum vehicle_kind kind,
 static void seed_guest(struct server_local* s, struct entity* e,
 	enum vehicle_kind kind) {
 	/* Relation fixture for isolated ownership/lifetime negatives. Positive
-	 * boat/pig admission uses guest_mount instead. Guest carts remain closed. */
+	 * boat/pig/cart admission uses guest_mount instead. */
 	if(kind == V_BOAT) {
 		server_local_set_boat_occupancy_for(s, e, s->guest_actor, true);
 	} else if(kind == V_PIG) {
@@ -136,9 +144,12 @@ static void case_other_rider(unsigned kind_value) {
 		.payload.entity_use = {.entity_id = h->id, .desired_occupied = true}};
 	if(kind == V_CART) request = (struct server_rpc){.type = SRPC_MINECART_RIDE_INTENT,
 		.payload.minecart_ride_intent = {.entity_id = h->id,
-			.input_epoch = s->input_epoch_counter, .request_seq = 1, .desired_occupied = true}};
+			.input_epoch = (uint32_t)s->guest_generation | SRPC_GUEST_RIDE_EPOCH_BIT,
+			.request_seq = 1, .desired_occupied = true}};
 	bool queued = guest_send(s, &request);
-	check(queued == (kind != V_CART), "closed ingress: guest cart verbs remain refused, boat/pig use class unchanged");
+	/* MINECART-P2 (2026-11-11): guest cart verbs pass the slot-1 mailbox
+	 * like boat/pig use; the AUTHORITY refuses the host-ridden cart. */
+	check(queued, "ingress: guest use/ride verbs are admitted for every vehicle kind");
 	check(attached(h, kind, SERVER_LOCAL_PLAYER_ENTITY_ID, ACTOR_IDENT_HOST)
 		&& attached(g, kind, s->guest_entity_id, guest_ident(s))
 		&& s->player.correction_seq == ht && s->guest_actor->correction_seq == gt,
@@ -196,22 +207,8 @@ static void case_switch(unsigned pair, bool separate, bool guest_switch) {
 	s->guest_actor->rider_vel_x = .125F; s->guest_actor->rider_vel_z = .375F;
 	struct server_player* other = guest_switch ? &s->player : s->guest_actor;
 	uint32_t other_token = other->correction_seq;
-	if(guest_switch && to == V_CART) {
-		/* Guest cart admission is out of scope. A refused cart request must
-		 * retain the admitted boat/pig, rather than faking a successful switch. */
-		struct server_rpc rpc = {.type = SRPC_MINECART_RIDE_INTENT,
-			.payload.minecart_ride_intent = {.entity_id = next->id,
-				.input_epoch = s->input_epoch_counter, .request_seq = 1,
-				.desired_occupied = true}};
-		check(!guest_send(s, &rpc) && attached(previous, from,
-			s->guest_entity_id, guest_ident(s)) && detached(next, to),
-			"switch: closed guest cart ingress retains the current admitted ride");
-		check(attached(partner, from, SERVER_LOCAL_PLAYER_ENTITY_ID, ACTOR_IDENT_HOST)
-			&& other->rider_vel_x == .25F && other->rider_vel_z == -.25F
-			&& other->correction_seq == other_token,
-			"switch refusal: host ride, steering and correction token are preserved");
-		teardown(s); return;
-	}
+	/* MINECART-P2: a guest switch INTO a cart now runs the ordinary switch
+	 * checks below (guest_mount sends the guest's own ride intent). */
 	if(guest_switch) guest_mount(s, next);
 	else host_mount(s, next, to);
 	check(attached(next, to, server_local_actor_wire_id(s, actor),

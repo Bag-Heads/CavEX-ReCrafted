@@ -28,11 +28,13 @@
 #include "../game/game_state.h" // gstate.remote_session (MP embed drr)
 #include "../game/camera.h"
 #include "../graphics/render_item.h"
+#include "../graphics/texture_atlas.h" /* bobber: pack particles atlas cell */
 #include "../item/items.h"
 #include "../network/client_interface.h"
 #include "../network/piston_moving_transport.h"
 #include "../network/server_local.h"
 #include "../network/server_local_state.h" // full server state (split from server_local.h)
+#include "../network/server_local_guest.h" // PR-ACH-MONSTER: kill producer
 #include "../platform/audio.h" /* S2: random.drr / random.pop */
 #include "../platform/gfx.h"
 #include "../platform/texture.h"
@@ -406,6 +408,13 @@ static enum monster_damage_result arrow_damage_mob(
 
 	if(result == MONSTER_DAMAGE_ABSORBED)
 		return result;
+	/* PR-ACH-MONSTER: EntityArrow passes its OWNER to attackEntityFrom
+	 * [EntityArrow.java:208], so a player-shot arrow's lethal hit runs
+	 * onDeath(shooter) -> mobKills + killEnemy for that player
+	 * [EntityLiving.java:350-356,396-405]. */
+	if(player_owner && mob->health <= 0)
+		server_local_achievement_kill(s,
+			server_local_actor_resolve(s, shooter), mob->data.monster.id);
 	/* Cave's current target representation can name only a player. Hostiles hit
 	 * by a player retaliate; passives never do, and a skeleton-arrow victim
 	 * must not be falsely redirected to a player (true mob-vs-mob target state
@@ -745,6 +754,9 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 	vec3 planned_travel, dir;
 
 	assert(e && s);
+	/* EntityArrow.java:87: inherited base update precedes embedded exits,
+	 * impact/unembed RNG and movement. isInWater later reads this verdict. */
+	const bool in_water = server_local_splash_tick(s, e, &e->data.arrow.was_in_water);
 
 	if(!e->data.arrow.visual.valid && !e->data.arrow.in_ground)
 		entity_arrow_visual_init(e);
@@ -890,14 +902,6 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 	if(!bounced)
 		for(int i=0;i<3;i++) e->pos[i]+=e->vel[i];
 
-	// S2 review fix: EntityArrow calls super.onUpdate(), so an arrow shot into
-	// water splashes in Beta -- and at bow flight speed it is loud (the volume
-	// is velocity-derived). Shared post-move edge; the in_ground path above
-	// skips it (zero motion -> inaudible volume) and a same-tick water->embed
-	// resolves as the embed (Beta's tick-start probe would still see air).
-	// [740c583: EntityArrow.onUpdate:87 -> Entity.onEntityUpdate:205-232]
-	server_local_splash_tick(s, e, &e->data.arrow.was_in_water);
-
 	/* EntityArrow.onUpdate samples impact/rebound motion BEFORE drag. */
 	arrow_visual_flight(e);
 
@@ -908,23 +912,8 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 	// (motionY - 0.03)*0.99 = motionY*0.99 - 0.0297 (1% under-gravity that compounds over
 	// the flight). This is the same drag/gravity-order mistake the mob water step already
 	// corrects (test_mob_water.c).
-	/* [740c583 EntityArrow.onUpdate:200-218]: the drag factor starts at 0.99 and the
-	 * gravity at 0.03; while in water the drag factor becomes 0.8; all three velocity
-	 * components are scaled by the drag factor, then gravity is subtracted from the
-	 * vertical one -- the 0.03 gravity is UNCHANGED in water; only the
-	 * drag swaps to 0.8. Beta's isInWater is the bbox handleWaterMovement
-	 * verdict; the arrow's own foot-cell probe is this engine's standard body_in_water
-	 * approximation (the egg precedent, EntityEgg.onUpdate tail). */
-	float drag = ARROW_AIR_DRAG;
-	{
-		struct block_data foot;
-		if(server_world_get_block(block_world(s), (w_coord_t)floorf(e->pos[0]),
-								  (w_coord_t)floorf(e->pos[1]),
-								  (w_coord_t)floorf(e->pos[2]), &foot)
-		   && (foot.type == BLOCK_WATER_FLOW
-			   || foot.type == BLOCK_WATER_STILL))
-			drag = ARROW_WATER_DRAG;
-	}
+	/* EntityArrow.java:218-229: cached tick-start isInWater selects drag. */
+	float drag = in_water ? ARROW_WATER_DRAG : ARROW_AIR_DRAG;
 	e->vel[0] *= drag;
 	e->vel[1] *= drag;
 	e->vel[2] *= drag;
@@ -934,7 +923,10 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 		.type = CRPC_ENTITY_MOVE,
 		.payload.entity_move.entity_id = e->id,
 		.payload.entity_move.pos = {e->pos[0], e->pos[1], e->pos[2]},
-		.payload.entity_move.arrow_visual = e->data.arrow.visual
+		.payload.entity_move.arrow_visual = e->data.arrow.visual,
+		/* ARROW-BUBBLE: true only on the impact tick (stuck ticks send
+		 * no MOVE); the client copy latches it after that tick's bubbles. */
+		.payload.entity_move.arrow_in_ground = e->data.arrow.in_ground
 	});
 
 	return false;
@@ -1134,6 +1126,150 @@ void entity_fireball_render(struct entity* e, struct camera* c,
 	gfx_bind_texture(&texture_terrain);
 }
 
+/* The fishing bobber's angler for the LINE. Beta draws the line only
+ * when the bobber has an angler [RenderFish.java:34]. Online the client hook is
+ * built with the position-only constructor and has NO angler
+ * [NetClientHandler.java:80-82], so a remote session never draws one. In a
+ * local session the server's CRPC_SPAWN_ARROW carries no owner id, so the
+ * angler is the one local player when only the host plays; with two local
+ * players the owner is unknown and the line is left out (ask: owner id on
+ * server_local's rod spawn). */
+static const struct client_session* fish_bobber_angler(const struct entity* e) {
+	/* Beta RenderFish:34: a line belongs to the hook's angler. Remote
+	 * Packet23 hooks have none (NetClientHandler:80-82); keep them ownerless. */
+	if(gstate.remote_session)
+		return NULL;
+	for(unsigned i = 0; i < 2; i++) {
+		const struct client_session* s = &gstate.players[i];
+		if(s->local_player && s->local_player->id == e->data.arrow.owner_id)
+			return s;
+	}
+	return NULL;
+}
+
+/* Beta EntityLiving.getSwingProgress for the local first-person hand: the
+ * punch animation is 0.4 s (8 swing ticks); an equip-only dip is no swing
+ * (screen_ingame.c's dig_lerp, same clock). [740c583
+ * EntityLiving.getSwingProgress:789-796, Minecraft.java:834-838] */
+static float fish_bobber_angler_swing(const struct client_session* s) {
+	if(s->held_item_animation.punch.equip_only)
+		return 0.0F;
+	float t = time_diff_s(s->held_item_animation.punch.start, time_get()) / 0.4F;
+	return (t >= 0.0F && t < 1.0F) ? t : 0.0F;
+}
+
+/* [740c583 RenderFish.func_4011_a] The bobber: particles.png cell (1,2) --
+ * u 8..16/128, v 16..24/128 (column 1, row 2 at :12-19), drawn as a 1x1
+ * quad centred on the entity, scaled 0.5 (:11), facing the camera (:23-24),
+ * normal up, lit like any entity. Then, when an angler exists (:34), the
+ * line: the rod tip is the angler's lerped position plus (-0.5, 0.03, 0.8)
+ * rotated by -pitch about X, -yaw about Y, then the arm swing
+ * (sin(sqrt(progress)*pi): +0.5*s about Y, -0.7*s about X) (:35-47); the
+ * line runs from the bobber's render point + 0.25 up to that tip in 16
+ * steps, sagging as y = y0 + dy*(t*t + t)/2 + 0.25 (:57-72), black, untextured,
+ * unlit (:63-66). Third-person tip (:48-55) is not drawn: this engine has no
+ * third-person view. The texture is the pack's own particles atlas
+ * (TEXAT_PARTICLE_BOBBER), never a Mojang file. Engine angles: the camera
+ * looks along (sin rx sin ry, cos ry, cos rx sin ry) (camera_get_ray) and
+ * Beta along (-sin yaw cos pitch, -sin pitch, cos yaw cos pitch), so
+ * yaw = -rx and pitch = ry - pi/2. */
+void entity_fish_bobber_render(struct entity* e, struct camera* c,
+							   float tick_delta) {
+	vec3 pos, center;
+	glm_vec3_lerp(e->pos_old, e->pos, tick_delta, pos);
+	glm_mat4_mulv3(c->view, pos, 1.0f, center);
+	float uv4[4];
+	if(!tex_atlas_tile_uv(texture_particles.width, texture_particles.height,
+						  tex_atlas_lookup_particle(TEXAT_PARTICLE_BOBBER), uv4))
+		return;
+	float u0 = uv4[0], v0 = uv4[1], u1 = uv4[2], v1 = uv4[3];
+	/* Beta vertices (0-0.5, 0-0.5)..(1-0.5, 1-0.5) at scale 0.5: +-0.25. */
+	float xyz[12] = {
+		center[0]+0.25f, center[1]-0.25f, center[2],
+		center[0]-0.25f, center[1]-0.25f, center[2],
+		center[0]-0.25f, center[1]+0.25f, center[2],
+		center[0]+0.25f, center[1]+0.25f, center[2],
+	};
+	float uv[8] = {u1,v1, u0,v1, u0,v0, u1,v0};
+	struct block_data blk;
+	entity_get_block(e, floorf(pos[0]), floorf(pos[1]), floorf(pos[2]), &blk);
+	uint8_t light = (uint8_t)roundf(gfx_lookup_light(
+		(blk.torch_light << 4) | blk.sky_light) * 255.0f);
+	uint8_t rgba[16];
+	for(int i = 0; i < 4; i++) {
+		rgba[i*4] = rgba[i*4+1] = rgba[i*4+2] = light;
+		rgba[i*4+3] = 255;
+	}
+	gfx_matrix_modelview(GLM_MAT4_IDENTITY);
+	gfx_bind_texture(&texture_particles);
+	gfx_lighting(false);
+	gfx_draw_quads_flt(4, xyz, rgba, uv);
+
+	const struct client_session* angler = fish_bobber_angler(e);
+	if(angler) {
+		const struct entity* a = angler->local_player;
+		float yaw = -(a->orient_old[0] + (a->orient[0] - a->orient_old[0]) * tick_delta);
+		float pitch = (a->orient_old[1] + (a->orient[1] - a->orient_old[1]) * tick_delta)
+			- GLM_PI_2f;
+		float swing = mh_sin(sqrtf(fish_bobber_angler_swing(angler)) * GLM_PIf);
+		/* Vec3D.createVector(-0.5, 0.03, 0.8), rotateAroundX(-pitch),
+		 * rotateAroundY(-yaw), rotateAroundY(swing*0.5), rotateAroundX(-swing*0.7)
+		 * [740c583 Vec3D.rotateAroundX:141-150, rotateAroundY:152-161]. */
+		double vx = -0.5, vy = 0.03, vz = 0.8;
+#define FISH_ROT_X(a) do { float cs_ = mh_cos(a), sn_ = mh_sin(a); \
+			double y_ = vy * cs_ + vz * sn_, z_ = vz * cs_ - vy * sn_; vy = y_; vz = z_; } while(0)
+#define FISH_ROT_Y(a) do { float cs_ = mh_cos(a), sn_ = mh_sin(a); \
+			double x_ = vx * cs_ + vz * sn_, z_ = vz * cs_ - vx * sn_; vx = x_; vz = z_; } while(0)
+		FISH_ROT_X(-pitch);
+		FISH_ROT_Y(-yaw);
+		FISH_ROT_Y(swing * 0.5f);
+		FISH_ROT_X(-swing * 0.7f);
+#undef FISH_ROT_X
+#undef FISH_ROT_Y
+		vec3 apos;
+		glm_vec3_lerp((float*)a->pos_old, (float*)a->pos, tick_delta, apos);
+		/* Beta's line end: the bobber's lerped point, +0.25 on Y, then the
+		 * float-narrowed tip delta. */
+		float tip_dx = (float)((double)apos[0] + vx - (double)pos[0]);
+		float tip_dy = (float)((double)apos[1] + vy - ((double)pos[1] + 0.25));
+		float tip_dz = (float)((double)apos[2] + vz - (double)pos[2]);
+		const int steps = 16;
+		int16_t verts[(16 * 2) * 3];
+		uint8_t colors[(16 * 2) * 4];
+		vec3 prev;
+		for(int i = 0; i <= steps; i++) {
+			float t = (float)i / (float)steps;
+			vec3 w = {pos[0] + tip_dx * t,
+					  pos[1] + tip_dy * (t * t + t) * 0.5f + 0.25f,
+					  pos[2] + tip_dz * t};
+			vec3 v;
+			glm_mat4_mulv3(c->view, w, 1.0f, v);
+			if(i > 0) {
+				int k = (i - 1) * 2;
+				for(int axis = 0; axis < 3; axis++) {
+					float p = glm_clamp(prev[axis] * 256.0f, -32767.0f, 32767.0f);
+					float q = glm_clamp(v[axis] * 256.0f, -32767.0f, 32767.0f);
+					verts[k * 3 + axis] = (int16_t)p;
+					verts[(k + 1) * 3 + axis] = (int16_t)q;
+				}
+				for(int j = 0; j < 2; j++) {
+					colors[(k + j) * 4 + 0] = 0;
+					colors[(k + j) * 4 + 1] = 0;
+					colors[(k + j) * 4 + 2] = 0;
+					colors[(k + j) * 4 + 3] = 255;
+				}
+			}
+			glm_vec3_copy(v, prev);
+		}
+		gfx_texture(false);
+		gfx_draw_lines(steps * 2, verts, colors);
+		gfx_texture(true);
+	}
+	gfx_lighting(true);
+	gfx_matrix_modelview(GLM_MAT4_IDENTITY);
+	gfx_bind_texture(&texture_terrain);
+}
+
 static size_t getBoundingBox_arrow(const struct entity* e, struct AABB* out) {
 	assert(e && out);
 	entity_make_world_bbox(e, out);
@@ -1190,6 +1326,7 @@ void entity_arrow(uint32_t id, struct entity* e, bool server, void* world,
 	e->data.arrow.client_still_ticks = 0;    // (client copies only)
 	e->data.arrow.visual = (struct arrow_visual_state) {0};
 	e->data.arrow.visual_pending = false;
+	e->data.arrow.client_stick_pending = false;
 	/* MP drr scope: only a REAL arrow thunks -- Beta snowball/egg/fireball
 	 * impacts play no drr (EntitySnowball/EntityEgg poof silently; the
 	 * fireball's blast arrives as the explosion CRPC) [740c583

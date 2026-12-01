@@ -283,9 +283,41 @@ int cw_run_args_validate_text(const char* text, size_t size,
 		return 0;
 	}
 
+	strcpy(out->argv0, CW_RUN_ARGV0);
+	if(size >= 6u && memcmp(text, "argv0=", 6u) == 0) {
+		size_t end = 6u;
+		while(end < size && text[end] != '\n')
+			++end;
+		size_t len = end - 6u;
+		if(len && text[end - 1u] == '\r')
+			--len;
+		if(len > CW_RUN_ARGV0_MAX_BYTES) {
+			set_reason(reason, reason_size, "args_argv0_too_large");
+			return 0;
+		}
+		for(size_t i = 0; i < len; ++i) {
+			unsigned char c = (unsigned char)text[6u + i];
+			if(c < 0x20 || c > 0x7e) {
+				set_reason(reason, reason_size, "args_argv0_not_printable");
+				return 0;
+			}
+		}
+		memcpy(out->argv0, text + 6u, len);
+		out->argv0[len] = '\0';
+		if(strcmp(out->argv0, CW_RUN_ARGV0) != 0 &&
+		   strcmp(out->argv0, "sd:/apps/cavex-recrafted/boot.dol") != 0 &&
+		   strcmp(out->argv0, "usb:/apps/cavex-recrafted/boot.dol") != 0 &&
+		   strcmp(out->argv0, "sd:/apps/CavEX/boot.dol") != 0 &&
+		   strcmp(out->argv0, "usb:/apps/CavEX/boot.dol") != 0) {
+			set_reason(reason, reason_size, "args_argv0_invalid");
+			return 0;
+		}
+		out->args_offset = end < size ? end + 1u : end;
+	}
+
 	uint32_t argc = 1;
 	int in_token = 0;
-	for(size_t i = 0; i < size; ++i) {
+	for(size_t i = out->args_offset; i < size; ++i) {
 		unsigned char c = (unsigned char)text[i];
 		if(c == '\0') {
 			set_reason(reason, reason_size, "args_contains_nul");
@@ -303,6 +335,10 @@ int cw_run_args_validate_text(const char* text, size_t size,
 		if(!in_token) {
 			if(c == '#')
 				break;
+			if(size - i >= 6u && memcmp(text + i, "argv0=", 6u) == 0) {
+				set_reason(reason, reason_size, "args_argv0_not_first");
+				return 0;
+			}
 			if(argc >= CW_RUN_ARGS_MAX_ARGC) {
 				set_reason(reason, reason_size, "args_too_many_tokens");
 				return 0;
@@ -336,16 +372,16 @@ int cw_run_args_build_command_line(const char* text, size_t size,
 	}
 
 	size_t pos = 0;
-	size_t argv0_len = strlen(CW_RUN_ARGV0) + 1u;
+	size_t argv0_len = strlen(info.argv0) + 1u;
 	if(argv0_len + 1u > out_capacity) {
 		set_reason(reason, reason_size, "args_output_too_small");
 		return 0;
 	}
-	memcpy(out + pos, CW_RUN_ARGV0, argv0_len);
+	memcpy(out + pos, info.argv0, argv0_len);
 	pos += argv0_len;
 	uint32_t argc = 1;
 
-	size_t i = 0;
+	size_t i = info.args_offset;
 	while(i < size) {
 		while(i < size && token_is_space((unsigned char)text[i]))
 			++i;
@@ -432,7 +468,7 @@ int cw_dol_build_launch_plan(
 		return 0;
 	}
 
-	char command_line[CW_RUN_ARGS_MAX_BYTES + sizeof(CW_RUN_ARGV0) + 2u];
+	char command_line[CW_RUN_COMMAND_LINE_MAX_BYTES];
 	size_t command_line_bytes = 0;
 	uint32_t argc = 0;
 	if(!cw_run_args_build_command_line(args_text, args_size, command_line,

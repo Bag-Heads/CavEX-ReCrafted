@@ -10,6 +10,7 @@
 #define main existing_mp_suite_main
 #include "test_mp_s0_env.c"
 #undef main
+#include "platform/hw_telemetry.h"
 
 static struct server_remote_impl* s_r;
 
@@ -32,9 +33,17 @@ static void retain_at(int x, int y, int sy, int id) {
 	assert(remote_retain_map_locked(s_r, &e));
 }
 static void retain(int x, int sy, int id) { retain_at(x, 0, sy, id); }
+static uint32_t fill_step_max_us;
+static uint64_t fill_step_us;
+static unsigned fill_step_n;
 static void promote(void) {
-	for(int i = 0; i < 40; i++)
+	for(int i = 0; i < 40; i++) {
+		ptime_t start = time_get();
 		assert(remote_promotion_step_locked(s_r));
+		uint32_t us = time_diff_us(start, time_get());
+		if(us > fill_step_max_us) fill_step_max_us = us;
+		fill_step_us += us; fill_step_n++;
+	}
 }
 /* Emulate the pump: each edit is the next received packet (struct
  * remote_event::seq), stamped from the same counter as the retained bodies. */
@@ -142,8 +151,11 @@ static void test_partial_then_full_replaces(void) {
  * finishes and installs, then the partial applies on top (no discard). */
 static void test_partial_during_promotion(void) {
 	retain(224, 128, BLOCK_STONE);
+	remote_test_promotion_single_slice(true);
 	assert(remote_promotion_step_locked(s_r)); /* start: PROMOTING */
 	assert(remote_promotion_step_locked(s_r)); /* a slice of the inflate */
+	assert(s_r->promotion.active && !s_r->promotion.ready_to_publish);
+	remote_test_promotion_single_slice(false);
 	retain(224, 8, BLOCK_DIRT); /* parks behind the in-flight full */
 	promote();
 	assert(block_at(224, 4, 0) == BLOCK_DIRT);
@@ -734,6 +746,9 @@ static void test_wire_order_receive_vs_pump(void) {
 	printf("PASS wire order: reader stamps + held pump = Beta order; gate held for a real queued edit; reload + edit-after-partial\n");
 }
 
+#include "mp_fill_attribution.inc"
+#include "remoteabs_replay.inc"
+
 int main(void) {
 	assert(svin_init() && clin_init());
 	blocks_init();
@@ -741,10 +756,45 @@ int main(void) {
 	world_create(&gstate.world);
 	dict_entity_init(gstate.entities);
 	particle_init();
+	if(getenv("REMOTEABS_FIXTURES")) {
+		int captured_failed = ra_run();
+		if(getenv("REMOTEABS_WIRE")) captured_failed |= ra_wire_run();
+		if(captured_failed) return 1;
+	}
+	if(getenv("MPFILL_DEFERRED_ONLY")) {
+		setvbuf(stdout, NULL, _IONBF, 0);
+		for(unsigned i = 0; i < 2; i++) {
+			printf("MPFILL deferred policy=%s\n", i ? "deadline1ms" : "single32KiB");
+			remote_test_promotion_single_slice(!i);
+			clin_force_world_reset_login(WORLD_DIM_OVERWORLD, 42);
+			test_deferred_edit_replay();
+		}
+		return 0;
+	}
+	if(getenv("MPFILL_S1_ONLY")) {
+		setvbuf(stdout, NULL, _IONBF, 0);
+		remote_test_promotion_single_slice(getenv("MPFILL_SINGLE_SLICE") != NULL);
+		test_s1_world_stream();
+		return 0;
+	}
+	if(getenv("MPFILL_OFF_FRAMES")) { fill_off_frames(); return 0; }
+	if(getenv("MPFILL_R3_TEST")) { fill_frame_regressions(); return 0; }
+	if(getenv("MPFILL_EQUIV")) { fill_equivalence(); return 0; }
+	if(getenv("MPFILL_LIVE")) { fill_live((unsigned)atoi(getenv("MPFILL_LIVE"))); return 0; }
+	fill_frame_regressions();
 	struct server_remote owner = {0};
 	assert(server_remote_init(&owner));
 	s_r = owner.impl;
 	clin_force_world_reset_login(WORLD_DIM_OVERWORLD, 42);
+	/* MPFILL real-path RED: the PC path currently loses all fill identity. */
+	if(getenv("MPFILL_REQUIRE_ATTR")) {
+		assert(hw_mp_trace_enable(true));
+		retain(0, 128, BLOCK_STONE);
+		promote();
+		assert(hw_mp_trace_find(world_find_chunk(&gstate.world, 0, 0, 0))
+			&& "MPFILL: installed real Packet51 has no attribution");
+		return 0;
+	}
 
 	test_full_then_partial();
 	test_old_edit_then_new_snapshot();
@@ -766,6 +816,9 @@ int main(void) {
 	test_capacity_exhaustion_ends_session(); /* its own connection */
 
 	server_remote_destroy(&owner);
+	p54_order_run();
+	fill_equivalence();
+	if(ra_failures) return 1;
 	if(s_in009b_red) {
 		printf("IN-009b RED: test_mp_chunk_order: %d check(s) RED; every other "
 			   "check passed\n", s_in009b_red);

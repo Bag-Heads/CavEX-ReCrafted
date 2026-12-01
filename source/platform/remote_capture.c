@@ -1,5 +1,6 @@
 #include "remote_capture.h"
 #ifdef PLATFORM_WII
+#include <sys/stat.h>
 #include "remote_capture_protocol.h"
 #include "gfx.h"
 #include "thread.h"
@@ -12,7 +13,7 @@
 #include <string.h>
 
 enum { SHOT_IDLE, SHOT_REQUEST, SHOT_CAPTURING, SHOT_READY, SHOT_FAILED };
-#define SHOT_PATH "sd:/apps/CavEX/remote_capture.rgba"
+#define SHOT_PATH "sd:/apps/cavex-recrafted/remote_capture.rgba"
 #define LOAD(p) __atomic_load_n(&(p), __ATOMIC_ACQUIRE)
 #define STORE(p,v) __atomic_store_n(&(p),(v),__ATOMIC_RELEASE)
 static unsigned phase;
@@ -20,7 +21,7 @@ static bool stop, done, enabled, started;
 static struct thread worker;
 static char secret[129], build_id[80];
 static void note(const char* stage,int value) {
-    FILE* fp=fopen("sd:/apps/CavEX/remote_capture_status.txt","a");
+    FILE* fp=fopen("sd:/apps/cavex-recrafted/remote_capture_status.txt","a");
     if(fp) { fprintf(fp,"%s %d\n",stage,value); fclose(fp); }
 }
 static uint64_t now_ms(void) { return ticks_to_millisecs(gettime()); }
@@ -125,7 +126,7 @@ static bool failed(const char* stage,int value) {
     failure_stage=stage; failure_value=value; return false;
 }
 static void recovery_note(const char* kind,unsigned count) {
-    FILE* fp=fopen("sd:/apps/CavEX/remote_capture_status.txt","a");
+    FILE* fp=fopen("sd:/apps/cavex-recrafted/remote_capture_status.txt","a");
     if(fp) {
         fprintf(fp,"%s stage=%s value=%d count=%u total=%llu\n",kind,failure_stage,
                 failure_value,count,(unsigned long long)total_recreate_failures);
@@ -234,10 +235,13 @@ static void* run(void* unused) {
 }
 void remote_capture_init(bool on,const char* build) {
     if(!on) return;
-    FILE* status=fopen("sd:/apps/CavEX/remote_capture_status.txt","w");
+	struct stat sd;
+	if(stat("sd:/", &sd) != 0 || !S_ISDIR(sd.st_mode))
+		return;
+	FILE* status=fopen("sd:/apps/cavex-recrafted/remote_capture_status.txt","w");
     if(status) { fprintf(status,"build %s enabled %d\n",build,on); fclose(status); }
     if(enabled || started) return;
-    FILE* fp=fopen("sd:/apps/CavEX/stage_token.txt","rb");
+    FILE* fp=fopen("sd:/apps/cavex-recrafted/stage_token.txt","rb");
     if(!fp) { note("token_open_failed",errno); return; }
     char token[132]; size_t n=fread(token,1,sizeof(token)-1,fp);
     bool ok=!ferror(fp) && feof(fp); fclose(fp);

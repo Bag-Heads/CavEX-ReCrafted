@@ -163,7 +163,7 @@ static void redstone_ore_revert(struct server_local* s, struct block_info* info)
 }
 
 struct block block_coalore = {
-	.name = "Coal ore",
+	.name = "Coal Ore",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,
@@ -197,7 +197,7 @@ struct block block_coalore = {
 };
 
 struct block block_ironore = {
-	.name = "Iron ore",
+	.name = "Iron Ore",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,
@@ -242,7 +242,7 @@ struct block block_ironore = {
  * TOOL_TIER_STONE: a stone pickaxe both harvested and tier-sped gold ore --
  * parity_audit_2026-08-25 lower-tier finding.) */
 struct block block_goldore = {
-	.name = "Gold ore",
+	.name = "Gold Ore",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,
@@ -276,7 +276,7 @@ struct block block_goldore = {
 };
 
 struct block block_diamondore = {
-	.name = "Diamond ore",
+	.name = "Diamond Ore",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,
@@ -310,7 +310,7 @@ struct block block_diamondore = {
 };
 
 struct block block_redstoneore = {
-	.name = "Redstone ore",
+	.name = "Redstone Ore",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,
@@ -363,7 +363,7 @@ struct block block_redstoneore = {
 };
 
 struct block block_redstoneore_lit = {
-	.name = "Redstone ore",
+	.name = "Redstone Ore",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,
@@ -405,7 +405,7 @@ struct block block_redstoneore_lit = {
 };
 
 struct block block_lapisore = {
-	.name = "Lapis lazuli ore",
+	.name = "Lapis Lazuli Ore",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,

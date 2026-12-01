@@ -24,11 +24,22 @@ static void test_sender_failure_trace(void) {
 	// The NEXT line resyncs the framing with a leading LF -- the abandoned
 	// 6-byte prefix becomes one malformed NDJSON line, nothing is duplicated,
 	// and the stream keeps flowing.
+	// TELCUT r2: the cut is counted and named by one tel_cut marker row
+	// between the resync LF and the next line (5 known bytes; 1 hidden).
+	assert(st.cuts == 1 && st.cut_pending);
 	assert(hw_telemetry_test_send_line_with_state(line, socket_send, &sock, &st, &close_socket));
-	assert(sock.calls == 6 && !st.resync && st.fail_count == 1);
+	char marker[160];
+	int mn = snprintf(marker, sizeof marker, "{\"event\":\"tel_cut\",\"n\":1,"
+		"\"cut\":\"heartbeat\",\"queued\":5,\"len\":%u,\"errno\":%d,\"run_id\":\"",
+		(unsigned)strlen(line), -EAGAIN);
+	assert(mn > 0 && (size_t)mn < sizeof marker);
+	assert(sock.calls == 8 && !st.resync && st.fail_count == 1 && !st.cut_pending);
 	assert(sock.wire[6] == '\n');
-	assert(!memcmp(sock.wire + 7, line, strlen(line)));
-	assert(sock.used == 7 + strlen(line) + 1);
+	assert(!memcmp(sock.wire + 7, marker, (size_t)mn));
+	const char* mend = memchr(sock.wire + 7 + mn, '\n', sock.used - 7 - (size_t)mn);
+	assert(mend && mend[-1] == '}' && mend[-2] == '"');
+	assert(!memcmp(mend + 1, line, strlen(line)));
+	assert(sock.used == (size_t)(mend + 1 - sock.wire) + strlen(line) + 1);
 	struct cw_tel_trace before = *t;
 	struct partial_send_capture zero = {0};
 	assert(!hw_telemetry_test_send_line_with_state("later", zero_send_bytes, &zero, NULL, NULL));

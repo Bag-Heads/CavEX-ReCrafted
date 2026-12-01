@@ -1,0 +1,7 @@
+{
+  "sha256": "5686f1eacb290117730a684d0e0498bcabfaadcbcb525f63e135e070c7832b04",
+  "bytes": 6424308,
+  "build": "f175a89_11.07",
+  "md5": "2be839167960182a7c88301e877f1b6b",
+  "note": "Historical B4 binary excluded from public fixtures. Optional local CW_ROBOT_B4_DOL is SHA256-checked; default tests generate a non-executable structural launch probe and use the locally built native parser. Never stage the historical binary or structural probe."
+}

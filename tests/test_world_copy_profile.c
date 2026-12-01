@@ -166,8 +166,17 @@ static void model_press(struct model* m, enum input_button b) {
 					m->selected--;
 				else if(b == IB_GUI_RIGHT)
 					m->sworld_focus = MENU_AP_SWORLD_PLAY;
-			} else if(m->sworld_focus == MENU_AP_SWORLD_PLAY) {
-				if(b == IB_GUI_LEFT)
+			}
+			/* UI card 04: A on the selected ROW plays it (the locked Load
+			 * tab has no Play button); PLAY stays for the older start. */
+			if(m->sworld_focus == MENU_AP_SWORLD_LIST
+			   || m->sworld_focus == MENU_AP_SWORLD_PLAY) {
+				/* DESIGN-GAPS-2 round 2: the real action row. Play is its
+				 * LEFTMOST button: LEFT stays on it (it used to model "LEFT
+				 * returns to the rows", which the screen no longer does); UP
+				 * returns to the selected row. A robot that answers Play
+				 * with LEFT would spin here until its press budget ends. */
+				if(b == IB_GUI_UP && m->sworld_focus == MENU_AP_SWORLD_PLAY)
 					m->sworld_focus = MENU_AP_SWORLD_LIST;
 				else if(b == IB_GUI_CLICK) {
 					if(m->selected != m->fixture_row) {
@@ -599,12 +608,12 @@ static void dump_tapes(const char* dir) {
  * worlds root; anything else is refused by name with zero presses, no
  * listing of that root and the three refusal markers. */
 static void case_isolation(void) {
-	const char* exp = "sd:/apps/CavEX/wcc_runs/wcc_ok_1";
+	const char* exp = "sd:/apps/cavex-recrafted/wcc_runs/wcc_ok_1";
 	assert(menu_ap_copy_root_isolated(exp, exp));
 	assert(menu_ap_copy_root_isolated("wcc_runs/r1", "wcc_runs/r1"));
 	/* the setter failed: the player's saves root is still configured */
 	assert(!menu_ap_copy_root_isolated("saves", exp));
-	assert(!menu_ap_copy_root_isolated("sd:/apps/CavEX/saves", exp));
+	assert(!menu_ap_copy_root_isolated("sd:/apps/cavex-recrafted/saves", exp));
 	assert(!menu_ap_copy_root_isolated(NULL, exp));
 	assert(!menu_ap_copy_root_isolated(exp, NULL));
 	assert(!menu_ap_copy_root_isolated("", ""));	  /* setter-failed sentinel */
@@ -613,8 +622,8 @@ static void case_isolation(void) {
 	assert(!menu_ap_copy_root_isolated("x/wcc_runs/../saves",
 									   "x/wcc_runs/../saves"));
 	assert(!menu_ap_copy_root_isolated("x/mywcc_runs/a", "x/mywcc_runs/a"));
-	assert(!menu_ap_copy_root_isolated("sd:/apps/CavEX/wcc_runs/a",
-									   "sd:/apps/CavEX/wcc_runs/b"));
+	assert(!menu_ap_copy_root_isolated("sd:/apps/cavex-recrafted/wcc_runs/a",
+									   "sd:/apps/cavex-recrafted/wcc_runs/b"));
 
 	struct menu_ap_copy_state s;
 	menu_ap_copy_refuse(&s, MENU_AP_COPY_OK, FIXTURE);

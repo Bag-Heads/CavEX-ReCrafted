@@ -63,21 +63,41 @@ static void mpm_apply_aim(const struct mpm_out* out) {
     }
 }
 
+/* UI10-DRV: "no pointer" while the driver owns the pause menu
+ * (mpm_pointer_owned), so card 10's settled-pointer rule lets its D-pad +
+ * Select act, as mp_play's mpp_pointer_script. The native cursor mode is
+ * untouched; outside the owned phases the native pointer path runs. */
+static bool s_pointer_installed;
+static bool mpm_pointer_script(float* x, float* y, float* angle,
+                               bool* available) {
+    (void)x; (void)y; (void)angle;
+    if(!mpm_pointer_owned(s.armed && !s.done_sent, &s.core))
+        return false;
+    *available=false;
+    return true;
+}
+
 void mp_pause_menu_arm(const struct mp_pause_menu_hooks* hooks,
                        const char* username) {
     if(s.aim_held) autopilot_script_aim(false,0,0);
     memset(&s,0,sizeof(s));
-    if(!hooks) return;
+    if(!hooks) {
+        if(s_pointer_installed) input_pointer_set_script(NULL);
+        s_pointer_installed=false;
+        return;
+    }
     s.hooks=*hooks;
     snprintf(s.username,sizeof(s.username),"%s",username ? username : "");
     s.armed=true;
+    input_pointer_set_script(mpm_pointer_script);
+    s_pointer_installed=true;
 }
 bool mp_pause_menu_armed(void) { return s.armed; }
 
 void mp_pause_menu_frame(const struct mpm_obs* obs) {
     struct mpm_obs o;
     struct mpm_out out;
-    enum input_button buttons[6];
+    enum input_button buttons[7];
     unsigned n;
     bool pad_accepted=true;
     if(!s.armed || !obs || s.done_sent) return;

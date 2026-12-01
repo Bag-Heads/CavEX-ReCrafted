@@ -123,44 +123,18 @@ static size_t getDroppedItem2(struct block_info* this, struct item_data* it,
 
 // Set the door's Beta OPEN bit (0x04) on the bottom half at (x,y,z) and sync the top half.
 // Shared by the hand toggle (blockActivated toggles bit 2) and redstone (onPoweredBlockChange).
-/* `nudge` is the body the swing may push clear (playability carve-out #2
- * below): the ACTING actor for a hand toggle, the host for the actor-less
- * redstone path -- which is what it has always pushed. */
-static void door_set_open(struct server_local* s, struct server_player* nudge,
+/* Beta b1.7.3 BlockDoor.blockActivated:90-110 /
+ * onPoweredBlockChange:114-132 (RetroMCP): a swing changes metadata,
+ * never player coordinates. An overlapping body can walk out through
+ * ordinary collision; pushing it unchecked can embed it in the frame
+ * and trigger Entity.isEntityInsideOpaqueBlock:851-866. */
+static void door_set_open(struct server_local* s,
                           w_coord_t x, w_coord_t y, w_coord_t z,
                           uint8_t doorType, uint8_t bottomMeta, bool open)
 {
     uint8_t newMeta = (bottomMeta & (uint8_t)~0x04) | (open ? 0x04 : 0x00);
     if (newMeta == bottomMeta)
         return;
-
-    // ——— NUDGE PLAYER IF THE DOOR SWINGS INTO THEM ———
-    // Playability carve-out #2 (kept from the original port, now keyed to the REAL open bit):
-    // Beta lets the door clip the player; on the Wii that traps them, so push them clear.
-    {
-        struct block_data test = { .type = doorType, .metadata = newMeta };
-        struct block_info di = {
-            .x          = x,
-            .y          = y,
-            .z          = z,
-            .block      = &test,
-            .neighbours = NULL
-        };
-        if (nudge && entity_local_player_block_collide(
-                (vec3){nudge->x, nudge->y, nudge->z}, &di))
-        {
-            double dx = nudge->x - (x + 0.5);
-            double dz = nudge->z - (z + 0.5);
-            if (fabs(dx) > fabs(dz)) {
-                double push = (dx > 0.0) ? +0.6 : -0.6;
-                nudge->x = x + 0.5 + push;
-            } else {
-                double push = (dz > 0.0) ? +0.6 : -0.6;
-                nudge->z = z + 0.5 + push;
-            }
-        }
-    }
-    // ————————————————————————————————————————————
 
     server_world_set_block(block_world(s), x, y, z,
         (struct block_data){ .type = doorType, .metadata = newMeta });
@@ -190,7 +164,7 @@ static void door_set_open(struct server_local* s, struct server_player* nudge,
     }
 }
 
-static void toggleDoor(struct server_local* s, struct server_player* actor,
+static void toggleDoor(struct server_local* s,
                        w_coord_t x, w_coord_t y, w_coord_t z,
                        uint8_t doorType)
 {
@@ -200,7 +174,7 @@ static void toggleDoor(struct server_local* s, struct server_player* actor,
     // guard a transient orphan TOP half would transmute whatever block sits below it.
     if (bd.type != doorType) return;
     // Beta blockActivated: the hand toggles the ONE open bit, bit 2.
-    door_set_open(s, actor, x, y, z, doorType, bd.metadata, (bd.metadata & 0x04) == 0);
+    door_set_open(s, x, y, z, doorType, bd.metadata, (bd.metadata & 0x04) == 0);
 }
 
 // Beta BlockDoor.blockActivated returns true immediately for Material.iron: the click is
@@ -224,7 +198,7 @@ static void onRightClick(struct server_local* s, struct server_player* actor,
     w_coord_t by = on->y - (topHalf ? 1 : 0);
     w_coord_t bz = on->z;
 
-    toggleDoor(s, actor, bx, by, bz, cur.type);
+    toggleDoor(s, bx, by, bz, cur.type);
 }
 
 
@@ -276,7 +250,7 @@ static void door_bottom_neighbour_change(struct server_local* s, w_coord_t x,
             = redstone_server_indirectly_getting_powered(s, x, y, z)
             || redstone_server_indirectly_getting_powered(s, x, y + 1, z);
         if (((cur.metadata & 0x04) != 0) != powered)
-            door_set_open(s, &s->player, x, y, z, cur.type, cur.metadata, powered);
+            door_set_open(s, x, y, z, cur.type, cur.metadata, powered);
     }
 }
 

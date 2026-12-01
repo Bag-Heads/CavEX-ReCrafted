@@ -47,6 +47,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -78,7 +79,6 @@
 #include "network/server_local_state.h" // full server state (split from server_local.h)
 #include "network/server_world.h"
 #include "platform/thread.h"
-#include "support/clin_drain.h"
 #include "support/drain_quiesce.h" /* quiesce-0926 */
 
 static char s_fixture_TMP_WORLD[128]; /* was #define TMP_WORLD='test_item_pickup_delay_tmp' (a literal) */
@@ -87,10 +87,10 @@ static char s_fixture_TMP_WORLD[128]; /* was #define TMP_WORLD='test_item_pickup
 #define Y 101  // working plane
 
 static struct server_local s;
-static volatile int g_drain_run = 1;
+static atomic_bool g_drain_run = true;
 static void* drain_entry(void* arg) {
 	(void)arg;
-	while(g_drain_run) {
+	while(atomic_load(&g_drain_run)) {
 		test_drain_pass();
 		thread_msleep(1);
 	}
@@ -188,6 +188,7 @@ static void item_rest_at_player(struct entity* it) {
 }
 
 int main(void) {
+	setvbuf(stdout, NULL, _IONBF, 0);
 	test_fixture_dir("test_item_pickup_delay_tmp", s_fixture_TMP_WORLD, sizeof s_fixture_TMP_WORLD);
 	assert(clin_init());
 	blocks_init();
@@ -393,8 +394,13 @@ int main(void) {
 		assert(dict_entity_size(s.entities) == 1);
 
 		server_world_light_drain(&s.worlds[0]); /* G9: unload waits for the drain */
+		/* The background discard thread is the ONLY client consumer. A
+		 * quiesce ack does not park it: test_clin_drain() here would race
+		 * packed-envelope replay. Flush as the producer, then let that
+		 * same consumer empty every published batch before the save. */
+		while(!clin_rpc_flush_pending())
+			test_drain_quiesce();
 		test_drain_quiesce();
-		test_clin_drain();
 		assert(server_world_save_chunk(&s.worlds[0], true, 0, 0));
 		assert(!server_world_is_chunk_loaded(&s.worlds[0], 0, 0));
 		assert(dict_entity_size(s.entities) == 0); // evicted
@@ -425,7 +431,7 @@ int main(void) {
 	dict_entity_clear(s.entities);
 	string_clear(level);
 	remove(test_fixture_join(TMP_WORLD, "/region/r.0.0.mcr"));
-	g_drain_run = 0;
+	atomic_store(&g_drain_run, false);
 	thread_join(&drain);
 	printf("test_item_pickup_delay: PASS (host-only delay path unchanged)\n");
 	test_fixture_dir_cleanup(TMP_WORLD);

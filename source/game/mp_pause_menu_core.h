@@ -8,7 +8,8 @@
 
 enum mpm_phase { MPM_READY, MPM_LOGIN, MPM_SETTLE, MPM_SITE_RETRY, MPM_JUMP_PHASE,
     MPM_APEX, MPM_OPEN, MPM_HOLD, MPM_CLOSE, MPM_TURN, MPM_WALK,
-    MPM_LEAVE_OPEN, MPM_LEAVE_SELECT, MPM_LEAVE_WAIT, MPM_DONE, MPM_FAIL };
+    MPM_LEAVE_OPEN, MPM_LEAVE_SELECT, MPM_LEAVE_WAIT, MPM_DONE, MPM_FAIL,
+    MPM_LEAVE_CONFIRM /* LEAVE-CONFIRM; appended: the older values keep their numbers */ };
 enum mpm_marker { MPM_MARK_NONE, MPM_MARK_PAUSE_OPEN,
     MPM_MARK_HOLD_FORWARD, MPM_MARK_HOLD_END, MPM_MARK_PAUSE_CLOSE,
     MPM_MARK_WALK_AFTER, MPM_MARK_DONE, MPM_MARK_FAIL,
@@ -19,6 +20,7 @@ enum mpm_marker { MPM_MARK_NONE, MPM_MARK_PAUSE_OPEN,
 #define MPM_BACK 8u
 #define MPM_DOWN 16u
 #define MPM_CLICK 32u
+#define MPM_LEFT 64u /* LEAVE-CONFIRM: to the box's confirming answer */
 /* REL-15: the open menu dwells 180 s, three times the vanilla server's
  * 1200-tick read timeout (CFR NetworkManager.java:214-215). Beta keeps a
  * multiplayer world ticking and sending behind any GUI (Minecraft.java:598,
@@ -51,6 +53,8 @@ struct mpm_obs {
     unsigned lane_mask;
     bool remote, world, body, ground, login_parked, login_failed;
     bool ingame, pause, title, leave_focus, site_clear;
+    /* LEAVE-CONFIRM: "Leave game?" is up; its focus is on "Leave game" */
+    bool leave_confirm, leave_confirm_focus;
 };
 /* aim: hold the camera at aim_yaw_deg (engine convention, level pitch). */
 struct mpm_out { unsigned buttons; enum mpm_marker marker; bool start_login;
@@ -146,6 +150,7 @@ static inline const char* mpm_phase_name(enum mpm_phase phase) {
     case MPM_WALK: return "walk";
     case MPM_LEAVE_OPEN: return "leave_open";
     case MPM_LEAVE_SELECT: return "leave_select";
+    case MPM_LEAVE_CONFIRM: return "leave_confirm";
     case MPM_LEAVE_WAIT: return "leave_wait";
     default: return "unknown";
     }
@@ -162,6 +167,24 @@ static inline int mpm_cardinal_near(float yaw_deg) {
 static inline void mpm_begin_walk(struct mpm_state* s, const struct mpm_obs* o) {
     s->walk_x=o->x; s->walk_z=o->z;
     mpm_enter(s, MPM_WALK, o->ms);
+}
+/* UI10-DRV (card 10 merge gate H1): the unattended pad owns the pause menu
+ * from the HOME that opens it for the hold through the Leave press and the
+ * title it lands on. With card 10's settled-pointer rule a live mouse/IR
+ * (cursor inside the PC window, a Remote with valid IR) would turn the
+ * driver's DOWN-to-Leave + Select into a no-op (blank space) or a highlight
+ * move (another row), so these phases answer "no pointer", exactly as
+ * mpp_pointer_script_owns does for mp_play. Every other phase, a finished
+ * run and an unarmed driver leave the native pointer alone. Pure. */
+static inline bool mpm_pointer_owned(bool armed, const struct mpm_state* s) {
+    if(!armed || !s) return false;
+    switch(s->phase) {
+    case MPM_OPEN: case MPM_HOLD: case MPM_CLOSE:
+    case MPM_LEAVE_OPEN: case MPM_LEAVE_SELECT: case MPM_LEAVE_WAIT:
+    case MPM_LEAVE_CONFIRM:
+        return true;
+    default: return false;
+    }
 }
 static inline void mpm_fail(struct mpm_state* s, struct mpm_out* out,
                             enum mpm_marker marker, const char* cause,
@@ -342,14 +365,37 @@ static inline void mpm_tick(struct mpm_state* s, const struct mpm_obs* o,
         if(!o->pause) { mpm_fail(s,out,MPM_MARK_FAIL,"session_lost",mpm_phase_name(s->phase)); break; }
         if(o->leave_focus) {
             if(o->ms - s->press_ms >= 220u) {
-                out->buttons = MPM_CLICK;
-                mpm_enter(s, MPM_LEAVE_WAIT, o->ms);
+                out->buttons = MPM_CLICK; s->press_ms = o->ms;
+                s->leave_steps = 0;
+                mpm_enter(s, MPM_LEAVE_CONFIRM, o->ms);
             }
         } else if(o->ms - s->press_ms >= 220u) {
             out->buttons = MPM_DOWN; s->press_ms = o->ms;
             if(++s->leave_steps > 10u) {
                 mpm_fail(s,out,MPM_MARK_FAIL,"leave_focus_unreachable",NULL);
             }
+        }
+        break;
+    case MPM_LEAVE_CONFIRM:
+        /* LEAVE-CONFIRM (ruling 2026-11-23): the row opens "Leave game?",
+         * which opens on "Back"; LEFT reaches "Leave game", Select answers.
+         * A session that ends here was never asked: a failure. */
+        if(!o->remote || o->title) {
+            mpm_fail(s,out,MPM_MARK_FAIL,"left_without_confirm",NULL); break;
+        }
+        if(!o->leave_confirm) {
+            if(o->ms - s->phase_ms >= 3000u)
+                mpm_fail(s,out,MPM_MARK_FAIL,"leave_confirm_missing",NULL);
+            break;
+        }
+        if(o->ms - s->press_ms < 220u) break;
+        if(o->leave_confirm_focus) {
+            out->buttons = MPM_CLICK;
+            mpm_enter(s, MPM_LEAVE_WAIT, o->ms);
+        } else {
+            out->buttons = MPM_LEFT; s->press_ms = o->ms;
+            if(++s->leave_steps > 10u)
+                mpm_fail(s,out,MPM_MARK_FAIL,"leave_confirm_unreachable",NULL);
         }
         break;
     case MPM_LEAVE_WAIT:

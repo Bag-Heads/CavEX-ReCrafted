@@ -65,6 +65,7 @@ static struct {
 	bool transfer;
 	u16 held, previous, down;
 	s8 x, y, cx, cy;
+	uint8_t l, r;
 } pad[4];
 static bool pad_probe_model;
 static unsigned pad_resets;
@@ -153,6 +154,8 @@ u32 PAD_ScanPads(void) {
 }
 u16 PAD_ButtonsHeld(int c) { return pad[c].held; }
 u16 PAD_ButtonsDown(int c) { return pad[c].down; }
+uint8_t PAD_TriggerL(int c) { return pad[c].l; }
+uint8_t PAD_TriggerR(int c) { return pad[c].r; }
 s8 PAD_StickX(int c) { return pad[c].x; }
 s8 PAD_StickY(int c) { return pad[c].y; }
 s8 PAD_SubStickX(int c) { return pad[c].cx; }
@@ -192,9 +195,12 @@ u32 __lwp_heap_getinfo(heap_cntrl* heap, heap_iblock* info) {
 }
 u32 __lwp_wkspace_heapsize(void) { assert(false); return 0; }
 struct game_state gstate;
-const char* path_from_sd_root(const char* path, char* buf, size_t length) {
+const char* path_from_root(const char* path, char* buf, size_t length) {
 	(void)path; (void)buf; (void)length; assert(false); return NULL;
 }
+const char* storage_root(void) { assert(false); return NULL; }
+const char* storage_home(void) { assert(false); return NULL; }
+const char* storage_device_name(void) { assert(false); return NULL; }
 int gfx_width(void) { return 640; }
 int gfx_height(void) { return 480; }
 bool autopilot_force_button(enum input_button b, bool* out) {
@@ -253,6 +259,7 @@ void tex_gfx_lookup(struct tex_gfx* t, int x, int y, uint8_t* color) {
 	memset(color, 255, 4); /* Fixed font widths for headless text capture. */
 }
 struct item* item_get(struct item_data* item) { (void)item; assert(false); return NULL; }
+const char* item_display_name(const struct item_data* item) { (void)item; assert(false); return NULL; }
 void gfx_depth_range(float a, float b) { (void)a; (void)b; assert(false); }
 void gfx_write_buffers(bool a, bool b, bool c) {
 	(void)a; (void)b; (void)c; assert(false);
@@ -590,7 +597,7 @@ void screen_stats_save_open(unsigned owner, unsigned mask,
 void achievements_request_rescue(uint8_t slot) { (void)slot; }
 bool achievements_rescue_unsaved(uint8_t slot) { assert(slot < 2); return true; }
 /* Mutation paths are outside this device/render test and fail if reached. */
-struct screen screen_ingame, screen_load_world, screen_title, screen_options, screen_chat, screen_texturepacks, screen_achievements, screen_inventory;
+struct screen screen_ingame, screen_load_world, screen_title, screen_options, screen_chat, screen_texturepacks, screen_achievements, screen_statistics, screen_inventory;
 /* IMP-QUIT-UNSAVABLE: screen_pause.c opens the confirm dialog only on an
  * unsavable-chunk refusal, which no case here produces. */
 struct screen screen_confirm;
@@ -614,6 +621,27 @@ void local_menu_host_inventory_closed(struct client_session* s) {
 }
 void screen_options_set_return(struct screen* s) { (void)s; assert(false); }
 bool screen_options_from_pause(void) { return false; }
+/* UI card 06: the pane pages' shared ("Game options") settings and their
+ * save live in screen_options.c, which this device fixture
+ * does not link. It drives the full-screen Controls page only: a staged draft
+ * that never asks for either, so the mutating ones fail if reached. */
+void screen_options_shared_refresh(void) {}
+bool screen_options_shared_enabled(enum options_shared which) { (void)which; return false; }
+void screen_options_shared_label(enum options_shared which, char* out, size_t out_size) {
+	(void)which;
+	if(out_size) out[0] = 0;
+}
+enum options_shared_result
+screen_options_shared_change(unsigned owner, enum options_shared which) {
+	(void)owner; (void)which; assert(false); return OPTIONS_SHARED_REFUSED;
+}
+int screen_options_shared_percent(enum options_shared which) { (void)which; return 0; }
+bool screen_options_shared_volume(unsigned owner, enum options_shared which, int percent) {
+	(void)owner; (void)which; (void)percent; assert(false); return false;
+}
+bool screen_options_shared_commit(void) { assert(false); return true; }
+/* Called after the Controls page saved Player 1's keys: nothing to do here. */
+void screen_options_shared_saved(void) {}
 void screen_texturepacks_set_return(struct screen* s) { (void)s; assert(false); }
 void screen_texturepacks_set_ingame(bool on) { (void)on; assert(false); }
 void audio_play_ui(uint16_t sound, float volume, float pitch) {
@@ -822,7 +850,10 @@ static void test_recovery_dialog(void) {
 		tick(4000); /* Transient cards have expired: modal must remain. */
 		assert(screen_controller_recovery());
 		clear_draw(); menu.render2D(&menu, 640, 480);
-		assert(strstr(drawn, "Reconnect your controller."));
+		/* wave 2 (lane 3, HANDOFF): the locked instruction words */
+		assert(strstr(drawn, classic == 2
+			? "Plug the controller back in."
+			: "Press 1 and 2 together on the Wii Remote."));
 		assert(!strstr(drawn, "Resume") && !strstr(drawn, "Save and quit"));
 		assert(button_quads == 0);
 		assert(gstate.players[0].current_screen == &menu);
@@ -841,10 +872,11 @@ static void test_recovery_dialog(void) {
 		assert(screen_controller_recovery_state()->phase == CONTROLLER_RECOVERY_READY);
 		assert(gstate.paused && !back_cues);
 		clear_draw(); menu.render2D(&menu, 640, 480);
-		/* A4 card (10-31, approved opus disc_card): Resume is a flat grey
-		 * button with a white focus ring -- no gui.png widget quads; the
-		 * card body + bevel + ring + button are solid quads. */
-		assert(button_quads == 0 && solid_quads >= 8);
+		/* UI card 10 (locked controller card, bC-astra-reconnected; lead
+		 * re-pin 2026-11-19): Resume is ONE highlighted Beta button row --
+		 * two gui.png widget quads (left + right half) of the same row; the
+		 * dim, the card and its title strip are solid quads. */
+		assert(button_quads == 2 && button_rows[0] == button_rows[1] && solid_quads >= 8);
 		assert(strstr(drawn,"Resume") && !strstr(drawn,"Save and quit"));
 		/* A second bound controller still cannot operate P1's modal. */
 		connect_wpad(1, WPAD_EXP_CLASSIC);
@@ -947,7 +979,7 @@ static void test_classic_resting_bias(void) {
   assert(dx==0 && dy==0); /* Measured physical idle report. */
   sample.exp.classic.rjs.mag=.5F;feed(p,sample,1);
   input_player_look(p,1,&dx,&dy);
-  assert(dy < -.49F && dy > -.51F); /* Deliberate look still proportional. */
+  assert(fabsf(dy + 1.0F / 3) < .000001F); /* (.5 - .25) / .75. */
   sample.exp.classic.rjs.mag=.125F;feed(p,sample,1);
  }
  input_player_unbind(0);input_player_unbind(1);
@@ -4116,6 +4148,25 @@ static void test_primary_look_preferences_wii(void) {
 	input_player_look(1, 0.5F, &guest_after_x, &guest_after_y);
 	assert(!memcmp(&guest_x, &guest_after_x, sizeof(guest_x)));
 	assert(!memcmp(&guest_y, &guest_after_y, sizeof(guest_y)));
+	/* UI card 06: Player 2's OWN preference does move Player 2's camera on
+	 * the same latched report (level 5 is x1.5, invert flips Y) and leaves
+	 * Player 1's values alone; back at the default it is byte-identical. */
+	{
+		struct input_owner_prefs own = input_owner_prefs_default();
+		own.look_sensitivity = 5;
+		own.invert_look = true;
+		assert(input_owner_prefs_set(1, &own));
+		float own_x, own_y;
+		input_player_look(1, 0.5F, &own_x, &own_y);
+		assert(own_x == guest_x * 1.5F && own_y == -(guest_y * 1.5F));
+		assert(input_primary_look_sensitivity() == 1
+			   && !input_primary_look_inverted());
+		own = input_owner_prefs_default();
+		assert(input_owner_prefs_set(1, &own));
+		input_player_look(1, 0.5F, &own_x, &own_y);
+		assert(!memcmp(&guest_x, &own_x, sizeof(own_x)));
+		assert(!memcmp(&guest_y, &own_y, sizeof(own_y)));
+	}
 	input_player_unbind(1);
 
 	/* The same preference state must not touch the menu's IR cursor. Reload
@@ -4232,25 +4283,21 @@ static void test_controller_settings_screen(void) {
 			PAD_BUTTON_DOWN);
 		assert(screen_controller_settings_test_focus() == 1);
 
-		/* Right owns Plus and clamps at 5; activating the disabled endpoint is
-		 * consumed without changing the staged value. */
+		/* UI card 06: one Look speed row. Left/Right only move the highlight
+		 * (nothing sits beside this row), a fresh A is one step up, and 5
+		 * wraps to 1. */
 		for(int i = 0; i < 2; i++)
 			settings_press(family, WPAD_BUTTON_RIGHT,
 				WPAD_CLASSIC_BUTTON_RIGHT, PAD_BUTTON_RIGHT);
-		assert(screen_controller_settings_test_focus() == 2);
-		assert(screen_controller_settings_test_sensitivity() == 5);
-		assert(!screen_controller_settings_test_target_enabled(2));
-		settings_press(family, WPAD_BUTTON_A, WPAD_CLASSIC_BUTTON_A,
-			PAD_BUTTON_A);
-		assert(screen_controller_settings_test_sensitivity() == 5);
-
-		/* Left owns Minus and clamps at 1 under the same disabled-button rule. */
-		for(int i = 0; i < 4; i++)
-			settings_press(family, WPAD_BUTTON_LEFT,
-				WPAD_CLASSIC_BUTTON_LEFT, PAD_BUTTON_LEFT);
+		settings_press(family, WPAD_BUTTON_LEFT,
+			WPAD_CLASSIC_BUTTON_LEFT, PAD_BUTTON_LEFT);
 		assert(screen_controller_settings_test_focus() == 1);
-		assert(screen_controller_settings_test_sensitivity() == 1);
-		assert(!screen_controller_settings_test_target_enabled(1));
+		assert(screen_controller_settings_test_sensitivity() == 3);
+		for(int i = 0; i < 2; i++)
+			settings_press(family, WPAD_BUTTON_A, WPAD_CLASSIC_BUTTON_A,
+				PAD_BUTTON_A);
+		assert(screen_controller_settings_test_sensitivity() == 5);
+		assert(screen_controller_settings_test_target_enabled(1));
 		settings_press(family, WPAD_BUTTON_A, WPAD_CLASSIC_BUTTON_A,
 			PAD_BUTTON_A);
 		assert(screen_controller_settings_test_sensitivity() == 1);
@@ -4300,9 +4347,10 @@ static void test_controller_settings_screen(void) {
 	assert(TEST_CHDIR(original_cwd) == 0);
 	assert(TEST_RMDIR(run_dir) == 0);
 	assert(config_create(&gstate.config_user, "config_wii.json"));
-	puts("PASS Controller settings screen: real Nunchuk/Classic/GameCube "
-		 "navigation toggles inversion, clamps disabled 1/5 endpoints, Back "
-		 "saves/applies in an isolated config, and P2 cannot act");
+	puts("PASS Controls screen (card 06): real Nunchuk/Classic/GameCube "
+		 "navigation toggles inversion, A steps Look speed and wraps 5 to 1, "
+		 "the D-pad never changes a value, Back saves/applies in an isolated "
+		 "config, and P2 cannot act");
 }
 
 /* BUGS.md #07 (round 2, 41e5752): the inventory flickered between Inventory and
@@ -4395,6 +4443,147 @@ static void test_page_swap_once_per_press(void) {
 	assert(page_swap_count == 3);
 	puts("PASS page swap: Nunchuk C / Classic ZL tap and GameCube C-stick "
 		 "flick swap once; hold, pointer out of view, overshoot and drift never swap");
+}
+
+
+/* T12: real WPAD/PAD seam, including both fresh-report and owner gates. */
+static bool stick_hint_live(unsigned channel) {
+	for(unsigned i = 0; i < INPUT_NOTICE_COUNT; i++) {
+		const struct input_connection_notice* n = &input_devices()->notices[i];
+		char text[48];
+		if(!n->active || n->channel != channel || time_reached(now, n->expires))
+			continue;
+		input_notice_text(n, text, sizeof(text));
+		if(!strcmp(text, "Stick not centred")) {
+			struct controller_card card;
+			assert(controller_card_build(n, 0, false, now, 0, 0, 640, 480, &card));
+			assert(!strcmp(card.text, text));
+			assert(!card.action_confirm[0] && !card.action_cancel[0]);
+			return true;
+		}
+	}
+	return false;
+}
+static void test_stick_calibration_and_hint(void) {
+	for(unsigned family = 0; family < 2; family++) {
+		u32 type = family ? WPAD_EXP_CLASSIC : WPAD_EXP_NUNCHUK;
+		use_shipped_config(); reset();
+		wpad[0].attached = true; wpad[0].type = type;
+		WPADData r = report(type, 0);
+		/* Audit's 22/97 Nunchuk resting bias: previously refused at .2. */
+		if(family) r.exp.classic.rjs.mag = 22.0F / 97;
+		else r.exp.nunchuk.js.mag = 22.0F / 97;
+		enqueue(0, r); tick(1);
+		assert(status(0)->armed && !stick_hint_live(0));
+		r.btns_h = family ? WPAD_CLASSIC_BUTTON_A : WPAD_BUTTON_A;
+		enqueue(0, r); tick(1);
+		r.btns_h = 0; enqueue(0, r); tick(1);
+		float x, y;
+		input_player_look(0, 1, &x, &y);
+		assert(x == 0 && y == 0);
+		/* NaN/Inf magnitude or angle is neutral, never a poisoned frame. */
+		float invalid[] = {NAN, INFINITY, -INFINITY};
+		for(unsigned k = 0; k < 3; k++) {
+			reset(); wpad[0].attached = true; wpad[0].type = type;
+			r = report(type, 0);
+			if(family) r.exp.classic.rjs.mag = invalid[k];
+			else r.exp.nunchuk.js.mag = invalid[k];
+			enqueue(0, r); tick(1);
+			assert(status(0)->armed);
+			if(family) { r.exp.classic.rjs.mag = 1; r.exp.classic.rjs.ang = invalid[k]; }
+			else { r.exp.nunchuk.js.mag = 1; r.exp.nunchuk.js.ang = invalid[k]; }
+			enqueue(0, r); tick(1);
+			assert(status(0)->armed && !stick_hint_live(0));
+		}
+		/* A real deflection blocks arming with a short, silent, non-repeating hint. */
+		reset(); wpad[0].attached = true; wpad[0].type = type;
+		r = report(type, 0);
+		if(family) r.exp.classic.rjs.mag = .3F;
+		else r.exp.nunchuk.js.mag = .3F;
+		enqueue(0, r); tick(1);
+		assert(!status(0)->armed);
+		enqueue(0, r); tick(INPUT_IDENTITY_STABLE_MS);
+		assert(!status(0)->armed && stick_hint_live(0));
+		clear_draw();
+		gutil_connection_notices(0, false, 0, 0, 640, 480);
+		assert(strstr(drawn, "Stick not centred"));
+		unsigned count = notices(), before_cues = cues;
+		for(unsigned k = 0; k < 10; k++) { enqueue(0, r); tick(1); }
+		assert(notices() == count && cues == before_cues);
+		enqueue(0, r); tick(INPUT_NOTICE_MS);
+		assert(!status(0)->armed && !stick_hint_live(0));
+		if(family) r.exp.classic.rjs.mag = .25F;
+		else r.exp.nunchuk.js.mag = .25F;
+		enqueue(0, r); tick(1);
+		assert(status(0)->armed && !stick_hint_live(0));
+		r.btns_h = family ? WPAD_CLASSIC_BUTTON_A : WPAD_BUTTON_A;
+		enqueue(0, r); tick(1);
+		r.btns_h = 0; enqueue(0, r); tick(1);
+		/* Rescaled radial deadzone, unchanged Nunchuk/Classic gain. */
+		if(family) { r.exp.classic.rjs.mag = .4F; r.exp.classic.rjs.ang = 90; }
+		else { r.exp.nunchuk.js.mag = .4F; r.exp.nunchuk.js.ang = 90; }
+		enqueue(0, r); tick(1);
+		input_player_look(0, 1, &x, &y);
+		assert_near(x, .2F); assert_near(y, 0);
+		if(!family) {
+			const struct input_player_frame* f = input_player_frame(0);
+			assert(f->down[IB_GUI_RIGHT] && !f->down[IB_GUI_LEFT]
+				&& !f->down[IB_GUI_UP] && !f->down[IB_GUI_DOWN]);
+		}
+		if(family) r.exp.classic.rjs.mag = 20;
+		else r.exp.nunchuk.js.mag = 20;
+		enqueue(0, r); tick(1);
+		input_player_look(0, 1, &x, &y);
+		assert_near(x, 1); assert_near(y, 0);
+	}
+	puts("PASS T12 sticks: resting drift arms; NaN/Inf neutral; outside deadzone hint expires without repeat; radial rescale and clamp");
+}
+static void test_gc_floor_and_analog_triggers(void) {
+	use_shipped_config(); reset(); claim_pad(0);
+	for(unsigned k = 0; k < 4; k++) page_cstick(0, 0);
+	page_swap_count = 0;
+	page_cstick(59, 0); page_cstick(59, 0); page_cstick(0, 0);
+	page_cstick(0, 0); page_cstick(0, 0);
+	assert(page_swap_count == 1);
+	page_cstick(-59, 0); page_cstick(-59, 0); page_cstick(0, 0);
+	page_cstick(0, 0); page_cstick(0, 0);
+	assert(page_swap_count == 2);
+	/* Raw-count thresholds: 40 does not engage, 41 does; 21 holds, 20 releases. */
+	page_cstick(40, 0); assert(!input_player_frame(0)->down[IB_GUI_PAGE_SWAP]);
+	page_cstick(0, 0); page_cstick(0, 0);
+	page_cstick(41, 0); assert(input_player_frame(0)->down[IB_GUI_PAGE_SWAP]);
+	page_cstick(21, 0); assert(input_player_frame(0)->down[IB_GUI_PAGE_SWAP]);
+	page_cstick(20, 0); assert(!input_player_frame(0)->down[IB_GUI_PAGE_SWAP]);
+	pad[0].cx = 59; tick(1);
+	float x, y;
+	input_player_look(0, 1, &x, &y);
+	assert_near(x, (59.0F / 75 - .25F) / .75F); assert_near(y, 0);
+	pad[0].cx = 75; tick(1);
+	input_player_look(0, 1, &x, &y); assert_near(x, 1);
+	pad[0].cx = 0;
+	pad[0].l = pad[0].r = 0xAA; tick(1);
+	assert(!input_player_frame(0)->down[IB_ACTION1] && !input_player_frame(0)->down[IB_ACTION2]);
+	pad[0].r = 0xAB; tick(1);
+	assert(input_player_frame(0)->pressed[IB_ACTION1] && !input_player_frame(0)->down[IB_ACTION2]);
+	pad[0].l = 0xAB; tick(1);
+	assert(input_player_frame(0)->down[IB_ACTION1] && input_player_frame(0)->pressed[IB_ACTION2]);
+	pad[0].l = pad[0].r = 0; pad[0].held = PAD_TRIGGER_L | PAD_TRIGGER_R; tick(1);
+	assert(input_player_frame(0)->down[IB_ACTION1] && input_player_frame(0)->down[IB_ACTION2]);
+	pad[0].held = 0; tick(1);
+	assert(!input_player_frame(0)->down[IB_ACTION1] && !input_player_frame(0)->down[IB_ACTION2]);
+	/* Both GC sticks use a circular centre gate and the same look zero. */
+	reset(); pad[1].attached = true; pad[1].x = 29; tick(1);
+	assert(status(5)->armed); /* 29/128 is inside .25. */
+	reset(); pad[1].attached = true; pad[1].x = pad[1].y = 24;
+	tick(1); tick(INPUT_IDENTITY_STABLE_MS);
+	assert(!status(5)->armed && stick_hint_live(1)); /* radius > .25. */
+	pad[1].x = pad[1].y = 0; tick(1);
+	assert(status(5)->armed && !stick_hint_live(1));
+	/* A trigger held at plug-in cannot arm/claim until it is released. */
+	reset(); pad[2].attached = true; pad[2].r = 0xAB; tick(1);
+	assert(!status(6)->armed);
+	pad[2].r = 0; tick(1); assert(status(6)->armed);
+	puts("PASS T12 GameCube: +/-59-count page flicks; raw40/20 hysteresis; 75-count full look; analog-only Break/Place plus digital clicks");
 }
 
 /* ---- notice-spot-1031 (B): 20k-step seeded plug/unplug stress ------------
@@ -4637,6 +4826,8 @@ int main(void) {
 	test_primary_look_preferences_wii();
 	test_controller_settings_screen();
 	test_page_swap_once_per_press();
+	test_stick_calibration_and_hint();
+	test_gc_floor_and_analog_triggers();
 	test_plug_unplug_stress();
 	config_destroy(&gstate.config_user);
 	return 0;

@@ -189,6 +189,32 @@ enum stats_save_status stats_profile_rescue(const char* dir,
 void stats_profile_load(const char* dir, const char* profile_id,
 						struct stats_profile* p, enum stats_load_status* status);
 
+/* STATSNEWEST r3 (upgrade migration): judge ONE file with the very parser
+ * stats_profile_load runs on a main file, read-only -- no quarantine, no
+ * rename, no write, nothing touched beside reading `path`. `scratch` is
+ * reset and filled as a load would fill it (the caller only needs it as
+ * work space). `facts` (may be NULL) gets the file's first well-formed
+ * `saved` value (0 when absent; the loader never uses it) and the sum of
+ * every `s`/`a` row's local+remote, foreign rows included.
+ *   STATS_FILE_OK         the game would load this file as it is;
+ *   STATS_FILE_INVALID    the game would refuse it (or a newer version);
+ *   STATS_FILE_MISSING    no such file;
+ *   STATS_FILE_UNREADABLE it is there but could not be read (open or read
+ *                         error): never a verdict about its contents. */
+enum stats_file_check {
+	STATS_FILE_OK = 0,
+	STATS_FILE_INVALID,
+	STATS_FILE_MISSING,
+	STATS_FILE_UNREADABLE,
+};
+struct stats_file_facts {
+	uint32_t saved;
+	uint64_t progress;
+};
+enum stats_file_check stats_profile_check_file(const char* path,
+	const char* profile_id, struct stats_profile* scratch,
+	struct stats_file_facts* facts);
+
 /* Path helpers, exposed so tests and the caller name the same files.
  * `suffix` is one of "" (the committed file), ".bak", ".tmp", ".bad"; the
  * result is `<dir>/<profile_id>.cwstats<suffix>` except for ".bak"/".tmp",

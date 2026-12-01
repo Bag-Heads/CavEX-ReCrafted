@@ -23,6 +23,33 @@ extern "C" {
 #include "buffer.h" /* for struct buffer */
 #include "list.h"   /* For struct list_entry etc. */
 
+/* Boot-wide successful parser libc allocations and requested bytes, modulo
+ * 2^32. Wii counts physical MEM1 only; PC counts non-NULL pointers. Allocation
+ * traffic only: tree releases/builders are not attributed by this pair. */
+void nbt_mem1_parse_stats(uint32_t out[2]);
+/* Shared tree/error cleanup, INCLUDING parser temporaries, clones and trees
+ * supplied by callers. Pair with parse allocations only in parser-only
+ * lifetimes; this is NOT a parser-specific outstanding-object count. Direct
+ * field frees in caller code are outside this cleanup-path counter. */
+uint32_t nbt_mem1_tree_frees(void);
+void nbt_mem1_tree_diag_enable(bool active);
+void nbt_mem1_tree_free(void* ptr);
+
+/* Fixed MEM1 parse scratch. Counters are boot-wide, individually atomic;
+ * fallback_size is reserved (zero); other sizes increment ineligible. */
+struct nbt_scratch_stats {
+    uint32_t hits, fallback_busy, fallback_size, live, peak_live, ineligible;
+};
+unsigned char* nbt_scratch_claim(size_t n);
+bool nbt_scratch_owns(const void* p);
+void nbt_array_free(void* p);
+void nbt_scratch_stats(struct nbt_scratch_stats* out);
+#ifdef CAVEWII_NBT_SCRATCH_TEST
+void nbt_scratch_set_enabled(bool enabled);
+void nbt_scratch_test_hold(int slot, bool hold);
+void nbt_scratch_stats_reset(void);
+#endif
+
 typedef enum {
     NBT_OK   =  0, /* No error. */
     NBT_ENOENT = -6, /* Confirmed absent path: no authoritative content. */
@@ -150,6 +177,7 @@ typedef struct nbt_node {
  * Loads a NBT tree from a compressed file. The file must have been opened with
  * a mode of "rb". If an error occurs, NULL will be returned and errno will be
  * set to the appropriate nbt_status. Check your danm pointers.
+ * File/path loads retain the root image for level archive preflight.
  */
 nbt_node* nbt_parse_file(FILE* fp);
 
@@ -167,6 +195,12 @@ nbt_node* nbt_parse_path(const char* filename);
  *         nbt_parse_compressed for chunks as needed.
  */
 nbt_node* nbt_parse_compressed(const void* chunk_start, size_t length);
+nbt_node* nbt_parse_compressed_retained(const void* chunk_start, size_t length);
+/* As retained, but the original image uses the decompression lease instead
+ * of a second full copy. image must start empty. Always buffer_free(image)
+ * AFTER nbt_free(tree); keep its bytes immutable while the tree is alive. */
+nbt_node* nbt_parse_compressed_borrowed(const void* chunk_start, size_t length,
+                                      struct buffer* image);
 
 /*
  * Dumps a tree into a file. Check your damn error codes. This function should
@@ -182,7 +216,7 @@ nbt_status nbt_dump_file(const nbt_node* tree,
  * `data' pointer will be returned, and errno will be set.
  *
  * 1) Check your damn pointers.
- * 2) Don't forget to free buf->data. Memory leaks are bad, mkay?
+ * 2) Release the owned result with buffer_free(&buf).
  *
  * @see nbt_compression_strategy
  */
@@ -210,7 +244,15 @@ struct buffer nbt_compress_binary(const void* bytes, size_t length,
  * occurs, NULL will be returned, and errno will be set to the appropriate
  * nbt_status. Please check your damn pointers.
  */
+/* Ordinary loads retain item-compound BYTE_ARRAY images, never a root image. */
 nbt_node* nbt_parse(const void* memory, size_t length);
+/* Archive preflight/unchanged-image checks need the original root bytes.
+ * The owned image lives until nbt_free; it is never emitted or cloned. */
+nbt_node* nbt_parse_retained(const void* memory, size_t length);
+/* Same preflight image/bounds as retained, without copying the root bytes.
+ * Caller keeps memory immutable and alive until AFTER nbt_free(tree).
+ * The tree still owns all parsed payloads and item images. */
+nbt_node* nbt_parse_borrowed(const void* memory, size_t length);
 
 /*
  * Returns a NULL-terminated string as the ascii representation of the tree. If
@@ -264,6 +306,8 @@ void nbt_free(nbt_node*);
  * Recursively frees all the elements of a list, and then frees the list itself.
  */
 void nbt_free_list(struct nbt_list*);
+/* Release the compound/list scope sentinel, including an inline retained image. */
+void nbt_free_scope_sentinel(nbt_node*);
 
 /*
  * A visitor function to traverse the tree. Return true to keep going, false to
@@ -367,8 +411,25 @@ const char* nbt_type_to_string(nbt_type);
  */
 const char* nbt_error_to_string(nbt_status);
 
+/* Exclusive reusable MEM2 serialization/codec storage; buffer_free releases. */
+struct buffer nbt_dump_binary_pooled(const nbt_node* tree, size_t size_hint);
+/* SAVE-ON-CARVE-EMPTY (buffer.h): take the save-owned reserve of `bytes`
+ * (once; true when already held) with the save codec placed inside it, or
+ * release it. A refusal is reported and leaves nothing held. */
+bool nbt_save_reserve_open(size_t bytes);
+nbt_node* nbt_scope_sentinel_unreserve(nbt_node* node);
+/* Test seam only: refuse the save codec's next N state allocations / fail
+ * its next M deflate calls (see nbt_loading.c). */
+void nbt_save_codec_test_faults(unsigned alloc_refusals, unsigned deflate_failures);
+void nbt_save_reserve_close(void);
+struct buffer nbt_compress_binary_level(const void* bytes, size_t length,
+    nbt_compression_strategy strat, int level);
+
+
 #ifdef __cplusplus
 }
 #endif
+
+
 
 #endif

@@ -11,6 +11,7 @@
 /* Frontend-only editor profile. Approved editor.js/refinement.css; caller owns
  * validation and completion. Legacy/sign/chat implementations remain untouched. */
 #include "frontend_presentation.h"
+#include "r20_paint.h" /* DESIGN-BUILD 11-22: the NAME20 key caps and tabs */
 
 /* A synthesized player-1 frame from the merged action mask: input_pressed /
  * input_held, which is where the menus_dwell walker's presses arrive
@@ -71,6 +72,21 @@ static bool front_create(const struct osk_frontend* o) {
 	return o->profile == OSK_FRONT_PROFILE_CREATE_NAME
 		|| o->profile == OSK_FRONT_PROFILE_CREATE_SEED;
 }
+/* DESIGN-BUILD 11-22 (r21 "worldname"): the picked chat keyboard for a name
+ * (widget_osk.h OSK_FRONT_PROFILE_NAME20). */
+static bool front_name20(const struct osk_frontend* o) {
+	return o->profile == OSK_FRONT_PROFILE_NAME20;
+}
+/* Capitals for the first letter: an EMPTY name shows the capital keys; the
+ * first character typed (or the player's own ABC press) ends that. Only the
+ * Letters case bit is touched, and only in the NAME20 profile. */
+static void front_auto_caps(struct osk_frontend* o) {
+	if(!front_name20(o)) return;
+	bool empty = !o->edit.buf[0];
+	if(empty && !o->auto_caps) { o->auto_caps = true; o->upper = true; }
+	else if(!empty && o->auto_caps) { o->auto_caps = false; o->upper = false; }
+}
+static int front_home(const struct osk_frontend* o); /* key mask, below */
 static bool front_keypad(const struct osk_frontend* o) {
 	return o->profile == OSK_FRONT_PROFILE_CREATE_SEED && o->layout == 1;
 }
@@ -122,18 +138,70 @@ static bool front_create_rect(const struct osk_frontend* o, int t,
 }
 void osk_frontend_set_profile(struct osk_frontend* o, int profile) {
 	assert(o && profile >= OSK_FRONT_PROFILE_DEFAULT
-		&& profile <= OSK_FRONT_PROFILE_CREATE_SEED);
+		&& profile <= OSK_FRONT_PROFILE_NAME20);
 	o->profile = profile;
+	if(front_name20(o)) {
+		/* The text is edited at its end; an empty name starts in capitals. */
+		o->caret = strlen(o->edit.buf);
+		o->auto_caps = false;
+		front_auto_caps(o);
+		if(!osk_frontend_enabled(o, o->target, true))
+			o->target = front_home(o);
+		return;
+	}
 	if(!front_create(o)) return;
 	o->layout = profile == OSK_FRONT_PROFILE_CREATE_SEED ? 1 : 0;
 	o->upper = false;
 	o->target = OSK_FRONT_CHAR_FIRST;
+}
+/* ---- the key mask (widget_osk.h) ---------------------------------------- */
+void osk_key_mask_allow_only(struct osk_key_mask* mask, const char* allowed) {
+	assert(mask);
+	for(int c = 0; c < 128; c++) {
+		bool refuse = c >= 32 && c <= 126
+			&& !(allowed && strchr(allowed, c));
+		if(refuse) mask->bits[c >> 5] |= 1u << (c & 31);
+		else mask->bits[c >> 5] &= ~(1u << (c & 31));
+	}
+}
+bool osk_key_mask_refuses(const struct osk_key_mask* mask, char c) {
+	return mask && c >= 32 && c <= 126
+		&& (mask->bits[(unsigned char)c >> 5] >> ((unsigned char)c & 31) & 1u);
+}
+static bool front_refuses(const struct osk_frontend* o, char c) {
+	return o->masked && osk_key_mask_refuses(&o->mask, c);
+}
+/* Where the highlight goes when its key stops existing: the first key that
+ * can be typed, else the open key set's tab. Without a mask this is the first
+ * character key, as before. */
+static int front_home(const struct osk_frontend* o) {
+	if(!o->masked) return OSK_FRONT_CHAR_FIRST;
+	for(int t = OSK_FRONT_CHAR_FIRST; t < OSK_FRONT_CASE; t++)
+		if(osk_frontend_enabled(o, t, true)) return t;
+	return OSK_FRONT_LETTERS + (o->layout >= 0 && o->layout <= 2 ? o->layout : 0);
+}
+void osk_frontend_set_key_mask(struct osk_frontend* o,
+		const struct osk_key_mask* mask) {
+	assert(o);
+	o->masked = mask != NULL;
+	if(mask) o->mask = *mask;
+	if(!osk_frontend_enabled(o, o->target, true))
+		o->target = front_home(o);
+}
+void osk_frontend_set_done_label(struct osk_frontend* o, const char* label) {
+	assert(o);
+	o->done_label = label;
+}
+const char* osk_frontend_done_label(const struct osk_frontend* o) {
+	return o && o->done_label && o->done_label[0] ? o->done_label : "Done";
 }
 void osk_frontend_bind(struct osk_frontend* o, char* buf, size_t cap, int max) {
 	assert(o && buf && cap && memchr(buf, 0, cap));
 	osk_reset(&o->edit, buf, cap, max);
 	o->caret = strlen(buf);
 	o->reveal_start = 0;
+	o->auto_caps = false;
+	front_auto_caps(o);
 }
 void osk_frontend_reset(struct osk_frontend* o, char* buf, size_t cap, int max,
 						int layout, bool address) {
@@ -154,8 +222,13 @@ enum osk_event osk_frontend_feed_char(struct osk_frontend* o, char ch) {
 		memmove(o->edit.buf + o->caret - 1, o->edit.buf + o->caret,
 			len - o->caret + 1);
 		o->caret--;
+		front_auto_caps(o);
+		/* masked: Backspace goes dark at the start; the highlight leaves it */
+		if(o->masked && !osk_frontend_enabled(o, o->target, true))
+			o->target = front_home(o);
 		return OSK_EV_CHANGED;
 	}
+	if(front_refuses(o, ch)) return OSK_EV_NONE; /* the field's key mask */
 	/* The old mutator remains the authority for printable filtering, bounds
 	 * and control events. It appends, then this opted-in profile rotates that
 	 * one accepted character into the insertion point without losing a byte. */
@@ -164,6 +237,7 @@ enum osk_event osk_frontend_feed_char(struct osk_frontend* o, char ch) {
 		memmove(o->edit.buf + o->caret + 1, o->edit.buf + o->caret,
 			len - o->caret);
 		o->edit.buf[o->caret++] = ch;
+		front_auto_caps(o);
 	}
 	return ev;
 }
@@ -188,12 +262,24 @@ char osk_frontend_char(const struct osk_frontend* o, int index) {
 }
 bool osk_frontend_enabled(const struct osk_frontend* o, int t, bool done) {
 	if(!o || t < 0 || t >= OSK_FRONT_TARGET_COUNT) return false;
+	if(o->masked) {
+		/* The key mask: a refused character's key, Space when ' ' is refused,
+		 * and Backspace with nothing to delete. */
+		int ci = front_char_index(t);
+		if(ci >= 0 && front_refuses(o, osk_frontend_char(o, ci))) return false;
+		if(t == OSK_FRONT_SPACE && front_refuses(o, ' ')) return false;
+		if(t == OSK_FRONT_BACK && !o->caret) return false;
+	}
 	if(front_create(o)) {
 		int x, y, w;
 		return front_create_rect(o, t, &x, &y, &w)
 			&& (t != OSK_FRONT_DONE || done);
 	}
 	if(t >= OSK_FRONT_RANDOM) return false;
+	/* NAME20: no caret keys and no pager keys (r21 "worldname"). */
+	if(front_name20(o) && (t == OSK_FRONT_LEFT || t == OSK_FRONT_RIGHT
+			|| t == OSK_FRONT_PREV || t == OSK_FRONT_NEXT))
+		return false;
 	if(t >= OSK_FRONT_CHAR_FIRST && t < OSK_FRONT_CASE)
 		return osk_frontend_char(o, t - OSK_FRONT_CHAR_FIRST) != 0;
 	if(t == OSK_FRONT_PREV) return o->layout > 0;
@@ -213,30 +299,58 @@ bool osk_frontend_key_bounds(const struct osk_frontend* o, int width,
 		if(!front_create_rect(o, t, &x, &y, &w)) return false;
 	} else if(t >= OSK_FRONT_RANDOM) {
 		return false;
-	} else if(t < OSK_FRONT_CHAR_FIRST) {
-		y = 156;
-		if(t == OSK_FRONT_PREV) { x = 32; w = 44; }
-		else if(t == OSK_FRONT_NEXT) { x = 564; w = 44; }
-		else {
-			int i = t - OSK_FRONT_LETTERS;
-			x = 80 + (484 * i + 1) / 3;
-			w = 80 + (484 * (i + 1) + 1) / 3 - 4 - x;
+	} else if(front_name20(o)) {
+		/* The r20 keyboard at (56,150,528): the chat composer's rects, with
+		 * Done | Cancel as the last two keys of the utility row. */
+		static const struct osk_kb_frame kb20 = {56, 150, OSK_KB_FULL_GRID_W,
+			OSK_KB_FULL20};
+		struct gutil_button_bounds k;
+		bool ok = false;
+		if(t >= OSK_FRONT_LETTERS && t <= OSK_FRONT_SYMBOLS) {
+			ok = osk_kb_tab_bounds(&kb20, t - OSK_FRONT_LETTERS, &k);
+		} else if(t >= OSK_FRONT_CHAR_FIRST && t < OSK_FRONT_CASE) {
+			int n = t - OSK_FRONT_CHAR_FIRST;
+			ok = osk_frontend_char(o, n)
+				&& osk_kb_span_bounds(&kb20, n / 10, n % 10, n % 10, &k);
+		} else {
+			int cell = t == OSK_FRONT_CASE ? OSK_KB_CELL_CASE
+				: t == OSK_FRONT_SPACE ? OSK_KB_CELL_SPACE
+				: t == OSK_FRONT_BACK ? OSK_KB_CELL_BACK
+				: t == OSK_FRONT_DONE ? OSK_KB_CELL_ACCEPT
+				: t == OSK_FRONT_CANCEL ? OSK_KB_CELL_CANCEL : -1;
+			ok = cell >= 0 && osk_kb_inline_bounds(&kb20, true, cell, &k);
 		}
-	} else if(t < OSK_FRONT_CASE) {
-		int n = t - OSK_FRONT_CHAR_FIRST;
-		if(!osk_frontend_char(o, n)) return false;
-		int cols = o->layout == 1 ? 4 : 10;
-		w = o->layout == 1 ? 92 : 54;
-		x = (o->layout == 1 ? 130 : 32) + (n % cols) * (w + 4);
-		y = 208 + (n / cols) * 48;
-	} else if(t <= OSK_FRONT_BACK) {
-		static const int xs[] = {32, 100, 280, 328, 376};
-		static const int ws[] = {64, 176, 44, 44, 232};
-		x = xs[t - OSK_FRONT_CASE]; w = ws[t - OSK_FRONT_CASE]; y = 356;
+		if(!ok) return false;
+		x = k.x; y = k.y; w = k.width; h = k.height;
 	} else {
-		/* Cancel / Done: 120 wide (were 180) so the centred hint row
-		 * (10-31) fits between them on the same 408-452 band. */
-		x = t == OSK_FRONT_CANCEL ? 32 : 488; y = 408; w = 120;
+		/* UI card 03: the shared FULL keyboard (widget_osk.h osk_kb_*) at
+		 * (56,156,528) on the 640x480 canvas -- the same columns, rows and
+		 * key sizes as the sign and chat editors (bD-astra-keyboard.png). */
+		static const struct osk_kb_frame kb = {56, 156, OSK_KB_FULL_GRID_W,
+			OSK_KB_FULL};
+		struct gutil_button_bounds k;
+		bool ok;
+		if(t == OSK_FRONT_PREV || t == OSK_FRONT_NEXT) {
+			/* No arrow keys in the locked picture: -/+ change the key set
+			 * (the hint row's "Tab"). The targets keep their values. */
+			return false;
+		} else if(t < OSK_FRONT_CHAR_FIRST) {
+			ok = osk_kb_tab_bounds(&kb, t - OSK_FRONT_LETTERS, &k);
+		} else if(t < OSK_FRONT_CASE) {
+			int n = t - OSK_FRONT_CHAR_FIRST;
+			if(!osk_frontend_char(o, n)) return false;
+			ok = osk_kb_span_bounds(&kb, n / 10, n % 10, n % 10, &k);
+		} else if(t <= OSK_FRONT_BACK) {
+			/* ABC | Space | < | > | Backspace on whole columns. */
+			static const int c0[] = {0, 1, 4, 5, 6}, c1[] = {0, 3, 4, 5, 9};
+			ok = osk_kb_span_bounds(&kb, 3, c0[t - OSK_FRONT_CASE],
+				c1[t - OSK_FRONT_CASE], &k);
+		} else {
+			/* Done | Back under the keyboard (Done left, as locked). */
+			ok = osk_kb_action_bounds(&kb, t == OSK_FRONT_CANCEL, &k);
+		}
+		if(!ok) return false;
+		x = k.x; y = k.y; w = k.width; h = k.height;
 	}
 	int ox = front_offset(width, height);
 	*out = (struct gutil_button_bounds){ox + front_scale(x, height),
@@ -252,7 +366,7 @@ static void front_layout(struct osk_frontend* o, int page) {
 	if(page < 0 || page > 2) return;
 	o->layout = page;
 	if(!osk_frontend_enabled(o, o->target, true))
-		o->target = OSK_FRONT_CHAR_FIRST;
+		o->target = front_home(o);
 }
 static enum osk_event front_activate(struct osk_frontend* o, int t) {
 	if(t >= OSK_FRONT_CHAR_FIRST && t < OSK_FRONT_CASE)
@@ -274,7 +388,13 @@ static enum osk_event front_activate(struct osk_frontend* o, int t) {
 		case OSK_FRONT_NEXT: front_layout(o, o->layout + 1); break;
 		case OSK_FRONT_LETTERS: case OSK_FRONT_NUMBERS: case OSK_FRONT_SYMBOLS:
 			front_layout(o, t - OSK_FRONT_LETTERS); break;
-		case OSK_FRONT_CASE: o->upper = !o->upper; break;
+		case OSK_FRONT_CASE:
+			o->upper = !o->upper;
+			if(front_name20(o) && o->edit.buf[0])
+				o->auto_caps = false;
+			else if(front_name20(o))
+				o->auto_caps = o->upper; /* empty: the player's own choice */
+			break;
 		case OSK_FRONT_SPACE: return osk_frontend_feed_char(o, ' ');
 		case OSK_FRONT_LEFT: if(o->caret) o->caret--; break;
 		case OSK_FRONT_RIGHT: if(o->caret < strlen(o->edit.buf)) o->caret++; break;
@@ -288,16 +408,18 @@ static enum osk_event front_activate(struct osk_frontend* o, int t) {
 /* Directional neighbours come from the same rectangles as the pointer and
  * draw path. Vertical moves prefer the closest row, then closest centre;
  * horizontal moves stay on their row. At outer edges focus clamps. */
-static void front_move(struct osk_frontend* o, int dx, int dy, bool done) {
+static void front_move(struct osk_frontend* o, int width, int height, int dx,
+		int dy, bool done) {
 	struct gutil_button_bounds here;
-	if(!osk_frontend_key_bounds(o, 640, 480, o->target, &here)) {
-		o->target = OSK_FRONT_CHAR_FIRST; return;
+	/* The rectangles the player sees: the caller's real pane size (Sol 03). */
+	if(!osk_frontend_key_bounds(o, width, height, o->target, &here)) {
+		o->target = front_home(o); return;
 	}
 	int best = -1, score = 0x7FFFFFFF;
 	for(int t = 0; t < OSK_FRONT_TARGET_COUNT; t++) {
 		struct gutil_button_bounds r;
 		if(t == o->target || !osk_frontend_enabled(o, t, done)
-		   || !osk_frontend_key_bounds(o, 640, 480, t, &r)) continue;
+		   || !osk_frontend_key_bounds(o, width, height, t, &r)) continue;
 		int vx = (r.x * 2 + r.width) - (here.x * 2 + here.width);
 		int vy = r.y - here.y;
 		if((dx && (vy || vx * dx <= 0)) || (dy && vy * dy <= 0)) continue;
@@ -329,6 +451,7 @@ enum osk_event osk_frontend_update_owned(struct osk_frontend* o, int width,
 	}
 	if(!connected) {
 		o->input_seen = true;
+		(void)osk_pointer_rest_step(&o->rest, false, -1); /* UI card 03 r2 */
 		o->was_connected = false; o->previous_down = 0; return OSK_EV_NONE;
 	}
 	unsigned edges = 0, down = 0;
@@ -365,11 +488,10 @@ enum osk_event osk_frontend_update_owned(struct osk_frontend* o, int width,
 		if(input_text_mouse_pressed(IB_GUI_CLICK)) edges |= 1u << 4;
 		if(input_text_mouse_pressed(IB_GUI_CLICK_ALT)) edges |= 1u << 5;
 	}
-	if(queued) return result;
-	int dx = (edges & 1u) ? -1 : (edges & 2u) ? 1 : 0;
-	int dy = (edges & 4u) ? -1 : (edges & 8u) ? 1 : 0;
-	bool nav = dx || dy;
-	if(nav) { front_move(o, dx, dy, done); o->origin = GUTIL_MENU_ORIGIN_DIRECTIONAL; }
+	/* The key under the pointer, and THE POINTER RULE's memory (UI card 03
+	 * r2, widget_osk.h): kept every frame, whichever way this one returns.
+	 * Keys do not move within a frame (only a key-set change moves them, and
+	 * that is a key press itself). */
 	ptr = ptr && isfinite(px) && isfinite(py);
 	int hover = GUTIL_MENU_TARGET_NONE;
 	for(int t = 0; ptr && t < OSK_FRONT_TARGET_COUNT; t++) {
@@ -377,6 +499,15 @@ enum osk_event osk_frontend_update_owned(struct osk_frontend* o, int width,
 		if(osk_frontend_key_bounds(o, width, height, t, &r) && gutil_button_hit(&r, px, py)) {
 			hover = t; break;
 		}
+	}
+	int rest = osk_pointer_rest_step(&o->rest, ptr, hover);
+	if(queued) return result;
+	int dx = (edges & 1u) ? -1 : (edges & 2u) ? 1 : 0;
+	int dy = (edges & 4u) ? -1 : (edges & 8u) ? 1 : 0;
+	bool nav = dx || dy;
+	if(nav) {
+		front_move(o, width, height, dx, dy, done);
+		o->origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
 	}
 	bool pointer_owner = gutil_menu_pointer_focus(&o->pointer, ptr, px, py, nav);
 	if(pointer_owner && hover >= 0 && osk_frontend_enabled(o, hover, done)) {
@@ -386,6 +517,20 @@ enum osk_event osk_frontend_update_owned(struct osk_frontend* o, int width,
 	/* Canonical R-C: an activate edge is consumed even if it did nothing.
 	 * A remapped shared physical button cannot also Cancel the draft. */
 	if(edges & (1u << 4)) {
+		/* THE POINTER RULE (UI card 03 r2; maintainer, cards 01/02): with
+		 * the pointer on screen, A acts ONLY on the key it has rested on for
+		 * a full frame -- never the D-pad's highlight, never a key it only
+		 * just reached, nothing over blank, nothing on the frame it comes
+		 * back or is lost. The press is consumed either way (R-C). */
+		if(rest >= 0) {
+			if(!osk_frontend_enabled(o, rest, done)) return OSK_EV_NONE;
+			o->target = rest;
+			o->origin = GUTIL_MENU_ORIGIN_POINTER;
+			return front_activate(o, rest);
+		}
+		if(rest != OSK_REST_DPAD) return OSK_EV_NONE;
+		/* Pointer off screen for a full frame: the D-pad focus + A, by the
+		 * shared decision exactly as before (ptr is false here). */
 		struct gutil_menu_decision d = gutil_menu_activate_decide((struct gutil_menu_activate_state){
 		/* The canonical origin rule keeps pointer-owned background inert,
 		 * while directional focus remains usable with valid IR off a key. */
@@ -421,7 +566,44 @@ size_t osk_frontend_reveal(struct osk_frontend* o, int font, int room) {
 	}
 	return o->reveal_start;
 }
+/* NAME20 (r21 "worldname"): the chat composer's look -- boxed key-set tabs,
+ * the pack's button rows as key caps, 16-px words, the ONE highlight = the
+ * hover row with the yellow word. */
+static const char* front_label20(const struct osk_frontend* o, int t, char one[2]) {
+	if(t >= OSK_FRONT_CHAR_FIRST && t < OSK_FRONT_CASE) {
+		one[0] = osk_frontend_char(o, t - OSK_FRONT_CHAR_FIRST);
+		return one;
+	}
+	switch(t) {
+		case OSK_FRONT_LETTERS: return "Letters";
+		case OSK_FRONT_NUMBERS: return "Numbers";
+		case OSK_FRONT_SYMBOLS: return "Symbols";
+		case OSK_FRONT_CASE: return o->upper ? "abc" : "ABC";
+		case OSK_FRONT_SPACE: return "Space";
+		case OSK_FRONT_BACK: return "Backspace";
+		case OSK_FRONT_CANCEL: return "Cancel";
+		case OSK_FRONT_DONE: return osk_frontend_done_label(o);
+		default: return "";
+	}
+}
+static void front_render20(const struct osk_frontend* o, int width, int height, bool done) {
+	for(int t = 0; t < OSK_FRONT_TARGET_COUNT; t++) {
+		struct gutil_button_bounds b;
+		if(!osk_frontend_key_bounds(o, width, height, t, &b)) continue;
+		bool enabled = osk_frontend_enabled(o, t, done), hot = enabled && t == o->target;
+		char one[2] = {0};
+		const char* label = front_label20(o, t, one);
+		if(t >= OSK_FRONT_LETTERS && t <= OSK_FRONT_SYMBOLS)
+			r20_boxtab(&b, label, t - OSK_FRONT_LETTERS == o->layout, hot);
+		else
+			r20_keycap(&b, label, front_scale(16, height), enabled, hot, 0);
+	}
+}
 void osk_frontend_render(const struct osk_frontend* o, int width, int height, bool done) {
+	if(front_name20(o)) {
+		front_render20(o, width, height, done);
+		return;
+	}
 	for(int t = 0; t < OSK_FRONT_TARGET_COUNT; t++) {
 		struct gutil_button_bounds b;
 		if(!osk_frontend_key_bounds(o, width, height, t, &b)) continue;
@@ -457,11 +639,11 @@ void osk_frontend_render(const struct osk_frontend* o, int width, int height, bo
 			case OSK_FRONT_LEFT: label = "<"; break;
 			case OSK_FRONT_RIGHT: label = ">"; break;
 			case OSK_FRONT_BACK: label = "Backspace"; break;
-			case OSK_FRONT_CANCEL: label = "Cancel"; break;
-			case OSK_FRONT_DONE: label = "Done"; break;
+			case OSK_FRONT_CANCEL: label = create ? "Cancel" : "Back"; break;
+			case OSK_FRONT_DONE: label = osk_frontend_done_label(o); break;
 			default: break;
 		}
-		int font = front_scale(ci >= 0 ? (create ? (keypad ? 26 : 24) : 22) : 16,height);
+		int font = front_scale(ci >= 0 && create ? (keypad ? 26 : 24) : 16,height);
 		int ink = (tab || pager) && !hot ? 0x35 : enabled ? 0xF4 : 0xA0;
 		int prompt = t == OSK_FRONT_PREV ? 0 : t == OSK_FRONT_NEXT ? 1
 			: t == OSK_FRONT_BACK ? 2 : t == OSK_FRONT_CANCEL ? 3
@@ -477,6 +659,55 @@ void osk_frontend_render(const struct osk_frontend* o, int width, int height, bo
 	}
 }
 
+/* The keyboard's hint row. UI card 03: the default profile (Rename, the
+ * Multiplayer name/address editors) uses card 01's LOCKED row inside the safe
+ * rectangle (x32-607, y24-455 on the 640x480 canvas): Move (legend) / Type /
+ * Tab / Back, exactly bD-astra-keyboard.png (r2, lead ruling on Sol R-UI03a
+ * P2-4: no Delete hint; B still deletes one character from any key, and the
+ * Backspace key is on screen). Done and Back are also keys above it.
+ * The Create profiles keep the 10-31 row centred between their Cancel and Done
+ * keys until card 04 moves Create onto the shared keyboard. */
+static void front_hint_row_locked(const struct input_player_frame* owner,
+		int width, int height) {
+	bool one = owner->glyphs[IB_GUI_UP] == owner->glyphs[IB_GUI_DOWN]
+		&& owner->glyphs[IB_GUI_UP] == owner->glyphs[IB_GUI_LEFT]
+		&& owner->glyphs[IB_GUI_UP] == owner->glyphs[IB_GUI_RIGHT];
+	const struct gutil_hint_item items[] = {
+		{{IB_GUI_LEFT, IB_GUI_UP}, one ? 1 : 2, "Move", 0, false},
+		{{IB_GUI_CLICK}, 1, "Type", 3, false},
+		{{IB_GUI_PREVIOUS, IB_GUI_PAGE}, 2, "Tab", 2, false},
+		{{IB_INVENTORY}, 1, "Back", 0, true}};
+	struct gutil_button_bounds safe = {
+		front_offset(width, height) + front_scale(32, height),
+		front_scale(24, height), front_scale(576, height),
+		front_scale(432, height)};
+	struct gutil_hint_row row;
+	if(gutil_hint_row_layout_locked(owner, safe, false, GUTIL_HINT_ALIGN_CENTRE,
+			items, 4, 1u << 0 /* Move */, &row))
+		gutil_hint_row_draw(&row);
+}
+/* NAME20 (r21 "worldname"): Move / Type / Tab / Done / Cancel -- the chat
+ * composer's five cells with Done for Send; Done is the key's own word. */
+bool osk_frontend_hint_row_layout20(const struct osk_frontend* o,
+		const struct input_player_frame* owner, int width, int height,
+		struct gutil_hint_row* row) {
+	if(!o || !owner || !row) return false;
+	bool one = owner->glyphs[IB_GUI_UP] == owner->glyphs[IB_GUI_DOWN]
+		&& owner->glyphs[IB_GUI_UP] == owner->glyphs[IB_GUI_LEFT]
+		&& owner->glyphs[IB_GUI_UP] == owner->glyphs[IB_GUI_RIGHT];
+	const struct gutil_hint_item items[] = {
+		{{IB_GUI_LEFT, IB_GUI_UP}, one ? 1 : 2, "Move", 0, false},
+		{{IB_GUI_CLICK}, 1, "Type", 3, false},
+		{{IB_GUI_PREVIOUS, IB_GUI_PAGE}, 2, "Tab", 1, false},
+		{{IB_GUI_QUICK_MOVE}, 1, osk_frontend_done_label(o), 2, false},
+		{{IB_INVENTORY}, 1, "Cancel", 0, true}};
+	struct gutil_button_bounds safe = {
+		front_offset(width, height) + front_scale(32, height),
+		front_scale(24, height), front_scale(576, height),
+		front_scale(432, height)};
+	return gutil_hint_row_layout_locked(owner, safe, false,
+		GUTIL_HINT_ALIGN_CENTRE, items, 5, 1u << 0 /* Move */, row);
+}
 /* The keyboard's hint row (controller UI redesign 10-31, Q6): the key-glyph
  * prompts that used to sit on Cancel / Done / Backspace / the pager, plus the
  * parent's "Type", as ONE centred A1 row. The 408-452 band is shared with the
@@ -487,6 +718,16 @@ void osk_frontend_render(const struct osk_frontend* o, int width, int height, bo
 void osk_frontend_hint_row(const struct osk_frontend* o,
 		const struct input_player_frame* owner, int width, int height) {
 	if(!o || !owner) return;
+	if(front_name20(o)) {
+		struct gutil_hint_row row20;
+		if(osk_frontend_hint_row_layout20(o, owner, width, height, &row20))
+			gutil_hint_row_draw(&row20);
+		return;
+	}
+	if(!front_create(o)) {
+		front_hint_row_locked(owner, width, height);
+		return;
+	}
 	struct gutil_button_bounds cancel = {0}, done = {0};
 	int left = front_offset(width, height) + front_scale(32, height);
 	int right = front_offset(width, height) + front_scale(608, height);

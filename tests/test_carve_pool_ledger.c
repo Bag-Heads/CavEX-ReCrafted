@@ -62,6 +62,7 @@
 
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -93,12 +94,17 @@ static void* far_carve(size_t bytes, void* ctx) {
 
 /* mem2.c mem2_pool_note_slab, inside the caller's CARVE_BEGIN/END window. */
 static void note_slab(const struct mem2_pool* p, const void* block) {
-	size_t bytes = mem2_pool_slab_bytes(p);
+	unsigned slab = 0;
+	while(slab < p->slabs && mem2_pool_slab_block(p, slab) != block) slab++;
+	assert(slab < p->slabs);
 	carve_note(mem2_carve_observe, CARVE_BEGIN, 0, 0, 0, 0);
-	carve_note(mem2_carve_observe, CARVE_ALLOC, (uintptr_t)block, 0, bytes,
-			   CARVE_MEM2 | CARVE_IN_HEAP);
-	carve_note(mem2_carve_observe, CARVE_TAG, (uintptr_t)block, 0, bytes,
-			   CARVE_SLOTS);
+	for(unsigned k = 0; k < mem2_pool_segments(p); k++) {
+		const void* physical = mem2_pool_segment_block(p, slab, k);
+		size_t bytes = mem2_pool_segment_bytes(p);
+		carve_note(mem2_carve_observe, CARVE_ALLOC, (uintptr_t)physical, 0, bytes,
+			CARVE_MEM2 | CARVE_IN_HEAP);
+		carve_note(mem2_carve_observe, CARVE_TAG, (uintptr_t)physical, 0, bytes, CARVE_SLOTS);
+	}
 	carve_note(mem2_carve_observe, CARVE_END, 0, 0, 0, 0);
 }
 
@@ -454,7 +460,58 @@ static void test_ledger_arm_failure_reports_disabled(void) {
 		   "counts no per-allocation errors; next arm recovers\n");
 }
 
+/* Column segment keys must remain disjoint from slots 0,8,16,24 too. */
+static void* column_carve(size_t bytes, void* ctx) {
+	(void)ctx;
+	return malloc(bytes);
+}
+static bool column_return(void* const* blocks, unsigned count, void* ctx) {
+	(void)ctx;
+	for(unsigned k = 0; k < count; k++) free(blocks[k]);
+	return true;
+}
+static void test_column_segment_ledger(void) {
+	struct mem2_pool p;
+	mem2_pool_init_column(&p, GUARD, 82176u, 82432u, 9,
+		column_carve, column_return, NULL);
+	assert(carve_observer_start());
+	void* slots[288];
+	for(unsigned i = 0; i < 288; i++) {
+		slots[i] = pool_take_or_grow(&p);
+		assert(slots[i]);
+		note_slot_alloc(slots[i], 82176u, CARVE_COLUMN);
+		memset(slots[i], i & 255u, 82176u);
+	}
+	struct carve_totals t;
+	snap(&t, 36);
+	assert(t.errors == 0 && t.count[CARVE_SLOTS] == 36);
+	assert(t.bytes[CARVE_SLOTS] == 9u * 32u * 82432u);
+	assert(t.count[CARVE_COLUMN] == 288 && t.carve[CARVE_COLUMN] == 0);
+	for(unsigned i = 0; i < 288; i++) {
+		for(unsigned j = 0; j < 82176u; j++) assert(((uint8_t*)slots[i])[j] == (i & 255u));
+		note_free(slots[i]);
+		assert(mem2_pool_release(&p, slots[i]));
+	}
+	assert(carve_observer_stop());
+	assert(carve_observer_start());
+	for(unsigned i = 0; i < 9; i++) note_slab(&p, mem2_pool_slab_block(&p, i));
+	snap(&t, 36);
+	assert(t.errors == 0 && t.count[CARVE_SLOTS] == 36);
+	while(p.slabs) {
+		unsigned slab = p.slabs - 1;
+		uintptr_t blocks[4];
+		for(unsigned k = 0; k < 4; k++) blocks[k] = (uintptr_t)mem2_pool_segment_block(&p, slab, k);
+		assert(mem2_pool_return_slab(&p, slab, 0));
+		for(unsigned k = 0; k < 4; k++) note_free((const void*)blocks[k]);
+		snap(&t, p.slabs * 4);
+		assert(t.errors == 0 && t.count[CARVE_SLOTS] == p.slabs * 4);
+	}
+	assert(t.bytes[CARVE_SLOTS] == 0 && carve_observer_stop());
+	puts("[carve/column] 36 physical keys, 288 slots, rearm and complete handback: errors0, exact bytes");
+}
+
 int main(void) {
+	test_column_segment_ledger();
 	test_pool_slot_reuse_keeps_the_reservation();
 	test_insert_collision_self_heals();
 	test_fixed_ledger_under_load();

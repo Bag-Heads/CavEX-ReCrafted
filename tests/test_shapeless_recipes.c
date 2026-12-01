@@ -15,6 +15,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "block/blocks_data.h"
 #include "item/items.h"
@@ -34,8 +35,208 @@ static void place(struct item_data slots[9], bool empty[9], int idx,
 	empty[idx] = false;
 }
 
+/* A5: output goldens, transcribed from the Beta 1.7.3 RetroMCP CLIENT
+ * minecraft/src_original/net/minecraft/src/ in a local RetroMCP checkout.
+ * Sources: CraftingManager constructor; RecipesTools/RecipesWeapons/
+ * RecipesIngots/RecipesFood/RecipesCrafting/RecipesArmor/RecipesDyes.addRecipes.
+ * Item.java: shiftedIndex = 256 + constructor id; Block.java: blockID = id.
+ * ItemStack constructors: omitted count = 1, omitted damage = 0.
+ * BlockCloth.func_21035_d: wool damage = ~dye & 15.
+ *
+ * Columns are literal output {id, damage, count}, NEVER engine constants or
+ * values copied from recipe.c. Rows follow CaveWii's registry order, not
+ * Beta's sorted order; every registered row must have exactly one golden.
+ * CM below means CraftingManager. Iron chest is the existing non-Beta
+ * addition: explicitly pinned separately from the Beta parity claim.
+ * CaveWii folds CM's coal/charcoal torches into one wildcard recipe.
+ */
+struct output_golden {
+	unsigned id, damage, count;
+};
+
+static const struct output_golden shaped_outputs[] = {
+	{261, 0, 1}, /* RecipesWeapons: bow */
+	{41, 0, 1}, /* RecipesIngots: gold block */
+	{42, 0, 1}, /* RecipesIngots: iron block */
+	{57, 0, 1}, /* RecipesIngots: diamond block */
+	{22, 0, 1}, /* RecipesIngots: lapis block */
+	{54, 0, 1}, /* RecipesCrafting: chest */
+	{200, 0, 1}, /* CaveWii addition: iron chest, NO Beta equivalent */
+	{61, 0, 1}, /* RecipesCrafting: furnace */
+	{84, 0, 1}, /* CM: jukebox */
+	{25, 0, 1}, /* CM: note block */
+	{47, 0, 1}, /* CM: bookshelf */
+	{46, 0, 1}, /* CM: TNT */
+	{65, 0, 2}, /* CM: ladder */
+	{328, 0, 1}, /* CM: minecart */
+	{342, 0, 1}, /* CM: chest minecart */
+	{343, 0, 1}, /* CM: furnace minecart */
+	{333, 0, 1}, /* CM: boat */
+	{325, 0, 1}, /* CM: bucket */
+	{354, 0, 1}, /* CM: cake */
+	{66, 0, 16}, /* CM: rail */
+	{27, 0, 6}, /* CM: powered rail */
+	{28, 0, 6}, /* CM: detector rail */
+	{53, 0, 4}, /* CM: wooden stairs */
+	{67, 0, 4}, /* CM: cobblestone stairs */
+	{322, 0, 1}, /* CM: golden apple */
+	{347, 0, 1}, /* CM: clock */
+	{345, 0, 1}, /* CM: compass */
+	{358, 0, 1}, /* CM: map (allocation is outside this registry test) */
+	{23, 0, 1}, /* CM: dispenser */
+	{85, 0, 2}, /* CM: fence */
+	{324, 0, 1}, /* CM: wooden door */
+	{96, 0, 2}, /* CM: trapdoor */
+	{323, 0, 1}, /* CM: sign ITEM */
+	{330, 0, 1}, /* CM: iron door */
+	{281, 0, 4}, /* CM: bowls */
+	{355, 0, 1}, /* CM: bed */
+	{359, 0, 1}, /* RecipesTools: shears */
+	{58, 0, 1}, /* RecipesCrafting: workbench */
+	{24, 0, 1}, /* RecipesCrafting: sandstone */
+	{80, 0, 1}, /* CM: snow block */
+	{82, 0, 1}, /* CM: clay block */
+	{45, 0, 1}, /* CM: bricks */
+	{89, 0, 1}, /* CM: glowstone */
+	{35, 0, 1}, /* CM: white wool from string */
+	{259, 0, 1}, /* CM: flint and steel */
+	{262, 0, 4}, /* RecipesWeapons: arrows */
+	{282, 0, 1}, /* RecipesFood: red/brown mushroom stew */
+	{282, 0, 1}, /* RecipesFood: brown/red mushroom stew */
+	{339, 0, 3}, /* CM: paper */
+	{340, 0, 1}, /* CM: book */
+	{44, 3, 3}, /* CM: cobblestone slabs */
+	{44, 0, 3}, /* CM: stone slabs */
+	{44, 1, 3}, /* CM: sandstone slabs */
+	{44, 2, 3}, /* CM: wooden slabs */
+	{297, 0, 1}, /* CM: bread */
+	{280, 0, 4}, /* CM: sticks */
+	{50, 0, 4}, /* CM: torches (coal or charcoal) */
+	{91, 0, 1}, /* CM: jack-o-lantern */
+	{321, 0, 1}, /* CM: painting */
+	{69, 0, 1}, /* CM: lever */
+	{76, 0, 1}, /* CM: redstone torch */
+	{356, 0, 1}, /* CM: repeater ITEM */
+	{33, 0, 1}, /* CM: piston */
+	{29, 0, 1}, /* CM: sticky piston */
+	{70, 0, 1}, /* CM: stone pressure plate */
+	{77, 0, 1}, /* CM: stone button */
+	{72, 0, 1}, /* CM: wooden pressure plate */
+	{266, 0, 9}, /* RecipesIngots: gold ingots */
+	{265, 0, 9}, /* RecipesIngots: iron ingots */
+	{264, 0, 9}, /* RecipesIngots: diamonds */
+	{351, 4, 9}, /* RecipesIngots: lapis dye */
+	{353, 0, 1}, /* CM: sugar */
+	{5, 0, 4}, /* CM: planks */
+	{357, 0, 8}, /* RecipesFood: cookies */
+	{346, 0, 1}, /* CM: fishing rod */
+	/* RecipesWeapons sword + RecipesTools pickaxe/shovel/axe/hoe for each
+	 * material. Each uses ItemStack(Item): one item, zero damage. */
+	{268, 0, 1}, /* wood sword */
+	{270, 0, 1}, /* wood pickaxe */
+	{269, 0, 1}, /* wood shovel */
+	{271, 0, 1}, /* wood axe */
+	{290, 0, 1}, /* wood hoe */
+	{272, 0, 1}, /* stone sword */
+	{274, 0, 1}, /* stone pickaxe */
+	{273, 0, 1}, /* stone shovel */
+	{275, 0, 1}, /* stone axe */
+	{291, 0, 1}, /* stone hoe */
+	{283, 0, 1}, /* gold sword */
+	{285, 0, 1}, /* gold pickaxe */
+	{284, 0, 1}, /* gold shovel */
+	{286, 0, 1}, /* gold axe */
+	{294, 0, 1}, /* gold hoe */
+	{267, 0, 1}, /* iron sword */
+	{257, 0, 1}, /* iron pickaxe */
+	{256, 0, 1}, /* iron shovel */
+	{258, 0, 1}, /* iron axe */
+	{292, 0, 1}, /* iron hoe */
+	{276, 0, 1}, /* diamond sword */
+	{278, 0, 1}, /* diamond pickaxe */
+	{277, 0, 1}, /* diamond shovel */
+	{279, 0, 1}, /* diamond axe */
+	{293, 0, 1}, /* diamond hoe */
+	/* RecipesArmor: helmet/chestplate/leggings/boots, including fire chain. */
+	{298, 0, 1}, /* leather helmet */
+	{299, 0, 1}, /* leather chestplate */
+	{300, 0, 1}, /* leather leggings */
+	{301, 0, 1}, /* leather boots */
+	{302, 0, 1}, /* chain helmet */
+	{303, 0, 1}, /* chain chestplate */
+	{304, 0, 1}, /* chain leggings */
+	{305, 0, 1}, /* chain boots */
+	{306, 0, 1}, /* iron helmet */
+	{307, 0, 1}, /* iron chestplate */
+	{308, 0, 1}, /* iron leggings */
+	{309, 0, 1}, /* iron boots */
+	{314, 0, 1}, /* gold helmet */
+	{315, 0, 1}, /* gold chestplate */
+	{316, 0, 1}, /* gold leggings */
+	{317, 0, 1}, /* gold boots */
+	{310, 0, 1}, /* diamond helmet */
+	{311, 0, 1}, /* diamond chestplate */
+	{312, 0, 1}, /* diamond leggings */
+	{313, 0, 1}, /* diamond boots */
+};
+
+/* RecipesDyes.addRecipes: all 16 recolours, then all 15 dye sources/mixes.
+ * Repeated output colours have DIFFERENT batch counts: pin each row. */
+static const struct output_golden shapeless_outputs[] = {
+	{35, 15, 1}, {35, 14, 1}, {35, 13, 1}, {35, 12, 1},
+	{35, 11, 1}, {35, 10, 1}, {35, 9, 1}, {35, 8, 1},
+	{35, 7, 1}, {35, 6, 1}, {35, 5, 1}, {35, 4, 1},
+	{35, 3, 1}, {35, 2, 1}, {35, 1, 1}, {35, 0, 1},
+	{351, 11, 2}, /* yellow flower */
+	{351, 1, 2}, /* rose */
+	{351, 15, 3}, /* bone meal */
+	{351, 9, 2}, /* pink */
+	{351, 14, 2}, /* orange */
+	{351, 10, 2}, /* lime */
+	{351, 8, 2}, /* gray */
+	{351, 7, 2}, /* light gray: gray + white */
+	{351, 7, 3}, /* light gray: black + white + white */
+	{351, 12, 2}, /* light blue */
+	{351, 6, 2}, /* cyan */
+	{351, 5, 2}, /* purple */
+	{351, 13, 2}, /* magenta: purple + pink */
+	{351, 13, 3}, /* magenta: blue + red + pink */
+	{351, 13, 4}, /* magenta: blue + red + red + white */
+};
+
+static void check_output(const char* kind, size_t index,
+	const struct item_data* actual, const struct output_golden* expected) {
+	if(actual->id != expected->id || actual->durability != expected->damage
+		|| actual->count != expected->count) {
+		fprintf(stderr, "A5 %s[%zu]: got id=%u damage=%u count=%u; "
+			"expected id=%u damage=%u count=%u\n", kind, index,
+			(unsigned)actual->id, (unsigned)actual->durability,
+			(unsigned)actual->count, expected->id, expected->damage,
+			expected->count);
+		exit(EXIT_FAILURE);
+	}
+}
+
+static void check_all_recipe_outputs(void) {
+	const size_t shaped_count = sizeof(shaped_outputs) / sizeof(shaped_outputs[0]);
+	const size_t shapeless_count
+		= sizeof(shapeless_outputs) / sizeof(shapeless_outputs[0]);
+	assert(array_recipe_size(recipes_crafting) == shaped_count);
+	assert(array_recipe_shapeless_size(recipes_crafting_shapeless) == shapeless_count);
+	for(size_t i = 0; i < shaped_count; i++)
+		check_output("shaped", i, &array_recipe_cget(recipes_crafting, i)->result,
+			&shaped_outputs[i]);
+	for(size_t i = 0; i < shapeless_count; i++)
+		check_output("shapeless", i,
+			&array_recipe_shapeless_cget(recipes_crafting_shapeless, i)->result,
+			&shapeless_outputs[i]);
+	puts("  A5: all 151 registered outputs pinned (120 shaped + 31 shapeless); "
+		"150 Beta outputs + 1 explicit iron-chest addition");
+}
+
 int main(void) {
 	recipe_init();
+	check_all_recipe_outputs();
 
 	struct item_data slots[9];
 	bool empty[9];

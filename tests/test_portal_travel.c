@@ -51,6 +51,7 @@
 #include "entity/entity_primed_tnt.h"
 #include "entity/combat.h" // PLAYER_EYE_HEIGHT
 #include "game/game_state.h"
+#include "platform/hw_telemetry.h"
 #include "game/gui/loading_tips.h"
 #include "item/items.h"
 #include "network/client_interface.h"
@@ -3675,7 +3676,108 @@ static void test_portal_find_raw_column_red(void) {
 }
 
 
-int main(void) {
+/* S4: an ordinary queued unload after the real dwell update, before the next
+ * production update. Observe the actual BEGIN and barrier reply; never replace
+ * the server, queue, portal arithmetic, clock or client refusal handler. */
+struct s4_race_capture {
+	uint32_t begin_tick, begin_ms;
+	unsigned begins, returns;
+	struct client_rpc refusal;
+};
+extern uint32_t g_srv_sim_ticks;
+
+static void s4_capture(const struct client_rpc* rpc, void* user) {
+	struct s4_race_capture* c = user;
+	if(rpc->type == CRPC_BEGIN_WORLD_SWITCH) {
+		c->begins++;
+		c->begin_tick = __atomic_load_n(&g_srv_sim_ticks, __ATOMIC_RELAXED);
+		c->begin_ms = hw_telemetry_portal_quit_up_ms();
+	}
+	if(rpc->type == CRPC_RETURN_INGAME && c->begins) {
+		c->returns++;
+		c->refusal = *rpc;
+	}
+}
+
+static void test_s4_race_probe(void) {
+	static struct server_local server;
+	server_local_test_create_without_thread(
+		&server, false, false, false, false, false, true, false);
+	MKDIR(TEST_PORTAL_TMP2);
+	string_t path;
+	string_init_set_str(path, TEST_PORTAL_TMP2);
+	struct level_archive level;
+	assert(level_archive_create_new(&level, path, 12345,
+		(vec3){8.5f, 6.0f, 8.5f}));
+	level_archive_destroy(&level);
+	struct thread drain;
+	thread_create(&drain, drain_entry, NULL, 64);
+	struct world_switch_rpc_capture load = {0};
+	clin_test_set_rpc_observer(capture_world_switch_rpc, &load);
+	assert(server_local_load_world_impl(&server, path));
+	for(unsigned i = 0; !load.has_input_handoff; i++) {
+		assert(i < 10000);
+		server_local_test_update_once(&server);
+		wait_client_consumer(1);
+	}
+	assert(server.player.finished_loading && load.input_epoch);
+	assert(svin_rpc_send(&(struct server_rpc){.type=SRPC_INPUT_READY,
+		.payload.input_ready.epoch=load.input_epoch}));
+	server_local_test_process_messages(&server);
+	assert(!server.input_ack_pending);
+	server.paused = false;
+	server.portal_demo_defer = 1;
+	for(unsigned i = 0; !server.player.portal_travel_requested; i++) {
+		assert(i < 200);
+		server_local_test_update_once(&server);
+		wait_client_consumer(1);
+	}
+	assert(server.player.time_in_portal == 1.0f);
+	assert(server.world_switch_phase == SERVER_WORLD_SWITCH_IDLE);
+	assert(hw_telemetry_init(&(struct hw_telemetry_config){
+		.enabled=true, .run_id="s4_native", .profile="split_portal_quit_4m",
+		.host="pull", .port=39017, .pull=true}));
+	struct s4_race_capture capture = {0};
+	clin_test_set_rpc_observer(s4_capture, &capture);
+	uint32_t confirm_tick = __atomic_load_n(&g_srv_sim_ticks, __ATOMIC_RELAXED);
+	uint32_t confirm_ms = hw_telemetry_portal_quit_up_ms();
+	assert(svin_rpc_send(&(struct server_rpc){.type=SRPC_UNLOAD_WORLD}));
+	/* Two ordinary scheduler instants, with the real monotonic clock. */
+	thread_msleep(2);
+	server_local_test_update_once(&server);
+	assert(capture.begins == 1 && capture.returns == 1);
+	assert(capture.begin_ms > confirm_ms);
+	assert(capture.begin_tick == confirm_tick);
+	/* Consume the captured real reply through the shipping handler. The
+	 * background sink drains transport only; it does not simulate this reply. */
+	gstate.world_switch_pending = true;
+	gstate.players[0].pause.open = true;
+	gstate.players[0].pause.host = true;
+	gstate.players[0].pause.exit_pending = true;
+	clin_process(&capture.refusal);
+	assert(!gstate.players[0].pause.exit_pending);
+	assert(gstate.players[0].pause.exit_failed);
+	printf("S4_REAL_PATH confirm_tick=%u begin_tick=%u confirm_ms=%u begin_ms=%u "
+		"barrier_returns=%u exit_failed=%d hud=%s\n", confirm_tick,
+		capture.begin_tick, confirm_ms, capture.begin_ms, capture.returns,
+		gstate.players[0].pause.exit_failed, gstate.players[0].hud_message);
+	clin_test_set_rpc_observer(NULL, NULL);
+	if(server.portal_job) finish_portal_travel(&server);
+	g_drain_run = 0;
+	thread_join(&drain);
+	server_world_discard(&server.worlds[0]);
+	region_pool_destroy(&server.region_pool);
+	level_archive_discard(&server.level);
+	server_world_populate_scratch_destroy(server.world_populate_scratch);
+	inventory_destroy(&server.player.inventory, &server.player);
+	dict_entity_clear(server.entities);
+	string_clear(server.level_name);
+	string_clear(path);
+	test_fixture_dir_cleanup(TEST_PORTAL_TMP2);
+	hw_telemetry_shutdown();
+}
+
+int main(int argc, char** argv) {
 	test_fixture_dir("test_portal_tmp", s_fixture_TMP_WORLD,
 					  sizeof s_fixture_TMP_WORLD);
 	test_fixture_dir("test_portal_tmp2", s_fixture_test_portal_tmp2,
@@ -3686,6 +3788,10 @@ int main(void) {
 	assert(svin_init());
 	blocks_init();
 	items_init();
+	if(argc == 2 && !strcmp(argv[1], "--s4-race-probe")) {
+		test_s4_race_probe();
+		return 0;
+	}
 	test_initial_load_scratch_oom_reports_terminal();
 	test_portal_find_raw_column_red();
 	test_portal_region_blocks_reader_types();

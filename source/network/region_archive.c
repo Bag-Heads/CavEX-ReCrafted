@@ -59,9 +59,7 @@ int fsync(int fd);
 #include "../block/blocks_data.h"
 #include "../platform/mem2.h"
 #include "../platform/time.h"
-#ifdef PLATFORM_WII
 #include "../platform/hw_telemetry.h"
-#endif
 
 #include "region_archive.h"
 #ifdef PLATFORM_WII
@@ -72,6 +70,51 @@ int fsync(int fd);
 #include "server_world.h"
 #include "spawner_mob_id.h" // spawner_mob_to_id (FH-17 migration) -- dependency-light, not spawner.h
 #include "tile_entities_nbt.h"
+
+/* Server-thread recovery budget. Repeated sightings conservatively consume
+ * it too: never create more debris while removal/interruption is unresolved. */
+static unsigned s_quarantine_incomplete_seen;
+static char s_open_failure[128];
+static bool s_open_storage_refused;
+static w_coord_t s_open_refusal_x, s_open_refusal_z;
+bool region_archive_open_storage_refusal(w_coord_t* x, w_coord_t* z) {
+	*x = s_open_refusal_x;
+	*z = s_open_refusal_z;
+	return s_open_storage_refused;
+}
+void region_archive_recovery_session_begin(void) {
+	s_quarantine_incomplete_seen = 0;
+}
+const char* region_archive_open_failure(void) {
+	return s_open_failure;
+}
+void region_archive_clear_open_failure(void) {
+	s_open_failure[0] = 0;
+	s_open_storage_refused = false;
+}
+void (*region_archive_test_recovery_synced)(struct region_archive* ra);
+static unsigned s_recovery_fault;
+void region_archive_test_recovery_fault(unsigned point) { s_recovery_fault = point; }
+static bool region_recovery_fault(unsigned point) {
+	if(s_recovery_fault != point) return false;
+	s_recovery_fault = 0;
+	errno = point == 4 || point == 5 || point == 9 ? ENOMEM : EIO;
+	return true;
+}
+static void region_result(struct region_archive* ra,
+	enum region_archive_result result, const char* reason) {
+	ra->recovery_storage_refused = false;
+	ra->result = result;
+	ra->result_reason = reason;
+}
+enum region_archive_result region_archive_result(const struct region_archive* ra) {
+	return ra->result;
+}
+static void region_make_dir(const char* path);
+static FILE* region_open_exclusive(const char* path);
+static bool region_durable(FILE* f);
+static bool region_quarantine_slot(struct region_archive* ra, size_t k,
+	const char* reason);
 
 /* Optional elapsed I/O attribution, enabled before the server thread starts.
  * READ, PARSE, GET (inclusive), COMPRESS, COMMIT, SYNC, PRESERVE.
@@ -102,12 +145,30 @@ static uint32_t s_save_fail_count;
  * invalidates every armed read-back watch (conservative, process-wide). */
 static uint32_t s_rb_fail_epoch;
 static uint32_t s_rb_token_next = 1; /* 32-bit: PPC32 has no 8-byte atomics */
+static void (*s_map_invalidate)(uint32_t, w_coord_t, w_coord_t);
+static uint32_t s_map_worker_epoch, s_map_cold_epoch;
+static void region_map_note_change(struct region_archive* ra, size_t index);
+static uint32_t region_map_pin_skip(const struct region_archive* ra,
+	uint32_t offset, uint32_t sectors);
+static void region_map_cancel_hash(uint32_t hash);
+/* CKPT-ORDER: see region_archive_undo_hooks in the header. */
+static bool (*s_undo_before_write)(struct region_archive* ra, w_coord_t x,
+	w_coord_t z);
+static bool (*s_undo_before_publish)(void);
+void region_archive_undo_hooks(
+	bool (*before_write)(struct region_archive* ra, w_coord_t x, w_coord_t z),
+	bool (*before_publish)(void)) {
+	s_undo_before_write = before_write;
+	s_undo_before_publish = before_publish;
+}
+
 /* EVERY in-memory change of an index entry after open goes through here, so
  * a read-back watch on that entry can never outlive the record it names. */
 static void region_offset_store(struct region_archive* ra, size_t index,
 	uint32_t value) {
 	if(__atomic_load_n(&ra->rb_token, __ATOMIC_ACQUIRE) && ra->rb_index == index)
 		__atomic_store_n(&ra->rb_token, 0, __ATOMIC_RELEASE);
+	if(ra->offsets[index] != value) region_map_note_change(ra, index);
 	ra->offsets[index] = value;
 }
 static uint32_t s_save_fail_stage = RSF_NONE;
@@ -300,6 +361,23 @@ static void region_archive_capture_owner_thread(struct region_archive* ra) {
 #endif
 }
 
+static void region_map_note_change(struct region_archive* ra, size_t index) {
+#ifdef PLATFORM_WII
+	bool owner = LWP_GetSelf() == ra->owner_thread;
+#else
+	bool owner = (unsigned long)pthread_self() == ra->owner_thread;
+#endif
+	if(!owner) {
+		/* Legacy helper rollback must not call a server-owned cache. */
+		__atomic_fetch_add(&s_map_worker_epoch, 1u, __ATOMIC_RELEASE);
+		return;
+	}
+	if(!s_map_invalidate) return;
+	s_map_invalidate(ra->path_hash,
+		ra->x * REGION_SIZE + (w_coord_t)(index % REGION_SIZE),
+		ra->z * REGION_SIZE + (w_coord_t)(index / REGION_SIZE));
+}
+
 // Debug-only invariant: every region_archive_{get,set}_blocks must run
 // on the same thread that called region_archive_create. libfat (Wii) is
 // not safe to use across the same FILE* from multiple threads; we don't
@@ -363,6 +441,31 @@ static bool region_archive_test_should_fail(
  * calls -- routing every region-file fopen/fread through them (instead of
  * calling fopen/fread directly) is what makes the counters exhaustive
  * rather than a hand-picked subset. */
+/* MAPFILL S2 r3: one record served from memory to region_archive_read_chunk_nbt
+ * (owner thread only; set and cleared around a single load). */
+static struct {
+	const uint8_t* record;
+	size_t len;
+	uint32_t path_hash;
+	w_coord_t x, z;
+	bool armed;
+} s_served_record;
+static uint32_t s_served_records;
+/* WII1: region_io_wait calls taken while the held map's attempt runs
+ * (region_archive_map_attempt): the number and the longest one. A nonzero
+ * count names the SD-write wait the b6 Wii runs paid inside a map step. */
+static bool s_map_attempt;
+static uint32_t s_map_attempt_waits, s_map_attempt_wait_max_us;
+static const char* s_map_attempt_wait_site; /* the public entry that waited */
+static const char* s_io_wait_site_cur;
+void region_archive_map_attempt(bool on) { s_map_attempt = on; }
+const char* region_archive_map_attempt_wait_site(void) {
+	return s_map_attempt_wait_site ? s_map_attempt_wait_site : "(none)";
+}
+void region_archive_map_attempt_waits(uint32_t* waits, uint32_t* max_us) {
+	if(waits) *waits = s_map_attempt_waits;
+	if(max_us) *max_us = s_map_attempt_wait_max_us;
+}
 static uint32_t s_region_fopen_count = 0;
 static uint32_t s_region_fread_count = 0;
 static uint64_t s_region_bytes_read = 0;
@@ -400,13 +503,227 @@ static void region_path_profile_end(ptime_t start) {
 #endif
 }
 
+/* C27 FILEBUF (D9 MEM1 diagnosis, cause 1). Without a buffer policy every
+ * region/journal/temporary stream got its stdio buffer from newlib's
+ * __smakebuf_r on the first I/O: _memalign_r(64, 32768), a 32,776-byte MEM1
+ * chunk that lives exactly as long as the FILE. Region handles turn over all
+ * through streaming, so those 32 KiB chunks landed at new addresses and pinned
+ * holes in the newlib heap. Each stream opened here now gets one of these
+ * process-lifetime, 64-byte-aligned 32 KiB buffers via setvbuf(_IOFBF) right
+ * after fopen/fdopen, before any I/O. Same mode, size and alignment as newlib's
+ * own; the bytes read and written are unchanged (regular files keep newlib's
+ * __SNPT seek policy on both paths).
+ *
+ * OWNERSHIP IS KEYED BY SLOT (r2, R22). newlib's fclose makes the FILE*
+ * reusable (__sfp) before it returns, and the I/O helper and the server
+ * thread open/close streams without common exclusion, so a FILE* address can
+ * belong to a NEW stream before the old stream's slot is released. Close
+ * therefore DETACHES the slot's FILE* mapping under the pool lock BEFORE
+ * fclose (no mapping to a soon-recyclable address survives), keeps the slot
+ * claimed through fclose (which flushes through the buffer), and releases the
+ * claim by slot index only after fclose returns. Every claim/attach/detach/
+ * release runs under s_filebuf_lock; setvbuf and fclose run outside it.
+ *
+ * An empty pool never fails an open: the stream keeps stdio's default buffer
+ * and the miss is counted (fallback). No handle cap is added.
+ * REGION_FILEBUF_SLOTS (region_archive.h) is the measured simultaneous
+ * high-water plus margin, see there. Static, so it lives in MEM1 like
+ * newlib's buffers did, and never touches the heap. */
+static unsigned char s_filebuf[REGION_FILEBUF_SLOTS][REGION_FILEBUF_BYTES]
+	__attribute__((aligned(64)));
+/* Guarded by s_filebuf_lock. claim: slot leased (attach..after fclose);
+ * file: the open stream using it, NULL while attaching or closing. */
+static bool s_filebuf_claim[REGION_FILEBUF_SLOTS];
+static FILE* s_filebuf_file[REGION_FILEBUF_SLOTS];
+/* Written under the lock, read lock-free (atomic 4-byte) by telemetry. */
+static uint32_t s_filebuf_hits, s_filebuf_fallback, s_filebuf_live,
+	s_filebuf_peak;
+/* One-time lock init without spinning (single-core Wii, no timeslicing):
+ * 0 none, 1 initializing, 2 ready, 3 failed. A caller that finds it not ready
+ * takes the counted default-buffer path instead of waiting. */
+static struct thread_mutex s_filebuf_lock;
+static uint32_t s_filebuf_lock_state;
+#ifdef CAVEWII_REGION_ARCHIVE_TEST
+static bool s_filebuf_off; /* test-only: the "before" path, no setvbuf */
+static void (*s_filebuf_after_fclose)(void); /* test-only interleaving hook */
+#endif
+
+static bool region_filebuf_lock_ready(void) {
+	uint32_t st = __atomic_load_n(&s_filebuf_lock_state, __ATOMIC_ACQUIRE);
+	if(st == 2u)
+		return true;
+	uint32_t expect = 0;
+	if(st != 0u
+	   || !__atomic_compare_exchange_n(&s_filebuf_lock_state, &expect, 1u,
+			false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+		return false;
+	bool ok = thread_mutex_init(&s_filebuf_lock);
+	__atomic_store_n(&s_filebuf_lock_state, ok ? 2u : 3u, __ATOMIC_RELEASE);
+	return ok;
+}
+
+/* Lock held: a plain read-modify-write published as one 4-byte store. */
+static void region_filebuf_count(uint32_t* counter, uint32_t value) {
+	__atomic_store_n(counter, value, __ATOMIC_RELAXED);
+}
+
+static void region_filebuf_attach(FILE* f) {
+	if(!f)
+		return;
+#ifdef CAVEWII_REGION_ARCHIVE_TEST
+	if(__atomic_load_n(&s_filebuf_off, __ATOMIC_RELAXED))
+		return;
+#endif
+	int saved_errno = errno;
+	if(!region_filebuf_lock_ready()) {
+		__atomic_fetch_add(&s_filebuf_fallback, 1u, __ATOMIC_RELAXED);
+		errno = saved_errno;
+		return;
+	}
+	int k = -1;
+	thread_mutex_lock(&s_filebuf_lock);
+	for(uint32_t i = 0; i < REGION_FILEBUF_SLOTS; i++)
+		if(!s_filebuf_claim[i]) {
+			s_filebuf_claim[i] = true; /* leased; not yet mapped to f */
+			s_filebuf_file[i] = NULL;
+			k = (int)i;
+			break;
+		}
+	if(k < 0)
+		region_filebuf_count(&s_filebuf_fallback, s_filebuf_fallback + 1u);
+	thread_mutex_unlock(&s_filebuf_lock);
+	if(k < 0) {
+		errno = saved_errno;
+		return;
+	}
+	bool ok = setvbuf(f, (char*)s_filebuf[k], _IOFBF, REGION_FILEBUF_BYTES)
+		== 0;
+	thread_mutex_lock(&s_filebuf_lock);
+	if(ok) {
+		s_filebuf_file[k] = f;
+		region_filebuf_count(&s_filebuf_hits, s_filebuf_hits + 1u);
+		region_filebuf_count(&s_filebuf_live, s_filebuf_live + 1u);
+		if(s_filebuf_live > s_filebuf_peak)
+			region_filebuf_count(&s_filebuf_peak, s_filebuf_live);
+	} else {
+		/* Refused: the stream keeps its own buffer policy, untouched. */
+		s_filebuf_claim[k] = false;
+		region_filebuf_count(&s_filebuf_fallback, s_filebuf_fallback + 1u);
+	}
+	thread_mutex_unlock(&s_filebuf_lock);
+	errno = saved_errno;
+}
+
+/* BEFORE fclose: unmap `f` from its slot and return the slot, still claimed,
+ * or -1 (fallback stream). After this no slot names the FILE* address. */
+static int region_filebuf_detach(FILE* f) {
+	if(!f || __atomic_load_n(&s_filebuf_lock_state, __ATOMIC_ACQUIRE) != 2u)
+		return -1;
+	int k = -1;
+	thread_mutex_lock(&s_filebuf_lock);
+	for(uint32_t i = 0; i < REGION_FILEBUF_SLOTS; i++)
+		if(s_filebuf_claim[i] && s_filebuf_file[i] == f) {
+			s_filebuf_file[i] = NULL;
+			k = (int)i;
+			break;
+		}
+	thread_mutex_unlock(&s_filebuf_lock);
+	return k;
+}
+
+/* AFTER fclose returned: the slot's buffer is no longer used by anyone. */
+static void region_filebuf_release(int k) {
+	if(k < 0)
+		return;
+	thread_mutex_lock(&s_filebuf_lock);
+	assert(s_filebuf_claim[k] && !s_filebuf_file[k] && s_filebuf_live > 0);
+	s_filebuf_claim[k] = false;
+	region_filebuf_count(&s_filebuf_live, s_filebuf_live - 1u);
+	thread_mutex_unlock(&s_filebuf_lock);
+}
+
+void region_archive_filebuf_counters(uint32_t out[REGION_FILEBUF_COUNTERS]) {
+	out[0] = __atomic_load_n(&s_filebuf_hits, __ATOMIC_RELAXED);
+	out[1] = __atomic_load_n(&s_filebuf_fallback, __ATOMIC_RELAXED);
+	out[2] = __atomic_load_n(&s_filebuf_live, __ATOMIC_RELAXED);
+	out[3] = __atomic_load_n(&s_filebuf_peak, __ATOMIC_RELAXED);
+	out[4] = REGION_FILEBUF_SLOTS;
+}
+
+/* Handle census only; the third counter is zero, not libc allocated bytes. */
+static FILE* region_churn_fopen(const char* path, const char* mode) {
+    FILE* file = fopen(path, mode);
+    region_filebuf_attach(file); /* before the first I/O */
+    mem1_churn_diag_acquire(MEM1_CHURN_REGION_FILE, file, 0);
+    return file;
+}
+static int region_churn_fclose(FILE* file) {
+    /* fclose consumes the handle even when its flush reports failure. */
+    int slot = region_filebuf_detach(file); /* unmapped, still claimed */
+    mem1_churn_diag_release(MEM1_CHURN_REGION_FILE, file);
+    int rc = fclose(file);
+#ifdef CAVEWII_REGION_ARCHIVE_TEST
+    if(s_filebuf_after_fclose) {
+        int saved_errno = errno;
+        s_filebuf_after_fclose(); /* the FILE* may be recycled right here */
+        errno = saved_errno;
+    }
+#endif
+    region_filebuf_release(slot); /* the FILE no longer exists */
+    return rc;
+}
+
+#ifdef CAVEWII_REGION_ARCHIVE_TEST
+void region_archive_test_filebuf_enable(bool on) {
+	__atomic_store_n(&s_filebuf_off, !on, __ATOMIC_RELAXED);
+}
+FILE* region_archive_test_filebuf_fopen(const char* path, const char* mode) {
+	return region_churn_fopen(path, mode);
+}
+int region_archive_test_filebuf_fclose(FILE* f) {
+	return region_churn_fclose(f);
+}
+const void* region_archive_test_filebuf_of(FILE* f) {
+	if(!f || !region_filebuf_lock_ready())
+		return NULL;
+	const void* b = NULL;
+	thread_mutex_lock(&s_filebuf_lock);
+	for(uint32_t i = 0; i < REGION_FILEBUF_SLOTS; i++)
+		if(s_filebuf_claim[i] && s_filebuf_file[i] == f)
+			b = s_filebuf[i];
+	thread_mutex_unlock(&s_filebuf_lock);
+	return b;
+}
+uint32_t region_archive_test_filebuf_claimed(void) {
+	uint32_t n = 0;
+	if(!region_filebuf_lock_ready())
+		return 0;
+	thread_mutex_lock(&s_filebuf_lock);
+	for(uint32_t i = 0; i < REGION_FILEBUF_SLOTS; i++)
+		n += s_filebuf_claim[i] ? 1u : 0u;
+	thread_mutex_unlock(&s_filebuf_lock);
+	return n;
+}
+void region_archive_test_filebuf_after_fclose(void (*hook)(void)) {
+	s_filebuf_after_fclose = hook;
+}
+void region_archive_test_filebuf_reset_stats(void) {
+	if(!region_filebuf_lock_ready())
+		return;
+	thread_mutex_lock(&s_filebuf_lock);
+	s_filebuf_hits = s_filebuf_fallback = 0;
+	s_filebuf_peak = s_filebuf_live;
+	thread_mutex_unlock(&s_filebuf_lock);
+}
+#endif
+
 /* Timing is armed by the existing developer work-profile before threads
  * start. Journal opens were outside the legacy region-only census. */
 static FILE* region_path_fopen(const char* path, const char* mode) {
 #ifdef PLATFORM_WII
 	ptime_t start = region_work_start();
 #endif
-	FILE* f = fopen(path, mode);
+	FILE* f = region_churn_fopen(path, mode);
 	int saved_errno = errno;
 	if(s_region_profile) {
 		__atomic_fetch_add(&s_path_open_attempts, 1u, __ATOMIC_RELAXED);
@@ -1098,6 +1415,7 @@ static bool s_rio_admitting;
 static void rio_op_free(struct region_io_op* op) {
 	assert(s_rio_owned);
 	s_rio_owned--;
+	mem1_churn_release(MEM1_CHURN_IO, op);
 	free(op);
 }
 static bool s_rio_enabled;
@@ -1172,9 +1490,15 @@ static void rio_stat_peak(size_t slot, uint32_t v) {
 /* Shared-stream exclusion retained for worker ops, the bounded block-ID
  * streamer and emergency sync. Record reads use independent streams instead;
  * libfat still serialises each individual partition operation. */
-static void rio_disk_lock(void) {
+static void rio_disk_lock_uw_impl(void) {
 	if(s_rio_disk_ready)
 		thread_mutex_lock(&s_rio_disk);
+}
+
+static void rio_disk_lock(void) {
+	unsigned previous = hw_update_span_enter(HW_US_IO_WAIT);
+	rio_disk_lock_uw_impl();
+	hw_update_span_leave(previous);
 }
 static void rio_disk_unlock(void) {
 	if(s_rio_disk_ready)
@@ -1411,13 +1735,14 @@ static bool region_io_start(void) {
  * publication of THIS handle failed since the last call -- the same one-shot
  * report region_archive_batch_end used to make inline. Cheap and lock-free in
  * the overwhelmingly common case (no helper, or nothing in flight). */
-static bool region_io_wait(struct region_archive* ra, bool consume) {
+static bool region_io_wait_uw_impl(struct region_archive* ra, bool consume) {
 	if(!s_io_started)
 		return true;
 	thread_mutex_lock(&s_io_lock);
 	if(ra->io_state != RIO_IDLE) {
 		journal_stat(RJ_IO_WAITS, 1);
 		ptime_t wait_start = region_work_start();
+		const ptime_t wait_wall = time_get(); /* WII1: region_work_start is 0 off-profile */
 		uint32_t g9wt = g9_worst_tick_wait_begin();
 		uint64_t so_wait = 0; SERVICE_OBSERVER(so_wait = service_observer_now());
 		while(ra->io_state != RIO_IDLE)
@@ -1425,6 +1750,13 @@ static bool region_io_wait(struct region_archive* ra, bool consume) {
 		g9_worst_tick_wait_end(G9WT_W_IO, g9wt);
 		SERVICE_OBSERVER(service_observer_wait(G9WT_W_IO, so_wait, service_observer_now()));
 		region_journal_note_us(RJ_IO_WAIT_US, wait_start);
+		if(s_map_attempt) { /* WII1: a wait inside a held-map step */
+			uint64_t us = time_diff_us(wait_wall, time_get());
+			s_map_attempt_waits++;
+			s_map_attempt_wait_site = s_io_wait_site_cur;
+			if(us > s_map_attempt_wait_max_us)
+				s_map_attempt_wait_max_us = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+		}
 	}
 	bool failed = consume && ra->io_failed;
 	if(consume)
@@ -1433,10 +1765,44 @@ static bool region_io_wait(struct region_archive* ra, bool consume) {
 	return !failed;
 }
 
+static bool region_io_wait(struct region_archive* ra, bool consume) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_IO_WAIT);
+	bool uw_result = region_io_wait_uw_impl(ra, consume);
+	hw_update_span_leave(uw_previous);
+	return uw_result;
+}
+/* WII1 (Opus CHANGE 1): the tick-side look at a handle that never waits.
+ * True when no publication of this handle is in flight; the completed ops
+ * are then reconciled (the same non-blocking walk every public entry does
+ * after its wait), so region_archive_save_state answers DURABLE for a job
+ * the helper finished. False means "still writing": the caller comes back
+ * next tick instead of paying the SD write. */
+bool region_archive_settled_nowait(struct region_archive* ra) {
+	assert(ra);
+	if(!s_io_started) {
+		rio_reconcile(ra);
+		return true;
+	}
+	thread_mutex_lock(&s_io_lock);
+	const bool idle = ra->io_state == RIO_IDLE;
+	thread_mutex_unlock(&s_io_lock);
+	if(idle)
+		rio_reconcile(ra);
+	return idle;
+}
+/* WII1: name the public entry a held-map step waited in (PC test + RESULT). */
+static bool region_io_wait_at(struct region_archive* ra, bool consume,
+							  const char* site) {
+	s_io_wait_site_cur = site;
+	return region_io_wait(ra, consume);
+}
+#define region_io_wait(ra, consume) region_io_wait_at((ra), (consume), __func__)
+
 /* Drain every in-flight publication of a region file with this path hash.
  * region_archive_create calls it before registering a second handle on a path
  * some other handle may already own. */
-static void region_io_drain_hash(uint32_t hash) {
+static void region_io_drain_hash_uw_impl(uint32_t hash) {
+	region_map_cancel_hash(hash);
 	if(!s_io_started)
 		return;
 	/* G9 R19: a second handle on this path must not open the file while the
@@ -1461,6 +1827,12 @@ static void region_io_drain_hash(uint32_t hash) {
 	thread_mutex_unlock(&s_io_lock);
 }
 
+static void region_io_drain_hash(uint32_t hash) {
+	unsigned previous = hw_update_span_enter(HW_US_IO_WAIT);
+	region_io_drain_hash_uw_impl(hash);
+	hw_update_span_leave(previous);
+}
+
 /* Drain EVERY in-flight publication, whatever handle it belongs to. The three
  * directory-walking migrations open region files by PATH with their own FILE*,
  * outside the handle table entirely, so a path-hash drain cannot cover them:
@@ -1468,7 +1840,8 @@ static void region_io_drain_hash(uint32_t hash) {
  * round-5 design note claimed they drained; they did not, and this is what
  * makes the claim true. They run at world load / menu time, never in the walk
  * loop, so a full drain costs nothing measurable. */
-static void region_io_drain_all(void) {
+static void region_io_drain_all_uw_impl(void) {
+	region_map_cancel_hash(0);
 	region_archive_io_barrier_all();
 	if(!s_io_started)
 		return;
@@ -1476,6 +1849,12 @@ static void region_io_drain_all(void) {
 	while(s_io_current || s_io_count)
 		thread_cond_wait(&s_io_idle, &s_io_lock);
 	thread_mutex_unlock(&s_io_lock);
+}
+
+static void region_io_drain_all(void) {
+	unsigned previous = hw_update_span_enter(HW_US_IO_WAIT);
+	region_io_drain_all_uw_impl();
+	hw_update_span_leave(previous);
 }
 
 /* M2: BOUNDED QUIESCE ON ABNORMAL EXIT.
@@ -1776,6 +2155,25 @@ static bool region_salvage_slot(struct region_archive* ra, size_t k,
 								const char* why, bool persist) {
 	bool repaired = false;
 	uint32_t old = ra->offsets[k];
+	/* No bytes exist for a zero allocation or an extent starting beyond EOF.
+	 * Keep the old in-memory salvage even if evidence storage is unavailable.
+	 * Header sectors are evidence, not a claimed chunk payload. */
+	long physical;
+	if(fseek(ra->file, 0, SEEK_END) || (physical = ftell(ra->file)) < 0) {
+		region_result(ra, REGION_RESULT_TRANSIENT, "salvage_size_io");
+		return false;
+	}
+	bool has_bytes = (old & 255)
+		&& ((uint64_t)(old >> 8) * REGION_SECTOR_SIZE < (uint64_t)physical);
+	if(has_bytes && !region_quarantine_slot(ra, k, why))
+		return false;
+	if(!has_bytes)
+		fprintf(stderr,
+				"[chunk_quarantine] %s slot=%zu: no payload bytes; in-memory "
+				"salvage, quarantine not required\n",
+				string_get_cstr(ra->file_name), k);
+	if(has_bytes)
+		ra->recovered[k / 32] |= UINT32_C(1) << (k % 32);
 	if(persist)
 		repaired = file_overwrite_index(ra->file, k, 0);
 	fprintf(stderr,
@@ -1859,8 +2257,13 @@ static uint32_t region_sanitize_offset(const struct region_archive* ra,
 	 * allocation into another, so a single pass is not enough. Bounded by
 	 * preserved_count because each pass that moves `offset` clears at least one
 	 * range permanently (ranges never move backwards). */
-	for(size_t pass = 0; pass <= ra->preserved_count; pass++) {
+	for(size_t pass = 0; pass <= ra->preserved_count + 1; pass++) {
 		bool moved = false;
+		uint32_t pinned = region_map_pin_skip(ra, offset, sectors);
+		if(pinned != offset) {
+			offset = pinned;
+			moved = true;
+		}
 		for(size_t k = 0; k < ra->preserved_count; k++)
 			if(offset < ra->preserved_end_sector[k]
 			   && ra->preserved_start[k] < offset + sectors) {
@@ -1888,15 +2291,16 @@ static void region_reserve_suppressed_claim(struct region_archive* ra,
 /* Overlap variant: the sorted occupied list holds packed values, not slot
  * indices; with duplicate values any one slot is a correct claimant to drop.
  * NEVER persists -- see the caller for why. */
-static void region_entry_salvage(struct region_archive* ra, uint32_t value,
+static bool region_entry_salvage(struct region_archive* ra, uint32_t value,
 								 const char* why) {
 	for(size_t k = 0; k < REGION_SIZE * REGION_SIZE; k++) {
 		if(ra->offsets[k] == value) {
 			region_reserve_suppressed_claim(ra, value);
 			(void)region_salvage_slot(ra, k, why, false);
-			return;
+			return ra->offsets[k] == 0;
 		}
 	}
+	return false;
 }
 
 /* An allocation may include the physical partial tail sector, but only a
@@ -1933,8 +2337,10 @@ static bool region_partial_record_complete(struct region_archive* ra,
 			&& fread_u32(&disk_length, file);
 		if(!rio_record_file_close(ra, file))
 			ok = false;
-		if(!ok)
+		if(!ok) {
+			region_result(ra, REGION_RESULT_TRANSIENT, "partial_record_io");
 			return false;
+		}
 		length = disk_length;
 	}
 	if(length < 2)
@@ -1988,6 +2394,7 @@ static bool rebuild_occupied_list_with_write(struct region_archive* ra,
 			|| region_partial_record_complete(
 				ra, offset, sectors, file_bytes, candidate);
 		if(!allocation_fits || !record_complete) {
+			if(ra->result == REGION_RESULT_TRANSIENT && !record_complete) return false;
 			if(!salvage)
 				return false;
 			/* PERSIST ONLY WHAT IS DEAD BEYOND DOUBT (hardened 2026-07-31 after
@@ -2041,6 +2448,7 @@ static bool rebuild_occupied_list_with_write(struct region_archive* ra,
 									: "index entry runs past EOF (payload may be "
 									  "partly present -- header left intact)",
 								dead_beyond_doubt);
+			if(ra->offsets[k] != 0) return false; /* no durable evidence */
 			if(repaired) {
 				uint32_t end = (claim >> 8) + (claim & 0xFF);
 				if(end > repair_end)
@@ -2111,8 +2519,8 @@ static bool rebuild_occupied_list_with_write(struct region_archive* ra,
 			 * two chunks that had just been saved correctly, and those FRESH
 			 * chunks were the drop victims. Repairing the past-EOF entry (the
 			 * branch above) is what stops the overlap arising at all. */
-			region_entry_salvage(ra, ra->occupied_sorted[k],
-								 "sector range OVERLAPS an earlier chunk");
+			if(!region_entry_salvage(ra, ra->occupied_sorted[k],
+				"sector range OVERLAPS an earlier chunk")) return false;
 			salvaged = true;
 			continue;
 		}
@@ -2183,6 +2591,8 @@ static FILE* region_open_exclusive(const char* path) {
 		remove(path);
 	}
 #endif
+	region_filebuf_attach(f); /* before the first I/O; closed by churn_fclose */
+	mem1_churn_diag_acquire(MEM1_CHURN_REGION_FILE, f, 0);
 	return f;
 }
 
@@ -2241,7 +2651,7 @@ bool region_archive_create_new(struct region_archive* ra, string_t world_name,
 		}
 	}
 
-	if(fclose(f) != 0)
+	if(region_churn_fclose(f) != 0)
 		initialized = false;
 	if(!initialized) {
 		remove(string_get_cstr(ra->file_name));
@@ -2370,7 +2780,7 @@ static void region_test_fsync_delay(void) {
 }
 #endif
 
-static bool region_durable(FILE* f) {
+static bool region_durable_uw_impl(FILE* f) {
 	journal_stat(4, 1);
 #ifdef CAVEWII_REGION_ARCHIVE_TEST
 	region_test_fsync_delay();
@@ -2383,6 +2793,456 @@ static bool region_durable(FILE* f) {
 	return fsync(fileno(f)) == 0;
 #endif
 }
+
+static bool region_durable(FILE* f) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_FSYNC);
+	bool uw_result = region_durable_uw_impl(f);
+	hw_update_span_leave(uw_previous);
+	return uw_result;
+}
+/* Recovery evidence is immutable: the index may change only after all three
+ * files have survived flush, close and byte-for-byte readback. A completed
+ * matching set is reusable after interruption; incomplete sets are skipped,
+ * never overwritten. The header is kept even when the claimed extent is gone. */
+/* Verification reports read/close errors separately from incomplete/different
+ * evidence. Neither class is ever repaired by overwriting an existing file. */
+static bool region_quarantine_verify(const char* path, const void* bytes, size_t n) {
+	errno = 0;
+	FILE* f = region_churn_fopen(path, "rb");
+	if(!f) { errno = errno == ENOENT ? 0 : NBT_EIO; return false; }
+	uint8_t block[1024];
+	const uint8_t* expected = bytes;
+	bool ok = true;
+	for(size_t at = 0; ok && at < n;) {
+		size_t take = n - at < sizeof block ? n - at : sizeof block;
+		ok = fread(block, 1, take, f) == take && !memcmp(block, expected + at, take);
+		at += take;
+	}
+	if(ok) ok = fgetc(f) == EOF;
+	bool io = ferror(f) != 0;
+	if(region_churn_fclose(f)) io = true;
+	errno = io ? NBT_EIO : 0;
+	return ok && !io;
+}
+static bool region_quarantine_file_valid(const char* path, size_t expected,
+										 uint32_t sum) {
+	errno = 0;
+	FILE* f = region_churn_fopen(path, "rb");
+	if(!f) { errno = errno == ENOENT ? 0 : NBT_EIO; return false; }
+	uint8_t block[1024];
+	uint32_t actual = 0;
+	size_t total = 0, n;
+	while((n = fread(block, 1, sizeof block, f)) != 0) {
+		actual = (uint32_t)crc32(actual, block, (uInt)n);
+		total += n;
+		if(total > expected)
+			break;
+	}
+	bool io = ferror(f) != 0;
+	if(region_churn_fclose(f)) io = true;
+	errno = io ? NBT_EIO : 0;
+	return !io && total == expected && actual == sum;
+}
+static bool region_quarantine_match(const char* meta, const char* hdr,
+									const char* bin, int dim, int32_t x,
+									int32_t z, uint32_t claim,
+									const uint8_t* raw, size_t available,
+									uint32_t sum, bool* match,
+									bool* complete_set) {
+	*match = *complete_set = false;
+	FILE* f = region_churn_fopen(meta, "rb");
+	if(!f) return errno == ENOENT; /* interrupted set without a manifest */
+	char text[1024];
+	size_t n = fread(text, 1, sizeof text - 1, f);
+	bool complete = n < sizeof text - 1 && feof(f);
+	bool io = ferror(f) != 0;
+	if(region_churn_fclose(f)) io = true;
+	if(io) return false;
+	text[n] = 0;
+	int d, xx, zz;
+	unsigned off, count, checksum, header_checksum;
+	long physical;
+	size_t bytes, missing;
+	if(!complete || sscanf(text,
+		"CWQUARANTINE1\ndimension=%d\nx=%d\nz=%d\nsource_offset=%u\nsource_count=%u\n"
+		"physical_bytes=%ld\nbyte_count=%zu\nmissing_bytes=%zu\ncrc32=%x\nheader_crc32=%x",
+		&d, &xx, &zz, &off, &count, &physical, &bytes, &missing,
+		&checksum, &header_checksum) != 10) return true;
+	if(bytes > 255 * REGION_SECTOR_SIZE || count > 255
+	   || missing > (size_t)count * REGION_SECTOR_SIZE
+	   || bytes != (size_t)count * REGION_SECTOR_SIZE - missing)
+		return true;
+	bool valid = region_quarantine_file_valid(bin, bytes, checksum);
+	if(!valid)
+		return errno != NBT_EIO;
+	valid = region_quarantine_file_valid(hdr, 2 * REGION_SECTOR_SIZE,
+										 header_checksum);
+	if(!valid)
+		return errno != NBT_EIO;
+	*complete_set = true;
+	if(d != dim || xx != x || zz != z || off != (claim >> 8)
+	   || count != (claim & 255) || bytes != available || checksum != sum
+	   || missing != (size_t)(claim & 255) * REGION_SECTOR_SIZE - available) return true;
+	valid = region_quarantine_verify(bin, raw, available);
+	if(!valid) return errno != NBT_EIO;
+	/* Physical length and unrelated header entries may change after a failed
+	 * publication. Identity is this claim plus its exact available bytes;
+	 * the FIRST verified raw header remains the original forensic evidence. */
+	*match = true;
+	return true;
+}
+
+static bool region_quarantine_redurable(const char* path) {
+	FILE* f = region_churn_fopen(path, "rb+");
+	if(!f) return false;
+	bool ok = region_durable(f);
+	if(region_churn_fclose(f)) ok = false;
+	return ok;
+}
+static bool region_quarantine_write(const char* path, const void* bytes,
+									size_t n, bool* created) {
+	FILE* f = region_open_exclusive(path);
+	if(!f) return false;
+	*created = true;
+	bool ok = !region_recovery_fault(10)
+		&& (!n || fwrite(bytes, 1, n, f) == n)
+		&& !region_recovery_fault(6) && region_durable(f);
+	if(region_churn_fclose(f)) ok = false;
+	if(region_recovery_fault(7) || region_recovery_fault(8)) ok = false;
+	return ok && region_quarantine_verify(path, bytes, n);
+}
+/* Only bounded catalogs are scanned; existing files are NEVER overwritten.
+ * Two incomplete sets per chunk or sixteen sightings in a session stop NEW
+ * evidence creation. Complete matching sets remain reusable at either limit.
+ * 256 distinct sets is an explicit forensic catalog limit, not a wraparound. */
+#define QUARANTINE_CHUNK_INCOMPLETE_MAX 2u
+#define QUARANTINE_SESSION_INCOMPLETE_MAX 16u
+#define QUARANTINE_CATALOG_MAX 256u
+static bool region_quarantine_directory(const char* path) {
+	struct stat st;
+	if(stat(path, &st) == 0)
+		return S_ISDIR(st.st_mode);
+	if(errno != ENOENT)
+		return false;
+	region_make_dir(path);
+	return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+static bool region_quarantine_slot_impl(struct region_archive* ra, size_t k,
+	const char* reason) {
+	errno = 0;
+	region_result(ra, REGION_RESULT_TRANSIENT, "quarantine_io");
+	if(region_recovery_fault(1)) {
+		errno = EACCES;
+		return false;
+	}
+	const char* source = string_get_cstr(ra->file_name);
+	const char* region = strrchr(source, '/');
+	if(!region) {
+		region_result(ra, REGION_RESULT_TRANSIENT, "quarantine_path");
+		return false;
+	}
+	const char* parent = region;
+	while(parent > source && parent[-1] != '/') parent--;
+	if(parent == source) return false;
+	size_t root_len = (size_t)(parent - source - 1);
+	if(ra->dimension == WORLD_DIM_NETHER) {
+		if(root_len < 6 || memcmp(source + root_len - 6, "/DIM-1", 6)) return false;
+		root_len -= 6;
+	}
+	/* Explicitly checked allocations: m-string's fatal OOM policy is not
+	 * suitable for recovery, which must leave the original slot untouched. */
+	if(root_len > INT_MAX || strlen(source) > SIZE_MAX - 128) return false;
+	size_t path_cap = strlen(source) + 128;
+	char *base = malloc(path_cap), *bin = malloc(path_cap),
+		*hdr = malloc(path_cap), *meta = malloc(path_cap);
+	if(!base || !bin || !hdr || !meta) {
+		region_result(ra, REGION_RESULT_TRANSIENT, "quarantine_oom");
+		errno = ENOMEM;
+		free(base); free(bin); free(hdr); free(meta); return false;
+	}
+	snprintf(base, path_cap, "%.*s/quarantine", (int)root_len, source);
+	bool directory_ok = region_quarantine_directory(base);
+	size_t base_len = strlen(base);
+	snprintf(base + base_len, path_cap - base_len, "%s",
+		ra->dimension == WORLD_DIM_NETHER ? "/DIM-1" : "/DIM0");
+	directory_ok = directory_ok && region_quarantine_directory(base);
+	uint32_t claim = ra->offsets[k];
+	/* The original stream may know a longer extent than a newly opened
+	 * libfat stream. Include synchronous appends as well as the open snapshot.
+	 */
+	unsigned long live_bytes = 0;
+	uint32_t live_sectors;
+	bool size_known
+		= region_file_sector_count(ra->file, &live_sectors, &live_bytes);
+	unsigned long expected_bytes
+		= __atomic_load_n(&ra->rio_read_bytes, __ATOMIC_ACQUIRE);
+	if(live_bytes > expected_bytes)
+		expected_bytes = live_bytes;
+	uint64_t start = (uint64_t)(claim >> 8) * REGION_SECTOR_SIZE;
+	size_t allocation = (size_t)(claim & 255) * REGION_SECTOR_SIZE;
+	FILE* input = NULL;
+	if(region_recovery_fault(14))
+		errno = EBUSY;
+	else
+		input = region_churn_fopen(source, "rb");
+	uint8_t* header = malloc(2 * REGION_SECTOR_SIZE);
+	uint8_t* raw = NULL;
+	if(!header) {
+		region_result(ra, REGION_RESULT_TRANSIENT, "quarantine_oom");
+		errno = ENOMEM;
+	}
+	long physical = -1;
+	size_t available = 0;
+	bool ok = directory_ok && size_known && input && header
+		&& !fseek(input, 0, SEEK_END)
+		&& (physical = ftell(input)) >= 2 * REGION_SECTOR_SIZE
+		&& !fseek(input, 0, SEEK_SET)
+		&& fread(header, 1, 2 * REGION_SECTOR_SIZE, input)
+			== 2 * REGION_SECTOR_SIZE;
+	if(region_recovery_fault(9)) {
+		region_result(ra, REGION_RESULT_TRANSIENT, "quarantine_oom");
+		ok = false;
+	}
+	if(ok) {
+		available = start < (uint64_t)physical ? (size_t)((uint64_t)physical - start) : 0;
+		if(available > allocation) available = allocation;
+		/* A separate read handle must not certify a short copy when the live
+		 * index/size still says this allocation is completely present. */
+		if(available < allocation && start + allocation <= expected_bytes) {
+			region_result(ra, REGION_RESULT_TRANSIENT,
+						  "quarantine_source_shrank");
+			errno = EIO;
+			ok = false;
+		}
+		raw = available ? malloc(available) : NULL;
+		if(available && !raw) {
+			region_result(ra, REGION_RESULT_TRANSIENT, "quarantine_oom");
+			errno = ENOMEM;
+		}
+		ok = ok
+			&& (!available
+				|| (raw && start <= LONG_MAX
+					&& !fseek(input, (long)start, SEEK_SET)
+					&& fread(raw, 1, available, input) == available
+					&& !ferror(input)));
+	}
+	if(input && region_churn_fclose(input)) ok = false;
+	if(!ok && directory_ok && !strcmp(ra->result_reason, "quarantine_io"))
+		region_result(ra, REGION_RESULT_TRANSIENT, "quarantine_source_io");
+	int32_t x = (int32_t)((int64_t)ra->x * REGION_SIZE + k % REGION_SIZE);
+	int32_t z = (int32_t)((int64_t)ra->z * REGION_SIZE + k / REGION_SIZE);
+	uint32_t sum = ok ? (uint32_t)crc32(0, raw, (uInt)available) : 0;
+	uint32_t head_sum = ok ? (uint32_t)crc32(0, header, 2 * REGION_SECTOR_SIZE) : 0;
+	char metadata[1024];
+	int meta_n = snprintf(metadata, sizeof metadata,
+		"CWQUARANTINE1\ndimension=%d\nx=%d\nz=%d\nsource_offset=%u\nsource_count=%u\n"
+		"physical_bytes=%ld\nbyte_count=%zu\nmissing_bytes=%zu\ncrc32=%08x\nheader_crc32=%08x\nreason=%s\n",
+		(int)ra->dimension, (int)x, (int)z, claim >> 8, claim & 255,
+		physical, available, allocation - available, sum, head_sum, reason);
+	ok = ok && meta_n > 0 && (size_t)meta_n < sizeof metadata;
+	uint32_t slots[QUARANTINE_CATALOG_MAX];
+	size_t slot_count = 0;
+	DIR* catalog = ok ? opendir(base) : NULL;
+	if(ok && !catalog)
+		ok = false;
+	struct dirent* entry;
+	char prefix[80];
+	snprintf(prefix, sizeof prefix, "c.%d.%d.", (int)x, (int)z);
+	while(ok) {
+		errno = 0;
+		entry = readdir(catalog);
+		if(!entry) {
+			if(errno)
+				ok = false;
+			break;
+		}
+		if(strncmp(entry->d_name, prefix, strlen(prefix)))
+			continue;
+		const char* tail = entry->d_name + strlen(prefix);
+		char* end;
+		unsigned long n = strtoul(tail, &end, 10);
+		if(end == tail || n > UINT32_MAX
+		   || (strcmp(end, ".bin") && strcmp(end, ".bin.header")
+			   && strcmp(end, ".bin.meta")))
+			continue;
+		size_t i = 0;
+		while(i < slot_count && slots[i] != n)
+			i++;
+		if(i < slot_count)
+			continue;
+		if(slot_count == QUARANTINE_CATALOG_MAX) {
+			region_result(ra, REGION_RESULT_TRANSIENT,
+						  "quarantine_catalog_limit");
+			ok = false;
+			break;
+		}
+		slots[slot_count++] = (uint32_t)n;
+	}
+	if(catalog && closedir(catalog))
+		ok = false;
+	unsigned incomplete = 0;
+	bool reused = false;
+	for(size_t i = 0; ok && i < slot_count; i++) {
+		snprintf(bin, path_cap, "%s/c.%d.%d.%u.bin", base, (int)x, (int)z,
+				 slots[i]);
+		snprintf(hdr, path_cap, "%s.header", bin);
+		snprintf(meta, path_cap, "%s.meta", bin);
+		bool match, complete;
+		ok = region_quarantine_match(meta, hdr, bin, (int)ra->dimension, x, z,
+									 claim, raw, available, sum, &match,
+									 &complete);
+		if(!ok)
+			break;
+		if(!complete)
+			incomplete++;
+		if(match) {
+			ok = region_quarantine_redurable(bin)
+				&& region_quarantine_redurable(hdr)
+				&& region_quarantine_redurable(meta);
+			reused = ok;
+			break;
+		}
+	}
+	bool made_bin = false, made_hdr = false, made_meta = false;
+	if(ok && !reused) {
+		if(incomplete >= QUARANTINE_CHUNK_INCOMPLETE_MAX) {
+			region_result(ra, REGION_RESULT_TRANSIENT,
+						  "quarantine_chunk_incomplete_limit");
+			ok = false;
+		}
+		if(incomplete
+		   > QUARANTINE_SESSION_INCOMPLETE_MAX - s_quarantine_incomplete_seen)
+			s_quarantine_incomplete_seen = QUARANTINE_SESSION_INCOMPLETE_MAX;
+		else
+			s_quarantine_incomplete_seen += incomplete;
+		if(s_quarantine_incomplete_seen >= QUARANTINE_SESSION_INCOMPLETE_MAX) {
+			region_result(ra, REGION_RESULT_TRANSIENT,
+						  "quarantine_session_incomplete_limit");
+			ok = false;
+		}
+		uint32_t n = 0;
+		for(size_t i = 0; i < slot_count;) {
+			if(slots[i] == n) {
+				n++;
+				i = 0;
+			} else
+				i++;
+		}
+		snprintf(bin, path_cap, "%s/c.%d.%d.%u.bin", base, (int)x, (int)z, n);
+		snprintf(hdr, path_cap, "%s.header", bin);
+		snprintf(meta, path_cap, "%s.meta", bin);
+		if(ok && region_recovery_fault(12)) {
+			errno = EROFS;
+			ok = false;
+		}
+		if(ok && region_recovery_fault(13)) {
+			errno = ENOSPC;
+			ok = false;
+		}
+		if(ok)
+			ok = region_quarantine_write(bin, raw, available, &made_bin)
+				&& region_quarantine_write(hdr, header, 2 * REGION_SECTOR_SIZE,
+										   &made_hdr)
+				&& region_quarantine_write(meta, metadata, (size_t)meta_n,
+										   &made_meta);
+	}
+	if(!ok) {
+		int cause = errno;
+		/* Only this attempt's exclusive creations belong to cleanup. */
+		bool cleaned = true;
+		if(made_meta && remove(meta))
+			cleaned = false;
+		if(made_hdr && remove(hdr))
+			cleaned = false;
+		if(made_bin && remove(bin))
+			cleaned = false;
+		if(!cleaned
+		   && s_quarantine_incomplete_seen < QUARANTINE_SESSION_INCOMPLETE_MAX)
+			s_quarantine_incomplete_seen++;
+		fprintf(stderr,
+				"[chunk_quarantine] REFUSED chunk=(%d,%d) reason=%s errno=%d "
+				"(%s) cleanup=%s; original retained\n",
+				(int)x, (int)z, ra->result_reason, cause, strerror(cause),
+				cleaned ? "ok" : "failed");
+		errno = cause;
+	}
+	if(ok) fprintf(stderr, "[chunk_quarantine] dimension=%d chunk=(%d,%d) offset=%u count=%u reason=%s bytes=%zu crc32=%08x path=%s\n",
+		(int)ra->dimension, (int)x, (int)z, claim >> 8, claim & 255, reason,
+		available, sum, bin);
+	free(bin); free(hdr); free(meta); free(base);
+	free(header); free(raw);
+	if(ok && region_recovery_fault(2)) return false;
+	if(ok) region_result(ra, REGION_RESULT_OK, "quarantined");
+	return ok;
+}
+
+static bool region_quarantine_slot(struct region_archive* ra, size_t k,
+	const char* reason) {
+	bool ok = region_quarantine_slot_impl(ra, k, reason);
+	/* OOM and busy/interrupted source reads retain ordinary retry behaviour.
+	 * Generic record/stat/open/schema refusals never enter this operation. */
+	ra->recovery_storage_refused = !ok && strcmp(ra->result_reason, "quarantine_oom")
+		&& strcmp(ra->result_reason, "quarantine_source_io")
+		&& errno != ENOMEM && errno != EBUSY
+		&& errno != EAGAIN && errno != EINTR;
+	ra->recovery_refusal_x = (w_coord_t)((int64_t)ra->x * REGION_SIZE + k % REGION_SIZE);
+	ra->recovery_refusal_z = (w_coord_t)((int64_t)ra->z * REGION_SIZE + k / REGION_SIZE);
+	return ok;
+}
+
+bool region_archive_quarantine(struct region_archive* ra, w_coord_t x,
+	w_coord_t z, const char* reason) {
+	/* Settle the existing publication machinery before taking raw evidence.
+	 * No pending/live record is discarded if this barrier refuses. */
+	bool synced = region_archive_sync(ra);
+	if(!synced) {
+		/* sync consumes asynchronous failures for its normal checkpoint caller.
+		 * A load-side probe is not that caller: re-latch it for the next save.
+		 */
+		ra->rio_error_seen = true;
+		ra->io_failed = true;
+		region_result(ra, REGION_RESULT_TRANSIENT, "quarantine_sync");
+		ra->recovery_storage_refused = errno == EROFS || errno == ENOSPC
+			|| errno == EACCES || errno == EPERM;
+		ra->recovery_refusal_x = x;
+		ra->recovery_refusal_z = z;
+		return false;
+	}
+	if(region_archive_test_recovery_synced)
+		region_archive_test_recovery_synced(ra);
+	size_t k = (size_t)((x & 31) + (z & 31) * 32);
+	return region_quarantine_slot(ra, k, reason);
+}
+bool region_archive_recover_chunk(struct region_archive* ra, w_coord_t x,
+	w_coord_t z) {
+	if(ra->result != REGION_RESULT_CORRUPT) return false;
+	const char* reason = ra->result_reason;
+	if(!region_archive_quarantine(ra, x, z, reason)) return false;
+	size_t k = (size_t)((x & 31) + (z & 31) * 32);
+	uint32_t quarantined_claim = ra->offsets[k];
+	/* sync can settle/roll back a pending publication. Re-read the current
+	 * slot; the pre-barrier CORRUPT classification is no longer authority. */
+	struct server_chunk check = {0};
+	bool readable = region_archive_get_chunk(ra, x, z, &check, NULL, NULL);
+	if(readable)
+		server_chunk_arrays_free(&check);
+	if(readable || ra->result != REGION_RESULT_CORRUPT
+	   || ra->offsets[k] != quarantined_claim)
+		return false;
+	/* Suppression is session-local; original on-disk claim stays authoritative
+	 * until ordinary journalled generation save replaces it. */
+	region_reserve_suppressed_claim(ra, ra->offsets[k]);
+	region_offset_store(ra, k, 0);
+	ra->recovered[k / 32] |= UINT32_C(1) << (k % 32);
+	region_result(ra, REGION_RESULT_ABSENT, "quarantined");
+	return true;
+}
+bool region_archive_chunk_recovered(struct region_archive* ra, w_coord_t x,
+	w_coord_t z) {
+	size_t k = (size_t)((x & 31) + (z & 31) * 32);
+	return (ra->recovered[k / 32] & (UINT32_C(1) << (k % 32))) != 0;
+}
+
 static void region_index_journal_name(string_t name, struct region_archive* ra) {
 	string_init_printf(name, "%s.idx", string_get_cstr(ra->file_name));
 }
@@ -2586,7 +3446,7 @@ static bool region_index_recover(struct region_archive* ra, bool rollback) {
 			bool ok3 = region_journal_read_head(j, &published)
 				&& region_journal_apply(ra, j, rollback, published, &restored);
 			if(ok3 && restored) ok3 = region_durable(ra->file);
-			if(fclose(j)) ok3 = false;
+			if(region_churn_fclose(j)) ok3 = false;
 			/* Removed once resolved, exactly like a v1/v2 sidecar: an OPEN is
 			 * not a publication, and the round-3 win is per-PUBLICATION, not
 			 * per-open. Leaving it would also mean a handle that only reads
@@ -2597,7 +3457,7 @@ static bool region_index_recover(struct region_archive* ra, bool rollback) {
 			string_clear(name);
 			return ok3 && !fseek(ra->file, 0, SEEK_SET);
 		}
-		if(fseek(j, 0, SEEK_SET)) { fclose(j); string_clear(name); return false; }
+		if(fseek(j, 0, SEEK_SET)) { region_churn_fclose(j); string_clear(name); return false; }
 	}
 	bool ok = fread(head, 1, sizeof(head), j) == sizeof(head);
 	bool v2 = ok && !memcmp(head, "CWIDX002", 8);
@@ -2650,7 +3510,7 @@ static bool region_index_recover(struct region_archive* ra, bool rollback) {
 			restored = restored || ok;
 		}
 	}
-	if(fclose(j)) ok = false;
+	if(region_churn_fclose(j)) ok = false;
 	/* ONE barrier for every sector this replay restored (round 1 fsynced per
 	 * sector, but a v1 record only ever held one). */
 	if(ok && restored) ok = region_durable(ra->file);
@@ -2704,7 +3564,7 @@ static bool region_journal_open_impl(struct region_archive* ra) {
 	FILE* t = region_path_fopen(string_get_cstr(temp), "wb");
 	bool ok = t && fwrite(head, 1, sizeof(head), t) == sizeof(head)
 		&& region_durable(t);
-	if(t && fclose(t))
+	if(t && region_churn_fclose(t))
 		ok = false;
 	if(ok)
 		ok = (remove(string_get_cstr(name)) == 0 || errno == ENOENT)
@@ -2738,7 +3598,7 @@ static bool region_journal_open(struct region_archive* ra) {
 static void region_journal_close(struct region_archive* ra, bool discard) {
 	if(!ra->journal)
 		return;
-	fclose(ra->journal);
+	region_churn_fclose(ra->journal);
 	ra->journal = NULL;
 	/* Only when nothing is left to replay. A record the handle could not retire
 	 * must survive for the next open -- deleting it would throw away the one
@@ -3023,6 +3883,10 @@ bool region_archive_batch_end(struct region_archive* ra) {
 static bool region_archive_create_impl(struct region_archive* ra, string_t world_name,
 						   w_coord_t x, w_coord_t z, enum world_dim dimension) {
 	assert(ra && world_name);
+	region_result(ra, REGION_RESULT_TRANSIENT, "open_resource");
+	ra->dimension = dimension;
+	ra->last_save_recovered = false;
+	memset(ra->recovered, 0, sizeof ra->recovered);
 #ifdef CAVEWII_REGION_ARCHIVE_TEST
 	/* G9 R19 test seam: CW_G9_SAVE_IO=1 runs any test binary's region IO
 	 * through the deferred worker, so the existing suites double as its
@@ -3049,6 +3913,7 @@ static bool region_archive_create_impl(struct region_archive* ra, string_t world
 
 	if(!ra->offsets)
 		return false;
+	mem1_owner_acquire(MEM1_REGION, ra->offsets, sizeof(uint32_t) * REGION_SIZE * REGION_SIZE);
 
 	/* +REGION_BATCH_MAX: while a save batch is open, rebuild_occupied_list also
 	 * lists each pending chunk's OLD range (the one the disk index still names)
@@ -3057,7 +3922,10 @@ static bool region_archive_create_impl(struct region_archive* ra, string_t world
 	ra->occupied_sorted = malloc(
 		sizeof(uint32_t) * (REGION_SIZE * REGION_SIZE + 1 + REGION_BATCH_MAX));
 
+	mem1_owner_acquire(MEM1_REGION, ra->occupied_sorted,
+		sizeof(uint32_t) * (REGION_SIZE * REGION_SIZE + 1 + REGION_BATCH_MAX));
 	if(!ra->occupied_sorted) {
+		mem1_owner_release(MEM1_REGION, ra->offsets, sizeof(uint32_t) * REGION_SIZE * REGION_SIZE);
 		free(ra->offsets);
 		return false;
 	}
@@ -3148,17 +4016,26 @@ static bool region_archive_create_impl(struct region_archive* ra, string_t world
 	region_archive_capture_owner_thread(ra);
 
 	if(!ra->file) {
+		mem1_owner_release(MEM1_REGION, ra->offsets, sizeof(uint32_t) * REGION_SIZE * REGION_SIZE);
 		free(ra->offsets);
+		mem1_owner_release(MEM1_REGION, ra->occupied_sorted,
+		sizeof(uint32_t) * (REGION_SIZE * REGION_SIZE + 1 + REGION_BATCH_MAX));
 		free(ra->occupied_sorted);
 		string_clear(ra->file_name);
 		return false;
 	}
 
-	if(!region_index_recover(ra, false) || !region_io_fread(ra->offsets, sizeof(uint32_t) * REGION_SIZE * REGION_SIZE, 1,
+	region_result(ra, REGION_RESULT_BLOCKED, "journal_unverifiable");
+	bool index_recovered = region_index_recover(ra, false);
+	if(index_recovered) region_result(ra, REGION_RESULT_TRANSIENT, "header_io");
+	if(!index_recovered || !region_io_fread(ra->offsets, sizeof(uint32_t) * REGION_SIZE * REGION_SIZE, 1,
 			  ra->file)) {
+		mem1_owner_release(MEM1_REGION, ra->offsets, sizeof(uint32_t) * REGION_SIZE * REGION_SIZE);
 		free(ra->offsets);
+		mem1_owner_release(MEM1_REGION, ra->occupied_sorted,
+		sizeof(uint32_t) * (REGION_SIZE * REGION_SIZE + 1 + REGION_BATCH_MAX));
 		free(ra->occupied_sorted);
-		fclose(ra->file);
+		region_churn_fclose(ra->file);
 		ra->file = NULL;
 		string_clear(ra->file_name);
 		return false;
@@ -3178,12 +4055,19 @@ static bool region_archive_create_impl(struct region_archive* ra, string_t world
 
 	uint32_t file_sectors;
 	unsigned long file_bytes;
-	if(!region_file_sector_count(ra->file, &file_sectors, &file_bytes)
-	   || !rebuild_occupied_list(ra, file_sectors, file_bytes, true)) {
+	region_result(ra, REGION_RESULT_OK, "open");
+	bool size_ok = region_file_sector_count(ra->file, &file_sectors, &file_bytes);
+	if(size_ok)
+		ra->rio_read_bytes = file_bytes;
+	if(!size_ok) region_result(ra, REGION_RESULT_TRANSIENT, "file_size_io");
+	if(!size_ok || !rebuild_occupied_list(ra, file_sectors, file_bytes, true)) {
 		region_journal_close(ra, true);
+		mem1_owner_release(MEM1_REGION, ra->offsets, sizeof(uint32_t) * REGION_SIZE * REGION_SIZE);
 		free(ra->offsets);
+		mem1_owner_release(MEM1_REGION, ra->occupied_sorted,
+		sizeof(uint32_t) * (REGION_SIZE * REGION_SIZE + 1 + REGION_BATCH_MAX));
 		free(ra->occupied_sorted);
-		fclose(ra->file);
+		region_churn_fclose(ra->file);
 		ra->file = NULL;
 		string_clear(ra->file_name);
 		return false;
@@ -3206,7 +4090,17 @@ static bool region_archive_create_impl(struct region_archive* ra, string_t world
 bool region_archive_create(struct region_archive* ra, string_t world_name,
 	w_coord_t x, w_coord_t z, enum world_dim dimension) {
 	ptime_t start = region_work_start();
+	errno = 0;
 	bool ok = region_archive_create_impl(ra, world_name, x, z, dimension);
+	s_open_storage_refused = !ok && ra->recovery_storage_refused;
+	if(s_open_storage_refused) {
+		s_open_refusal_x = ra->recovery_refusal_x;
+		s_open_refusal_z = ra->recovery_refusal_z;
+	}
+	if(!ok)
+		snprintf(s_open_failure, sizeof s_open_failure, "%s: %s",
+				 ra->result_reason,
+				 errno ? strerror(errno) : "operation refused");
 	region_path_profile_end(start);
 	return ok;
 }
@@ -3254,7 +4148,7 @@ bool region_archive_destroy(struct region_archive* ra) {
 			ok = false;
 	}
 	if(ra->file) {
-		bool close_failed = fclose(ra->file) != 0;
+		bool close_failed = region_churn_fclose(ra->file) != 0;
 		REGION_TRACE(RT_CLOSE, ra, close_failed, 0);
 #ifdef CAVEWII_REGION_ARCHIVE_TEST
 		/* Inject only AFTER the real close, so tests never manufacture an fd
@@ -3274,7 +4168,10 @@ bool region_archive_destroy(struct region_archive* ra) {
 	region_open_unregister(ra->canon_open_slot);
 	ra->canon_open_slot = SIZE_MAX;
 	__atomic_store_n(&ra->rb_token, 0, __ATOMIC_RELEASE);
+	mem1_owner_release(MEM1_REGION, ra->offsets, sizeof(uint32_t) * REGION_SIZE * REGION_SIZE);
 	free(ra->offsets);
+	mem1_owner_release(MEM1_REGION, ra->occupied_sorted,
+		sizeof(uint32_t) * (REGION_SIZE * REGION_SIZE + 1 + REGION_BATCH_MAX));
 	free(ra->occupied_sorted);
 	string_clear(ra->file_name);
 	return ok;
@@ -3344,13 +4241,20 @@ static bool region_archive_sync_impl(struct region_archive* ra) {
 	return durable;
 }
 
-bool region_archive_sync(struct region_archive* ra) {
+static bool region_archive_sync_uw_impl(struct region_archive* ra) {
 	tps_note(region_tps_observe, TPS_ENTER, TPS_REGION_SYNC);
 	ptime_t start = region_work_start();
 	bool ok = region_archive_sync_impl(ra);
 	region_work_end(5, start);
 	tps_note(region_tps_observe, TPS_LEAVE, TPS_REGION_SYNC);
 	return ok;
+}
+
+bool region_archive_sync(struct region_archive* ra) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_REGION_SYNC);
+	bool uw_result = region_archive_sync_uw_impl(ra);
+	hw_update_span_leave(uw_previous);
+	return uw_result;
 }
 
 bool region_archive_contains(struct region_archive* ra, w_coord_t x,
@@ -3424,7 +4328,8 @@ bool region_archive_contains(struct region_archive* ra, w_coord_t x,
  * rejection conditions to the pre-refactor per-field reads. */
 static bool region_read_record(FILE* f, uint32_t offset, uint32_t sectors,
 							   uint8_t** out_buf, uint32_t* out_len,
-							   uint8_t* out_type) {
+							   uint8_t* out_type, enum region_archive_result* result) {
+	if(result) *result = REGION_RESULT_TRANSIENT;
 	assert(f && out_buf && out_len && out_type);
 	*out_buf = NULL;
 	if(sectors == 0 || offset > (uint32_t)(LONG_MAX / REGION_SECTOR_SIZE))
@@ -3450,18 +4355,26 @@ static bool region_read_record(FILE* f, uint32_t offset, uint32_t sectors,
 	// check below can tell "truncated" from "malformed" using the real
 	// byte count instead of the nominal allocation.
 	size_t got = region_io_fread(buf, 1, alloc_bytes, f);
+	if(ferror(f)) { free(buf); return false; }
 	if(got < 5) {
+		if(result && feof(f)) *result = REGION_RESULT_CORRUPT;
 		free(buf);
 		return false;
 	}
 
 	uint32_t length = conv_u32_native(buf);
 	uint8_t type = buf[4];
-	if(length < 2 || (type != 1 && type != 2) || (size_t)length > got - 4) {
+	bool invalid_frame = length < 2 || (type != 1 && type != 2)
+		|| (size_t)length > alloc_bytes - 4;
+	if(invalid_frame || (size_t)length > got - 4) {
+		/* A short read is content damage only at confirmed EOF. */
+		if(result) *result = invalid_frame || feof(f)
+			? REGION_RESULT_CORRUPT : REGION_RESULT_TRANSIENT;
 		free(buf);
 		return false;
 	}
 
+	if(result) *result = REGION_RESULT_OK;
 	*out_buf = buf;
 	*out_len = length;
 	*out_type = type;
@@ -3469,14 +4382,21 @@ static bool region_read_record(FILE* f, uint32_t offset, uint32_t sectors,
 }
 
 static nbt_node* region_record_parse(const uint8_t* record, uint32_t length,
-	uint8_t type, w_coord_t x, w_coord_t z);
+	uint8_t type, w_coord_t x, w_coord_t z, bool retain_root,
+	struct buffer* image, enum region_archive_result* result);
 static nbt_node* region_archive_read_chunk_nbt(
-	struct region_archive* ra, w_coord_t x, w_coord_t z) {
+	struct region_archive* ra, w_coord_t x, w_coord_t z, bool retain_root,
+	struct buffer* image) {
 	assert(ra);
 	region_archive_assert_owner(ra);
+	region_result(ra, REGION_RESULT_TRANSIENT, "record_io");
 	bool chunk_exists = false;
-	if(!region_archive_contains(ra, x, z, &chunk_exists) || !chunk_exists)
+	if(!region_archive_contains(ra, x, z, &chunk_exists)) return NULL;
+	if(!chunk_exists) {
+		region_result(ra, REGION_RESULT_ABSENT, "absent");
 		return NULL;
+	}
+	if(region_recovery_fault(3) || region_recovery_fault(4)) return NULL;
 
 	int rx = x & (REGION_SIZE - 1);
 	int rz = z & (REGION_SIZE - 1);
@@ -3486,6 +4406,7 @@ static nbt_node* region_archive_read_chunk_nbt(
 		return NULL;
 
 	uint8_t* record = NULL;
+	size_t record_bytes = (size_t)sectors * REGION_SECTOR_SIZE;
 	uint32_t length = 0;
 	uint8_t type = 0;
 	tps_note(region_tps_observe, TPS_ENTER, TPS_REGION_READ);
@@ -3497,8 +4418,30 @@ static nbt_node* region_archive_read_chunk_nbt(
 	const struct region_io_op* queued = s_rio_enabled
 		? rio_find_write(ra, ra->offsets[rx + rz * REGION_SIZE])
 		: NULL;
-	if(queued) {
+	const bool served = !queued && s_served_record.armed
+		&& s_served_record.path_hash == ra->path_hash
+		&& s_served_record.x == x && s_served_record.z == z
+		&& s_served_record.len >= 5
+		&& (size_t)conv_u32_native((uint8_t*)s_served_record.record) + 4
+			== s_served_record.len;
+	if(served) {
+		/* MAPFILL S2 r3: the IO worker already read this framed record off
+		 * the tick (region_archive_map_snapshot keep_record); decode that
+		 * copy. A queued newer publication above still wins. */
+		s_served_records++;
+		record_bytes = s_served_record.len;
+		record = malloc(s_served_record.len);
+		read_ok = record != NULL;
+		if(read_ok) {
+			memcpy(record, s_served_record.record, s_served_record.len);
+			length = conv_u32_native(record);
+			type = record[4];
+		} else {
+			errno = NBT_EMEM;
+		}
+	} else if(queued) {
 		__atomic_fetch_add(&s_rio_stats[10], 1u, __ATOMIC_RELAXED);
+		record_bytes = queued->data.len + 5;
 		record = malloc(queued->data.len + 5);
 		read_ok = record != NULL;
 		if(read_ok) {
@@ -3514,9 +4457,11 @@ static nbt_node* region_archive_read_chunk_nbt(
 		FILE* file = rio_record_file(ra, offset,
 			(size_t)sectors * REGION_SECTOR_SIZE);
 		read_ok = file && region_read_record(file, offset, sectors, &record,
-									 &length, &type);
-		if(!rio_record_file_close(ra, file))
+									 &length, &type, &ra->result);
+		if(!rio_record_file_close(ra, file)) {
+			region_result(ra, REGION_RESULT_TRANSIENT, "record_close");
 			read_ok = false;
+		}
 		if(!read_ok) {
 			free(record);
 			record = NULL;
@@ -3524,10 +4469,22 @@ static nbt_node* region_archive_read_chunk_nbt(
 	}
 	region_work_end(0, read_start);
 	tps_note(region_tps_observe, TPS_LEAVE, TPS_REGION_READ);
-	if(!read_ok)
+	if(!read_ok) {
+		if(ra->result == REGION_RESULT_CORRUPT) ra->result_reason = "record_framing";
 		return NULL;
-	nbt_node* chunk = region_record_parse(record, length, type, x, z);
+	}
+	errno = NBT_OK;
+	enum region_archive_result parse_result;
+	/* Counts only buffers admitted to decode (including parse failures), not
+	 * failed framing/IO or buffers exported to the checkpoint caller. */
+	mem1_churn_acquire(MEM1_CHURN_RECORD, record, record_bytes);
+	nbt_node* chunk = region_record_parse(record, length, type, x, z, retain_root, image, &parse_result);
+	int parse_error = errno; /* capture before free/cleanup */
+	mem1_churn_release(MEM1_CHURN_RECORD, record);
 	free(record);
+	if(chunk) region_result(ra, REGION_RESULT_OK, "decoded");
+	else region_result(ra, parse_result, "record_parse");
+	errno = parse_error;
 	return chunk;
 }
 
@@ -3537,7 +4494,9 @@ static nbt_node* region_archive_read_chunk_nbt(
  * record (4-byte length, type byte, payload) already validated by
  * region_read_record's framing checks; the caller keeps ownership. */
 static nbt_node* region_record_parse(const uint8_t* record, uint32_t length,
-	uint8_t type, w_coord_t x, w_coord_t z) {
+	uint8_t type, w_coord_t x, w_coord_t z, bool retain_root,
+	struct buffer* image, enum region_archive_result* result) {
+	if(result) *result = REGION_RESULT_CORRUPT;
 	const uint8_t* compressed = record + 5;
 	size_t compressed_len = length - 1;
 
@@ -3558,20 +4517,37 @@ static nbt_node* region_record_parse(const uint8_t* record, uint32_t length,
 	}
 	tps_note(region_tps_observe, TPS_ENTER, TPS_REGION_PARSE);
 	ptime_t parse_start = region_work_start();
-	nbt_node* chunk = nbt_parse_compressed(compressed, compressed_len);
+	/* Only write preflight/migration needs a full original root image.
+	 * Ordinary world loads keep item images without this MEM2 duplicate. */
+	nbt_node* chunk = image
+		? nbt_parse_compressed_borrowed(compressed, compressed_len, image)
+		: retain_root ? nbt_parse_compressed_retained(compressed, compressed_len)
+		: nbt_parse_compressed(compressed, compressed_len);
+	int parse_error = errno;
 	region_work_end(1, parse_start);
 	tps_note(region_tps_observe, TPS_LEAVE, TPS_REGION_PARSE);
-	if(!chunk)
+	if(!chunk) {
+		if(result && parse_error != NBT_ERR && parse_error != NBT_EZ)
+			*result = REGION_RESULT_TRANSIENT;
+		errno = parse_error;
 		return NULL;
+	}
 
+	/* Beta McRegionChunkLoader.loadChunk:17-24 rejects missing Level/Blocks.
+	 * Other schema/coordinate disagreements remain blocked (Beta relocates). */
+	if(!nbt_find_by_path(chunk, ".Level") || !nbt_find_by_path(chunk, ".Level.Blocks")) {
+		nbt_free(chunk); errno = NBT_ERR; return NULL;
+	}
 	nbt_node* n_x = nbt_find_by_path(chunk, ".Level.xPos");
 	nbt_node* n_z = nbt_find_by_path(chunk, ".Level.zPos");
 	if(!n_x || !n_z || n_x->type != TAG_INT || n_z->type != TAG_INT
 	   || n_x->payload.tag_int != x || n_z->payload.tag_int != z) {
 		nbt_free(chunk);
-		errno = NBT_ERR;
+		errno = NBT_ERR; /* retain the public schema error, never signal absence */
+		if(result) *result = REGION_RESULT_BLOCKED;
 		return NULL;
 	}
+	if(result) *result = REGION_RESULT_OK;
 	return chunk;
 }
 
@@ -3593,6 +4569,9 @@ static nbt_node* region_record_parse(const uint8_t* record, uint32_t length,
 
 struct region_block_reader {
 	FILE* file;
+	const uint8_t* memory;
+	int map_fd;
+	bool map_io;
 	z_stream inflate;
 	uint8_t compressed[REGION_BLOCK_READER_IO_BYTES];
 	uint8_t decompressed[REGION_BLOCK_READER_IO_BYTES];
@@ -3613,6 +4592,7 @@ enum region_block_name {
 	REGION_BLOCK_NAME_Z_POS,
 	REGION_BLOCK_NAME_BLOCKS,
 	REGION_BLOCK_NAME_DATA,
+	REGION_BLOCK_NAME_HEIGHTMAP,
 };
 
 enum region_block_context {
@@ -3624,6 +4604,7 @@ enum region_block_context {
 struct region_block_capture {
 	uint8_t* ids;
 	uint8_t* metadata;
+	uint8_t* heights;
 	int32_t x;
 	int32_t z;
 	bool level_seen;
@@ -3636,6 +4617,8 @@ struct region_block_capture {
 	bool blocks_valid;
 	bool data_seen;
 	bool data_valid;
+	bool heights_seen;
+	bool heights_valid;
 };
 
 static voidpf region_block_zalloc(voidpf opaque, uInt items, uInt size) {
@@ -3644,11 +4627,14 @@ static voidpf region_block_zalloc(voidpf opaque, uInt items, uInt size) {
 		return Z_NULL;
 	/* zlib's fixed inflate state/window belongs in MEM2 too.  The query's only
 	 * MEM1 storage is this function's small stack parser state. */
-	return mem2_alloc((size_t)items * size);
+	void* p = mem2_alloc_tagged((size_t)items * size, MEM2_T_REGION);
+	mem1_churn_diag_acquire(MEM1_CHURN_ZLIB, p, (size_t)items * size);
+	return p;
 }
 
 static void region_block_zfree(voidpf opaque, voidpf address) {
 	(void)opaque;
+	mem1_churn_diag_release(MEM1_CHURN_ZLIB, address);
 	mem2_free(address);
 }
 
@@ -3670,8 +4656,19 @@ static bool region_block_reader_refill(struct region_block_reader* reader) {
 			// comment -- but its reads still belong in the global fread/
 			// bytes-read totals so the counter answers "how much region I/O
 			// did this session do", not just the coalesced-record subset.
-			if(region_io_fread(reader->compressed, amount, 1, reader->file)
-			   != 1) {
+			bool read_ok;
+			if(reader->memory) {
+				memcpy(reader->compressed, reader->memory, amount);
+				reader->memory += amount;
+				read_ok = true;
+			} else if(reader->map_io) {
+				read_ok = read(reader->map_fd, reader->compressed, amount)
+					== (int)amount;
+			} else {
+				read_ok = region_io_fread(reader->compressed, amount, 1,
+					reader->file) == 1;
+			}
+			if(!read_ok) {
 				reader->failed = true;
 				break;
 			}
@@ -3793,7 +4790,7 @@ static bool region_block_reader_name(struct region_block_reader* reader,
 	 * accepts a record the authoritative full chunk loader would reject. */
 	if(length > INT16_MAX)
 		return false;
-	uint8_t small_name[6] = {0};
+	uint8_t small_name[9] = {0};
 	for(size_t k = 0; k < length; k++) {
 		uint8_t byte;
 		if(!region_block_reader_u8(reader, &byte))
@@ -3818,6 +4815,9 @@ static bool region_block_reader_name(struct region_block_reader* reader,
 	else if(context == REGION_BLOCK_CONTEXT_LEVEL && length == 4
 			&& memcmp(small_name, "Data", 4) == 0)
 		*result = REGION_BLOCK_NAME_DATA;
+	else if(context == REGION_BLOCK_CONTEXT_LEVEL && length == 9
+			&& memcmp(small_name, "HeightMap", 9) == 0)
+		*result = REGION_BLOCK_NAME_HEIGHTMAP;
 	return true;
 }
 
@@ -3899,6 +4899,24 @@ static bool region_block_parse_compound(struct region_block_reader* reader,
 					= length == CHUNK_SIZE * CHUNK_SIZE * WORLD_HEIGHT;
 				if(capture->blocks_valid) {
 					if(!region_block_reader_read(reader, capture->ids, length))
+						return false;
+				} else if(length > INT32_MAX
+						  || !region_block_reader_skip(reader, length))
+					return false;
+				continue;
+			}
+		} else if(context == REGION_BLOCK_CONTEXT_LEVEL
+				  && name == REGION_BLOCK_NAME_HEIGHTMAP && capture->heights
+				  && !capture->heights_seen) {
+			capture->heights_seen = true;
+			capture->heights_valid = type == TAG_BYTE_ARRAY;
+			if(type == TAG_BYTE_ARRAY) {
+				uint32_t length;
+				if(!region_block_reader_u32(reader, &length))
+					return false;
+				capture->heights_valid = length == CHUNK_SIZE * CHUNK_SIZE;
+				if(capture->heights_valid) {
+					if(!region_block_reader_read(reader, capture->heights, length))
 						return false;
 				} else if(length > INT32_MAX
 						  || !region_block_reader_skip(reader, length))
@@ -4139,15 +5157,16 @@ bool region_archive_get_blocks(struct region_archive* ra, w_coord_t x,
 	return region_archive_get_chunk(ra, x, z, sc, out_te, NULL);
 }
 
-static bool region_archive_get_chunk_impl(struct region_archive* ra, w_coord_t x,
-							  w_coord_t z, struct server_chunk* sc,
+/* The decode half: a parsed chunk compound -> the resident arrays (one
+ * MEM2 column slot) + tile/dynamic entities. `ra` may be NULL (r3b: a
+ * record served from memory with the region closed): results are then
+ * reported nowhere. Frees `chunk` in every path. */
+static bool region_archive_chunk_from_nbt(struct region_archive* ra, nbt_node* chunk,
+							  w_coord_t x, w_coord_t z, struct server_chunk* sc,
 							  struct chunk_tile_entities* out_te,
 							  struct chunk_entities* out_entities) {
-	assert(ra && sc);
-	nbt_node* chunk = region_archive_read_chunk_nbt(ra, x, z);
-	if(!chunk)
-		return false;
-
+	assert(chunk && sc);
+	if(ra) region_result(ra, REGION_RESULT_BLOCKED, "chunk_schema");
 	nbt_node* n_blocks = nbt_find_by_path(chunk, ".Level.Blocks");
 	nbt_node* n_metadata = nbt_find_by_path(chunk, ".Level.Data");
 	nbt_node* n_skyl = nbt_find_by_path(chunk, ".Level.SkyLight");
@@ -4188,7 +5207,9 @@ static bool region_archive_get_chunk_impl(struct region_archive* ra, w_coord_t x
 	/* One MEM2_POOL_COLUMN slot for the five arrays (server_world.h). On
 	 * failure the caller falls through to MEM2-backed generation, same as an
 	 * unreadable chunk. */
+	if(ra) region_result(ra, REGION_RESULT_BLOCKED, "chunk_schema");
 	if(!server_chunk_arrays_alloc(sc)) {
+		if(ra) region_result(ra, REGION_RESULT_TRANSIENT, "chunk_arrays_oom");
 		nbt_free(chunk);
 		return false;
 	}
@@ -4239,6 +5260,7 @@ static bool region_archive_get_chunk_impl(struct region_archive* ra, w_coord_t x
 
 	// Tile entities (chests/signs) ride along in the chunk record. Parse into the
 	// caller's plain struct (it copies out, so freeing the tree below is safe).
+	if(ra) region_result(ra, REGION_RESULT_TRANSIENT, "entity_decode");
 	if(out_te
 	   && !tile_entities_parse(
 		   n_tile_entities, x, z, out_te)) {
@@ -4274,6 +5296,36 @@ static bool region_archive_get_chunk_impl(struct region_archive* ra, w_coord_t x
 	return true;
 }
 
+static bool region_archive_get_chunk_impl(struct region_archive* ra, w_coord_t x,
+							  w_coord_t z, struct server_chunk* sc,
+							  struct chunk_tile_entities* out_te,
+							  struct chunk_entities* out_entities) {
+	assert(ra && sc);
+	nbt_node* chunk = region_archive_read_chunk_nbt(ra, x, z, false, NULL);
+	if(!chunk)
+		return false;
+	return region_archive_chunk_from_nbt(ra, chunk, x, z, sc, out_te, out_entities);
+}
+bool region_archive_served_record_for(w_coord_t x, w_coord_t z) {
+	return s_served_record.armed && s_served_record.x == x && s_served_record.z == z
+		&& s_served_record.len >= 5
+		&& (size_t)conv_u32_native((uint8_t*)s_served_record.record) + 4 == s_served_record.len;
+}
+bool region_archive_get_chunk_served(w_coord_t x, w_coord_t z,
+	struct server_chunk* sc, struct chunk_tile_entities* out_te,
+	struct chunk_entities* out_entities) {
+	if(!region_archive_served_record_for(x, z))
+		return false;
+	enum region_archive_result parse_result;
+	errno = NBT_OK;
+	nbt_node* chunk = region_record_parse(s_served_record.record,
+		conv_u32_native((uint8_t*)s_served_record.record), s_served_record.record[4],
+		x, z, false, NULL, &parse_result);
+	if(!chunk)
+		return false;
+	s_served_records++;
+	return region_archive_chunk_from_nbt(NULL, chunk, x, z, sc, out_te, out_entities);
+}
 bool region_archive_get_chunk(struct region_archive* ra, w_coord_t x,
 							  w_coord_t z, struct server_chunk* sc,
 							  struct chunk_tile_entities* out_te,
@@ -4282,6 +5334,7 @@ bool region_archive_get_chunk(struct region_archive* ra, w_coord_t x,
 	tps_note(region_tps_observe, TPS_ENTER, TPS_REGION_GET);
 	ptime_t start = region_work_start();
 	bool ok = region_archive_get_chunk_impl(ra, x, z, sc, out_te, out_entities);
+	if(ok) region_result(ra, REGION_RESULT_OK, "loaded");
 	region_work_end(2, start);
 	tps_note(region_tps_observe, TPS_LEAVE, TPS_REGION_GET);
 	return ok;
@@ -4306,6 +5359,11 @@ static bool file_overwrite_index(FILE* f, size_t index, uint32_t data) {
 	return true;
 }
 
+/* CKPT-ORDER: the type byte file_overwrite_chunk frames a payload with. 2
+ * (zlib) for everything this build encodes; region_archive_restore_stored
+ * sets a stored record's own byte around its one commit (server thread, plain
+ * path only) so a gzip record goes back as a gzip record. */
+static uint8_t s_overwrite_type = 2;
 static bool file_overwrite_chunk(FILE* f, size_t offset, void* data,
 								 size_t length, uint32_t alloc_sectors,
 								 bool pad) {
@@ -4317,7 +5375,7 @@ static bool file_overwrite_chunk(FILE* f, size_t offset, void* data,
 	if(fwrite_u32(length + 1, f) != 1)
 		return false;
 
-	if(fwrite((uint8_t[]) {2}, sizeof(uint8_t), 1, f) != 1)
+	if(fwrite((uint8_t[]) {s_overwrite_type}, sizeof(uint8_t), 1, f) != 1)
 		return false;
 
 #ifdef CAVEWII_REGION_ARCHIVE_TEST
@@ -4477,6 +5535,11 @@ static bool region_archive_publish_pending(struct region_archive* ra) {
 	if(region_archive_test_should_fail(REGION_ARCHIVE_TEST_FAIL_TIMESTAMP_WRITE))
 		ok = false;
 #endif
+	/* CKPT-ORDER: every before-image the undo journal took for this batch is
+	 * on the card before the index may name a new record. Failing here is a
+	 * pure in-memory rollback, exactly like the injected failures above. */
+	if(ok && s_undo_before_publish && !s_undo_before_publish())
+		ok = false;
 
 	/* The payload barrier for the WHOLE batch. Nothing below writes an index
 	 * entry until every payload this batch appended is on the card. */
@@ -4520,7 +5583,7 @@ static bool region_archive_publish_pending(struct region_archive* ra) {
 		if(!region_index_recover(ra, true)) {
 			/* Recovery evidence must survive a failed repair; block this
 			 * handle rather than let a later barrier claim success. */
-			fclose(f);
+			region_churn_fclose(f);
 			ra->file = NULL;
 			f = NULL;
 		}
@@ -4883,6 +5946,7 @@ static struct region_io_op* rio_op_alloc(uint8_t kind) {
 	size_t bytes = kind == RIO_OP_PUBLISH ? sizeof(struct region_io_op)
 										  : RIO_OP_SMALL;
 	struct region_io_op* op = calloc(1, bytes);
+	mem1_churn_acquire(MEM1_CHURN_IO, op, bytes);
 	if(op) {
 		s_rio_owned++;
 		op->kind = kind;
@@ -4956,7 +6020,7 @@ static ptime_t rio_clock(void) {
 #endif
 }
 /* Barrier: every op of this handle has completed (not yet retired). */
-static void rio_wait_handle(struct region_archive* ra) {
+static void rio_wait_handle_uw_impl(struct region_archive* ra) {
 	if(!__atomic_load_n(&ra->rio_incomplete, __ATOMIC_ACQUIRE))
 		return;
 	ptime_t start = rio_clock();
@@ -4972,8 +6036,14 @@ static void rio_wait_handle(struct region_archive* ra) {
 	SERVICE_OBSERVER(service_observer_wait(G9WT_W_IO, so_wait, service_observer_now()));
 	rio_wait_note(start);
 }
+
+static void rio_wait_handle(struct region_archive* ra) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_IO_WAIT);
+	rio_wait_handle_uw_impl(ra);
+	hw_update_span_leave(uw_previous);
+}
 /* Barrier: this op (and, FIFO, everything submitted before it) completed. */
-static void rio_wait_op(struct region_io_op* op) {
+static void rio_wait_op_uw_impl(struct region_io_op* op) {
 	uint32_t st = __atomic_load_n(&op->state, __ATOMIC_ACQUIRE);
 	if(st == RIO_OP_OK || (st == RIO_OP_FAILED && (!op->ra || !op->ra->rio_ordered)))
 		return;
@@ -4991,6 +6061,12 @@ static void rio_wait_op(struct region_io_op* op) {
 	g9_worst_tick_wait_end(G9WT_W_IO, g9wt);
 	SERVICE_OBSERVER(service_observer_wait(G9WT_W_IO, so_wait, service_observer_now()));
 	rio_wait_note(start);
+}
+
+static void rio_wait_op(struct region_io_op* op) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_IO_WAIT);
+	rio_wait_op_uw_impl(op);
+	hw_update_span_leave(uw_previous);
 }
 
 /* Read-side exclusion: only needed while one of THIS handle's ops is in
@@ -5033,10 +6109,10 @@ static FILE* rio_record_file(struct region_archive* ra, uint32_t offset,
 		rio_wait_handle(ra);
 		return ra->file;
 	}
-	return fopen(string_get_cstr(ra->file_name), "rb");
+	return region_churn_fopen(string_get_cstr(ra->file_name), "rb");
 }
 static bool rio_record_file_close(struct region_archive* ra, FILE* file) {
-	return file && (file == ra->file || fclose(file) == 0);
+	return file && (file == ra->file || region_churn_fclose(file) == 0);
 }
 
 /* The newest un-retired payload write of this handle that the in-memory
@@ -5267,7 +6343,7 @@ static void rio_reconcile_all(void) {
 
 /* Bounded memory: wait (counted) for the worker rather than drop, coalesce
  * or reorder a write. */
-static void rio_backpressure(size_t incoming) {
+static void rio_backpressure_uw_impl(size_t incoming) {
 	for(;;) {
 		uint32_t incomplete = __atomic_load_n(&s_rio_incomplete,
 											  __ATOMIC_ACQUIRE);
@@ -5296,6 +6372,12 @@ static void rio_backpressure(size_t incoming) {
 		SERVICE_OBSERVER(service_observer_wait(G9WT_W_IO, so_wait, service_observer_now()));
 		rio_wait_note(start);
 	}
+}
+
+static void rio_backpressure(size_t incoming) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_IO_WAIT);
+	rio_backpressure_uw_impl(incoming);
+	hw_update_span_leave(uw_previous);
 }
 
 /* Close the handle's pending deltas into ONE immutable publication. The
@@ -5531,7 +6613,7 @@ static void rio_sync_barrier_prologue(struct region_archive* ra) {
 	rio_reconcile(ra);
 }
 
-void region_archive_io_barrier_all(void) {
+static void region_archive_io_barrier_all_uw_impl(void) {
 	if(!s_rio_enabled)
 		return;
 	if(s_io_started) {
@@ -5553,6 +6635,12 @@ void region_archive_io_barrier_all(void) {
 		}
 	}
 	rio_reconcile_all();
+}
+
+void region_archive_io_barrier_all(void) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_IO_WAIT);
+	region_archive_io_barrier_all_uw_impl();
+	hw_update_span_leave(uw_previous);
 }
 
 static bool rio_canon_inflight(const struct region_archive* ra, size_t index,
@@ -5591,6 +6679,7 @@ bool region_archive_checkpoint_reserve(unsigned handles) {
 		return false;
 	for(unsigned k = 0; k < n; k++) {
 		struct region_io_op* op = calloc(1, sizeof *op);
+		mem1_churn_acquire(MEM1_CHURN_IO, op, sizeof *op);
 		if(!op) {
 			while(s_rio_reserve_n) rio_op_free(s_rio_reserve[--s_rio_reserve_n]);
 			return false;
@@ -5687,6 +6776,7 @@ struct region_io_call* region_archive_io_call_submit(bool (*fn)(void* ctx),
 	rio_backpressure(0);
 	if(s_rio_owned >= REGION_IO_OPS_MAX) return NULL;
 	struct region_io_call* c = calloc(1, sizeof(*c));
+	mem1_churn_acquire(MEM1_CHURN_IO, c, sizeof *c);
 	if(!c)
 		return NULL;
 	s_rio_owned++;
@@ -5728,6 +6818,410 @@ bool region_archive_io_call_wait(struct region_io_call* c) {
 	return ok;
 }
 
+/* Cold map queries share the existing IO FIFO and stack. Only this singleton,
+ * its exact-sized compressed copy (at most 255 sectors), and bounded inflate
+ * state consume strict MEM2. The durable path streams 1 KiB at a time through
+ * an unbuffered descriptor; it has no hidden stdio buffer in MEM1. */
+#define REGION_MAP_RECORD_MAX (255u * REGION_SECTOR_SIZE - 5u)
+#define REGION_MAP_PATH_MAX 1024u
+struct region_map_snapshot {
+	struct region_io_op op;
+	struct region_block_reader reader;
+	struct region_block_capture capture;
+	uint8_t ids[CHUNK_SIZE * CHUNK_SIZE * WORLD_HEIGHT];
+	uint8_t heights[CHUNK_SIZE * CHUNK_SIZE];
+	char path[REGION_MAP_PATH_MAX];
+	char sidecar[REGION_MAP_PATH_MAX + 9];
+	uint8_t* compressed;
+	size_t compressed_n;
+	/* MAPFILL S2 r3: the framed record kept for the owner (keep_record) */
+	uint8_t* record;
+	size_t record_n;
+	bool keep_record;
+	uint32_t zlib_bytes;
+	uint32_t path_hash, value, cold_epoch;
+	w_coord_t x, z;
+	bool submitted, cold;
+	enum region_archive_read_result result;
+	region_map_snapshot_transform transform;
+	void* ctx;
+};
+static struct region_map_snapshot* s_map_snapshot;
+static bool region_map_pending(const struct region_map_snapshot* s);
+void region_archive_serve_record(uint32_t path_hash, w_coord_t x, w_coord_t z,
+	const uint8_t* record, size_t len) {
+	s_served_record.record = record;
+	s_served_record.len = len;
+	s_served_record.path_hash = path_hash;
+	s_served_record.x = x;
+	s_served_record.z = z;
+	s_served_record.armed = record && len >= 5;
+}
+void region_archive_serve_record_clear(void) {
+	memset(&s_served_record, 0, sizeof(s_served_record));
+}
+uint32_t region_archive_served_records(void) { return s_served_records; }
+void region_archive_map_snapshot_keep_record(struct region_map_snapshot* s, bool keep) {
+	if(s && !s->submitted) s->keep_record = keep;
+}
+bool region_archive_map_snapshot_take_record(struct region_map_snapshot* s,
+	uint8_t** record, size_t* len) {
+	if(!s || !record || !len || region_map_pending(s) || !s->record) return false;
+	*record = s->record;
+	*len = s->record_n;
+	s->record = NULL;
+	s->record_n = 0;
+	return true;
+}
+
+uint32_t region_archive_map_path_hash(const char* path) {
+	return region_path_hash(path);
+}
+uint32_t region_archive_map_snapshot_epoch(void) {
+	return __atomic_load_n(&s_map_worker_epoch, __ATOMIC_ACQUIRE);
+}
+void region_archive_map_snapshot_observe(
+	void (*invalidate)(uint32_t, w_coord_t, w_coord_t)) {
+	s_map_invalidate = invalidate;
+}
+bool region_archive_map_snapshot_warmup(void) {
+	return !s_io_stopping && region_io_start();
+}
+struct region_map_snapshot* region_archive_map_snapshot_create(void) {
+	if(s_map_snapshot) return NULL;
+	struct region_map_snapshot* s = mem2_alloc_strict_tagged(sizeof(*s), MEM2_T_REGION);
+	if(s) memset(s, 0, sizeof(*s));
+	s_map_snapshot = s;
+	return s;
+}
+static bool region_map_pending(const struct region_map_snapshot* s) {
+	return s && s->submitted
+		&& __atomic_load_n(&s->op.state, __ATOMIC_ACQUIRE) == RIO_OP_QUEUED;
+}
+static uint32_t region_map_pin_skip(const struct region_archive* ra,
+	uint32_t offset, uint32_t sectors) {
+	const struct region_map_snapshot* s = s_map_snapshot;
+	if(region_map_pending(s) && !s->compressed && !s->cold
+	   && s->path_hash == ra->path_hash && (s->value & 255u)) {
+		uint32_t start = s->value >> 8, end = start + (s->value & 255u);
+		if(offset < end && start < offset + sectors) return end;
+	}
+	return offset;
+}
+static void region_map_cancel_hash(uint32_t hash) {
+	struct region_map_snapshot* s = s_map_snapshot;
+	/* Opening/recovering ordinary terrain must never wait for a map query.
+	 * Permit the race and reject its result, before any cache publication. */
+	if(s && s->submitted && s->cold && (!hash || s->path_hash == hash))
+		__atomic_fetch_add(&s_map_cold_epoch, 1u, __ATOMIC_RELEASE);
+}
+union region_map_alloc_header { long double align; size_t bytes; };
+static voidpf region_map_zalloc(voidpf ctx, uInt items, uInt size) {
+	struct region_map_snapshot* s = ctx;
+	if(size && items > (SIZE_MAX - sizeof(union region_map_alloc_header)) / size)
+		return NULL;
+	size_t bytes = (size_t)items * size + sizeof(union region_map_alloc_header);
+	if(bytes > 64u * 1024u - s->zlib_bytes) return NULL;
+	union region_map_alloc_header* p = mem2_alloc_strict_tagged(bytes, MEM2_T_REGION);
+	if(!p) return NULL;
+	p->bytes = bytes;
+	__atomic_fetch_add(&s->zlib_bytes, (uint32_t)bytes, __ATOMIC_RELAXED);
+	return p + 1;
+}
+static void region_map_zfree(voidpf ctx, voidpf address) {
+	struct region_map_snapshot* s = ctx;
+	if(!address) return;
+	union region_map_alloc_header* p = (union region_map_alloc_header*)address - 1;
+	__atomic_fetch_sub(&s->zlib_bytes, (uint32_t)p->bytes, __ATOMIC_RELAXED);
+	mem2_free_sized(p, p->bytes);
+}
+static bool region_map_parse(struct region_map_snapshot* s, uint8_t type) {
+	struct region_block_reader* r = &s->reader;
+	r->nodes = 1;
+	r->inflate.zalloc = region_map_zalloc;
+	r->inflate.zfree = region_map_zfree;
+	r->inflate.opaque = s;
+	if(inflateInit2(&r->inflate, type == 1 ? MAX_WBITS + 16 : MAX_WBITS) != Z_OK)
+		return false;
+	memset(&s->capture, 0, sizeof(s->capture));
+	s->capture.ids = s->ids;
+	s->capture.heights = s->heights;
+	uint8_t root, trailing;
+	bool ok = region_block_reader_u8(r, &root) && root == TAG_COMPOUND
+		&& region_block_reader_empty_root_name(r)
+		&& region_block_parse_compound(r, REGION_BLOCK_CONTEXT_ROOT,
+			&s->capture, 1);
+	if(ok && (region_block_reader_u8(r, &trailing) || r->failed
+		|| !r->stream_end || r->compressed_remaining || r->inflate.avail_in))
+		ok = false;
+	inflateEnd(&r->inflate);
+	const struct region_block_capture* c = &s->capture;
+	/* RetroMCP b1.7.3 server ChunkLoader.java:155,159 restores saved Blocks
+	 * and HeightMap; ItemMap.java:85 samples that exact height map. */
+	return ok && c->level_seen && c->level_valid && c->x_seen && c->x_valid
+		&& c->x == s->x && c->z_seen && c->z_valid && c->z == s->z
+		&& c->blocks_seen && c->blocks_valid
+		&& c->heights_seen && c->heights_valid;
+}
+/* A healthy retired v3 sidecar is inert. A newer record still needs ordinary
+ * owner recovery; read-only map queries must not choose its partial header. */
+static int region_map_open_read(const char* path) {
+#ifdef _WIN32
+	return open(path, O_RDONLY | O_BINARY);
+#else
+	return open(path, O_RDONLY);
+#endif
+}
+static bool region_map_journal_safe(struct region_map_snapshot* s) {
+	snprintf(s->sidecar, sizeof(s->sidecar), "%s.idx", s->path);
+	int fd = region_map_open_read(s->sidecar);
+	if(fd < 0) return errno == ENOENT;
+	uint8_t head[REGION_JOURNAL_HEAD + REGION_JOURNAL_REC_HEAD];
+	int n = read(fd, head, sizeof(head));
+	bool ok = n >= REGION_JOURNAL_HEAD + 4
+		&& !memcmp(head, REGION_JOURNAL_MAGIC, 8)
+		&& (conv_u32_native(head + 8) ^ conv_u32_native(head + 12)) == UINT32_MAX;
+	if(ok && !memcmp(head + REGION_JOURNAL_HEAD, "CWRC", 4))
+		ok = n == (int)sizeof(head)
+			&& conv_u32_native(head + REGION_JOURNAL_HEAD + 8)
+				<= conv_u32_native(head + 8);
+	if(close(fd)) ok = false;
+	return ok;
+}
+static bool region_map_run(void* ctx) {
+	struct region_map_snapshot* s = ctx;
+	if(s->cold && !s->compressed && s->cold_epoch
+	   != __atomic_load_n(&s_map_cold_epoch, __ATOMIC_ACQUIRE)) return true;
+	memset(&s->reader, 0, sizeof(s->reader));
+	bool ok = false;
+	int fd = -1;
+	if(s->compressed) {
+		s->reader.memory = s->compressed;
+		s->reader.compressed_remaining = s->compressed_n;
+		ok = region_map_parse(s, 2);
+		if(ok && s->keep_record) {
+			/* frame the owner-supplied payload exactly as the file would */
+			s->record_n = s->compressed_n + 5;
+			s->record = mem2_alloc_strict_tagged(s->record_n, MEM2_T_REGION);
+			if(s->record) {
+				conv_native_u32((uint32_t)s->compressed_n + 1, s->record);
+				s->record[4] = 2;
+				memcpy(s->record + 5, s->compressed, s->compressed_n);
+			} else
+				s->record_n = 0;
+		}
+	} else if(!s->cold && !s->value) {
+		s->result = REGION_ARCHIVE_READ_ABSENT;
+		return true;
+	} else {
+		if(s->cold) {
+			/* Recovery owns journal replay/rollback. A query must never expose
+			 * an uncertain header or mutate the world to make it readable. */
+			struct stat journal;
+			if(!region_map_journal_safe(s)) return true;
+			snprintf(s->sidecar, sizeof(s->sidecar), "%s.idx_new", s->path);
+			if(!stat(s->sidecar, &journal) || errno != ENOENT) return true;
+		}
+		fd = region_map_open_read(s->path);
+		if(fd < 0) {
+			if(s->cold && errno == ENOENT) s->result = REGION_ARCHIVE_READ_ABSENT;
+			return true;
+		}
+		uint32_t value = s->value;
+		uint8_t header[5];
+		struct stat file_stat;
+		if(fstat(fd, &file_stat) || file_stat.st_size < 2 * REGION_SECTOR_SIZE)
+			goto done;
+		if(s->cold) {
+			size_t index = (s->x & (REGION_SIZE - 1))
+				+ (s->z & (REGION_SIZE - 1)) * REGION_SIZE;
+			if(lseek(fd, (long)index * 4, SEEK_SET) < 0
+			   || read(fd, header, 4) != 4) goto done;
+			value = conv_u32_native(header);
+			if(!value) {
+				s->result = REGION_ARCHIVE_READ_ABSENT;
+				goto done;
+			}
+		}
+		uint32_t offset = value >> 8, sectors = value & 255u;
+		if(offset < 2 || !sectors || offset > (uint32_t)(LONG_MAX / REGION_SECTOR_SIZE)
+		   || (uint64_t)(offset + sectors) * REGION_SECTOR_SIZE
+				> (uint64_t)file_stat.st_size) goto done;
+		if(s->cold) {
+			/* Open's salvage would reject conflicting ownership. A read-only
+			 * query refuses overlaps rather than guessing which claim survives. */
+			if(lseek(fd, 0, SEEK_SET) < 0) goto done;
+			size_t selected = (s->x & (REGION_SIZE - 1))
+				+ (s->z & (REGION_SIZE - 1)) * REGION_SIZE;
+			for(size_t base = 0; base < REGION_SIZE * REGION_SIZE; base += 256) {
+				if(read(fd, s->reader.compressed, 1024) != 1024) goto done;
+				for(size_t k = 0; k < 256; k++) {
+					uint32_t other = conv_u32_native(s->reader.compressed + k * 4);
+					uint32_t start = other >> 8, count = other & 255u;
+					if(base + k != selected && start >= 2 && count
+					   && start < offset + sectors && offset < start + count)
+						goto done;
+				}
+			}
+		}
+		if(lseek(fd, (long)offset * REGION_SECTOR_SIZE, SEEK_SET) < 0
+		   || read(fd, header, sizeof(header)) != (int)sizeof(header)) goto done;
+		uint32_t length = conv_u32_native(header);
+		if(length < 2 || length > sectors * REGION_SECTOR_SIZE - 4u
+		   || (header[4] != 1 && header[4] != 2)) goto done;
+		if(s->keep_record) {
+			/* MAPFILL S2 r3: read the whole framed record once (one read of
+			 * the record's own size, off the tick) and parse it from memory;
+			 * the owner installs the chunk from this copy later. */
+			s->record_n = (size_t)length + 4;
+			s->record = mem2_alloc_strict_tagged(s->record_n, MEM2_T_REGION);
+			if(!s->record) {
+				s->record_n = 0;
+				goto done;
+			}
+			memcpy(s->record, header, 5);
+			size_t want = length - 1, got = 0;
+			while(got < want) {
+				int n = read(fd, s->record + 5 + got, want - got);
+				if(n <= 0) break;
+				got += (size_t)n;
+			}
+			if(got != want) goto done;
+			s->reader.memory = s->record + 5;
+			s->reader.compressed_remaining = want;
+			ok = region_map_parse(s, header[4]);
+		} else {
+			s->reader.map_io = true;
+			s->reader.map_fd = fd;
+			s->reader.compressed_remaining = length - 1;
+			ok = region_map_parse(s, header[4]);
+		}
+	}
+done:
+	if(fd >= 0 && close(fd)) {
+		ok = false;
+		s->result = REGION_ARCHIVE_READ_ERROR;
+	}
+	if(s->cold && !s->compressed && s->cold_epoch
+	   != __atomic_load_n(&s_map_cold_epoch, __ATOMIC_ACQUIRE)) ok = false;
+	if(ok) {
+		if(s->transform) s->transform(s->ids, s->heights, s->ctx);
+		s->result = REGION_ARCHIVE_READ_OK;
+	} else if(s->record) {
+		mem2_free_sized(s->record, s->record_n);
+		s->record = NULL;
+		s->record_n = 0;
+	}
+	/* Map read errors are query results, not failed save publications. */
+	return true;
+}
+bool region_archive_map_snapshot_submit(struct region_map_snapshot* s,
+	struct region_archive* ra, const char* path, w_coord_t x, w_coord_t z,
+	const struct buffer* raw_zlib, region_map_snapshot_transform transform,
+	void* ctx) {
+	if(!s || s != s_map_snapshot || s->submitted || !s_io_started
+	   || s_io_stopping || s_rio_owned >= REGION_IO_OPS_MAX) return false;
+	if(ra) {
+		region_archive_assert_owner(ra);
+		if(CHUNK_REGION_COORD(x) != ra->x || CHUNK_REGION_COORD(z) != ra->z)
+			return false;
+		if(!raw_zlib) {
+			struct thread_mutex_guard guard;
+			if(!thread_mutex_try_guard(&s_io_lock, &guard)) return false;
+			bool ready = ra->io_state == RIO_IDLE;
+			thread_mutex_release_guard(&s_io_lock, &guard);
+			if(!ready) return false;
+		}
+		path = string_get_cstr(ra->file_name);
+	}
+	if(!path || strlen(path) >= sizeof(s->path)) return false;
+	s->path_hash = region_path_hash(path);
+	if(!ra && !raw_zlib) {
+		/* An owner must supply its live index: disk headers can lag a batch. */
+		if(s_open_regions_overflow) return false;
+		for(size_t k = 0; k < REGION_OPEN_TABLE_MAX; k++)
+			if(s_open_regions[k].count && s_open_regions[k].hash == s->path_hash)
+				return false;
+	}
+	s->value = ra ? ra->offsets[(x & (REGION_SIZE - 1))
+		+ (z & (REGION_SIZE - 1)) * REGION_SIZE] : 0;
+	const struct region_io_op* queued = ra && !raw_zlib
+		? rio_find_write(ra, s->value) : NULL;
+	const struct buffer* bytes = raw_zlib ? raw_zlib : queued ? &queued->data : NULL;
+	if(ra && !bytes && ra->rio_dead_seen)
+		return false;
+	if(bytes) {
+		if(!bytes->data || !bytes->len || bytes->len > REGION_MAP_RECORD_MAX)
+			return false;
+		s->compressed = mem2_alloc_strict_tagged(bytes->len, MEM2_T_REGION);
+		if(!s->compressed) return false;
+		s->compressed_n = bytes->len;
+		memcpy(s->compressed, bytes->data, bytes->len);
+	}
+	strcpy(s->path, path);
+	s->x = x; s->z = z; s->cold = !ra;
+	s->cold_epoch = __atomic_load_n(&s_map_cold_epoch, __ATOMIC_ACQUIRE);
+	s->transform = transform; s->ctx = ctx;
+	s->result = REGION_ARCHIVE_READ_ERROR;
+	memset(&s->op, 0, sizeof(s->op));
+	s->op.kind = RIO_OP_CALL;
+	s->op.call = region_map_run;
+	s->op.ctx = s;
+	s->op.job_slot = -1;
+	struct thread_mutex_guard guard;
+	if(!thread_mutex_try_guard(&s_io_lock, &guard)) goto refused;
+	if(s_io_stopping) {
+		thread_mutex_release_guard(&s_io_lock, &guard);
+		goto refused;
+	}
+	s->submitted = true;
+	assert(!s->record);
+	s_rio_owned++;
+	if(s_rio_q_tail) s_rio_q_tail->next = &s->op;
+	else s_rio_q_head = &s->op;
+	s_rio_q_tail = &s->op;
+	s_rio_incomplete++;
+	thread_cond_broadcast(&s_io_wake);
+	thread_mutex_release_guard(&s_io_lock, &guard);
+	return true;
+refused:
+	if(s->compressed) mem2_free_sized(s->compressed, s->compressed_n);
+	s->compressed = NULL; s->compressed_n = 0;
+	return false;
+}
+bool region_archive_map_snapshot_poll(const struct region_map_snapshot* s,
+	enum region_archive_read_result* result) {
+	if(!s || !s->submitted || region_map_pending(s)) return false;
+	if(result) *result = s->cold && !s->compressed
+		&& s->cold_epoch != __atomic_load_n(&s_map_cold_epoch, __ATOMIC_ACQUIRE)
+		? REGION_ARCHIVE_READ_ERROR : s->result;
+	return true;
+}
+bool region_archive_map_snapshot_release(struct region_map_snapshot* s) {
+	if(!s || region_map_pending(s)) return false;
+	if(s->submitted) { assert(s_rio_owned); s_rio_owned--; }
+	if(s->compressed) mem2_free_sized(s->compressed, s->compressed_n);
+	s->compressed = NULL; s->compressed_n = 0; s->submitted = false;
+	if(s->record) mem2_free_sized(s->record, s->record_n);
+	s->record = NULL; s->record_n = 0; s->keep_record = false;
+	return true;
+}
+size_t region_archive_map_snapshot_bytes(const struct region_map_snapshot* s) {
+	return s ? sizeof(*s) + s->compressed_n + s->record_n
+		+ __atomic_load_n(&s->zlib_bytes, __ATOMIC_RELAXED) : 0;
+}
+size_t region_archive_map_snapshot_limit_bytes(void) {
+	return sizeof(struct region_map_snapshot) + REGION_MAP_RECORD_MAX + 64u * 1024u;
+}
+void region_archive_map_snapshot_destroy(struct region_map_snapshot* s) {
+	if(!s) return;
+	assert(s == s_map_snapshot);
+	if(region_map_pending(s)) rio_wait_op(&s->op);
+	(void)region_archive_map_snapshot_release(s);
+	s_map_snapshot = NULL;
+	mem2_free_sized(s, sizeof(*s));
+}
+
 bool region_archive_logical_file_size(const char* path, unsigned long* bytes) {
 	if(!s_rio_enabled || !path)
 		return false;
@@ -5754,6 +7248,32 @@ uint64_t region_archive_chunk_job(const struct region_archive* ra, w_coord_t x,
 }
 
 #ifdef CAVEWII_REGION_ARCHIVE_TEST
+/* WII1 test seam: make `ra` look like its publication is in flight (the
+ * helper owns it: io_state QUEUED) for `ms` milliseconds, then release it
+ * from a helper thread exactly as a finished publication would (IDLE +
+ * broadcast). region_io_wait callers block for that long; the map's path
+ * must not call one. PC publications are synchronous in the test rigs, so a
+ * real in-flight state cannot be produced by a save there. */
+static struct { struct thread thread; struct region_archive* ra; unsigned ms; } s_test_busy;
+static void* region_test_busy_release(void* ctx) {
+	(void)ctx;
+	thread_msleep(s_test_busy.ms);
+	thread_mutex_lock(&s_io_lock);
+	s_test_busy.ra->io_state = RIO_IDLE;
+	thread_cond_broadcast(&s_io_idle);
+	thread_mutex_unlock(&s_io_lock);
+	return NULL;
+}
+bool region_archive_test_handle_busy(struct region_archive* ra, unsigned ms) {
+	if(!ra || !region_io_start())
+		return false;
+	thread_mutex_lock(&s_io_lock);
+	ra->io_state = RIO_QUEUED;
+	thread_mutex_unlock(&s_io_lock);
+	s_test_busy.ra = ra;
+	s_test_busy.ms = ms;
+	return thread_create(&s_test_busy.thread, region_test_busy_release, NULL, 64);
+}
 void region_archive_test_io_hold(bool hold) {
 	if(!region_io_start())
 		return;
@@ -5780,6 +7300,13 @@ static bool region_archive_commit_buffer(struct region_archive* ra,
 	assert(CHUNK_REGION_COORD(x) == ra->x && CHUNK_REGION_COORD(z) == ra->z);
 	if(s_rio_enabled)
 		return rio_commit_buffer(ra, x, z, res);
+	/* CKPT-ORDER: the checkpoint's undo journal takes the stored record of
+	 * this slot before anything of the new one exists. A refusal writes
+	 * nothing, like any other failed commit. */
+	if(s_undo_before_write && !s_undo_before_write(ra, x, z)) {
+		ra->next_write_canonical = false;
+		return false;
+	}
 	/* Consume-once: region_archive_set_chunk arms this immediately before the
 	 * call when the record it built is a canonical one. Every OTHER writer that
 	 * reaches this function -- the legacy migrations, the wall-sign stamp, the
@@ -6006,21 +7533,10 @@ static bool region_archive_commit_buffer(struct region_archive* ra,
 	return success;
 }
 
-// Uncompressed per-chunk NBT payload size hint for nbt_dump_compressed_hint
-// below (T1, 2026-09-01, source/cNBT/buffer.c). The five Level byte arrays
-// alone total Blocks (CHUNK_SIZE*CHUNK_SIZE*WORLD_HEIGHT) + 3x that/2
-// (Data/SkyLight/BlockLight) + HeightMap (CHUNK_SIZE*CHUNK_SIZE) -- 82176
-// bytes for the current 16x16x128 chunk shape -- plus NBT tag/name overhead
-// and whatever TileEntities/Entities the chunk holds. The +4096 covers the
-// tag overhead and the common case (few or no tile entities) in ONE
-// allocation; nbt_dump_binary_hint/buffer_reserve_exact still degrade
-// safely, and buffer_append still grows further via realloc, if an
-// unusually tile-entity-heavy chunk exceeds this -- it is a size HINT, not
-// a hard cap, so it cannot change what gets written, only how many
-// allocations it costs. See tests/test_nbt_buffer_size_hint.c for the
-// byte-identical-output proof (a chunk-shaped tree dumped both with and
-// without a hint) and test_region_multichunk_read_equiv.c for the
-// unaffected real chunk-save/load round trip through this exact call site.
+// Five Level byte arrays total 82176 bytes for a 16x16x128 chunk.
+// Tag/name overhead and ordinary tile entities fit in the extra 4096 bytes.
+// Serialization borrows a reusable strict MEM2 slab; larger valid payloads
+// grow in fixed steps, preserving the exact dump bytes and tag order.
 #define REGION_CHUNK_NBT_SIZE_HINT                                           \
 	(CHUNK_SIZE * CHUNK_SIZE * WORLD_HEIGHT                                  \
 	 + 3 * (CHUNK_SIZE * CHUNK_SIZE * WORLD_HEIGHT / 2)                      \
@@ -6035,41 +7551,16 @@ void region_archive_save_zlib_level_configure(int level) {
 }
 
 static struct buffer region_payload_compress(struct buffer input) {
-	/* Keep the original default codec, output calls and errors. */
-	if(s_save_zlib_level == 6)
-		return nbt_compress_binary(input.data, input.len, STRAT_INFLATE);
-	struct buffer output = BUFFER_INIT;
-	errno = NBT_OK;
-	if((!input.data && input.len) || input.len > UINT_MAX)
-		return (errno = NBT_ERR), BUFFER_INIT;
-	z_stream stream = {.next_in = input.data, .avail_in = (uInt)input.len};
-	if(deflateInit2(&stream, s_save_zlib_level, Z_DEFLATED, 15, 8,
-		Z_DEFAULT_STRATEGY) != Z_OK) return (errno = NBT_EZ), BUFFER_INIT;
-	for(;;) {
-		if(buffer_reserve(&output, output.len + 4096)) {
-			errno = NBT_EMEM; break;
-		}
-		stream.next_out = output.data + output.len; stream.avail_out = 4096;
-		int status = deflate(&stream, Z_FINISH);
-		output.len += 4096 - stream.avail_out;
-		if(status == Z_STREAM_END) {
-			(void)deflateEnd(&stream); return output;
-		}
-		if(status != Z_OK || stream.avail_out == 4096) {
-			errno = NBT_EZ; break;
-		}
-	}
-	(void)deflateEnd(&stream); buffer_free(&output); return BUFFER_INIT;
+    return nbt_compress_binary_level(input.data, input.len, STRAT_INFLATE,
+        s_save_zlib_level);
 }
 static struct buffer region_payload_dump(const nbt_node* tree) {
-	if(s_save_zlib_level == 6)
-		return nbt_dump_compressed_hint(tree, STRAT_INFLATE, REGION_CHUNK_NBT_SIZE_HINT);
-	struct buffer input = nbt_dump_binary_hint(tree, REGION_CHUNK_NBT_SIZE_HINT);
-	if(!input.data) return BUFFER_INIT;
-	struct buffer output = region_payload_compress(input);
-	int codec_errno = errno;
-	buffer_free(&input); errno = codec_errno;
-	return output;
+    struct buffer input = nbt_dump_binary_pooled(tree, REGION_CHUNK_NBT_SIZE_HINT);
+    if(!input.data) return BUFFER_INIT;
+    struct buffer output = region_payload_compress(input);
+    int codec_errno = errno;
+    buffer_free(&input); errno = codec_errno;
+    return output;
 }
 /* region_payload_dump, handing the serialized input back to the caller.
  * Same bytes: nbt_dump_compressed_hint IS nbt_dump_binary_hint followed by
@@ -6077,7 +7568,7 @@ static struct buffer region_payload_dump(const nbt_node* tree) {
  * the default level; other levels already take exactly this two-step path. */
 static struct buffer region_payload_dump_keep(const nbt_node* tree,
 	struct buffer* kept) {
-	*kept = nbt_dump_binary_hint(tree, REGION_CHUNK_NBT_SIZE_HINT);
+	*kept = nbt_dump_binary_pooled(tree, REGION_CHUNK_NBT_SIZE_HINT);
 	if(!kept->data) return BUFFER_INIT;
 	struct buffer output = region_payload_compress(*kept);
 	return output;
@@ -6119,7 +7610,7 @@ static voidpf region_codec_alloc(voidpf opaque, uInt items, uInt size) {
 		return NULL;
 	size_t bytes = (size_t)items * size + sizeof(union region_codec_alloc_header);
 	if(bytes > REGION_ENCODE_ZLIB_BUDGET - c->zlib_bytes) return NULL;
-	union region_codec_alloc_header* p = mem2_alloc_strict(bytes);
+	union region_codec_alloc_header* p = mem2_alloc_strict_tagged(bytes, MEM2_T_REGION);
 	if(!p) return NULL;
 	p->bytes = bytes; c->zlib_bytes += bytes;
 	return p + 1;
@@ -6188,7 +7679,7 @@ static void region_readback_arm(struct region_encode_cache* c,
 	if(!bytes->data || !bytes->len) return;
 	if(c->rb_cap < bytes->len) {
 		if(c->rb) mem2_free_sized(c->rb, c->rb_cap);
-		c->rb = mem2_alloc_strict(bytes->len);
+		c->rb = mem2_alloc_strict_tagged(bytes->len, MEM2_T_REGION);
 		c->rb_cap = c->rb ? bytes->len : 0;
 		if(!c->rb) return;
 	}
@@ -6208,8 +7699,9 @@ static void region_readback_arm(struct region_encode_cache* c,
  * entry still names the very record whose uncompressed bytes we hold:
  * same handle instance (token), same entry and value, no index change since
  * (every store clears the token), no failure anywhere since, a healthy
- * stream. Then nbt_parse_compressed(stored payload) == nbt_parse(rb) byte
- * for byte, including the retained scope image. NULL = use the disk path. */
+ * stream. The memo bytes stay immutable until the original tree is freed,
+ * before disarm/re-arm below. Borrow its exact scope image for preflight.
+ * NULL = use the disk path. */
 static nbt_node* region_readback_memo(struct region_encode_cache* c,
 	struct region_archive* ra, w_coord_t x, w_coord_t z, size_t index) {
 	if(!c || !c->rb_token || c->rb_ra != ra || c->rb_index != index
@@ -6221,7 +7713,7 @@ static nbt_node* region_readback_memo(struct region_encode_cache* c,
 		return NULL;
 	tps_note(region_tps_observe, TPS_ENTER, TPS_REGION_PARSE);
 	ptime_t parse_start = region_work_start();
-	nbt_node* chunk = nbt_parse(c->rb, c->rb_n);
+	nbt_node* chunk = nbt_parse_borrowed(c->rb, c->rb_n);
 	region_work_end(1, parse_start);
 	tps_note(region_tps_observe, TPS_LEAVE, TPS_REGION_PARSE);
 	if(!chunk) return NULL; /* OOM: the ordinary read decides */
@@ -6254,20 +7746,23 @@ static struct buffer region_checkpoint_compress(struct buffer input,
 		   && !memcmp(input.data, c->slot[k].input, REGION_ENCODE_PREFIX)) break;
 	const bool hit = k < REGION_ENCODE_CACHE_SLOTS;
 	z_stream stream = {0};
-	struct buffer output = BUFFER_INIT;
+	struct buffer output = buffer_pool_acquire(compressBound(input.len) + 4096u);
+	if(!output.data) return (errno = NBT_EMEM), BUFFER_INIT;
 	if(hit) {
-		if(deflateCopy(&stream, &c->slot[k].prefix) != Z_OK)
-			return region_payload_compress(input);
+		if(deflateCopy(&stream, &c->slot[k].prefix) != Z_OK) {
+			buffer_free(&output); return region_payload_compress(input);
+		}
 		if(buffer_append(&output, c->slot[k].prefix_output, c->slot[k].prefix_output_n)) {
-			(void)deflateEnd(&stream);
+			(void)deflateEnd(&stream); buffer_free(&output);
 			return region_payload_compress(input);
 		}
 	} else {
 		k = c->next;
 		region_encode_cache_slot_free(c, k); /* make room BEFORE the working state */
 		stream.zalloc = region_codec_alloc; stream.zfree = region_codec_free; stream.opaque = c;
-		if(deflateInit2(&stream, s_save_zlib_level, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY) != Z_OK)
-			return region_payload_compress(input);
+		if(deflateInit2(&stream, s_save_zlib_level, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+			buffer_free(&output); return region_payload_compress(input);
+		}
 		stream.next_in = input.data; stream.avail_in = REGION_ENCODE_PREFIX;
 		do {
 			if(buffer_reserve(&output, output.len + 4096)) goto failed;
@@ -6280,7 +7775,7 @@ static struct buffer region_checkpoint_compress(struct buffer input,
 		   && deflateCopy(&c->slot[k].prefix, &stream) == Z_OK) {
 			c->slot[k].prefix_live = true;
 			c->slot[k].level = s_save_zlib_level;
-			c->slot[k].prefix_output = mem2_alloc_strict(output.len);
+			c->slot[k].prefix_output = mem2_alloc_strict_tagged(output.len, MEM2_T_REGION);
 			if(c->slot[k].prefix_output) {
 				memcpy(c->slot[k].prefix_output, output.data, output.len);
 				c->slot[k].prefix_output_n = output.len;
@@ -6308,8 +7803,8 @@ static struct buffer region_checkpoint_compress(struct buffer input,
 		if(c->slot[k].output) mem2_free_sized(c->slot[k].output, c->slot[k].output_n);
 		c->slot[k].input = NULL; c->slot[k].output = NULL;
 		c->slot[k].input_n = c->slot[k].output_n = 0;
-		uint8_t* key = mem2_alloc_strict(input.len);
-		uint8_t* value = mem2_alloc_strict(output.len);
+		uint8_t* key = mem2_alloc_strict_tagged(input.len, MEM2_T_REGION);
+		uint8_t* value = mem2_alloc_strict_tagged(output.len, MEM2_T_REGION);
 		if(key && value) {
 			memcpy(key, input.data, input.len); memcpy(value, output.data, output.len);
 			c->slot[k].input = key; c->slot[k].input_n = input.len;
@@ -6321,8 +7816,10 @@ static struct buffer region_checkpoint_compress(struct buffer input,
 			region_encode_cache_slot_free(c, k);
 		}
 	} else region_encode_cache_slot_free(c, k);
-	errno = NBT_OK;
-	return output;
+	struct buffer owned = buffer_clone_exact(&output);
+	buffer_free(&output);
+	errno = owned.data ? NBT_OK : NBT_EMEM;
+	return owned;
 failed:
 	(void)deflateEnd(&stream);
 	buffer_free(&output);
@@ -6343,7 +7840,7 @@ static struct buffer region_checkpoint_encode(const nbt_node* tree,
 	 * owned candidate stays live through compression; only a fresh dump here
 	 * is ours to release. Never serialize the same tree twice in one save. */
 	struct buffer input = serialized ? *serialized
-		: nbt_dump_binary_hint(tree, REGION_CHUNK_NBT_SIZE_HINT);
+		: nbt_dump_binary_pooled(tree, REGION_CHUNK_NBT_SIZE_HINT);
 	if(!input.data) return BUFFER_INIT;
 	if(!*cache) *cache = calloc(1, sizeof **cache);
 	struct region_encode_cache* c = *cache;
@@ -6353,7 +7850,7 @@ static struct buffer region_checkpoint_encode(const nbt_node* tree,
 		uint8_t* copy = malloc(c->slot[k].output_n);
 		if(!copy) break; /* ordinary codec remains available */
 		memcpy(copy, c->slot[k].output, c->slot[k].output_n);
-		struct buffer output = {copy, c->slot[k].output_n, c->slot[k].output_n};
+		struct buffer output = {copy, c->slot[k].output_n, c->slot[k].output_n, 0};
 		c->hits++;
 		if(!serialized) *kept = input;
 		errno = NBT_OK;
@@ -6606,6 +8103,23 @@ static void region_lu_set(nbt_node* root, int64_t value) {
 		lu->payload.tag_long = value;
 }
 
+static bool region_archive_set_chunk_body(struct region_archive* ra,
+										  w_coord_t x, w_coord_t z,
+										  struct server_chunk* sc,
+										  const struct chunk_tile_entities* te,
+										  const struct chunk_entities* entities,
+										  struct buffer* out_record,
+										  struct region_encode_cache** cache,
+										  struct region_encode_cache** memo);
+/* SAVE-ON-CARVE-EMPTY: the whole save -- read-back, dump, deflate, record --
+ * runs inside the save scope, so every cNBT pool buffer and the codec state
+ * it needs come from the save reserve, never from the display-list carve.
+ * The scope is exclusive: saves are serialized on the region owner thread
+ * (region_archive_assert_owner); a save on another thread that cannot take it
+ * (or any save with no reserve held) runs the plain carve path as before.
+ * Guaranteed in the default mode. In deferred-I/O mode (off by default) the
+ * I/O worker's background level.dat write may hold the scope at the moment a
+ * chunk save starts; that one chunk save then takes the plain carve path. */
 static bool region_archive_set_chunk_impl(struct region_archive* ra,
 										  w_coord_t x, w_coord_t z,
 										  struct server_chunk* sc,
@@ -6614,7 +8128,22 @@ static bool region_archive_set_chunk_impl(struct region_archive* ra,
 										  struct buffer* out_record,
 										  struct region_encode_cache** cache,
 										  struct region_encode_cache** memo) {
+	const bool scoped = nbt_save_scope_begin();
+	bool ok = region_archive_set_chunk_body(ra, x, z, sc, te, entities,
+		out_record, cache, memo);
+	if(scoped) nbt_save_scope_end();
+	return ok;
+}
+static bool region_archive_set_chunk_body(struct region_archive* ra,
+										  w_coord_t x, w_coord_t z,
+										  struct server_chunk* sc,
+										  const struct chunk_tile_entities* te,
+										  const struct chunk_entities* entities,
+										  struct buffer* out_record,
+										  struct region_encode_cache** cache,
+										  struct region_encode_cache** memo) {
 	assert(ra && sc);
+	ra->last_save_recovered = false;
 	region_archive_assert_owner(ra);
 	assert(CHUNK_REGION_COORD(x) == ra->x && CHUNK_REGION_COORD(z) == ra->z);
 	(void)region_io_wait(ra, false);
@@ -6812,6 +8341,9 @@ static bool region_archive_set_chunk_impl(struct region_archive* ra,
 								  + (z & (REGION_SIZE - 1)) * REGION_SIZE);
 	/* Every existing scope, including native canonical chunks, is authoritative. */
 	nbt_node* original = NULL;
+	/* Disk preflight borrows this decode lease; memo hits borrow rb instead.
+	 * Both sources outlive original and every scope/unchanged check. */
+	struct buffer original_image = BUFFER_INIT;
 	bool exists = false;
 	bool ready = region_archive_contains(ra,x,z,&exists);
 	if(!ready)
@@ -6852,7 +8384,7 @@ static bool region_archive_set_chunk_impl(struct region_archive* ra,
 #endif
 	if(read_back && memo_ok && *memo)
 		original = region_readback_memo(*memo, ra, x, z, canon_index);
-	if(read_back && !original) original=region_archive_read_chunk_nbt(ra,x,z);
+	if(read_back && !original) original=region_archive_read_chunk_nbt(ra,x,z,true,&original_image);
 	/* region_record_is_zero is sector I/O (an fseek/fread of the chunk's own
 	 * record range), not CPU merge/preserve work, so it is resolved BEFORE the
 	 * PRESERVE window opens (round-3 fix round, item 4) -- otherwise the slot
@@ -6860,12 +8392,18 @@ static bool region_archive_set_chunk_impl(struct region_archive* ra,
 	 * reached when read_back is true and the read-back itself came back NULL
 	 * (an existing-but-unparseable record), so it costs nothing on the far
 	 * more common read_back-with-a-parsed-`original` path. */
+	enum region_archive_result readback_result = ra->result;
 	bool zero_record = (read_back && !original) ? region_record_is_zero(ra,x,z)
 												  : false;
 	tps_note(region_tps_observe, TPS_ENTER, TPS_REGION_PRESERVE);
 	ptime_t preserve_start = region_work_start();
+	enum item_nbt_scope_result scope = ITEM_NBT_SCOPE_OK;
 	if(read_back) {
-		ready = original ? item_nbt_scope_writable(original) : zero_record;
+		scope = original ? (region_recovery_fault(5) ? ITEM_NBT_SCOPE_OOM
+			: item_nbt_scope_check(original)) : ITEM_NBT_SCOPE_OK;
+		/* Restore the existing all-zero reserved-record exception, including
+		 * standalone worlds without a local entity snapshot. No NBT is lost. */
+		ready = original ? scope == ITEM_NBT_SCOPE_OK : zero_record;
 #ifdef CAVEWII_REGION_ARCHIVE_TEST
 		if(original && s_test_encode_reference) {
 			const unsigned char* image; size_t length;
@@ -6912,7 +8450,7 @@ static bool region_archive_set_chunk_impl(struct region_archive* ra,
 			   || !strcmp(n->name,"CaveWiiTileEntitiesComplete")) continue;
 			nbt_node* replacement;
 			if(!strcmp(n->name,"TileEntities"))
-				replacement=tile_entities_preserve(item_nbt_child(old_level,n->name),n,te,native,x,z);
+				replacement=tile_entities_preserve(item_nbt_child(old_level,n->name),n,te,native,x,z,sc->ids);
 			else if(!strcmp(n->name,"Entities"))
 				replacement=chunk_entities_preserve(item_nbt_child(old_level,n->name),n,entities,native,x,z);
 			else replacement=nbt_clone(n);
@@ -6925,6 +8463,35 @@ static bool region_archive_set_chunk_impl(struct region_archive* ra,
 			if(!ready && !failure_stage)
 				failure_stage = "preserve_replace";
 		}
+	}
+	/* T4 maintainer ruling: a proven preservation/content refusal may lose
+	 * stored-only tags/owners from active play ONLY after raw quarantine.
+	 * Healthy records keep the lossless merge. Complete fresh snapshots must
+	 * independently decode; COUNT_MISMATCH never excuses a missing row. */
+	bool recoverable = !ready && failure_stage && (
+		(!strcmp(failure_stage, "readback_parse") && readback_result == REGION_RESULT_CORRUPT)
+		|| (!strcmp(failure_stage, "preserve_scope") && scope == ITEM_NBT_SCOPE_MISMATCH));
+	if(!ready && failure_stage && !strcmp(failure_stage, "entity_preserve")) {
+		enum chunk_entities_preserve_fail why = chunk_entities_preserve_last_fail();
+		recoverable = why == CEP_NATIVE_UNSAFE || why == CEP_DUP_OWNER
+			|| why == CEP_IMPORTED_UNMATCHED || why == CEP_PINNED_MISMATCH;
+		/* The builder emits one row per snapshot entity. COUNT_MISMATCH is
+		 * an unresolved invariant violation and remains refusal, never
+		 * fallback. */
+	}
+	bool fresh_recovery = false;
+	if(recoverable && cw_complete && chunk_entities_fresh_valid(
+		&level_list_nodes[5], entities, x, z)
+	   && region_archive_quarantine(ra, x, z, failure_stage)) {
+		nbt_free(merged); merged = NULL;
+		nbt_free(original); original = NULL;
+		buffer_free(&original_image);
+		preserve = false;
+		fresh_recovery = true;
+		ready = true;
+		failure_stage = NULL;
+		if(memo && *memo) region_readback_disarm(*memo);
+		fprintf(stderr, "[chunk_recovery] fresh-save chunk=(%d,%d); stored-only owners/tags kept in quarantine\n", (int)x, (int)z);
 	}
 	/* THE SHORT-PATH PREDICATE (round 3): item_nbt_has_retained(merged) == false,
 	 * i.e. the merged tree holds no TAG_RAW_COMPOUND node and no compound
@@ -6968,7 +8535,7 @@ static bool region_archive_set_chunk_impl(struct region_archive* ra,
 		const unsigned char* image = NULL;
 		size_t image_len = 0;
 		if(item_nbt_scope_image(original, &image, &image_len)) {
-			candidate = nbt_dump_binary_hint(merged, REGION_CHUNK_NBT_SIZE_HINT);
+			candidate = nbt_dump_binary_pooled(merged, REGION_CHUNK_NBT_SIZE_HINT);
 #ifdef CAVEWII_REGION_ARCHIVE_TEST
 			if(s_test_encode_reference) {
 				buffer_free(&candidate);
@@ -7013,6 +8580,10 @@ static bool region_archive_set_chunk_impl(struct region_archive* ra,
 		if(!failure_stage)
 			failure_stage = "preserve_compare";
 	}
+	/* The compare is the last reader of the borrowed original image.
+	 * Return its decode lease before dump/output compression needs slots. */
+	nbt_free(original); original = NULL;
+	buffer_free(&original_image);
 	region_work_end(6, preserve_start);
 	tps_note(region_tps_observe, TPS_LEAVE, TPS_REGION_PRESERVE);
 	tps_save_callback census = __atomic_load_n(&region_tps_save, __ATOMIC_ACQUIRE);
@@ -7058,18 +8629,34 @@ static bool region_archive_set_chunk_impl(struct region_archive* ra,
 	 * build sentinels are still live; commit_buffer consumes and clears it. */
 	bool canonical_record
 		= !merged && !te_sentinel && !entity_sentinel && cw_complete;
-	nbt_free(merged); nbt_free(original);
+	nbt_free(merged);
 	tile_entities_build_free(te_arena);
 	chunk_entities_build_free(entity_arena);
 	tps_note(region_tps_observe, TPS_ENTER, TPS_REGION_COMMIT);
 	ptime_t commit_start = region_work_start();
 	ra->next_write_canonical = canonical_record;
+	/* SAVE-ON-CARVE-EMPTY: a record the caller RETAINS outlives this save, so
+	 * it leaves the save reserve first (an exact strict-MEM2 copy, the same
+	 * allocation buffer_clone_exact made before). Refused = this save fails
+	 * before anything is written, exactly as a refused record copy did. */
+	if(out_record && res.data && buffer_unreserve(&res)) {
+		fprintf(stderr, "[region_save] chunk=(%d,%d) retained record copy "
+						"refused (%zu bytes)\n", (int)x, (int)z, res.len);
+		buffer_free(&res);
+	}
 	/* G9 R19: a non-retaining save hands its record bytes to the deferred
-	 * write op instead of copying them (consume-once; ignored when off). */
-	s_rio_steal_next = out_record ? NULL : &res;
+	 * write op instead of copying them (consume-once; ignored when off).
+	 * Reserve bytes are never handed over: in deferred-I/O mode the op then
+	 * takes its existing non-stolen path and copies the record to a MEM1
+	 * malloc, where before this save's carve buffer was handed over. */
+	s_rio_steal_next = out_record || nbt_save_reserve_owns(res.data) ? NULL : &res;
 	bool success = ready && (skip_unchanged || (res.data && region_archive_commit_buffer(ra,x,z,&res)));
 	s_rio_steal_next = NULL;
 	ra->next_write_canonical = false;
+	/* A recovery notice claims a real save. Settle this rare replacement via
+	 * the SAME journal/retry machinery before reporting recovery success. */
+	if(success && fresh_recovery) success = region_archive_sync(ra);
+	ra->last_save_recovered = success && fresh_recovery;
 	if(!success) {
 		if(!failure_stage)
 			failure_stage = !ready ? "preserve"
@@ -7159,7 +8746,7 @@ bool region_archive_copy_pending_record(struct region_archive* ra, w_coord_t x,
 		unsigned char* bytes = malloc(queued->data.len);
 		if(!bytes) return false;
 		memcpy(bytes, queued->data.data, queued->data.len);
-		*out_record = (struct buffer){bytes, queued->data.len, queued->data.len};
+		*out_record = (struct buffer){bytes, queued->data.len, queued->data.len, 0};
 		return true;
 	}
 	uint8_t* bytes = NULL;
@@ -7168,13 +8755,13 @@ bool region_archive_copy_pending_record(struct region_archive* ra, w_coord_t x,
 	FILE* file = rio_record_file(ra, value >> 8,
 		(size_t)(value & 255) * REGION_SECTOR_SIZE);
 	bool ok = file && region_read_record(file, value >> 8, value & 255,
-		&bytes, &length, &type);
+		&bytes, &length, &type, NULL);
 	if(!rio_record_file_close(ra, file)) ok = false;
 	/* Pending CaveWii records are zlib; recommit_record supplies that framing. */
 	if(!ok || type != 2) { free(bytes); return false; }
 	memmove(bytes, bytes + 5, length - 1);
 	*out_record = (struct buffer){bytes, length - 1,
-		(size_t)(value & 255) * REGION_SECTOR_SIZE};
+		(size_t)(value & 255) * REGION_SECTOR_SIZE, 0};
 	return true;
 }
 
@@ -7202,6 +8789,132 @@ bool region_archive_recommit_record(struct region_archive* ra, w_coord_t x,
 	 * flag), exactly like every other raw commit. */
 	ra->next_write_canonical = false;
 	return region_archive_commit_buffer(ra, x, z, record);
+}
+
+bool region_archive_read_stored(struct region_archive* ra, w_coord_t x,
+	w_coord_t z, enum region_stored_kind* kind, struct buffer* out_record) {
+	assert(ra && kind && out_record);
+	region_archive_assert_owner(ra);
+	*out_record = BUFFER_INIT;
+	*kind = REGION_STORED_ABSENT;
+	bool exists = false;
+	/* contains() waits for the helper to leave the handle and answers from
+	 * the index; a coordinate outside this region is a caller error. */
+	if(s_rio_enabled || !ra->file
+	   || !region_archive_contains(ra, x, z, &exists))
+		return false;
+	if(!exists)
+		return true;
+	uint32_t value = ra->offsets[(x & (REGION_SIZE - 1))
+		+ (z & (REGION_SIZE - 1)) * REGION_SIZE];
+	uint8_t* bytes = NULL;
+	uint32_t length = 0;
+	uint8_t type = 0;
+	enum region_archive_result result = REGION_RESULT_TRANSIENT;
+	bool ok = region_read_record(ra->file, value >> 8, value & 255, &bytes,
+		&length, &type, &result);
+	clearerr(ra->file);
+	if(!ok) {
+		free(bytes);
+		if(result != REGION_RESULT_CORRUPT)
+			return false;
+		*kind = REGION_STORED_OPAQUE;
+		return true;
+	}
+	if(length < 2) {
+		free(bytes);
+		*kind = REGION_STORED_OPAQUE;
+		return true;
+	}
+	/* The framed record as stored: 4-byte length, the type byte, the payload
+	 * (length counts the type byte). Every type goes back as it was. */
+	(void)type;
+	*out_record = (struct buffer){bytes, (size_t)length + 4,
+		(size_t)(value & 255) * REGION_SECTOR_SIZE, 0};
+	*kind = REGION_STORED_RAW;
+	return true;
+}
+
+bool region_archive_restore_stored(struct region_archive* ra, w_coord_t x,
+	w_coord_t z, const uint8_t* framed, size_t len) {
+	assert(ra && framed);
+	region_archive_assert_owner(ra);
+	assert(CHUNK_REGION_COORD(x) == ra->x && CHUNK_REGION_COORD(z) == ra->z);
+	(void)region_io_wait(ra, false);
+	rio_reconcile(ra);
+	if(len < 6 || !ra->file || (ra->publish_blocked && !ra->batch_open))
+		return false;
+	struct buffer payload = {(unsigned char*)framed + 5, len - 5, len - 5, 0};
+	if(s_rio_enabled) /* deferred IO frames type 2 only */
+		return framed[4] == 2
+			&& region_archive_recommit_record(ra, x, z, &payload);
+	ra->next_write_canonical = false;
+	s_overwrite_type = framed[4];
+	bool ok = region_archive_commit_buffer(ra, x, z, &payload);
+	s_overwrite_type = 2;
+	return ok;
+}
+
+bool region_archive_remove_chunk(struct region_archive* ra, w_coord_t x,
+	w_coord_t z) {
+	assert(ra);
+	region_archive_assert_owner(ra);
+	assert(CHUNK_REGION_COORD(x) == ra->x && CHUNK_REGION_COORD(z) == ra->z);
+	(void)region_io_wait(ra, false);
+	rio_reconcile(ra);
+	if(s_rio_enabled || !ra->file || (ra->publish_blocked && !ra->batch_open))
+		return false;
+	/* Same order as region_archive_commit_buffer: a full batch publishes
+	 * before this delta joins it. */
+	if(ra->pending_count >= REGION_BATCH_MAX
+	   && !region_publish_pending_at(ra, RP_OVERFLOW, false))
+		return false;
+	FILE* f = ra->file;
+	if(!f)
+		return false;
+	size_t index = (size_t)((x & (REGION_SIZE - 1))
+		+ (z & (REGION_SIZE - 1)) * REGION_SIZE);
+	uint32_t old_data = ra->offsets[index];
+	if(old_data == 0)
+		return true; /* already absent */
+	ra->next_write_canonical = false;
+	bool joined = false;
+	for(size_t k = 0; k < ra->pending_count; k++)
+		if(ra->pending_index[k] == (uint16_t)index) {
+			joined = true;
+			ra->pending_canon[k] = false;
+			break;
+		}
+	if(!joined && ra->pending_count >= REGION_BATCH_MAX)
+		return false;
+	if(!joined) {
+		/* The on-disk index still names old_data: it is the journal's
+		 * before-image contribution and stays reserved until publication. */
+		ra->pending_index[ra->pending_count] = (uint16_t)index;
+		ra->pending_old[ra->pending_count] = old_data;
+		ra->pending_canon[ra->pending_count] = false;
+		ra->pending_count++;
+		if(!ra->cur_job)
+			ra->cur_job = s_job_next++;
+	}
+	ra->last_join_job = ra->cur_job;
+	region_offset_store(ra, index, 0);
+	uint32_t file_sectors;
+	unsigned long file_bytes;
+	bool ok = region_file_sector_count(f, &file_sectors, &file_bytes)
+		&& rebuild_occupied_list(ra, file_sectors, file_bytes, false);
+	if(!ok) {
+		if(!joined)
+			ra->pending_count--;
+		region_offset_store(ra, index, old_data);
+		clearerr(f);
+		if(region_file_sector_count(f, &file_sectors, &file_bytes))
+			rebuild_occupied_list(ra, file_sectors, file_bytes, false);
+		return false;
+	}
+	if(!ra->batch_open && !region_publish_pending_at(ra, RP_IMMEDIATE, false))
+		return false;
+	return true;
 }
 
 #define REGION_COLUMN_BLOCKS (CHUNK_SIZE * CHUNK_SIZE * WORLD_HEIGHT)
@@ -7318,7 +9031,7 @@ static bool region_wall_sign_inspect_chunk(
 	struct region_archive* ra, w_coord_t x, w_coord_t z,
 	struct wall_sign_metadata_evidence* evidence,
 	struct wall_sign_metadata_migration_stats* stats) {
-	nbt_node* chunk = region_archive_read_chunk_nbt(ra, x, z);
+	nbt_node* chunk = region_archive_read_chunk_nbt(ra, x, z, false, NULL);
 	if(!chunk)
 		return false;
 	stats->chunks_scanned++;
@@ -7372,7 +9085,7 @@ static bool region_wall_sign_inspect_chunk(
  * ordinary encoding would discard imported bytes before making any edits. */
 static nbt_node* region_migration_read_lossless(
 	struct region_archive* ra, w_coord_t x, w_coord_t z) {
-	nbt_node* chunk = region_archive_read_chunk_nbt(ra, x, z);
+	nbt_node* chunk = region_archive_read_chunk_nbt(ra, x, z, true, NULL);
 	nbt_node* exact = item_nbt_clone_lossless(chunk);
 	bool safe = chunk && exact && item_nbt_scope_writable(chunk)
 		&& item_nbt_equal(chunk, exact);
@@ -8400,7 +10113,7 @@ static bool region_survey_lossless(nbt_node* chunk) {
 		safe = false;
 	} else if(item_nbt_scope_image(chunk, &image, &image_len)) {
 		struct buffer dump
-			= nbt_dump_binary_hint(chunk, REGION_CHUNK_NBT_SIZE_HINT);
+			= nbt_dump_binary_pooled(chunk, REGION_CHUNK_NBT_SIZE_HINT);
 		safe = dump.data && dump.len == image_len
 			&& !memcmp(dump.data, image, image_len);
 		buffer_free(&dump);
@@ -8735,7 +10448,7 @@ void region_archive_migration_survey(string_t world_name,
 			region_work_end(0, read_start);
 			tps_note(region_tps_observe, TPS_LEAVE, TPS_REGION_READ);
 			nbt_node* chunk = read_ok
-				? region_record_parse(record, length, type, chunk_x, chunk_z)
+				? region_record_parse(record, length, type, chunk_x, chunk_z, true, NULL, NULL)
 				: NULL;
 			free(owned);
 			if(!chunk) {
@@ -8759,7 +10472,10 @@ void region_archive_migration_survey(string_t world_name,
 		}
 		if(!region_archive_destroy(&archive))
 			valid = false;
-		if(progress)
+		/* UI09 r2 (Sol R-UI09a P2-3): a file counts as checked only when
+		 * every chunk in it was read; an aborted read reports no more (the
+		 * last file's completion used to say 100% over unchecked chunks). */
+		if(progress && valid)
 			progress((uint32_t)((f + 1) * 1000u / n_files), ctx);
 	}
 	free(entries);

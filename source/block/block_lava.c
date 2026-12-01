@@ -63,7 +63,9 @@ getSideMask(struct block_info* this, enum side side, struct block_info* it) {
 
 static uint8_t getTextureIndex(struct block_info* this, enum side side) {
 	#ifdef GFX_FANCY_LIQUIDS
-	return TEXTURE_INDEX(2, 0);
+	/* b4968f5 BlockFluid.getBlockTextureFromSide: sides use flow. */
+	return (side == SIDE_TOP || side == SIDE_BOTTOM) ?
+		TEXTURE_INDEX(2, 0) : TEXTURE_INDEX(9, 0);
 	#else
 	return tex_atlas_lookup(TEXAT_LAVA_STATIC);
 	#endif

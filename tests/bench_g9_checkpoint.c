@@ -130,9 +130,9 @@ struct nbt_list* __real_chunk_entities_build(const struct chunk_entities*, void*
 struct nbt_list* __wrap_chunk_entities_build(const struct chunk_entities* e, void** a) {
 	FN_BEGIN(FN_ENB); struct nbt_list* r = __real_chunk_entities_build(e, a); FN_END(FN_ENB, e ? e->count : 0); return r;
 }
-nbt_node* __real_tile_entities_preserve(const nbt_node*, const nbt_node*, const struct chunk_tile_entities*, bool, int32_t, int32_t);
-nbt_node* __wrap_tile_entities_preserve(const nbt_node* o, const nbt_node* g, const struct chunk_tile_entities* c, bool nat, int32_t x, int32_t z) {
-	FN_BEGIN(FN_TEP); nbt_node* r = __real_tile_entities_preserve(o, g, c, nat, x, z); FN_END(FN_TEP, 0); return r;
+nbt_node* __real_tile_entities_preserve(const nbt_node*, const nbt_node*, const struct chunk_tile_entities*, bool, int32_t, int32_t, const uint8_t*);
+nbt_node* __wrap_tile_entities_preserve(const nbt_node* o, const nbt_node* g, const struct chunk_tile_entities* c, bool nat, int32_t x, int32_t z, const uint8_t* ids) {
+	FN_BEGIN(FN_TEP); nbt_node* r = __real_tile_entities_preserve(o, g, c, nat, x, z, ids); FN_END(FN_TEP, 0); return r;
 }
 nbt_node* __real_chunk_entities_preserve(const nbt_node*, const nbt_node*, const struct chunk_entities*, bool, w_coord_t, w_coord_t);
 nbt_node* __wrap_chunk_entities_preserve(const nbt_node* o, const nbt_node* g, const struct chunk_entities* c, bool nat, w_coord_t x, w_coord_t z) {

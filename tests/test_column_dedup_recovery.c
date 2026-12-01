@@ -38,7 +38,9 @@ static void step(struct server_local* s) {
 	ptime_t start = time_get();
 	while(!__atomic_load_n(&update_done, __ATOMIC_ACQUIRE)) {
 		clin_update_drain();
-		assert(time_diff_s(start, time_get()) < 10);
+		/* Hang guard only: host scheduling is not a server-update budget.
+		 * Completion and the bounded stream/handshake checks below prove progress. */
+		assert(time_diff_s(start, time_get()) < 300);
 		thread_msleep(1);
 	}
 	thread_join(&worker);
@@ -72,10 +74,10 @@ static void acknowledge(struct server_local* s) {
 static void exhaust_storage(struct server_local* s) {
 	struct column_view_stats before;
 	column_view_get_stats(&before);
-	/* Sixteen partially divergent snapshots consume every physical pool slot.
+	/* Partially divergent snapshots consume every physical pool slot.
 	 * Two base-equal columns then need private storage without releasing pages. */
 	struct chunk* victims[2];
-	for(unsigned n = 0; n < 18; n++) {
+	for(unsigned n = 0; n < 2 + (COLUMN_VIEW_POOL_PAGES + 127) / 128; n++) {
 		struct server_chunk* sc = dict_server_chunks_get(
 			s->world.chunks, S_CHUNK_ID(32 + n, 0));
 		server_world_begin_update(&s->world);
@@ -84,8 +86,9 @@ static void exhaust_storage(struct server_local* s) {
 		assert(slot);
 		clin_chunk_slot_copy_local(slot, sc);
 		if(n >= 2) {
-			for(unsigned i = 0; i < COLUMN_VIEW_POOL_PAGES / 16
-				* COLUMN_VIEW_PAGE_CELLS; i++) slot->ids[i] ^= 1;
+			unsigned pages = COLUMN_VIEW_POOL_PAGES - (n - 2) * 128;
+			if(pages > 128) pages = 128;
+			for(unsigned i = 0; i < pages * COLUMN_VIEW_PAGE_CELLS; i++) slot->ids[i] ^= 1;
 		}
 		memset(slot->grass_i, 0, 256); memset(slot->grass_j, 0, 256);
 		slot->piston_moving.count = 0;

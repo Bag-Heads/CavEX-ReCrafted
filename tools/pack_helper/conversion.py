@@ -238,7 +238,8 @@ def convert_image(data: bytes, asset_path: str, look: str = "crisp", *,
                               f"{scale_x}x across and {scale_y}x down")
     if scale_x not in entry["supported_scales"]:
         raise ConversionError("unsupported_dimensions", canonical,
-                              f"{canonical} is {shape}, a {scale_x}x size this layout does not support")
+                              f"{canonical} is {shape}, corresponding to {16 * scale_x}x textures; "
+                              "supported texture resolutions are 16x, 32x, 64x and 128x")
 
     image = _decode(data, canonical, conversion_map["limits"])
     effective_look = "crisp" if entry.get("look") == "crisp" else look

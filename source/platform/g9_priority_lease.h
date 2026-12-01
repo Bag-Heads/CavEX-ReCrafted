@@ -25,6 +25,12 @@ struct g9_tick_boost_stats {
 	uint32_t ticks, capped, rejected, max_us, last_us, over_cap;
 	uint32_t sender_sets, sender_fail, priority_sets;
 };
+/* MAPSNAP: one lock-free read of the tick boost's instants (lease clock, us),
+ * for the boost OWNER thread's diagnostics only. boosted/cap_at/cap_seq may be
+ * changed by the cap IRQ; start is written by the owner itself. */
+struct g9_tick_boost_instant {
+	uint32_t now_us, enabled, owner, boosted, start_us, cap_us, cap_seq, cap_at_us;
+};
 struct g9_priority_lease {
 	bool enabled, active, boosted, failed, waiting, parked, cancelled;
 	uint32_t pops;

@@ -276,6 +276,83 @@ static void test_ir_look_tracking(void) {
 	puts("R5 PASS: IR dead zone, bounded turning, recenter, tracking loss and reacquisition");
 }
 
+/* SPLITHUD-S (HAND-CROSSHAIR F4): with controls.wiimote_ir_look on, the
+ * up/down neutral band is measured inside each player's own half. Pointer
+ * rows of a 480-row screen; P1 pane = rows 0..239, P2 = 240..479. The band
+ * is where input_ir_look's 0.2 dead zone holds: P1 rows 96..144, P2
+ * 336..384. Full screen (no pane, or a pane as tall as the screen) must be
+ * bit-identical to the old (2px-1, 1-2py). */
+static bool ir_neutral_at(int pane_y, int pane_h, float row) {
+	float x, y, dx, dy;
+	input_ir_look_axes(0.5F, row / 480.0F, pane_y, pane_h, 480, &x, &y);
+	struct input_ir_look_state s = {0};
+	for(int k = 0; k < 6; k++)
+		input_ir_look(&s, true, false, x, y, 0.016F, &dx, &dy);
+	return dx == 0 && dy == 0;
+}
+static void test_ir_look_split_pane(void) {
+	/* the defect, measured with the old whole-screen mapping: P1 aiming at
+	 * its own crosshair (row 120) reads y = +0.5, outside the dead zone */
+	assert(fabsf((1 - 2 * (120.0F / 480.0F)) - 0.5F) < 1e-6F);
+	struct { int pane_y; int lo, hi; float centre; } p[2] = {
+		{0, 96, 144, 120}, {240, 336, 384, 360}};
+	for(int k = 0; k < 2; k++) {
+		float x, y;
+		input_ir_look_axes(0.5F, p[k].centre / 480.0F, p[k].pane_y, 240, 480,
+			&x, &y);
+		assert(x == 0 && fabsf(y) < 1e-6F && "the pane centre is neutral");
+		/* boundary rows within float rounding of the 0.2 dead-zone edge */
+		assert(ir_neutral_at(p[k].pane_y, 240, (float)p[k].lo + 0.01F)
+			   && ir_neutral_at(p[k].pane_y, 240, (float)p[k].hi - 0.01F)
+			   && ir_neutral_at(p[k].pane_y, 240, p[k].centre));
+		assert(!ir_neutral_at(p[k].pane_y, 240, (float)p[k].lo - 1.0F)
+			   && !ir_neutral_at(p[k].pane_y, 240, (float)p[k].hi + 1.0F));
+		/* edges of the half: full rate; past the seam: clamped, not lost */
+		input_ir_look_axes(0.5F, p[k].pane_y / 480.0F, p[k].pane_y, 240, 480,
+			&x, &y);
+		assert(fabsf(y - 1.0F) < 1e-6F);
+		input_ir_look_axes(0.5F, (p[k].pane_y + 240) / 480.0F, p[k].pane_y,
+			240, 480, &x, &y);
+		assert(fabsf(y + 1.0F) < 1e-6F);
+		input_ir_look_axes(0.5F, k ? 0.1F : 0.9F, p[k].pane_y, 240, 480, &x,
+			&y);
+		assert(fabsf(y) == 1.0F && "the other half clamps to full rate");
+		/* off the screen stays out of range -> input_ir_look drops it */
+		input_ir_look_axes(0.5F, 1.2F, p[k].pane_y, 240, 480, &x, &y);
+		assert(fabsf(y) > 1.0F);
+		input_ir_look_axes(0.5F, NAN, p[k].pane_y, 240, 480, &x, &y);
+		assert(!isfinite(y));
+		printf("  MEASURE IR split P%d: neutral rows %d..%d\n", k + 1, p[k].lo,
+			   p[k].hi);
+	}
+	/* left/right unchanged, and full screen bit-identical to before */
+	int same = 0;
+	for(int i = -10; i <= 1010; i++) {
+		float px = i / 1000.0F, py = (1000 - i) / 1000.0F;
+		const int panes[4][2] = {{0, 0}, {0, 480}, {0, 600}, {240, 0}};
+		for(int k = 0; k < 4; k++) {
+			float x, y, ox = 2 * px - 1, oy = 1 - 2 * py;
+			input_ir_look_axes(px, py, panes[k][0], panes[k][1], 480, &x, &y);
+			assert(!memcmp(&x, &ox, sizeof x) && !memcmp(&y, &oy, sizeof y));
+			same++;
+		}
+		float x, y, ox = 2 * px - 1;
+		input_ir_look_axes(px, 0.25F, 0, 240, 480, &x, &y);
+		assert(!memcmp(&x, &ox, sizeof x));
+	}
+	printf("  MEASURE IR full screen: %d samples bit-identical to (2px-1, 1-2py)\n",
+		   same);
+	/* the pane setter is safe on every slot; out of range is ignored */
+	input_set_look_pane(0, 0, 240, 480);
+	input_set_look_pane(1, 240, 240, 480);
+	input_set_look_pane(7, 0, 240, 480);
+	input_set_look_pane(0, 0, 480, 480);
+	input_set_look_pane(1, 480, 0, 480);
+	puts("SPLITHUD-S PASS: IR look neutral band per pane (P1 96..144, P2 "
+		 "336..384), clamped inside the half, off-screen still lost, full "
+		 "screen bit-identical");
+}
+
 static bool owner_test_key(void* user, int keycode) {
 	return keycode >= 0 && keycode < 1008 && ((bool*)user)[keycode];
 }
@@ -655,6 +732,7 @@ static void test_primary_look_preferences(void) {
 int main(void) {
 	test_primary_look_preferences();
 	test_ir_look_tracking();
+	test_ir_look_split_pane();
 	test_classic_attachment_recovery();
 	gstate.config_user.root = json_parse_string(BINDINGS);
 	assert(gstate.config_user.root);

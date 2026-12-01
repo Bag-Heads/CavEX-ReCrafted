@@ -20,9 +20,12 @@
 #include <zlib.h>
 
 #include "platform/beta_import_internal.h"
+#include "util.h"
 
 #ifdef _WIN32
 #include <direct.h>
+#include <errno.h>
+#include <windows.h>
 #define mkdir1(p) _mkdir(p)
 #else
 #define mkdir1(p) mkdir((p), 0777)
@@ -49,6 +52,7 @@ struct zent {
 	size_t truncate; /* drop this many bytes from the compressed payload */
 	uint16_t flags_or;
 	uint16_t method_override; /* nonzero: claim this method in both headers */
+	uint32_t crc_override; /* synthetic directory-fingerprint fixtures */
 	uint32_t usize_override;
 };
 
@@ -96,6 +100,7 @@ static void write_zip(const char* path, const struct zent* e, size_t n) {
 		uint32_t crc = (uint32_t)crc32(0, e[i].data, (uInt)e[i].len);
 		if(e[i].bad_crc)
 			crc ^= 0xdeadbeef;
+		if(e[i].crc_override) crc = e[i].crc_override;
 		crcs[i] = crc;
 		csz[i] = (uint32_t)clen;
 		offs[i] = (uint32_t)ftell(f);
@@ -328,7 +333,7 @@ static bool exists(const char* dir, const char* rel) {
 }
 
 static bool has(const char* dir, const char* rel, const char* text) {
-	char p[512], buf[64] = "";
+	char p[512], buf[256] = "";
 	snprintf(p, sizeof(p), "%s/%s", dir, rel);
 	FILE* f = fopen(p, "rb");
 	if(!f)
@@ -339,7 +344,7 @@ static bool has(const char* dir, const char* rel, const char* text) {
 	return !strcmp(buf, text);
 }
 
-/* packs/: "Beta 1.7.3" = old (ours or foreign), .beta-import-tmp = new. */
+/* packs/: "Beta-1.7.3" = old (ours or foreign), .beta-import-tmp = new. */
 static void layout(struct bi_paths* paths, const char* root, bool old_ours,
 				   bool old_present, bool staged_complete) {
 	bi_rmtree(root);
@@ -363,10 +368,77 @@ static void layout(struct bi_paths* paths, const char* root, bool old_ours,
 		put(d, BI_MANIFEST, "{}");
 }
 
-static void check_clean(const struct bi_paths* paths) {
-	CHECK(!exists(paths->packs_dir, BI_STAGING_NAME));
-	CHECK(!exists(paths->packs_dir, BI_OLD_NAME));
+/* IMPORT-SAFE-SLIM: resolve once, then swap with the recorded path. */
+static bool swap(const struct bi_paths* paths, bi_ctx* ctx) {
+	struct bi_resolved r;
+	char staging[600];
+	snprintf(staging, sizeof(staging), "%s/" BI_STAGING_NAME, paths->packs_dir);
+	return bi_resolve_packs(paths, ctx, &r)
+		&& bi_swap_into_place(paths, staging, &r, ctx);
 }
+
+#define ARCHIVE1 BI_ARCHIVE_STEM "-1"
+
+/* Exact on-disk spelling (stat ignores case on NTFS/FAT, readdir does not). */
+static bool listed(const char* dir, const char* name) {
+	DIR* d = opendir(dir);
+	assert(d);
+	bool found = false;
+	struct dirent* e;
+	while((e = readdir(d)))
+		if(!strcmp(e->d_name, name))
+			found = true;
+	closedir(d);
+	return found;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI release_file(LPVOID file) {
+	Sleep(100);
+	CloseHandle((HANDLE)file);
+	return 0;
+}
+
+/* Recovery's one rename (archive -> pack) retries while a background reader
+ * without FILE_SHARE_DELETE still holds a file inside the archive. */
+static void test_recovery_sharing(const char* root) {
+	struct bi_paths paths;
+	layout(&paths, root, true, true, true);
+	bi_ctx ctx = {0};
+	ctx.crash_after_step = 2;
+	CHECK(swap(&paths, &ctx));
+	char archive[600], target[600], file[640];
+	snprintf(archive, sizeof(archive), "%s/" ARCHIVE1, paths.packs_dir);
+	snprintf(target, sizeof(target), "%s/" BI_PACK_NAME, paths.packs_dir);
+	snprintf(file, sizeof(file), "%s/terrain.png", archive);
+	HANDLE held = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+							  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	CHECK(held != INVALID_HANDLE_VALUE);
+	if(held == INVALID_HANDLE_VALUE)
+		return;
+	CHECK(rename(archive, target) != 0);
+	int error = errno;
+	unsigned long native_error = 0;
+	_get_doserrno(&native_error);
+	CHECK(error == EACCES);
+	CHECK(native_error == ERROR_ACCESS_DENIED
+		  || native_error == ERROR_SHARING_VIOLATION);
+	fprintf(stderr, "held-child recovery probe: errno=%d winerror=%lu\n",
+			error, native_error);
+	HANDLE releaser = CreateThread(NULL, 0, release_file, held, 0, NULL);
+	CHECK(releaser != NULL);
+	if(!releaser) {
+		CloseHandle(held);
+		return;
+	}
+	bi_recover(&paths);
+	CHECK(WaitForSingleObject(releaser, INFINITE) == WAIT_OBJECT_0);
+	CloseHandle(releaser);
+	CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "old"));
+	CHECK(!exists(paths.packs_dir, ARCHIVE1));
+	CHECK(!exists(paths.packs_dir, BI_MARKER_NAME));
+}
+#endif
 
 static void test_swap(const char* dir) {
 	char root[512];
@@ -374,70 +446,91 @@ static void test_swap(const char* dir) {
 	struct bi_paths paths;
 	bi_ctx ctx;
 
-	/* Clean swap over our previous import. */
+	/* Swap over our previous import: it is KEPT whole as Beta-1.7.3-old-1. */
 	layout(&paths, root, true, true, true);
 	memset(&ctx, 0, sizeof(ctx));
-	CHECK(bi_swap_into_place(&paths, &ctx));
+	CHECK(swap(&paths, &ctx));
 	CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "new"));
-	check_clean(&paths);
+	CHECK(has(paths.packs_dir, ARCHIVE1 "/terrain.png", "old"));
+	CHECK(exists(paths.packs_dir, ARCHIVE1 "/" BI_MANIFEST));
+	CHECK(!strcmp(ctx.p.archived, ARCHIVE1));
+	CHECK(!exists(paths.packs_dir, BI_STAGING_NAME));
+	CHECK(!exists(paths.packs_dir, BI_MARKER_NAME));
 
-	/* First import (no previous pack). */
+	/* Again: the next free N; a taken name (file or folder) is never reused. */
+	char d[600];
+	snprintf(d, sizeof(d), "%s/" BI_STAGING_NAME, paths.packs_dir);
+	bi_mkdirs(d);
+	put(d, "terrain.png", "newer");
+	put(paths.packs_dir, BI_ARCHIVE_STEM "-2", "a file");
+	memset(&ctx, 0, sizeof(ctx));
+	CHECK(swap(&paths, &ctx));
+	CHECK(!strcmp(ctx.p.archived, BI_ARCHIVE_STEM "-3"));
+	CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "newer"));
+	CHECK(has(paths.packs_dir, BI_ARCHIVE_STEM "-3/terrain.png", "new"));
+	CHECK(has(paths.packs_dir, ARCHIVE1 "/terrain.png", "old"));
+	CHECK(has(paths.packs_dir, BI_ARCHIVE_STEM "-2", "a file"));
+
+	/* First import (no previous pack): nothing archived, no marker. */
 	layout(&paths, root, true, false, true);
-	CHECK(bi_swap_into_place(&paths, &ctx));
+	memset(&ctx, 0, sizeof(ctx));
+	CHECK(swap(&paths, &ctx));
 	CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "new"));
-	check_clean(&paths);
+	CHECK(!ctx.p.archived[0]);
+	CHECK(!exists(paths.packs_dir, ARCHIVE1));
+	CHECK(!exists(paths.packs_dir, BI_MARKER_NAME));
 
-	/* Power cut after each step, then boot recovery. */
-	for(int step = 1; step <= 2; step++) {
+	/* Power cut after each step, then boot recovery (run twice). The old
+	 * pack is never deleted: it is live, or whole in the archive. */
+	for(int step = 1; step <= 3; step++) {
 		layout(&paths, root, true, true, true);
 		memset(&ctx, 0, sizeof(ctx));
 		ctx.crash_after_step = step;
-		CHECK(bi_swap_into_place(&paths, &ctx));
-		/* At the cut: the selected name holds a complete pack, or is
-		 * absent (never a half pack: renames are whole-folder). */
-		CHECK(!exists(paths.packs_dir, BI_PACK_NAME "/terrain.png")
-			  || has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "new"));
-		bi_recover(&paths);
-		CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "new"));
-		check_clean(&paths);
+		CHECK(swap(&paths, &ctx));
+		CHECK(exists(paths.packs_dir, BI_MARKER_NAME));
+		CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "old")
+			  || has(paths.packs_dir, ARCHIVE1 "/terrain.png", "old"));
+		/* The selected name holds a complete pack or is absent. */
+		CHECK(exists(paths.packs_dir, BI_PACK_NAME) == (step != 2));
+		for(int again = 0; again < 2; again++) {
+			CHECK(bi_recover(&paths) == BI_RECOVER_OK);
+			/* removed only after the verified restore (step 2); a settled
+			 * marker (slot occupied) is kept until the next import */
+			CHECK(exists(paths.packs_dir, BI_MARKER_NAME) == (step != 2));
+			if(step < 3) { /* rolled back: staging kept, never deleted */
+				CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "old"));
+				CHECK(!exists(paths.packs_dir, ARCHIVE1));
+				CHECK(has(paths.packs_dir, BI_STAGING_NAME "/terrain.png", "new"));
+			} else {
+				CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "new"));
+				CHECK(has(paths.packs_dir, ARCHIVE1 "/terrain.png", "old"));
+			}
+		}
 	}
 
-	/* Cut between renames but staging incomplete (cannot happen through
-	 * bi_swap_into_place, recovery must still be safe): roll back. */
-	layout(&paths, root, true, true, false);
-	char t[600], o[600];
-	snprintf(t, sizeof(t), "%s/" BI_PACK_NAME, paths.packs_dir);
-	snprintf(o, sizeof(o), "%s/" BI_OLD_NAME, paths.packs_dir);
-	CHECK(rename(t, o) == 0);
-	bi_recover(&paths);
-	CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "old"));
-	check_clean(&paths);
+	/* Cut during staging, or right after its manifest (never swapped): the
+	 * previous pack is untouched and recovery deletes NOTHING -- a staging
+	 * name found on the card may be a second name for a live folder. */
+	for(int complete = 0; complete < 2; complete++) {
+		layout(&paths, root, true, true, complete);
+		bi_recover(&paths);
+		CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "old"));
+		CHECK(has(paths.packs_dir, BI_STAGING_NAME "/terrain.png", "new"));
+	}
 
-	/* Cut during staging (no manifest yet): previous pack untouched. */
-	layout(&paths, root, true, true, false);
-	bi_recover(&paths);
-	CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "old"));
-	check_clean(&paths);
-
-	/* Complete staging but never swapped (cut right after the manifest):
-	 * discarded, previous selection untouched. */
-	layout(&paths, root, true, true, true);
-	bi_recover(&paths);
-	CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "old"));
-	check_clean(&paths);
-
-	/* A foreign "Beta-1.7.3" (no manifest) is kept aside, never deleted. */
+	/* A foreign "Beta-1.7.3" (no manifest) is kept the same way. */
 	layout(&paths, root, false, true, true);
 	memset(&ctx, 0, sizeof(ctx));
-	CHECK(bi_swap_into_place(&paths, &ctx));
+	CHECK(swap(&paths, &ctx));
 	CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "new"));
-	CHECK(has(paths.packs_dir, BI_PACK_NAME "-old/terrain.png", "old"));
-	check_clean(&paths);
+	CHECK(has(paths.packs_dir, ARCHIVE1 "/terrain.png", "old"));
+	CHECK(!exists(paths.packs_dir, ARCHIVE1 "/" BI_MANIFEST));
 
 	/* An older helper's lowercase "beta-1.7.3" (the same folder on FAT) is
-	 * REPLACED, never merged into: its extra file must not survive, and only
-	 * one spelling remains -- also across a power cut between the renames. */
-	for(int step = 0; step <= 1; step++) {
+	 * the previous pack: not merged into (its extra file is not in the new
+	 * pack), kept whole in the archive, and after a cut between the renames
+	 * recovery restores it under its EXACT spelling. */
+	for(int step = 0; step <= 2; step += 2) {
 		layout(&paths, root, true, false, true);
 		char lower[600];
 		snprintf(lower, sizeof(lower), "%s/beta-1.7.3", paths.packs_dir);
@@ -447,44 +540,172 @@ static void test_swap(const char* dir) {
 		put(lower, BI_MANIFEST, "{}");
 		memset(&ctx, 0, sizeof(ctx));
 		ctx.crash_after_step = step;
-		CHECK(bi_swap_into_place(&paths, &ctx));
+		CHECK(swap(&paths, &ctx));
 		bi_recover(&paths);
-		CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "new"));
-		CHECK(!exists(paths.packs_dir, BI_PACK_NAME "/stale-only-in-old.png"));
-		DIR* d = opendir(paths.packs_dir);
-		int spellings = 0;
-		struct dirent* e;
-		while((e = readdir(d)))
-			if(!strcmp(e->d_name, "beta-1.7.3")
-			   || !strcmp(e->d_name, BI_PACK_NAME))
-				spellings++;
-		closedir(d);
-		CHECK(spellings == 1);
-		check_clean(&paths);
+		if(step == 0) {
+			CHECK(listed(paths.packs_dir, BI_PACK_NAME));
+			CHECK(!listed(paths.packs_dir, "beta-1.7.3"));
+			CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "new"));
+			CHECK(!exists(paths.packs_dir, BI_PACK_NAME "/stale-only-in-old.png"));
+			CHECK(has(paths.packs_dir, ARCHIVE1 "/stale-only-in-old.png", "x"));
+		} else {
+			CHECK(listed(paths.packs_dir, "beta-1.7.3"));
+			CHECK(!listed(paths.packs_dir, BI_PACK_NAME));
+			CHECK(!exists(paths.packs_dir, ARCHIVE1));
+			CHECK(has(paths.packs_dir, "beta-1.7.3/terrain.png", "old"));
+			CHECK(has(paths.packs_dir, "beta-1.7.3/stale-only-in-old.png", "x"));
+		}
 	}
 
-	/* The earlier "Beta 1.7.3" import (manifest) is retired only after the
-	 * new pack is selected: one rename to a hidden name, deleted by the next
-	 * recovery. A manifest-less "Beta 1.7.3" (player's own) is untouched. */
-	layout(&paths, root, true, false, true);
+	/* The earlier "Beta 1.7.3" import and whatever an earlier version hid
+	 * (.beta-import-legacy, .beta-import-old next to a live pack) are kept
+	 * as they are by the swap and by recovery. */
+	layout(&paths, root, true, true, true);
+	const char* const kept[] = {BI_LEGACY_NAME, BI_LEGACY_HIDDEN, BI_OLD_NAME};
+	for(int k = 0; k < 3; k++) {
+		snprintf(d, sizeof(d), "%s/%s", paths.packs_dir, kept[k]);
+		bi_mkdirs(d);
+		put(d, "terrain.png", "keep");
+		put(d, BI_MANIFEST, "{}");
+	}
 	memset(&ctx, 0, sizeof(ctx));
-	CHECK(bi_swap_into_place(&paths, &ctx));
-	char legacy[600];
-	snprintf(legacy, sizeof(legacy), "%s/" BI_LEGACY_NAME, paths.packs_dir);
-	bi_mkdirs(legacy);
-	put(legacy, "terrain.png", "legacy");
-	put(legacy, BI_MANIFEST, "{}");
-	CHECK(bi_retire_legacy(&paths));
-	CHECK(!exists(paths.packs_dir, BI_LEGACY_NAME));
-	CHECK(exists(paths.packs_dir, BI_LEGACY_HIDDEN));
+	CHECK(swap(&paths, &ctx));
 	bi_recover(&paths);
-	CHECK(!exists(paths.packs_dir, BI_LEGACY_HIDDEN));
 	CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "new"));
-	bi_mkdirs(legacy);
-	put(legacy, "terrain.png", "mine");
-	CHECK(!bi_retire_legacy(&paths));
-	CHECK(has(paths.packs_dir, BI_LEGACY_NAME "/terrain.png", "mine"));
+	CHECK(has(paths.packs_dir, ARCHIVE1 "/terrain.png", "old"));
+	for(int k = 0; k < 3; k++) {
+		snprintf(d, sizeof(d), "%s/terrain.png", kept[k]);
+		CHECK(has(paths.packs_dir, d, "keep"));
+	}
+
+	/* A cut inside an EARLIER version's swap left its hidden backup as the
+	 * only copy: recovery puts it back; with a pack present it stays. */
+	layout(&paths, root, true, false, false);
+	snprintf(d, sizeof(d), "%s/" BI_OLD_NAME, paths.packs_dir);
+	bi_mkdirs(d);
+	put(d, "terrain.png", "stranded");
+	bi_recover(&paths);
+	CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "stranded"));
+	CHECK(!exists(paths.packs_dir, BI_OLD_NAME));
+
+	/* A pack that is a FILE, or a torn marker, authorizes nothing. */
+	layout(&paths, root, true, false, true);
+	put(paths.packs_dir, BI_PACK_NAME, "a file");
+	memset(&ctx, 0, sizeof(ctx));
+	CHECK(!swap(&paths, &ctx));
+	CHECK(ctx.p.state == BI_FAILED && strstr(ctx.p.msg, "Nothing was changed."));
+	CHECK(has(paths.packs_dir, BI_PACK_NAME, "a file"));
+	layout(&paths, root, true, false, true);
+	snprintf(d, sizeof(d), "%s/" ARCHIVE1, paths.packs_dir);
+	bi_mkdirs(d);
+	put(d, "terrain.png", "archived");
+#define MARKER_OK "CavEX-import-swap 1\nid=0123456789abcdef\narchive=" ARCHIVE1 "\noriginal=Beta-1.7.3\n"
+	/* torn (no final newline), and a marker without the magic + id: not
+	 * provably ours -> nothing moves, the file is left byte-identical */
+	const char* const bad[] = {
+		"CavEX-import-swap 1\nid=0123456789abcdef\narchive=" ARCHIVE1 "\noriginal=Beta-1.7",
+		"archive=" ARCHIVE1 "\noriginal=Beta-1.7.3\n"};
+	for(int k = 0; k < 2; k++) {
+		put(paths.packs_dir, BI_MARKER_NAME, bad[k]);
+		CHECK(bi_recover(&paths) == BI_RECOVER_UNKNOWN_MARKER);
+		CHECK(!exists(paths.packs_dir, BI_PACK_NAME));
+		CHECK(has(paths.packs_dir, ARCHIVE1 "/terrain.png", "archived"));
+		CHECK(has(paths.packs_dir, BI_MARKER_NAME, bad[k]));
+	}
+	put(paths.packs_dir, BI_MARKER_NAME, MARKER_OK);
+	CHECK(bi_recover(&paths) == BI_RECOVER_OK);
+	CHECK(has(paths.packs_dir, BI_PACK_NAME "/terrain.png", "archived"));
+	CHECK(!exists(paths.packs_dir, BI_MARKER_NAME));
+	/* Our marker, empty slot, archive not there: an error; the marker stays. */
+	layout(&paths, root, true, false, true);
+	put(paths.packs_dir, BI_MARKER_NAME, MARKER_OK);
+	CHECK(bi_recover(&paths) == BI_RECOVER_ERROR);
+	CHECK(has(paths.packs_dir, BI_MARKER_NAME, MARKER_OK));
+	/* ... and the swap refuses over it (first import: nothing settled). */
+	memset(&ctx, 0, sizeof(ctx));
+	CHECK(!swap(&paths, &ctx));
+	CHECK(strstr(ctx.p.msg, "Nothing was changed."));
+	CHECK(has(paths.packs_dir, BI_MARKER_NAME, MARKER_OK));
+	CHECK(has(paths.packs_dir, BI_STAGING_NAME "/terrain.png", "new"));
+#ifdef _WIN32
+	test_recovery_sharing(root);
+#endif
 	bi_rmtree(root);
+}
+
+static void test_storage_messages(const char* dir) {
+	struct bi_paths paths;
+	bi_default_paths(&paths);
+	CHECK(!strcmp(paths.beta_dir, "beta"));
+	CHECK(!strcmp(paths.resources_dir, "beta/resources"));
+	CHECK(!strcmp(paths.packs_dir, "texturepacks"));
+	CHECK(!strcmp(paths.assets_dir, "assets"));
+	snprintf(paths.beta_dir, sizeof(paths.beta_dir), "%s/no-jar", dir);
+	snprintf(paths.resources_dir, sizeof(paths.resources_dir), "%s/no-resources", dir);
+	snprintf(paths.packs_dir, sizeof(paths.packs_dir), "%s/no-packs", dir);
+	for(int usb = 0; usb < 2; usb++) {
+		CHECK(storage_select(usb ? "usb:/boot.dol" : "sd:/boot.dol", true, true));
+		struct bi_paths defaults;
+		bi_default_paths_for(true, &defaults);
+		CHECK(!strcmp(defaults.beta_dir, usb ? "usb:/apps/cavex-recrafted/beta" : "sd:/apps/cavex-recrafted/beta"));
+		CHECK(!strcmp(defaults.resources_dir, usb ? "usb:/apps/cavex-recrafted/beta/resources" : "sd:/apps/cavex-recrafted/beta/resources"));
+		CHECK(!strcmp(defaults.packs_dir, usb ? "usb:/apps/cavex-recrafted/texturepacks" : "sd:/apps/cavex-recrafted/texturepacks"));
+		CHECK(!strcmp(defaults.assets_dir, usb ? "usb:/apps/cavex-recrafted/assets" : "sd:/apps/cavex-recrafted/assets"));
+		bi_default_paths(&defaults);
+		CHECK(!strcmp(defaults.beta_dir, "beta"));
+		CHECK(!strcmp(defaults.resources_dir, "beta/resources"));
+		CHECK(!strcmp(defaults.packs_dir, "texturepacks"));
+		CHECK(!strcmp(defaults.assets_dir, "assets"));
+		bi_ctx ctx = {0};
+		bi_progress_sound_skipped(&ctx);
+		bi_progress_sound_skipped(&ctx);
+		bi_progress_set(&ctx, BI_SOUNDS, 0, 3, "Converting");
+		bi_progress_step(&ctx, 1);
+		CHECK(ctx.p.sounds_skipped_memory == 2);
+		CHECK(bi_run_import(&paths, &ctx) == BI_FAILED);
+		CHECK(!strcmp(ctx.p.msg, usb
+			? "No jar found. Copy b1.7.3.jar to usb:/apps/cavex-recrafted/beta/ first."
+			: "No jar found. Copy b1.7.3.jar to sd:/apps/cavex-recrafted/beta/ first."));
+		CHECK(bi_sounds_import(paths.resources_dir, paths.packs_dir, &ctx) == 0);
+		CHECK(strstr(ctx.p.msg, usb ? "usb:/apps/cavex-recrafted/beta/resources" : "sd:/apps/cavex-recrafted/beta/resources") != NULL);
+	}
+	storage_select("sd:/boot.dol", true, false);
+}
+
+extern bool bi_jar_is_beta(const char*);
+extern bool bi_jar_extract_textures(const char*, const char*, bi_ctx*);
+static void test_jar_identity(const char* dir) {
+	struct bi_paths paths = {0};
+	snprintf(paths.beta_dir, sizeof(paths.beta_dir), "%s/jars", dir);
+	assert(bi_mkdirs(paths.beta_dir));
+	char path[512], found[512];
+	static const uint8_t data[] = "synthetic CRC directory only";
+	struct zent e[] = {
+		{.name="terrain.png", .data=data, .len=sizeof(data), .crc_override=0xa27c8dc3},
+		{.name="gui/items.png", .data=data, .len=sizeof(data), .crc_override=0xcd9bfaca},
+		{.name="Minecraft.class", .data=data, .len=sizeof(data)}
+	};
+	snprintf(path, sizeof(path), "%s/1.2.5.jar", paths.beta_dir);
+	e[0].crc_override ^= 1; write_zip(path, e, 3);
+	CHECK(!bi_jar_is_beta(path));
+	bi_ctx ctx = {0};
+	CHECK(!bi_jar_extract_textures(path, dir, &ctx));
+	CHECK(!strcmp(ctx.p.msg, "This jar is not Beta 1.7.3"));
+	e[0].crc_override ^= 1;
+	snprintf(path, sizeof(path), "%s/z-beta.jar", paths.beta_dir); write_zip(path, e, 3);
+	CHECK(bi_jar_is_beta(path));
+	CHECK(bi_find_jar(&paths, found, sizeof(found)) && !strcmp(found, path));
+	snprintf(path, sizeof(path), "%s/b1.7.3.jar", paths.beta_dir); write_zip(path, e, 3);
+	CHECK(bi_find_jar(&paths, found, sizeof(found)) && !strcmp(found, path));
+	e[1].crc_override ^= 1; write_zip(path, e, 3);
+	CHECK(!bi_jar_is_beta(path));
+	CHECK(bi_find_jar(&paths, found, sizeof(found)) && strstr(found, "/z-beta.jar"));
+	e[1].crc_override ^= 1;
+	snprintf(path, sizeof(path), "%s/a-beta.jar", paths.beta_dir); write_zip(path, e, 3);
+	CHECK(bi_find_jar(&paths, found, sizeof(found)) && !strcmp(found, path));
+	/* Missing either required fingerprint also refuses identity. */
+	write_zip(path, e, 1); CHECK(!bi_jar_is_beta(path));
+	puts("PASS jar identity: both CRCs, mismatch message, exact/fallback/sorted choice");
 }
 
 int main(int argc, char** argv) {
@@ -494,7 +715,9 @@ int main(int argc, char** argv) {
 	snprintf(dir, sizeof(dir), "test_beta_import_tmp_%d", (int)getpid());
 	bi_rmtree(dir);
 	mkdir1(dir);
+	test_storage_messages(dir);
 	test_zip(dir);
+	test_jar_identity(dir);
 	test_sha();
 	test_swap(dir);
 	bi_rmtree(dir);

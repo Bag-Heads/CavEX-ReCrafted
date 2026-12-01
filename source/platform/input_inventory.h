@@ -53,6 +53,7 @@ enum controller_event {
 	CONTROLLER_EVENT_JOIN_OFFERED,
 	CONTROLLER_EVENT_JOIN_FAILED,
 	CONTROLLER_EVENT_JOIN_CANCELLED,
+	CONTROLLER_EVENT_STICK_NOT_CENTRED, /* silent arming hint */
 	CONTROLLER_EVENT_COUNT
 };
 
@@ -65,6 +66,7 @@ struct input_device_status {
 	struct input_identity observed, published;
 	ptime_t deadline;
 	bool initialized, armed, identity_reported;
+	bool stick_hint_reported; /* once until armed or identity changes */
 	/* Published identity was a playable family; and has EVER been one. The
 	 * pair separates a first connection from a return. */
 	bool published_usable, ever_usable;
@@ -144,6 +146,10 @@ void input_inventory_poll(struct input_inventory* inventory,
 						  struct input_identity identity, bool valid,
 						  bool fresh, bool neutral, ptime_t now,
 						  const struct input_owner* owners, size_t owner_count);
+/* Silent short hint when a fresh stick deflection prevents neutral arming. */
+void input_inventory_stick_hint(struct input_inventory* inventory,
+	struct input_device device, bool deflected, ptime_t now,
+	const struct input_owner* owners, size_t owner_count);
 /* Battery percentage for ONE device, edge-triggered with hysteresis.
  * `supported` is false for wired hardware and for a wireless device that has
  * never delivered a status report; an unsupported reading resets the episode
@@ -178,6 +184,16 @@ void input_inventory_join_settle(struct input_inventory* inventory,
 								 bool admitted, ptime_t now);
 void input_inventory_join_cancel(struct input_inventory* inventory,
 								 ptime_t now);
+/* r20 join-split (DESIGN-BUILD 11-22 lane 3): Player 2 pressed "Cancel" in
+ * the joining pane. The caller (main.c) ends the join through the SAME path a
+ * refused join takes -- input_split_join_settle(false), then the
+ * authoritative Leave -- and says first, here, that this ending is the
+ * player's own choice: the very next input_inventory_join_settle(false) then
+ * runs input_inventory_join_cancel (the device is OFFERED again, the card is
+ * "New controller ... Join", never "Could not join"). The intent is consumed
+ * by that next settle whatever it is, and dropped by a new join request, so
+ * it can never colour a later, real failure. Main thread only. */
+void input_inventory_join_cancel_intent(void);
 
 bool input_notice_visible(const struct input_connection_notice* notice,
 						  unsigned player, ptime_t now);

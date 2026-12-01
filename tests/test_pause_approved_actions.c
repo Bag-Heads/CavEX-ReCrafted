@@ -43,7 +43,7 @@ void achievements_request_rescue(uint8_t slot) { (void)slot; }
 bool achievements_rescue_unsaved(uint8_t slot) { assert(slot < 2); return true; }
 
 struct game_state gstate;
-struct screen screen_ingame, screen_load_world, screen_title, screen_options, screen_chat, screen_texturepacks, screen_achievements;
+struct screen screen_ingame, screen_load_world, screen_title, screen_options, screen_chat, screen_texturepacks, screen_achievements, screen_statistics;
 struct tex_gfx texture_pointer, texture_font, texture_controls,
 	texture_gui_crafting, texture_gui_widgets;
 
@@ -125,7 +125,10 @@ void audio_play_ui(uint16_t sound, float volume, float pitch) {
 /* IMP-QUIT-UNSAVABLE: screen_confirm.c is not linked here (its own
  * controller tables live in the frontend suites); record what the pause asks
  * the approved confirm dialog to show and keep its callback. */
-struct screen screen_confirm;
+/* UI card 10 r2: the Pause reaches the typed opener through the screen's own
+ * setup_typed (screen.h); this suite's stub below stands in for it. */
+void screen_confirm_setup_subject(const struct screen_confirm_spec* spec);
+struct screen screen_confirm = {.setup_typed = screen_confirm_setup_subject};
 static char confirm_lines[4][64];
 static enum screen_confirm_answer confirm_safe;
 static void (*confirm_answer)(bool yes);
@@ -139,6 +142,21 @@ void screen_confirm_setup(const char* msg1, const char* msg2,
 	snprintf(confirm_lines[3], 64, "%s", no_label);
 	confirm_safe = safe_answer;
 	confirm_answer = cb;
+}
+/* UI card 10: the quit-unsavable box is the typed card (card 01's opener). */
+static char confirm_consequence[64];
+static bool confirm_destructive, confirm_was_typed, confirm_in_game;
+void screen_confirm_setup_subject(const struct screen_confirm_spec* spec) {
+	snprintf(confirm_lines[0], 64, "%s", spec->title);
+	snprintf(confirm_lines[1], 64, "%s", spec->subject);
+	snprintf(confirm_lines[2], 64, "%s", spec->yes_label);
+	snprintf(confirm_lines[3], 64, "%s", spec->no_label);
+	snprintf(confirm_consequence, 64, "%s", spec->consequence);
+	confirm_safe = spec->safe_answer;
+	confirm_answer = spec->cb;
+	confirm_destructive = spec->destructive;
+	confirm_in_game = spec->in_game;
+	confirm_was_typed = true;
 }
 void screen_set(struct screen* s) {
 	current = s;
@@ -161,6 +179,8 @@ const struct controller_recovery* screen_controller_recovery_state(void) {
 	return &recovery;
 }
 int gutil_connection_notice_width(unsigned player,bool split,bool header){(void)player;(void)split;(void)header;return 0;}
+/* UI card 10 r2: the Pause composes its notice as the light-card toast. */
+int gutil_connection_toast_width(unsigned player,bool split,bool any_event,int height){(void)player;(void)split;(void)any_event;(void)height;return 0;}
 void screen_notice_compose(int x, int y, int w, int h, bool in_header) {
  (void)in_header;
 	(void)x;
@@ -231,13 +251,71 @@ int gutil_controller_picture_width(int picture,int h) {
  default:return 0;
  }
 }
+/* UI card 10: the picture lives in the badge, top-right of the safe area.
+ * DESIGN-GAPS-2: it is the pictures' SILHOUETTE now (r10 pause / r20
+ * pause-split: render_astra.py controller()), drawn at its own size -- never
+ * the scaled colour picture -- centred on the badge's middle row and on the
+ * column 32 px inside its right edge (a pane's tagged badge) or its middle
+ * (the solo badge). */
+static int badge_cards, row_focus_count, hint_legends;
 void gutil_controller_picture(int x,int y,int w,int h,int picture) {
- assert(h==64 || h==24);
- assert(w==gutil_controller_picture_width(picture,h));
- int slot_x=320-(h==64?146:105),slot_w=h==64?120:40;
- assert(x>=slot_x && x+w<=slot_x+slot_w);
- assert(x+w+(h==64?8:6)==(h==64?302:261));
+ (void)x;(void)y;(void)w;(void)h;(void)picture;
+ assert(!"the Pause badge drew the scaled colour picture, not the silhouette");
+}
+bool gutil_controller_silhouette_size(int picture,int* w,int* h) {
+ int sw,sh;
+ switch(picture) {
+ case CONTROLLER_PICTURE_NUNCHUK:sw=25;sh=28;break; /* maintainer call 6: slightly smaller art */
+ case CONTROLLER_PICTURE_CLASSIC:sw=37;sh=18;break;
+ case CONTROLLER_PICTURE_GAMECUBE:sw=37;sh=26;break;
+ case CONTROLLER_PICTURE_REMOTE:sw=9;sh=26;break;
+ default:return false;
+ }
+ if(w)*w=sw;
+ if(h)*h=sh;
+ return true;
+}
+void gutil_controller_silhouette(int x,int y,int picture) {
+ struct menu_rect badge=pause_lock_badge(0,0,640,view_height);
+ int w=0,h=0;
+ assert(gutil_controller_silhouette_size(picture,&w,&h));
+ bool solo=view_height>=480; /* the untagged (solo) badge; a pane's is tagged */
+ assert(y==badge.y+(badge.h-h)/2); /* its own size, on the middle row */
+ /* maintainer call 6: fully inside the badge's 6 px edge bands */
+ assert(x>=badge.x+6 && x+w<=badge.x+badge.w-6 && y>=badge.y+6 && y+h<=badge.y+badge.h-6);
+ if(solo)assert(x==badge.x+badge.w/2-w/2);
+ else assert(x==badge.x+badge.w-32-w/2 || x==badge.x+badge.w/2-w/2); /* tagged: the column 32 px in; an untagged pane badge: its middle */
  picture_calls++;picture_y=y;picture_kind=picture;
+}
+/* DESIGN-BUILD 11-22: the solo Pause also draws the r20 saving box
+ * (110,132,420x150 on a 640x480 frame) while the unload is pending; any
+ * other light card must be the badge. */
+static int saving_cards, saving_strips;
+void gutil_light_card(const struct gutil_button_bounds* r) {
+ if(r->width==420&&r->height==150) {
+  assert(view_height==480&&r->x==110&&r->y==132);
+  saving_cards++;return;
+ }
+ struct menu_rect badge=pause_lock_badge(0,0,640,view_height);
+ assert(r->x==badge.x&&r->y==badge.y&&r->width==badge.w&&r->height==badge.h);
+ badge_cards++;
+}
+const struct menu_material* menu_material_get(void) {
+ static const struct menu_material ink = {.ink = {0x40, 0x40, 0x40}};
+ return &ink;
+}
+void gutil_title_strip(const struct gutil_button_bounds* r, const char* title) {
+ /* only the saving box has a strip, inside the box, with its title as text */
+ assert(!title&&r->x==122&&r->y==144&&r->width==396&&r->height==30);
+ saving_strips++;
+}
+/* ONE highlight: the row helper draws the label; focused rows are counted. */
+void gutil_menu_row_draw(const struct gutil_button_bounds* r, const char* label,
+						 bool enabled, bool focused) {
+ assert(r->width%4==0 && r->width<=400 && enabled);
+ assert(drawn_count<8); snprintf(drawn_labels[drawn_count++],32,"%s",label);
+ button_quads+=2;
+ if(focused)row_focus_count++;
 }
 void gutil_texquad_col(int x, int y, int tx, int ty, int sx, int sy, int w,
 					   int h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
@@ -282,10 +360,23 @@ bool gutil_hint_row_layout(const struct input_player_frame* input, int x,
 	}
 	return out->count > 0;
 }
+/* UI card 10: the locked row -- Move is a legend, Close (HOME) is kept. */
+bool gutil_hint_row_layout_locked(const struct input_player_frame* input,
+	struct gutil_button_bounds safe, bool split, enum gutil_hint_align align,
+	const struct gutil_hint_item* items, int count, unsigned legends,
+	struct gutil_hint_row* out) {
+	struct gutil_button_bounds want = pause_lock_hint_safe(0, 0, 640, view_height);
+	assert(!memcmp(&safe, &want, sizeof safe) && split == (view_height < 480));
+	assert(count == 3 && legends == 1u && !strcmp(items[0].label, "Move")
+		   && !items[0].keep && items[2].keep && !strcmp(items[2].label, "Close"));
+	hint_legends = (int)legends;
+	return gutil_hint_row_layout(input, 0, 0, 640, view_height, split, align,
+								 items, count, out);
+}
 void gutil_hint_row_draw(const struct gutil_hint_row* row) {
 	for(int k = 0; k < row->count; k++)
 		if(!strcmp(row->cells[k].label, "Select")
-		   || !strcmp(row->cells[k].label, "Resume")) {
+		   || !strcmp(row->cells[k].label, "Close")) {
 			assert(hint_count < 2);
 			hint_actions[hint_count++] = (enum input_button)row->cells[k].glyph[0];
 		}
@@ -420,7 +511,7 @@ gutil_menu_activate_decide(struct gutil_menu_activate_state in) {
 static void reset_probe(void) {
 	memset(pressed, 0, sizeof(pressed));
 	pointer_on = false;
- button_quads=picture_calls=0;bound_texture=NULL;
+ button_quads=picture_calls=0;bound_texture=NULL;badge_cards=row_focus_count=0;
 	cue_count = 0;
 	drawn_count = 0;
 	hint_count = 0;
@@ -458,7 +549,9 @@ static void quit_via_row(void) {
 		screen_pause.update(&screen_pause, 0.016f);
 	}
 	const char* label = NULL;
-	assert(screen_pause_test_button(rows - 1, true, !gstate.remote_session, NULL,
+	/* STATS-SCREEN: Down stops on the exit row, action rows - 2 (Statistics,
+	 * the last action, sits right of Achievements and is entered with Right) */
+	assert(screen_pause_test_button(rows - 2, true, !gstate.remote_session, NULL,
 									&label));
 	assert(!strcmp(label, gstate.remote_session ? "Leave game" : "Save and quit")
 		   && "the exit row moved -- quit_via_row would select something else");
@@ -473,7 +566,14 @@ static void quit_via_row(void) {
 static void test_action_set(void) {
 	/* Full: Back to game, Achievements, Options..., Texture packs...,
 	 * Save and quit (Texture packs... is the Astra ui9 addition, no Beta id). */
-	assert(screen_pause_test_button_count(true) == 5);
+		assert(screen_pause_test_button_count(true) == 6);
+	{
+		/* STATS-SCREEN: Beta's Statistics (id 6) is the sixth action */
+		int sid = -1;
+		const char* sl = NULL;
+		assert(screen_pause_test_button(5, true, true, &sid, &sl) && sid == 6
+			   && strcmp(sl, "Statistics") == 0);
+	}
 	static const char* const full_host[5]
 		= {"Back to game", "Achievements", "Options...", "Texture packs...", "Save and quit"};
 	static const int ids[5] = {4, 5, 0, -1, 1}; /* Beta ids, unchanged mapping */
@@ -485,7 +585,7 @@ static void test_action_set(void) {
 		assert(strcmp(label, full_host[k]) == 0);
 	}
 	/* Approved compact grid: Back, Achievements, Options, Exit. */
-	assert(screen_pause_test_button_count(false) == 4);
+		assert(screen_pause_test_button_count(false) == 5);
 	const char* label = NULL;
 	assert(screen_pause_test_button(0, false, true, NULL, &label));
 	assert(strcmp(label, "Back to game") == 0);
@@ -495,13 +595,16 @@ static void test_action_set(void) {
 	assert(strcmp(label, "Options...") == 0);
 	assert(screen_pause_test_button(3, false, true, NULL, &label));
 	assert(strcmp(label, "Save and quit") == 0);
-	assert(!screen_pause_test_button(4, false, true, NULL, &label));
+		assert(screen_pause_test_button(4, false, true, NULL, &label));
+	assert(strcmp(label, "Statistics") == 0);
+	assert(!screen_pause_test_button(5, false, true, NULL, &label));
 	/* The real board restores Achievements; Statistics remains absent. */
 	for(int full = 0; full < 2; full++)
 		for(size_t k = 0; k < screen_pause_test_button_count(full != 0); k++) {
 			assert(screen_pause_test_button(k, full != 0, true, NULL, &label));
-			/* Achievements now has a real board; Statistics remains absent. */
-			assert(strcmp(label, "Statistics") != 0);
+						/* STATS-SCREEN: Statistics is there once, as the last action. */
+			assert((strcmp(label, "Statistics") == 0)
+				   == (k + 1 == screen_pause_test_button_count(full != 0)));
 		}
 	puts("  pause: approved action set, both layouts 1/1");
 }
@@ -519,7 +622,7 @@ static void test_host_guest(void) {
 	gstate.remote_session = false;
 	open_pause();
 	screen_pause.render2D(&screen_pause, 640, 480);
-	assert(drawn_count == 5);
+		assert(drawn_count == 6);
 	assert(strcmp(drawn_labels[4], "Save and quit") == 0);
 
 	/* Remote chat opens through the in-game chat socket and resolved binding;
@@ -527,7 +630,7 @@ static void test_host_guest(void) {
 	gstate.remote_session = true;
 	open_pause();
 	screen_pause.render2D(&screen_pause, 640, 480);
-	assert(drawn_count == 5);
+		assert(drawn_count == 6);
 	assert(strcmp(drawn_labels[2], "Options...") == 0);
 	assert(strcmp(drawn_labels[4], "Leave game") == 0);
 	gstate.remote_session = false;
@@ -556,8 +659,10 @@ static void test_controller_identity(void) {
 		owner_frame.connected = true;
 		open_pause();
 		screen_pause.render2D(&screen_pause, 640, 480);
-  assert(drawn_count==5 && button_quads==10);
-  assert(picture_calls==1 && picture_y==348); /* status line follows the 5th row */
+  assert(drawn_count==6 && button_quads==12); /* STATS-SCREEN: the sixth button, Statistics */
+  /* UI card 10: one badge with the owner's picture, top-right; ONE highlight. */
+  assert(picture_calls==1 && picture_y>=PAUSE_LOCK_BADGE_Y && badge_cards==1); /* the silhouette stub pins its exact place */
+  assert(row_focus_count==1);
 	}
 	puts("  pause: detected controller name for all three families, no "
 		 "chooser 1/1");
@@ -639,6 +744,12 @@ static void test_exit_unsavable_dialog(void) {
 	assert(!strcmp(confirm_lines[2], "Quit anyway"));
 	assert(!strcmp(confirm_lines[3], "Try again"));
 	assert(confirm_safe == SCREEN_CONFIRM_ANSWER_NO);
+	/* UI card 10: the typed card; "Quit anyway" loses the named chunks'
+	 * unsaved changes, so the opener declares it destructive. */
+	assert(confirm_was_typed && confirm_destructive);
+	/* r2 (R-UI10a P2-3): opened as an in-game dialog -- world + HUD stay */
+	assert(confirm_in_game);
+	assert(!strcmp(confirm_consequence, "Quit anyway loses the changes there."));
 
 	/* Try again: the ordinary Save and quit, from the pause screen. */
 	void (*answer)(bool) = confirm_answer;
@@ -684,10 +795,65 @@ static void test_exit_unsavable_dialog(void) {
  * CRPC_WORLD_RESET ever arrives and the old code sat frozen on
  * "Saving world..." forever. The row now runs the proven remote-escape
  * sequence itself (screen_load_world.c:397-405). */
+/* LEAVE-CONFIRM (maintainer ruling 2026-11-23): the remote "Leave game" row
+ * opens "Leave game?" (bA-astra-confirm-leave.png) and sends NOTHING. This
+ * checks the box that is up and gives its answer through the callback the
+ * pause handed to the confirm dialog. */
+static void leave_box_answer(bool leave) {
+	assert(current == &screen_confirm && "the Leave game row did not open the box");
+	assert(leave_seq_count == 0 && pause_rpcs == 0 && unload_rpcs == 0
+		   && !screen_pause_exit_pending() && gstate.remote_session
+		   && "the Leave game row left before it was answered");
+	assert(confirm_was_typed && !strcmp(confirm_lines[0], "Leave game?")
+		   && !strcmp(confirm_lines[2], "Leave game") && !strcmp(confirm_lines[3], "Back")
+		   && !strcmp(confirm_consequence, "You'll disconnect from this server.")
+		   && confirm_safe == SCREEN_CONFIRM_ANSWER_NO && !confirm_destructive
+		   && confirm_in_game);
+	/* (this suite's screen_set stub keeps `current`; the observer reads the
+	 * session's screen, as main.c does) */
+	gstate.players[0].current_screen = current;
+	assert(screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_SAFE);
+	confirm_answer(leave);
+	gstate.players[0].current_screen = current;
+	assert(screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_NONE);
+}
+static void test_leave_confirm(void) {
+	gstate.remote_session = true;
+	leave_seq_count = 0;
+	/* the box names the server as the connect screen named it */
+	snprintf(gstate.mp_server_label, sizeof gstate.mp_server_label, "Friends server");
+	open_pause();
+	quit_via_row();
+	assert(!strcmp(confirm_lines[1], "Friends server"));
+	/* "Back": this menu again, the session untouched, nothing sent */
+	leave_box_answer(false);
+	assert(current == &screen_pause && leave_seq_count == 0 && pause_rpcs == 0
+		   && unload_rpcs == 0 && !screen_pause_exit_pending()
+		   && gstate.remote_session && !gstate.paused);
+	/* no name handed over: a plain subject, never an empty line */
+	gstate.mp_server_label[0] = 0;
+	quit_via_row();
+	assert(!strcmp(confirm_lines[1], "This server"));
+	leave_box_answer(false);
+	/* another opener's confirm screen is not this box */
+	gstate.players[0].current_screen = &screen_confirm;
+	assert(screen_pause_leave_confirm() == SCREEN_PAUSE_LEAVE_CONFIRM_NONE);
+	gstate.players[0].current_screen = current;
+	/* a LOCAL world's Save and quit does not ask */
+	gstate.remote_session = false;
+	open_pause();
+	quit_via_row();
+	assert(current != &screen_confirm && pause_rpcs == 1 && unload_rpcs == 1);
+	screen_pause_exit_settled(true);
+	puts("PASS LEAVE-CONFIRM: the remote Leave game row opens \"Leave game?\" "
+		 "(server named, Back safe, in game) and sends nothing; Back returns "
+		 "to the menu with the session alive; Save and quit does not ask");
+}
 static void test_remote_leave_sequence(void) {
 	gstate.remote_session = true;
 	open_pause();
 	quit_via_row(); /* 2026-09-19: the row, not the Close role */
+	leave_box_answer(true); /* LEAVE-CONFIRM: the box, then "Leave game" */
 	/* A remote world never pauses or sends a resume toggle. The unload
 	 * rides clin_send_unload_world (the chip-B reliable sender)
 	 * instead of a bare svin_rpc_send, so the server still sees exactly one
@@ -726,9 +892,14 @@ static void test_remote_leave_sequence(void) {
 		 "sends one unload, then settles to the title; SP Leave unchanged");
 }
 
-/* A valid pointer over empty menu space must not veto a controller click on
- * the directionally selected Leave row. This is the headless PC driver's
- * pause/rejoin path: its pointer stays available while the pad drives focus. */
+/* UI card 10 r3 (Sol R-UI10b P1-1, lead decision 2026-11-19, pointer
+ * checklist 3) REVERSES the earlier pin "a valid pointer over empty menu space
+ * must not veto a controller click on the directionally selected Leave row":
+ * while the pointer is on screen Select acts only on the row it rests on, so
+ * over empty space it does nothing. With the pointer off screen the pad's
+ * D-pad + Select leaves as before. NOTE for the headless PC driver's
+ * pause/rejoin path: it must drive Pause with its pointer off (or resting on
+ * the row). */
 static void test_remote_leave_with_idle_pointer(void) {
 	gstate.remote_session = true;
 	open_pause();
@@ -743,15 +914,31 @@ static void test_remote_leave_with_idle_pointer(void) {
 	assert(screen_pause_focus_is_leave());
 	pressed[IB_GUI_CLICK] = true;
 	screen_pause.update(&screen_pause, 0.016f);
-	assert(leave_seq_count == 3 && "idle pointer swallowed the selected Leave row");
+	assert(leave_seq_count == 0 && current == &screen_pause
+		   && "Select over empty space ran the D-pad's Leave row");
+	pressed[IB_GUI_CLICK] = false;
+	/* pointer off: the loss frame returns to Back to game; then D-pad + Select */
+	pointer_on = false;
+	screen_pause.update(&screen_pause, 0.016f);
+	assert(!screen_pause_focus_is_leave());
+	for(size_t k = 1; k < screen_pause_test_button_count(true); k++) {
+		pressed[IB_GUI_DOWN] = true;
+		screen_pause.update(&screen_pause, 0.016f);
+		pressed[IB_GUI_DOWN] = false;
+	}
+	assert(screen_pause_focus_is_leave());
+	pressed[IB_GUI_CLICK] = true;
+	screen_pause.update(&screen_pause, 0.016f);
+	leave_box_answer(true); /* LEAVE-CONFIRM */
+	assert(leave_seq_count == 3 && "pointer off: D-pad + Select did not leave");
 	pressed[IB_GUI_CLICK] = false;
 	gstate.remote_session = false;
 }
 
 static void test_remote_leave_pointer_arbitration(void) {
 	struct menu_composition c;
-	menu_composition_begin(&c, MENU_SCREEN_PAUSE, 0, 0, 640, 480);
-	struct menu_rect first = menu_pause_row(&c, 0);
+	screen_pause_test_composition(&c, 640, 480);
+	struct menu_rect first = c.actions[0];
 	gstate.remote_session = true;
 	open_pause();
 	pointer_on = true;
@@ -764,10 +951,12 @@ static void test_remote_leave_pointer_arbitration(void) {
 		pressed[IB_GUI_DOWN] = false;
 	}
 	assert(screen_pause_focus_is_leave());
-	/* Direction was the last input: a resting sprite on Back cannot take A. */
+	/* UI card 10 r3 (pointer checklist 1): the sprite rests on Back and the
+	 * D-pad chose Leave -- Select never runs Leave; it only brings the
+	 * highlight back under the sprite (the earlier pin let Leave run). */
 	pressed[IB_GUI_CLICK] = true;
 	screen_pause.update(&screen_pause, 0.016f);
-	assert(leave_seq_count == 3 && screen_pause_focus_is_leave());
+	assert(leave_seq_count == 0 && current == &screen_pause && !screen_pause_focus_is_leave());
 	pressed[IB_GUI_CLICK] = false;
 	open_pause();
 	pointer_on = true;
@@ -791,6 +980,7 @@ static void test_remote_leave_pointer_arbitration(void) {
 	pressed[IB_GUI_CLICK] = false;
 
 	open_pause();
+	pointer_on = false; /* r3: D-pad + Select is the pointer-off path */
 	for(size_t k = 1; k < screen_pause_test_button_count(true) - 1; k++) {
 		pressed[IB_GUI_DOWN] = true;
 		screen_pause.update(&screen_pause, 0.016f);
@@ -803,6 +993,7 @@ static void test_remote_leave_pointer_arbitration(void) {
 	screen_pause.update(&screen_pause, 0.016f);
 	pressed[IB_GUI_CLICK] = true;
 	screen_pause.update(&screen_pause, 0.016f);
+	leave_box_answer(true); /* LEAVE-CONFIRM */
 	assert(leave_seq_count == 3);
 	pressed[IB_GUI_CLICK] = false;
 	gstate.remote_session = false;
@@ -843,17 +1034,28 @@ static void test_rpc_pair(void) {
 /* ---- 6. geometry matches the shared composition ------------------------ */
 
 static void test_geometry(void) {
- const struct menu_rect full_rows[5]={{160,104,320,44},{160,150,320,44},{160,196,320,44},{160,242,320,44},{160,288,320,44}};
- const struct menu_rect compact_rows[4]={{48,68,266,44},{326,68,266,44},{48,120,266,44},{326,120,266,44}};
+ /* UI card 10: the locked picture (r10-pause-spacing.png at half size):
+  * 292x38 rows 46 apart from y 115. DESIGN-BUILD 11-22 (r20 pause-split):
+  * below 480 rows a 2x2 grid of 200x40, 8 apart, x 116 / 324, from pane row
+  * b+58 (b = 24, the top pane). */
+  /* STATS-SCREEN (option-B.png): rows 308 wide; row 1 = Achievements |
+  * Statistics (152 px halves, Statistics is action 5). Below 480 rows: three
+  * rows of 38 from b+42: Back to game (400) / Achievements | Statistics
+  * (action 4) / Options | exit. */
+ const struct menu_rect full_rows[6]={{166,115,308,38},{166,161,152,38},{166,207,308,38},{166,253,308,38},{166,299,308,38},{322,161,152,38}};
+ const struct menu_rect compact_rows[5]={{120,66,400,38},{116,112,200,38},{116,158,200,38},{324,158,200,38},{324,112,200,38}};
  struct menu_composition full,compact;
  screen_pause_test_composition(&full,640,480);
  screen_pause_test_composition(&compact,640,240);
- assert(full.header.y==56 && full.header.h==40);
+ assert(full.header.y==62 && full.header.h==26);
+ /* nothing of the menu reaches the hearts (363); a pane's rows stay in the
+  * pane's box rows b..b+171 (a split menu hides the hearts and the hotbar) */
+ assert(full.actions[4].y+full.actions[4].h<=344 && compact.actions[3].y+compact.actions[3].h<=24+172);
  assert(full.header.y+full.header.h+8<=full.actions[0].y);
- for(int k=0;k<5;k++){struct menu_rect r=full.actions[k];assert(!memcmp(&r,&full_rows[k],sizeof r));}
- for(int k=0;k<4;k++){struct menu_rect r=compact.actions[k];assert(!memcmp(&r,&compact_rows[k],sizeof r));}
+  for(int k=0;k<6;k++){struct menu_rect r=full.actions[k];assert(!memcmp(&r,&full_rows[k],sizeof r));}
+ for(int k=0;k<5;k++){struct menu_rect r=compact.actions[k];assert(!memcmp(&r,&compact_rows[k],sizeof r));}
  view_height=240;open_pause();screen_pause.render2D(&screen_pause,640,240);
- assert(drawn_count==4 && button_quads==8 && picture_calls==1 && picture_y==176);
+  assert(drawn_count==5 && button_quads==10 && picture_calls==1 && picture_y>=24 && picture_y<24+40); /* r20 pane badge at b = 24; the silhouette stub pins the row */
  assert(hint_count==2&&hint_actions[0]==IB_GUI_CLICK&&hint_actions[1]==IB_HOME);
  pressed[IB_GUI_CLICK_ALT]=true;screen_pause.update(&screen_pause,.016f);
  assert(pause_rpcs==1 && current==&screen_ingame);
@@ -870,6 +1072,15 @@ static void test_geometry(void) {
 	pointer_on = true;
 	ptr_x = (float)(row.x + row.w / 2);
 	ptr_y = (float)(row.y + row.h / 2);
+	/* UI card 10 r3 (pointer checklist 2): the frame the pointer arrives
+	 * never activates; it rests on the row, then a fresh Select lands. */
+	pressed[IB_GUI_CLICK] = true;
+	screen_pause.update(&screen_pause, 0.016f);
+	assert(pause_rpcs == 0 && unload_rpcs == 0 && !screen_pause_exit_pending());
+	pressed[IB_GUI_CLICK] = false;
+	screen_pause.update(&screen_pause, 0.016f);
+	ptr_x += 12.0f;
+	screen_pause.update(&screen_pause, 0.016f);
 	pressed[IB_GUI_CLICK] = true;
 	screen_pause.update(&screen_pause, 0.016f);
 	assert(pause_rpcs == 1 && unload_rpcs == 1 && screen_pause_exit_pending());
@@ -890,7 +1101,11 @@ static void test_geometry(void) {
 				assert(!menu_rect_overlap(&a, &b));
 			}
 		}
-		struct menu_rect status = h==480?menu_pause_status(&v,rows):(struct menu_rect){0,176,640,24};
+				/* the status line: under the rows full screen; a pane has no free
+		 * row, so there it takes the title's band above them */
+		struct menu_rect status = pause_lock_stats_status_pane(0,0,640,h,MENU_PANE_TOP);
+		if(h >= 480) assert(status.y >= v.actions[rows-2].y + v.actions[rows-2].h);
+		else assert(status.y + status.h <= v.actions[0].y);
 		assert(status.y + status.h <= h);
 	}
 	puts("  pause: rows agree with the shared composition, fit both "
@@ -1040,6 +1255,7 @@ int main(void) {
 	test_controller_identity();
 	test_cues();
 	test_rpc_pair();
+	test_leave_confirm();
 	test_remote_leave_sequence();
 	test_remote_leave_with_idle_pointer();
 	test_remote_leave_pointer_arbitration();

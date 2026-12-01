@@ -32,6 +32,7 @@
 #include "../../graphics/render_item.h"
 #include "../../network/map_data_archive.h"
 #include "../../network/map_idcounts.h"
+#include "../../network/map_fill.h"
 #include "../../network/client_interface.h"
 #include "../../network/server_local.h"
 #include "../../network/server_local_state.h" // full server state (split from server_local.h)
@@ -355,49 +356,8 @@ uint32_t item_map_color_rgb_for_index(uint8_t color_index) {
 	return item_map_color_rgb[color_index];
 }
 
-// [740c583: MapColor.java] exactly two Materials are liquid in Beta 1.7.3
-// (Material.water, Material.lava -- MaterialLiquid instances; every other
-// Material's getIsLiquid() returns Material's own default `false`), i.e.
-// exactly these four block ids. A direct id-set test stands in for Beta's
-// `Block.blocksList[id].blockMaterial.getIsLiquid()` virtual call.
-static bool item_map_block_is_liquid(uint16_t id) {
-	return id == BLOCK_WATER_FLOW || id == BLOCK_WATER_STILL
-		|| id == BLOCK_LAVA_FLOW || id == BLOCK_LAVA_STILL;
-}
-
-// World-coordinate block read, treating an unloaded chunk / out-of-range Y
-// as air (id 0). [740c583]'s own Chunk.getBlockID has no such fallback --
-// Beta always has a synchronously-generatable chunk under `getChunkFrom
-// BlockCoords`, an invariant this port's STREAMING chunk loader does not
-// share. Falling back to "air" here is the same "keep the pure math safe
-// against absent state, prefer a bounded degrade over an assert/crash"
-// posture map_data_archive.c's own shape guards already establish -- and
-// it self-corrects: an unloaded-at-scan-time column simply reads as
-// air/blank this tick and gets re-sampled (possibly correctly, once the
-// chunk streams in) whenever the stripe gate revisits that column.
-static uint16_t item_map_read_block_id(struct server_world* w, w_coord_t x,
-									   w_coord_t y, w_coord_t z) {
-	struct block_data blk;
-	if(!server_world_get_block(w, x, y, z, &blk))
-		return BLOCK_AIR;
-	return blk.type;
-}
-
-// Defensive iteration cap on the per-sub-block surface descent below.
-// Beta's own `while(true)` loop (ItemMap.updateMapData) has no explicit
-// bound either -- it relies on a REAL Beta world's bedrock floor always
-// producing a non-zero, non-air-colored block id before the loop could run
-// away. This port's synthetic/void-column test fixtures are not guaranteed
-// to carry that invariant, so a generous bound (comfortably above the
-// world's 0..127 vertical span) turns a hypothetical hang into a bounded,
-// harmless "found nothing, id stays 0" outcome. Never expected to trigger
-// against any real generated chunk (this is an engineering safety net, not
-// a faithfulness deviation -- Beta's own termination depends on the exact
-// same real-world assumption).
-#define ITEM_MAP_DESCENT_GUARD 256
-
 static bool item_map_scan(struct server_world* w, struct map_data* md,
-	double entity_x, double entity_z, enum world_dim world_dim) {
+	double entity_x, double entity_z, enum world_dim world_dim, unsigned lane) {
 	assert(w && md);
 
 	// [740c583: ItemMap.updateMapData] `if (worldProvider.worldType ==
@@ -417,9 +377,32 @@ static bool item_map_scan(struct server_world* w, struct map_data* md,
 
 	// [740c583] `++var3.step;` -- once per call, matching map_data.h's
 	// documented "caller owns the increment" contract.
-	md->step++;
+	md->step = (int32_t)((uint32_t)md->step + 1u);
 
 	bool any_changed = false;
+
+	/* MAPFILL S2: the chunk window this sweep can sample (the pixel bounds
+	 * below, clamped like the inner gate), so the generation queue knows
+	 * which pinned insertions a held map can still complete. */
+	{
+		int32_t px0 = px_center - radius + 1, px1 = px_center + radius - 1;
+		int32_t pz0 = pz_center - radius - 1, pz1 = pz_center + radius - 1;
+		if(px0 < 0) px0 = 0;
+		if(pz0 < -1) pz0 = -1;
+		if(px1 > MAP_DATA_DIM - 1) px1 = MAP_DATA_DIM - 1;
+		if(pz1 > MAP_DATA_DIM - 1) pz1 = MAP_DATA_DIM - 1;
+		int32_t wx0 = (md->x_center / blocks_per_pixel + px0 - MAP_DATA_DIM / 2)
+			* blocks_per_pixel;
+		int32_t wx1 = (md->x_center / blocks_per_pixel + px1 - MAP_DATA_DIM / 2)
+			* blocks_per_pixel;
+		int32_t wz0 = (md->z_center / blocks_per_pixel + pz0 - MAP_DATA_DIM / 2)
+			* blocks_per_pixel;
+		int32_t wz1 = (md->z_center / blocks_per_pixel + pz1 - MAP_DATA_DIM / 2)
+			* blocks_per_pixel;
+		map_fill_window(w, lane, wx0 >> 4, wz0 >> 4,
+						(wx1 + blocks_per_pixel - 1) >> 4,
+						(wz1 + blocks_per_pixel - 1) >> 4);
+	}
 
 	for(int32_t px = px_center - radius + 1; px < px_center + radius; px++) {
 		if(!map_data_scan_stripe_selected(px, md->step))
@@ -430,6 +413,7 @@ static bool item_map_scan(struct server_world* w, struct map_data* md,
 		// (see the doc comment at the bottom of this outer loop) -- so
 		// there is nothing to track here beyond `any_changed` itself.
 		double prev_avg_height = 0.0; // var15
+		bool previous_known = true;
 
 		for(int32_t pz = pz_center - radius - 1; pz < pz_center + radius;
 			pz++) {
@@ -454,6 +438,21 @@ static bool item_map_scan(struct server_world* w, struct map_data* md,
 							   - MAP_DATA_DIM / 2)
 				* blocks_per_pixel;
 
+			/* ItemMap.java:73 fetches the sample's chunk
+			 * BEFORE the hasNoSky test: Beta loads or generates every sampled
+			 * chunk in this visit order, Nether included. MAPFILL S2 queues
+			 * exactly that request (resident chunks are skipped inside) and
+			 * the server-tick tail inserts them one admitted call at a time. */
+			map_fill_request(w, lane, world_x >> 4, world_z >> 4);
+			/* ItemMap.java:181 assigns every sampled height before the write
+			 * gate. An unavailable sample invalidates its successor's shade.
+			 * A ready sample restores that history for the following pixel. */
+			if(!has_no_sky && map_fill_ready(w, lane, world_x >> 4, world_z >> 4) != MAP_FILL_READY) {
+				previous_known = false;
+				map_fill_deferred();
+				continue;
+			}
+
 			uint16_t histogram[256];
 			memset(histogram, 0, sizeof(histogram));
 			bool column_unloaded = false; /* any sampled column not resident */
@@ -472,76 +471,14 @@ static bool item_map_scan(struct server_world* w, struct map_data* md,
 			} else {
 				for(int32_t sx = 0; sx < blocks_per_pixel; sx++) {
 					for(int32_t sz = 0; sz < blocks_per_pixel; sz++) {
-						uint8_t ground_height = 0;
-						// Unloaded column: treat as height 0 (see
-						// item_map_read_block_id's identical fallback
-						// posture -- self-corrects on a later revisit).
-						if(!server_world_get_height(w, world_x + sx,
-													 world_z + sz, &ground_height))
+						struct map_fill_column sample;
+						if(!map_fill_read(w, lane, world_x + sx, world_z + sz, &sample)) {
 							column_unloaded = true;
-						// [740c583] `var35 = getHeightValue(...) + 1;` --
-						// server_world_get_height ALREADY equals Beta's
-						// getHeightValue (top opaque block + 1, per its own
-						// doc comment), so this adds the SAME second +1
-						// the decompile does, not a duplicate of the one
-						// already baked into getHeightValue.
-						int32_t y = (int32_t)ground_height + 1;
-						uint16_t block_id = 0; // var36
-
-						if(y > 1) {
-							bool descent_done = false;
-							for(int guard = 0;
-								guard < ITEM_MAP_DESCENT_GUARD && !descent_done;
-								guard++) {
-								bool found = true; // var37
-								block_id = item_map_read_block_id(
-									w, world_x + sx, y - 1,
-									world_z + sz);
-								if(block_id == BLOCK_AIR) {
-									found = false;
-								} else if(y > 0
-										  && item_map_color_index_for_block(
-												 block_id)
-											 == MC_AIR) {
-									found = false;
-								}
-								if(!found) {
-									y--;
-									block_id = item_map_read_block_id(
-										w, world_x + sx, y - 1,
-										world_z + sz);
-								}
-								if(found) {
-									if(block_id == BLOCK_AIR
-									   || !item_map_block_is_liquid(
-											  block_id)) {
-										descent_done = true;
-									} else {
-										// [740c583] water-depth walk:
-										// `break label164` exits BOTH loops
-										// at once.
-										int32_t wy = y - 1; // var38
-										for(int wguard = 0;
-											wguard < ITEM_MAP_DESCENT_GUARD;
-											wguard++) {
-											uint16_t under
-												= item_map_read_block_id(
-													w, world_x + sx,
-													wy, world_z + sz);
-											wy--;
-											water_depth++;
-											if(wy <= 0
-											   || under == BLOCK_AIR
-											   || !item_map_block_is_liquid(
-													  under)) {
-												break;
-											}
-										}
-										descent_done = true;
-									}
-								}
-							}
+							continue;
 						}
+						int32_t y = sample.y;
+						uint16_t block_id = sample.id;
+						water_depth += sample.depth;
 
 						avg_height += (double)y
 							/ (double)(blocks_per_pixel * blocks_per_pixel);
@@ -598,14 +535,16 @@ static bool item_map_scan(struct server_world* w, struct map_data* md,
 			// RetroMCP b1.7.3 ItemMap.func_28011_a:73-182 reads terrain
 			// before var15 = var31, still BEFORE the circular write gate.
 			// A missing sample must not invent the next pixel's predecessor.
-			if(!column_unloaded)
+			bool write_ready = previous_known && !column_unloaded;
+			previous_known = !column_unloaded;
+			if(previous_known)
 				prev_avg_height = avg_height;
 
 			/* hw1102c: the Wii keeps fewer chunks loaded than Beta's client, so
 			 * a sampled column can be unloaded. Never overwrite an explored pixel
 			 * with that blank read (Beta's server would have loaded the chunk);
 			 * the pixel is re-sampled on a later pass once it is resident. */
-			if(!column_unloaded && pz >= 0 && dx * dx + dz * dz < radius * radius
+			if(write_ready && pz >= 0 && dx * dx + dz * dz < radius * radius
 			   && (!edge_band || ((px + pz) & 1) != 0)) {
 				uint8_t* slot = &md->colors[px + pz * MAP_DATA_DIM];
 				uint8_t new_color = (uint8_t)(color_index * 4 + shade_band);
@@ -634,13 +573,13 @@ static bool item_map_scan(struct server_world* w, struct map_data* md,
 bool item_map_update_data_w(struct server_world* w, struct map_data* md,
 	double entity_x, double entity_z) {
 	assert(w && md);
-	return item_map_scan(w, md, entity_x, entity_z, w->dimension);
+	return item_map_scan(w, md, entity_x, entity_z, w->dimension, w->world_index);
 }
 
 bool item_map_update_data(struct server_local* s, struct map_data* md,
 	double entity_x, double entity_z, enum world_dim world_dim) {
 	assert(s && md);
-	return item_map_scan(&s->worlds[0], md, entity_x, entity_z, world_dim);
+	return item_map_scan(&s->worlds[0], md, entity_x, entity_z, world_dim, 0);
 }
 
 // ============================================================================
@@ -1056,7 +995,7 @@ static void item_map_on_update_in(struct server_local* s,
 	// [740c583] `if (var5) { this.updateMapData(...); }` -- var5 is Beta's
 	// isCurrentItem/is_held.
 	if(is_held) {
-		if(item_map_update_data_w(w, md, actor->x, actor->z))
+		if(item_map_scan(w, md, actor->x, actor->z, w->dimension, updater))
 			item_map_cache_mark_dirty(s, id);
 	}
 }

@@ -1,0 +1,643 @@
+{
+  "schema_version": 1,
+  "pack": "Isabella II (optional pack)",
+  "licence": "Each tile is a modified Isabella II tile: CC BY 3.0 Unported, textures by Bonemouse (see ../LICENSE.txt). Our decoration layer is original CC0 1.0 work. No Mojang, mod, OptiCraft or 4J pixels.",
+  "files": [
+    {
+      "path": "seasonal/christmas/terrain/81.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "3e251215326d3544a38c544f72b30953bd044370574aec45794d06e213e99fc4",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): wreath on the wooden door; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/door_wood_top_81.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/82.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "63cdd493e1e15303363c442ab87b7d7c20525c17f31e066910da2c4792cc5762",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): holly on the iron door; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/door_iron_top_82.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/84.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "1981e743e15982187cbca6a173f5c29af223b8dba20979dba196ebae84bdbbe1",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): ribbon on the trapdoor; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/trapdoor_84.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/134.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "835dcccc37ab722ed5338c70a1dbc6ce21ce79b21381049488111c0d6497f162",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/bed_feet_top_134.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/135.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "f0fb502915bd68b0f0fcfdf58256c26ee26e8dbb5dc5be7e463f3ff70901461f",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/bed_head_top_135.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/149.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "09eb5412f3b7dee0c14f679571ec5e34f2fecbb2c453f9832a6876c33adf81f8",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/bed_feet_end_149.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/150.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "549a2a7051a9bf527368d27f9a6cee7d073685b23432b2bb31a397931c575a42",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/bed_feet_side_150.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/151.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "14be01cbb14b43f9be1d55347a84a5afaf25c57f549da31eec624c447e15787f",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/bed_head_side_151.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/152.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "672514b6d24b3bc41b6455c0f8052cdfc3d2e5ac8c56e3bf41dabd31b69f88f8",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/bed_head_end_152.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/8.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "5a879e3c99b526f40add0c650a34ffdac154b2880a3594ea8028be9496c97363",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): ribbon on the TNT; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/tnt_side_8.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/9.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "b4e6f6338750751adfb7191cc97c38026cd7783d67539abc6ac89848410334e4",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): ribbon on the TNT; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/tnt_top_9.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/121.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "71ed45fd938c46ac2cf3ccdef2565f784792ceb7a654169685ed08478dacb77d",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): holly on the cake; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/cake_top_121.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/122.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "d48e1a3f9c6fbe2e2b287ed8f3c91b2871e9f20158d3b466e29cddb52e29abd2",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): holly on the cake; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/cake_side_122.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/49.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "5096971bb44a537e1ac456ab995029b2af216ff1189049bdea3b869f77e21499",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): frost on glass; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/glass_49.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/35.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "396b812c893d0723a5c6385c91c2819deee6c03dcc3fd7ecda88c90ad309d04f",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): garland on the bookshelf; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/bookshelf_35.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/12.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "d61cc5514b2657eefc435ac42d8704994bb54cafd59e88e1046fd131105e1f5b",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): poinsettia rose; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/rose_12.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/70.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "e9c18840ea2fe57cfd17feb8a424c3c6f881b1142d7176557e7a451dd8b01bc3",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): lights on the cactus; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/cactus_side_70.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/25.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "338c1776f737ce0bb18b11f8e8ead2d2c2bb48dea97c13e6cdf04de4f9b6e012",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/xmas-1/chest_top_25.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/26.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "1b00f074cfe44fc61ef258859a345b3668ffd1d16286a17b0be29fb941fadba8",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/xmas-1/chest_side_26.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/27.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "095d3dae6d3d0c76f41556cb37b464521559045d46f84a66cbbf12adac9f46d3",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/xmas-1/chest_front_27.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/41.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "50c5809dc081ace60763d976b9d9b0683d98fa5f06f582751fdb1cd537ffac55",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/xmas-1/chest_double_front_left_41.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/42.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "964087b415a70ceec5931c17aaeb98a91b4913006fdcad8b8418741246b25163",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/xmas-1/chest_double_front_right_42.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/57.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "8a3d37c24f3305db1c5c17403cbc2b4d4972da5e9bb1e947876b551aab2ca300",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/xmas-1/chest_double_back_left_57.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/58.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "636c2a3283ef16fa033d596f7645af1d48040af09ff2ae12f853f0cd6186f25e",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/xmas-1/chest_double_back_right_58.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain/63.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "fcfc7e5e457f85e4014498c6480d0b68a385145d57f3a715848c15e1a9c369b3",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): FEST-A decorated spruce sapling; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/festive/sapling_spruce_63.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/items/41.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "9c45fa63ebf296c6e5a9422351f058ff19653104461a18abcc0fcd3c104166b5",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): gingerbread bread icon; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/item_bread_41.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/items/151.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "92cfc878043db4e406c3add7032a6e6d13d9fd21a15861a0fe5ea33af956800f",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): present storage-minecart icon; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/item_storage_minecart_151.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/halloween/moon.png",
+      "size": [
+        32,
+        32
+      ],
+      "mode": "RGBA",
+      "sha256": "4a7c952eb63e9b39ce5521396dec1c2edf32da176022b2e674e4d252ba020a46",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): FEST-B harvest moon; every pixel from this pack's own Isabella II tiles plus hand-typed masks. December-only (Halloween: moon) seasonal tile (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/festive/moon_harvest.png (approved raw, byte-identical to a fresh run)"
+    },
+    {
+      "path": "seasonal/christmas/terrain-lights/52.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "168bb4be332da8d34bcb83a6a4393033ade26433523448458d2e8a024ead570e",
+      "license": "CC0-1.0 (lights only; no Isabella II pixel in this layer)",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT item 1, fairy lights; maintainer picks 2026-11-24): the light pixels of the approved pre-coloured leaf tile, on a transparent layer (9 lights), drawn untinted over leaf tile 52 in December (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/leaves_oak_52.png (approved raw)"
+    },
+    {
+      "path": "seasonal/christmas/terrain-lights/53.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "0cce437c9124301496198fa72fc61f5798613817c2a2e3592df6124c1ac99b34",
+      "license": "CC0-1.0 (lights only; no Isabella II pixel in this layer)",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT item 1, fairy lights; maintainer picks 2026-11-24): the light pixels of the approved pre-coloured leaf tile, on a transparent layer (9 lights), drawn untinted over leaf tile 53 in December (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/leaves_oak_fast_53.png (approved raw)"
+    },
+    {
+      "path": "seasonal/christmas/terrain-lights/132.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "21e292b7e48194404bb95bc5ca074ab9e09291d30eed4589b657239836d9dec3",
+      "license": "CC0-1.0 (lights only; no Isabella II pixel in this layer)",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT item 1, fairy lights; maintainer picks 2026-11-24): the light pixels of the approved pre-coloured leaf tile, on a transparent layer (9 lights), drawn untinted over leaf tile 132 in December (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/leaves_spruce_132.png (approved raw)"
+    },
+    {
+      "path": "seasonal/christmas/terrain-lights/133.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "a3e6e13d361e609b2c0806c04a7a496eaef720b52c166d47d8f229eb537e0c4f",
+      "license": "CC0-1.0 (lights only; no Isabella II pixel in this layer)",
+      "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT item 1, fairy lights; maintainer picks 2026-11-24): the light pixels of the approved pre-coloured leaf tile, on a transparent layer (9 lights), drawn untinted over leaf tile 133 in December (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/isa/allout/leaves_spruce_fast_133.png (approved raw)"
+    },
+    {
+      "path": "seasonal/easter/items/12.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "6d2a8b79c82e18d15dd2f873d685e19b08f6134a230610b09ceec4f050d51e28",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): egg -> painted egg, pattern A; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/items/12.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/items/41.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "ed64077c76bea6467636f6382798fcd6d361e0f23c63af0d3aeb5199f4dc853a",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): bread -> hot cross bun; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/items/41.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/mob/chicken.png",
+      "size": [
+        64,
+        32
+      ],
+      "mode": "RGBA",
+      "sha256": "95994d678cedb68824d4ee3b309ddbd598ea8601879cafbd7c6dd4a3d17a2afa",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): chick (Beta 64x32 UV layout, alpha footprint unchanged); every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/mob/chicken.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/mob/sheep.png",
+      "size": [
+        64,
+        32
+      ],
+      "mode": "RGBA",
+      "sha256": "31e00e4bab3ae0915ffbf5bf706df627b7d7ea6b3f8037ef9038250b4b462469",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): lamb body (Beta 64x32 UV layout, alpha footprint unchanged); every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/mob/sheep.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/mob/sheep_fur.png",
+      "size": [
+        64,
+        32
+      ],
+      "mode": "RGBA",
+      "sha256": "e3262967fd78c3daad259ff60a1e4d3c8a425c7d384604305da73e4c2cb71843",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): lamb wool with bow, ribbon and bell (still multiplied by the fleece colour); every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/mob/sheep_fur.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/sun.png",
+      "size": [
+        32,
+        32
+      ],
+      "mode": "RGBA",
+      "sha256": "ac580d34237bfaa9eabcfc4c4163b9e6d8b632bcad3070c70d42178e1b828b20",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): sunrise sun (whole terrain/sun.png); every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/sun.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain-lights/0.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "2ec3ea33df404e28a927a9aa1dfc1d3b8448b6a6929c3a64a2c1279a49fbda51",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): grass-top flower dots, lights-only layer drawn untinted over the tinted grass top; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain-lights/0.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain-lights/52.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "55b291bfb4f1fb20611a2860926fec9f3fa9a82fcd8c68de209d88d40706f855",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): oak blossom, lights-only layer drawn untinted over the tinted leaf; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain-lights/52.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain/12.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "dda4951a619d3535468311ad6f587a3790117d06cff9ff93bbea8bc49b399240",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): rose -> Easter lily (still gives red dye); every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/12.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain/13.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "04ad0befe745c86b7474744f6f20a7b42764ca469d26536b16b263f4120249d6",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): dandelion -> daffodil; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/13.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain/25.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "ab0561f36f90cdb801c6d806cc0b5d607cbaac457c8ccddd5da2fa337d043ad9",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): chest top/bottom -> woven basket with eggs; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/25.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain/26.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "f0dd4df67d1e50046bd6f84e61eb8c71ad6f10480525118f9ae64caaae99d92d",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): chest side -> basket weave; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/26.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain/27.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "6524fd483c4d0ecb45c5376b41fe806ff1227c83e31e18b757fc38c0cd55a1e1",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): single chest front -> weave + pink bow; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/27.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain/41.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "ba21bdbb596c2a89848d0c6d7c61d05235ed51fad4c48b5f8aab156fcf9e9f6e",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): double chest front left -> weave, bow across the seam; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/41.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain/42.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "423ba94c062192316bbbaa18188113bc9460e5edd67620c2831722e50eb302a0",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): double chest front right -> weave, bow across the seam; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/42.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain/57.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "7d8f71c4d3cc0a3ef6d38f707c18c7c2915dc99d36087d9a56b00caec42e80ca",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): double chest back left -> weave; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/57.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain/58.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "8067bd172296208d62a5f4e672b22fc4e249b19caa2d20cc62395090969232e1",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): double chest back right -> weave; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/58.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain/80.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "f6785dfb42da6bcab819ba8dd2579f64f99faf063dbc178a0c224b761687a48c",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): torch -> Paschal candle (same light); every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/80.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/easter/terrain/81.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "d24fc9fe62bc09dc4893ec00d16e6d33fa3bc6d0d63c4a421496e0fc413472e4",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): wooden door top -> palm cross; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/81.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/holyweek/items/41.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "ed64077c76bea6467636f6382798fcd6d361e0f23c63af0d3aeb5199f4dc853a",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): bread -> hot cross bun; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Holy Week (Palm Sunday .. Holy Saturday) only (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/items/41.png (approved raw, byte-identical copy)"
+    },
+    {
+      "path": "seasonal/holyweek/terrain/81.png",
+      "size": [
+        16,
+        16
+      ],
+      "mode": "RGBA",
+      "sha256": "d24fc9fe62bc09dc4893ec00d16e6d33fa3bc6d0d63c4a421496e0fc413472e4",
+      "license": "CC-BY-3.0 (Isabella II, modified); decoration CC0-1.0",
+      "method": "Modified Isabella II tile (Bonemouse, CC BY 3.0) with an original CC0 decoration (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): wooden door top -> palm cross; every pixel from this pack's own Isabella II tiles plus hand-typed masks (merge/seasonal-art/work/easter_final.py). Seasonal tile, Holy Week (Palm Sunday .. Holy Saturday) only (docs/seasonal_looks.md)",
+      "source": "merge/seasonal-art/raw/easter-final/isa/terrain/81.png (approved raw, byte-identical copy)"
+    }
+  ]
+}

@@ -10,8 +10,8 @@
  *               the queue drained by single-seed floods in Beta's LIFO pop
  *               order. After every World.tick + drain the full id, metadata,
  *               Sky and Block arrays of all nine chunks match the exact
- *               contract below (including four JAR-proven ordered-water
- *               differences from sync), as does the session RNG.
+ *               contract below (the exact Beta admission tuples and four
+ *               JAR-proven ordered-water differences), as does the session RNG.
  *   explosion : a TNT-scale blast (power 4) in dirt under open sky: the
  *               pre-drain column is func_339_g's, the settled arrays equal the
  *               synchronous blast byte-for-byte, and the drain time is
@@ -49,6 +49,8 @@
  *               and rolls back: the live world stays pending; crash/reload
  *               and failed-checkpoint retry reload the settled image. */
 
+#include "platform/hw_telemetry.h"
+#include "support/test_source_path.h" /* CCACHE-FILEPATH: fixtures via CW_SOURCE_DIR */
 #include <assert.h>
 #include <inttypes.h>
 #include <stdbool.h>
@@ -102,12 +104,60 @@
 #define NS 3
 static struct server_local S[NS];
 static char s_dir[NS][220];
+/* 2026-11-05 maintainer-approved admission expectation re-pin.
+ * REFERENCE: tests/oracle/lighting/lightceil/r3-queue-provenance.json (SHA256 08b1c3607bba7d74ba400283395b4a2c9fea4b2fc9f4f462a3924a9e1e7fe40f);
+ * corpus SHA256 0fc97722cb18d5c5ca78c8c87b253145a1b5f61287139e306c6f10196e7c34ef; admission evidence SHA256 b3ddbeccaa1e96c5d4282cd0f94f3079c91f7369485d2b26fecaa567e6eb863c.
+ * Generated with the independent frozen flood plus JAR-verified admission,
+ * never the production kernel. Each changed expectation asserts BOTH tuples;
+ * unlisted cells retain the original equality check and RNG contract. */
+#include <zlib.h>
+static gzFile lightceil_expectations;
+static int32_t lightceil_next[17];
+static unsigned lightceil_seen;
+static int lightceil_batch, lightceil_phase;
+static bool lightceil_has_next;
+static void lightceil_read_next(void) {
+ unsigned char bytes[68];
+ int n = gzread(lightceil_expectations, bytes, sizeof bytes);
+ assert(n == 0 || n == sizeof bytes);
+ lightceil_has_next = n != 0;
+ if(n) for(unsigned i = 0; i < 17; i++)
+  lightceil_next[i] = (int32_t)((uint32_t)bytes[4*i]
+   | (uint32_t)bytes[4*i+1] << 8 | (uint32_t)bytes[4*i+2] << 16
+   | (uint32_t)bytes[4*i+3] << 24);
+ else assert(gzeof(lightceil_expectations));
+}
+static void lightceil_open_expectations(void) {
+ char path[1024];
+ TEST_SOURCE_PATH(path, "tests/oracle/lighting/lightceil/r3-queue-expectations.bin.gz");
+ lightceil_expectations = gzopen(path, "rb"); assert(lightceil_expectations);
+ lightceil_seen = 0; lightceil_read_next();
+}
+static bool lightceil_expected_pair(int a, int b, int x, int y, int z,
+ bool pa, bool qa, struct block_data p, struct block_data q) {
+ if(!lightceil_expectations || !lightceil_has_next) return false;
+ const int32_t key[7] = {lightceil_batch, lightceil_phase, a, b, x, y, z};
+ if(memcmp(key, lightceil_next, sizeof key)) return false;
+ const int32_t values[10] = {pa, qa, p.type, p.metadata, p.sky_light,
+  p.torch_light, q.type, q.metadata, q.sky_light, q.torch_light};
+ assert(!memcmp(values, lightceil_next + 7, sizeof values));
+ lightceil_seen++; lightceil_read_next();
+ return true;
+}
+static void lightceil_close_expectations(void) {
+ assert(!lightceil_has_next && lightceil_seen == 271986);
+ assert(gzclose(lightceil_expectations) == Z_OK); lightceil_expectations = NULL;
+ printf("  Beta admission expectations: %u exact two-sided tuples PASS\n", lightceil_seen);
+}
+
 static int s_fail;
 
 /* clin_drain_discard keeps unsynchronised consumer state (the held call,
  * the SET_BLOCK_PACK replay); the background consumer and a case's
  * synchronous drain (g2_run) take turns through this lock. */
 static int s_drain_busy;
+/* Optional deterministic transport-starvation regression, armed at g2 OW. */
+static int s_drain_hold_ms, s_drain_hold_started;
 static void drain_discard_locked(void) {
 	while(__atomic_exchange_n(&s_drain_busy, 1, __ATOMIC_ACQUIRE))
 		thread_msleep(1);
@@ -118,6 +168,11 @@ static void drain_discard_locked(void) {
 static void* drain_entry(void* arg) {
 	(void)arg;
 	while(1) {
+		int hold = __atomic_exchange_n(&s_drain_hold_ms, 0, __ATOMIC_ACQUIRE);
+		if(hold) {
+			__atomic_store_n(&s_drain_hold_started, 1, __ATOMIC_RELEASE);
+			thread_msleep(hold);
+		}
 		drain_discard_locked();
 		thread_msleep(1);
 	}
@@ -218,6 +273,7 @@ static long diff_cells_contract(int a, int b, int lo_y, int hi_y,
 					(*water_observations)++;
 					continue;
 				}
+				if(lightceil_expected_pair(a, b, x, y, z, pa, qa, p, q)) continue;
 				if(pa != qa || p.type != q.type || p.metadata != q.metadata
 				   || p.sky_light != q.sky_light
 				   || p.torch_light != q.torch_light) {
@@ -365,6 +421,7 @@ static void hs_run(bool healthy);
 static void case_equiv(void) {
 	hs_run(true);
 	if(getenv("CW_HALT_ONLY")) return;
+	lightceil_open_expectations();
 	const char* ids[NS] = {"test_light_queue_equiv_sync",
 						   "test_light_queue_equiv_batch",
 						   "test_light_queue_equiv_lifo"};
@@ -378,12 +435,14 @@ static void case_equiv(void) {
 	unsigned water_observations = 0;
 	server_world_test_light_stats_reset();
 	for(int b = 0; b < batches; b++) {
+		lightceil_batch = b; lightceil_phase = 0;
 		for(int i = 0; i < NS; i++) equiv_edits(i, b, h0);
 		/* Before the drain the queued sessions show Beta pending values;
 		 * they must agree with each other (same immediate column writes). */
 		total_diff += diff_cells(1, 2, 0, 128);
 		for(int i = 0; i < NS; i++)
 			tick_drain(i);
+		lightceil_phase = 1;
 		long d01 = diff_cells_contract(0, 1, 0, 128, b, &water_observations);
 		long d02 = diff_cells_contract(0, 2, 0, 128, b, &water_observations);
 		total_diff += d01 + d02;
@@ -401,12 +460,13 @@ static void case_equiv(void) {
 		   (unsigned)(st.seeds_peak * sizeof(struct world_modification_entry)
 					  + st.undo_peak * sizeof(struct server_light_undo)),
 		   st.drain_us_max);
+	lightceil_close_expectations();
 	assert(water_observations == 4);
 	printf("  Original-JAR-backed water observations=%u (required 4)\n",
 		water_observations);
 	check(total_diff == 0,
-		  "60 batches: queued arms equal; sync differs only at the four literal "
-		  "Beta water observations; all other ID/meta/Sky/Block cells + RNG equal");
+		  "60 batches: exact Beta admission tuples and four literal water "
+		  "observations; all other ID/meta/Sky/Block cells + RNG equal");
 	for(int i = 0; i < NS; i++)
 		close_world(&S[i], s_dir[i], false);
 	case_ordered_water();
@@ -489,6 +549,8 @@ static void case_fault(void) {
 	uint8_t hh = 0;
 	assert(server_world_get_height(w, 8, 8, &hh));
 	const int h0 = hh;
+	const uint32_t expected_bytes = (uint32_t)((w->light_seed_n + w->light_resv_seeds + 1) * sizeof(struct world_modification_entry));
+	const uint32_t expected_capacity = (uint32_t)(w->light_seed_cap * sizeof(struct world_modification_entry));
 	server_world_test_light_fail_after(0);
 	bool wrote = server_world_set_block(w, 4, h0, 4,
 										(struct block_data) {.type = BLOCK_TORCH});
@@ -498,6 +560,22 @@ static void case_fault(void) {
 			  && w->light_fault,
 		  "reservation failure: write refused before any mutation, nothing "
 		  "queued, world stopped");
+	struct hw_light_stop first, again;
+	assert(hw_telemetry_light_stop_get(&first));
+	check(first.reason == SERVER_LIGHT_FAULT_RESERVE && first.requested == expected_bytes
+		&& first.capacity == expected_capacity && first.result == 3 && first.buffer == 1
+		&& first.line && strstr(first.site, "server_world_set_block"),
+		"first RESERVE telemetry names caller, requested bytes, capacity and injected result");
+	server_world_stop_simulation(w, SERVER_LIGHT_FAULT_PUBLICATION);
+	assert(hw_telemetry_light_stop_get(&again));
+	check(memcmp(&first, &again, sizeof first) == 0, "later stops preserve first reason and allocation");
+	struct hw_telemetry_heartbeat hb = {0};
+	char heartbeat[HW_TELEMETRY_HEARTBEAT_LINE_SIZE];
+	hb.lq[20] = 1;
+	assert(hw_telemetry_format_heartbeat(heartbeat, sizeof heartbeat, "lfreason", "heartbeat_selftest", &hb));
+	check(strstr(heartbeat, "\"lfstop\":[1,") && strstr(heartbeat, first.site),
+		"fault heartbeat carries first-stop record");
+	printf("LFREASON heartbeat: %s\n", heartbeat);
 	server_world_test_light_fail_after(-1);
 	wrote = server_world_set_block(w, 4, h0, 4,
 								   (struct block_data) {.type = BLOCK_TORCH});
@@ -721,10 +799,33 @@ static size_t sm_seed, sm_undo, sm_pin, sm_front;
 static void sm_reset(void) {
 	sm_seed = sm_undo = sm_pin = sm_front = 0;
 }
+/* LIGHT-QUEUE-CARVE-STOP: the REAL requested bytes of a paged buffer: whole
+ * pages + directory sub-tables (the account counts the same). */
+static size_t sm_pages(const struct server_light_pages* p) {
+	return p->pages * SERVER_LIGHT_PAGE_BYTES + p->subs * SERVER_LIGHT_SUB_PAGES * sizeof(void*);
+}
+/* LIGHT-QUEUE-CARVE-STOP, OUTPUT ONLY: the checkpoint trial planner's
+ * frontier forecast is an ADMISSION HEURISTIC, not an upper bound (lead
+ * 2026-11-26). For the record, it is printed next to the frontier's NET
+ * RETAINED-BYTE GROWTH over the checkpoint (real requested bytes held after
+ * minus before; not an allocation count: pages the trial took and the
+ * post-trial cap gave back do not show). The forecast is the planner's own formula
+ * (server_world.c, the doubling allowance): grow to hold seeds + 5 from the
+ * held length (or 16), then one further doubling, x 16 B entries. */
+static void mp_front_print(const char* label, size_t n, size_t held, size_t f0, size_t f1) {
+	const size_t need = n + 5u;
+	size_t len = held ? held : 16u;
+	while(len < need) len *= 2u;
+	const size_t forecast = (len > held ? len * 16u : 0u) + 2u * len * 16u;
+	const size_t actual = f1 - f0;
+	printf("  mp_increment_arena FRONTIER [%s]: %zu seeds, %zu entries held -> forecast %zu B, "
+		   "net retained growth %zu B (%s)\n", label, n, held, forecast, actual,
+		   forecast >= actual ? "covered" : "UNDER-PLAN");
+}
 static void sm_sample(const struct server_world* w) {
-	const size_t a = w->light_seed_cap * sizeof *w->light_seeds;
-	const size_t b = w->light_undo_cap * sizeof *w->light_undo;
-	const size_t c = w->light_pin_cap * sizeof *w->light_pins;
+	const size_t a = sm_pages(&w->light_seeds);
+	const size_t b = sm_pages(&w->light_undo);
+	const size_t c = sm_pages(&w->light_pins);
 	if(a > sm_seed)
 		sm_seed = a;
 	if(b > sm_undo)
@@ -733,7 +834,7 @@ static void sm_sample(const struct server_world* w) {
 		sm_pin = c;
 }
 static void sm_drain_hook(struct server_world* w) {
-	const size_t f = lighting_drain_queue_bytes(&w->light_frontier);
+	const size_t f = stack_storage_bytes(&w->light_frontier);
 	if(f > sm_front)
 		sm_front = f;
 	sm_sample(w);
@@ -796,8 +897,12 @@ static void loss_run(const char* label, int kind) {
 	server_world_test_light_stats_reset();
 	sm_reset();
 	server_world_test_light_drain_hook = sm_drain_hook;
-	if(kind == 0)
+	if(kind == 0) {
+		/* LIGHT-QUEUE-CARVE-STOP: the world holds a frontier floor; drop it so
+		 * the next grow is the seeding itself */
+		server_world_test_light_frontier_reset(w);
 		lighting_test_drain_fail_reserve_after(0);
+	}
 	else if(kind == 1)
 		lighting_test_drain_fail_reserve_after(2);
 	else
@@ -2784,10 +2889,21 @@ static void g2_run(enum world_dim dim, const char* name, enum g2_claim claim) {
 	 * G9X-6 refresh disabled too). */
 	server_local_test_set_near_send_minimum(4);
 	server_local_test_expire_near_budget(true);
+	const char* hold = getenv("CW_G2_DRAIN_HOLD_MS");
+	if(dim == WORLD_DIM_OVERWORLD && hold && atoi(hold) > 0) {
+		__atomic_store_n(&s_drain_hold_started, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&s_drain_hold_ms, atoi(hold), __ATOMIC_RELEASE);
+		while(!__atomic_load_n(&s_drain_hold_started, __ATOMIC_ACQUIRE))
+			thread_msleep(1);
+	}
 	for(int i = 1; i >= 0; i--) {
 		mode(i);
+		bool first_update = true;
 		while(updates[i] < 2000 && !g2_all_sent(&S[i].worlds[0])) {
+			unsigned sent_before, sent_after;
+			server_local_test_near_throughput_counters(NULL, &sent_before);
 			server_local_test_update_once(&S[i]);
+			server_local_test_near_throughput_counters(NULL, &sent_after);
 			/* REGRESS-1015: the client consumes this update's output
 			 * before the next update, for both twins. The background
 			 * discard thread alone (1 ms sleeps, ~15.6 ms on Windows)
@@ -2800,8 +2916,12 @@ static void g2_run(enum world_dim dim, const char* name, enum g2_claim claim) {
 			 * precondition as test_tnt_primed_env; no assertion
 			 * changed. */
 			drain_discard_locked();
-			updates[i]++;
-			if(i == 1 && updates[i] == 1) {
+			/* Backpressure is not progress; let the transport consumer run. */
+			if(sent_after != sent_before)
+				updates[i]++;
+			else
+				thread_msleep(1);
+			if(i == 1 && first_update) {
 				server_world_test_light_drain_hook = NULL;
 				res_bad += g2_residency(1);
 				g2_boundary_seeds = w1->light_seed_n;
@@ -2812,6 +2932,7 @@ static void g2_run(enum world_dim dim, const char* name, enum g2_claim claim) {
 				p22_after_1 = a && a->populated;
 				p21_after_1 = b && b->populated;
 			}
+			first_update = false;
 		}
 		/* one more update: the population's prescribed drain */
 		server_local_test_update_once(&S[i]);
@@ -3867,6 +3988,45 @@ static int wl_rule(int type, int x, int y, int z) {
 	return src > m ? src : m;
 }
 
+/* LIGHT-QUEUE-CARVE-STOP held storage (maintainer ruling "Yes", relayed by
+ * the lead 2026-11-26: ~40 KB per world kept on hand, plus a short burst
+ * after big drains). The floor page counts and the hold are server_world.c
+ * internals (LIGHT_FLOOR_SEED/UNDO/PIN/FRONTIER_PAGES = 4/3/1/2,
+ * LIGHT_FRONTIER_HOLD_TICKS = 40, LIGHT_FRONTIER_HOLD_CAP_PAGES = 32), mirrored here; the page geometry comes
+ * from the exported constants, so a silently grown floor breaks this case. */
+#define WL_FLOOR_SEED_PAGES 4u
+#define WL_FLOOR_UNDO_PAGES 3u
+#define WL_FLOOR_PIN_PAGES 1u
+#define WL_FLOOR_FRONTIER_PAGES 2u
+#define WL_HOLD_TICKS 40u
+#define WL_HOLD_CAP_PAGES 32u /* LIGHT_FRONTIER_HOLD_CAP_PAGES */
+/* REAL requested bytes (server_world_light_account): whole 4 KiB pages
+ * (page slack included) + one 64-pointer directory sub-table per buffer. */
+static size_t wl_floor_sup(size_t ptr) {
+	return (WL_FLOOR_SEED_PAGES + WL_FLOOR_UNDO_PAGES + WL_FLOOR_PIN_PAGES)
+		* SERVER_LIGHT_PAGE_BYTES + 3u * SERVER_LIGHT_SUB_PAGES * ptr;
+}
+/* The frontier: its owner block (3 pointers + a size_t) + each page's header
+ * (2 pointers + a size_t) and entries. */
+static size_t wl_front(size_t pages, size_t ptr) {
+	return 4u * ptr + pages * (3u * ptr + LIGHTING_DRAIN_PAGE_ENTRIES * 16u);
+}
+#define WL_FLOOR_SUP wl_floor_sup(sizeof(void*))
+#define WL_FLOOR_FRONT wl_front(WL_FLOOR_FRONTIER_PAGES, sizeof(void*))
+/* The held storage of w, as server_world_light_account counts it:
+ * seed + undo + pin capacity bytes, and the frontier's. */
+static void wl_held(const struct server_world* w, size_t* sup, size_t* front) {
+	*sup = sm_pages(&w->light_seeds) + sm_pages(&w->light_undo) + sm_pages(&w->light_pins);
+	*front = stack_storage_bytes(&w->light_frontier);
+	assert(*sup + *front == server_world_light_held_bytes(w));
+}
+static void wl_quiet(struct server_local* s, unsigned ticks) {
+	for(unsigned t = 0; t < ticks; t++) {
+		s->player.health = MAX_PLAYER_HEALTH;
+		server_local_test_update_once(s);
+	}
+}
+
 static void case_workloads(void) {
 	struct server_local* s = &S[1];
 	open_world(s, s_dir[1], sizeof s_dir[1], "test_light_queue_workloads",
@@ -3887,6 +4047,31 @@ static void case_workloads(void) {
 	s->render_demo_mob = -1;
 	server_local_test_update_once(s);
 	assert(server_world_light_drain(&s->worlds[0]));
+	/* held storage at rest, before any workload: exactly the floors */
+	wl_quiet(s, WL_HOLD_TICKS);
+	{
+		size_t sup, front;
+		wl_held(&s->worlds[0], &sup, &front);
+		const size_t wii = wl_floor_sup(4) + wl_front(WL_FLOOR_FRONTIER_PAGES, 4);
+		/* Wii lwp heap per allocation: size + 256 B guard, rounded up to 32,
+		 * + 32 + 8 header, + up to 40 B whole-block take (SBL_WII_MEM2_COST,
+		 * server_beta_light.inc); 14 allocations per world at rest: 8 pages,
+		 * 3 sub-tables, the frontier owner + 2 frontier pages */
+#define WL_WII_COST(sz) (((((size_t)(sz)) + 256u + 31u) / 32u) * 32u + 32u + 8u + 40u)
+		const size_t wii_guarded = 8u * WL_WII_COST(SERVER_LIGHT_PAGE_BYTES)
+			+ 3u * WL_WII_COST(SERVER_LIGHT_SUB_PAGES * 4u) + WL_WII_COST(16u)
+			+ 2u * WL_WII_COST(12u + LIGHTING_DRAIN_PAGE_ENTRIES * 16u);
+		printf("  held at rest (real requested bytes): PC seed/undo/pin %zu B + frontier "
+			   "%zu B = %zu B per world (%zu B for two); Wii 32-bit layout %zu B per world "
+			   "(%zu B for two); Wii with lwp guards %zu B per world (%zu B for two)\n",
+			   sup, front, sup + front, 2 * (sup + front), wii, 2 * wii, wii_guarded,
+			   2 * wii_guarded);
+		check(sup == WL_FLOOR_SUP && front == WL_FLOOR_FRONT
+				  && sup + front == server_world_light_held_bytes(&s->worlds[0])
+				  && (sizeof(void*) != 8 || sup + front == 42512),
+			  "at rest the world holds exactly its floors in real bytes: PC 34,304 B "
+			  "seed/undo/pin + 8,208 B frontier = 42,512 B");
+	}
 	server_world_test_light_stats_reset();
 	const uint32_t fceil0 = lighting_flood_ceiling_hits();
 	const uint32_t drop0 = stack_oom_drops();
@@ -3954,8 +4139,20 @@ static void case_workloads(void) {
 	check(wl_boundaries >= 240 && wl_debt_max == 0 && clear,
 		  "no persistent pending debt: zero seeds at every prescribed "
 		  "boundary, nothing pending after the last drain");
-	check(hb.bytes[0] <= 2 * 16384,
-		  "the blast-sized drain scratch is not held across ticks");
+	{
+		/* inside the hold window: the floors + the frontier pages the
+		 * recent drains needed (deterministic workload) */
+		size_t sup, front;
+		wl_held(&s->worlds[0], &sup, &front);
+		printf("  held in the hold window: seed/undo/pin %zu B + frontier "
+			   "%zu B (account %u B)\n", sup, front, hb.bytes[0]);
+		check(sup == WL_FLOOR_SUP && front >= WL_FLOOR_FRONT
+				  && hb.bytes[0] == sup + front
+				  && front == wl_front(WL_FLOOR_FRONTIER_PAGES + WL_HOLD_CAP_PAGES, sizeof(void*))
+				  && (sizeof(void*) != 8 || hb.bytes[0] == 173328),
+			  "inside the hold window: the seed/undo/pin floor + the frontier floor and its "
+			  "32-page hold cap, real bytes (PC 34,304 + 139,024 = 173,328 B) exactly (a leak shows)");
+	}
 	check(hb.faults == 0 && hb.ceil == 0 && hb.oom == 0 && fceil == 0
 			  && drops == 0,
 		  "zero light stops, drain ceilings, OOM, flood ceilings, stack drops");
@@ -3980,6 +4177,21 @@ static void case_workloads(void) {
 			  && hb.tick_us >= hb.drain_us[0] && hb.drain_us[0] > 0,
 		  "zero post-drain debt, zero fault counters, per-update light time "
 		  ">= the slowest drain");
+	/* after the last big drain + LIGHT_FRONTIER_HOLD_TICKS quiet ticks the
+	 * held frontier pages are released: exactly the floors again */
+	wl_quiet(s, WL_HOLD_TICKS);
+	{
+		struct server_world_light_hb rest;
+		server_world_light_hb(&rest);
+		size_t sup, front;
+		wl_held(&s->worlds[0], &sup, &front);
+		printf("  held after %u quiet ticks: seed/undo/pin %zu B + frontier "
+			   "%zu B (account %u B)\n", WL_HOLD_TICKS, sup, front, rest.bytes[0]);
+		check(sup == WL_FLOOR_SUP && front == WL_FLOOR_FRONT
+				  && rest.bytes[0] == WL_FLOOR_SUP + WL_FLOOR_FRONT
+				  && (sizeof(void*) != 8 || rest.bytes[0] == 42512),
+			  "after the hold: exactly the floors again, real bytes (PC 42,512 B)");
+	}
 	inventory_destroy(&s->player.inventory, &s->player);
 	close_world(s, s_dir[1], false);
 }
@@ -4702,9 +4914,11 @@ static void case_g9x_publication(void) {
 		ninth->pub_digest_valid = false;
 		w->pub_cursor_valid = false;
 		int64_t pins[3] = {S_CHUNK_ID(1, 0), S_CHUNK_ID(4, 0), S_CHUNK_ID(6, 0)};
-		int64_t* saved_pins = w->light_pins;
+		void* pin_page[1] = {pins};
+		const struct server_light_pages saved_pins = w->light_pins;
 		const size_t saved_n = w->light_pin_n, saved_cap = w->light_pin_cap;
-		w->light_pins = pins; w->light_pin_n = 3; w->light_pin_cap = 3;
+		w->light_pins = (struct server_light_pages){.dir = {pin_page}, .pages = 1, .subs = 1};
+		w->light_pin_n = 3; w->light_pin_cap = 3;
 		for(int x = 0; x <= 7; x++)
 			assert(server_world_light_pinned(w, x, 0));
 		assert(!server_world_light_pinned(w, 9, 0));
@@ -8524,10 +8738,16 @@ static void mp_increment_arena(void) {
 	assert(server_world_set_block(w, 4, hh, 4, (struct block_data) {.type = BLOCK_TORCH}));
 	const size_t seeds = w->light_seed_n;
 	const uint64_t h1 = mp_hash(w);
+	size_t mp_f0 = 0, mp_f1 = 0, mp_h0 = 0, mp_n0 = 0;
 	st = mp_base();
 	server_world_test_mem_model(&st, 1);
 	server_world_test_light_stats_reset();
+	mp_f0 = stack_storage_bytes(&w->light_frontier);
+	mp_h0 = w->light_frontier.data ? w->light_frontier.length : 0;
+	mp_n0 = w->light_frontier_live ? w->light_frontier.index : w->light_seed_n;
 	ok = server_world_checkpoint_chunks(w);
+	mp_f1 = stack_storage_bytes(&w->light_frontier);
+	mp_front_print("held covers the need", mp_n0, mp_h0, mp_f0, mp_f1);
 	server_world_test_mem_last(&rep);
 	server_world_light_stats(&ls);
 	const size_t el = w->light_frontier.element_size;
@@ -8541,22 +8761,28 @@ static void mp_increment_arena(void) {
 		"mp_increment_arena: pending gameplay light with an admitted full copy (frontier allowance "
 		"= one doubling past the seeds, planned) runs HEAD's RAM path, restored exactly");
 	/* Sol P1 (point 1, revalidation branch): the plan admits; at the
-	 * pre-drain revalidation the fresh sample's floors are healthy (MEM1
-	 * floor + 100 B) but the forecast of what the drain may still allocate
-	 * (the frontier allowance) would not fit -- a forecast, not proof HEAD
-	 * fails: the RAM snapshot is kept, no journal, same as switch-off */
+	 * pre-drain revalidation the fresh sample's floors are healthy (ample
+	 * MEM1, MEM2 carve floor + 100 B) but the forecast of what the drain may
+	 * still allocate (the frontier allowance) would not fit -- a forecast,
+	 * not proof HEAD fails: the RAM snapshot is kept, no journal, same as switch-off */
 	{
 		struct server_world_mem_state fs[2] = {mp_base(), mp_base()};
-		fs[1].mem1_free = MP_FLOOR + 100;
+		fs[1].carve_free = SERVER_WORLD_CARVE_FLOOR + 100;
 		struct server_world_mem_plan fp;
-		const struct server_world_mem_event grow = {SERVER_WORLD_MEM_EV_MALLOC, 2 * flen * el, 1};
+		const struct server_world_mem_event grow = {SERVER_WORLD_MEM_EV_MEM2, 2 * flen * el, 1};
 		const bool forecast_refuses = !server_world_mem_plan_run(&fs[1], &grow, 1, &fp);
 		server_world_test_mem_model(fs, 2);
 		server_world_test_light_stats_reset();
+		mp_f0 = stack_storage_bytes(&w->light_frontier);
+		mp_h0 = w->light_frontier.data ? w->light_frontier.length : 0;
+		mp_n0 = w->light_frontier_live ? w->light_frontier.index : w->light_seed_n;
 		ok = server_world_checkpoint_chunks(w);
+		mp_f1 = stack_storage_bytes(&w->light_frontier);
+		mp_front_print("revalidation case", mp_n0, mp_h0, mp_f0, mp_f1);
 		server_world_test_mem_last(&rep);
 		server_world_light_stats(&ls);
-		mp_check(forecast_refuses && ok && rep.revalidation_forecast_kept == 1
+		mp_check(forecast_refuses && fp.reason == SERVER_WORLD_MEM_CARVE_FLOOR
+			&& ok && rep.revalidation_forecast_kept == 1
 			&& rep.revalidation_refusals == 0 && rep.mode == SERVER_WORLD_CKPT_FULL
 			&& rep.journal_trials == 0 && rep.journal_written == 0 && ls.checkpoint_trials == 1
 			&& w->light_seed_n == seeds && mp_hash(w) == h1,
@@ -8570,6 +8796,39 @@ static void mp_increment_arena(void) {
 	mp_check(ok && rep.refusals == 1 && rep.mode == SERVER_WORLD_CKPT_JOURNAL
 		&& w->light_seed_n == seeds && mp_hash(w) == h1,
 		"mp_increment_arena: pending gameplay light whose full copy is refused takes the journal");
+	{
+		/* the held frontier (its 2-page floor, 508 entries) covers only PART
+		 * of 2 x (seeds + 5): 300 more lit writes pending */
+		assert(server_world_light_drain(w));
+		server_world_test_light_frontier_reset(w);
+		assert(server_world_light_floor_ensure(w));
+		for(int k = 0; k < 300; k++)
+			assert(server_world_set_block(w, 1 + k % 14, hh + 4 + k / 196, 1 + k / 14 % 14,
+				(struct block_data) {.type = BLOCK_STONE}));
+		const size_t pseeds = w->light_seed_n;
+		const size_t held = w->light_frontier.length;
+		st = mp_base();
+		server_world_test_mem_model(&st, 1);
+		server_world_test_light_stats_reset();
+		mp_f0 = stack_storage_bytes(&w->light_frontier);
+		ok = server_world_checkpoint_chunks(w);
+		mp_f1 = stack_storage_bytes(&w->light_frontier);
+		struct server_world_light_drain_rec dr;
+		server_world_light_drain_last(&dr);
+		printf("  (held covers part: trial ok %d, flood depth peak %u)\n", ok, dr.depth_peak);
+		mp_front_print("held covers only part", pseeds, held, mp_f0, mp_f1);
+		/* the empty frontier: owner block + pages */
+		assert(server_world_light_drain(w));
+		assert(server_world_set_block(w, 4, hh, 5, (struct block_data) {.type = BLOCK_TORCH}));
+		server_world_test_light_frontier_reset(w);
+		const size_t eseeds = w->light_seed_n;
+		st = mp_base();
+		server_world_test_mem_model(&st, 1);
+		mp_f0 = stack_storage_bytes(&w->light_frontier);
+		ok = server_world_checkpoint_chunks(w);
+		mp_f1 = stack_storage_bytes(&w->light_frontier);
+		mp_front_print("empty frontier", eseeds, 0, mp_f0, mp_f1);
+	}
 	server_world_test_mem_preflight(true);
 	server_world_test_mem_model(NULL, 0);
 	close_world(&S[0], s_dir[0], false);
@@ -9026,18 +9285,20 @@ static void mp_journal_faults(void) {
 /* the column-admission reserve: free slots, unpooled fallback, slab growth */
 static void mp_column_reserve(void) {
 	const size_t obj = MP_MEM2_COST(MEM2_POOL_COLUMN_OBJECT);
-	const size_t slab = (size_t)MEM2_POOL_SLAB_SLOTS * ((MEM2_POOL_COLUMN_OBJECT + 31u) / 32u * 32u) + 32u;
+	const size_t slab = (size_t)MEM2_POOL_SLAB_SLOTS * (MEM2_POOL_COLUMN_OBJECT + 256u);
+	const size_t charge = 4u * MP_MEM2_COST(slab / 4u);
+	mp_check(charge == 2639168u, "four segment leads and four heap headers charged");
 	mp_check(server_world_mem_column_reserve(0, 0, 1, slab) == 0
 		&& server_world_mem_column_reserve(3, 5, 1, slab) == 0
 		&& server_world_mem_column_reserve(6, 5, 0, 0) == obj
 		&& server_world_mem_column_reserve(9, 0, 0, 0) == 9 * obj,
 		"column reserve: free pool slots cover reservations; with no slab room each uncovered one "
 		"costs one unpooled column object (guard + lwp overhead)");
-	mp_check(server_world_mem_column_reserve(1, 0, 1, slab) == MP_MEM2_COST(slab)
+	mp_check(server_world_mem_column_reserve(1, 0, 1, slab) == charge
 		&& server_world_mem_column_reserve(40, 0, 1, slab)
-			== (MP_MEM2_COST(slab) + 8 * obj > 40 * obj ? MP_MEM2_COST(slab) + 8 * obj : 40 * obj)
+			== (charge + 8 * obj > 40 * obj ? charge + 8 * obj : 40 * obj)
 		&& server_world_mem_column_reserve(1, 0, 1, slab) > (size_t)2500000u,
-		"column reserve: below the pool cap one uncovered reservation charges the WHOLE slab "
+		"column reserve: below the pool cap one uncovered reservation charges the WHOLE four-segment slab "
 		"mem2_pool_grow carves (~2.6 MB), the rest beyond its 32 slots unpooled; the larger of "
 		"the slab path and the all-unpooled fallback");
 	/* Sol: a contiguous 3 MiB carve satisfies the slab; the planner must
@@ -9550,18 +9811,19 @@ static void hs_capture(struct hs_bytes* b) {
 			for(int j=0;j<7;j++) hs_u64(b,r[j]);
 		}
 		for(size_t i=0;i<w->light_seed_n;i++) {
-			const struct world_modification_entry* p=&w->light_seeds[i];
+			const struct world_modification_entry* p=server_world_light_seed_at(w,i);
 			hs_u64(b,p->x); hs_u64(b,p->y); hs_u64(b,p->z);
 			hs_u64(b,p->blk.type); hs_u64(b,p->blk.metadata);
 			hs_u64(b,p->blk.sky_light); hs_u64(b,p->blk.torch_light);
 		}
 		hs_u64(b,w->light_undo_n);
 		for(size_t i=0;i<w->light_undo_n;i++) {
-			hs_u64(b,w->light_undo[i].x); hs_u64(b,w->light_undo[i].z);
-			hs_put(b,w->light_undo[i].sky,sizeof w->light_undo[i].sky);
+			const struct server_light_undo* u=server_world_light_undo_at(w,i);
+			hs_u64(b,u->x); hs_u64(b,u->z);
+			hs_put(b,u->sky,sizeof u->sky);
 		}
 		hs_u64(b,w->light_pin_n);
-		for(size_t i=0;i<w->light_pin_n;i++) hs_u64(b,w->light_pins[i]);
+		for(size_t i=0;i<w->light_pin_n;i++) hs_u64(b,*server_world_light_pin_at(w,i));
 		/* Fixed spatial order, all five planes, including untouched cells. */
 		size_t resident_seen=0;
 		for(int cx = -1; cx <= 1; cx++) for(int cz = -1; cz <= 1; cz++) {
@@ -10077,10 +10339,23 @@ static void hs_publication_inherit(void) {
 	hs_world=&s->worlds[0]; hs_callbacks=0;
 	server_world_discard(hs_world);
 	clin_test_set_rpc_observer(NULL,NULL);
+	/* Reproduce a starved consumer leaving one deferred RPC behind. Draining
+	 * the inbox alone must not decide whether allocation failure is armed. */
+	drain_discard_locked();
+	while(!clin_rpc_flush_pending()) drain_discard_locked();
 	drain_discard_locked();
 	while(__atomic_exchange_n(&s_drain_busy,1,__ATOMIC_ACQUIRE)) thread_msleep(1);
-	clin_test_fail_pending_alloc(true);
 	struct client_rpc rpc={.type=CRPC_HUD_MESSAGE};
+	while(clin_try_rpc_send(&rpc)) {}
+	clin_rpc_send(&rpc);
+	uint32_t pending=0;
+	clin_rpc_pending_stats(&pending,NULL,NULL,NULL);
+	assert(pending==1);
+	__atomic_store_n(&s_drain_busy,0,__ATOMIC_RELEASE);
+	drain_discard_locked();
+	while(!clin_rpc_flush_pending()) drain_discard_locked();
+	while(__atomic_exchange_n(&s_drain_busy,1,__ATOMIC_ACQUIRE)) thread_msleep(1);
+	clin_test_fail_pending_alloc(true);
 	unsigned admitted=0;
 	while(clin_try_rpc_send(&rpc)) admitted++;
 	assert(admitted);
@@ -10255,8 +10530,7 @@ static void case_client_fluid_noop(void) {
 		uint8_t frontier[64]={0};
 		size_t frontier_n=stack_size(&gstate.world.lighting_flood_queue);
 		assert(gstate.world.lighting_flood_queue.element_size <= sizeof frontier);
-		if(frontier_n) memcpy(frontier,gstate.world.lighting_flood_queue.data,
-			gstate.world.lighting_flood_queue.element_size);
+		if(frontier_n) stack_at(&gstate.world.lighting_flood_queue,frontier,0);
 		struct world_section* section=dict_wsection_get(gstate.world.sections,SECTION_TO_ID(0,0));
 		if(kind==8) section->is_far_lod=true;
 		if(kind==9) world_unload_all(&gstate.world);
@@ -10271,18 +10545,29 @@ static void case_client_fluid_noop(void) {
 		check(cf_published==1,"fluid phase swap retains actual SET_BLOCK publication");
 		gstate.remote_session=remote!=0;
 		if(remote) { clin_drain_discard(); clin_process_direct_remote(&cf_call); }
-		else clin_update_drain();
+		else if(kind==8 || kind==9) {
+			/* These are the writer's far/absent-input controls. The local
+			 * consumer now correctly drops deltas before full admission; keep
+			 * exercising the public writer's fallback and every seed/frontier
+			 * check below. SKYRED separately replays the actual ingress drop. */
+			clin_drain_discard();
+			world_set_block(&gstate.world,cf_call.payload.set_block.x,
+				cf_call.payload.set_block.y,cf_call.payload.set_block.z,
+				cf_call.payload.set_block.block,true);
+		} else clin_update_drain();
 		struct block_data installed=world_get_block(&gstate.world,8,source_y,8);
 		check(installed.type==after && installed.metadata==(kind==7?1:0),
-			"real consumer installs phase ID and metadata");
+			"phase ID and metadata are installed");
 		const bool noop=kind==0 || kind==11 || kind==5;
 		if(noop) check(stack_size(&gstate.world.lighting_updates)==pending,
 			"Beta optical/source fixed-point phase swap adds no forced propagation");
 		if(!noop && kind!=10) check(stack_size(&gstate.world.lighting_updates)==pending+1,
 			"genuine change or unproven resident input retains forced seed");
 		if(kind==8) section->is_far_lod=false;
+		uint8_t frontier_after[64]={0};
+		if(frontier_n) stack_at(&gstate.world.lighting_flood_queue,frontier_after,0);
 		check(stack_size(&gstate.world.lighting_flood_queue)==frontier_n
-			&& (!frontier_n || !memcmp(frontier,gstate.world.lighting_flood_queue.data,
+			&& (!frontier_n || !memcmp(frontier,frontier_after,
 			gstate.world.lighting_flood_queue.element_size)),"in-flight frontier is untouched");
 		if(kind==10) {
 			size_t queued=stack_size(&gstate.world.lighting_updates);

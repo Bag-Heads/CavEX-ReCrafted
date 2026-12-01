@@ -335,17 +335,14 @@ def sync_saves(image, dest_root):
         print(f"syncsaves: cannot open image ({ex})", file=sys.stderr)
         return 2
     try:
-        dirs, _files, _specials = fs.root_dir.get_entries()
-        saves = None
-        for d in dirs:
-            short, lfn = entry_names(d)
-            if (lfn if lfn else short).lower() == "saves":
-                saves = d
-                break
-        if saves is None:
-            print("syncsaves: no saves/ directory in the image", file=sys.stderr)
-            return 1
-        dest = Path(dest_root) / "saves"
+        saves = fs.root_dir
+        for component in ("apps", "cavex-recrafted", "saves"):
+            dirs, _files, _specials = saves.get_entries()
+            saves = next((d for d in dirs if (entry_names(d)[1] or entry_names(d)[0]).lower() == component), None)
+            if saves is None:
+                print("syncsaves: no apps/cavex-recrafted/saves directory in image", file=sys.stderr)
+                return 1
+        dest = Path(dest_root) / "apps" / "cavex-recrafted" / "saves"
         count = copy_tree(fs, saves, dest)
         print(f"syncsaves: {count} file(s) -> {dest}")
         return 0

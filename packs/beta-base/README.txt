@@ -3,7 +3,7 @@ Beta pack base -- helper input, not a selectable texture pack
 
 A Minecraft Beta 1.7.3 texture pack (made from YOUR OWN copy of the game by the
 Pack Helper, tools/import_owned_beta_assets.py or tools/make_beta_pack.ps1)
-lacks two CaveWii files that Beta never had. Since 2026-10-11 the bundled
+lacks two CavEX: ReCrafted files that Beta never had. Since 2026-10-11 the bundled
 default art in assets/ is Earth & Ash, so a Beta pack no longer borrows these
 from assets/; every Beta preparation route copies them from this folder:
 
@@ -12,7 +12,7 @@ from assets/; every Beta preparation route copies them from this folder:
                licensed GNU GPL v2 -- full text LICENSES/GPL-2.0.txt. Kept
                byte-identical to the file assets/pointer.png held until
                2026-10-11 (sha256 f5b81b0348c5...).
-  anim.png     The animated-texture sheet baked from CaveWii's faithful ports
+  anim.png     The animated-texture sheet baked from CavEX: ReCrafted's faithful ports
                of Beta 1.7.3's procedural fire, lava, water, flowing water and
                portal (tools/gen_anim_fx/bake_anim_fx.sh, no colour ramp, so
                Beta's own colours). Byte-identical to the assets/anim.png held

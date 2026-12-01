@@ -51,7 +51,26 @@
 #define EDGE_X (EDGE_CHUNK * 16 + 15)
 
 /* ---- the three ItemReed-class items ------------------------------------ */
-enum kind { K_REED, K_CAKE, K_REPEATER, K_COUNT };
+enum kind {
+	K_REED,
+	K_CAKE,
+	K_REPEATER,
+	K_COBBLE,
+	K_WOOL,
+	K_ORIGINAL_COUNT,
+	K_TORCH = K_ORIGINAL_COUNT,
+	K_RED_TORCH,
+	K_IDLE_TORCH,
+	K_LADDER,
+	K_DUST,
+	K_SIGN,
+	K_BUTTON,
+	K_LEVER,
+	K_TRAPDOOR,
+	K_WOOD_DOOR,
+	K_IRON_DOOR,
+	K_COUNT
+};
 static const struct {
 	const char* name;
 	uint16_t item;
@@ -67,19 +86,36 @@ static const struct {
 	{"cake", ITEM_CAKE, BLOCK_CAKE, SOUND_STEP_CLOTH, 1, 0},
 	{"repeater", ITEM_REDSTONE_REPEATER, BLOCK_REDSTONE_REPEATER,
 	 SOUND_STEP_WOOD, 2, 2},
+	{"cobble ItemBlock", BLOCK_COBBLESTONE, BLOCK_COBBLESTONE, SOUND_STEP_STONE,
+	 2, 0},
+	{"wool ItemCloth", BLOCK_WOOL, BLOCK_WOOL, SOUND_STEP_CLOTH, 2, 5},
+	{"torch", BLOCK_TORCH, BLOCK_TORCH, SOUND_STEP_WOOD, 2, 5},
+	{"redstone torch", BLOCK_REDSTONE_TORCH_LIT, BLOCK_REDSTONE_TORCH_LIT,
+	 SOUND_STEP_WOOD, 2, 5},
+	{"idle redstone torch", BLOCK_REDSTONE_TORCH, BLOCK_REDSTONE_TORCH,
+	 SOUND_STEP_WOOD, 2, 5},
+	{"ladder", BLOCK_LADDER, BLOCK_LADDER, SOUND_STEP_WOOD, 2, 2},
+	{"dust", ITEM_REDSTONE, BLOCK_REDSTONE_WIRE, 0, 2, 0},
+	{"sign", ITEM_SIGN, BLOCK_SIGN_POST, 0, 1, 8},
+	{"button", BLOCK_STONE_BUTTON, BLOCK_STONE_BUTTON, SOUND_STEP_STONE, 2, 0},
+	{"lever", BLOCK_LEVER, BLOCK_LEVER, SOUND_STEP_WOOD, 2, 0},
+	{"trapdoor", BLOCK_TRAP_DOOR, BLOCK_TRAP_DOOR, SOUND_STEP_WOOD, 2, 0},
+	{"wooden door", ITEM_DOOR_WOOD, BLOCK_DOOR_WOOD, 0, 1, 1},
+	{"iron door", ITEM_DOOR_IRON, BLOCK_DOOR_IRON, 0, 1, 1},
 };
 
 /* ---- pass-through spy on onItemPlace ----------------------------------- */
 typedef bool (*place_fn)(struct server_local*, struct server_player*,
-	struct item_data*, struct block_info*, struct block_info*, enum side);
+						 struct item_data*, struct block_info*,
+						 struct block_info*, enum side);
 static place_fn spy_orig[K_COUNT];
 static unsigned spy_calls;
 static enum side spy_side;
 static int spy_x, spy_y, spy_z;
 
 static bool spy_place(struct server_local* s, struct server_player* actor,
-	struct item_data* it, struct block_info* where, struct block_info* on,
-	enum side side) {
+					  struct item_data* it, struct block_info* where,
+					  struct block_info* on, enum side side) {
 	spy_calls++;
 	spy_side = side;
 	spy_x = where->x;
@@ -133,6 +169,23 @@ static void load_chunk(struct server_world* w, int cx, int cz) {
 /* Silent setup still publishes to the bounded client FIFO: a consumer
  * thread drains it while the box is rebuilt (test_piston_world_isolation). */
 static struct thread setup_consumer;
+/* Flush deferred producer output as well as consuming the inbox before
+ * attributing sounds to a click. A full inbox can defer the sound until the
+ * next case unless this mirrors the real producer's end-of-update flush. */
+static void drain_publications(void) {
+	uint32_t pending;
+	clin_rpc_pending_stats(&pending, NULL, NULL, NULL);
+	if(pending)
+		printf("     (draining deferred publication count=%u)\n", pending);
+	for(unsigned i = 0; i < 2000; i++) {
+		clin_update_drain();
+		if(clin_rpc_flush_pending()) {
+			clin_update_drain();
+			return;
+		}
+	}
+	assert(false && "publication drain made no progress");
+}
 static void setup_begin(void) {
 	__atomic_store_n(&consumer_running, 1, __ATOMIC_RELEASE);
 	assert(thread_create(&setup_consumer, consumer_entry, NULL, 64));
@@ -140,7 +193,7 @@ static void setup_begin(void) {
 static void setup_end(void) {
 	__atomic_store_n(&consumer_running, 0, __ATOMIC_RELEASE);
 	thread_join(&setup_consumer);
-	clin_update_drain();
+	drain_publications();
 }
 
 /* Clear the 5x5x5 box around (x, y, z) (cells inside the world only). */
@@ -227,7 +280,8 @@ static void park(struct server_local* s) {
 static void hold(struct server_player* p, enum kind k) {
 	inventory_set_hotbar(&p->inventory, 0);
 	inventory_set_slot(&p->inventory, INVENTORY_SLOT_HOTBAR,
-		(struct item_data) {.id = kinds[k].item, .count = kinds[k].count});
+		(struct item_data) {.id = kinds[k].item, .count = kinds[k].count,
+			.durability = k == K_WOOL ? 5 : 0});
 }
 
 static void place(struct server_local* s, struct server_player* actor,
@@ -241,6 +295,7 @@ static void place(struct server_local* s, struct server_player* actor,
 		host_send(s, &call);
 	else
 		assert(guest_send(s, &call));
+	drain_publications();
 }
 
 static const char* side_name(enum side side) {
@@ -380,14 +435,241 @@ static void expect_refusal(const struct ctx* c, enum kind k, const char* what,
 		label);
 }
 
+/* Review R1: every call below traverses the real inbox/actor dispatch and
+ * original onItemPlace. Only the pass-through spy observes hook arguments.
+ * Golden values: RetroMCP b1.7.3 BlockTorch:27-79, BlockRedstoneTorch:45-57,
+ * BlockLadder:66-88, ItemRedstone:8-44, ItemSign:9-49, Block:471-474,
+ * Material:23. BETA-SOURCE-R1.txt pins exact source and line numbers. */
+static void placement_case(const struct ctx* c, enum kind k, enum side face,
+						   int x, int y, int z, int px, int py, int pz,
+						   int type, int meta, enum side hook_face,
+						   const char* name) {
+	hold(c->actor, k);
+	struct item_data inv[INVENTORY_SIZE], oi[INVENTORY_SIZE];
+	memcpy(inv, c->actor->inventory.items, sizeof inv);
+	memcpy(oi, c->other->inventory.items, sizeof oi);
+	uint64_t before = box_hash(c->w, px, py, pz);
+	uint64_t other = box_hash(c->ow, px, py, pz);
+	struct random_gen rng = c->s->rand_src;
+	place(c->s, c->actor, x, y, z, face);
+	say(c, k, name, "Beta block + metadata / refusal");
+	struct block_data b = cell(c->w, px, py, pz);
+	check(type ? b.type == type && b.metadata == meta :
+				 before == box_hash(c->w, px, py, pz),
+		  label);
+	say(c, k, name, "exact survival inventory result");
+	const struct item_data held
+		= c->actor->inventory.items[INVENTORY_SLOT_HOTBAR];
+	check(type ? held.count == kinds[k].count - 1
+				  && (!held.count || held.id == kinds[k].item) :
+				 !memcmp(inv, c->actor->inventory.items, sizeof inv),
+		  label);
+	say(c, k, name, "Beta sound count");
+	check(snd_n == (unsigned)(type && kinds[k].step != 0), label);
+	if(snd_n != (unsigned)(type && kinds[k].step != 0))
+		printf("     (sound count=%u expected=%u last id=%u)\n", snd_n,
+			   (unsigned)(type && kinds[k].step != 0),
+			   snd_last.payload.sound.sound_id);
+	say(c, k, name, "other world and inventory unchanged; RNG unchanged");
+	check(other == box_hash(c->ow, px, py, pz)
+			  && !memcmp(oi, c->other->inventory.items, sizeof oi)
+			  && !memcmp(&rng, &c->s->rand_src, sizeof rng),
+		  label);
+	if(type) {
+		say(c, k, name, "hook destination and side");
+		check(spy_calls == 1 && spy_side == hook_face && spy_x == px
+				  && spy_y == py && spy_z == pz,
+			  label);
+	}
+	check(block_world(c->s) == &c->s->worlds[0], "dispatch world restored");
+	if(k == K_SIGN && type) {
+		/* ItemSign opens its editor. Close through the same actor's real inbox
+		 * before the next click (no hand-reset of active_inventory). */
+		check(c->actor->active_inventory != &c->actor->inventory,
+			  "placed sign opens the acting player's editor");
+		struct server_rpc close = {.type = SRPC_WINDOW_CLOSE,
+								   .payload.window_close.window = WINDOWC_SIGN};
+		if(c->actor == &c->s->player)
+			host_send(c->s, &close);
+		else
+			assert(guest_send(c->s, &close));
+		check(c->actor->active_inventory == &c->actor->inventory,
+			  "sign editor closed through real dispatch");
+	}
+}
+
+static void snow_supports(const struct ctx* c, unsigned mask, int y) {
+	setup_begin();
+	clear_box(c->w, CX, y, CZ);
+	static const int dx[] = {-1, 1, 0, 0, 0}, dz[] = {0, 0, -1, 1, 0};
+	for(unsigned i = 0; i < 5; i++)
+		if(mask & (1u << i))
+			set_cell(c->w, CX + dx[i], y - (i == 4), CZ + dz[i], BLOCK_STONE,
+					 0);
+	set_cell(c->w, CX, y, CZ, BLOCK_SNOW, 0);
+	decoy(c->ow, CX, y, CZ);
+	setup_end();
+}
+
+static void run_review_cases(struct ctx* c) {
+	static const enum side faces[]
+		= {SIDE_BOTTOM, SIDE_TOP, SIDE_FRONT, SIDE_BACK, SIDE_LEFT, SIDE_RIGHT};
+	char name[100];
+	for(int k = K_TORCH; k <= K_LADDER; k++) {
+		/* Every wall/floor combination. Torch priority is -X,+X,-Z,+Z,floor;
+		 * ladder priority is +Z,-Z,+X,-X. Side0 cannot override either result.
+		 */
+		unsigned limit = k == K_LADDER ? 16 : 32;
+		for(unsigned mask = 0; mask < limit; mask++) {
+			int meta = 0;
+			if(k == K_LADDER) {
+				if(mask & 8)
+					meta = 2;
+				else if(mask & 4)
+					meta = 3;
+				else if(mask & 2)
+					meta = 4;
+				else if(mask & 1)
+					meta = 5;
+			} else {
+				if(mask & 1)
+					meta = 1;
+				else if(mask & 2)
+					meta = 2;
+				else if(mask & 4)
+					meta = 3;
+				else if(mask & 8)
+					meta = 4;
+				else if(mask & 16)
+					meta = 5;
+			}
+			for(unsigned f = 0; f < (mask == limit - 1 ? 6u : 1u); f++) {
+				snow_supports(c, mask, Y);
+				snprintf(name, sizeof name, "snow support mask%u face%s", mask,
+						 side_name(faces[f]));
+				placement_case(c, k, faces[f], CX, Y, CZ, CX, Y, CZ,
+							   meta ? kinds[k].block : 0, meta, SIDE_BOTTOM,
+							   name);
+			}
+		}
+		/* Circuits material bypasses ItemBlock's solid-material ceiling gate.
+		 */
+		snow_supports(c, k == K_LADDER ? 8 : 16, WORLD_HEIGHT - 1);
+		placement_case(c, k, SIDE_TOP, CX, 127, CZ, CX, 127, CZ, kinds[k].block,
+					   k == K_LADDER ? 2 : 5, SIDE_BOTTOM, "snow at y127");
+	}
+	/* BlockMobSpawner is a normal cube despite transparent rendering.
+	 * BlockLadder:94-107 must keep its mount on later neighbour changes. */
+	for(unsigned wall = 0; wall < 4; wall++) {
+		static const int dx[] = {-1, 1, 0, 0}, dz[] = {0, 0, -1, 1};
+		static const int meta[] = {5, 4, 3, 2};
+		snow_supports(c, 0, Y);
+		setup_begin();
+		set_cell(c->w, CX + dx[wall], Y, CZ + dz[wall], BLOCK_MOB_SPAWNER, 0);
+		setup_end();
+		placement_case(c, K_LADDER, SIDE_TOP, CX, Y, CZ, CX, Y, CZ,
+					   BLOCK_LADDER, meta[wall], SIDE_BOTTOM,
+					   "snow beside spawner");
+		setup_begin();
+		assert(server_world_set_block(
+			c->w, CX, Y + 1, CZ, (struct block_data) {.type = BLOCK_STONE}));
+		setup_end();
+		struct block_data b = cell(c->w, CX, Y, CZ);
+		check(b.type == BLOCK_LADDER && b.metadata == meta[wall],
+			  "spawner-mounted ladder survives real neighbour notification");
+	}
+	/* Fence supports only a floor torch, and snow still forces side0. */
+	for(int k = K_TORCH; k <= K_IDLE_TORCH; k++) {
+		snow_supports(c, 0, Y);
+		setup_begin();
+		set_cell(c->w, CX, Y - 1, CZ, BLOCK_FENCE, 0);
+		setup_end();
+		placement_case(c, k, SIDE_RIGHT, CX, Y, CZ, CX, Y, CZ, kinds[k].block,
+					   5, SIDE_BOTTOM, "snow on fence");
+	}
+	for(unsigned f = 0; f < 6; f++) {
+		snow_supports(c, 16, Y);
+		placement_case(c, K_DUST, faces[f], CX, Y, CZ, CX, Y, CZ,
+					   BLOCK_REDSTONE_WIRE, 0, faces[f],
+					   "dust replaces clicked snow, original side");
+		snow_supports(c, 16, Y);
+		placement_case(
+			c, K_SIGN, faces[f], CX, Y, CZ, CX, Y, CZ, 0, 0, faces[f],
+			"sign refuses clicked snow (MaterialLogic is not solid)");
+		for(int k = K_BUTTON; k <= K_TRAPDOOR; k++) {
+			snow_supports(c, 31, Y);
+			placement_case(c, k, faces[f], CX, Y, CZ, CX, Y, CZ, 0, 0,
+						   SIDE_BOTTOM,
+						   "side0 placement refused even with all supports");
+		}
+	}
+	snow_supports(c, 0, Y);
+	placement_case(c, K_DUST, SIDE_TOP, CX, Y, CZ, CX, Y, CZ, 0, 0, SIDE_TOP,
+				   "dust unsupported");
+	snow_supports(c, 16, 127);
+	placement_case(c, K_DUST, SIDE_TOP, CX, 127, CZ, CX, 127, CZ,
+				   BLOCK_REDSTONE_WIRE, 0, SIDE_TOP, "dust snow y127");
+	snow_supports(c, 16, Y);
+	placement_case(c, K_DUST, SIDE_TOP, CX, Y - 1, CZ, CX, Y, CZ, 0, 0,
+				   SIDE_TOP, "dust refuses adjacent snow (non-snow clicked)");
+	/* ItemSign never retargets the click. It replaces snow in the OFFSET cell,
+	 * for each of the five supported faces; top uses yaw0 -> metadata8. */
+	for(unsigned f = 1; f < 6; f++) {
+		snow_supports(c, 0, Y);
+		int dx, dy, dz;
+		blocks_side_offset(faces[f], &dx, &dy, &dz);
+		setup_begin();
+		set_cell(c->w, CX - dx, Y - dy, CZ - dz, BLOCK_STONE, 0);
+		setup_end();
+		int meta = f == 1 ? 8 : f == 2 ? 2 : f == 3 ? 3 : f == 4 ? 4 : 5;
+		placement_case(c, K_SIGN, faces[f], CX - dx, Y - dy, CZ - dz, CX, Y, CZ,
+					   f == 1 ? BLOCK_SIGN_POST : BLOCK_SIGN, meta, faces[f],
+					   "sign replaces adjacent snow");
+	}
+	/* ItemDoor:13-26 always offsets TOP. BlockDoor.canPlaceBlockAt
+	 * requires y<127, normal cube below and Block.canPlaceBlockAt for BOTH
+	 * cells; snow is ground cover (Material:23). yaw0 => lower1 / upper9. */
+	for(int k = K_WOOD_DOOR; k <= K_IRON_DOOR; k++) {
+		for(unsigned mask = 1; mask < 4; mask++) {
+			snow_supports(c, 16, Y);
+			setup_begin();
+			if(!(mask & 1))
+				set_cell(c->w, CX, Y, CZ, BLOCK_AIR, 0);
+			if(mask & 2)
+				set_cell(c->w, CX, Y + 1, CZ, BLOCK_SNOW, 0);
+			setup_end();
+			placement_case(c, k, SIDE_TOP, CX, Y - 1, CZ, CX, Y, CZ,
+						   kinds[k].block, 1, SIDE_TOP,
+						   "door replaces lower/upper snow");
+			struct block_data upper = cell(c->w, CX, Y + 1, CZ);
+			check(upper.type == kinds[k].block && upper.metadata == 9,
+				  "Beta door upper half replaces snow");
+		}
+		for(unsigned f = 0; f < 6; f++) {
+			snow_supports(c, 16, Y);
+			placement_case(c, k, faces[f], CX, Y, CZ, CX, Y, CZ, 0, 0, faces[f],
+						   "door refuses direct snow click");
+		}
+	}
+	/* Non-snow ceiling refusal: click y126 stone, target y127 AIR. */
+	for(int k = K_COBBLE; k <= K_WOOL; k++) {
+		snow_supports(c, 16, 127);
+		setup_begin();
+		set_cell(c->w, CX, 127, CZ, BLOCK_AIR, 0);
+		setup_end();
+		placement_case(c, k, SIDE_TOP, CX, 126, CZ, CX, 127, CZ, 0, 0, SIDE_TOP,
+					   "non-snow solid y127 refusal");
+	}
+}
+
 /* ---- the case matrix for one actor -------------------------------------- */
 static void run_actor(struct ctx* c) {
 	struct server_world* w = c->w;
-	for(int k = 0; k < K_COUNT; k++) {
+	for(int k = 0; k < K_ORIGINAL_COUNT; k++) {
 		/* Snow on each face: TOP, a HORIZONTAL (+x) and the BOTTOM. The
 		 * horizontal neighbour sits on stone so the old offset path could
 		 * place there -- the wrong cell. */
-		static const enum side faces[] = {SIDE_TOP, SIDE_RIGHT, SIDE_BOTTOM};
+		static const enum side faces[] = {SIDE_TOP, SIDE_BOTTOM, SIDE_LEFT, SIDE_RIGHT, SIDE_FRONT, SIDE_BACK};
 		for(unsigned f = 0; f < sizeof faces / sizeof faces[0]; f++) {
 			setup_begin();
 			prop(w, k, CX, Y, CZ, BLOCK_SNOW);
@@ -418,9 +700,14 @@ static void run_actor(struct ctx* c) {
 			struct block_data probe;
 			assert(!get(w, CX, WORLD_HEIGHT, CZ, &probe));
 		}
-		expect_place(c, k, "snow top at y 127, offset unreadable", CX,
-			WORLD_HEIGHT - 1, CZ, SIDE_TOP, CX, WORLD_HEIGHT - 1, CZ,
-			SIDE_BOTTOM, true);
+		/* ItemBlock refuses solid material at 127; ItemReed has no such gate.
+		 * RetroMCP ItemBlock.onItemUse:44, World.canBlockBePlacedAt. */
+		if(k >= K_COBBLE)
+			expect_refusal(c, k, "solid ItemBlock at y 127", CX, WORLD_HEIGHT - 1, CZ);
+		else
+			expect_place(c, k, "snow top at y 127, offset unreadable", CX,
+				WORLD_HEIGHT - 1, CZ, SIDE_TOP, CX, WORLD_HEIGHT - 1, CZ,
+				SIDE_BOTTOM, true);
 
 		/* Offset cell UNREADABLE, chunk edge: +x face of the last column of
 		 * a loaded chunk whose +x neighbour chunk is not loaded. */
@@ -461,6 +748,14 @@ static void run_actor(struct ctx* c) {
 			check(box_hash(c->ow, EDGE_X - 2, Y, CZ) == other_edge, label);
 		}
 
+		/* World.canBlockBePlacedAt also replaces snow in an OFFSET target. */
+		setup_begin();
+		prop(w, k, CX, Y, CZ, BLOCK_SNOW);
+		decoy(c->ow, CX, Y, CZ);
+		setup_end();
+		expect_place(c, k, "adjacent snow destination", CX, Y - 1, CZ,
+			SIDE_TOP, CX, Y, CZ, SIDE_TOP, false);
+
 		/* Non-snow control: the top of the support -> the offset cell above,
 		 * with the clicked side unchanged. */
 		setup_begin();
@@ -500,7 +795,7 @@ static void run_actor(struct ctx* c) {
 
 	/* Creative: the held stack is restored after a snow placement. */
 	c->s->creative_mode = true;
-	for(int k = 0; k < K_COUNT; k++) {
+	for(int k = 0; k < K_ORIGINAL_COUNT; k++) {
 		setup_begin();
 		prop(w, k, CX, Y, CZ, BLOCK_SNOW);
 		decoy(c->ow, CX, Y, CZ);
@@ -513,7 +808,7 @@ static void run_actor(struct ctx* c) {
 		check(cell(w, CX, Y, CZ).type == kinds[k].block, label);
 		say(c, k, "creative snow top", "held stack restored");
 		check(held.id == kinds[k].item && held.count == kinds[k].count
-				&& held.durability == 0,
+				&& held.durability == (k == K_WOOL ? 5 : 0),
 			label);
 	}
 	c->s->creative_mode = false;
@@ -564,6 +859,8 @@ int main(void) {
 		assert(host.w && host.ow && host.w != host.ow);
 		run_actor(&host);
 		run_actor(&gst);
+		run_review_cases(&host);
+		run_review_cases(&gst);
 	}
 
 	for(int k = 0; k < K_COUNT; k++)
@@ -573,5 +870,5 @@ int main(void) {
 	s->world_slot_state[1] = SERVER_WORLD_SLOT_EMPTY;
 	server_world_discard(nether);
 	teardown(s);
-	return harness_result(TEST_NAME, "reed/cake/repeater on snow");
+	return harness_result(TEST_NAME, "Beta snow placement including supports, dust/sign and ceiling");
 }

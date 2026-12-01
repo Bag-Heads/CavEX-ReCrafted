@@ -57,11 +57,11 @@
    "group": "controller-pictures",
    "licence": "GPL-3.0-or-later",
    "licence_file": "LICENSE",
-   "notes": "Maintainer ruling 2026-10-30 (R18 Q3, hub): project-own original controller drawings (FINAL sheet, large and mini tiers). Covered by the repository licence.",
+   "notes": "Maintainer ruling 2026-10-30 (R18 Q3, hub): project-own original controller drawings (FINAL sheet, large and mini tiers). Covered by the repository licence. DESIGN-GAPS-2 (2026-11-23): silhouette mask cells at y 148 (outlines) and y 188 (relief dots) added, derived from the same drawings (the game tints them as the approved pause / controller-card pictures draw them); nothing else in the sheet changed.",
    "paths": [
     "assets/gui/controller-pictures.png"
    ],
-   "sha256": "85b6a6b05efa4336d084af89364f24d7c213bcc8f8f883ae3d5d060a87617c18",
+   "sha256": "1f2c135ed4ebd9f37a9380d8c691e813c6e28834111ff749f726ee266c983658",
    "ships": "release-zip",
    "source": "CaveWii project original (team design round, maintainer-approved); working files private",
    "status": "ok"
@@ -93,7 +93,7 @@
    "paths": [
     "assets/anim.png"
    ],
-   "sha256": "967db36afba79b57b455b6b0a4730ef75a5a840d81aa1639168ebce6eacb8d9e",
+   "sha256": "fd68fb6df3808142a0c0f95e394626a1a4b77216ea9488ce02da936cd32fd1ea",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -109,7 +109,7 @@
    "paths": [
     "assets/armor/chain_1.png"
    ],
-   "sha256": "cdda7eff87564ca517991fbddc3faab186900f0c147fd98de05007a5c9eeb017",
+   "sha256": "c464e5218079fd649e927c669d06de5856a88b04f795256f629a30c62c62ae43",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -125,7 +125,7 @@
    "paths": [
     "assets/armor/chain_2.png"
    ],
-   "sha256": "68c1cc07d6a8d13506482d80c4c2353d7e4319b721dfd864fac9ec1efa3e0b7c",
+   "sha256": "ebf4cc2be4cecc71dbbb492887acef5cfe43f7848f2e02389bb146539dc7a197",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -141,7 +141,7 @@
    "paths": [
     "assets/armor/cloth_1.png"
    ],
-   "sha256": "d852dceac1636b6ffa4eb2f9d041b5daf22613baaec5dc8ef916d72a3c65fbe2",
+   "sha256": "8db58c8b0212d1a157b8ab77a12fb498b89b233a37b876c750bdfbb0b1afb928",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -157,7 +157,7 @@
    "paths": [
     "assets/armor/cloth_2.png"
    ],
-   "sha256": "8ac179ca019d45163edb8b4628e1051b1f75587c461068477816cfbac76e03c6",
+   "sha256": "6dc35a5057f12dadf607b79fb8a050243c2a496ba5fd10347448644d594dc6d9",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -173,7 +173,7 @@
    "paths": [
     "assets/armor/diamond_1.png"
    ],
-   "sha256": "649b9a0d5022f1a095733b9f18065dc1df9102d3111390cd593aec33a723e633",
+   "sha256": "21e5a8707e1072db04d1f3ecd3f84d0113f18b4c9784d5ab5b55688a31369d8e",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -189,7 +189,7 @@
    "paths": [
     "assets/armor/diamond_2.png"
    ],
-   "sha256": "44f9245a8156fe8c8fe0c7e510fd24448d363932399338e346ef58a2677c3885",
+   "sha256": "598285c072945452188149e85e976df0213c24e280c08a9cf2a05bb4ee3a1fd6",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -205,7 +205,7 @@
    "paths": [
     "assets/armor/gold_1.png"
    ],
-   "sha256": "7453bd9a928784af69227aa06a9d2da87bcac362c15ee63e53dba56de021ad8d",
+   "sha256": "c477a0229f67880242a629dbbe1fc25931d171ea976bf239f1d5610334f853ba",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -221,7 +221,7 @@
    "paths": [
     "assets/armor/gold_2.png"
    ],
-   "sha256": "d17a62ba6cb364375250a0bf8e772b0310412e3650445f1c1bfbf3253e606d50",
+   "sha256": "74f983bde904b647396dc7a8942b8773b15044ef12523007351629756d03263c",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -237,7 +237,7 @@
    "paths": [
     "assets/armor/iron_1.png"
    ],
-   "sha256": "56f94f196ffe96328c043232fa6b5973adfc166e7647bf1aa433823d2be4ab45",
+   "sha256": "774ec0d650a4a3d51400e5228ed63a28a340d2e70b2952f9541ea30e0ed73063",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -253,7 +253,7 @@
    "paths": [
     "assets/armor/iron_2.png"
    ],
-   "sha256": "538f0fd5a2492fcd7d379965ee750de677bcedb9f46ff28418297256ade96363",
+   "sha256": "61e29f67031fec53537f12aac6b0c4023c9b6a35797e63436e3418fdf935408c",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -461,7 +461,23 @@
    "paths": [
     "assets/gui/items.png"
    ],
-   "sha256": "5601e8db0689e1cdb09b38e5657addfe1f6f48b13388fa75fee214bfa2781fe1",
+   "sha256": "75177c8c68c866638131f2c0270f19a8fd4a13b87802ff4736f5935481ac54a4",
+   "ships": "release-zip",
+   "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
+   "status": "ok"
+  },
+  {
+   "attribution_required": "none (CC0)",
+   "attribution_where": "assets/README.md; texturepacks/README.txt in zip",
+   "author": "CaveWii project (Earth & Ash pack)",
+   "group": "ea-default",
+   "licence": "CC0-1.0",
+   "licence_file": "assets/CC0-1.0.txt",
+   "notes": "Original scripted pixel art. 'No Mojang or Isabella raster pixels copied' is the project's own claim, hash-pinned by the manifest.",
+   "paths": [
+    "assets/gui/armour-outlines.png"
+   ],
+   "sha256": "16a73783c4bd6a3d01c3a5ad4e0bee6357aa7061b04ea1e593f3cf7e4db56065",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -509,7 +525,39 @@
    "paths": [
     "assets/item/arrows.png"
    ],
-   "sha256": "b11189c2ee4735bb9d1b66f426decc74c45566363bbfd48b1928c3a5c77f0429",
+   "sha256": "4ebc1fa5157023c780196eee6d195ec89fbb0b41fa5f06e2451b2a59dc6be92a",
+   "ships": "release-zip",
+   "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
+   "status": "ok"
+  },
+  {
+   "attribution_required": "none (CC0)",
+   "attribution_where": "assets/README.md; texturepacks/README.txt in zip",
+   "author": "CaveWii project (Earth & Ash pack)",
+   "group": "ea-default",
+   "licence": "CC0-1.0",
+   "licence_file": "assets/CC0-1.0.txt",
+   "notes": "Original scripted pixel art. 'No Mojang or Isabella raster pixels copied' is the project's own claim, hash-pinned by the manifest.",
+   "paths": [
+    "assets/item/boat.png"
+   ],
+   "sha256": "c223d1e79570665fbf9dddec4c8314d8f14d95783b6081a369786811410af076",
+   "ships": "release-zip",
+   "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
+   "status": "ok"
+  },
+  {
+   "attribution_required": "none (CC0)",
+   "attribution_where": "assets/README.md; texturepacks/README.txt in zip",
+   "author": "CaveWii project (Earth & Ash pack)",
+   "group": "ea-default",
+   "licence": "CC0-1.0",
+   "licence_file": "assets/CC0-1.0.txt",
+   "notes": "Original scripted pixel art. 'No Mojang or Isabella raster pixels copied' is the project's own claim, hash-pinned by the manifest.",
+   "paths": [
+    "assets/misc/pumpkinblur.png"
+   ],
+   "sha256": "3c3edc951eb65714e7f113c24389f2a2d2e44171ee54d110edae123038c94d78",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -525,7 +573,7 @@
    "paths": [
     "assets/item/cart.png"
    ],
-   "sha256": "e38c8f9e83d6a496188d47d0cc64d8914ec1d1be14ff11e981398dd43e4d7f46",
+   "sha256": "c77a792a13cfe44466961d76fdfa19932b237ca5e62516759119c129794385f4",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -541,7 +589,7 @@
    "paths": [
     "assets/misc/dial.png"
    ],
-   "sha256": "1d45349a0cbfa954fa6c6eacc0d3f426a1f8fb43361d010da260d5bd3f5cbf7f",
+   "sha256": "3d43279214753f7fe0a9b7cfd7379f9efc589a8bdcbdbe86f7a24c45d05a305d",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -765,7 +813,7 @@
    "paths": [
     "assets/mob/sheep_fur.png"
    ],
-   "sha256": "d9708c09e2f4c48877ff7691cbf65407a429d2514c54534994a635aec79513c5",
+   "sha256": "ec69bc7b8fb9288d9d4dd97a89eea6f9572f0cafd3dac670f8f58c41509ad533",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -941,7 +989,7 @@
    "paths": [
     "assets/terrain.png"
    ],
-   "sha256": "585bfb50ecdb121cd3bc11a4eca55c5b1bb956c323acd913f1225d7f82474b71",
+   "sha256": "2beeb780f127898ed1a69f0276896780ba1514af5cb21dae3564ea58bf38b973",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"
@@ -1005,7 +1053,7 @@
    "paths": [
     "assets/gui/title-logo.png"
    ],
-   "sha256": "62e29c600bf49d485e214ad3288b34719eb08f96d3c076be4e3ee617e7d53269",
+   "sha256": "5309eddae1abedaa94dd71a6c1cdf93382e72f08883a389418036e233007ef20",
    "ships": "release-zip",
    "source": "assets/gui/*.provenance.json",
    "status": "ok"
@@ -1022,7 +1070,7 @@
     "icon.png"
    ],
    "sha256": "68bf870f32e2899134dec7371f5626f088fba0d6160dce57ee7477d61f79af55",
-   "ships": "release-zip (apps/CavEX/icon.png); source-export",
+   "ships": "release-zip (apps/cavex-recrafted/icon.png); source-export",
    "source": "CaveWii project original (new CAVEX logo); design files kept in the private artwork/ tree",
    "status": "ok"
   },
@@ -1104,6 +1152,22 @@
    "sha256": "7e75dd26fbb3351cb59856918d46c076098188ce60c0214f523a7c6aad1bb8a8",
    "ships": "release-zip (optional pack texturepacks/isabella-ii/)",
    "source": "artwork/isabella-ii-extras/make_pointer_font.py",
+   "status": "ok"
+  },
+  {
+   "attribution_required": "none (CC0)",
+   "attribution_where": "NOTICE; packs/isabella-ii/README.txt",
+   "author": "CaveWii project",
+   "group": "isabella-extras",
+   "licence": "CC0-1.0",
+   "licence_file": "assets/CC0-1.0.txt",
+   "notes": "",
+   "paths": [
+    "packs/isabella-ii/misc/pumpkinblur.png"
+   ],
+   "sha256": "8bae7c6e727abab67bbf5ce6d1558df8068d478c5ad9d401c07f5139d1e81872",
+   "ships": "release-zip (optional pack texturepacks/isabella-ii/)",
+   "source": "artwork/isabella-ii-extras/make_pumpkin_blur.py",
    "status": "ok"
   },
   {
@@ -1335,8 +1399,7 @@
    "licence_file": "assets/CC0-1.0.txt",
    "notes": "In-game render of CaveWii's own Nether generator (seed 42, fixed camera, bundled Earth & Ash textures), cropped and nearest-neighbour scaled to 1024x576.",
    "paths": [
-    "assets/gui/nether-background.png",
-    "apps/CavEX/assets/gui/nether-background.png"
+    "assets/gui/nether-background.png"
    ],
    "sha256": "8fe6db87d9c963b16552ee61f01d9b8776eadbc4bf7002c4d5763490558ea846",
    "ships": "release-zip",
@@ -2570,8 +2633,7 @@
    "licence_url": "https://creativecommons.org/licenses/by/3.0/",
    "notes": "MODIFIED for CaveWii_v2: in-game render of the CaveWii Nether generator drawn with Isabella II textures, cropped and scaled to 1024x576.",
    "paths": [
-    "packs/isabella-ii/gui/nether-background.png",
-    "texturepacks/isabella-ii/gui/nether-background.png"
+    "packs/isabella-ii/gui/nether-background.png"
    ],
    "sha256": "af81bc9a158bd405410abaf9f2da74cdfb382c77833c16735496f5c815958927",
    "ships": "release-zip (optional pack texturepacks/isabella-ii/)",
@@ -2779,7 +2841,7 @@
    "licence": "GPL-3.0-or-later",
    "licence_file": "LICENSE",
    "notes": "Maintainer ruling 2026-10-30 (R18 Q3, hub): project-own art (the new CAVEX logo). Covered by the repository licence.",
-   "ships": "release-zip (apps/CavEX/icon.png); source-export",
+   "ships": "release-zip (apps/cavex-recrafted/icon.png); source-export",
    "source": "CaveWii project original (new CAVEX logo); design files kept in the private artwork/ tree",
    "status": "ok"
   },

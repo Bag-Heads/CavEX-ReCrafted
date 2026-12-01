@@ -10,5 +10,5 @@
     576
   ],
   "mode": "RGB",
-  "method": "In-game render of CaveWii worldgen with bundled Earth & Ash textures. Overworld seed 42, eye (0.5, 68.62, 64.5), engine yaw 270, polar pitch 94, world time 6000, clear weather, HUD/hand hidden, 640x480 viewport cropped (0,96)-(640,456) then nearest-neighbour to 1024x576. No retouching. Recipe: tmp/jobs/design-round-1027/astra/NOTES.md. No Mojang pixels."
+  "method": "In-game render of CavEX: ReCrafted worldgen with bundled Earth & Ash textures. Overworld seed 42, eye (0.5, 68.62, 64.5), engine yaw 270, polar pitch 94, world time 6000, clear weather, HUD/hand hidden, 640x480 viewport cropped (0,96)-(640,456) then nearest-neighbour to 1024x576. No retouching. Recipe: tmp/jobs/design-round-1027/astra/NOTES.md. No Mojang pixels."
 }

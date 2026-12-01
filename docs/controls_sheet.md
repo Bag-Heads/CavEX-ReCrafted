@@ -42,6 +42,20 @@ The scheme itself, and why it was chosen, is
 `source/platform/input.c` and the gesture headers on every build and fails if
 this page and the game have drifted apart.
 
+NES/SNES Classic Mini, uDraw, DJ Hero and Taiko controllers are not supported.
+
+**Stick and trigger feel (T12, 2026-11-04; hardware-unconfirmed).** Sticks
+ignore a circular 25% centre region and rescale the remaining travel smoothly
+to full look; invalid calibration becomes neutral and excess travel clamps.
+Release the stick if the short "Stick not centred" card appears while joining
+or reconnecting. GameCube C-stick page flicks engage above 40 raw counts,
+release at 20, and need two centred polls before another flick, so a pad with
+59 counts of travel can reach Crafting without spring bounce swapping back.
+GameCube look reaches full speed at 75 counts; Classic/Nunchuk gain is unchanged.
+GameCube R (Break) and L (Place) also work above analog trigger count 0xAA,
+without needing the final click. These are controller feel changes; world
+rules and action timing stay exact. See the playability document's T12 entry.
+
 ---
 
 ## 1. Playing — what the buttons do while you are in the world

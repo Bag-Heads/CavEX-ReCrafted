@@ -173,7 +173,7 @@ bool lighting_client_reserve(struct stack* q, size_t need) {
 			s_client_reserve_fail_after--;
 	}
 #endif
-	return stack_reserve(q, need);
+	return stack_reserve_client(q, need);
 }
 
 // Shared block/sky-light propagation flood over a pre-seeded queue: pop a cell,
@@ -186,6 +186,10 @@ bool lighting_client_reserve(struct stack* q, size_t need) {
 static long s_drain_reserve_fail_after = -1;
 void lighting_test_drain_fail_reserve_after(long n) {
 	s_drain_reserve_fail_after = n;
+}
+static size_t s_drain_page_entries_test; /* 0 = LIGHTING_DRAIN_PAGE_ENTRIES */
+void lighting_test_drain_page_entries(size_t n) {
+	s_drain_page_entries_test = n;
 }
 #endif
 
@@ -507,7 +511,7 @@ uint32_t lighting_client_flood_max_pops(void) {
 
 void lighting_flood_queue_create(struct stack* q) {
 	assert(q);
-	stack_create(q, 128, sizeof(struct lighting_update_entry));
+	stack_create_client(q, 128, sizeof(struct lighting_update_entry));
 	G9B_QUEUE("queue-init", q, 0, 0, 0, false, 0, 0);
 }
 
@@ -654,7 +658,7 @@ size_t lighting_flood_queue_spill(struct stack* q,
 	if(stack_empty(q)) {
 		s_client_flood_pops = 0;
 		if(!q->fixed && q->data) {
-			free(q->data);
+			stack_storage_free(q);
 			q->data = NULL;
 			q->length = 0;
 		}
@@ -738,6 +742,16 @@ void lighting_drain_queue_init(struct stack* q) {
 	q->element_size = sizeof(struct lighting_update_entry);
 	q->data = NULL;
 	q->fixed = false;
+	q->mem2 = true;
+	/* LIGHT-QUEUE-CARVE-STOP: fixed 254-entry (<= 4 KiB) strict-MEM2 pages, so
+	 * a fragmented carve still serves the frontier (no contiguous doubling);
+	 * entries never move, order and contents unchanged. */
+	q->client_paged = true;
+	q->page_entries = LIGHTING_DRAIN_PAGE_ENTRIES;
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+	if(s_drain_page_entries_test)
+		q->page_entries = s_drain_page_entries_test;
+#endif
 	G9B_QUEUE("queue-init", q, 0, 0, 0, false, 0, 0);
 }
 

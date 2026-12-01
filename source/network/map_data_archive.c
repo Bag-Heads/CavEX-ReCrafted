@@ -162,7 +162,11 @@ bool map_data_archive_save(string_t world_dir, int32_t id,
 	bool write_ok = false;
 	FILE* f = fopen(string_get_cstr(tmp_name), "wb");
 	if(f) {
+		/* SAVE-ON-CARVE-EMPTY: the checkpoint's map flush encodes in the
+		 * save reserve too (its buffers are freed before this returns). */
+		const bool scoped = nbt_save_scope_begin();
 		write_ok = nbt_dump_file(&root, f, STRAT_GZIP) == NBT_OK;
+		if(scoped) nbt_save_scope_end();
 		if(write_ok)
 			write_ok = map_data_sync_file(f);
 		if(fclose(f) != 0) // flush/close failure (e.g. disk full) surfaces here

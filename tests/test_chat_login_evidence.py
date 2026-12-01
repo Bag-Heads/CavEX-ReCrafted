@@ -38,14 +38,22 @@ PERIOD = 20
 MAX_FRAME_MS = 20
 # Section 9 ruling 5's mask bits, by name.
 LEFT, RIGHT, UP, DOWN, CLICK, BACK, PAGE, PREVIOUS = (1 << i for i in range(8))
-# Section 2's route: (presses before the click, row, col, page, char). 37
+# Section 2's route: (presses before the click, row, col, page, char). 38
 # directional + the one GUI_PAGE press (entry 14, which is why it carries 3)
-# + 15 clicks = the 53 p4.key markers of section 9 ruling 1.
+# + 15 clicks = the 54 p4.key markers of section 9 ruling 1 (UI card 16: the
+# composer's last row has five cells, so Space costs DOWN + LEFT; was 37 / 53).
+# ROUTE[6]'s first press and ROUTE[7]'s first press land on Backspace (4,2).
 ROUTE = [(3, 3, 9, 0, '/'), (2, 2, 8, 0, 'l'), (1, 1, 8, 0, 'o'),
          (5, 2, 4, 0, 'g'), (4, 1, 7, 0, 'i'), (4, 3, 5, 0, 'n'),
-         (1, 4, 1, 0, ' '), (4, 2, 5, 0, 'h'), (2, 1, 6, 0, 'u'),
+         (2, 4, 1, 0, ' '), (4, 2, 5, 0, 'h'), (2, 1, 6, 0, 'u'),
          (3, 3, 5, 0, 'n'), (3, 1, 4, 0, 't'), (2, 1, 2, 0, 'e'),
          (1, 1, 3, 0, 'r'), (3, 1, 1, 3, '2'), (0, 1, 1, 3, '2')]
+# The route as it was RECORDED under marker contracts 1 and 2 (before UI card
+# 16): a three-cell last row, so Space was DOWN alone -- 37 directional + 1
+# page + 15 clicks = 53 p4.key markers. Kept so an old run directory is graded
+# by the stream it really produced (R-UI16a finding 1).
+ROUTE_53 = ROUTE[:6] + [(1, 4, 1, 0, ' ')] + ROUTE[7:]
+ROUTES = {1: ROUTE_53, 2: ROUTE_53, 3: ROUTE}
 
 
 def hold_leg(repeats=5, period=PERIOD, delay=250, rate=80, tail=3):
@@ -177,7 +185,9 @@ def stream(run_id='chat', skip=(), repeat=None, hold=None, keys=None,
     CHORD and whose p0.session names no contract at all; 2 is this build,
     whose refusal leg is an opener held past its 500 ms tap window. The two
     marker names are mutually exclusive, which is what stops an 800 ms hold
-    refusal from ever being read as hardware chord proof."""
+    refusal from ever being read as hardware chord proof. Contract 3 is
+    contract 2 on UI card 16's five-cell last row: 54 p4.key markers, where 1
+    and 2 recorded 53 (`keys` defaults to the route of the named contract)."""
     rows, seq = [], 0
     wii = platform == 'wii'
     refusal = mod.CHAT_LOGIN_REFUSAL_MARKER[contract]
@@ -257,7 +267,8 @@ def stream(run_id='chat', skip=(), repeat=None, hold=None, keys=None,
     emit('p3', 'rearmed', frames_blocked=7, max_frame_ms=frame_ms)
     emit('p4', 'origin', row=1, col=0, page=mod.CHAT_LOGIN_PAGE_LOWER)
     index, length = 0, 0
-    for moves, row, col, page, char in (keys if keys is not None else ROUTE):
+    for moves, row, col, page, char in (keys if keys is not None
+                                         else ROUTES[contract]):
         for _ in range(moves):
             emit('p4', 'key', i=index, want_row=row, want_col=col,
                  want_page=page, row=row, col=col, page=page, draft_len=length,
@@ -367,12 +378,15 @@ class ChatLoginEvidenceTest(unittest.TestCase):
         p0.session's `contract` integer dates the run, its absence means the
         old contract, and the two marker sets are mutually exclusive."""
         self.assertEqual(mod.CHAT_LOGIN_REFUSAL_MARKER,
-                         {1: 'chord_refused', 2: 'hold_refused'})
+                         {1: 'chord_refused', 2: 'hold_refused',
+                          3: 'hold_refused'})
         # An old run directory still passes, graded by contract 1.
         self.assertIsNone(verdict(stream(contract=1)))
-        # ... and so does a run of this build, graded by contract 2.
+        # ... and so does a contract-2 recording, and a run of this build,
+        # graded by contract 3.
+        self.assertIsNone(verdict(stream(contract=2)))
         self.assertIsNone(verdict(stream()))
-        self.assertEqual(mod.CHAT_LOGIN_CONTRACT_CURRENT, 2)
+        self.assertEqual(mod.CHAT_LOGIN_CONTRACT_CURRENT, 3)
         # Neither can borrow the other's name for the same leg.
         self.assertIn('unexpected marker p1.hold_refused: not a marker of '
                       'contract 1',
@@ -391,8 +405,8 @@ class ChatLoginEvidenceTest(unittest.TestCase):
         # ... and contract 1 never carried the field, so it is not demanded.
         self.assertIsNone(verdict(stream(contract=1)))
         # An unknown contract is a malformed session, never a default.
-        self.assertIn('malformed p0.session: contract=3',
-                      verdict(patched(('p0', 'session'), contract=3)))
+        self.assertIn('malformed p0.session: contract=4',
+                      verdict(patched(('p0', 'session'), contract=4)))
         self.assertIn("malformed p0.session: contract='2'",
                       verdict(patched(('p0', 'session'), contract='2')))
         # The version key reaches the artifact, so a stored run says which
@@ -401,7 +415,45 @@ class ChatLoginEvidenceTest(unittest.TestCase):
         for row in stream():
             evidence.note(row)
         evidence.note_profile_done('ok')
-        self.assertEqual(evidence.summary()['contract'], 2)
+        self.assertEqual(evidence.summary()['contract'], 3)
+
+    def test_contract_3_key_presses(self):
+        """R-UI16a finding 1: UI card 16's five-cell last row makes the route
+        54 presses. That is a NEW contract (3); contracts 1 and 2 keep the 53
+        they were recorded with, so old run directories still grade, and a
+        stream whose press count does not belong to the contract it names
+        fails on the count, naming the contract."""
+        self.assertEqual(mod.CHAT_LOGIN_KEY_PRESSES_BY_CONTRACT,
+                         {1: 53, 2: 53, 3: 54})
+        self.assertEqual(mod.CHAT_LOGIN_KEY_PRESSES, 54)
+        for contract, presses in ((1, 53), (2, 53), (3, 54)):
+            rows = stream(contract=contract)
+            self.assertEqual(sum(1 for r in rows if r['marker'] == 'key'),
+                             presses)
+            # old recording + old contract, new recording + contract 3
+            self.assertIsNone(verdict(rows))
+            evidence = mod.ChatLoginEvidence('chat')
+            for row in rows:
+                evidence.note(row)
+            evidence.note_profile_done('ok')
+            summary = evidence.summary()
+            self.assertEqual((summary['contract'], summary['keys']),
+                             (contract, presses))
+        # A 54-press stream that names an old contract: the 54th is refused.
+        for contract in (1, 2):
+            self.assertIn('duplicate marker p4.key: seen 54 times, contract '
+                          '%d says 53' % contract,
+                          verdict(stream(contract=contract, keys=ROUTE)))
+        # A 53-press stream that names contract 3 is one press short.
+        self.assertIn('missing marker p4.key: 53 of the 54 contract 3 '
+                      'requires',
+                      verdict(stream(contract=3, keys=ROUTE_53)))
+        # A new stream that lost its version key is graded as contract 1,
+        # never as the current one, and fails on contract 1's marker names.
+        rows = stream(contract=3)
+        del rows[0]['contract']
+        self.assertIn('unexpected marker p1.hold_refused: not a marker of '
+                      'contract 1', verdict(rows))
 
     def test_golden_stream_passes(self):
         """Both platform goldens pass, and each one's PLATFORM-specific P1
@@ -528,7 +580,7 @@ class ChatLoginEvidenceTest(unittest.TestCase):
              verdict(stream(skip={('p2', 'trace')}))),
             ('p3.rearmed closed a leg with no trace frames',
              verdict(stream(skip={('p3', 'trace')}))),
-            ('missing marker p4.key: 52 of the 53',
+            ('missing marker p4.key: 53 of the 54',
              verdict(stream(keys=ROUTE[:-1]))),
             ('missing marker run.ok', verdict(stream(skip={('run', 'ok')}))),
             ('duplicate marker p4.key',
@@ -779,7 +831,7 @@ class ChatLoginEvidenceTest(unittest.TestCase):
             self.assertTrue(evidence['receipt']['ok'])
             self.assertEqual(evidence['draft'], mod.CHAT_LOGIN_DRAFT)
             self.assertEqual(evidence['keys'], mod.CHAT_LOGIN_KEY_PRESSES)
-            self.assertEqual(evidence['keys'], 53)
+            self.assertEqual(evidence['keys'], 54)
             self.assertEqual(evidence['lines_sent'], [5, 6])
             # Reported from the rows, never scored (section 11 M2).
             self.assertEqual(evidence['release_lag_ms'], 20)

@@ -59,6 +59,8 @@
 #include "../game/game_state.h"
 #include "../particle.h" // burning cue (item 3): same particle_generate_torch/_smoke pair entity_monster.c uses
 #include "../platform/gfx.h" // gfx_entity_tint (item 1: hurt red flash)
+#include "../platform/player_skin.h"
+#include "../platform/texture.h"
 
 // Mirrors entity_monster.c's own YAW_SMOOTH_FACTOR (0.2f, "smoothing factor
 // [0..1]") -- not shared via a header, so restated here rather than reaching
@@ -308,7 +310,8 @@ static void entity_remote_player_render(struct entity* e, mat4 view, float td) {
 						 e->data.remote_player.sneaking, swingProgress,
 						 e->data.remote_player.is_riding
 							 || e->data.remote_player.riding_vehicle,
-						 e->data.remote_player.armor_id);
+						 e->data.remote_player.armor_id,
+						 tex_player_skin(player_skin_body_slot(false, 0)));
 
 	if(red)
 		gfx_entity_tint(0.0f, 0.0f, 0.0f, 0.0f); // mandatory reset -- GX FIFO safety
@@ -387,7 +390,8 @@ void entity_local_player_render_other(const struct client_session* owner,
 	}
 	render_entity_player(mv, glm_deg(owner->camera.rx), glm_deg(owner->camera.rx),
 		glm_deg(owner->camera.ry)-90, frame, held, sneak, swing,
-		riding, armor);
+		riding, armor, tex_player_skin(player_skin_body_slot(true,
+			(unsigned)(owner - gstate.players))));
 	if(tinted) gfx_entity_tint(0,0,0,0);
 }
 

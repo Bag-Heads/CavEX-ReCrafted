@@ -272,9 +272,26 @@ struct remote_chunk {
 	uint16_t edit_count;
 };
 
+/* PKT54: events are not cell assignments. Keep every duplicate in receive
+ * order; bodies/edits may coalesce only within an event-free interval.
+ * 256 * sizeof(remote_block_action), embedded once per connection. Full or
+ * unable to materialize for 5 seconds: bounded, counted drops; never disconnect. */
+#define REMOTE_BLOCK_ACTION_CAPACITY 256u
+#define REMOTE_BLOCK_ACTION_WAIT_MS 5000u
+struct remote_block_action {
+	uint64_t arrival;
+	uint32_t epoch;
+	int32_t x, y, z;
+	uint8_t b1, b2;
+	bool ready, cancelled;
+};
+
 struct remote_promotion {
 	bool active;
 	bool ready_to_publish;
+#ifdef PLATFORM_WII
+	uint32_t mp_fill_decoded_us;
+#endif
 	size_t entry;
 	z_stream stream;
 	bool stream_initialized;
@@ -538,6 +555,8 @@ struct remote_event {
 	 * (seq << 16) | index-within-packet; a body's is (seq << 16). Never
 	 * re-stamped on retry, adoption or promotion. */
 	uint64_t seq;
+	/* A cap-evicted reader registration must not revive at FIFO dispatch. */
+	bool block_action_registered;
 };
 
 struct remote_frame {
@@ -642,7 +661,9 @@ struct server_remote_impl {
 	 * calloc'd). EXCLUSIVE to the read thread within a generation
 	 * (read_event only ever touched under `lock`); mp_decoder_init
 	 * re-arms read_decoder at each read thread's start. */
+	uint32_t mp_trace_connection;
 	struct mp_decoder read_decoder;
+	uint32_t mp_trace_first_us, mp_trace_last_us, mp_trace_event_us;
 	struct mp_event read_packet;
 	struct remote_event read_event;
 	/* Socket drain buffer -- ONE recv() per IOS transfer.
@@ -911,6 +932,13 @@ struct server_remote_impl {
 	struct remote_chunk chunks[REMOTE_CHUNK_ENTRY_CAPACITY];
 	struct remote_promotion promotion;
 	uint64_t arrival_sequence;
+	struct remote_block_action block_actions[REMOTE_BLOCK_ACTION_CAPACITY];
+	uint32_t block_action_count, block_actions_applied, block_actions_dropped;
+	uint32_t block_actions_exhausted, block_action_timeouts, block_actions_degraded;
+	bool block_action_report_dirty, block_action_report_waiting;
+	ptime_t block_action_report_after;
+	bool block_action_waiting;
+	ptime_t block_action_deadline;
 	double authoritative_x, authoritative_y, authoritative_z;
 	float authoritative_yaw, authoritative_pitch;
 	bool have_authoritative_position;
@@ -1363,6 +1391,12 @@ static inline uint8_t remote_deferred_edit_y(const struct remote_deferred_edit* 
 	return (uint8_t)(e->cell & 127u);
 }
 
+/* Read thread registers before reading later bodies; pump marks ready after
+ * all older FIFO packets. All calls hold impl->lock. */
+bool remote_block_action_locked(struct server_remote_impl* remote,
+	struct remote_event* event, bool ready);
+void remote_dispatch_block_action(int32_t x, int32_t y, int32_t z,
+	uint8_t b1, uint8_t b2);
 bool remote_retain_map_locked(struct server_remote_impl* remote,
 							   struct mp_event* event);
 bool remote_pre_chunk_locked(struct server_remote_impl* remote,
@@ -1377,6 +1411,10 @@ void remote_record_block_echo(struct server_remote_impl* remote, int32_t x,
 							  uint8_t metadata);
 void remote_emit_load_completion_locked(struct server_remote_impl* remote);
 bool remote_promotion_step_locked(struct server_remote_impl* remote);
+/* Deterministic partial-decode regression; inert unless a test arms it. */
+void remote_test_promotion_slice_us(uint32_t us); /* 0 restores real clock */
+/* Sets the actual scheduling config (true=OFF), no test policy override. */
+void remote_test_promotion_single_slice(bool enabled);
 /* W1 demote-on-exit (design section 2.3): at most ONE column per pump whose
  * distance has passed admit_radius + 1 is losslessly re-encoded back to
  * BACKED and unloaded client-side. Called once per pump immediately after

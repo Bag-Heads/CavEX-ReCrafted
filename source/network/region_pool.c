@@ -7,6 +7,7 @@
 
 #include "server_world.h"
 #include "../platform/time.h"
+#include "../platform/hw_telemetry.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -90,7 +91,7 @@ static void slot_free(struct region_pool* p, size_t i) {
  * is FREE again, STORAGE_IO_ERROR otherwise (the donor stays READY with its
  * dirty state on a sync failure; a close failure leaves a FAULTED tombstone
  * -- the handle is consumed, so the only honest answer is the flag). */
-static enum storage_rc pool_evict_slot(struct region_pool* p, size_t i) {
+static enum storage_rc pool_evict_slot_uw_impl(struct region_pool* p, size_t i) {
 	struct region_pool_slot* s = &p->slot[i];
 	struct server_world* owner = s->owner;
 	assert(s->state == REGION_SLOT_READY && s->pins == 0 && owner);
@@ -122,6 +123,13 @@ static enum storage_rc pool_evict_slot(struct region_pool* p, size_t i) {
 	}
 	slot_free(p, i);
 	return STORAGE_OK;
+}
+
+static enum storage_rc pool_evict_slot(struct region_pool* p, size_t i) {
+	unsigned previous = hw_update_span_enter(HW_US_REGION_CLOSE);
+	enum storage_rc result = pool_evict_slot_uw_impl(p, i);
+	hw_update_span_leave(previous);
+	return result;
 }
 
 /* A2S-P1 review M1: does the region FILE exist? A `!create` request for an

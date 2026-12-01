@@ -1,0 +1,150 @@
+{
+    "paths": {
+        "texturepack": "assets",
+        "worlds": "saves"
+    },
+    "input": {
+        "player_forward": [
+            0,
+            200,
+            910,
+            930
+        ],
+        "player_backward": [
+            1,
+            201,
+            911,
+            931
+        ],
+        "player_left": [
+            2,
+            202,
+            912,
+            932
+        ],
+        "player_right": [
+            3,
+            203,
+            913,
+            933
+        ],
+        "player_jump": [
+            5,
+            210,
+            404
+        ],
+        "player_sneak": [
+            211,
+            408
+        ],
+        "item_action_left": [
+            100,
+            204,
+            410
+        ],
+        "item_action_right": [
+            101,
+            205,
+            409
+        ],
+        "scroll_left": [
+            9,
+            208,
+            213,
+            402
+        ],
+        "scroll_right": [
+            8,
+            209,
+            212,
+            403
+        ],
+        "inventory": [
+            6,
+            206,
+            407
+        ],
+        "open_menu": [
+            10,
+            214,
+            411
+        ],
+        "gui_up": [
+            0,
+            200,
+            900,
+            910,
+            920,
+            400,
+            930,
+            940
+        ],
+        "gui_down": [
+            1,
+            201,
+            901,
+            911,
+            921,
+            401,
+            931,
+            941
+        ],
+        "gui_left": [
+            2,
+            202,
+            902,
+            912,
+            922,
+            402,
+            932,
+            942
+        ],
+        "gui_right": [
+            3,
+            203,
+            903,
+            913,
+            923,
+            403,
+            933,
+            943
+        ],
+        "gui_click": [
+            4,
+            204,
+            404
+        ],
+        "gui_click_alt": [
+            5,
+            205,
+            405
+        ],
+        "screenshot": [
+            7,
+            406
+        ],
+        "debug_overlay": [
+            207,
+            9008,
+            409410
+        ],
+        "player_drop": [
+            4,
+            405
+        ]
+    },
+    "debug": {
+        "overlay": "off"
+    },
+    "lod": {
+        "far_view_distance": 5,
+        "far_mode": "terrain"
+    },
+    "sim": {
+        "scheduled_tick_budget": 128
+    },
+    "audio": {
+        "enabled": "on",
+        "volume": 100
+    }
+}

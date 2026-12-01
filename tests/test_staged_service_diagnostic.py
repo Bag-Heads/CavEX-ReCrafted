@@ -58,7 +58,7 @@ def main():
     # Mock existing fetch/put tools, retain unrelated card settings, check both mirrors.
     mock = r'''
 $script:card=@{}; $script:puts=0; $script:tamper=$false; $script:fetchFailure="not_found"
-foreach($path in @('sd:/config.json','sd:/apps/CavEX/config.json')) {
+foreach($path in @('sd:/apps/cavex-recrafted/config.json','sd:/apps/cavex-recrafted/config.json')) {
     $script:card[$path]='{"sentinel":42,"debug":{"autopilot":"walk","music_force":"off"}}'
 }
 function powershell {
@@ -102,7 +102,7 @@ if(-not $caught) { throw 'bad readback accepted' }
     assert 'PASS config' in output, output
     for reason in ('not_found', 'open_failed', 'auth_failed', 'read_failed'):
         output = run(helper + mock + "\n$script:fetchFailure='" + reason + "'\n" + r'''
-foreach($remote in @('sd:/config.json','sd:/apps/CavEX/config.json')) {
+foreach($remote in @('sd:/apps/cavex-recrafted/config.json','sd:/apps/cavex-recrafted/config.json')) {
     $defaults=$remote -replace 'config.json$', 'config_wii.json'
     $script:card[$defaults]=$script:card[$remote]
     $script:card.Remove($remote)
@@ -111,7 +111,7 @@ $caught=$false
 try { Set-StagedServiceDiagnosticConfig -WiiHost localhost -Port 1 -ConnectTimeoutSeconds 1 } catch { $caught=$true }
 if($script:fetchFailure -in @('not_found', 'open_failed')) {
     if($caught -or $script:puts -ne 2) { throw 'fresh card failed' }
-    foreach($remote in @('sd:/config.json','sd:/apps/CavEX/config.json')) {
+    foreach($remote in @('sd:/apps/cavex-recrafted/config.json','sd:/apps/cavex-recrafted/config.json')) {
         $cfg=$script:card[$remote] | ConvertFrom-Json
         Assert-ServiceDiagnosticConfig $cfg
         if($cfg.sentinel -ne 42) { throw 'defaults lost' }

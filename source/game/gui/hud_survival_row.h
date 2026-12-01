@@ -49,6 +49,10 @@ void hud_survival_row_draw_owned(const struct client_session* session,
 #include <stdbool.h>
 void hud_survival_row_draw_owned_ex(const struct client_session* session,
 	int hud_left, int heart_row_y, bool with_air);
+/* SPLITHUD-S: the gameplay row at an explicit GUI scale (1 in a split play
+ * pane, design S); _ex is this with GFX_GUI_SCALE. */
+void hud_survival_row_draw_owned_scaled(const struct client_session* session,
+	int hud_left, int heart_row_y, bool with_air, int scale);
 
 /* A2 (10-31): a menu's hearts + hotbar at exactly the gameplay positions of
  * a width x height pane (screen_ingame_hotbar_top). Hearts only in survival,
@@ -56,5 +60,43 @@ void hud_survival_row_draw_owned_ex(const struct client_session* session,
  * the gameplay draw whose anchors it reuses. */
 void hud_menu_draw_owned(const struct client_session* owner, int width,
 	int height);
+
+/* UI card 02 (maintainer 2026-11-19, "one hotbar everywhere"): the SAME menu
+ * HUD, as the open container's hotbar row. FROZEN after card 02; cards
+ * 13/14/15 call it, 11/16 may only touch the function body.
+ *   owner        the pane's own player (never assume players[0]); needs a
+ *                body and an inventory window, as above.
+ *   width/height the pane (640x480, or the owner's 640x240 half).
+ *   x, y         the pane's origin in the current GUI viewport (0,0 for every
+ *                caller today: each pane has its own viewport).
+ *   window       the OPEN window whose hotbar the cells show, read at
+ *                hotbar_base + 0..8 (the ACTIVE window's wire slots:
+ *                inventory 36, workbench 37, furnace 30, dispenser 36,
+ *                chest 54 / 81). NULL = the owner's window 0 at its hotbar.
+ *                The open window's copy is drawn because that is the one a
+ *                click predicts into.
+ *   focus        0..8: the menu highlight is on that live cell -- the
+ *                hotbar's own 48 px selector is drawn there. -1: the
+ *                highlight is in the box; NO frame is drawn on the hotbar
+ *                (the held-slot frame is hidden while this pane's menu is
+ *                open, so one highlight is on screen). HUD_MENU_FOCUS_HELD:
+ *                the gameplay held-slot frame (what hud_menu_draw_owned
+ *                draws).
+ *   hide_item    0..8: that cell's own item is not drawn (the menu draws the
+ *                cursor stack there); -1 none.
+ * The cells' rectangles are container_live_hotbar_cell (container_menu.h).
+ * SPLITMENU-HUD (maintainer 2026-11-20 late): with no window (bar NULL or
+ * bar->window NULL: a display-only menu HUD) nothing is drawn in a split
+ * pane (screen_ingame_split_play_pane); full screen is unchanged. */
+#define HUD_MENU_FOCUS_HELD (-2)
+struct window_container;
+struct hud_menu_hotbar {
+	int x, y;
+	struct window_container* window;
+	unsigned hotbar_base;
+	int focus, hide_item;
+};
+void hud_menu_draw_hotbar(const struct client_session* owner, int width,
+	int height, const struct hud_menu_hotbar* bar);
 
 #endif

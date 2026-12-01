@@ -17,6 +17,7 @@
 	along with CavEX.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "../../entity/entity_minecart.h" /* MINECART-P2: guest ride intent */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -297,7 +298,8 @@ void screen_ingame_render3D_owned(struct client_session* owner, mat4 view) {
 		glm_rotate_z(model, glm_rad(-sinHalfCircleWeird * 20.0F), model);
 
 		gfx_lighting(false);
-		gfx_bind_texture(&texture_mob_char);
+		/* SKINS: this owner's own profile skin (pack skin when Default). */
+		gfx_bind_texture(tex_player_skin((int)(owner - gstate.players)));
 
 		glm_translate(model, (vec3) {-1.0F, 3.6F, 3.5F});
 		glm_rotate_z(model, glm_rad(120.0F), model);
@@ -588,17 +590,23 @@ static void screen_ingame_update_slot(struct client_session* p, unsigned slot,
 	                    .payload.entity_use.desired_occupied = desired_occupied,
 	                });
 	            }
-	            /* S1-b: the ride-intent callback is HOST-only. The one
-	             * implementation (entity_minecart.c onRightClick) writes
-	             * gstate.players[0].ride outright, so running it for the guest
-	             * would author a mount on the HOST's session; and guest riding
-	             * is fail-closed until S1-a2's mount work is proven (Astra call
-	             * #6 item 4). A guest right-click on a rideable type-0 cart is
-	             * therefore a no-op on both halves -- it is excluded from the
-	             * SRPC_ENTITY_USE send above too, exactly as offline host play
-	             * excludes it. */
+	            /* S1-b: the onRightClick callback is the HOST's: it writes
+	             * gstate.players[0].ride, so it never runs for the guest.
+	             * The rideable type-0 cart stays excluded from the
+	             * SRPC_ENTITY_USE send above for both slots. */
 	            if (slot == 0 && e->onRightClick && !cart_online)
 	                e->onRightClick(e);
+	            /* MINECART-P2 (maintainer 2026-11-11, Beta EntityMinecart.
+	             * interact mounts ANY player): the split guest authors its
+	             * OWN ride intent on its own session -- players[1].ride, its
+	             * slot-1 route -- never the host's. Local sessions only: a
+	             * remote session has no guest. Type 1/2 carts return false
+	             * inside and stay on the SRPC_ENTITY_USE send above. */
+	            else if (slot == 1 && !cart_online
+	                     && e->type == ENTITY_MINECART
+	                     && e->data.minecart.minecart_type == 0)
+	                (void)entity_minecart_ride_intent_for(e,
+	                                                      &gstate.players[1]);
 	            /* interactWithEntity itself never swings (saddle, shears,
 	             * dye) [Minecraft.java:804-806; PlayerControllerMP.java:
 	             * 165-169; EntityPlayer.java:457-469]. But var2 stays true in
@@ -1619,23 +1627,11 @@ void screen_ingame_chat_socket_draw(const struct input_player_frame* input,
  * 428-456 of 480, 196-224 of 240), and the hotbar sits on it: hotbar top =
  * row top - SCREEN_INGAME_ROW_HOTBAR_GAP - 22*scale = 383 of 480 (2 px up
  * from 385), 151 of 240. ONE expression for the draw and every layout that
- * anchors to it (Leave Bed, the sneak rail, hud_menu_draw_owned, the menus). */
-bool screen_ingame_split_pane(int height) {
-	return height <= SCREEN_INGAME_SPLIT_PANE_H;
-}
-
-struct gutil_button_bounds screen_ingame_row_band(int width, int height) {
-	int margin = gutil_hint_row_margin(width);
-	int bottom = height - (screen_ingame_split_pane(height) ?
-		GUTIL_HINT_BOTTOM_SPLIT : GUTIL_HINT_BOTTOM_FULL);
-	return (struct gutil_button_bounds) {margin, bottom - GUTIL_HINT_STRIP_H,
-		width - 2 * margin, GUTIL_HINT_STRIP_H};
-}
-
-int screen_ingame_hotbar_top(int height, int scale) {
-	return screen_ingame_row_band(0, height).y - SCREEN_INGAME_ROW_HOTBAR_GAP
-		- 22 * scale;
-}
+ * anchors to it (Leave Bed, the sneak rail, hud_menu_draw_owned, the menus).
+ * screen_ingame_split_pane / _row_band / _hotbar_top are defined in
+ * gui_util.c (declared in gui_util.h): container_menu.c anchors the live
+ * hotbar to them, and its focused test targets link gui_util.c but not this
+ * file (UI02 follow-up). */
 
 void screen_ingame_hud_layout(int width, int height,
 	struct screen_ingame_hud_layout* out) {
@@ -1732,7 +1728,35 @@ bool screen_ingame_gameplay_hint_layout(const struct input_player_frame* input,
 	if(chat_socket)
 		(void)screen_ingame_chat_socket_layout(input, width, height, 0, true,
 			NULL, &socket, NULL, NULL, NULL, NULL, NULL);
-	while(gutil_hint_row_layout(input, 0, 0, width, height,
+	/* UI card 11 (DESIGN-LOCK: max 5 hints full / 4 in a split pane; the
+	 * online Chat cell is one of them). Same drop rule as the collision loop
+	 * below: Pause is kept, Jump goes first, then Inventory. A full-screen
+	 * offline row never has more than 5, so it is laid out as before.
+	 * Chat takes a place ONLY when its socket is really drawn: `socket` is
+	 * all-zero when this pad binds no chat glyph (the socket's own "absent"),
+	 * and the caller passes chat_socket false when a modal or a join prompt
+	 * hides it. */
+	int cap = (screen_ingame_split_pane(height) ? GUTIL_HINT_CAP_SPLIT
+												: GUTIL_HINT_CAP_FULL)
+		- (chat_socket && socket.width ? 1 : 0);
+	while(count > cap) {
+		int drop = -1;
+		for(int k = 0; k < count; k++)
+			if(!items[k].keep && (drop < 0 || items[k].priority <= items[drop].priority))
+				drop = k;
+		if(drop < 0) break;
+		for(int k = drop; k + 1 < count; k++) items[k] = items[k + 1];
+		count--;
+	}
+	/* SPLITHUD-S: a split PLAY pane lays the row out at Beta scale 1 (design
+	 * S): 24 px glyph cells from the safe margin at its own rows, 8 px words,
+	 * same cap, same drop order, same socket rule below. */
+	bool split_s = screen_ingame_split_play_pane(height);
+	struct screen_ingame_split_hud split_hud;
+	screen_ingame_split_hud_layout(width, height, &split_hud);
+	while(split_s ? gutil_hint_row_layout_split_s(input, split_hud.hint_x,
+			split_hud.hint_glyph_y, split_hud.hint_room, cap, items, count, row)
+		: gutil_hint_row_layout(input, 0, 0, width, height,
 			screen_ingame_split_pane(height), GUTIL_HINT_ALIGN_LEFT, items, count, row)) {
 		if(!socket.width || row->strip.x + row->strip.width <= socket.x
 		   || row->strip.y >= socket.y + socket.height
@@ -1808,6 +1832,32 @@ void screen_ingame_sneak_rail_layout(int width, int height, int scale,
 	text->y = hotbar_top + (22 * scale - 16) / 2;
 	text->width = text_w;
 	text->height = 16;
+}
+
+/* SPLITHUD-S: the gameplay rail at the scale the play HUD is drawn at. At
+ * GFX_GUI_SCALE it IS screen_ingame_sneak_rail_layout (full screen
+ * unchanged). At SCREEN_INGAME_SPLIT_S_SCALE (split play, design S) it rides
+ * the scale-1 hotbar of screen_ingame_split_hud_layout the same way: 2 units
+ * in, 178 wide, 2 tall, and the label is the 8 px font, half the gap, centred
+ * on the bar's 22 rows -- one scale for the whole half. */
+void screen_ingame_play_sneak_rail_layout(int width, int height, int scale,
+	int text_w, struct gutil_button_bounds* rail,
+	struct gutil_button_bounds* text);
+void screen_ingame_play_sneak_rail_layout(int width, int height, int scale,
+	int text_w, struct gutil_button_bounds* rail,
+	struct gutil_button_bounds* text) {
+	if(scale != SCREEN_INGAME_SPLIT_S_SCALE) {
+		screen_ingame_sneak_rail_layout(width, height, scale, text_w, rail,
+										text);
+		return;
+	}
+	struct screen_ingame_split_hud L;
+	screen_ingame_split_hud_layout(width, height, &L);
+	*rail = (struct gutil_button_bounds) {L.hotbar.x + 2 * scale, L.hotbar.y,
+		178 * scale, 2 * scale};
+	*text = (struct gutil_button_bounds) {
+		L.hotbar.x - SNEAK_LABEL_GAP / 2 - text_w,
+		L.hotbar.y + (22 * scale - 8) / 2, text_w, 8};
 }
 
 /* Ruling item 5 + item 8 + the capture lever. `config_on` is
@@ -1912,8 +1962,9 @@ bool screen_ingame_sneak_marker_config(struct config* c) {
  * every path, and check_hud_blend_state pins it instead of prose.) */
 static void sneak_rail_draw(int width, int height, int scale) {
 	struct gutil_button_bounds rail, text;
-	screen_ingame_sneak_rail_layout(width, height, scale,
-									gutil_font_width("SNEAK", 16), &rail,
+	int label_px = scale == SCREEN_INGAME_SPLIT_S_SCALE ? 8 : 16;
+	screen_ingame_play_sneak_rail_layout(width, height, scale,
+									gutil_font_width("SNEAK", label_px), &rail,
 									&text);
 	/* THE RAIL IS ONE gui.png TEXEL: (1,23), the top-left BRIGHT pixel of the
 	 * selection frame, stretched over the whole 356x4 destination (lead
@@ -1947,6 +1998,97 @@ static void sneak_rail_draw(int width, int height, int scale) {
 	 * RGB (63,63,63) -- and NO backing box. "The native dark shadow supplies
 	 * separation on bright terrain; this is the intended design." */
 	gutil_text(text.x, text.y, "SNEAK", text.height, true);
+}
+
+/* ---- UI card 11: "Button hints: Always / First minutes / Off" -----------
+ * The option is card 06's, per player (input_owner_button_hints: one array
+ * read, never the config tree). "First minutes" shows the play hints for
+ * each player's first THREE MINUTES OF THEIR OWN PLAY in this join.
+ *
+ * One small clock per player slot, private to this file: no heap, no string,
+ * no config read. It counts in every mode, so a change of the option takes
+ * effect at once and means the same thing whenever it is made.
+ *  - A new join starts it again. Player 2: `local_generation` (a late
+ *    player 2 gets a fresh three minutes). Player 1:
+ *    `gstate.play_session_serial`, which goes up by one every time a local
+ *    world load is sent (loading_notice.c) or a server connection is started
+ *    (main.c). It does not depend on achievements (round 2: the achievement
+ *    epoch stays 0 when achievements failed to start, so it could not tell
+ *    two worlds apart), and portals and deaths do not change it. Neither
+ *    player's edge touches the other's clock.
+ *  - It counts PLAY time only: the time between two CONSECUTIVE rendered
+ *    frames (`gstate.render_frame_serial`, +1 per frame in main.c) on both
+ *    of which this player's own play HUD was drawn with nothing over it.
+ *    A frame on which this HUD is not drawn (a menu, Pause, the death
+ *    screen, a loading pane, a too-small pane) or is drawn under Pause, a
+ *    respawn load or a controller card breaks the chain, however short it
+ *    is: the time before and after that frame is never play time (round 2:
+ *    no "short gap" is charged). A single hitch of more than
+ *    SCREEN_INGAME_HINT_GAP_US between two consecutive HUD frames is not
+ *    counted either, so the hints can stay longer than 180 s of wall time,
+ *    never shorter.
+ *  - Time is kept in microseconds (round 2: whole milliseconds lost 0.67 ms
+ *    of every 16.67 ms frame, about 7 s over the three minutes).
+ *  - Once the three minutes are over it returns before reading the clock,
+ *    so the cost after that is one compare per pane per frame.
+ * Returns true while the three minutes are not over. */
+#define SCREEN_INGAME_HINT_PLAY_US UINT64_C(180000000)
+#define SCREEN_INGAME_HINT_GAP_US UINT64_C(250000)
+static struct {
+	uint64_t join;
+	ptime_t last;
+	uint64_t played_us;
+	uint32_t frame; /* render_frame_serial of the last play frame */
+	bool running;
+} s_hint_clock[2];
+
+static bool screen_ingame_hint_clock(unsigned slot, uint64_t join,
+	bool playing) {
+	if(s_hint_clock[slot].join != join) {
+		s_hint_clock[slot].join = join;
+		s_hint_clock[slot].played_us = 0;
+		s_hint_clock[slot].running = false;
+	}
+	if(s_hint_clock[slot].played_us >= SCREEN_INGAME_HINT_PLAY_US)
+		return false;
+	if(!playing) {
+		s_hint_clock[slot].running = false;
+		return true;
+	}
+	ptime_t now = time_get();
+	uint32_t serial = gstate.render_frame_serial;
+	/* Unsigned: the serial may wrap. Only "exactly the next frame" counts. */
+	if(s_hint_clock[slot].running
+	   && (uint32_t)(serial - s_hint_clock[slot].frame) == 1u) {
+		uint64_t gap = time_diff_us(s_hint_clock[slot].last, now);
+		if(gap <= SCREEN_INGAME_HINT_GAP_US)
+			s_hint_clock[slot].played_us += gap;
+	}
+	s_hint_clock[slot].last = now;
+	s_hint_clock[slot].frame = serial;
+	s_hint_clock[slot].running = true;
+	return s_hint_clock[slot].played_us < SCREEN_INGAME_HINT_PLAY_US;
+}
+
+/* SPLITHUD-S: one hotbar slot at Beta scale 1. The icon is the existing
+ * sized draw at 16 px (its durability bar scales with it: Beta's
+ * x+2, y+13, 13x2 [RenderItem.java:192-194]); the stack count is drawn here
+ * in the 8 px font with Beta's own offset, right edge x+17, top y+9
+ * [RenderItem.java:178: x + 19 - 2 - width, y + 6 + 3], with the font's
+ * native shadow -- the sized helper's 16 px count is suppressed by drawing
+ * the icon from a count-1 copy. */
+static void split_s_hotbar_item(const struct item_data* item, int x, int y) {
+	struct item_data icon = *item;
+	icon.count = 1;
+	gutil_draw_item_sized(&icon, x, y, 16 * SCREEN_INGAME_SPLIT_S_SCALE, 0);
+	if(item->count > 1) {
+		char count[4];
+		snprintf(count, sizeof(count), "%u", item->count);
+		const int px = 8 * SCREEN_INGAME_SPLIT_S_SCALE;
+		gutil_text(x + 17 * SCREEN_INGAME_SPLIT_S_SCALE
+					   - gutil_font_width(count, px),
+				   y + 9 * SCREEN_INGAME_SPLIT_S_SCALE, count, px, true);
+	}
 }
 
 void screen_ingame_render2D_owned(struct client_session* owner,
@@ -1995,9 +2137,35 @@ void screen_ingame_render2D_owned(struct client_session* owner,
 		} else {
 			// Above BOTH the hotbar and the hearts row: 48*scale sat behind them on
 			// hardware (half-hidden "You..." in the 2026-07-30 photos).
-			int tw = (int)strlen(owner->hud_message) * 8 * GFX_GUI_SCALE;
-			gutil_text((width - tw) / 2, height - 72 * GFX_GUI_SCALE,
-					   owner->hud_message, 8 * GFX_GUI_SCALE, true);
+			/* Wrap long recovery notices in every viewport; retain the full RPC. */
+			const char* at = owner->hud_message;
+			char text[256];
+			char* lines[128];
+			size_t used = 0;
+			size_t count = 0;
+			size_t cols = width > 32 * GFX_GUI_SCALE
+				? (size_t)(width / (8 * GFX_GUI_SCALE) - 4) : 1;
+			while(*at && count < 128) {
+				size_t n = strlen(at);
+				if(n > cols) {
+					n = cols;
+					while(n > 1 && at[n] != ' ') n--;
+					if(n == 1) n = cols;
+				}
+				lines[count] = text + used;
+				memcpy(text + used, at, n);
+				used += n;
+				text[used++] = 0;
+				count++;
+				at += n;
+				while(*at == ' ') at++;
+			}
+			for(size_t i = 0; i < count; i++) {
+				int tw = (int)strlen(lines[i]) * 8 * GFX_GUI_SCALE;
+				gutil_text((width - tw) / 2,
+					height - (72 + (int)(count - i - 1) * 10) * GFX_GUI_SCALE,
+					lines[i], 8 * GFX_GUI_SCALE, true);
+			}
 		}
 	}
 
@@ -2037,7 +2205,24 @@ void screen_ingame_render2D_owned(struct client_session* owner,
 	int chat_base = height - 74 * GFX_GUI_SCALE;
 	if(gstate.remote_session && screen_ingame_chat_socket_owner(owner_slot))
 		chat_base = chat_hud_clamp_base_y(chat_base, height - 88);
-	chat_hud_render(&gstate.chat_ring, 2 * GFX_GUI_SCALE, chat_base, false, 10);
+	/* UI card 16 ("the feed sits clear of the hearts", bD-fable-chat-feed):
+	 * the newest line's lowest mark (its shadow) ends one GUI unit above the
+	 * pane's survival block (hearts / armour / air, screen_ingame_hud_layout)
+	 * in every session. Full screen: 7 px up (bottom 350 -> 343, block from
+	 * 345); a split pane already clears it (110 < 113), so nothing moves
+	 * there. Pure arithmetic on the pane size: no draw when no line shows. */
+	{
+		struct screen_ingame_hud_layout feed_hud;
+		screen_ingame_hud_layout(width, height, &feed_hud);
+		chat_base = chat_hud_clamp_base_y(chat_base,
+										  feed_hud.hearts.y - GFX_GUI_SCALE);
+	}
+	/* Wave 2 (DESIGN-LOCK "Chat while playing", bD-fable-chat-feed.png):
+	 * the feed starts inside the safe margin with a band as wide as each
+	 * line (chat_hud.h); Beta's lines, fade and rows are unchanged. */
+	chat_hud_render(&gstate.chat_ring,
+					chat_hud_feed_x(&gstate.chat_ring, width, 10), chat_base,
+					false, 10);
 	/* H-C2 chat socket (docs/mp_chat_auth_research_2026-09-11.md decision
 	 * item 4, rebuilt to build spec 15 A.1/A.3/A.4). A remote session shows
 	 * how to open the composer for as long as the session is eligible -- A.4
@@ -2682,7 +2867,20 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
 	 * order, drawn by the same gutil_control_icon_owned, but from THIS pane's
 	 * own prompt frame (`input` = input_prompt_frame of this owner), so each
 	 * split pane shows its own device's existing glyph cells. */
+	/* UI card 11: the owner's own option and play clock decide whether the
+	 * play hints are drawn. Always (the default) draws them exactly as
+	 * before. When they are off or over, the whole block is skipped (no
+	 * target lookup, no layout); the hotbar, hearts and Sneak marker below
+	 * do not depend on it and stay where they are. */
+	bool hint_minutes = screen_ingame_hint_clock(owner_slot,
+		owner_slot ? owner->local_generation : gstate.play_session_serial,
+		!card_up && !hud_modal && !owner->death.active
+			&& !owner->local_respawn_loading && gstate.world_loaded);
+	int hint_mode = input_owner_button_hints(owner_slot);
+	bool play_hints = hint_mode == INPUT_HINTS_FIRST_MINUTES ? hint_minutes
+		: hint_mode != INPUT_HINTS_OFF;
 	if(!card_up) {
+	if(play_hints) {
 		struct screen_ingame_hint_ctx hc = {
 			.target = SCREEN_INGAME_HINT_NONE,
 			.held = screen_ingame_held_kind(owner)};
@@ -2703,10 +2901,20 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
 		struct screen_ingame_hint hints[SCREEN_INGAME_HINT_MAX];
 		int hint_count = screen_ingame_hint_row(&hc, hints);
 		struct gutil_hint_row row;
+		/* The Chat socket takes room and a place in the row only on a frame
+		 * that really draws it (the same terms as the socket's own gate
+		 * above, without the capture lever, as before). */
 		if(screen_ingame_gameplay_hint_layout(input, width, height,
-			gstate.remote_session && screen_ingame_chat_socket_owner(owner_slot),
-			hints, hint_count, &row))
-			gutil_hint_row_draw(&row);
+			screen_ingame_chat_socket_visible(gstate.remote_session,
+				screen_ingame_chat_socket_owner(owner_slot), hud_modal,
+				input && input->join_prompt, false),
+			hints, hint_count, &row)) {
+			if(screen_ingame_split_play_pane(height))
+				gutil_hint_row_draw_split_s(&row); /* SPLITHUD-S */
+			else
+				gutil_hint_row_draw(&row);
+		}
+	} /* play_hints */
 	}
 
 	// draw hotbar -- from the real Beta gui/gui.png (texture_gui_widgets), not the
@@ -2718,8 +2926,19 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
 	 * it, the health/armor row 22 px above it (4 px clear of the bar). */
 	int bar_y = screen_ingame_hotbar_top(height, GFX_GUI_SCALE);
 	int hud_left = (width - 182 * GFX_GUI_SCALE) / 2;
+	/* SPLITHUD-S (maintainer-approved design S, r23): a split PLAY pane draws
+	 * the hotbar, items, counts, selection frame, hearts and crosshair at
+	 * Beta scale 1 in the normal Beta layout (screen_ingame_split_hud_layout,
+	 * pane-local). Full screen takes the unchanged scale-2 branches below. */
+	bool split_play = screen_ingame_split_play_pane(height); /* r2: + slide */
+	struct screen_ingame_split_hud split_hud;
+	screen_ingame_split_hud_layout(width, height, &split_hud);
 	if(!card_up) {
 	gfx_bind_texture(&texture_gui_widgets);
+	if(split_play)
+		gutil_texquad(split_hud.hotbar.x, split_hud.hotbar.y, 0, 0, 182, 22,
+					  split_hud.hotbar.width, split_hud.hotbar.height);
+	else
 	gutil_texquad((width - 182 * GFX_GUI_SCALE) / 2, bar_y, 0, 0,
 				  182, 22, 182 * GFX_GUI_SCALE, 22 * GFX_GUI_SCALE);
 
@@ -2768,14 +2987,28 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
 		if(screen_ingame_sneak_marker_visible(
 			   input_sneak_toggle_latched(owner_slot), cfg_on != 0,
 			   cfg_capture != 0, toast_visible, hud_modal))
-			sneak_rail_draw(width, height, GFX_GUI_SCALE);
+			sneak_rail_draw(width, height, split_play
+				? SCREEN_INGAME_SPLIT_S_SCALE : GFX_GUI_SCALE);
 	}
 
 	// Crosshair from the real Beta gui/icons.png at (0,0) (16x16), so a Beta pack
 	// shows its authentic crosshair; the bundled fCavEX icons.png carries a plain
 	// '+' there. Drawn with MODE_INVERT so it reads on any background.
 	gfx_bind_texture(&texture_icons);
-	if(attack_assist_crosshair_tinted(&owner->camera_hit)) {
+	if(split_play) {
+		/* SPLITHUD-S (HAND-CROSSHAIR F3): 16x16 at Beta's own (w/2-7, h/2-7)
+		 * of the half [GuiIngame.java:58], both branches. */
+		const struct gutil_button_bounds* c = &split_hud.crosshair;
+		if(attack_assist_crosshair_tinted(&owner->camera_hit)) {
+			gfx_blending(MODE_BLEND);
+			gutil_texquad_col(c->x, c->y, 0, 0, 16, 16, c->width, c->height,
+							  ATTACK_ASSIST_TINT_R, ATTACK_ASSIST_TINT_G,
+							  ATTACK_ASSIST_TINT_B, 0xFF);
+		} else {
+			gfx_blending(MODE_INVERT);
+			gutil_texquad(c->x, c->y, 0, 0, 16, 16, c->width, c->height);
+		}
+	} else if(attack_assist_crosshair_tinted(&owner->camera_hit)) {
 		/* Soft-snap melee assist feedback (committee ruling 2026-10-05):
 		 * the snap picked the target, so the crosshair turns a solid warm
 		 * red instead of inverting -- visible on any background, and only
@@ -2798,15 +3031,28 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
 		struct item_data item;
 		if(inventory_get_slot(
 			   windowc_get_latest(owner->windows[WINDOWC_INVENTORY]),
-			   k + INVENTORY_SLOT_HOTBAR, &item))
+			   k + INVENTORY_SLOT_HOTBAR, &item)) {
+			if(split_play)
+				split_s_hotbar_item(&item,
+					split_hud.item.x + split_hud.slot_step * k,
+					split_hud.item.y);
+			else
 			gutil_draw_item(&item, (width - 182 * GFX_GUI_SCALE) / 2 + 3 * GFX_GUI_SCALE + 20 * GFX_GUI_SCALE * k,
 							bar_y + 3 * GFX_GUI_SCALE, 0);
+		}
 	}
 
 	gfx_blending(MODE_BLEND);
 	gfx_bind_texture(&texture_gui_widgets);
 
 	// draw hotbar selection (Beta gui.png: selected-slot highlight is at 0,22)
+	if(split_play)
+		gutil_texquad(split_hud.selection.x + split_hud.slot_step
+						  * (int)inventory_get_hotbar(windowc_get_latest(
+							  owner->windows[WINDOWC_INVENTORY])),
+					  split_hud.selection.y, 0, 22, 24, 24,
+					  split_hud.selection.width, split_hud.selection.height);
+	else
 	gutil_texquad((width - 182 * GFX_GUI_SCALE) / 2 - 2
 					  + 20 * GFX_GUI_SCALE
 						  * inventory_get_hotbar(windowc_get_latest(
@@ -2824,9 +3070,22 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
 	// hotbar/crosshair/held-item above are NOT gated: only the health/armor/
 	// air rows disappear in creative.
 	int heart_row_y = bar_y - 10 * GFX_GUI_SCALE; /* CavEX: 365 of 480 */
+	if(!split_play) {
 	if(!gstate.config_creative)
 		hud_survival_row_draw_owned(owner, hud_left, heart_row_y);
+	} else if(!gstate.config_creative) {
+		/* SPLITHUD-S: the same row (hearts, armour, air, Beta order and
+		 * jitter) at scale 1, one row above the S hotbar's left edge. */
+		hud_survival_row_draw_owned_scaled(owner, split_hud.heart_x,
+			split_hud.heart_y, true, SCREEN_INGAME_SPLIT_S_SCALE);
+	}
 	} /* !card_up */
+	/* UI card 10 r2 (R-UI10a P2-4, lead OK): "controller connected" and
+	 * "controller is back" are the locked light-card toast, centred at the
+	 * top of the owner's view (bC-fable-toast-connected / -reconnected);
+	 * every other notice keeps its card at the anchor below. */
+	if(!gutil_connection_toast_top(owner == &gstate.players[1] ? 1 : 0,
+			gstate.players[1].local_player != NULL, width, height, true, NULL))
 	gutil_connection_notices(owner == &gstate.players[1] ? 1 : 0,
 							 gstate.players[1].local_player != NULL, 16, 8,
 							 width - 32, height - 8); /* card at the one anchor, 24,16 (maintainer design A, 10-31) */
@@ -2835,7 +3094,13 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
 	/* Approved owner-local toast/hint. Menus and death freeze presentation;
 	 * the global update still observes binding changes on hidden frames. */
 	struct menu_rect occupied[6] = {
-		{hud_left - 2, bar_y - 24, 368, 70},
+		split_play
+			/* SPLITHUD-S: the scale-1 bar + frame, hearts/armour and air */
+			/* r2 (Fable N1): the whole bar + frame overhang, 184 wide */
+			? (struct menu_rect) {split_hud.selection.x, split_hud.heart_y - 9,
+				split_hud.hotbar.width + 2, split_hud.selection.y
+					+ split_hud.selection.height - (split_hud.heart_y - 9)}
+			: (struct menu_rect) {hud_left - 2, bar_y - 24, 368, 70},
 		{(width - 48) / 2, (height - 48) / 2, 48, 48},
 		{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
 	/* A5 (10-31): coordinates + FPS under the notice card area, every pane,
@@ -2853,7 +3118,10 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
 		bool hud_shown = !gstate.debug_overlay && !hud_modal
 			&& !owner->death.active && !owner->local_respawn_loading
 			&& owner->current_screen == &screen_ingame && gstate.world_loaded
-			&& owner->local_player;
+			&& owner->local_player
+			/* SPLITHUD-S: no coordinates or FPS in split play (design S:
+			 * "debug overlay only"; F3 still shows its compact line). */
+			&& !split_play;
 		if(hud_shown && (cfg_coords || cfg_fps)) {
 			char coords[48], fps[24];
 			int bp[3];
@@ -2889,7 +3157,14 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
 	}
 	int controller_notice_width = gutil_connection_notice_width(owner_slot,
 		gstate.players[1].local_player != NULL, false);
-	if(controller_notice_width > 0)
+	struct gutil_button_bounds toast;
+	if(gutil_connection_toast_top(owner_slot,
+			gstate.players[1].local_player != NULL, width, height, false,
+			&toast))
+		/* r2: the connected / reconnected toast's own rectangle */
+		occupied[4] = (struct menu_rect) {toast.x, toast.y, toast.width,
+			toast.height};
+	else if(controller_notice_width > 0)
 		/* card A (10-31): the card at the (24,16) anchor, 32 tall, plus
 		 * its 2 px dark edge on every side */
 		occupied[4] = (struct menu_rect) {GUTIL_NOTICE_ANCHOR_X - 2,
@@ -2911,11 +3186,52 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
  * sneak rail is gameplay-only and is not drawn here. */
 void hud_menu_draw_owned(const struct client_session* owner, int width,
 	int height) {
+	/* The gameplay look: the owner's own window 0, held-slot frame on. */
+	hud_menu_draw_hotbar(owner, width, height, NULL);
+}
+
+/* UI card 02 (one hotbar, hud_survival_row.h): the same anchors and UVs, with
+ * the open window's hotbar in the cells and the menu highlight (or no frame)
+ * in place of the held-slot frame. */
+void hud_menu_draw_hotbar(const struct client_session* owner, int width,
+	int height, const struct hud_menu_hotbar* bar) {
 	if(!owner || !owner->local_player || !owner->windows[WINDOWC_INVENTORY])
+		return;
+	/* SPLITMENU-HUD (maintainer 2026-11-20 late, "in split they should only
+	 * hide in menus"): a menu's display-only HUD -- the owner's own hotbar
+	 * and hearts, no open window (hud_menu_draw_owned, the Pause pages and
+	 * their Save and quit? card, the achievements save card, the sign
+	 * editor, the controller-lost card) -- is not drawn in a split pane
+	 * (the same test as the split play HUD, design S). Full screen is
+	 * unchanged. A container's hotbar row (bar->window set) is its
+	 * selectable row and is still drawn. Real Wii 15210d3: P1's split
+	 * Save and quit? drew the hearts and a scale-2 hotbar. */
+	bool split = screen_ingame_split_play_pane(height);
+	if((!bar || !bar->window) && split)
+		return;
+	/* SPLITMENU-HUD-2 (Fable red team B1, repro 2): while this owner's
+	 * controller-lost card is up in a split pane, the card owns the pane
+	 * (SPLITHUD-S r2), so an open container's hotbar row does not show
+	 * through its dim either (main.c draws the container, then the card). */
+	if(split && owner->menu_host.recovery.phase != CONTROLLER_RECOVERY_NONE)
 		return;
 	int bar_y = screen_ingame_hotbar_top(height, GFX_GUI_SCALE);
 	int hud_left = (width - 182 * GFX_GUI_SCALE) / 2;
 	struct inventory* inv = windowc_get_latest(owner->windows[WINDOWC_INVENTORY]);
+	struct inventory* cells = inv;
+	size_t base = INVENTORY_SLOT_HOTBAR;
+	int focus = (int)inventory_get_hotbar(inv), hide = -1;
+	if(bar) {
+		bar_y += bar->y;
+		hud_left += bar->x;
+		if(bar->window) {
+			cells = windowc_get_latest(bar->window);
+			base = bar->hotbar_base;
+		}
+		if(bar->focus != HUD_MENU_FOCUS_HELD)
+			focus = bar->focus;
+		hide = bar->hide_item;
+	}
 	gfx_blending(MODE_BLEND);
 	gfx_bind_texture(&texture_gui_widgets);
 	gutil_texquad(hud_left, bar_y, 0, 0, 182, 22, 182 * GFX_GUI_SCALE,
@@ -2923,18 +3239,24 @@ void hud_menu_draw_owned(const struct client_session* owner, int width,
 	gfx_blending(MODE_OFF);
 	for(int k = 0; k < INVENTORY_SIZE_HOTBAR; k++) {
 		struct item_data item;
-		if(inventory_get_slot(inv, k + INVENTORY_SLOT_HOTBAR, &item))
+		if(k != hide && inventory_get_slot(cells, base + (size_t)k, &item))
 			gutil_draw_item(&item, hud_left + 3 * GFX_GUI_SCALE
 								+ 20 * GFX_GUI_SCALE * k,
 							bar_y + 3 * GFX_GUI_SCALE, 0);
 	}
 	gfx_blending(MODE_BLEND);
-	gfx_bind_texture(&texture_gui_widgets);
-	gutil_texquad(hud_left - 2 + 20 * GFX_GUI_SCALE * inventory_get_hotbar(inv),
-				  bar_y - GFX_GUI_SCALE, 0, 22, 24, 24, 24 * GFX_GUI_SCALE,
-				  24 * GFX_GUI_SCALE);
-	/* SOL-REVIEW item 4 (10-31): no oxygen bubbles while a menu is up. */
-	if(!gstate.config_creative)
+	if(focus >= 0 && focus < INVENTORY_SIZE_HOTBAR) {
+		gfx_bind_texture(&texture_gui_widgets);
+		gutil_texquad(hud_left - 2 + 20 * GFX_GUI_SCALE * focus,
+					  bar_y - GFX_GUI_SCALE, 0, 22, 24, 24,
+					  24 * GFX_GUI_SCALE, 24 * GFX_GUI_SCALE);
+	}
+	/* SOL-REVIEW item 4 (10-31): no oxygen bubbles while a menu is up.
+	 * SPLITMENU-HUD-2 (Fable red team B1): a split container keeps its
+	 * selectable hotbar row (its in-panel row is a separate design card)
+	 * but draws NO hearts -- split menus hide them (maintainer 2026-11-20
+	 * late). Only windowed bars reach here in a split pane. */
+	if(!gstate.config_creative && !split)
 		hud_survival_row_draw_owned_ex(owner, hud_left,
 									   bar_y - 10 * GFX_GUI_SCALE, false);
 }
@@ -2945,4 +3267,6 @@ struct screen screen_ingame = {
 	.render2D = screen_ingame_render2D,
 	.render3D = screen_ingame_render3D,
 	.render_world = true,
+	/* UI card 10 r2: how screen.c reaches the menu HUD (see screen.h). */
+	.menu_hud = hud_menu_draw_owned,
 };

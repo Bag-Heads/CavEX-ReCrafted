@@ -90,6 +90,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "stage_auth.h"
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                           */
@@ -97,7 +98,11 @@
 
 #define CW_SAVES_SAVES_ABS "sd:/saves"
 #define CW_SAVES_SAVES_APP_ABS "sd:/apps/CavEX/saves"
+#define CW_SAVES_RECRAFTED_ABS "sd:/apps/cavex-recrafted/saves"
 #define CW_SAVES_ARCHIVE_ABS "sd:/cw_saves_archive"
+/* Read-only tree root for the game's own imported texture packs (B68 Part D:
+ * Beta-1.7.3, Beta-1.7.3-old-N, hidden .beta-import-* entries). */
+#define CW_SAVES_APP_TEXTUREPACKS_ABS "sd:/apps/cavex-recrafted/texturepacks"
 #define CW_SAVES_LEVEL_DAT "level.dat"
 
 /* A world name may be at most 200 bytes: the header line is capped at 512 B
@@ -147,10 +152,12 @@
 /* The ONLY subdirectories a world is walked through, for summary and hash.
  * Never an unbounded recursion: this is exactly the set the game writes
  * (level_archive.c, region_archive.c, map_data_archive.c, map_idcounts.c).
- * "" is the world root itself (level.dat, level.dat_old, level.dat_new). */
-#define CW_SAVES_KNOWN_SUBDIR_COUNT 4
+ * "" is the world root itself (level.dat, level.dat_old, level.dat_new).
+ * T4 quarantine root/DIM0/DIM-1 are included for read-only recovery checks. */
+#define CW_SAVES_KNOWN_SUBDIR_COUNT 7
 static const char* const CW_SAVES_KNOWN_SUBDIRS[CW_SAVES_KNOWN_SUBDIR_COUNT]
-	= { "", "region", "DIM-1/region", "data" };
+	= { "", "region", "DIM-1/region", "data", "quarantine",
+		"quarantine/DIM0", "quarantine/DIM-1" };
 
 /* ------------------------------------------------------------------ */
 /* Small ASCII helpers (deliberately NOT stage_auth.h's ci_* -- this    */
@@ -301,6 +308,10 @@ enum cw_saves_root_kind {
 	CW_SAVES_ROOT_BAD = 0,
 	CW_SAVES_ROOT_SAVES,
 	CW_SAVES_ROOT_SAVES_APP,
+	CW_SAVES_ROOT_RECRAFTED,
+	CW_SAVES_ROOT_UPSTREAM_APP,
+	CW_SAVES_ROOT_LEGACY_DATA,
+	CW_SAVES_ROOT_APP_TEXTUREPACKS,
 	CW_SAVES_ROOT_ARCHIVE,
 	CW_SAVES_ROOT_ARCHIVE_BATCH
 };
@@ -312,7 +323,9 @@ struct cw_saves_root {
 	char abs[CW_SAVES_PATH_MAX];
 };
 
-/* The only four forms: "saves", "saves_app", "archive", "archive/<batch>".
+/* Fixed roots: saves, saves_app, recrafted, archive[/batch], upstream_app,
+ * assets, texturepacks, stats, recrafted_texturepacks (tree only, read-only)
+ * and the explicit USB selectors below.
  * Matched EXACTLY (not case-folded) -- these are protocol tokens, not
  * filenames. Everything else is bad_root, and the absolute path is always
  * built here from constants, never taken from the client. */
@@ -321,12 +334,32 @@ static inline int cw_saves_root_parse(const char* token,
 	if(!token || !out)
 		return 0;
 	memset(out, 0, sizeof(*out));
-	if(strcmp(token, "saves") == 0) {
+	/* Explicit, exact device selectors are read-only. No arbitrary path
+	 * reaches the filesystem, and no USB archive root is exposed. */
+	if(strcmp(token, "upstream_app") == 0 || strcmp(token, "usb:/apps/cavex") == 0) {
+		out->kind = CW_SAVES_ROOT_UPSTREAM_APP;
+		snprintf(out->abs, sizeof(out->abs), "%s", strcmp(token, "upstream_app") == 0 ? "sd:/apps/cavex" : token);
+	} else if(strcmp(token, "usb:/apps/cavex-recrafted/saves") == 0 ||
+	   strcmp(token, "usb:/apps/CavEX/saves") == 0 ||
+	   strcmp(token, "usb:/saves") == 0) {
+		out->kind = !strcmp(token, "usb:/apps/cavex-recrafted/saves") ? CW_SAVES_ROOT_RECRAFTED : CW_SAVES_ROOT_SAVES;
+		snprintf(out->abs, sizeof(out->abs), "%s", token);
+	} else if(strcmp(token, "saves") == 0) {
 		out->kind = CW_SAVES_ROOT_SAVES;
 		snprintf(out->abs, sizeof(out->abs), "%s", CW_SAVES_SAVES_ABS);
 	} else if(strcmp(token, "saves_app") == 0) {
 		out->kind = CW_SAVES_ROOT_SAVES_APP;
 		snprintf(out->abs, sizeof(out->abs), "%s", CW_SAVES_SAVES_APP_ABS);
+	} else if(strcmp(token, "assets") == 0 || strcmp(token, "texturepacks") == 0 ||
+			  strcmp(token, "stats") == 0) {
+		out->kind = CW_SAVES_ROOT_LEGACY_DATA;
+		snprintf(out->abs, sizeof(out->abs), "sd:/%s", token);
+	} else if(strcmp(token, "recrafted_texturepacks") == 0) {
+		out->kind = CW_SAVES_ROOT_APP_TEXTUREPACKS;
+		snprintf(out->abs, sizeof(out->abs), "%s", CW_SAVES_APP_TEXTUREPACKS_ABS);
+	} else if(strcmp(token, "recrafted") == 0) {
+		out->kind = CW_SAVES_ROOT_RECRAFTED;
+		snprintf(out->abs, sizeof(out->abs), "%s", CW_SAVES_RECRAFTED_ABS);
 	} else if(strcmp(token, "archive") == 0) {
 		out->kind = CW_SAVES_ROOT_ARCHIVE;
 		snprintf(out->abs, sizeof(out->abs), "%s", CW_SAVES_ARCHIVE_ABS);
@@ -345,12 +378,32 @@ static inline int cw_saves_root_parse(const char* token,
 	return 1;
 }
 
-/* A world root is one of the two SAVES roots: the archive side of a move is
- * always rebuilt from the batch id, never sent as a root. */
+static inline int cw_saves_root_allows_tree(const struct cw_saves_root* r) {
+	return !strcmp(r->abs, CW_SAVES_RECRAFTED_ABS) ||
+		   !strcmp(r->abs, CW_SAVES_SAVES_APP_ABS) ||
+		   !strncmp(r->abs, "usb:/", 5) ||
+		   (r->kind == CW_SAVES_ROOT_APP_TEXTUREPACKS &&
+			!strcmp(r->abs, CW_SAVES_APP_TEXTUREPACKS_ABS)) ||
+		   cw_stage_legacy_path(r->abs) == CW_STAGE_LEGACY_ROOT;
+}
+
+/* A path the recrafted_texturepacks tree may stat/hash: canonical syntax
+ * (no "..", "//", ':', '~', control bytes, trailing '.'/' ', or any
+ * stage_token.txt segment) and strictly below the fixed root. Dot-named
+ * entries (.beta-import-tmp-N, .beta-import-swap, .cavewii) are allowed. */
+static inline int cw_saves_app_texturepacks_child(const char* path) {
+	size_t n = sizeof(CW_SAVES_APP_TEXTUREPACKS_ABS) - 1;
+	return path && cw_stage_path_syntax(path)
+		   && !strncmp(path, CW_SAVES_APP_TEXTUREPACKS_ABS, n)
+		   && path[n] == '/' && path[n + 1];
+}
+
+/* Only the explicit ReCrafted root authorizes mutation. Legacy roots remain
+ * readable; the archive side of a move is rebuilt from the batch id. */
 static inline int cw_saves_root_is_world(const struct cw_saves_root* r) {
 	return r
-		   && (r->kind == CW_SAVES_ROOT_SAVES
-			   || r->kind == CW_SAVES_ROOT_SAVES_APP);
+		   && r->kind == CW_SAVES_ROOT_RECRAFTED
+		   && strcmp(r->abs, CW_SAVES_RECRAFTED_ABS) == 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -418,6 +471,10 @@ static inline int cw_saves_path_join(const char* dir_abs,
 	out[dlen] = '/';
 	memcpy(out + dlen + 1, name, name_len);
 	out[dlen + 1 + name_len] = '\0';
+    if(!strncmp(out, "usb:/", 5) && !cw_stage_usb_path(out)) {
+        out[0] = '\0';
+        return 0;
+    }
 	return 1;
 }
 
@@ -431,7 +488,8 @@ enum cw_saves_list_mode {
 	CW_SAVES_LIST_PLAIN = 0,
 	CW_SAVES_LIST_SUMMARY = 1,
 	CW_SAVES_LIST_HASH = 2,
-	CW_SAVES_LIST_META = 3
+	CW_SAVES_LIST_META = 3,
+	CW_SAVES_LIST_TREE = 4
 };
 
 
@@ -500,6 +558,8 @@ cw_saves_auth_check(enum cw_saves_verb verb, int conn_authed,
 static inline enum cw_saves_verb
 cw_saves_verb_for_mode(enum cw_saves_list_mode mode) {
 	if(mode == CW_SAVES_LIST_HASH)
+		return CW_SAVES_VERB_HASH;
+	if(mode == CW_SAVES_LIST_TREE)
 		return CW_SAVES_VERB_HASH;
 	if(mode == CW_SAVES_LIST_META)
 		return CW_SAVES_VERB_META;
@@ -723,6 +783,12 @@ static inline int cw_saves_parse_list_header(const char* header,
 	}
 
 	p = cw_saves__tok(p, tok, sizeof(tok), &overflow);
+	if((out->root.kind == CW_SAVES_ROOT_LEGACY_DATA ||
+		out->root.kind == CW_SAVES_ROOT_APP_TEXTUREPACKS) &&
+	   (!p || overflow || strcmp(tok, "tree") != 0)) {
+		*reason = "bad_mode";
+		return 0;
+	}
 	if(!p) {
 		out->mode = CW_SAVES_LIST_PLAIN;
 		*reason = "";
@@ -740,6 +806,10 @@ static inline int cw_saves_parse_list_header(const char* header,
 		out->mode = CW_SAVES_LIST_HASH;
 	} else if(!overflow && strcmp(tok, "meta") == 0) {
 		out->mode = CW_SAVES_LIST_META;
+	} else if(!overflow && strcmp(tok, "tree") == 0) {
+		if(!cw_saves_root_allows_tree(&out->root) || out->offset != 0 || out->limit != 1)
+			return 0;
+		out->mode = CW_SAVES_LIST_TREE;
 	} else {
 		*reason = "bad_mode";
 		return 0;
@@ -802,6 +872,10 @@ static inline int cw_saves_parse_move_header(const char* header,
 	p = cw_saves__tok(p, tok, sizeof(tok), &overflow);
 	if(!p)
 		return 0;
+	if(strncmp(tok, "usb:", 4) == 0) {
+		*reason = "bad_target";
+		return 0;
+	}
 	if(overflow || !cw_saves_root_parse(tok, &out->root)
 	   || !cw_saves_root_is_world(&out->root)) {
 		*reason = "bad_root";
@@ -1254,6 +1328,110 @@ static inline int cw_saves_meta_run(const struct cw_saves_fs_ops* fs,
  * `total` that moved between pages, means the directory changed mid-walk and
  * the WHOLE inventory must be rejected. Both checks are needed: an entry
  * appended at the end leaves the prefix intact and only moves `total`. */
+/* Complete NPJ inventory, including dot files, unknown subdirs and empty dirs.
+ * One handle per level, bounded to eight levels / 4096 entries / 256MiB.
+ * On ANY failure the streamed JSON is aborted, never given a PASS trailer.
+ * Existing summary/hash semantics stay unchanged. */
+struct cw_saves_tree_ctx {
+	const struct cw_saves_fs_ops* fs;
+	void* user;
+	const struct cw_saves_emit_ops* out;
+	void* out_user;
+	unsigned count;
+	unsigned long bytes;
+	const char* root_abs;
+	void* root_dir; /* opened before emitting any success bytes */
+	int legacy_sd;
+	int app_texturepacks;
+};
+
+static inline int cw_saves__tree_walk(struct cw_saves_tree_ctx* ctx,
+									const char* relative, unsigned depth) {
+	char abs[CW_SAVES_PATH_MAX];
+	void* dir;
+	int ok = 1;
+	const char* root = ctx->root_abs ? ctx->root_abs : CW_SAVES_RECRAFTED_ABS;
+	if(snprintf(abs, sizeof(abs), "%s%s%s", root,
+				*relative ? "/" : "", relative) >= (int)sizeof(abs))
+		return 0;
+	dir = depth == 0 && ctx->root_dir ? ctx->root_dir : ctx->fs->opendir(ctx->user, abs);
+	if(!dir)
+		return 0;
+	for(;;) {
+		unsigned char name[CW_SAVES_DIRENT_MAX];
+		size_t len = 0;
+		char rel[CW_SAVES_PATH_MAX], path[CW_SAVES_PATH_MAX];
+		char hex[CW_SAVES_PATH_MAX*2+1], sha[65], line[CW_SAVES_PATH_MAX*2+180];
+		struct cw_saves_stat st;
+		unsigned long bytes = 0;
+		int r = ctx->fs->readdir(ctx->user, dir, name, sizeof(name), &len);
+		if(r <= 0) { ok = r == 0; break; }
+		if((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.'))
+			continue;
+		if(!len || len >= sizeof(name) || depth >= 8 || ctx->count >= 4096) { ok = 0; break; }
+		name[len] = 0;
+		if(snprintf(rel, sizeof(rel), "%s%s%s", relative, *relative ? "/" : "", name) >= (int)sizeof(rel)
+		   || snprintf(path, sizeof(path), "%s/%s", root, rel) > 240
+		   || (!strncmp(root, "usb:/", 5) && !cw_stage_usb_path(path))
+		   || (ctx->legacy_sd && cw_stage_legacy_path(path) != CW_STAGE_LEGACY_CHILD)
+		   || (ctx->app_texturepacks && !cw_saves_app_texturepacks_child(path))
+		   || !ctx->fs->stat(ctx->user, path, &st) || !st.exists) { ok = 0; break; }
+		if(!st.is_dir) {
+			if(st.bytes >= 8u*1024u*1024u || st.bytes > 256u*1024u*1024u-ctx->bytes
+			   || !ctx->fs->hash_file(ctx->user, path, sha, &bytes) || bytes != st.bytes) { ok = 0; break; }
+			ctx->bytes += bytes;
+		}
+		if(!cw_saves_hex_encode((const unsigned char*)rel, strlen(rel), hex, sizeof(hex))) { ok = 0; break; }
+		if(st.is_dir)
+			snprintf(line, sizeof(line), "%s{\"rel_path_hex\":\"%s\",\"bytes\":0,\"sha256\":null}", ctx->count ? "," : "", hex);
+		else
+			snprintf(line, sizeof(line), "%s{\"rel_path_hex\":\"%s\",\"bytes\":%lu,\"sha256\":\"%s\"}", ctx->count ? "," : "", hex, bytes, sha);
+		if(!cw_saves__emit(ctx->out, ctx->out_user, line)) { ok = 0; break; }
+		++ctx->count;
+		if(st.is_dir && !cw_saves__tree_walk(ctx, rel, depth+1)) { ok = 0; break; }
+	}
+	if(ctx->fs->closedir(ctx->user, dir) < 0)
+		ok = 0;
+	return ok;
+}
+
+static inline int cw_saves_tree_run(const struct cw_saves_fs_ops* fs,
+		void* user, const struct cw_saves_emit_ops* out, void* out_user,
+		const struct cw_saves_list_req* req, const char** reason) {
+	struct cw_saves_tree_ctx ctx;
+	struct cw_saves_stat st;
+	char tail[96], head[CW_SAVES_PATH_MAX + 96];
+	*reason = "bad_root";
+	if(!cw_saves_root_allows_tree(&req->root))
+		return CW_SAVES_RC_FAIL;
+	memset(&st, 0, sizeof(st));
+	*reason = "root_error";
+	if(!fs->stat(user, req->root.abs, &st)) return CW_SAVES_RC_FAIL;
+	*reason = "root_missing";
+	if(!st.exists || !st.is_dir) return CW_SAVES_RC_FAIL;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.fs = fs; ctx.user = user; ctx.out = out; ctx.out_user = out_user;
+	ctx.root_abs = req->root.abs;
+	ctx.legacy_sd = cw_stage_legacy_path(req->root.abs) == CW_STAGE_LEGACY_ROOT ||
+					!strcmp(req->root.abs, CW_SAVES_SAVES_APP_ABS);
+	ctx.app_texturepacks = req->root.kind == CW_SAVES_ROOT_APP_TEXTUREPACKS;
+	ctx.root_dir = fs->opendir(user, req->root.abs);
+	*reason = "open_failed";
+	if(!ctx.root_dir) return CW_SAVES_RC_FAIL;
+	snprintf(head, sizeof(head), "{\"status\":\"PASS\",\"mode\":\"tree\",\"root_abs\":\"%s\",\"entries\":[", req->root.abs);
+	if(!cw_saves__emit(out, out_user, head)) {
+		fs->closedir(user, ctx.root_dir);
+		return CW_SAVES_RC_ABORT;
+	}
+	if(!cw_saves__tree_walk(&ctx, "", 0))
+		return CW_SAVES_RC_ABORT;
+	snprintf(tail, sizeof(tail), "],\"count\":%u,\"trailer_status\":\"PASS\"}\n", ctx.count);
+	if(!cw_saves__emit(out, out_user, tail))
+		return CW_SAVES_RC_ABORT;
+	*reason = "";
+	return CW_SAVES_RC_OK;
+}
+
 static inline int cw_saves_list_run(const struct cw_saves_fs_ops* fs,
 									void* fs_user,
 									const struct cw_saves_emit_ops* out,
@@ -1275,8 +1453,17 @@ static inline int cw_saves_list_run(const struct cw_saves_fs_ops* fs,
 
 	if(!fs || !out || !req || !reason)
 		return CW_SAVES_RC_FAIL;
+	if(strncmp(req->root.abs, "usb:/", 5) == 0) {
+		struct cw_saves_stat device;
+		memset(&device, 0, sizeof(device));
+		*reason = "device_missing";
+		if(!fs->stat(fs_user, "usb:/", &device) || !device.exists || !device.is_dir)
+			return CW_SAVES_RC_FAIL;
+	}
 	if(req->mode == CW_SAVES_LIST_HASH)
 		return cw_saves_hash_run(fs, fs_user, out, out_user, req, reason);
+	if(req->mode == CW_SAVES_LIST_TREE)
+		return cw_saves_tree_run(fs, fs_user, out, out_user, req, reason);
 	if(req->mode == CW_SAVES_LIST_META)
 		return cw_saves_meta_run(fs, fs_user, out, out_user, req, reason);
 

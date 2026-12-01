@@ -46,7 +46,7 @@ param(
     # that already exists, marks every entry "manifest lost, from listing",
     # and restores into -Root.
     [string]$FromArchiveBatch = "",
-    [ValidateSet('saves','saves_app')][string]$Root = 'saves',
+    [ValidateSet('recrafted')][string]$Root = 'recrafted',
     [string]$ManifestDir = "",
     [int]$Port = 39019,
     [switch]$Execute,

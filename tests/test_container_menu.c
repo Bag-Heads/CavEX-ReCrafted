@@ -17,6 +17,7 @@
 #include "graphics/gui_util.h"
 #include "item/items.h"
 #include "network/server_interface.h"
+#include "item/inventory_click.h"
 #include "network/inventory_logic.h"
 #include "network/server_local_state.h"
 #include "network/server_local.h"
@@ -26,6 +27,9 @@
 #include "platform/input_owner.h"
 #include "game/gui/local_menu_host.h"
 #include "game/gui/recipe_browser.h"
+#include "game/gui/screen_creative_picker.h"
+#include "game/gui/portrait_look.h"
+#include <math.h>
 
 static void test_quick_move_rules(void) {
 	struct inventory inv;
@@ -79,6 +83,19 @@ static void test_quick_move_rules(void) {
 	inv.picked_item = (struct item_data) {.id = 1, .count = 1};
 	assert(inventory_quick_move(&inv, &player, 36, changes).id);
 	assert(inv.picked_item.count == 1);
+	/* PR-SAVE-B r3: an imported Count-0 helmet placed on the empty armor
+	 * slot moves whole; placing "one" would wrap the uint8 cursor to 255
+	 * (one worn + 255 in hand). A cursor of 2 still places exactly one. */
+	inventory_clear(&inv);
+	inv.picked_item = (struct item_data) {.id = ITEM_IRON_HELMET, .count = 0};
+	assert(!inventory_click_pre(&inv, WINDOW_TYPE_INVENTORY, 5, false, changes, NULL));
+	assert(inv.items[5].id == ITEM_IRON_HELMET && inv.items[5].count == 0);
+	assert(!inv.picked_item.id && !inv.picked_item.count);
+	inventory_clear(&inv);
+	inv.picked_item = (struct item_data) {.id = ITEM_IRON_HELMET, .count = 2};
+	assert(!inventory_click_pre(&inv, WINDOW_TYPE_INVENTORY, 5, false, changes, NULL));
+	assert(inv.items[5].count == 1 && inv.picked_item.count == 1);
+	inventory_clear(&inv);
 	inv.logic = NULL; inventory_destroy(&inv, NULL);
 
 	/* Beta furnace main -> hotbar, never into the output/fuel/input slots. */
@@ -239,9 +256,22 @@ static void test_neighbors(void) {
 	puts("PASS container navigation: every empty grid slot reachable, clamped edges");
 }
 
+/* GC-X-MANUAL-CRAFTING (maintainer 2026-11-26 "B"; was: T opened the full
+ * screen Manual Grid popup and the slot cases ran on the popup): full screen
+ * the table's window box IS the container -- T puts the focus on the REAL
+ * 3x3's first slot (wire CRAFTING_SLOT_INPUT), no popup, the station stays. */
 static void enter_manual_container(struct screen* screen){
  if(screen!=&screen_crafting)return;
- assert(gstate.players[0].recipes.active);press(screen,"T");assert(!gstate.players[0].recipes.active);
+ const struct recipe_station* st=&gstate.players[0].recipes.station;
+ assert(gstate.players[0].recipes.active);press(screen,"T");
+ assert(gstate.players[0].recipes.active&&!gstate.players[0].manual_grid.active&&st->slots_focus
+  &&st->slots[st->menu.selected].slot==CRAFTING_SLOT_INPUT);
+}
+/* The table station's (full screen) window-box slot `wire`: its top-left. */
+static void station_slot_xy(size_t wire,float* x,float* y){
+ const struct recipe_station* st=&gstate.players[0].recipes.station;
+ for(size_t k=0;k<st->slot_count;k++)if(st->slots[k].slot==wire){*x=st->slots[k].x;*y=st->slots[k].y;return;}
+ assert(!"slot not on the station");
 }
 static void test_screens(void) {
 	struct screen* screens[] = {&screen_inventory, &screen_crafting,
@@ -262,41 +292,66 @@ static void test_screens(void) {
 		assert(!c.clicks);
 		press(screen, " ");
 		c = drain();
+		/* k == 1 (GC-X: now the station's real 3x3, was the popup): D (right)
+		 * from its first slot, wire 1, is wire 2 -- the same id as before */
 		assert(c.clicks == 1 && c.last.payload.window_click.slot == (k==1?2:hotbars[k]+1));
 		windowc_discard_pending_actions(wc);
 
-		/* A stationary pointer must not override directional focus. */
+		/* A stationary pointer must not override directional focus.
+		 * UI card 02 round 2 (lead ruling on Sol R-UI02a P1-1): the
+		 * dispenser (k == 4) is a LOCKED container and follows the pointer
+		 * rule instead -- with the pointer on screen a press acts only on
+		 * the slot the pointer rests on (168,236 is bag slot 0 = wire
+		 * mains[k]), never on the D-pad's highlight. The other five
+		 * screens keep the rule above. */
+		/* UI card 13 (lead OK 2026-11-20): the personal inventory (k == 0)
+		 * is the crafting station, a LOCKED container too: same rule as the
+		 * dispenser; 310,250 is its bag slot 0 (303,244, 32 px) = wire 9. */
+		/* UI card 13 r2: the workbench's Manual Grid (k == 1) is a locked
+		 * container too (live hotbar row); 183,250 is its bag slot 0
+		 * (176,244, 32 px) = wire 10. */
+		/* UI card 15: the furnace (k == 2) and the chest (k == 3) are
+		 * locked containers too; their bag slot 0 is 140,210 (furnace) /
+		 * 140,204 (chest), 40 px = wire mains[k]. */
+		size_t pointed = (k == 4 || k == 0 || k == 1 || k == 2 || k == 3) ? mains[k] : mains[k] + 1;
 		screen_set(screen);
   enter_manual_container(screen);
 		px = k == 5 ? 44 : 168;
 		py = k == 5 ? 226 : 236; /* B3: inventory/machine panels up 14 (was 250) */
 		/* Frozen chest.html:10,14,16,18: first player row at y=190. */
 		if(k == 3) py = 198;
-		if(k == 1){px=270;py=152;frame(screen,"",.016F);px=290;}
+		if(k == 2) { px = 148; py = 218; }
+		if(k == 3) { px = 148; py = 212; }
+		if(k == 0) { px = 310; py = 250; }
+		if(k == 1) { /* GC-X: the station's own bag slot 0 (was the popup's 183,250) */
+			float sx, sy;
+			station_slot_xy(mains[1], &sx, &sy);
+			px = sx + 7; py = sy + 6;
+		}
 		frame(screen, "", 0.016F);
 		press(screen, "D ");
 		c = drain();
 		assert(!c.clicks);
 		press(screen, " ");
 		c = drain();
-		assert(c.clicks == 1 && c.last.payload.window_click.slot == mains[k] + 1);
+		assert(c.clicks == 1 && c.last.payload.window_click.slot == pointed);
 		windowc_discard_pending_actions(wc);
 		px += 2;
 		press(screen, " ");
 		c = drain();
-		assert(c.clicks == 1 && c.last.payload.window_click.slot == mains[k] + 1);
+		assert(c.clicks == 1 && c.last.payload.window_click.slot == pointed);
 		windowc_discard_pending_actions(wc);
 
 		/* Split routes to the existing right-click action, not to Back. */
 		px = py = -1;
 		struct inventory* inv = windowc_get_latest(wc);
-		inventory_set_slot(inv, mains[k] + 1,
+		inventory_set_slot(inv, pointed,
 			(struct item_data) {.id = 1, .count = 9});
 		press(screen, "R");
 		c = drain();
 		assert(c.clicks == 1 && c.closes == 0 && c.last.payload.window_click.right_click);
 		assert(windowc_get_latest(wc)->picked_item.count == 5);
-		assert(windowc_get_latest(wc)->items[mains[k] + 1].count == 4);
+		assert(windowc_get_latest(wc)->items[pointed].count == 4);
 		windowc_discard_pending_actions(wc);
 
 		/* Outside clicks no longer implicitly drop. Explicit Drop sends one
@@ -333,8 +388,9 @@ static void test_screens(void) {
 		windowc_action_apply_result(wc, c.last.payload.window_click.action_id, true);
 		frame(screen, "", .016F);
 		c = drain();
-		if(k==1){assert(!c.closes&&gstate.players[0].recipes.active&&!gstate.players[0].manual_grid.active);press(screen,"E");c=drain();}
-		assert(c.closes == 1 && !c.drops);
+		/* GC-X (was: k == 1 first returned from the popup, then a second E
+		 * closed): the station's window box closes as the other containers */
+		assert(c.closes == 1 && !c.drops && !gstate.players[0].manual_grid.active);
 		inventory_clear(windowc_get_latest(wc));
 	}
 	puts("PASS all six screens: empty slots, focus priority, Split, explicit Drop, Back");
@@ -353,9 +409,10 @@ static void test_full_chest(void) {
 	struct capture c = drain();
 	assert(!c.clicks && !c.closes && !c.drops);
 	for(unsigned half = 0; half < 2; half++) {
-		/* Every cell of the shown half addresses that half's storage slot. */
+		/* Every cell of the shown half addresses that half's storage slot.
+		 * UI card 15: the locked box, 40 px cells from 140,58. */
 		for(size_t k = 0; k < 27; k++) {
-			px = 168 + (k % 9) * 36; py = 74 + (k / 9) * 36;
+			px = 150 + (k % 9) * 40; py = 70 + (k / 9) * 40;
 			frame(&screen_chest, "", .016F);
 			px += 10; /* deliberate pointer reacquisition on the first cell */
 			press(&screen_chest, " ");
@@ -363,8 +420,9 @@ static void test_full_chest(void) {
 			assert(c.clicks == 1 && c.last.payload.window_click.slot == half * 27 + k);
 			windowc_discard_pending_actions(wc);
 		}
-		/* The row under the storage is the player's first main row (54). */
-		px = 168; py = 74 + 3 * 36 + 24;
+		/* The row under the storage is the player's first main row (54):
+		 * card 15, the Inventory box rows from 204. */
+		px = 150; py = 216;
 		frame(&screen_chest, "", .016F); px += 10;
 		press(&screen_chest, " ");
 		c = drain();
@@ -377,26 +435,26 @@ static void test_full_chest(void) {
 		assert(!c.clicks && !c.closes && !c.drops);
 	}
 	/* Two swaps are a round trip; Previous (G) is the other direction. */
-	px = 178; py = 74; frame(&screen_chest, "", .016F); px = 168; frame(&screen_chest, "", .016F);
+	px = 160; py = 70; frame(&screen_chest, "", .016F); px = 150; frame(&screen_chest, "", .016F);
 	press(&screen_chest, " "); c = drain();
 	assert(c.clicks == 1 && c.last.payload.window_click.slot == 0);
 	windowc_discard_pending_actions(wc);
 	px = py = -1; press(&screen_chest, "G"); c = drain(); assert(!c.clicks);
-	px = 178; py = 74; frame(&screen_chest, "", .016F); px = 168; frame(&screen_chest, "", .016F);
+	px = 160; py = 70; frame(&screen_chest, "", .016F); px = 150; frame(&screen_chest, "", .016F);
 	press(&screen_chest, " "); c = drain();
 	assert(c.clicks == 1 && c.last.payload.window_click.slot == 27);
 	windowc_discard_pending_actions(wc);
-	/* The header's plain ">" arrow is a pointer target (Q2): it swaps the
-	 * half from the rect the painter draws it in, title "Chest 2" now. */
+	/* UI card 15: the "Chest 1" tab (right of the title row, 332..413 x
+	 * 30..55, the rect the painter draws) is the pointer target now; a
+	 * rested A shows Chest 1 and never clicks. */
 	struct gutil_button_bounds r[4];
-	container_chest_header_rects(146, 24, 348, "Chest 2", r);
-	px = r[2].x + r[2].width / 2.0; py = r[2].y + r[2].height / 2.0;
+	px = 332 + 41; py = 30 + 13;
 	frame(&screen_chest, "", .016F); px += 1; frame(&screen_chest, "", .016F);
 	press(&screen_chest, " "); c = drain();
 	assert(!c.clicks && !c.closes && !c.drops);
-	px = 178; py = 74; frame(&screen_chest, "", .016F); px = 168; frame(&screen_chest, "", .016F);
+	px = 160; py = 70; frame(&screen_chest, "", .016F); px = 150; frame(&screen_chest, "", .016F);
 	press(&screen_chest, " "); c = drain();
-	assert(c.clicks == 1 && c.last.payload.window_click.slot == 0 && "the > arrow did not swap back to half 1");
+	assert(c.clicks == 1 && c.last.payload.window_click.slot == 0 && "the Chest 1 tab did not swap back to half 1");
 	windowc_discard_pending_actions(wc);
 
 	/* The UNPAGED 63-slot chest draws no header arrows, so a click on the
@@ -419,7 +477,7 @@ static void test_full_chest(void) {
 	/* The later round-trip test expects the double chest window again. */
 	windowc_destroy(wc);
 	assert(windowc_create(wc, WINDOW_TYPE_CHEST, 90));
-	puts("PASS full chest: 90 slots as two 27-slot halves (F/G and the > arrow swap, "
+	puts("PASS full chest: 90 slots as two 27-slot halves (F/G and the Chest 1 tab swap, "
 		 "focus keeps its cell); the unpaged chest hit-tests no header rect");
 }
 
@@ -554,14 +612,41 @@ static void assert_compact_slots(const struct container_compact* v,
 		for(size_t k = 0; k < v->count; k++) {
 			if(!reachable[k]) continue;
 			const int directions[] = {-2, -1, 1, 2};
+			/* UI card 02: a view with a live hotbar row (the dispenser)
+			 * moves by the one-hotbar rule. */
+			struct container_menu walk = v->menu;
 			for(size_t d = 0; d < 4; d++)
-				reachable[container_menu_neighbor(v->slots, v->count, k, directions[d])] = true;
+				reachable[v->menu.live_count
+					? container_menu_live_step(&walk, v->slots, v->count, k, directions[d])
+					: container_menu_neighbor(v->slots, v->count, k, directions[d])] = true;
 		}
 	}
 	for(size_t k = 0; k < v->count; k++) {
 		const struct container_slot* a = &v->slots[k];
 		assert(a->slot < capacity && reachable[k]);
 		int ae=container_slot_extent(&v->menu,a);
+  /* UI card 15: the split chest and furnace are the same locked look. */
+  if(v->type==WINDOW_TYPE_DISPENSER||v->type==WINDOW_TYPE_CHEST||v->type==WINDOW_TYPE_FURNACE) {
+   /* DESIGN-BUILD 11-22 (r20-fable-chest-split / -furnace-split,
+    * r21-fable-dispenser-split-2; container_compact_open = the LOWER pane,
+    * first safe row b = 12): 30 px storage and bag cells from row b+27,
+    * the dispenser's nine on 40 px, the furnace art's own 36 / 52 px
+    * frames; the 9 hotbar descriptors (still the menu's live row) are the
+    * Inventory box's own 4th row at b+121, 30 px; the boxes end at b+164. */
+   bool live=container_menu_live_index(&v->menu,k)>=0;
+   bool machine=v->type!=WINDOW_TYPE_CHEST&&a->slot<v->main_base;
+   assert(machine?(ae==(v->type==WINDOW_TYPE_DISPENSER?40:a->slot==FURNACE_SLOT_OUTPUT?52:36)):ae==30);
+   assert(a->x >= 32 && a->x + ae <= 608);
+   assert(live ? a->y == 12 + 121 : (a->y >= 12 + 27 && a->y + ae <= 12 + 165));
+   seen[a->slot] = true;
+   for(size_t j = 0; j < k; j++) {
+    const struct container_slot* b = &v->slots[j];
+    assert(a->slot != b->slot);
+    int be=container_slot_extent(&v->menu,b);
+    assert(a->x+ae<=b->x||b->x+be<=a->x||a->y+ae<=b->y||b->y+be<=a->y);
+   }
+   continue;
+  }
   assert(ae==26||ae==28||ae==32||ae==36); /* 26 = T13 split inventory work area */
   assert(a->x >= 32 && a->x + ae <= 608);
 		assert(a->y >= 40 && a->y + ae <= 188);
@@ -586,7 +671,8 @@ static void test_compact_layouts(void) {
 		struct container_compact v;
 		struct window_container wc;
 		assert(windowc_create(&wc, types[k], sizes[k]));
-		bool machine=types[k]==WINDOW_TYPE_FURNACE||types[k]==WINDOW_TYPE_DISPENSER;
+		bool machine=types[k]==WINDOW_TYPE_FURNACE||types[k]==WINDOW_TYPE_DISPENSER
+			||types[k]==WINDOW_TYPE_CHEST; /* UI card 15: the chest full screen too */
   assert(container_compact_open(&v, types[k], sizes[k], 0, 640, 480)==machine);
 		assert(!container_compact_open(&v, types[k], sizes[k], 0, 640, 120));
 		assert(container_compact_open(&v, types[k], sizes[k], 0, 640, 240));
@@ -607,6 +693,10 @@ static void test_compact_layouts(void) {
      assert(v.slots[40+j].slot==INVENTORY_SLOT_CRAFTING+j&&v.slots[40+j].x==138+(int)(j%2)*26&&v.slots[40+j].y==64+(int)(j/2)*26);
     }
     assert(v.slots[44].slot==INVENTORY_SLOT_OUTPUT&&v.slots[44].x==220&&v.slots[44].y==76);
+   }else if(v.type==WINDOW_TYPE_CHEST){
+    /* UI card 15: one view per Q7 half = 27 storage + 27 bag + 9 live */
+    assert(v.count==63&&v.view_count==(sizes[k]==90?2u:1u));
+    for(size_t j=0;j<27;j++)assert(v.slots[j].slot==v.view*27+j&&v.slots[27+j].slot==v.main_base+j);
    }else if(machine){
     size_t work=v.type==WINDOW_TYPE_FURNACE?3:9;assert(v.view_count==1&&v.count==work+36);
     for(size_t j=0;j<36;j++)assert(v.slots[work+j].slot==v.main_base+j);
@@ -641,12 +731,17 @@ static void test_compact_layouts(void) {
 			.pointer_x = 400, .pointer_y = 24, .pick = true};
 		/* Approved header: Next follows the measured title + 8 px (Astra ui1),
 		 * the same rectangle the renderer and the pointer test use. */
-		if(v.type == WINDOW_TYPE_CHEST) {
-			/* Frozen Prev/title/Next, not the superseded right-side Next tab. */
-			/* This input-only fixture has no loaded font; the presentation
-			 * golden independently checks the real Beta pixel advances. */
-			pointer_next.pointer_x = 76
-				+ gutil_font_width(v.storage_count == 54 ? "Chest 1" : "Chest", 16) + 12;
+		struct menu_tab_strip strip;
+		if(v.type == WINDOW_TYPE_CHEST && container_compact_tab_strip(&v, 0, 0, &strip)) {
+			/* UI card 15: the Large Chest's "2" tab (the strip the painter
+			 * draws); the locked pointer rule needs the pointer rested a
+			 * full frame before the fresh A. */
+			unsigned next_tab = (v.view + 1) % v.view_count;
+			pointer_next.pointer_x = strip.tabs[next_tab].x + 2.0F;
+			pointer_next.pointer_y = strip.tabs[next_tab].y + 2.0F;
+			struct container_input rest = pointer_next;
+			rest.pick = false;
+			container_compact_step(&v, &wc, 7, &rest, .016F, capture_send, &calls);
 		}
 		container_compact_step(&v, &wc, 7, &pointer_next, .016F, capture_send, &calls);
 		assert(v.view == (initial + 1) % v.view_count);
@@ -668,7 +763,7 @@ static void test_two_view_owners(void) {
 	inventory_set_slot(windowc_get_latest(&wb), 81, (struct item_data) {.id = 3, .count = 7});
 	struct capture ca = {0}, cb = {0};
 	struct container_input split = {.split = true};
-	a.menu.selected = b.menu.selected = 27;
+	a.menu.selected = b.menu.selected = 54; /* UI card 15: live cell 0 = wire 81 */
 	container_compact_step(&a, &wa, 11, &split, .016F, capture_send, &ca);
 	assert(windowc_get_latest(&wa)->picked_item.count == 5);
 	assert(!inventory_get_picked_item(windowc_get_latest(&wb), NULL));
@@ -683,7 +778,7 @@ static void test_two_view_owners(void) {
 	struct container_input page = {.page = true, .pointer_valid = true,
 		.pointer_x = 168, .pointer_y = 164};
 	container_compact_step(&a, &wa, 11, &page, .016F, capture_send, &ca);
-	assert(a.view == 2 && a.slots[0].slot == 27);
+	assert(a.view == 1 && a.slots[0].slot == 27); /* UI card 15: Chest 2 is view 1 */
 	assert(memcmp(&b, &b_before, sizeof(b)) == 0);
 	assert(ca.clicks == 1 && cb.clicks == 1);
 	assert(windowc_get_latest(&wa)->picked_item.count == 5);
@@ -745,6 +840,9 @@ static void test_owned_controller_menus(void) {
 	assert(container_compact_open(&b, wb.type, wb.slot_count, 0, 640, 240));
 	inventory_set_slot(windowc_get_latest(&wa), 0, (struct item_data){.id = 1, .count = 9});
 	inventory_set_slot(windowc_get_latest(&wb), 0, (struct item_data){.id = 3, .count = 7});
+	/* UI card 15: the chest opens on the held (live) hotbar cell now; the
+	 * fixture's stacks are in storage cell 0 = wire 0 */
+	a.menu.selected = b.menu.selected = 0;
 	struct capture ca = {0}, cb = {0};
 	struct container_input ia, ib;
 	remote.down[IB_GUI_SPLIT] = true;
@@ -765,7 +863,7 @@ static void test_owned_controller_menus(void) {
 	input_owner_latch(&owners[0], &remote);
 	container_menu_read_player(&ia, &owners[0].frame, 0, 0, 640, 240);
 	container_compact_step(&a, &wa, 11, &ia, .016F, capture_send, &ca);
-	assert(a.view == 2 && !memcmp(&b, &before_b, sizeof(b)));
+	assert(a.view == 1 && !memcmp(&b, &before_b, sizeof(b))); /* card 15: Chest 2 = view 1 */
 	assert(windowc_get_latest(&wa)->picked_item.count == 5);
 	remote.connected = false;
 	remote.down[IB_GUI_DROP] = remote.down[IB_GUI_CLICK_ALT] = true;
@@ -1057,6 +1155,7 @@ static void test_session_replies(void) {
 		players[p].visible_window = 17;
 		players[p].camera.x = 10 + p;
 		assert(container_compact_open(&players[p].container, WINDOW_TYPE_CHEST, 90, 0, 640, 240));
+		players[p].container.menu.selected = 0; /* UI card 15: opens on the live cell; storage cell 0 = wire 0 */
 		struct client_rpc item = {.type = CRPC_INVENTORY_SLOT,
 			.payload.inventory_slot = {.window = 17, .slot = 0,
 				.item = {.id = p ? 3 : 1, .count = p ? 7 : 9}}};
@@ -1130,17 +1229,17 @@ static void test_compact_screen_adapter(void) {
 	press(&screen_inventory, "F");
 	press(&screen_inventory, " ");
 	struct capture c = drain();
-	/* T13: the split inventory is ONE page, so Next is the same section jump
-	 * as full (hotbar -> armor/craft), not a page change. */
-	assert(c.clicks == 1 && c.last.payload.window_click.slot == 5);
+	/* UI card 13 (lead OK 2026-11-20; DESIGN-LOCK -/+ = Tab): Next steps the
+	 * recipe tab, never the slot focus: A clicks the held hotbar slot (36). */
+	assert(c.clicks == 1 && c.last.payload.window_click.slot == 36);
 	windowc_discard_pending_actions(gstate.players[0].windows[WINDOWC_INVENTORY]);
 	screen_set(&screen_inventory); /* restore normal 640x480 */
 	press(&screen_inventory, "F");
 	press(&screen_inventory, " ");
 	c = drain();
-	assert(c.clicks == 1 && c.last.payload.window_click.slot == 5);
+	assert(c.clicks == 1 && c.last.payload.window_click.slot == 36);
 	windowc_discard_pending_actions(gstate.players[0].windows[WINDOWC_INVENTORY]);
-	puts("PASS viewport adapter: compact and full both jump sections without hiding slots");
+	puts("PASS viewport adapter: compact and full both open the station on the held hotbar slot");
 }
 
 static bool enqueue_click(void* user, struct server_rpc* rpc) {
@@ -1365,40 +1464,50 @@ static void test_primary_controller_recovery(void) {
 
 
 static void test_manual_grid_owned(void) {
+ /* UI card 13 r2 (R-UI13a H1, re-pinned): the Manual Grid is the station's
+  * window-box look -- grid + output + all 27 bag slots in one box (no
+  * pages), NO hotbar row of its own: the 9 live HUD cells (wire main+27..)
+  * are its hotbar row. Wire ids, the two-acknowledged-click cursor return
+  * and "never closes the window" are unchanged. */
  struct container_glyphs glyphs;container_compact_active_glyphs(&glyphs);
  for(unsigned grid=2;grid<=3;grid++)for(int height=240;height<=480;height+=240) {
   struct window_container wc;size_t capacity=grid==2?45:46,base=capacity-36;
   assert(windowc_create(&wc,grid==2?WINDOW_TYPE_INVENTORY:WINDOW_TYPE_WORKBENCH,capacity));
-  struct manual_grid v;manual_grid_open(&v,grid,640,height);
-  assert(v.count==grid*grid+1+(height==480?36:27));
+  struct manual_grid v;manual_grid_open(&v,&gstate.players[0],grid,640,height);
+  assert(v.count==grid*grid+1+27+9&&v.menu.live_count==9&&v.menu.live_first==grid*grid+1+27);
   bool seen[46]={0};for(size_t k=0;k<v.count;k++){assert(v.slots[k].slot<capacity&&!seen[v.slots[k].slot]);seen[v.slots[k].slot]=true;}
-  assert(v.slots[0].x==(grid==2?62:44));assert(v.slots[0].y==(height==480?142:62)+(grid==2?18:0));
-  assert(v.slots[grid*grid].slot==0&&v.slots[grid*grid].extent==52);
-  for(size_t k=base;k<base+(height==480?36:18);k++)assert(seen[k]);
+  assert(v.slots[0].x==(height==480?(grid==2?224:206):(grid==2?56:44)));
+  assert(v.slots[0].y==(height==480?(grid==2?128:110):(grid==2?51:39)));
+  assert(v.slots[grid*grid].slot==0&&v.slots[grid*grid].extent==(height==480?36:24));
+  for(size_t k=base;k<base+36;k++)assert(seen[k]);
+  for(size_t k=0;k<9;k++)assert(v.slots[v.menu.live_first+k].slot==base+27+k);
   if(grid==2)for(int k=5;k<9;k++)assert(!seen[k]);
   struct capture calls={0};struct container_input idle={0};
   if(height==240) {
-   v.menu.selected=2;struct container_input page={.page=true,.pick=true};
+   /* no pages any more: -/+ change nothing and click nothing */
+   v.menu.selected=2;struct container_input page={.page=true};
    assert(!manual_grid_step(&v,&wc,7,&page,&glyphs,.016F,capture_send,&calls));
-   assert(v.page==1&&v.count==grid*grid+19&&!calls.clicks&&!calls.closes);
+   assert(v.count==grid*grid+37&&v.menu.selected==2&&!calls.clicks&&!calls.closes);
    struct container_input blank={.pointer_valid=true,.pointer_x=270,.pointer_y=120};
    manual_grid_step(&v,&wc,7,&blank,&glyphs,.016F,capture_send,&calls);
    blank.pointer_x=290;blank.pick=true;
    manual_grid_step(&v,&wc,7,&blank,&glyphs,.016F,capture_send,&calls);
    assert(!calls.clicks&&!calls.closes&&!v.menu.sort_open&&!v.menu.sort_focus);
-   page.pick=false;manual_grid_step(&v,&wc,7,&page,&glyphs,.016F,capture_send,&calls);assert(v.page==1&&!calls.clicks);
    page=(struct container_input){.previous=true};
-   manual_grid_step(&v,&wc,7,&page,&glyphs,.016F,capture_send,&calls);assert(v.page==0&&v.menu.selected==2);
-   manual_grid_step(&v,&wc,7,&page,&glyphs,.016F,capture_send,&calls);assert(v.page==0&&!calls.clicks);
+   manual_grid_step(&v,&wc,7,&page,&glyphs,.016F,capture_send,&calls);assert(v.menu.selected==2&&!calls.clicks);
   }
-  /* A stale pointer over the Recipes footer cannot override controller focus. */
+  /* A pointer on screen never clicks the D-pad focus (the pointer rule;
+   * was: a stale pointer over the footer let A click the focus). */
   v.menu.focus=(struct gutil_menu_focus){.initialized=true,.pointer_valid=true,.x=560,.y=height==480?350:200};
   struct container_input select={.pick=true,.pointer_valid=true,.pointer_x=560,.pointer_y=height==480?350:200};
-  /* DOWN on BOTH heights (Fable G4 review item 5): without it the 240 pass
-   * never makes the ring directional and so never tests this rule. */
   {struct container_input direction=select;direction.pick=false;direction.down=true;
-   manual_grid_step(&v,&wc,7,&direction,&glyphs,.016F,capture_send,&calls);
-   assert(v.menu.selection_origin==GUTIL_MENU_ORIGIN_DIRECTIONAL);}
+   manual_grid_step(&v,&wc,7,&direction,&glyphs,.016F,capture_send,&calls);}
+  manual_grid_step(&v,&wc,7,&select,&glyphs,.016F,capture_send,&calls);
+  assert(!calls.clicks&&!calls.closes);
+  /* pointer off screen: D-pad focus + A click as before */
+  manual_grid_open(&v,&gstate.players[0],grid,640,height);v.menu.selected=grid*grid+1;
+  manual_grid_step(&v,&wc,7,&idle,&glyphs,.016F,capture_send,&calls);
+  select=(struct container_input){.pick=true};
   manual_grid_step(&v,&wc,7,&select,&glyphs,.016F,capture_send,&calls);
   assert(v.active&&calls.clicks==1&&!calls.closes);windowc_discard_pending_actions(&wc);calls=(struct capture){0};
   /* Return needs two acknowledged clicks; it must never close the window. */
@@ -1417,7 +1526,7 @@ static void test_manual_grid_owned(void) {
   inv=windowc_get_latest(&wc);assert(!inv->picked_item.id&&inv->items[base].count==64&&inv->items[capacity-1].count==5);
   windowc_destroy(&wc);
  }
- puts("PASS Manual Grid: exact slots, 2x2/3x3, paged blanks, pointer ownership, acknowledged cursor return without close");
+ puts("PASS Manual Grid: exact slots, 2x2/3x3, live hotbar row, no pages, pointer rule, acknowledged cursor return without close");
 }
 
 /* The Manual Grid footer's POINTER hit targets follow the VISIBLE row
@@ -1448,15 +1557,11 @@ static void manual_grid_footer_click(struct manual_grid* v,
 	assert(manual_grid_footer_probe(v, glyphs, held, b, symbols, labels) == 4);
 	float px = (float)(b[cell].x + b[cell].width / 2);
 	float py = (float)(b[cell].y + b[cell].height / 2);
-	/* The pointer must OWN the focus for a footer click to count at all
-	 * (gutil_menu_pointer_focus: a stale pointer that has not moved at least
-	 * 4 * GFX_GUI_SCALE never takes it -- that is the property
-	 * test_manual_grid_owned pins from the other side). So: one frame that
-	 * parks the pointer 20 px left of the cell, then the frame that moves it
-	 * onto the cell and clicks. */
+	/* r2: the hint cells follow the settled-pointer rule -- one frame
+	 * resting on the cell with A up, then the frame with a fresh A. */
 	v->menu.focus = (struct gutil_menu_focus) {.initialized = true};
 	struct container_input park = {.pointer_valid = true,
-		.pointer_x = px - 20.0F, .pointer_y = py};
+		.pointer_x = px, .pointer_y = py};
 	manual_grid_step(v, wc, 7, &park, glyphs, .016F, capture_send, calls);
 	struct container_input in = {.pick = true, .pointer_valid = true,
 		.pointer_x = px, .pointer_y = py};
@@ -1473,15 +1578,16 @@ static void test_manual_grid_footer_actions(void) {
 	for(size_t k = 10; k < 46; k++)
 		inv->items[k] = (struct item_data) {.id = 3, .count = 64};
 	struct manual_grid v;
-	manual_grid_open(&v, 3, 640, 480);
+	manual_grid_open(&v, &gstate.players[0], 3, 640, 480);
 	v.menu.selected = 10; /* the first carried main slot, not a grid cell */
 
-	/* ---- EMPTY cursor: cell 2 is Quick Move, and nothing is dropped ---- */
+	/* ---- EMPTY cursor: cell 2 is Quick Move -- a word for the pointer
+	 * (card 02 locked row, r2): the press is consumed, nothing is dropped
+	 * and no slot is clicked (the Quick Move BUTTON still works, below). */
 	struct capture calls = {0};
 	manual_grid_footer_click(&v, &wc, &glyphs, false, 2, &calls);
 	assert(!calls.drops && "the empty row's third cell dropped a stack");
-	assert(calls.clicks == 1 && calls.last.payload.window_click.quick_move
-		   && "the empty row's third cell did not quick-move");
+	assert(!calls.clicks && "the empty row's Quick move cell clicked a slot");
 	windowc_discard_pending_actions(&wc);
 
 	/* ---- HOLDING: the same cell is Drop -- drop, never quick-move ----- */
@@ -1519,41 +1625,104 @@ static void test_manual_grid_footer_actions(void) {
 		 "binding outlives its prompt");
 }
 
+/* PARITY-HANDSON: Beta GuiInventory.java:47-55 in every figure box.
+ * dx = (left + 51) - mouseX, dy = (top + 75 - 50) - mouseY in Beta GUI
+ * units (portrait_look.h: one unit = scale * 16 / 30 px, the figure's own
+ * size); our yaw is Beta's mirrored (cursor right = turns right). */
+static bool look_near(float a, float b) { return fabsf(a - b) < 1e-4F; }
+static void look_beta(float dx, float dy, struct portrait_look* want) {
+ want->figure_pitch = -atanf(dy / 40.0F) * 20.0F;
+ want->body_yaw = -atanf(dx / 40.0F) * 20.0F;
+ want->head_yaw = -(atanf(dx / 40.0F) * 40.0F - atanf(dx / 40.0F) * 20.0F);
+ want->head_pitch = -atanf(dy / 40.0F) * 20.0F;
+}
+static void look_check(const struct portrait_look* got, struct portrait_frame f, float tx, float ty) {
+ struct portrait_look want;
+ look_beta((f.feet_x - tx) / f.unit, (f.anchor_y - ty) / f.unit, &want);
+ assert(look_near(got->figure_pitch, want.figure_pitch));
+ assert(look_near(got->body_yaw, want.body_yaw));
+ assert(look_near(got->head_yaw, want.head_yaw));
+ assert(look_near(got->head_pitch, want.head_pitch));
+}
 static void test_inventory_portrait_look(void) {
+ /* full screen: the figure box is 80x112 at (228,63) */
+ struct portrait_frame full = portrait_frame_of(228, 63, 80, 112);
  struct container_compact a={.width=640,.height=480,.count=1};
  a.menu.pointer_available=true;a.menu.focus.pointer_owner=true;
- a.menu.pointer_x=268;a.menu.pointer_y=97;
- float pitch,yaw;
- container_inventory_look(&a,&pitch,&yaw);
- assert(pitch==0&&yaw==0);
+ a.menu.pointer_x=full.feet_x;a.menu.pointer_y=full.anchor_y;
+ struct portrait_look l;
+ container_inventory_look(&a,&l);
+ assert(l.figure_pitch==0&&l.body_yaw==0&&l.head_yaw==0&&l.head_pitch==0);
  a.menu.pointer_x=460;a.menu.pointer_y=289;
- container_inventory_look(&a,&pitch,&yaw);
- assert(fabsf(yaw-0.39269908F)<0.000001F);
- assert(fabsf(pitch-0.25918139F)<0.000001F);
+ container_inventory_look(&a,&l);
+ look_check(&l,full,460,289);
+ assert(l.body_yaw>0&&l.head_yaw>0&&l.figure_pitch>0&&l.head_pitch>0);
  a.menu.pointer_x=76;a.menu.pointer_y=-95;
- container_inventory_look(&a,&pitch,&yaw);
- assert(yaw<0&&pitch<0);
+ container_inventory_look(&a,&l);
+ look_check(&l,full,76,-95);
+ assert(l.body_yaw<0&&l.figure_pitch<0);
  /* Keyboard/stick focus wins over a stale pointer and looks at the slot. */
  a.menu.focus.pointer_owner=false;
  a.slots[0]=(struct container_slot){.x=400,.y=200};
- container_inventory_look(&a,&pitch,&yaw);
- assert(yaw>0&&pitch>0);
+ container_inventory_look(&a,&l);
+ float half=container_slot_extent(&a.menu,&a.slots[0])*0.5F;
+ look_check(&l,full,400+half,200+half);
+ assert(l.body_yaw>0&&l.figure_pitch>0);
+ struct portrait_look slot_look=l;
  a.menu.pointer_available=false;a.menu.focus.pointer_owner=true;
- float fallback_pitch,fallback_yaw;
- container_inventory_look(&a,&fallback_pitch,&fallback_yaw);
- assert(pitch==fallback_pitch&&yaw==fallback_yaw);
- /* Compact and centered widescreen views use their own local coordinates. */
+ container_inventory_look(&a,&l);
+ assert(!memcmp(&l,&slot_look,sizeof l));
+ /* nothing focused, no pointer: Beta's reference point, all zero */
+ a.menu.selected=a.count;
+ container_inventory_look(&a,&l);
+ assert(l.figure_pitch==0&&l.body_yaw==0&&l.head_yaw==0&&l.head_pitch==0);
+ /* Compact and centered widescreen views use their own local coordinates:
+  * T13 split portrait 58x104 at (74,46) + the 80 px centring. */
+ struct portrait_frame split = portrait_frame_of(80+74, 46, 58, 104);
  struct container_compact b={.width=800,.height=240};
  b.menu.pointer_available=true;b.menu.focus.pointer_owner=true;
- /* T13 split portrait: 58x104 at (74,46) -> head (74+29, 46+19). */
- b.menu.pointer_x=80+74+29;b.menu.pointer_y=46+19;
- container_inventory_look(&b,&pitch,&yaw);
- assert(pitch==0&&yaw==0);
+ b.menu.pointer_x=split.feet_x;b.menu.pointer_y=split.anchor_y;
+ container_inventory_look(&b,&l);
+ assert(look_near(l.figure_pitch,0)&&look_near(l.body_yaw,0));
  b.menu.pointer_x=52;
- container_inventory_look(&b,&pitch,&yaw);
- assert(yaw<0);
- container_inventory_look(&a,&pitch,&yaw);
- assert(yaw==fallback_yaw&&pitch==fallback_pitch);
+ container_inventory_look(&b,&l);
+ look_check(&l,split,52,split.anchor_y);
+ assert(l.body_yaw<0);
+ puts("PASS inventory figure: Beta GuiInventory look at the pointer, the "
+      "focused slot, or straight ahead (full + split)");
+}
+
+/* PARITY-HANDSON (hands-on 48fde32: the creative Inventory tab figure never
+ * followed). The creative well and the personal station use the same rule. */
+static void test_creative_and_station_portrait_look(void) {
+ static struct creative_picker p;
+ memset(&p,0,sizeof p);
+ p.slot_count=1;
+ p.slots[0]=(struct container_slot){.x=300,.y=330};
+ struct portrait_frame f=portrait_frame_of(40,60,90,126);
+ p.pointer_available=true;p.focus.pointer_owner=true;p.pointer_x=500;p.pointer_y=20;
+ struct portrait_look l=creative_picker_portrait_look(&p,40,60,90,126);
+ look_check(&l,f,500,20);
+ assert(l.body_yaw>0&&l.figure_pitch<0);
+ p.focus.pointer_owner=false; /* D-pad moved last: the focused slot */
+ l=creative_picker_portrait_look(&p,40,60,90,126);
+ float half=container_slot_extent(&p.menu,&p.slots[0])*0.5F;
+ look_check(&l,f,300+half,330+half);
+ p.pointer_available=false;p.menu.selected=1; /* nothing: straight ahead */
+ l=creative_picker_portrait_look(&p,40,60,90,126);
+ assert(l.figure_pitch==0&&l.body_yaw==0&&l.head_yaw==0&&l.head_pitch==0);
+
+ static struct recipe_station s;
+ memset(&s,0,sizeof s);
+ s.pointer_valid=true;s.focus.pointer_owner=true;s.pointer_x=10;s.pointer_y=400;
+ l=recipe_station_portrait_look(&s,200,50,80,112);
+ look_check(&l,portrait_frame_of(200,50,80,112),10,400);
+ assert(l.body_yaw<0&&l.figure_pitch>0);
+ s.focus.pointer_owner=false; /* stale pointer, no slot focus: straight ahead */
+ l=recipe_station_portrait_look(&s,200,50,80,112);
+ assert(l.figure_pitch==0&&l.body_yaw==0&&l.head_yaw==0&&l.head_pitch==0);
+ puts("PASS creative Inventory tab + crafting station figures follow the "
+      "pointer / focused slot with Beta's GuiInventory math");
 }
 
 /* ui-build-1026/T12: the personal inventory has two pages. A tap of
@@ -1569,63 +1738,59 @@ static void page_tap(struct screen* screen) {
 	frame(screen, "", 0.016F); /* release before 0.8 s: swap */
 }
 static void test_inventory_two_pages(void) {
+	/* UI card 13 (lead OK 2026-11-20): the T12 Inventory | Crafting pages are
+	 * replaced by the crafting STATION (bC-astra-inv2x2-hb2): both boxes on
+	 * one screen, PAGE_SWAP moves the focus between them. The Beta rules this
+	 * case protected are kept exactly: a swap sends nothing and leaves the
+	 * window, the REAL 2x2 craftMatrix and the held stack untouched
+	 * (ContainerPlayer.java:13); the close is ONE Close with no return
+	 * clicks, even with full storage + held stack + 2x2 contents
+	 * (ContainerPlayer.java:48-57, Container.java:154-160). */
 	struct window_container* wc = gstate.players[0].windows[WINDOWC_INVENTORY];
 	struct recipe_browser* b = &gstate.players[0].recipes;
 	inventory_clear(windowc_get_latest(wc));
 	windowc_discard_pending_actions(wc);
-	px = py = -1;
 	screen_set(&screen_inventory);
+	px = py = -1; /* screen_set re-centres the cursor; keep the pointer off screen */
 	drain();
 	struct inventory* inv = windowc_get_latest(wc);
 	const struct item_data grid[4] = {{.id = 5, .count = 2}, {0},
 		{.id = 4, .count = 1}, {.id = 5, .count = 9}};
 	for(int k = 0; k < 4; k++) inv->items[INVENTORY_SLOT_CRAFTING + k] = grid[k];
 	inventory_set_picked_item(inv, (struct item_data) {.id = 3, .count = 7});
-	assert(!b->active);
-	frame(&screen_inventory, "", 0.016F); /* neutral after open */
-
+	assert(b->active && b->station.open && b->grid == 2 && b->station.slots_focus);
+	frame(&screen_inventory, "", 0.016F);
 	/* A held page key is not a tap: nothing happens until release. */
 	press(&screen_inventory, "C");
-	assert(!b->active);
+	assert(b->station.slots_focus);
 	frame(&screen_inventory, "", 0.016F);
 	struct capture c = drain();
-	assert(b->active && b->grid == 2);
+	assert(!b->station.slots_focus && "the tap moves the focus to the recipe box");
 	assert(!c.clicks && !c.closes && !c.drops);
 	inv = windowc_get_latest(wc);
 	for(int k = 0; k < 4; k++)
 		assert(inv->items[INVENTORY_SLOT_CRAFTING + k].id == grid[k].id
 			&& inv->items[INVENTORY_SLOT_CRAFTING + k].count == grid[k].count);
 	assert(inv->picked_item.id == 3 && inv->picked_item.count == 7);
-	assert(screen_inventory_focus_player_slot() == -1); /* no slot focus on Crafting */
-
-	/* Next is a crafting TAB here, never a page change. */
-	uint8_t category = b->category;
+	assert(screen_inventory_focus_player_slot() == -1); /* no slot focus on the recipes */
+	/* Next is a station TAB, never a focus change. */
+	unsigned page = b->station.page;
 	press(&screen_inventory, "F");
-	assert(b->active && b->category == (category + 1) % RECIPE_CATALOG_CATEGORIES);
-
+	assert(!b->station.slots_focus && b->station.page == (page + 1) % RECIPE_STATION_PAGES);
 	/* Swap back: same window, same grid, same held stack, still no RPC. */
 	page_tap(&screen_inventory);
 	c = drain();
-	assert(!b->active && !c.clicks && !c.closes && !c.drops);
+	assert(b->station.slots_focus && !c.clicks && !c.closes && !c.drops);
 	inv = windowc_get_latest(wc);
 	for(int k = 0; k < 4; k++)
 		assert(inv->items[INVENTORY_SLOT_CRAFTING + k].count == grid[k].count);
 	assert(inv->picked_item.count == 7);
-	/* Previous/Next on Inventory are section jumps; they never open Crafting,
-	 * and DOWN below the grid no longer focuses a "Recipes" entry. */
-	press(&screen_inventory, "F");
-	press(&screen_inventory, "G");
-	press(&screen_inventory, "S");
-	assert(!b->active);
-	c = drain();
-	assert(!c.closes);
-
-	/* Manual Grid shortcut (T) on the Crafting page: no popup -- it goes to
-	 * the page holding the REAL 2x2 slots with focus on the first one. */
+	/* Manual Grid shortcut (T) on the recipe box: no popup -- focus on the
+	 * REAL 2x2's first slot, whose click is window slot 1. */
 	page_tap(&screen_inventory);
-	assert(b->active);
+	assert(!b->station.slots_focus);
 	press(&screen_inventory, "T");
-	assert(!b->active && !gstate.players[0].manual_grid.active);
+	assert(b->station.slots_focus && !gstate.players[0].manual_grid.active);
 	c = drain();
 	assert(!c.clicks && !c.closes);
 	inventory_set_picked_item(windowc_get_latest(wc), (struct item_data) {0});
@@ -1633,11 +1798,8 @@ static void test_inventory_two_pages(void) {
 	c = drain();
 	assert(c.clicks == 1 && c.last.payload.window_click.slot == INVENTORY_SLOT_CRAFTING);
 	windowc_discard_pending_actions(wc);
-
-	/* Full storage + held stack + 2x2 contents: both pages close the same
-	 * Beta way -- one Close, no return clicks, never blocked. The window
-	 * owner drops cursor + craftMatrix (ContainerPlayer.java:48-57). */
-	for(int page = 0; page < 2; page++) {
+	/* Full storage + held stack + 2x2: Close from either box is one Close. */
+	for(int side = 0; side < 2; side++) {
 		inv = windowc_get_latest(wc);
 		inventory_clear(inv);
 		for(size_t k = INVENTORY_SLOT_MAIN; k < INVENTORY_SIZE; k++)
@@ -1647,7 +1809,7 @@ static void test_inventory_two_pages(void) {
 		screen_set(&screen_inventory);
 		px = py = -1;
 		frame(&screen_inventory, "", 0.016F);
-		if(page) { page_tap(&screen_inventory); assert(b->active); }
+		if(side) { page_tap(&screen_inventory); assert(!b->station.slots_focus); }
 		drain();
 		press(&screen_inventory, "E");
 		c = drain();
@@ -1660,7 +1822,7 @@ static void test_inventory_two_pages(void) {
 	windowc_discard_pending_actions(wc);
 	b->active = false;
 
-	/* Split-screen owner host: same two pages, same rules, per owner. */
+	/* Split-screen owner host: the same station, same rules, per owner. */
 	struct client_session peer = {0};
 	struct window_container pw;
 	assert(windowc_create(&pw, WINDOW_TYPE_INVENTORY, INVENTORY_SIZE));
@@ -1669,26 +1831,20 @@ static void test_inventory_two_pages(void) {
 	struct container_glyphs glyphs;
 	container_compact_active_glyphs(&glyphs);
 	assert(local_menu_host_open(&peer, 1, WINDOWC_INVENTORY, 640, 240));
+	assert(peer.menu_host.mode == LOCAL_MENU_RECIPES && peer.recipes.station.open);
 	inv = windowc_get_latest(&pw);
 	for(int k = 0; k < 4; k++) inv->items[INVENTORY_SLOT_CRAFTING + k] = grid[k];
 	inv->picked_item = (struct item_data) {.id = 3, .count = 7};
 	struct capture calls = {0};
 	struct container_input idle = {0}, swap = {.page_swap = true},
-		prev = {.previous = true}, next = {.page = true}, back = {.close = true};
-	/* The section cycle at either end stays inside Inventory (old wrap gone). */
-	local_menu_host_update(&peer, &prev, &glyphs, .016F, capture_send, &calls);
-	local_menu_host_update(&peer, &next, &glyphs, .016F, capture_send, &calls);
-	local_menu_host_update(&peer, &next, &glyphs, .016F, capture_send, &calls);
-	assert(peer.menu_host.mode == LOCAL_MENU_CONTAINER);
+		prev = {.previous = true}, back = {.close = true};
 	local_menu_host_update(&peer, &swap, &glyphs, .016F, capture_send, &calls);
-	assert(peer.menu_host.mode == LOCAL_MENU_RECIPES && peer.recipes.active
-		&& peer.recipes.grid == 2);
-	category = peer.recipes.category;
+	assert(!peer.recipes.station.slots_focus);
+	page = peer.recipes.station.page;
 	local_menu_host_update(&peer, &prev, &glyphs, .016F, capture_send, &calls);
-	assert(peer.menu_host.mode == LOCAL_MENU_RECIPES && peer.recipes.category
-		== (category + RECIPE_CATALOG_CATEGORIES - 1) % RECIPE_CATALOG_CATEGORIES);
+	assert(peer.recipes.station.page == (page + RECIPE_STATION_PAGES - 1) % RECIPE_STATION_PAGES);
 	local_menu_host_update(&peer, &swap, &glyphs, .016F, capture_send, &calls);
-	assert(peer.menu_host.mode == LOCAL_MENU_CONTAINER && !peer.recipes.active);
+	assert(peer.recipes.station.slots_focus);
 	assert(!calls.clicks && !calls.closes && !calls.drops);
 	inv = windowc_get_latest(&pw);
 	for(int k = 0; k < 4; k++)
@@ -1698,25 +1854,22 @@ static void test_inventory_two_pages(void) {
 	struct container_input lost = {.suspended = true, .page_swap = true};
 	local_menu_host_update(&peer, &lost, &glyphs, .016F, capture_send, &calls);
 	local_menu_host_update(&peer, &idle, &glyphs, .016F, capture_send, &calls);
-	assert(peer.menu_host.mode == LOCAL_MENU_CONTAINER);
-	/* Manual Grid shortcut: back to the page with the real 2x2, focused. */
+	assert(peer.recipes.station.slots_focus);
+	/* Split has no grid on screen: Manual Grid is the route to the real 2x2. */
 	local_menu_host_update(&peer, &swap, &glyphs, .016F, capture_send, &calls);
-	assert(peer.menu_host.mode == LOCAL_MENU_RECIPES);
 	struct container_input manual = {.quick_move = true};
 	local_menu_host_update(&peer, &manual, &glyphs, .016F, capture_send, &calls);
-	assert(peer.menu_host.mode == LOCAL_MENU_CONTAINER && !peer.manual_grid.active);
-	assert(peer.container.slots[peer.container.menu.selected].slot == INVENTORY_SLOT_CRAFTING);
+	assert(peer.menu_host.mode == LOCAL_MENU_MANUAL && peer.manual_grid.active && peer.manual_grid.grid == 2);
+	assert(peer.manual_grid.owner == &peer); /* card 13 r2: the pane owner's HUD is its hotbar row */
 	assert(!calls.clicks && !calls.closes);
-	/* Full storage + held stack: close from the Crafting page is one Close,
-	 * never blocked, no return clicks (same as the Inventory page). */
+	local_menu_host_reset(&peer); /* leave the Manual Grid (its own return is test_manual_grid_*) */
+	assert(local_menu_host_open(&peer, 1, WINDOWC_INVENTORY, 640, 240));
+	/* Full storage + held stack: one Close, never blocked, no return clicks. */
 	inv = windowc_get_latest(&pw);
 	for(size_t k = INVENTORY_SLOT_MAIN; k < INVENTORY_SIZE; k++)
 		inv->items[k] = (struct item_data) {.id = 1, .count = 64};
-	local_menu_host_update(&peer, &swap, &glyphs, .016F, capture_send, &calls);
-	assert(peer.menu_host.mode == LOCAL_MENU_RECIPES);
 	local_menu_host_update(&peer, &back, &glyphs, .016F, capture_send, &calls);
 	assert(calls.closes == 1 && !calls.clicks && !local_menu_host_active(&peer));
-	/* And from the Inventory page. */
 	assert(local_menu_host_open(&peer, 1, WINDOWC_INVENTORY, 640, 240));
 	inv = windowc_get_latest(&pw);
 	inv->picked_item = (struct item_data) {.id = 3, .count = 7};
@@ -1724,15 +1877,12 @@ static void test_inventory_two_pages(void) {
 	assert(calls.closes == 2 && !calls.clicks && !local_menu_host_active(&peer));
 	peer.windows[WINDOWC_INVENTORY] = NULL;
 	windowc_destroy(&pw);
-	puts("PASS inventory two pages: tap swaps Inventory/Crafting with no RPC, grid and held "
-		 "stack kept, -/+ never change page, Manual Grid focuses the real 2x2, Beta close from both pages "
+	puts("PASS inventory station (card 13): PAGE_SWAP moves focus with no RPC, grid and held "
+		 "stack kept, -/+ are tabs, Manual Grid reaches the real 2x2, Beta close from both boxes "
 		 "even with full storage (full + split)");
 }
 
-/* ui-build-1026/T13: in split screen each owner has its OWN page and focus.
- * One player's page swap, tab or slot move never touches the other's, and
- * each owner's return path (Crafting -> Inventory) lands on its own last
- * focus. The Page legend glyph is resolved per owner from its own frame. */
+/* UI card 13: in split screen each owner has its OWN station page and focus. */
 static void test_two_owner_pages(void) {
 	struct client_session p1 = {0}, p2 = {0};
 	struct window_container w1, w2;
@@ -1753,42 +1903,34 @@ static void test_two_owner_pages(void) {
 	struct capture calls = {0};
 	struct container_input idle = {0}, swap = {.page_swap = true}, right = {.right = true},
 		next = {.page = true};
-	/* P1 moves focus, then swaps to Crafting and changes tab. */
 	local_menu_host_update(&p1, &right, &g1, .016F, capture_send, &calls);
 	local_menu_host_update(&p1, &idle, &g1, .016F, capture_send, &calls);
-	size_t p1_focus = p1.container.menu.selected, p2_focus = p2.container.menu.selected;
+	size_t p1_focus = p1.recipes.station.menu.selected, p2_focus = p2.recipes.station.menu.selected;
 	assert(p1_focus != p2_focus);
 	local_menu_host_update(&p1, &swap, &g1, .016F, capture_send, &calls);
-	assert(p1.menu_host.mode == LOCAL_MENU_RECIPES && p1.recipes.active);
-	uint8_t tab = p1.recipes.category;
+	assert(!p1.recipes.station.slots_focus);
+	unsigned tab = p1.recipes.station.page;
 	local_menu_host_update(&p1, &next, &g1, .016F, capture_send, &calls);
-	assert(p1.recipes.category == (tab + 1) % RECIPE_CATALOG_CATEGORIES);
-	/* P2 is untouched: still Inventory, same focus, no crafting state. */
-	assert(p2.menu_host.mode == LOCAL_MENU_CONTAINER && !p2.recipes.active
-		&& p2.container.menu.selected == p2_focus);
-	/* P2 pages on its own while P1 stays on Crafting. */
+	assert(p1.recipes.station.page == (tab + 1) % RECIPE_STATION_PAGES);
+	assert(p2.recipes.station.slots_focus && p2.recipes.station.page == 0
+		&& p2.recipes.station.menu.selected == p2_focus);
 	local_menu_host_update(&p2, &swap, &g2, .016F, capture_send, &calls);
-	assert(p2.menu_host.mode == LOCAL_MENU_RECIPES && p1.menu_host.mode == LOCAL_MENU_RECIPES);
-	assert(p2.recipes.category == 0 && p1.recipes.category == (tab + 1) % RECIPE_CATALOG_CATEGORIES);
-	/* Return paths: each lands on its own Inventory page and own focus. */
+	assert(!p2.recipes.station.slots_focus && !p1.recipes.station.slots_focus);
 	local_menu_host_update(&p1, &swap, &g1, .016F, capture_send, &calls);
-	assert(p1.menu_host.mode == LOCAL_MENU_CONTAINER && p1.container.menu.selected == p1_focus);
-	assert(p2.menu_host.mode == LOCAL_MENU_RECIPES);
+	assert(p1.recipes.station.slots_focus && p1.recipes.station.menu.selected == p1_focus);
 	local_menu_host_update(&p2, &swap, &g2, .016F, capture_send, &calls);
-	assert(p2.menu_host.mode == LOCAL_MENU_CONTAINER && p2.container.menu.selected == p2_focus);
-	/* Swapping back to Crafting remembers each owner's own tab. */
+	assert(p2.recipes.station.slots_focus && p2.recipes.station.menu.selected == p2_focus);
 	local_menu_host_update(&p1, &swap, &g1, .016F, capture_send, &calls);
-	assert(p1.recipes.category == (tab + 1) % RECIPE_CATALOG_CATEGORIES);
+	assert(p1.recipes.station.page == (tab + 1) % RECIPE_STATION_PAGES);
 	assert(!calls.clicks && !calls.closes && !calls.drops);
 	local_menu_host_reset(&p1); local_menu_host_reset(&p2);
 	p1.windows[WINDOWC_INVENTORY] = p2.windows[WINDOWC_INVENTORY] = NULL;
 	windowc_destroy(&w1); windowc_destroy(&w2);
-	puts("PASS two owner pages: P1/P2 own page, tab and focus; return paths land on each owner's focus; per-owner Page glyph");
+	puts("PASS two owner stations: P1/P2 own page, tab and focus; per-owner Page glyph");
 }
 
-/* Sol review 10-31 items 1 + 2: the bottom row's "Crafting" (Inventory page)
- * and "Inventory" (Crafting page) cells are page swaps when CLICKED, through
- * local_menu_host_update, whose page_swap test runs before the step. */
+/* UI card 13: the station's hint row has no page-swap cell (the T12 pages
+ * are gone); a pointer press anywhere on the strip clicks no slot. */
 static void test_split_row_page_swap_clicks(void) {
 	struct client_session p1 = {0};
 	struct window_container w1;
@@ -1801,67 +1943,47 @@ static void test_split_row_page_swap_clicks(void) {
 	remote.glyphs[IB_GUI_SPLIT] = 1; remote.glyphs[IB_INVENTORY] = 2;
 	struct container_glyphs g; container_compact_player_glyphs(&g, &remote);
 	struct input_player_frame frame; container_compact_glyph_frame(&g, &frame);
-	struct gutil_hint_row row; enum container_row_action actions[CONTAINER_ROW_ITEMS];
-	int n = container_row_layout(CONTAINER_ROW_INVENTORY, false, false, &frame, 0, 0, 640, 240, &row, actions);
-	int cell = -1;
-	for(int k = 0; k < n; k++) if(actions[k] == CONTAINER_ROW_PAGE_SWAP) cell = k;
-	assert(cell >= 0 && "the split inventory row has no Crafting cell");
-	struct gutil_button_bounds cr = row.cells[cell].rect;
+	struct gutil_hint_row row; uint8_t acts[8];
+	for(int side = 0; side < 2; side++) {
+		p1.recipes.station.slots_focus = side;
+		int n = recipe_station_row_probe(&p1.recipes, &frame, false, &row, acts);
+		for(int k = 0; k < n; k++)
+			assert(strcmp(row.cells[k].label, "Crafting") && strcmp(row.cells[k].label, "Inventory"));
+	}
 	struct capture calls = {0};
-	struct container_input hover = {.pointer_valid = true, .pointer_x = cr.x + cr.width / 2.0F,
-		.pointer_y = cr.y + cr.height / 2.0F};
-	local_menu_host_update(&p1, &hover, &g, .016F, capture_send, &calls);
-	struct container_input click = hover; click.pick = true;
-	assert(!container_compact_row_page_swap(&p1.container, &w1, &g, &hover));
-	assert(container_compact_row_page_swap(&p1.container, &w1, &g, &click));
-	local_menu_host_update(&p1, &click, &g, .016F, capture_send, &calls);
-	assert(p1.menu_host.mode == LOCAL_MENU_RECIPES && p1.recipes.active
-		   && "item 1: the Crafting cell click was eaten");
-	assert(!calls.clicks && !calls.closes && !calls.drops);
-	/* Crafting page: the row's Inventory cell leads the row (TV-safe edge +
-	 * pad); a click on it is the swap back. */
-	struct container_input idle = {0};
-	local_menu_host_update(&p1, &idle, &g, .016F, capture_send, &calls);
-	float ix = gutil_hint_row_margin(640) + GUTIL_HINT_PAD + 4.0F;
 	float iy = 240 - GUTIL_HINT_BOTTOM_SPLIT - GUTIL_HINT_STRIP_H / 2.0F;
-	struct container_input ihover = {.pointer_valid = true, .pointer_x = ix, .pointer_y = iy};
-	struct container_input iclick = ihover; iclick.pick = true;
-	local_menu_host_update(&p1, &ihover, &g, .016F, capture_send, &calls); /* pointer takes focus */
-	assert(!recipe_browser_row_page_swap(&p1.recipes, &g, &ihover, 640, 240));
-	assert(recipe_browser_row_page_swap(&p1.recipes, &g, &iclick, 640, 240));
-	local_menu_host_update(&p1, &ihover, &g, .016F, capture_send, &calls);
-	local_menu_host_update(&p1, &iclick, &g, .016F, capture_send, &calls);
-	assert(p1.menu_host.mode == LOCAL_MENU_CONTAINER && !p1.recipes.active
-		   && "item 2: the Inventory cell is not a clickable action");
-	assert(!calls.clicks && !calls.closes && !calls.drops);
-	/* A click elsewhere on the strip is not a swap. */
-	struct container_input blank = {.pointer_valid = true, .pointer_x = 600, .pointer_y = iy, .pick = true};
-	assert(!container_compact_row_page_swap(&p1.container, &w1, &g, &blank));
+	for(float x = 40; x < 600; x += 40) {
+		struct container_input hover = {.pointer_valid = true, .pointer_x = x, .pointer_y = iy};
+		struct container_input click = hover; click.pick = true;
+		local_menu_host_update(&p1, &hover, &g, .016F, capture_send, &calls);
+		local_menu_host_update(&p1, &click, &g, .016F, capture_send, &calls);
+		if(!local_menu_host_active(&p1)) break; /* the Close cell */
+	}
+	assert(!calls.clicks && !calls.drops);
 	local_menu_host_reset(&p1);
 	p1.windows[WINDOWC_INVENTORY] = NULL;
 	windowc_destroy(&w1);
-	puts("PASS split row page-swap clicks: Crafting cell opens the page, Inventory cell returns (host test reads both)");
+	puts("PASS station hint row (split): no page-swap cell; strip presses click no slot");
 }
 
-/* The same for player 1's FULL Crafting page (screen_inventory): the row's
- * Inventory cell click returns to the Inventory page. */
 static void test_full_crafting_row_inventory_click(void) {
+	/* UI card 13: the full screen's row has no Inventory/Crafting cell any
+	 * more; a settled press on the strip's left end clicks nothing. */
 	struct recipe_browser* b = &gstate.players[0].recipes;
 	px = py = -1;
 	screen_set(&screen_inventory);
 	drain();
 	frame(&screen_inventory, "", 0.016F);
-	page_tap(&screen_inventory);
-	assert(b->active && b->grid == 2);
 	px = gutil_hint_row_margin(640) + GUTIL_HINT_PAD + 4;
 	py = 480 - GUTIL_HINT_BOTTOM_FULL - GUTIL_HINT_STRIP_H / 2;
 	frame(&screen_inventory, "", 0.016F); px += 1; frame(&screen_inventory, "", 0.016F);
 	press(&screen_inventory, " ");
 	struct capture c = drain();
-	assert(!b->active && "item 2 (full): the Inventory cell click did not return to Inventory");
-	assert(!c.clicks && !c.closes && !c.drops);
+	assert(b->station.open && !c.clicks && !c.drops);
 	px = py = -1;
-	puts("PASS full Crafting page: the row's Inventory cell click returns to Inventory");
+	press(&screen_inventory, "E");
+	drain();
+	puts("PASS full station row: no page cell, a strip press clicks nothing");
 }
 
 /* T13 fix r1 (Sol review): on the split Crafting page the variant chevrons
@@ -1902,6 +2024,7 @@ static void test_split_crafting_hit_targets(void) {
 
 int main(void) {
 	test_inventory_portrait_look();
+	test_creative_and_station_portrait_look();
 	blocks_init(); items_init();
 	recipe_init();
 	test_quick_move_rules();

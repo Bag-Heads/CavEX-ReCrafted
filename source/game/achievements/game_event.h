@@ -87,6 +87,10 @@ enum game_event_kind {
 #define GE_SESSION_BEGIN 253u
 #define GE_SESSION_END 254u
 #define GE_SESSION_CHECKPOINT 255u
+/* GE_SESSION_CHECKPOINT sub: the periodic 30 s world autosave (STATS-HITCH),
+ * which may defer plain stat counters. Any other sub (0: portal / guest
+ * travel / world change) writes the stats profile as before. */
+#define GE_CHECKPOINT_AUTOSAVE 1u
 
 /* Snapshot at the producer's observation, never at drain. Host transport
  * generation zero is replaced by a process-lifetime achievement epoch.

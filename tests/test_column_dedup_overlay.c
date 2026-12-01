@@ -84,6 +84,10 @@ static void page_cow(struct server_local* s, struct server_chunk* sc) {
 	assert(c && c->view && !c->blocks && c->ownership == LOCAL_SHARED_VIEW);
 	compare(c->view, old);
 	assert(stats().pages == 1);
+	assert(stats().pages_by_plane[COLUMN_META] == 1
+		&& stats().pages_by_plane[COLUMN_IDS] == 0
+		&& stats().pages_by_plane[COLUMN_SKY] == 0
+		&& stats().pages_by_plane[COLUMN_TORCH] == 0);
 	assert(server_world_set_block_metadata_quiet(&s->worlds[0], 0, 64, 0, 0));
 	assert(stats().pages == 0); // base catches up to the still-old presentation
 	/* Negative control for the observer: an intentionally UNBARRIERED test
@@ -106,6 +110,7 @@ static void page_cow(struct server_local* s, struct server_chunk* sc) {
 	for(unsigned j = 0; j < sizeof(indices)/sizeof(*indices); j++)
 		server_id(sc, indices[j], BLOCK_GLASS);
 	assert(stats().pages == 3);
+	assert(stats().pages_by_plane[COLUMN_IDS] == 3);
 	compare(c->view, old);
 	for(unsigned j = 0; j < sizeof(indices)/sizeof(*indices); j++)
 		server_id(sc, indices[j], old->ids[indices[j]]);
@@ -116,6 +121,8 @@ static void page_cow(struct server_local* s, struct server_chunk* sc) {
 	chunk_set_light(c, 0, 0, 0, 0x73);
 	assert(sc->lighting_torch[i / 2] == old->lighting_torch[i / 2]);
 	assert(stats().pages == 2);
+	assert(stats().pages_by_plane[COLUMN_SKY] == 1
+		&& stats().pages_by_plane[COLUMN_TORCH] == 1);
 	column_backing_write_begin(sc->backing, 12, i, 1);
 	sc->lighting_torch[i / 2] = 9; sc->lighting_sky[i / 2] = 1;
 	column_backing_write_end(sc->backing, 12, i, 1);
@@ -338,6 +345,46 @@ static void physical_pool_exhaustion(struct server_chunk* sc) {
 		COLUMN_VIEW_POOL_PAGES, count - 1);
 }
 
+/* b13_s2: 1024 pooled META pages plus 58 private META-only views.
+ * 66 retained presentations model 33 two-view column equivalents (radius 4).
+ * No private allocation means its 82,176-byte Wii spill request cannot occur. */
+static void split_meta_demand(struct server_chunk* sc) {
+	struct column_view* views[66];
+	struct image* im = diverged_image(sc, 0, 0);
+	for(unsigned i = 0; i < sizeof im->metadata; i++) im->metadata[i] ^= 0x11;
+	struct column_view_stats before = stats();
+	size_t bytes = mem2_stat_alloc_bytes(), calls = mem2_stat_alloc_calls();
+	for(unsigned n = 0; n < 66; n++) {
+		views[n] = column_view_create(sc->backing, im->ids, im->metadata, im->sky, im->torch);
+		assert(views[n]);
+	}
+	struct column_view_stats after = stats();
+	fprintf(stderr, "split META demand=8448 capacity=%u pages=%u private=%u failures=%u\n",
+		COLUMN_VIEW_POOL_PAGES, after.pages, after.fallback_total - before.fallback_total,
+		after.page_failures - before.page_failures);
+	assert(after.fallback_total == before.fallback_total);
+	assert(after.private_allocs == before.private_allocs);
+	assert(after.page_failures == before.page_failures);
+	assert(after.pages == 8448 && after.pages_by_plane[COLUMN_META] == 8448);
+	assert(mem2_stat_alloc_calls() - calls == 2 + 66);
+	assert(mem2_stat_alloc_bytes() - bytes == COLUMN_VIEW_POOL_PAGES * COLUMN_VIEW_PAGE_CELLS
+		+ COLUMN_VIEW_PRIVATE_BYTES + 66 * COLUMN_VIEW_INDEX_BYTES);
+	/* Wii column slots use the same packed image plus the 256-byte guard. */
+	size_t private_request = MEM2_POOL_COLUMN_OBJECT;
+	assert(private_request == COLUMN_VIEW_PRIVATE_BYTES + 256);
+	size_t pool_growth = (COLUMN_VIEW_POOL_PAGES - 1024) * COLUMN_VIEW_PAGE_CELLS;
+	assert(pool_growth == 1900544);
+	assert(51 * private_request == 4190976);
+	assert(51 * private_request - pool_growth == 2290432);
+	for(unsigned n = 0; n < 66; n++) {
+		compare_image(views[n], im);
+		column_view_unref(views[n]);
+	}
+	free(im);
+	assert(!stats().pages && !stats().fallback_live);
+	puts("PASS split META demand: no private allocation/spill request; net carve gain 2290432 B");
+}
+
 /* Plan item 3: the SAME operation sequence at admission limits 256 and 1024
  * (pool) and 0/1 (deterministic private fallback). After EVERY operation the
  * presentation (all 81,920 packed bytes) and all four backing planes are
@@ -513,11 +560,12 @@ int main(void) {
 	page_cow(s, sc);
 	rpc_write_order(sc);
 	exhaustion(sc);
+	split_meta_demand(sc);
 	physical_pool_exhaustion(sc);
 	retire_during_fallback(sc);
 	_Static_assert(COLUMN_VIEW_POOL_PAGES >= 1024, "limit 1024 must be admissible");
 	{
-		const unsigned limits[] = {256, 1024, 0, 1};
+		const unsigned limits[] = {256, 1024, COLUMN_VIEW_POOL_PAGES, 0, 1};
 		for(unsigned k = 0; k < sizeof limits / sizeof *limits; k++)
 			limit_equivalence(sc, limits[k]);
 	}
@@ -531,5 +579,13 @@ int main(void) {
 	column_dedup_prefix_equiv();
 	column_backing_test_counts(&made, &freed, &refs);
 	assert(made == freed && refs == 0);
+	{
+		struct column_view_stats counts = stats();
+		for(unsigned plane = 0; plane < 4; plane++) assert(counts.pages_by_plane[plane] == 0);
+		assert(counts.page_takes > 1024 && counts.page_takes == counts.page_returns);
+		assert(counts.private_allocs > 0 && counts.private_allocs == counts.private_frees);
+		printf("PASS SP8 overlay census: %u page takes == returns, %u private allocations == frees\n",
+			counts.page_takes, counts.private_allocs);
+	}
 	return 0;
 }

@@ -20,12 +20,12 @@ from pathlib import Path
 
 
 PAYLOADS = {
-    "sd:/cw_boot_trace.txt": (
+    "sd:/apps/cavex-recrafted/cw_boot_trace.txt": (
         b"phase=wii_after_fat build=abc run_id=previous "
         b"profile=heartbeat_selftest\n"
     ),
-    "sd:/hang_report.txt": b"previous hang report\nphase=WDM_LIGHTING\n",
-    "sd:/fbguard_report.txt": b"previous fbguard report\n",
+    "sd:/apps/cavex-recrafted/hang_report.txt": b"previous hang report\nphase=WDM_LIGHTING\n",
+    "sd:/apps/cavex-recrafted/fbguard_report.txt": b"previous fbguard report\n",
     "sd:/lighting_bench.txt": (
         b"bench_lighting_budget: budget=4096 iters=200 avg_slice_us=333.25 "
         b"ns_per_pop=81.36 avg_light_writes=2716.0 grid=48x96x48\n"
@@ -102,9 +102,9 @@ def start_stage_server(events: list[str]):
                 "exists": False,
                 "bytes": 0,
             },
-            {"path": "sd:/apps/CavEX/boot.dol", "exists": False, "bytes": 0},
+            {"path": "sd:/apps/cavex-recrafted/boot.dol", "exists": False, "bytes": 0},
             {
-                "path": "sd:/apps/CavEX/cw_run_args.txt",
+                "path": "sd:/apps/cavex-recrafted/cw_run_args.txt",
                 "exists": False,
                 "bytes": 0,
             },
@@ -318,13 +318,13 @@ def main() -> int:
 
     expected_events = [
         "manifest",
-        "fetch sd:/cw_boot_trace.txt",
-        "fetch sd:/hang_report.txt",
-        "fetch sd:/fbguard_report.txt",
+        "fetch sd:/apps/cavex-recrafted/cw_boot_trace.txt",
+        "fetch sd:/apps/cavex-recrafted/hang_report.txt",
+        "fetch sd:/apps/cavex-recrafted/fbguard_report.txt",
         "fetch sd:/lighting_bench.txt",
         "auth",
-        "stage sd:/apps/CavEX/boot.dol",
-        "stage sd:/apps/CavEX/cw_run_args.txt",
+        "stage sd:/apps/cavex-recrafted/boot.dol",
+        "stage sd:/apps/cavex-recrafted/cw_run_args.txt",
         "runprep",
         "run",
     ]
@@ -340,13 +340,13 @@ def main() -> int:
     mailbox = repo / "tmp" / "wii_runs" / effective_run_id / "stage_mailbox"
     assert (mailbox / "stage_manifest_before_run.json").exists()
     assert (mailbox / "previous_cw_boot_trace.txt").read_bytes() == PAYLOADS[
-        "sd:/cw_boot_trace.txt"
+        "sd:/apps/cavex-recrafted/cw_boot_trace.txt"
     ]
     assert (mailbox / "previous_hang_report.txt").read_bytes() == PAYLOADS[
-        "sd:/hang_report.txt"
+        "sd:/apps/cavex-recrafted/hang_report.txt"
     ]
     assert (mailbox / "previous_fbguard_report.txt").read_bytes() == PAYLOADS[
-        "sd:/fbguard_report.txt"
+        "sd:/apps/cavex-recrafted/fbguard_report.txt"
     ]
     assert (mailbox / "previous_lighting_bench.txt").read_bytes() == PAYLOADS[
         "sd:/lighting_bench.txt"

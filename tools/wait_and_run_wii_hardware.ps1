@@ -135,7 +135,7 @@ if(-not $SkipProvision) {
     Write-Host "[provision] SD detected at $resolvedSd"
 
     # Close the "stale cw_run_args.txt" sentinel leak (2026-08-17): stage_wii_dol.ps1
-    # writes sd:/apps/CavEX/cw_run_args.txt over the CWSTAGE3 network protocol for
+    # writes sd:/apps/cavex-recrafted/cw_run_args.txt over the CWSTAGE3 network protocol for
     # EVERY staged run, and nothing in that network pipeline ever removes it -- main.c
     # reads it unconditionally on every boot (both sd-path conventions below), so a
     # card that finishes a hw-run session and then goes back to normal play (or a bare
@@ -165,7 +165,7 @@ if(-not $SkipProvision) {
     # args with that round's own fresh, intended content, so nothing leaks there. What
     # this closes is the LAST staged run's args surviving into normal play; that is
     # exactly cleared the next time the card comes back through here.
-    foreach($cwRunArgsRel in @("cw_run_args.txt", "apps\CavEX\cw_run_args.txt")) {
+    foreach($cwRunArgsRel in @("cw_run_args.txt", "apps\cavex-recrafted\cw_run_args.txt")) {
         $cwRunArgsPath = Join-Path $resolvedSd $cwRunArgsRel
         if(Test-Path -LiteralPath $cwRunArgsPath) {
             Remove-Item -LiteralPath $cwRunArgsPath -Force

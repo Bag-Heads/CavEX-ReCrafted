@@ -19,6 +19,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../source/game/menu_autopilot_script.h"
@@ -144,6 +145,19 @@ struct mock_engine {
 	int texpacks_rows, texpacks_sel, texpacks_pending;
 	bool texpacks_apply_focus, texpacks_busy, texpacks_click_applies;
 	int texpacks_row_clicks;
+	/* WALKER-REAL: what the SCREEN counted (screen_texpacks_row_presses /
+	 * _pressed_row). click_dropped: the console never registers the click
+	 * (nothing changes, nothing is counted). press_wrong_row: the press
+	 * lands, but on the other row's card, and selects nothing. */
+	unsigned texpacks_presses;
+	int texpacks_pressed_row;
+	bool texpacks_click_dropped, texpacks_press_wrong_row;
+	/* WALKER-REAL r2, the opt-in pack legs: the row of the pack in use
+	 * (screen_texpacks_active_row; starts on the default, row 0).
+	 * apply_dropped: the D-pad A never registers. apply_refused: the press
+	 * lands and is counted, but the switch fails and the old pack stays. */
+	int texpacks_active;
+	bool texpacks_apply_dropped, texpacks_apply_refused;
 	/* Sol T15 review: the ring drifts from Apply to another strip button
 	 * `texpacks_focus_drift` ticks after the pick (selection/pending kept). */
 	int texpacks_focus_drift, texpacks_drift_ticks;
@@ -174,6 +188,45 @@ struct mock_engine {
 	bool cworld_saw_creative; /* the selector reached Creative at least once */
 	bool cworld_created_creative; /* the world was submitted while creative */
 	bool sign_autopilot_would_open; /* test toggles: does the "existing autopilot" pulse succeed this run? */
+	/* UI card 16: the sign editor model (see mock_apply's SIGN block).
+	 * sign_row is stored as row - 1 so a zeroed mock opens on row 1 col 0. */
+	int sign_row, sign_col, sign_typed, sign_last_key, sign_saved;
+	int sign_prompts, sign_prompt_ticks, sign_clean_cancels, sign_cancel_key;
+	bool sign_prompt;
+	/* WALKER-REAL r2: what the EDITOR reports (screen.h screen_sign_*).
+	 * sign_saves: saves it counted; sign_saved_sig: the text of the last.
+	 * click_dropped: the console never registers the typing click.
+	 * save_loses_text: Done closes the editor but what was saved is not the
+	 * typed text (the server kept another). */
+	unsigned sign_saves, sign_saved_sig;
+	bool sign_click_dropped, sign_save_loses_text;
+	/* WALKER-SIGN-B: the r20 full-screen editor. sign_line_focus: the
+	 * highlight is on Prev line (1) / Next line (2) instead of a key;
+	 * sign_line: the line being edited (0 = "Line 1 of 4");
+	 * sign_line_presses: A presses that landed on a line button (the real-Wii
+	 * failure: the "Done" press on Next line); sign_other_clicks: A on a tab,
+	 * Space, Backspace or the case key. Fault toggles: the editor reports no
+	 * focus model once a key was typed; D-pad presses are dropped after the
+	 * prompt; Back leaves the highlight on Next line. */
+	int sign_line_focus, sign_line, sign_line_presses, sign_other_clicks;
+	/* WALKER-SIGN-B: the inventory opens with the focus on the RECIPE box
+	 * (where A crafts) instead of on the slots. */
+	bool inv_opens_on_recipes;
+	/* WALKER-CREATIVE: the full-screen Creative picker (screen_ingame.c
+	 * opens it instead of the inventory in a Creative world). Tabs 0..5 are
+	 * catalogue groups (entry 0 of group g is item 1 + g), tab 6 the
+	 * Inventory tab (focus = a wire slot; opens on bag slot 9, Up from the
+	 * bag's top row = the armour cell above it, boots 8). pk_takes: Takes
+	 * the picker counted; pk_free: empty hotbar + bag slots; pk_held[g]:
+	 * slots holding group g's item. Fault toggles: Takes never land; the tab
+	 * keys do nothing; the picker opens with no free slot. */
+	int pk_tab, pk_slot, pk_free, pk_take_id;
+	unsigned pk_takes;
+	int pk_held[6];
+	int pk_tab_moves, pk_closes, pk_inv_clicks;
+	bool pk_take_lost, pk_tab_dead, pk_full;
+	bool sign_blind_after_edit, sign_nav_dropped_after_prompt,
+		sign_back_lands_on_line;
 	bool home_pressed_on_title;	 /* regression guard: HOME on title quits the real game */
 	bool pointer_target_off_sworld; /* regression guard: pointer asserted while NOT on select-world */
 	bool block_sworld_create; /* test toggles: simulate the Create button never responding */
@@ -241,10 +294,12 @@ struct mock_engine {
 	 * Select World's strip in VISUAL order (screen_select_world.c's
 	 * sworld_focus_order): Play / Create / Rename / Delete / Cancel, with
 	 * Play, Rename and Delete enabled only while a row is selected. The
-	 * Multiplayer strip is in ENUM order (its focus_step walks that): Join /
-	 * Direct / Add / Edit / Delete / Refresh / Back, with Join, Edit, Delete
-	 * and Refresh row-gated. LEFT/RIGHT skip disabled buttons and CLAMP at
-	 * both ends on both screens. */
+	 * Multiplayer screen is UI card 05's Join tab (screen_multiplayer_setup.c
+	 * mps_navigate): tabs / Player name / the server rows / the Add row /
+	 * Direct connect - Edit server... - Back, where "Edit server..."
+	 * (MENU_AP_MPS_OPTIONS) is row-gated and opens the Edit server form
+	 * directly. There is no Options modal and no Join / Edit / Delete /
+	 * Refresh focus. */
 	int world_rows;	   /* rows in the world list */
 	int sworld_sel;	   /* selected row */
 	int sworld_slot;   /* enum menu_ap_sworld_focus */
@@ -252,7 +307,6 @@ struct mock_engine {
 	int server_rows;   /* saved servers */
 	int mps_sel;
 	int mps_slot;	   /* enum menu_ap_mps_focus */
-	bool mps_options_open;
 	int mps_view;	   /* enum menu_ap_mps_view */
 	bool world_deleted;	  /* the confirm answered YES -- must never happen */
 	bool sub_editor_saved; /* a sub-editor was left by Save, not by Close */
@@ -286,8 +340,55 @@ struct mock_engine {
 	 * about. */
 	bool sworld_swallow_list_right;
 	bool mps_swallow_list_right;
-	bool mps_swallow_join_right;
+	/* Direct connect stops honouring RIGHT: "Edit server..." is unreachable
+	 * on a card that HAS a server, which must fail by name, never skip. */
+	bool mps_swallow_direct_right;
 };
+
+/* WALKER-SIGN-B: the r20 full-screen sign editor's rectangles, relative to
+ * the keyboard frame (screen_sign.c sign_layout + widget_osk.h OSK_KB20_*).
+ * row -1 = Prev line (col 0) / Next line (col 1), above the key-set tabs;
+ * row 0 = Letters | Numbers | Symbols; rows 1..3 = ten 50x34 keys; row 4 =
+ * the utility row, DRAWN as ABC (col 4) | Space (0) | Backspace (1) | Done
+ * (2) | Cancel (3). */
+static int mock_sign_cols(int row) {
+	return row == -1 ? 2 : row == 0 ? 3 : row == 4 ? 5 : 10;
+}
+static void mock_sign_rect(int row, int col, int* x, int* y, int* w, int* h) {
+	static const int ux[5] = {65, 221, 356, 437, 0};
+	static const int uw[5] = {153, 132, 78, 90, 62};
+	if(row == -1)
+		*x = 256 + 136 * col, *y = -46, *w = 132, *h = 36;
+	else if(row == 0)
+		*x = 108 * col, *y = 0, *w = 104, *h = 26;
+	else if(row == 4)
+		*x = ux[col], *y = 147, *w = uw[col], *h = 36;
+	else
+		*x = 53 * col, *y = 32 + 37 * (row - 1), *w = 50, *h = 34;
+}
+/* widget_osk.c sign_step_geom: the nearest key in the pressed direction
+ * (vertical = nearest row, then nearest centre; horizontal = same row only);
+ * edges stop. */
+static void mock_sign_step(int* row, int* col, int dx, int dy) {
+	int hx, hy, hw, hh, best_r = -1, best_c = -1;
+	long score = 0x7FFFFFFFL;
+	mock_sign_rect(*row, *col, &hx, &hy, &hw, &hh);
+	for(int r = 0; r < 5; r++)
+		for(int c = 0; c < mock_sign_cols(r); c++) {
+			int x, y, w, h;
+			if(r == *row && c == *col)
+				continue;
+			mock_sign_rect(r, c, &x, &y, &w, &h);
+			int vx = (x * 2 + w) - (hx * 2 + hw), vy = y - hy;
+			if((dx && (vy || vx * dx <= 0)) || (dy && vy * dy <= 0))
+				continue;
+			long cost = dy ? (long)abs(vy) * 2048 + abs(vx) : abs(vx);
+			if(cost < score)
+				score = cost, best_r = r, best_c = c;
+		}
+	if(best_r >= 0)
+		*row = best_r, *col = best_c;
+}
 
 static void mock_reset(struct mock_engine* m, bool sign_autopilot_would_open) {
 	memset(m, 0, sizeof(*m));
@@ -301,19 +402,18 @@ static void mock_reset(struct mock_engine* m, bool sign_autopilot_would_open) {
 	m->world_rows = 3;
 	m->server_rows = 1;
 	m->sworld_slot = MENU_AP_SWORLD_LIST;
-	m->mps_slot = MENU_AP_MPS_TAB_JOIN;
+	m->mps_slot = MENU_AP_MPS_LIST;
 	m->mps_view = MENU_AP_MPS_VIEW_MAIN;
 	m->texpacks_rows = 2;
 	m->texpacks_pending = -1;
+	m->texpacks_pressed_row = -1;
 	m->cworld_committed = 0x5eedu;
 }
 
 /* screen_texturepacks.c screen_texpacks_* as the walker reads them. */
 static int mock_texpacks_pick_row(const struct mock_engine* m) {
-	int sel = m->texpacks_sel;
-	if(sel + 1 < m->texpacks_rows)
-		return sel + 1;
-	return sel > 0 ? sel - 1 : sel;
+	/* r20 (menu_autopilot.c): the pick aims at the selected row */
+	return m->texpacks_sel;
 }
 
 /* screen_cworld_focus_target(): the mock's ring (0 name, 1 mode, 2 seed,
@@ -369,22 +469,78 @@ static struct menu_ap_observation mock_observe(const struct mock_engine* m) {
 	bool tp = m->screen == MENU_AP_SCREEN_TEXTUREPACKS;
 	obs.texpacks_rows = m->texpacks_rows;
 	obs.texpacks_selected = m->texpacks_sel;
-	obs.texpacks_focused_row = m->texpacks_apply_focus || m->texpacks_other_button
-		? -1 : m->texpacks_sel;
-	obs.texpacks_apply_focused = m->texpacks_apply_focus;
+	/* r20 Texture packs (lane 3): no Apply button. The highlight is the
+	 * selected row unless it drifted to a button; "pending selected" = the
+	 * selected row is the pack last chosen here, or (nothing chosen yet) the
+	 * pack in use, row 0. */
+	obs.texpacks_focused_row = m->texpacks_other_button ? -1 : m->texpacks_sel;
+	obs.texpacks_apply_focused = false;
 	obs.texpacks_apply_enabled
 		= m->texpacks_pending >= 0 && m->texpacks_pending != 0 && !m->texpacks_busy;
-	obs.texpacks_pending_selected = m->texpacks_pending == m->texpacks_sel;
+	obs.texpacks_pending_selected = m->texpacks_pending == m->texpacks_sel
+		|| (m->texpacks_pending < 0 && m->texpacks_sel == 0);
 	obs.texpacks_busy = m->texpacks_busy;
 	obs.texpacks_pick_row = tp ? mock_texpacks_pick_row(m) : -1;
+	obs.texpacks_row_presses = m->texpacks_presses;
+	obs.texpacks_pressed_row = m->texpacks_pressed_row;
+	obs.texpacks_active_row = m->texpacks_active;
+	/* the sign editor: a blank sign, then one cell per typed key */
+	bool sg = m->screen == MENU_AP_SCREEN_SIGN;
+	/* WALKER-SIGN-B: the editor's own focus model (the highlight and Done) */
+	if(sg && !m->sign_prompt && !(m->sign_blind_after_edit && m->sign_typed)) {
+		int row = m->sign_row + 1, col = m->sign_col;
+		if(m->sign_line_focus) {
+			mock_sign_rect(-1, m->sign_line_focus - 1, &obs.sign_focus_x,
+						   &obs.sign_focus_y, &obs.sign_focus_w,
+						   &obs.sign_focus_h);
+			obs.sign_focus_kind = MENU_AP_SIGN_FOCUS_LINE;
+		} else {
+			mock_sign_rect(row, col, &obs.sign_focus_x, &obs.sign_focus_y,
+						   &obs.sign_focus_w, &obs.sign_focus_h);
+			obs.sign_focus_kind = row >= 1 && row <= 3 ? MENU_AP_SIGN_FOCUS_CHAR
+				: row == 4 && col == 2 ? MENU_AP_SIGN_FOCUS_DONE
+				: MENU_AP_SIGN_FOCUS_KEY;
+		}
+		mock_sign_rect(4, 2, &obs.sign_done_x, &obs.sign_done_y,
+					   &obs.sign_done_w, &obs.sign_done_h);
+	}
+	obs.sign_text_sig = sg ? 100u + (unsigned)m->sign_typed : 0u;
+	obs.sign_text_cells = sg ? m->sign_typed : -1;
+	obs.sign_prompt_open = sg && m->sign_prompt;
+	obs.sign_saves = m->sign_saves;
+	obs.sign_saved_sig = m->sign_saved_sig;
 	obs.cworld_focus = mock_cworld_focus(m);
 	obs.cworld_details_open = m->cworld_details;
+	/* UI card 04: the seed editor is card 03's shared keyboard. DESIGN-BUILD
+	 * 11-22 (lane 2): the NAME editor (row 0) is the r21 world-name keyboard. */
 	obs.cworld_osk_profile = !m->cworld_modal ? -1
-		: m->cworld_edit_row == 2 ? MENU_AP_OSK_PROFILE_CREATE_SEED
-								  : MENU_AP_OSK_PROFILE_CREATE_NAME;
+		: m->cworld_edit_row == 0 ? MENU_AP_OSK_PROFILE_NAME20
+								  : MENU_AP_OSK_PROFILE_DEFAULT;
 	obs.cworld_osk_target = m->cworld_modal ? m->cworld_osk_target : -1;
 	obs.cworld_text_sig = m->cworld_committed + (unsigned)m->cworld_draft;
 	obs.inv_page = m->screen == MENU_AP_SCREEN_INVENTORY ? m->inv_page : -1;
+	/* WALKER-CREATIVE: screen_creative_picker_walk_view's answers. */
+	bool pk = m->screen == MENU_AP_SCREEN_CREATIVE_PICKER;
+	obs.picker_tab = pk ? m->pk_tab : -1;
+	obs.picker_tabs = pk ? 7 : -1;
+	obs.picker_cell = pk && m->pk_tab < 6 ? 0 : -1;
+	obs.picker_item = pk && m->pk_tab < 6 ? 1 + m->pk_tab : 0;
+	obs.picker_slot = pk && m->pk_tab == 6 ? m->pk_slot : -1;
+	obs.picker_slot_x = obs.picker_slot < 0 ? -1 : 164;
+	obs.picker_slot_y = obs.picker_slot < 0 ? -1
+		: m->pk_slot >= 5 && m->pk_slot <= 8 ? 101 + 24 * (m->pk_slot - 5)
+											 : 201;
+	obs.picker_slot_w = obs.picker_slot < 0 ? 0
+		: m->pk_slot >= 5 && m->pk_slot <= 8 ? 24 : 36;
+	obs.picker_armour_x = obs.picker_slot < 0 ? -1 : 164;
+	obs.picker_armour_y = obs.picker_slot < 0 ? -1 : 101;
+	obs.picker_armour_w = obs.picker_slot < 0 ? 0 : 24;
+	obs.picker_armour_h = obs.picker_slot < 0 ? 0 : 96;
+	obs.picker_takes = pk ? m->pk_takes : 0;
+	obs.picker_take_id = pk && m->pk_takes ? m->pk_take_id : -1;
+	obs.picker_free_slots = pk ? m->pk_free : -1;
+	obs.picker_item_slots = pk && m->pk_tab < 6 ? m->pk_held[m->pk_tab] : 0;
+	obs.picker_take_slots = pk && m->pk_takes ? m->pk_held[m->pk_take_id - 1] : 0;
 	obs.inv_tab = obs.inv_page == 1 ? m->inv_tab : -1;
 	obs.cworld_create_ready = m->screen == MENU_AP_SCREEN_CREATE_WORLD
 		&& !m->cworld_modal && m->cworld_focus == 3 && !m->cworld_block_create;
@@ -436,6 +592,17 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 			}
 		}
 	}
+	/* UI card 04: cworld_mode_skew's delayed flip lands on the NEXT tick,
+	 * pressed or not (the real input edge is seen one frame later). */
+	if(m->cworld_left_pending && m->screen == MENU_AP_SCREEN_CREATE_WORLD
+	   && !m->cworld_modal) {
+		m->cworld_left_pending = false;
+		if(m->cworld_focus == 1)
+			m->cworld_mode ^= 1;
+	}
+
+	if(m->screen == MENU_AP_SCREEN_SIGN && m->sign_prompt)
+		m->sign_prompt_ticks++; /* UI card 16: the prompt's time on screen */
 
 	if(!out->press)
 		return;
@@ -496,16 +663,36 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 			m->texpacks_apply_focus = false;
 		} else if(out->button == IB_GUI_CLICK
 				  && out->pointer_target == MENU_AP_PT_TEXPACKS_ROW) {
-			/* T01/T06: ONE click on a row SELECTS it, sets the pending
-			 * choice, and puts the ring on Apply when Apply is enabled. */
+			/* r20: ONE click on a row USES that pack at once. A row other
+			 * than the pack in use (row 0) starts a reload, as the real
+			 * screen does; the pack in use reloads nothing. */
+			if(m->texpacks_click_dropped)
+				return; /* WALKER-REAL: the click never reached the screen */
+			if(m->texpacks_press_wrong_row) {
+				m->texpacks_presses++;
+				m->texpacks_pressed_row = out->pointer_row + 1;
+				return;
+			}
 			m->texpacks_row_clicks++;
+			m->texpacks_presses++;
+			m->texpacks_pressed_row = out->pointer_row;
 			m->texpacks_sel = out->pointer_row;
 			m->texpacks_pending = out->pointer_row;
-			m->texpacks_apply_focus = out->pointer_row != 0;
-			if(m->texpacks_click_applies)
+			m->texpacks_apply_focus = false;
+			if(m->texpacks_click_applies || out->pointer_row != 0)
 				m->texpacks_busy = true;
-		} else if(out->button == IB_GUI_CLICK)
-			m->pack_applies++; /* deferred apply + reload; the screen stays */
+		} else if(out->button == IB_GUI_CLICK) {
+			/* D-pad A on the selected row: deferred apply + reload; the
+			 * screen stays. The screen counts the press on that row; the
+			 * pack in use changes only when the switch succeeds. */
+			if(m->texpacks_apply_dropped)
+				return; /* WALKER-REAL r2: the press never reached the screen */
+			m->pack_applies++;
+			m->texpacks_presses++;
+			m->texpacks_pressed_row = m->texpacks_sel;
+			if(!m->texpacks_apply_refused)
+				m->texpacks_active = m->texpacks_sel;
+		}
 		else if(out->button == IB_GUI_UP || out->button == IB_GUI_DOWN) {
 			m->texpacks_apply_focus = false; /* UP/DOWN take the ring back */
 			/* ...and move the SELECTION only (pending is untouched). */
@@ -554,20 +741,16 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 		 * The screen pointer never changed, so the MAIN ring is preserved. */
 		if(m->mps_view != MENU_AP_MPS_VIEW_MAIN) {
 			if(out->button == IB_INVENTORY) {
+				/* mps_return_to_main -> mps_return_focus: back on the list
+				 * (the Add row when it is empty). */
 				m->mps_view = MENU_AP_MPS_VIEW_MAIN;
-				if(m->mps_slot == MENU_AP_MPS_EDIT)
-					m->mps_options_open = true;
+				m->mps_slot = m->server_rows ? MENU_AP_MPS_LIST : MENU_AP_MPS_ADD;
 			}
 			else if(out->button == IB_GUI_CLICK)
 				m->sub_editor_saved = true; /* the ring opens on Cancel, but the leg presses nothing here */
 			return;
 		}
 		if(out->button == IB_INVENTORY) {
-			if(m->mps_options_open) {
-				m->mps_options_open = false;
-				m->mps_slot = MENU_AP_MPS_OPTIONS;
-				return;
-			}
 			m->mp_closes++;
 			if(!m->mp_close_blocked) {
 				m->screen = MENU_AP_SCREEN_TITLE;
@@ -578,52 +761,59 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 		if(out->button == IB_GUI_UP || out->button == IB_GUI_DOWN
 		   || out->button == IB_GUI_LEFT || out->button == IB_GUI_RIGHT) {
 			bool up = out->button == IB_GUI_UP, down = out->button == IB_GUI_DOWN;
-			if(m->mps_options_open) {
-				static const int modal[] = {MENU_AP_MPS_EDIT, MENU_AP_MPS_DELETE,
-					MENU_AP_MPS_REFRESH, MENU_AP_MPS_BACK};
-				if(!m->server_rows) {
-					m->mps_slot = m->mps_slot == MENU_AP_MPS_REFRESH
-						? MENU_AP_MPS_BACK : MENU_AP_MPS_REFRESH;
-					return;
+			bool left = out->button == IB_GUI_LEFT;
+			bool right = out->button == IB_GUI_RIGHT;
+			/* screen_multiplayer_setup.c mps_navigate, by meaning. */
+			if(m->mps_slot >= MENU_AP_MPS_TAB_LOAD
+			   && m->mps_slot <= MENU_AP_MPS_TAB_JOIN) {
+				if(down) m->mps_slot = MENU_AP_MPS_NAME;
+			} else if(m->mps_slot == MENU_AP_MPS_NAME) {
+				if(up) m->mps_slot = MENU_AP_MPS_TAB_JOIN;
+				else if(down) {
+					m->mps_slot = m->server_rows ? MENU_AP_MPS_LIST : MENU_AP_MPS_ADD;
+					m->mps_sel = 0;
 				}
-				int at = 0;
-				while(at < 4 && modal[at] != m->mps_slot) at++;
-				m->mps_slot = modal[(at + 1) % 4];
 			} else if(m->mps_slot == MENU_AP_MPS_LIST) {
-				int next = m->mps_sel;
-				if(up && next > 0)
-					next--;
-				if(down && next + 1 < m->server_rows)
-					next++;
-				if(next != m->mps_sel)
-					m->mps_sel = next;
-				else if(down) m->mps_slot = MENU_AP_MPS_JOIN;
-				else if(up) m->mps_slot = MENU_AP_MPS_TAB_JOIN;
-				if(out->button == IB_GUI_RIGHT && !m->mps_swallow_list_right)
-					m->mps_slot = MENU_AP_MPS_JOIN;
-			} else if(m->mps_slot == MENU_AP_MPS_TAB_JOIN) {
-				if(up) m->mps_slot = MENU_AP_MPS_NAME;
-				else if(down) m->mps_slot = m->server_rows ? MENU_AP_MPS_LIST : MENU_AP_MPS_ADD;
-			} else if(m->mps_slot == MENU_AP_MPS_NAME && down)
-				m->mps_slot = MENU_AP_MPS_TAB_JOIN;
-			else if(up && m->mps_slot >= MENU_AP_MPS_JOIN
-				&& m->mps_slot <= MENU_AP_MPS_OPTIONS)
-				m->mps_slot = m->server_rows ? MENU_AP_MPS_LIST
-										 : MENU_AP_MPS_TAB_JOIN;
-			else if(m->mps_slot == MENU_AP_MPS_JOIN)
-				m->mps_slot = out->button == IB_GUI_LEFT ? MENU_AP_MPS_DIRECT
-					: m->mps_swallow_join_right ? MENU_AP_MPS_JOIN
-					: MENU_AP_MPS_OPTIONS;
-			else if(m->mps_slot == MENU_AP_MPS_DIRECT)
-				m->mps_slot = out->button == IB_GUI_LEFT ? MENU_AP_MPS_ADD : MENU_AP_MPS_JOIN;
-			else if(m->mps_slot == MENU_AP_MPS_ADD && out->button == IB_GUI_RIGHT)
-				m->mps_slot = MENU_AP_MPS_DIRECT;
+				if(up) {
+					if(m->mps_sel > 0) m->mps_sel--;
+					else m->mps_slot = MENU_AP_MPS_NAME;
+				} else if(down) {
+					if(m->mps_sel + 1 < m->server_rows) m->mps_sel++;
+					else m->mps_slot = MENU_AP_MPS_ADD;
+				} else if(right && !m->mps_swallow_list_right)
+					m->mps_slot = MENU_AP_MPS_DIRECT;
+			} else if(m->mps_slot == MENU_AP_MPS_ADD) {
+				if(up) {
+					m->mps_slot = m->server_rows ? MENU_AP_MPS_LIST : MENU_AP_MPS_NAME;
+					if(m->server_rows) m->mps_sel = m->server_rows - 1;
+				} else if(down || right) m->mps_slot = MENU_AP_MPS_DIRECT;
+			} else {
+				/* The bottom row: Direct connect / Edit server... (only with
+				 * a saved server) / Back. UP returns to the selected server
+				 * (the Add row on an empty list); LEFT from Direct steps back
+				 * to the Add row; LEFT / RIGHT skip the disabled button and
+				 * wrap. */
+				static const int strip[3] = {MENU_AP_MPS_DIRECT,
+					MENU_AP_MPS_OPTIONS, MENU_AP_MPS_BACK};
+				int at = 0;
+				while(at < 3 && strip[at] != m->mps_slot) at++;
+				if(up)
+					m->mps_slot = m->server_rows ? MENU_AP_MPS_LIST : MENU_AP_MPS_ADD;
+				else if(left && at == 0)
+					m->mps_slot = MENU_AP_MPS_ADD;
+				else if((left || right) && at < 3
+						&& !(right && at == 0 && m->mps_swallow_direct_right)) {
+					do
+						at = (at + (left ? 2 : 1)) % 3;
+					while(strip[at] == MENU_AP_MPS_OPTIONS && !m->server_rows);
+					m->mps_slot = strip[at];
+				}
+			}
 			return;
 		}
 		if(out->button == IB_GUI_CLICK) {
 			int focus = mock_mps_focus(m);
-			if(focus == MENU_AP_MPS_LIST || focus == MENU_AP_MPS_JOIN
-			   || focus == MENU_AP_MPS_QUICK)
+			if(focus == MENU_AP_MPS_LIST)
 				m->mp_row_activated = true; /* would JOIN a server */
 			else if(focus == MENU_AP_MPS_NAME)
 				m->mps_view = MENU_AP_MPS_VIEW_NAME;
@@ -631,17 +821,13 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 				m->mps_view = MENU_AP_MPS_VIEW_DIRECT;
 			else if(focus == MENU_AP_MPS_ADD)
 				m->mps_view = MENU_AP_MPS_VIEW_ADD;
-			else if(focus == MENU_AP_MPS_OPTIONS) {
-				m->mps_options_open = true;
-				m->mps_slot = m->server_rows ? MENU_AP_MPS_EDIT : MENU_AP_MPS_REFRESH;
-			} else if(focus == MENU_AP_MPS_EDIT && m->mps_options_open) {
-				m->mps_options_open = false;
+			else if(focus == MENU_AP_MPS_OPTIONS && m->server_rows)
+				/* "Edit server...": the Edit server form, directly. The focus
+				 * the screen reports stays OPTIONS (the form does not move the
+				 * list's highlight) -- which is what broke the old two-stage
+				 * Options -> Edit route on a card with a saved server. */
 				m->mps_view = MENU_AP_MPS_VIEW_EDIT;
-			}
-			else if(focus == MENU_AP_MPS_DELETE) {
-				m->screen = MENU_AP_SCREEN_CONFIRM; /* the walker never aims here */
-				m->confirm_opens++;
-			} else if(focus == MENU_AP_MPS_BACK) {
+			else if(focus == MENU_AP_MPS_BACK) {
 				m->screen = MENU_AP_SCREEN_TITLE;
 				m->title_downs = 0;
 			}
@@ -677,7 +863,9 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 				m->confirm_opens++;
 			} else if(focus == MENU_AP_SWORLD_TAB_JOIN) {
 				m->screen = MENU_AP_SCREEN_MULTIPLAYER;
-				m->mps_slot = MENU_AP_MPS_TAB_JOIN;
+				/* mps_reset: opens on the remembered server, on the Add row
+				 * when the list is empty. */
+				m->mps_slot = m->server_rows ? MENU_AP_MPS_LIST : MENU_AP_MPS_ADD;
 				m->mp_visits++;
 			} else if(focus == MENU_AP_SWORLD_CANCEL) {
 				m->screen = MENU_AP_SCREEN_TITLE;
@@ -786,10 +974,10 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 			m->cworld_osk_target = MENU_AP_OSK_CHAR_FIRST;
 			return;
 		}
-		/* ui-build-1026 T05: the approved screen walks DOWN in Beta's field
-		 * order -- Name(0) -> Seed(2) -> Game mode(1) -> Create(3) -> Name,
-		 * and Details/Cancel(4) sit to the RIGHT of Create. RIGHT on the seed
-		 * row only moves to New seed (inert here), so it changes nothing. */
+		/* UI card 04: the locked screen walks DOWN in Beta's field order --
+		 * Name(0) -> Seed(2) -> Game mode(1) -> Create(3) -> Name (the real
+		 * screen passes its tab strip on the wrap; the mock elides it), and
+		 * Back(5) sits to the RIGHT of Create. No New seed, no Details. */
 		static const int cw_down[6] = {2, 3, 1, 0, 0, 0};
 		static const int cw_up[6] = {3, 2, 0, 1, 1, 1};
 		if(out->button == IB_GUI_DOWN && !m->cworld_swallow_down) {
@@ -800,15 +988,11 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 			m->cworld_focus = cw_up[m->cworld_focus];
 			m->cworld_seed_new = false;
 		}
-		/* Create world | Details | Cancel, no wrap; New seed RIGHT of Seed. */
-		if(out->button == IB_GUI_RIGHT && m->cworld_focus >= 3
-		   && m->cworld_focus < 5)
-			m->cworld_focus++;
-		else if(out->button == IB_GUI_LEFT && m->cworld_focus > 3)
-			m->cworld_focus--;
-		if(m->cworld_focus == 2 && (out->button == IB_GUI_RIGHT
-									|| out->button == IB_GUI_LEFT))
-			m->cworld_seed_new = out->button == IB_GUI_RIGHT;
+		/* Create world | Back, no wrap. */
+		if(out->button == IB_GUI_RIGHT && m->cworld_focus == 3)
+			m->cworld_focus = 5;
+		else if(out->button == IB_GUI_LEFT && m->cworld_focus == 5)
+			m->cworld_focus = 3;
 		/* Mode-select skew/failure simulation (2026-09-02 hardening tests):
 		 *   cworld_mode_skew: a LEFT press's effect on cworld_mode lands ONE
 		 *     TICK LATE instead of immediately -- the exact shape of the bug
@@ -823,31 +1007,23 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 		 *     still reach Creative for the capture dwell; it is the RETURN
 		 *     to Survival that never confirms, which is what the script
 		 *     must catch and fail on. */
-		if(m->cworld_left_pending) {
-			m->cworld_left_pending = false;
-			if(m->cworld_focus == 1) {
-				m->cworld_mode ^= 1;
-				if(m->cworld_mode)
-					m->cworld_saw_creative = true;
-			}
-		}
-		if(out->button == IB_GUI_LEFT && m->cworld_focus == 1) {
-			if(m->block_mode_toggle) {
-				/* swallowed permanently -- LEFT never registers */
-			} else if(m->cworld_mode_skew) {
+		/* UI card 04: A on Game mode switches the mode (LEFT/RIGHT do
+		 * nothing). The skew / block simulations now act on the RETURN press
+		 * (Creative -> Survival), as they acted on LEFT before. */
+		if(out->button == IB_GUI_CLICK && m->cworld_focus == 1) {
+			if(m->cworld_mode && m->block_mode_toggle) {
+				/* swallowed permanently -- the return never registers */
+			} else if(m->cworld_mode && m->cworld_mode_skew) {
 				m->cworld_left_pending = true; /* swallowed THIS tick only */
 			} else {
 				m->cworld_mode ^= 1;
 				if(m->cworld_mode)
 					m->cworld_saw_creative = true;
 			}
-		} else if(out->button == IB_GUI_RIGHT && m->cworld_focus == 1) {
-			m->cworld_mode ^= 1;
-			if(m->cworld_mode)
-				m->cworld_saw_creative = true;
+			return;
 		}
 		if(out->button == IB_GUI_CLICK) {
-			if(m->cworld_focus == 0 || (m->cworld_focus == 2 && !m->cworld_seed_new)) {
+			if(m->cworld_focus == 0 || m->cworld_focus == 2) {
 				m->cworld_modal = true; /* A on a text row opens the editor */
 				m->cworld_edit_row = m->cworld_focus;
 				m->cworld_osk_target = MENU_AP_OSK_CHAR_FIRST;
@@ -858,9 +1034,7 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 					m->cworld_details_opens++;
 				}
 			} else if(m->cworld_focus == 5)
-				mock_sworld_reenter(m); /* Cancel: the walker never aims here */
-			else if(m->cworld_focus == 1)
-				m->cworld_mode ^= 1;
+				mock_sworld_reenter(m); /* Back: the walker never aims here */
 			else if(m->cworld_focus == 3) {
 				m->cworld_created_creative = m->cworld_mode == 1;
 				m->screen = MENU_AP_SCREEN_INGAME;
@@ -879,9 +1053,17 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 		 * A plain IB_INVENTORY in-game is a Close with nothing to close: it
 		 * must do NOTHING, which is what test_container_legs_soft_skip's
 		 * "presses nothing in-game" assertion rests on. */
-		else if(out->button == IB_OPEN_INVENTORY) {
+		else if(out->button == IB_OPEN_INVENTORY && m->cworld_created_creative) {
+			/* WALKER-CREATIVE: screen_ingame.c, config_creative ->
+			 * screen_creative_picker (reopens on the tab it was left on) */
+			m->screen = MENU_AP_SCREEN_CREATIVE_PICKER;
+			if(!m->pk_free && !m->pk_full)
+				m->pk_free = 36;
+			if(!m->pk_slot)
+				m->pk_slot = 9;
+		} else if(out->button == IB_OPEN_INVENTORY) {
 			m->screen = MENU_AP_SCREEN_INVENTORY; /* screen_ingame.c: OPEN_INVENTORY -> screen_inventory */
-			m->inv_page = 0; /* the inventory opens on its Inventory page */
+			m->inv_page = m->inv_opens_on_recipes ? 1 : 0; /* the inventory opens on its Inventory page */
 		}
 		return;
 	}
@@ -924,9 +1106,123 @@ static void mock_apply(struct mock_engine* m, const struct menu_ap_output* out) 
 		}
 		return;
 	}
-	if(m->screen == MENU_AP_SCREEN_SIGN) {
-		if(out->button == IB_INVENTORY)
+	if(m->screen == MENU_AP_SCREEN_CREATIVE_PICKER) {
+		if(out->button == IB_INVENTORY) {
+			m->pk_closes++;
 			m->screen = MENU_AP_SCREEN_INGAME;
+		} else if(out->button == IB_GUI_PAGE || out->button == IB_GUI_PREVIOUS) {
+			if(!m->pk_tab_dead) {
+				m->pk_tab = (m->pk_tab + (out->button == IB_GUI_PAGE ? 1 : 6)) % 7;
+				m->pk_tab_moves++;
+			}
+		} else if(out->button == IB_GUI_CLICK) {
+			if(m->pk_tab < 6) {
+				/* Take: one give; the server fills the first empty slot */
+				m->pk_takes++;
+				m->pk_take_id = 1 + m->pk_tab;
+				if(!m->pk_take_lost && m->pk_free > 0) {
+					m->pk_free--;
+					m->pk_held[m->pk_tab]++;
+				}
+			} else
+				m->pk_inv_clicks++; /* a slot click on the Inventory tab */
+		} else if(m->pk_tab == 6 && out->button == IB_GUI_UP) {
+			if(m->pk_slot >= 9 && m->pk_slot <= 17)
+				m->pk_slot = 8; /* the bag's top row -> boots above it */
+			else if(m->pk_slot > 5 && m->pk_slot <= 8)
+				m->pk_slot--;
+		} else if(m->pk_tab == 6 && out->button == IB_GUI_DOWN) {
+			if(m->pk_slot >= 5 && m->pk_slot < 8)
+				m->pk_slot++;
+			else if(m->pk_slot == 8)
+				m->pk_slot = 9;
+		} else if(out->button == IB_GUI_QUICK_MOVE || out->button == IB_GUI_DROP
+				  || out->button == IB_GUI_SPLIT || out->button == IB_GUI_CLICK_ALT)
+			m->forbidden_action_pressed = true;
+		return;
+	}
+	if(m->screen == MENU_AP_SCREEN_SIGN) {
+		/* WALKER-SIGN-B: the sign editor as screen_sign.c + widget_osk.c's
+		 * r20 FULL-SCREEN profile behave with the pointer off screen (the
+		 * layout on the console since DESIGN-BUILD 11-22; the model here was
+		 * the older keyboard until the walker met the real one on the Wii).
+		 * The D-pad moves to the nearest key and stops at the edges; Up from
+		 * the key-set tabs goes to a line button (Next line on line 1, where
+		 * Prev line is greyed), Down from a line button back to the tabs, and
+		 * A on a line button CHANGES THE LINE. Cancel on CHANGED text opens
+		 * the keep / discard prompt, where Close is Back (keep). */
+		if(m->sign_prompt) {
+			if(out->button == IB_INVENTORY || out->button == IB_GUI_CLICK) {
+				m->sign_prompt = false; /* Back (A on the default answer too) */
+				if(m->sign_back_lands_on_line)
+					m->sign_line_focus = 2;
+			}
+			return;
+		}
+		int row = m->sign_row + 1, col = m->sign_col; /* opens on row 1 col 0 */
+		bool nav = out->button == IB_GUI_RIGHT || out->button == IB_GUI_LEFT
+			|| out->button == IB_GUI_UP || out->button == IB_GUI_DOWN;
+		if(nav && m->sign_nav_dropped_after_prompt && m->sign_prompts)
+			return;
+		if(m->sign_line_focus) {
+			if(out->button == IB_GUI_DOWN)
+				m->sign_line_focus = 0;
+			else if(out->button == IB_GUI_LEFT && m->sign_line > 0)
+				m->sign_line_focus = 1;
+			else if(out->button == IB_GUI_RIGHT && m->sign_line < 3)
+				m->sign_line_focus = 2;
+			else if(out->button == IB_GUI_CLICK) {
+				m->sign_line_presses++;
+				if(m->sign_line_focus == 2 && m->sign_line < 3)
+					m->sign_line++;
+				else if(m->sign_line_focus == 1 && m->sign_line > 0)
+					m->sign_line--;
+				if(m->sign_line == 0)
+					m->sign_line_focus = 2;
+				if(m->sign_line == 3)
+					m->sign_line_focus = 1;
+			}
+		} else if(out->button == IB_GUI_UP && row == 0)
+			m->sign_line_focus = (col == 0 && m->sign_line > 0)
+				|| m->sign_line >= 3 ? 1 : 2;
+		else if(out->button == IB_GUI_RIGHT)
+			mock_sign_step(&row, &col, 1, 0);
+		else if(out->button == IB_GUI_LEFT)
+			mock_sign_step(&row, &col, -1, 0);
+		else if(out->button == IB_GUI_UP)
+			mock_sign_step(&row, &col, 0, -1);
+		else if(out->button == IB_GUI_DOWN)
+			mock_sign_step(&row, &col, 0, 1);
+		else if(out->button == IB_GUI_CLICK) {
+			if(row >= 1 && row <= 3) {
+				if(m->sign_click_dropped)
+					return; /* WALKER-REAL r2: the typing click was dropped */
+				m->sign_typed++;
+				m->sign_last_key = row * 16 + col;
+			} else if(row == 4 && col == 2) {
+				m->sign_saved++; /* Done */
+				if(m->sign_typed) { /* the editor counts a save of CHANGED text */
+					m->sign_saves++;
+					m->sign_saved_sig = m->sign_save_loses_text
+						? 100u : 100u + (unsigned)m->sign_typed;
+				}
+				m->screen = MENU_AP_SCREEN_INGAME;
+			} else if(row == 4 && col == 3)
+				m->sign_cancel_key++;
+			else
+				m->sign_other_clicks++;
+		}
+		if(out->button == IB_INVENTORY) {
+			if(m->sign_typed) {
+				m->sign_prompt = true;
+				m->sign_prompts++;
+			} else {
+				m->sign_clean_cancels++;
+				m->screen = MENU_AP_SCREEN_INGAME;
+			}
+		}
+		m->sign_row = row - 1;
+		m->sign_col = col;
 		return;
 	}
 	if(m->screen == MENU_AP_SCREEN_PAUSE) {
@@ -993,8 +1289,9 @@ static int drive(struct menu_ap_state* s, struct mock_engine* m,
 		   && m->title_downs == MENU_AP_TITLE_TUTORIAL
 		   && ++m->tutorial_rest_ticks >= m->tutorial_drift)
 			m->title_downs = MENU_AP_TITLE_OPTIONS; /* something else moved the ring */
+		/* r20: after the pick the highlight is on the picked row */
 		if(m->texpacks_focus_drift && m->screen == MENU_AP_SCREEN_TEXTUREPACKS
-		   && m->texpacks_apply_focus
+		   && m->texpacks_pending >= 0 && !m->texpacks_other_button
 		   && ++m->texpacks_drift_ticks >= m->texpacks_focus_drift) {
 			m->texpacks_apply_focus = false; /* the ring moved to Done */
 			m->texpacks_other_button = true;
@@ -1037,6 +1334,21 @@ static void test_full_happy_path_with_sign(void) {
 				(unsigned)s.np_parent_stage);
 	assert(s.max_step >= menu_ap_script_step_required_for_pass());
 	assert(s.sign_reached);
+	/* UI card 16: the sign leg types ONE key ('E' = row 1 col 2, two Rights
+	 * from the opening Q), Cancel shows the keep / discard prompt once for
+	 * its whole dwell (2 s at 20 Hz), Back keeps the edit, and the Done KEY
+	 * saves -- never a clean Cancel, never the Cancel key. */
+	assert(m.sign_typed == 1 && m.sign_last_key == 1 * 16 + 2);
+	assert(m.sign_prompts == 1 && m.sign_prompt_ticks >= 40 && !m.sign_prompt);
+	assert(m.sign_saved == 1 && !m.sign_clean_cancels && !m.sign_cancel_key);
+	/* WALKER-SIGN-B: the Done press landed on Done -- never on a line button
+	 * (the real-Wii failure: "Line 2 of 4"), a tab, Space or Backspace */
+	assert(m.sign_line == 0 && !m.sign_line_presses && !m.sign_other_clicks);
+	assert(s.sign_done_issued && s.sign_done_presses == 5); /* D D D R R */
+	/* WALKER-REAL r2: each stage was OBSERVED on the editor, not assumed */
+	assert(s.sign_edit_seen && s.sign_prompt_seen && s.sign_save_seen);
+	assert(m.sign_saves == 1 && s.sign_edit_sig == m.sign_saved_sig);
+	assert(!s.sign_wait_timed_out && !s.front_end_hold_failed);
 	assert(m.screen == MENU_AP_SCREEN_TITLE); /* resumed from pause, then Save and quit settled */
 	assert(!m.home_pressed_on_title);
 	assert(!m.pointer_target_off_sworld);
@@ -1065,7 +1377,13 @@ static void test_full_happy_path_with_sign(void) {
 	 *   open, CLICK one key, Close (Cancel); seed keypad = DOWN, CLICK open,
 	 *   CLICK one key, Close; the walk to Create then starts on Seed, DOWN
 	 *   x2 (was x1). DOWN 13 -> 16, RIGHT 10 -> 11, UP 5 -> 8, CLICK 11 ->
-	 *   17, INVENTORY 6 -> 9.)
+	 *   17, INVENTORY 6 -> 9.
+	 *   UI card 04: the locked Create tab -- the mode probe is DOWN, DOWN,
+	 *   A (no RIGHTs), the Survival return is one A (no LEFT), the Details
+	 *   sub-leg is retired (-DOWN, -RIGHT, -CLICK, -Close) and the name
+	 *   editor is reached from Game mode by UP x2 (was x3 from Details):
+	 *   DOWN 16 -> 15, RIGHT 11 -> 8, LEFT 1 -> 0, UP 8 -> 7, CLICK 17 ->
+	 *   18, INVENTORY 9 -> 8.)
 	 *   HOME=4    (texpacks-leave + pause-open + options-leave + pause-resume) + 1 quit-open
 	 *   INVENTORY=2 (sign-leave + inventory-leave; the inventory OPEN moved to
 	 *             IB_OPEN_INVENTORY, counted on its own below)
@@ -1079,17 +1397,27 @@ static void test_full_happy_path_with_sign(void) {
 	/* Counted OUTSIDE the A7 no-pointer leg -- see
 	 * log_count_button_outside_leg -- so these stay the exact, hand-traced
 	 * numbers they have always been. */
-	assert(log_count_button_outside_leg(&log, IB_GUI_DOWN) == 16);
-	assert(log_count_button_outside_leg(&log, IB_GUI_RIGHT) == 11);
+	/* WALKER-SIGN-B: the sign leg's walk to Done is now observed on the r20
+	 * editor: DOWN x3 (E -> D -> C -> Space), RIGHT x2 (Backspace, Done). The
+	 * old fixed list (UP x2, RIGHT x2) is gone: DOWN 15 -> 18, UP 8 -> 6. */
+	assert(log_count_button_outside_leg(&log, IB_GUI_DOWN) == 18);
+	/* UI card 16: the sign leg's walk to the Done key adds RIGHT x2, UP x1
+	 * (UP x2 replace the legacy single UP), CLICK x2 (type + Done) and one
+	 * more Close (Cancel -> prompt, then Back). Merged (batch 3) onto card
+	 * 04's counts: RIGHT 8 -> 10, UP 7 -> 8, CLICK 18 -> 20, INVENTORY
+	 * 8 -> 9. */
+	assert(log_count_button_outside_leg(&log, IB_GUI_RIGHT) == 10);
 	assert(m.inventory_rights == 5);
 	/* + 2 inventory hold-leg clicks (pick up, put back -- G-0b) */
-	assert(log_count_button_outside_leg(&log, IB_GUI_CLICK) == 17);
-	assert(log_count_button_outside_leg(&log, IB_GUI_LEFT) == 1);
-	assert(log_count_button_outside_leg(&log, IB_GUI_UP) == 8);
+	assert(log_count_button_outside_leg(&log, IB_GUI_CLICK) == 20);
+	assert(log_count_button_outside_leg(&log, IB_GUI_LEFT) == 0);
+	assert(log_count_button_outside_leg(&log, IB_GUI_UP) == 6);
 	assert(log_count_button_outside_leg(&log, IB_HOME) == 5);
 	/* Pack legs: three applies (default, installed, default); quit leg: the
 	 * title came back and the walker says so. */
 	assert(m.pack_applies == 3 && s.pack_applies == 3);
+	/* WALKER-REAL r2: three presses the screen counted, ending on the default */
+	assert(m.texpacks_active == 0 && m.texpacks_presses == 4); /* the pick + 3 */
 	assert(m.quit_done == 1 && s.quit_reached && !s.quit_failed);
 	assert(m.screen == MENU_AP_SCREEN_TITLE);
 	/* Outside the leg, as above: the six original Closes (the chest Sort
@@ -1690,7 +2018,12 @@ static void test_sub_legs_long_world_list(void) {
 	 * Tutorial world row (DOWN x2). */
 	/* hw1030i: +1, the Texture Packs scroll walks DOWN to the last pack row
 	 * (the mock has 2) -- bounded by the PACK count, never the world list. */
-	assert(log_count_button_in_leg(&log, IB_GUI_DOWN) == 7
+	/* UI card 05 r3: -1, the Join tab opens ON the remembered server row (it
+	 * used to open on its tab, one DOWN above the list). */
+	if(log_count_button_in_leg(&log, IB_GUI_DOWN) != 6)
+		fprintf(stderr, "leg DOWNs = %zu\n",
+				log_count_button_in_leg(&log, IB_GUI_DOWN));
+	assert(log_count_button_in_leg(&log, IB_GUI_DOWN) == 6
 		   && "the approved route's fixed DOWN count changed");
 
 	printf("[test_sub_legs_long_world_list] PASS (ticks=%d, rows=%d, leg "
@@ -1856,6 +2189,9 @@ static void test_semantic_route_exhaustion_fails_by_name(void) {
 		   "(failed step=%d sub=%d)\n", s.np_failed_step, s.np_failed_sub);
 }
 
+/* "Edit server..." unreachable on a card that HAS a saved server (Direct
+ * connect stops honouring RIGHT): a named failure of the Edit sub-leg, never
+ * the row-gated skip an empty list earns. */
 static void test_nonempty_join_options_exhaustion_fails_by_name(void) {
 	struct menu_ap_state s;
 	struct mock_engine m;
@@ -1863,7 +2199,7 @@ static void test_nonempty_join_options_exhaustion_fails_by_name(void) {
 	menu_ap_script_reset(&s, false);
 	menu_ap_script_set_text_input_owns_close(&s, false);
 	mock_reset(&m, true);
-	m.mps_swallow_join_right = true;
+	m.mps_swallow_direct_right = true;
 	log_reset(&log);
 	assert(drive(&s, &m, &log, 20 * 600) < 20 * 600);
 	assert(!s.np_leg_done);
@@ -2105,6 +2441,10 @@ static void test_sign_timeout_soft_skip(void) {
 	struct mock_click_log log;
 	menu_ap_script_reset(&s, /*target_creative=*/false);
 	mock_reset(&m, /*sign_autopilot_would_open=*/false); /* the sign never opens */
+	/* WALKER-REAL r2: the skip needs the explicit opt-in
+	 * (debug.menus_dwell_sign_optional); without it the same run fails by
+	 * name -- test_sign_timeout_fails_by_name. */
+	menu_ap_script_set_sign_optional(&s, true);
 	log_reset(&log);
 
 	int used = drive(&s, &m, &log, 20 * 600);
@@ -2117,9 +2457,308 @@ static void test_sign_timeout_soft_skip(void) {
 	assert(s.max_step >= menu_ap_script_step_required_for_pass());
 	assert(m.screen == MENU_AP_SCREEN_TITLE); /* the quit leg still ran */
 	assert(!m.home_pressed_on_title);
+	assert(s.sign_wait_timed_out && !s.sign_edit_seen && !s.sign_save_seen);
 
 	printf("[test_sign_timeout_soft_skip] PASS (ticks=%d, max_step=%d/%d)\n",
 		   used, s.max_step, menu_ap_script_step_count() - 1);
+}
+
+/* ---- WALKER-REAL r2 (Astra round 1, 2026-11-23): the walker's older
+ * false passes and unbounded waits, each ended BY NAME. A failing run prints
+ * what the walker did instead before its assert. ------------------------- */
+static int r2_named(const char* label, const struct menu_ap_state* s,
+					int want_step, const char* what) {
+	bool ok = menu_ap_script_finished(s)
+		&& s->step == menu_ap_script_step_walk_failed()
+		&& s->walk_failed_step == want_step && s->map_fail == want_step + 1;
+	if(!ok) {
+		printf("FAIL [%s] %s, yet the walker did not fail by name at step %d: "
+			   "finished %d, step %d, max_step %d, walk_failed_step %d, "
+			   "map_fail %d\n",
+			   label, what, want_step, (int)s->finished, s->step, s->max_step,
+			   s->walk_failed_step, s->map_fail);
+		fflush(stdout);
+	}
+	return ok;
+}
+
+/* (3b) The sign editor never opens: a named failure at the sign wait. */
+static void test_sign_timeout_fails_by_name(void) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	struct mock_click_log log;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	mock_reset(&m, /*sign_autopilot_would_open=*/false);
+	log_reset(&log);
+	int used = drive(&s, &m, &log, 20 * 600);
+	bool ok = r2_named("test_sign_timeout_fails_by_name", &s,
+					   menu_ap_script_step_awaiting_sign(),
+					   "the sign editor never opened (no opt-in)");
+	assert(used < 20 * 600 && ok);
+	assert(s.sign_wait_timed_out && !s.sign_reached);
+	assert(m.screen == MENU_AP_SCREEN_INGAME);
+	printf("[test_sign_timeout_fails_by_name] PASS (gate=%d)\n",
+		   s.walk_failed_step);
+}
+
+/* (1) The typing click is dropped: the text never changes. Before, the leg
+ * went on, its first Cancel closed the UNCHANGED sign, and the leave step
+ * took the closed sign for a finished leg. */
+static void test_sign_dropped_edit_fails_by_name(void) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	struct mock_click_log log;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	mock_reset(&m, /*sign_autopilot_would_open=*/true);
+	m.sign_click_dropped = true;
+	log_reset(&log);
+	int used = drive(&s, &m, &log, 20 * 600);
+	bool ok = r2_named("test_sign_dropped_edit_fails_by_name", &s,
+					   menu_ap_script_step_awaiting_sign() + 3,
+					   "the typing click on the sign was dropped (0 characters typed)");
+	assert(used < 20 * 600 && ok);
+	assert(m.sign_typed == 0 && m.sign_saves == 0 && m.sign_clean_cancels == 0);
+	assert(!s.sign_edit_seen && !s.sign_save_seen);
+	assert(m.screen == MENU_AP_SCREEN_SIGN && "no Cancel was pressed on the unedited sign");
+	printf("[test_sign_dropped_edit_fails_by_name] PASS (gate=%d)\n",
+		   s.walk_failed_step);
+}
+
+/* (1) Done closes the editor, but the saved text is not the typed text. */
+static void test_sign_save_lost_fails_by_name(void) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	struct mock_click_log log;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	mock_reset(&m, /*sign_autopilot_would_open=*/true);
+	m.sign_save_loses_text = true;
+	log_reset(&log);
+	int used = drive(&s, &m, &log, 20 * 600);
+	bool ok = r2_named("test_sign_save_lost_fails_by_name", &s,
+					   menu_ap_script_step_awaiting_sign() + 5,
+					   "the sign closed on Done but the saved text is not the typed text");
+	assert(used < 20 * 600 && ok);
+	assert(s.sign_edit_seen && s.sign_prompt_seen && !s.sign_save_seen);
+	assert(m.sign_typed == 1 && m.sign_saved == 1);
+	printf("[test_sign_save_lost_fails_by_name] PASS (gate=%d)\n",
+		   s.walk_failed_step);
+}
+
+/* WALKER-SIGN-B. The leave step finds Done from the editor's own focus
+ * model. Three ways that can go wrong, each a NAMED failure at the leave
+ * step with no A press on anything (before: a fixed press list, then A on
+ * whatever was under the highlight -- "Next line" on the real Wii). */
+static void sign_b_no_blind_press(const char* name, struct mock_engine* m,
+								  struct menu_ap_state* s, const char* what) {
+	struct mock_click_log log;
+	log_reset(&log);
+	int used = drive(s, m, &log, 20 * 600);
+	bool ok = r2_named(name, s, menu_ap_script_step_sign_leave(), what);
+	assert(used < 20 * 600 && ok);
+	assert(s->sign_edit_seen && s->sign_prompt_seen && !s->sign_save_seen
+		   && !s->sign_done_issued);
+	assert(m->sign_typed == 1 && m->sign_saved == 0 && m->sign_saves == 0);
+	if(m->sign_line_presses || m->sign_other_clicks || m->sign_cancel_key
+	   || m->sign_line != 0) {
+		printf("FAIL [%s] %s, and the walker pressed A anyway: line buttons "
+			   "%d, other keys %d, Cancel key %d, editor on line %d of 4\n",
+			   name, what, m->sign_line_presses, m->sign_other_clicks,
+			   m->sign_cancel_key, m->sign_line + 1);
+		fflush(stdout);
+		assert(0);
+	}
+	assert(m->screen == MENU_AP_SCREEN_SIGN);
+	printf("[%s] PASS (gate=%d, walk presses=%d)\n", name,
+		   s->walk_failed_step, s->sign_done_presses);
+}
+static void test_sign_no_focus_model_fails_by_name(void) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	mock_reset(&m, /*sign_autopilot_would_open=*/true);
+	m.sign_blind_after_edit = true;
+	sign_b_no_blind_press("test_sign_no_focus_model_fails_by_name", &m, &s,
+						  "the editor reports no highlight / no Done key");
+	assert(s.sign_done_presses == 0);
+}
+static void test_sign_done_unreachable_fails_by_name(void) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	mock_reset(&m, /*sign_autopilot_would_open=*/true);
+	m.sign_nav_dropped_after_prompt = true;
+	sign_b_no_blind_press("test_sign_done_unreachable_fails_by_name", &m, &s,
+						  "the highlight never reaches Done (D-pad presses dropped)");
+	assert(s.sign_done_presses == MENU_AP_SIGN_DONE_WALK_MAX);
+}
+/* The highlight is on Next line when the walk to Done starts: the walker
+ * goes Down to the keys first and still saves; it never presses the button. */
+static void test_sign_done_from_line_button(void) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	struct mock_click_log log;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	mock_reset(&m, /*sign_autopilot_would_open=*/true);
+	m.sign_back_lands_on_line = true;
+	log_reset(&log);
+	int used = drive(&s, &m, &log, 20 * 600);
+	assert(used < 20 * 600);
+	if(s.max_step < menu_ap_script_step_required_for_pass()
+	   || m.sign_line_presses || m.sign_line != 0 || m.sign_saves != 1) {
+		printf("FAIL [test_sign_done_from_line_button] highlight on Next line "
+			   "after Back: line-button presses %d, editor on line %d of 4, "
+			   "saves %u, step %d, max_step %d, failed gate %d\n",
+			   m.sign_line_presses, m.sign_line + 1, m.sign_saves, s.step,
+			   s.max_step, s.walk_failed_step);
+		fflush(stdout);
+		assert(0);
+	}
+	assert(s.sign_save_seen && s.sign_edit_sig == m.sign_saved_sig);
+	printf("[test_sign_done_from_line_button] PASS (walk presses=%d)\n",
+		   s.sign_done_presses);
+}
+/* The audit's other find: the inventory's hold-leg clicks were blind. If the
+ * crafting station ever opens on the recipe box, A there CRAFTS. Named
+ * failure at the pick, nothing crafted. */
+static void test_inventory_pick_needs_slot_focus(void) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	struct mock_click_log log;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	mock_reset(&m, /*sign_autopilot_would_open=*/true);
+	m.inv_opens_on_recipes = true;
+	log_reset(&log);
+	int used = drive(&s, &m, &log, 20 * 600);
+	assert(used < 20 * 600 && menu_ap_script_finished(&s));
+	if(m.craft_clicks || s.step != menu_ap_script_step_walk_failed()
+	   || s.walk_failed_step != menu_ap_script_step_inv_pages() - 3) {
+		printf("FAIL [test_inventory_pick_needs_slot_focus] the inventory "
+			   "opened on the recipe box and the walker pressed A there: "
+			   "crafts %d, step %d, failed gate %d (want %d)\n",
+			   m.craft_clicks, s.step, s.walk_failed_step,
+			   menu_ap_script_step_inv_pages() - 3);
+		fflush(stdout);
+		assert(0);
+	}
+	assert(s.map_fail == s.walk_failed_step + 1);
+	printf("[test_inventory_pick_needs_slot_focus] PASS (gate=%d)\n",
+		   s.walk_failed_step);
+}
+/* The one decision, on hand-written rectangles: rows first, then along. */
+static void test_sign_done_button_rule(void) {
+	struct menu_ap_observation o;
+	memset(&o, 0, sizeof(o));
+	assert(menu_ap_sign_done_button(&o) == MENU_AP_SIGN_DONE_BLIND);
+	assert(menu_ap_sign_done_button(NULL) == MENU_AP_SIGN_DONE_BLIND);
+	o.sign_done_x = 356, o.sign_done_y = 147, o.sign_done_w = 78, o.sign_done_h = 36;
+	assert(menu_ap_sign_done_button(&o) == MENU_AP_SIGN_DONE_BLIND); /* no highlight */
+	o.sign_focus_kind = MENU_AP_SIGN_FOCUS_LINE;
+	o.sign_focus_x = 392, o.sign_focus_y = -46, o.sign_focus_w = 132, o.sign_focus_h = 36;
+	assert(menu_ap_sign_done_button(&o) == IB_GUI_DOWN);
+	o.sign_focus_kind = MENU_AP_SIGN_FOCUS_CHAR;
+	o.sign_focus_x = 106, o.sign_focus_y = 32, o.sign_focus_w = 50, o.sign_focus_h = 34;
+	assert(menu_ap_sign_done_button(&o) == IB_GUI_DOWN);
+	o.sign_focus_kind = MENU_AP_SIGN_FOCUS_KEY;
+	o.sign_focus_x = 65, o.sign_focus_y = 147, o.sign_focus_w = 153, o.sign_focus_h = 36;
+	assert(menu_ap_sign_done_button(&o) == IB_GUI_RIGHT);
+	o.sign_focus_x = 437, o.sign_focus_w = 90; /* Cancel, right of Done */
+	assert(menu_ap_sign_done_button(&o) == IB_GUI_LEFT);
+	o.sign_focus_y = 200; /* a control drawn below the Done row */
+	assert(menu_ap_sign_done_button(&o) == IB_GUI_UP);
+	o.sign_focus_kind = MENU_AP_SIGN_FOCUS_DONE;
+	assert(menu_ap_sign_done_button(&o) == MENU_AP_SIGN_DONE_REACHED);
+	o.sign_done_w = 0; /* the keyboard shows no Done key */
+	assert(menu_ap_sign_done_button(&o) == MENU_AP_SIGN_DONE_BLIND);
+	printf("[test_sign_done_button_rule] PASS\n");
+}
+
+/* (2) Opt-in pack legs. A dropped apply press: named at leg A's reload
+ * step, no leg counted. Before, pack_applies counted the ISSUED clicks and
+ * the reload steps only dwelt, so all three legs "passed". */
+static void test_pack_leg_dropped_apply_fails_by_name(void) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	struct mock_click_log log;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	menu_ap_script_enable_pack_legs(&s, true);
+	mock_reset(&m, /*sign_autopilot_would_open=*/true);
+	m.texpacks_apply_dropped = true;
+	log_reset(&log);
+	int used = drive(&s, &m, &log, 20 * 600);
+	bool ok = r2_named("test_pack_leg_dropped_apply_fails_by_name", &s,
+					   menu_ap_script_step_texpacks_pick() + 6,
+					   "every pack-leg apply press was dropped (screen counted 0)");
+	if(s.pack_applies != 0)
+		printf("FAIL [test_pack_leg_dropped_apply_fails_by_name] pack_applies "
+			   "%d with %d applies on the screen\n", s.pack_applies,
+			   m.pack_applies);
+	fflush(stdout);
+	assert(used < 20 * 600 && ok);
+	assert(s.pack_applies == 0 && m.pack_applies == 0);
+	assert(m.screen == MENU_AP_SCREEN_TEXTUREPACKS);
+	printf("[test_pack_leg_dropped_apply_fails_by_name] PASS (gate=%d)\n",
+		   s.walk_failed_step);
+}
+
+/* (2) The press lands but the switch is refused (the pack in use stays the
+ * default): leg A is real (the default is in use), leg B fails by name. */
+static void test_pack_leg_refused_switch_fails_by_name(void) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	struct mock_click_log log;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	menu_ap_script_enable_pack_legs(&s, true);
+	mock_reset(&m, /*sign_autopilot_would_open=*/true);
+	m.texpacks_apply_refused = true;
+	log_reset(&log);
+	int used = drive(&s, &m, &log, 20 * 600);
+	bool ok = r2_named("test_pack_leg_refused_switch_fails_by_name", &s,
+					   menu_ap_script_step_texpacks_pick() + 9,
+					   "the switch to row 1 was refused (pack in use still row 0)");
+	assert(used < 20 * 600 && ok);
+	assert(s.pack_applies == 1 && m.pack_applies == 2 && m.texpacks_active == 0);
+	printf("[test_pack_leg_refused_switch_fails_by_name] PASS (gate=%d)\n",
+		   s.walk_failed_step);
+}
+
+/* (3a) The boot cards never release the front end: the hold is bounded and
+ * the run ends naming the held step. Before, the tick returned for ever. */
+static void test_front_end_hold_is_bounded(void) {
+	struct menu_ap_state s;
+	struct menu_ap_output out;
+	struct menu_ap_observation obs = {0};
+	obs.title_focus = MENU_AP_TITLE_PLAY;
+	obs.front_end_blocked = true;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	int held_step = s.step, ticks = 0, presses = 0;
+	/* ten minutes of frames at 20 Hz; the limit is three */
+	for(; ticks < 20 * 600 && !s.finished; ticks++) {
+		(void)menu_ap_script_tick(&s, MENU_AP_SCREEN_TITLE, obs, TICK_DT, &out);
+		presses += out.press;
+	}
+	if(!s.finished || !s.front_end_hold_failed) {
+		printf("FAIL [test_front_end_hold_is_bounded] the front end stayed "
+			   "blocked for %d ticks (%.0f s), yet the walker is still "
+			   "holding: finished %d, step %d, map_fail %d\n",
+			   ticks, ticks * TICK_DT, (int)s.finished, s.step, s.map_fail);
+		fflush(stdout);
+	}
+	assert(s.finished && s.front_end_hold_failed && presses == 0);
+	assert(s.step == held_step && s.map_fail == held_step + 1);
+	assert(ticks * TICK_DT >= 179.0f && ticks * TICK_DT <= 182.0f);
+	/* a hold that ends in time is not a failure, and the clock restarts */
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	for(int i = 0; i < 20 * 170; i++)
+		assert(menu_ap_script_tick(&s, MENU_AP_SCREEN_TITLE, obs, TICK_DT, &out));
+	obs.front_end_blocked = false;
+	(void)menu_ap_script_tick(&s, MENU_AP_SCREEN_TITLE, obs, TICK_DT, &out);
+	assert(!s.finished && s.front_end_hold == 0.0f);
+	obs.front_end_blocked = true;
+	for(int i = 0; i < 20 * 170; i++)
+		assert(menu_ap_script_tick(&s, MENU_AP_SCREEN_TITLE, obs, TICK_DT, &out));
+	assert(!s.finished && !s.front_end_hold_failed);
+	printf("[test_front_end_hold_is_bounded] PASS (named at step %d after "
+		   "%.0f s; two 170 s holds pass)\n", held_step, ticks * TICK_DT);
 }
 
 static void test_container_legs_soft_skip(void) {
@@ -2128,6 +2767,7 @@ static void test_container_legs_soft_skip(void) {
 	struct mock_click_log log;
 	menu_ap_script_reset(&s, /*target_creative=*/false);
 	mock_reset(&m, /*sign_autopilot_would_open=*/false);
+	menu_ap_script_set_sign_optional(&s, true); /* WALKER-REAL r2: this case is about the containers */
 	m.containers_open = false; /* every aimed right-click misses */
 	log_reset(&log);
 
@@ -2146,8 +2786,9 @@ static void test_container_legs_soft_skip(void) {
 	/* only the inventory leg's open/close touched the two inventory roles
 	 * in-game: the OPEN on IB_OPEN_INVENTORY, the close on IB_INVENTORY --
 	 * plus the no-pointer leg's own Closes, which are counted separately,
-	 * and the three Create World sub-leg Closes on the form (T15). */
-	assert(log_count_button_outside_leg(&log, IB_INVENTORY) == 1 + 3);
+	 * and the Create World sub-leg Closes on the form (T15; UI card 04: two,
+	 * the Details sub-leg is retired). */
+	assert(log_count_button_outside_leg(&log, IB_INVENTORY) == 1 + 2);
 	assert(log_count_button_outside_leg(&log, IB_OPEN_INVENTORY) == 1);
 
 	printf("[test_container_legs_soft_skip] PASS (ticks=%d, max_step=%d/%d)\n",
@@ -2273,12 +2914,17 @@ static void test_holds_while_boot_cards_own_input(void) {
 	menu_ap_script_reset(&s, /*target_creative=*/false);
 	struct menu_ap_state fresh = s;
 	obs.front_end_blocked = true;
-	for(int i = 0; i < 60 * 60; i++) {
+	/* WALKER-REAL r2: 60 s of ticks, as the comment above says (the loop ran
+	 * 60 * 60 ticks = 180 s at this file's 20 Hz, exactly the hold's new
+	 * limit; the bound itself is test_front_end_hold_is_bounded). */
+	for(int i = 0; i < 60 * 20; i++) {
 		assert(menu_ap_script_tick(&s, MENU_AP_SCREEN_TITLE, obs, TICK_DT,
 								   &out));
 		assert(!out.press && !out.pointer_suppressed
 			   && out.pointer_target == MENU_AP_PT_NONE);
 	}
+	assert(s.front_end_hold > 59.0f && s.front_end_hold < 61.0f);
+	s.front_end_hold = 0.0f; /* WALKER-REAL r2: the bounded hold's own clock */
 	assert(memcmp(&s, &fresh, sizeof(s)) == 0 && "the hold moved the script");
 	/* admitted: the same walk now reaches Tutorial (focus follows presses) */
 	obs.front_end_blocked = false;
@@ -2293,7 +2939,7 @@ static void test_holds_while_boot_cards_own_input(void) {
 	assert(!s.finished && s.walk_failed_step == 0 && s.step > 1);
 	assert(obs.title_focus == MENU_AP_TITLE_TUTORIAL && presses == 1);
 	printf("[test_holds_while_boot_cards_own_input] PASS (unheld run fails "
-		   "at step 1; held 3600 ticks inert; then walks to Tutorial)\n");
+		   "at step 1; held 1200 ticks (60 s) inert; then walks to Tutorial)\n");
 }
 
 static void test_finished_state_is_sticky_and_inert(void) {
@@ -2573,13 +3219,58 @@ static void test_creative_target_creates_creative_world(void) {
 	/* Same button-count contract as the happy path otherwise: pressing
 	 * toward Creative and confirming it needs no MORE RIGHTs than the
 	 * survival-target run's single MODE_CREATIVE hop already contributed. */
-	assert(log_count_button_outside_leg(&log, IB_GUI_RIGHT) == 11); /* + 5 inventory focus moves (menus-dwell-walker-1026: -5 old OSK RIGHTs) */
-	assert(log_count_button_outside_leg(&log, IB_GUI_DOWN) == 16); /* + pack row + quit walk x4 (menus-dwell-walker-1026: observed walks); title-nav DOWN x2 past Tutorial world (ui-build-1026 T03) */
-	assert(log_count_button_outside_leg(&log, IB_GUI_CLICK) == 17); /* + 3 pack applies + Save and quit + 2 hold-leg (no name-editor clicks) */
+	/* UI card 04: no mode RIGHTs, no Details leg (see the happy-path note). */
+	/* WALKER-CREATIVE: a Creative world's inventory button opens the
+	 * Creative picker, so the survival inventory's 5 focus RIGHTs and 2
+	 * hold-leg clicks are gone and the picker leg's ONE Take click is new. */
+	assert(log_count_button_outside_leg(&log, IB_GUI_RIGHT) == 5); /* UI card 16: + 2 to the sign's Done key */
+	assert(log_count_button_outside_leg(&log, IB_GUI_DOWN) == 18); /* WALKER-SIGN-B: + 3, the observed walk down to the sign's Done row */ /* + pack row + quit walk x4 (menus-dwell-walker-1026: observed walks); title-nav DOWN x2 past Tutorial world (ui-build-1026 T03) */
+	assert(log_count_button_outside_leg(&log, IB_GUI_CLICK) == 18); /* + 3 pack applies + Save and quit + 1 picker Take (no name-editor clicks) */ /* UI card 16: + sign type + sign Done */
+	/* the Creative leg itself: the picker, one tab switch, ONE Take that
+	 * landed, the Inventory tab (PAGE x5 from group 1), the armour column
+	 * (one UP from bag slot 9 = boots), Close; never a slot click */
+	assert(s.cpk_tab_seen && s.cpk_take_seen && s.cpk_armour_seen && s.cpk_leg_done);
+	assert(m.pk_takes == 1 && m.pk_held[1] == 1 && m.pk_free == 35);
+	assert(m.pk_tab_moves == 6 && m.pk_closes == 1 && m.pk_inv_clicks == 0);
+	assert(m.pk_slot == 8 && s.cpk_presses == 1);
+	assert(m.inventory_rights == 0 && m.inventory_clicks == 0 && m.inv_swaps == 0
+		   && "the survival inventory leg ran in a Creative world");
+	assert(!m.forbidden_action_pressed);
 
 	printf("[test_creative_target_creates_creative_world] PASS (ticks=%d, "
 		   "max_step=%d/%d)\n",
 		   used, s.max_step, menu_ap_script_step_count() - 1);
+}
+
+/* WALKER-CREATIVE: every Creative-leg refusal is a named failure, never a
+ * pass: the tab keys dead (the wait), no free slot (the Take gate, nothing
+ * pressed), a Take that never lands in window 0 (the bounded wait). */
+static void creative_leg_fails_by_name(const char* name, bool tab_dead,
+									   bool full, bool take_lost, int gate) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	struct mock_click_log log;
+	menu_ap_script_reset(&s, /*target_creative=*/true);
+	mock_reset(&m, /*sign_autopilot_would_open=*/true);
+	m.pk_tab_dead = tab_dead;
+	m.pk_full = full;
+	m.pk_take_lost = take_lost;
+	log_reset(&log);
+	(void)drive(&s, &m, &log, 20 * 600);
+	assert(menu_ap_script_finished(&s));
+	assert(s.walk_failed_step == gate);
+	assert(s.max_step < menu_ap_script_step_after_creative());
+	assert(s.max_step < menu_ap_script_step_required_for_pass());
+	assert(!s.cpk_leg_done && m.inventory_clicks == 0);
+	if(full)
+		assert(m.pk_takes == 0 && "a Take went out with no free slot");
+	printf("[test_creative_leg_fails_by_name/%s] PASS (gate=%d)\n", name, gate);
+}
+static void test_creative_leg_fails_by_name(void) {
+	int first = menu_ap_script_step_creative_first();
+	creative_leg_fails_by_name("tab_dead", true, false, false, first + 2);
+	creative_leg_fails_by_name("no_free_slot", false, true, false, first + 4);
+	creative_leg_fails_by_name("take_lost", false, false, true, first + 5);
 }
 
 /* ui-build-1026 T03: the five-row title (Play / Tutorial world / Texture
@@ -2675,10 +3366,14 @@ static void test_t15_new_screens_happy(void) {
 	int used = drive(&s, &m, &log, 20 * 600);
 	assert(used < 20 * 600);
 	assert(s.max_step >= menu_ap_script_step_required_for_pass());
-	assert(s.texpacks_pick_seen && s.texpacks_pick_target == 1);
+	assert(s.texpacks_pick_seen && s.texpacks_pick_target == 0); /* r20: the pack in use */
 	assert(m.texpacks_row_clicks == 1 && m.pack_applies == 0);
-	assert(s.cworld_subs_done == 0x7u && !s.cworld_osk_skipped);
-	assert(m.cworld_details_opens == 1 && m.cworld_osk_opens == 2);
+	/* WALKER-REAL: the screen counted exactly the one press, on that row */
+	assert(m.texpacks_presses == 1 && m.texpacks_pressed_row == 0
+		   && s.texpacks_press_base == 0);
+	/* UI card 04: the Details sub-leg is retired (no Details card). */
+	assert(s.cworld_subs_done == 0x6u && !s.cworld_osk_skipped);
+	assert(m.cworld_details_opens == 0 && m.cworld_osk_opens == 2);
 	assert(m.cworld_keys_typed == 2 && m.cworld_committed == committed);
 	assert(m.cworld_down_seen == 0 && m.cworld_right_seen == 0);
 	assert(!m.pointer_target_off_sworld);
@@ -2689,7 +3384,11 @@ static void test_t15_new_screens_happy(void) {
 }
 
 /* A pointer click that APPLIES the pack (instead of only selecting it) ends
- * the run by name at the pick, before Select World. */
+ * the run by name at the pick, before Select World. WALKER-REAL: this is
+ * also the card whose backdrop bake failed -- there a press on the pack in
+ * use is the retry and arms the deferred apply (screen busy; pinned on the
+ * real screen in test_texturepacks_screen backdrop_job): the press is
+ * counted, and the run still ends by name at the wait, never hangs. */
 static void test_t15_pick_never_applies(void) {
 	struct menu_ap_state s;
 	struct mock_engine m;
@@ -2704,7 +3403,63 @@ static void test_t15_pick_never_applies(void) {
 	assert(s.walk_failed_step == menu_ap_script_step_texpacks_pick() + 1);
 	assert(s.map_fail == s.walk_failed_step + 1 && !s.texpacks_pick_seen);
 	assert(m.screen == MENU_AP_SCREEN_TEXTUREPACKS);
+	assert(m.texpacks_presses == 1 && m.texpacks_busy);
 	printf("[test_t15_pick_never_applies] PASS (gate=%d)\n", s.walk_failed_step);
+}
+
+/* WALKER-REAL (lane 2 review by Opus, 2026-11-22, section b): the pick aims
+ * at the pack in use, which is selected, "pending selected" and under the
+ * highlight BEFORE the click, so those three alone passed even when the
+ * click never registered. The screen's own row-press count is the proof:
+ * a dropped click fails BY NAME at the wait (bounded by WAIT_MENU). */
+static void test_t15_pick_dropped_press_fails_by_name(void) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	struct mock_click_log log;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	mock_reset(&m, /*sign_autopilot_would_open=*/true);
+	m.texpacks_click_dropped = true;
+	log_reset(&log);
+	int used = drive(&s, &m, &log, 20 * 600);
+	if(!(menu_ap_script_finished(&s)
+		 && s.step == menu_ap_script_step_walk_failed()
+		 && !s.texpacks_pick_seen)) {
+		printf("FAIL [test_t15_pick_dropped_press_fails_by_name] the click on "
+			   "the pack row was dropped (screen row presses %u), yet the "
+			   "walker went on: step %d, max_step %d, pick_seen %d, "
+			   "map_fail %d\n",
+			   m.texpacks_presses, s.step, s.max_step, s.texpacks_pick_seen,
+			   s.map_fail);
+		fflush(stdout);
+	}
+	assert(used < 20 * 600 && menu_ap_script_finished(&s));
+	assert(s.step == menu_ap_script_step_walk_failed());
+	assert(s.walk_failed_step == menu_ap_script_step_texpacks_pick() + 1);
+	assert(s.map_fail == s.walk_failed_step + 1 && !s.texpacks_pick_seen);
+	assert(m.texpacks_presses == 0 && m.texpacks_row_clicks == 0);
+	assert(m.screen == MENU_AP_SCREEN_TEXTUREPACKS && m.pack_applies == 0);
+	printf("[test_t15_pick_dropped_press_fails_by_name] PASS (gate=%d, "
+		   "ticks=%d)\n", s.walk_failed_step, used);
+}
+
+/* A press the screen counted on ANOTHER row is not the pick either: named
+ * failure at the wait, at once (no timeout needed). */
+static void test_t15_pick_wrong_row_fails_by_name(void) {
+	struct menu_ap_state s;
+	struct mock_engine m;
+	struct mock_click_log log;
+	menu_ap_script_reset(&s, /*target_creative=*/false);
+	mock_reset(&m, /*sign_autopilot_would_open=*/true);
+	m.texpacks_press_wrong_row = true;
+	log_reset(&log);
+	int used = drive(&s, &m, &log, 20 * 600);
+	assert(used < 20 * 600 && menu_ap_script_finished(&s));
+	assert(s.step == menu_ap_script_step_walk_failed());
+	assert(s.walk_failed_step == menu_ap_script_step_texpacks_pick() + 1);
+	assert(s.map_fail == s.walk_failed_step + 1 && !s.texpacks_pick_seen);
+	assert(m.texpacks_presses == 1 && m.texpacks_pressed_row == 1);
+	printf("[test_t15_pick_wrong_row_fails_by_name] PASS (gate=%d)\n",
+		   s.walk_failed_step);
 }
 
 /* Cancel that KEEPS the typed key, and a Details card that never opens, each
@@ -2737,12 +3492,12 @@ static void test_t15_cworld_fails_by_name(void) {
 	 * WAIT_KEY +7, CLOSE +8, WAIT_OUT +9, NEXT +10. */
 	t15_cworld_fails("cancel_commits", true, false, 9,
 					 MENU_AP_CWORLD_SUB_NAME_OSK);
-	t15_cworld_fails("details_never_opens", false, true, 4,
-					 MENU_AP_CWORLD_SUB_DETAILS);
+	/* UI card 04: "details_never_opens" is retired with the Details card
+	 * (the walker never walks that sub-leg). */
 }
 
 /* Where a real keyboard owns the editor (PC), the two OSK sub-legs are
- * skipped BY NAME; Details still runs and the run still completes. */
+ * skipped BY NAME and the run still completes. */
 static void test_t15_osk_skipped_on_pc(void) {
 	struct menu_ap_state s;
 	struct mock_engine m;
@@ -2754,8 +3509,9 @@ static void test_t15_osk_skipped_on_pc(void) {
 	int used = drive(&s, &m, &log, 20 * 600);
 	assert(used < 20 * 600);
 	assert(s.max_step >= menu_ap_script_step_required_for_pass());
-	assert(s.cworld_osk_skipped && s.cworld_subs_done == 0x1u);
-	assert(m.cworld_osk_opens == 0 && m.cworld_details_opens == 1);
+	/* UI card 04: no Details sub-leg any more, so nothing is "done". */
+	assert(s.cworld_osk_skipped && s.cworld_subs_done == 0x0u);
+	assert(m.cworld_osk_opens == 0 && m.cworld_details_opens == 0);
 	printf("[test_t15_osk_skipped_on_pc] PASS (ticks=%d)\n", used);
 }
 
@@ -2796,17 +3552,48 @@ static void test_t15_pick_focus_drift_fails_by_name(void) {
 	assert(s.walk_failed_step == menu_ap_script_step_texpacks_pick() + 2);
 	assert(s.map_fail == s.walk_failed_step + 1);
 	assert(!s.texpacks_pick_seen && m.pack_applies == 0);
-	assert(m.texpacks_sel == 1 && m.texpacks_pending == 1);
+	/* r20: the pick is the selected row, the pack in use (row 0) */
+	assert(m.texpacks_sel == 0 && m.texpacks_pending == 0);
 	printf("[test_t15_pick_focus_drift_fails_by_name] PASS (gate=%d)\n",
 		   s.walk_failed_step);
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+	/* WALKER-REAL r2: `test_menu_autopilot_script <case>` runs ONE of the
+	 * named-failure cases (the RED runs of merge/walker-real/RED2-*.log:
+	 * each case aborts on its own assert). No argument: everything. */
+	if(argc == 2) {
+		static const struct {
+			const char* name;
+			void (*run)(void);
+		} one[] = {
+			{"sign_timeout", test_sign_timeout_fails_by_name},
+			{"sign_dropped_edit", test_sign_dropped_edit_fails_by_name},
+			{"sign_save_lost", test_sign_save_lost_fails_by_name},
+			{"sign_no_focus_model", test_sign_no_focus_model_fails_by_name},
+			{"sign_done_unreachable", test_sign_done_unreachable_fails_by_name},
+			{"sign_done_from_line", test_sign_done_from_line_button},
+			{"sign_done_rule", test_sign_done_button_rule},
+			{"inventory_pick_focus", test_inventory_pick_needs_slot_focus},
+			{"pack_dropped_apply", test_pack_leg_dropped_apply_fails_by_name},
+			{"pack_refused_switch", test_pack_leg_refused_switch_fails_by_name},
+			{"front_end_hold", test_front_end_hold_is_bounded},
+		};
+		for(unsigned k = 0; k < sizeof(one) / sizeof(one[0]); k++)
+			if(!strcmp(argv[1], one[k].name)) {
+				one[k].run();
+				return 0;
+			}
+		fputs("unknown case ", stderr), fputs(argv[1], stderr), fputc(10, stderr);
+		return 2;
+	}
 	test_title_walks_five_rows();
 	test_t15_pick_focus_drift_fails_by_name();
 	test_t15_inventory_swap_fails_by_name();
 	test_t15_new_screens_happy();
 	test_t15_pick_never_applies();
+	test_t15_pick_dropped_press_fails_by_name();
+	test_t15_pick_wrong_row_fails_by_name();
 	test_t15_cworld_fails_by_name();
 	test_t15_osk_skipped_on_pc();
 	test_title_tutorial_visit();
@@ -2836,12 +3623,24 @@ int main(void) {
 	test_confirm_not_safe_is_seen();
 	test_np_flags_bits();
 	test_sign_timeout_soft_skip();
+	test_sign_timeout_fails_by_name();
+	test_sign_dropped_edit_fails_by_name();
+	test_sign_no_focus_model_fails_by_name();
+	test_sign_done_unreachable_fails_by_name();
+	test_sign_done_from_line_button();
+	test_sign_done_button_rule();
+	test_inventory_pick_needs_slot_focus();
+	test_sign_save_lost_fails_by_name();
+	test_pack_leg_dropped_apply_fails_by_name();
+	test_pack_leg_refused_switch_fails_by_name();
+	test_front_end_hold_is_bounded();
 	test_container_legs_soft_skip();
 	test_quit_leg_soft_skip();
 	test_stuck_screen_abandons_honestly();
 	test_mode_select_survives_one_frame_late_press();
 	test_mode_select_never_confirms_fails_distinctly();
 	test_creative_target_creates_creative_world();
+	test_creative_leg_fails_by_name();
 	test_cworld_walk_fails_by_name();
 	test_pause_walk_fails_by_name();
 	test_stall_guard_names_a_silent_stall();

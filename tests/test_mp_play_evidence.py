@@ -1470,6 +1470,41 @@ class MpPlayEvidenceTest(unittest.TestCase):
         self.assertEqual(tape, (self.replay_fixtures / 'good' / 'telemetry.ndjson')
                          .read_text(encoding='utf-8'))
 
+    def test_new_build_evidence_uses_chat_login_contract_3(self):
+        """UI card 16 r2 moved the shared chat-login marker contract to 3
+        (54 p4.key; tools/wii_telemetry_server.py CHAT_LOGIN_CONTRACT_CURRENT,
+        chat_login_script.c CHAT_LOGIN_MARKER_CONTRACT). The valid run this
+        file builds -- and the committed good fixture -- is a NEW build's
+        tape, so its login p0.session rows say contract 3."""
+        self.assertEqual(mod.CHAT_LOGIN_CONTRACT_CURRENT, 3)
+        for rows in (marker_rows(), fixture_rows('good')):
+            sessions = login_sessions(rows)
+            self.assertEqual(len(sessions), 2)  # one login per generation
+            self.assertEqual({row['contract'] for row in sessions}, {3})
+
+    def test_contract_2_recording_still_grades(self):
+        """Card 16 r2: old recordings keep grading. good_contract2/ is the
+        committed mp_play fixture exactly as it was before the bump (login
+        p0.session contract 2). It differs from the new-build run in that one
+        field only, and it is graded by the SAME rules: whole collector path
+        PASS, device half PASS. An unknown contract is still refused."""
+        old = fixture_rows('good_contract2')
+        sessions = login_sessions(old)
+        self.assertEqual(len(sessions), 2)
+        self.assertEqual({row['contract'] for row in sessions}, {2})
+        self.assertEqual(old, with_login_contract(marker_rows(), 2))
+        log = (FIXTURES / 'good_contract2' / mod.CHAT_LOGIN_RECEIPT_NAME
+               ).read_text(encoding='utf-8')
+        self.assertEqual(log.splitlines(), receipt_lines())
+        self.assertIsNone(device_verdict(old))
+        self.assertIsNone(verdict(rows=old))
+        # grading is not widened: a contract no collector defines fails
+        for bad in (0, 4, '2'):
+            with self.subTest(contract=bad):
+                error = device_verdict(with_login_contract(marker_rows(), bad))
+                self.assertIsNotNone(error)
+                self.assertIn('malformed p0.session', error)
+
     def test_offline_replay_entry_point(self):
         """`--replay <run dir>`: verdict + reasons out, and the directory is
         never touched. This is what the lead runs on the first real PC-app run
@@ -1477,6 +1512,7 @@ class MpPlayEvidenceTest(unittest.TestCase):
         script = str(ROOT / 'tools' / 'wii_telemetry_server.py')
         for name, code, expected in (
                 ('good', 0, 'PASS'),
+                ('good_contract2', 0, 'PASS'),
                 ('duplicate_receipt', 1,
                  'inv_move n=2 pick-up click: 1 generation 1')):
             run_dir = self.replay_fixtures / name
@@ -1493,6 +1529,25 @@ class MpPlayEvidenceTest(unittest.TestCase):
                     {path.name: path.read_bytes()
                      for path in sorted(run_dir.iterdir())}, before,
                     'a replay must not modify the run directory')
+
+
+def fixture_rows(name):
+    """The mp_play + chat_login rows of a committed fixture tape."""
+    tape = (FIXTURES / name / 'telemetry.ndjson').read_text(encoding='utf-8')
+    return [row for row in (json.loads(line) for line in tape.splitlines()
+                            if line.strip())
+            if row['event'] in (mod.MP_PLAY_EVENT, 'chat_login')]
+
+
+def login_sessions(rows):
+    return [row for row in rows if row['event'] == 'chat_login'
+            and row.get('phase') == 'p0' and row.get('marker') == 'session']
+
+
+def with_login_contract(rows, contract):
+    """The stream with every login p0.session row claiming `contract`."""
+    return [{**row, 'contract': contract} if row in login_sessions([row])
+            else row for row in rows]
 
 
 def duplicate_receipt_rows():
@@ -1829,6 +1884,53 @@ class SplitPortalQuitEvidenceTest(unittest.TestCase):
         rows = self.recovery_blocks() + self.switch_tape()[:6]
         rows.append(self.server_marker('unload_dropped_at_barrier', 'barrier'))
         self.assertIn('unload_dropped_silently', self.grade(rows))
+
+    def test_server_barrier_reply_requires_full_refusal_recovery(self):
+        # Feed the production evidence collector, without replacing it.
+        # The legacy server marker also accompanies CRPC_RETURN_INGAME now;
+        # it alone cannot prove silence or successful recovery.
+        rows = self.switch_tape()
+        rows[6:6] = [dict(rows[6], marker='save_refused', retry_visible=True),
+                     dict(rows[6], marker='retry_requested', production_srpc=True)]
+        for i, row in enumerate(rows):
+            row.update(seq=i + 1, up_ms=1000 + i * 50, tick=20 + i)
+        server = self.server_marker()
+        barrier = dict(server, marker='unload_dropped_at_barrier',
+                       switch='barrier', seq=2)
+        rows = self.recovery_blocks() + rows + [server, barrier]
+        self.assertIsNone(self.grade(rows))
+        with tempfile.TemporaryDirectory() as td:
+            collector = mod.Collector(mod._selftest_args(
+                Path(td), RUN_ID, mod.PORTAL_QUIT_PROFILE))
+            for row in rows:
+                mod.ingest_telemetry_line(collector, json.dumps(row))
+            collector.portal_quit.note_profile_done('ok')
+            self.assertIsNone(collector.portal_quit.complete_error())
+        for marker, field in [('save_refused', 'retry_visible'),
+                              ('retry_requested', 'production_srpc')]:
+            bad = [dict(row) for row in rows]
+            next(row for row in bad if row['marker'] == marker)[field] = False
+            self.assertIsNotNone(self.grade(bad))
+        settled_without_reply = [dict(row) for row in rows
+                                 if row['marker'] not in ('save_refused', 'retry_requested')]
+        for i, row in enumerate(r for r in settled_without_reply
+                                if r['event'] == 'split_portal_quit'):
+            row['seq'] = i + 1
+        self.assertIn('unload_dropped_silently', self.grade(settled_without_reply))
+
+    def test_recorded_p6_s4b_remains_failed(self):
+        with tempfile.TemporaryDirectory() as td:
+            collector = mod.Collector(mod._selftest_args(
+                Path(td), 'p6_s4b_s12345', mod.PORTAL_QUIT_PROFILE))
+            fixture = ROOT / 'tests/fixtures/split_portal_quit/p6_s4b-markers.ndjson'
+            for line in fixture.read_text(encoding='utf-8').splitlines():
+                mod.ingest_telemetry_line(collector, line)
+            self.assertIn('race_not_reached', collector.fail_reason)
+            unload, = collector.portal_quit.server_rows
+            self.assertEqual((unload['tick'], unload['up_ms'], unload['switch'],
+                              unload['switch_begin_up_ms']),
+                             (439, 37855, 'not_begun', 0))
+            self.assertIsNone(collector.pass_reason)
 
     def test_server_unload_seen_before_switch_is_unload_won(self):
         rows = self.recovery_blocks() + self.switch_tape()

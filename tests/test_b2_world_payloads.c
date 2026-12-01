@@ -1,4 +1,4 @@
-/* Split-dims B2 (PREPARATION, default OFF): world-bound client payloads,
+/* Split-dims B2 (unconfigured library starts OFF): world-bound client payloads,
  * driven through the REAL client consumer (clin_process / clin_update_drain in
  * source/network/client_interface.c) and the REAL mesher worker.
  *
@@ -123,7 +123,7 @@ static void fresh(bool enabled) {
 
 static void test_flag_gating(void) {
 	fresh(false);
-	assert(!clin_world_payloads_enabled() && "default OFF");
+	assert(!clin_world_payloads_enabled() && "unconfigured library starts OFF");
 	/* OFF: every slot is the single gstate storage. */
 	assert(payload(0).terrain == &gstate.world && payload(1).terrain == &gstate.world);
 	assert(payload(1).entities == gstate.entities);
@@ -144,7 +144,7 @@ static void test_flag_gating(void) {
 	world_reset(0, 13);
 	assert(!clin_world_payloads_set_enabled(false)
 		   && "ON cannot be turned off under a live context");
-	puts("PASS flag gating: default OFF = single gstate storage + B1 rule; "
+	puts("PASS flag gating: unconfigured OFF = single gstate storage + B1 rule; "
 		 "flips only with no context in use");
 }
 
@@ -604,8 +604,22 @@ static void test_memory_accounting(void) {
 	fresh(true);
 	struct clin_world_payload_memory m;
 	assert(clin_world_payload_memory(1, &m));
+	/* ZLIBPOOL keeps the two empty light queues in MEM2. No terrain payload
+	 * exists yet; bill exactly their allocated storage to that pool. */
+	const struct world* empty = payload(1).terrain;
+	assert(empty->lighting_updates.mem2 && empty->lighting_flood_queue.mem2);
+	size_t light_payload = empty->lighting_updates.length
+		* empty->lighting_updates.element_size
+		+ empty->lighting_flood_queue.length
+		* empty->lighting_flood_queue.element_size;
+	/* Paged client queues also own a page owner and page headers. */
+	size_t light_bytes = stack_storage_bytes(&empty->lighting_updates)
+		+ stack_storage_bytes(&empty->lighting_flood_queue);
+	assert(light_bytes >= light_payload);
 	assert(m.fixed_mem1 > sizeof(struct world) && m.terrain.sections == 0
-		   && m.terrain.mem2_bytes == 0 && m.entities == 0);
+		   && m.terrain.voxel_bytes == 0 && m.terrain.mesh_bytes == 0
+		   && light_bytes > 0 && m.terrain.mem2_bytes == light_bytes
+		   && m.entities == 0);
 	print_mem("empty", 1);
 	size_t fixed = m.fixed_mem1;
 

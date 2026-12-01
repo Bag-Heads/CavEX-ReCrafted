@@ -6,7 +6,7 @@ for %%I in ("%SCRIPT_DIR%..\..") do set "PROJECT_ROOT=%%~fI"
 set "STAGE_ROOT=%PROJECT_ROOT%\build\dolphin-app\CaveWii_v2"
 set "DOLPHIN=%USERPROFILE%\Desktop\Tools\Dolphin\dev-2603-49\Dolphin-x64\Dolphin.exe"
 set "USERROOT=%USERPROFILE%\Desktop\Tools\Dolphin\cavewii_v2-clean-user"
-set "SYNC_ROOT=%USERROOT%\Load\WiiSDSync\apps\CavEX"
+set "SYNC_ROOT=%USERROOT%\Load\WiiSDSync\apps\cavex-recrafted"
 set "DOL=%SYNC_ROOT%\boot.dol"
 set "CONFIG_SOURCE=config_dolphin_dev.json"
 

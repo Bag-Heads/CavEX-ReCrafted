@@ -8,6 +8,7 @@
 
 #include "../network/save_reload_probe.h"
 #include "../platform/input.h"
+#include "hw_run.h"
 
 const char* srs_phase_name(enum srs_phase p) {
 	switch(p) {
@@ -25,9 +26,26 @@ const char* srs_phase_name(enum srs_phase p) {
 	}
 }
 
+bool srs_pointer_owned(const struct srs_state* st) {
+	if(!st)
+		return false;
+	switch(st->phase) {
+		case SRS_PAUSE:
+		case SRS_FOCUS:
+		case SRS_CLICK: return true;
+		default: return false;
+	}
+}
+
 void srs_init(struct srs_state* st) {
 	memset(st, 0, sizeof *st);
 	st->phase = SRS_TITLE;
+}
+
+void srs_init_soak_cycle(struct srs_state* st, bool first) {
+	srs_init(st);
+	st->close_after_reload = first;
+	st->generic = !first;
 }
 
 static void enter(struct srs_state* st, const struct srs_obs* o,
@@ -81,7 +99,7 @@ void srs_tick(struct srs_state* st, const struct srs_obs* o,
 		case SRS_LOAD1:
 			if(o->world_loaded && o->ingame && st->loaded_edges == 1) {
 				out->marker = "world_loaded_1";
-				enter(st, o, SRS_FIXTURE);
+				enter(st, o, st->generic ? SRS_PAUSE : SRS_FIXTURE);
 			} else if(st->loaded_edges > 1) {
 				fail(st, o, "unexpected_second_load", out);
 			} else if(in_phase > 90000u) {
@@ -105,7 +123,7 @@ void srs_tick(struct srs_state* st, const struct srs_obs* o,
 			return;
 		case SRS_PAUSE:
 			if(o->pause) {
-				out->marker = "pause_open";
+				out->marker = st->closing ? "close_pause_open" : "pause_open";
 				enter(st, o, SRS_FOCUS);
 			} else if(in_phase > 15000u) {
 				fail(st, o, "pause_never_opened", out);
@@ -117,7 +135,7 @@ void srs_tick(struct srs_state* st, const struct srs_obs* o,
 			if(!o->pause) {
 				fail(st, o, "pause_closed_before_exit", out);
 			} else if(o->focus_exit) {
-				out->marker = "exit_focused";
+				out->marker = st->closing ? "close_exit_focused" : "exit_focused";
 				enter(st, o, SRS_CLICK);
 			} else if(st->presses >= 12u) {
 				fail(st, o, "exit_row_not_focused", out);
@@ -130,7 +148,7 @@ void srs_tick(struct srs_state* st, const struct srs_obs* o,
 			 * (bounded) only while the pause still shows Save and quit
 			 * focused with no exit pending -- i.e. the click never landed. */
 			if(o->exit_pending || !o->pause) {
-				out->marker = "save_quit_clicked";
+				out->marker = st->closing ? "close_save_quit_clicked" : "save_quit_clicked";
 				enter(st, o, SRS_SAVING);
 			} else if(st->presses >= 3u) {
 				fail(st, o, "save_quit_click_not_taken", out);
@@ -139,9 +157,15 @@ void srs_tick(struct srs_state* st, const struct srs_obs* o,
 			}
 			return;
 		case SRS_SAVING:
-			if(!o->world_loaded && o->title_ready && o->probe_saves >= 1u) {
-				out->marker = "saved_at_title";
-				enter(st, o, SRS_RELOAD);
+			if(!o->world_loaded && o->title_ready
+			   && o->probe_saves >= (st->closing ? 2u : 1u)) {
+				if(st->generic || st->closing) {
+					out->marker = "cycle_closed";
+					enter(st, o, SRS_DONE);
+				} else {
+					out->marker = "saved_at_title";
+					enter(st, o, SRS_RELOAD);
+				}
 			} else if(in_phase > 60000u) {
 				fail(st, o,
 					 o->stats_modal				   ? "stats_save_modal_blocked"
@@ -170,7 +194,8 @@ void srs_tick(struct srs_state* st, const struct srs_obs* o,
 				fail(st, o, "world_lost_after_reload", out);
 			} else if(in_phase >= SRS_POST_RELOAD_DWELL_MS && o->ingame) {
 				out->marker = "dwell_done";
-				enter(st, o, SRS_DONE);
+				st->closing = st->close_after_reload;
+				enter(st, o, st->closing ? SRS_PAUSE : SRS_DONE);
 			}
 			return;
 		default:
@@ -189,24 +214,52 @@ static struct {
 	char pending[2048]; /* the observer cap is 2303 bytes */
 	bool has_pending;
 	char status[64];
+	unsigned cycle;
+	uint32_t soak_ms, epoch_ms, save_base;
+	bool waiting_duration, frame_epoch_set;
+	uint32_t frame_epoch_ms;
+	struct save_reload_probe_view first_proof;
 } D;
+
+static bool s_pointer_installed;
+
+bool save_reload_pointer_script(float* x, float* y, float* angle,
+								bool* available) {
+	if(!D.armed || D.done || !srs_pointer_owned(&D.st))
+		return false;
+	*x = *y = *angle = 0.0F;
+	*available = false;
+	return true;
+}
 
 void save_reload_arm(const struct save_reload_hooks* hooks,
 					 const char* run_id) {
 	memset(&D, 0, sizeof D);
-	if(!hooks)
+	if(!hooks) {
+		if(s_pointer_installed)
+			input_pointer_set_script(NULL);
+		s_pointer_installed = false;
 		return;
+	}
 	D.hooks = *hooks;
 	snprintf(D.run_id, sizeof D.run_id, "%s", run_id ? run_id : "");
 	srs_init(&D.st);
+	int soak_seconds = hw_run_soak_seconds();
+	if(soak_seconds > 0) {
+		D.soak_ms = (uint32_t)soak_seconds * 1000u;
+		D.cycle = 1;
+		srs_init_soak_cycle(&D.st, true);
+	}
 	D.armed = true;
+	input_pointer_set_script(save_reload_pointer_script);
+	s_pointer_installed = true;
 	save_reload_probe_arm(true);
 }
 
 bool save_reload_armed(void) { return D.armed; }
 
 const char* save_reload_status(void) {
-	return D.armed && D.done ? D.status : NULL;
+	return D.armed && D.done && !D.has_pending ? D.status : NULL;
 }
 
 bool save_reload_force_button(int button, bool* out) {
@@ -245,6 +298,18 @@ static bool emit(const char* line) {
 void save_reload_frame(const struct srs_obs* obs, const char* world_folder) {
 	if(!D.armed || !obs)
 		return;
+	/* Arm happens before setup. The first frame shares the heartbeat epoch;
+	 * pre-loop setup must not consume the requested soak evidence window. */
+	struct srs_obs soak_obs;
+	if(D.soak_ms) {
+		if(!D.frame_epoch_set) {
+			D.frame_epoch_ms = obs->ms;
+			D.frame_epoch_set = true;
+		}
+		soak_obs = *obs;
+		soak_obs.ms -= D.frame_epoch_ms;
+		obs = &soak_obs;
+	}
 	D.out = (struct srs_out) {0};
 	if(D.has_pending) { /* a refused line is resent first, in order */
 		if(!D.hooks.emit || !D.hooks.emit(D.pending))
@@ -253,52 +318,118 @@ void save_reload_frame(const struct srs_obs* obs, const char* world_folder) {
 	}
 	if(D.done)
 		return;
+	if(D.soak_ms && obs->ms >= D.soak_ms + SRS_SOAK_FINISH_GRACE_MS) {
+		snprintf(D.status, sizeof D.status, "soak_total_cap");
+		D.done = true;
+		return;
+	}
+	if(D.waiting_duration) {
+		if(!obs->title_ready || obs->world_loaded) {
+			snprintf(D.status, sizeof D.status, "world_loaded_after_final_close");
+			D.done = true;
+		} else if(obs->ms >= D.soak_ms) {
+			char line[256];
+			snprintf(line, sizeof line,
+				"{\"event\":\"save_reload_phase\",\"run_id\":\"%s\","
+				"\"cycle\":%u,\"cycles\":%u,\"marker\":\"soak_done\",\"ms\":%u}",
+				D.run_id, D.cycle, SRS_SOAK_CYCLES, (unsigned)obs->ms);
+			D.waiting_duration = false;
+			D.verdict_sent = true;
+			(void)emit(line);
+			D.done = true;
+		}
+		return;
+	}
 	if(D.st.phase == SRS_DONE || D.st.phase == SRS_FAIL) {
 		if(D.verdict_sent) {
-			D.done = true;
+			if(!D.soak_ms || strcmp(D.status, "ok") != 0) {
+				D.done = true;
+				return;
+			}
+			if(D.cycle == SRS_SOAK_CYCLES) {
+				D.waiting_duration = true;
+				return;
+			}
+			if(!obs->title_ready || obs->world_loaded) {
+				snprintf(D.status, sizeof D.status, "world_loaded_between_cycles");
+				D.done = true;
+				return;
+			}
+			/* Spread the switches over the full run, so the five-minute
+			 * leak warm-up cannot hide all of the create/unload activity.
+			 * TITLE dwells still return through the ordinary frame loop. */
+			if(obs->ms < (uint64_t)D.cycle * D.soak_ms / SRS_SOAK_CYCLES)
+				return;
+			/* The previous world is saved/unloaded. Keep the server-owned
+			 * probe armed and use cumulative saves: resetting its fixture
+			 * state from the main thread would race the live server. */
+			struct save_reload_probe_view previous;
+			if(!save_reload_probe_read(&previous))
+				return;
+			D.save_base = previous.saves;
+			D.cycle++;
+			D.epoch_ms = obs->ms;
+			D.seq = 0;
+			D.verdict_sent = false;
+			srs_init_soak_cycle(&D.st, false);
 			return;
 		}
 		struct save_reload_probe_view v;
 		if(!save_reload_probe_read(&v))
 			return;
+		struct save_reload_probe_view proof = D.soak_ms && D.cycle == 1
+			? D.first_proof : v;
 		bool ok = D.st.phase == SRS_DONE;
-		bool same = v.before.inv == v.after.inv
-			&& v.before.chest == v.after.chest
-			&& v.before.furnace == v.after.furnace
-			&& v.before.blocks == v.after.blocks
-			&& v.before.pos == v.after.pos;
+		bool same = proof.before.inv == proof.after.inv
+			&& proof.before.chest == proof.after.chest
+			&& proof.before.furnace == proof.after.furnace
+			&& proof.before.blocks == proof.after.blocks
+			&& proof.before.pos == proof.after.pos;
 		const char* status = !ok ? D.st.reason
-			: !v.before.fixture_ok || !v.after.fixture_ok ? "fixture_not_intact"
-			: !v.before.resident || !v.after.resident	  ? "fixture_not_resident"
+			: D.st.generic ? "ok"
+			: !proof.before.fixture_ok || !proof.after.fixture_ok ? "fixture_not_intact"
+			: !proof.before.resident || !proof.after.resident ? "fixture_not_resident"
 			: !same										  ? "hash_mismatch"
 														  : "ok";
 		snprintf(D.status, sizeof D.status, "%s", status ? status : "fail");
 		char b[400], a[400], line[2048]; /* fits: observer cap 2303 */
-		snap_json(b, sizeof b, &v.before);
-		snap_json(a, sizeof a, &v.after);
+		snap_json(b, sizeof b, &proof.before);
+		snap_json(a, sizeof a, &proof.after);
+		char soak_fields[96] = "";
+		if(D.soak_ms)
+			snprintf(soak_fields, sizeof soak_fields,
+				"\"cycle\":%u,\"cycles\":%u,\"closed\":%s,",
+				D.cycle, SRS_SOAK_CYCLES,
+				ok && obs->title_ready && !obs->world_loaded ? "true" : "false");
 		snprintf(line, sizeof line,
-				 "{\"event\":\"save_reload\",\"schema\":1,\"run_id\":\"%s\","
+				 "{\"event\":\"save_reload\",\"schema\":1,%s\"run_id\":\"%s\","
 				 "\"status\":\"%s\",\"phase\":\"%s\",\"ms\":%u,"
 				 "\"world\":\"%s\",\"client_loads\":%u,\"server_loads\":%u,"
 				 "\"saves\":%u,\"after_loads\":%u,\"applied\":%u,"
 				 "\"before\":%s,\"after\":%s}",
-				 D.run_id, D.status, srs_phase_name(D.st.phase),
-				 (unsigned)obs->ms, v.folder, D.st.loaded_edges, v.loads,
-				 v.saves, v.after_loads, v.applied, b, a);
+				 soak_fields, D.run_id, D.status, srs_phase_name(D.st.phase),
+				 (unsigned)obs->ms, D.st.generic ? "" : v.folder,
+				 D.st.loaded_edges, v.loads,
+				 v.saves, v.after_loads, v.applied,
+				 D.st.generic ? "null" : b, D.st.generic ? "null" : a);
 		D.verdict_sent = true;
-		if(emit(line))
+		if(emit(line) && (!D.soak_ms || strcmp(D.status, "ok") != 0))
 			D.done = true;
 		return;
 	}
 	struct srs_obs o = *obs;
-	struct save_reload_probe_view v;
+	o.ms -= D.epoch_ms;
+	struct save_reload_probe_view v = {0};
 	if(save_reload_probe_read(&v)) {
 		o.probe_applied = v.applied;
 		o.probe_loads = v.loads;
-		o.probe_saves = v.saves;
+		o.probe_saves = v.saves - D.save_base;
 		o.probe_after_loads = v.after_loads;
 	}
 	srs_tick(&D.st, &o, &D.out);
+	if(D.soak_ms && D.cycle == 1 && D.out.marker
+	   && strcmp(D.out.marker, "dwell_done") == 0)
+		D.first_proof = v;
 	if(D.out.create_world && (!D.hooks.create_world || !D.hooks.create_world())) {
 		D.st.reason = "world_create_refused";
 		D.st.phase = SRS_FAIL;
@@ -314,12 +445,15 @@ void save_reload_frame(const struct srs_obs* obs, const char* world_folder) {
 		}
 	}
 	if(D.out.marker) {
-		char line[256];
+		char line[384], soak_fields[64] = "";
+		if(D.soak_ms)
+			snprintf(soak_fields, sizeof soak_fields,
+				"\"cycle\":%u,\"cycles\":%u,", D.cycle, SRS_SOAK_CYCLES);
 		snprintf(line, sizeof line,
-				 "{\"event\":\"save_reload_phase\",\"run_id\":\"%s\","
+				 "{\"event\":\"save_reload_phase\",%s\"run_id\":\"%s\","
 				 "\"seq\":%u,\"marker\":\"%s\",\"phase\":\"%s\",\"ms\":%u,"
 				 "\"client_loads\":%u,\"reason\":\"%s\"}",
-				 D.run_id, ++D.seq, D.out.marker, srs_phase_name(D.st.phase),
+				 soak_fields, D.run_id, ++D.seq, D.out.marker, srs_phase_name(D.st.phase),
 				 (unsigned)obs->ms, D.st.loaded_edges,
 				 D.st.reason ? D.st.reason : "");
 		(void)emit(line);

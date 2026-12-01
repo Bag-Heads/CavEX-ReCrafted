@@ -161,7 +161,8 @@ void render_model_player(mat4 mv, float head_pitch, float head_yaw,
 						 float foot_angle, float arm_angle,
 						 struct item_data* held_item, struct item_data* helmet,
 						 struct item_data* chestplate,
-						 struct item_data* leggings, struct item_data* boots) {
+						 struct item_data* leggings, struct item_data* boots,
+						 struct tex_gfx* skin) {
 	assert(mv);
 
 	struct item* held_item_it = held_item ? item_get(held_item) : NULL;
@@ -170,7 +171,7 @@ void render_model_player(mat4 mv, float head_pitch, float head_yaw,
 	struct item* leggings_it = leggings ? item_get(leggings) : NULL;
 	struct item* boots_it = boots ? item_get(boots) : NULL;
 
-	gfx_bind_texture(&texture_mob_char);
+	gfx_bind_texture(skin);
 
 	// head
 	render_model_box(mv, (vec3) {0.0F, -4.0F, 0.0F}, (vec3) {4.0F, 0.0F, 4.0F},

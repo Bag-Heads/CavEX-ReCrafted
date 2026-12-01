@@ -24,6 +24,7 @@
  *    errno-degrading usleep fallback so a hardware net_select gap cannot
  *    hang or spin a worker (S5 doc #8.2/#8.3 stay open until measured). */
 
+#include "../../util.h"
 #include "../cw_canary.h" // ROUND 10 cycle 2: CW_SD_TRACE_OFF() kill switch
 						  // for the connect_begin/connect_ret/recv_ret/
 						  // first_send SD tracers below (PLATFORM_WII-gated
@@ -188,9 +189,9 @@ net_socket_t net_socket_connect(const char* host, uint16_t port, char* error,
 	 * that touches SD its own exclusive file and see if the mp_connect_smoke
 	 * failure disappears or moves. Connector's own file, touched by no other
 	 * thread. */
-	FILE* mp_trace = CW_SD_TRACE_OFF()
-						 ? NULL
-						 : fopen("sd:/cw_trace_connector.txt", "a");
+	FILE* mp_trace = CW_SD_TRACE_OFF() ?
+		NULL :
+		fopen(storage_file(STORAGE_TRACE_CONNECTOR), "a");
 	if(mp_trace) {
 		fprintf(mp_trace, "connect_begin sock=%ld dest=%08lx:%u\n", (long)sock,
 				(unsigned long)dest.sin_addr.s_addr, (unsigned)port);
@@ -281,7 +282,7 @@ int net_socket_receive(net_socket_t socket_value, void* data, size_t length) {
 		s32 count = net_recv(sock, data, (s32)length, 0);
 		if(s_recv_logged < 3 && !CW_SD_TRACE_OFF()) {
 			s_recv_logged++;
-			FILE* t = fopen("sd:/cw_trace_read.txt", "a");
+			FILE* t = fopen(storage_file(STORAGE_TRACE_READ), "a");
 			if(t) {
 				fprintf(t, "recv_ret n=%d sock=%ld count=%ld\n", s_recv_logged,
 						(long)sock, (long)count);
@@ -326,7 +327,7 @@ int net_socket_send(net_socket_t socket_value, const void* data,
 		s32 count = net_send(sock, data, (s32)length, 0);
 		if(!s_first_send_logged && !CW_SD_TRACE_OFF()) {
 			s_first_send_logged = true;
-			FILE* t = fopen("sd:/cw_trace_write.txt", "a");
+			FILE* t = fopen(storage_file(STORAGE_TRACE_WRITE), "a");
 			if(t) {
 				fprintf(t, "first_send sock=%ld len=%u r=%ld\n", (long)sock,
 						(unsigned)length, (long)count);

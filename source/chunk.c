@@ -34,12 +34,88 @@ settle_callback chunk_settle_observe;
 #include "network/server_world.h"
 #include "platform/gfx.h"
 #include "platform/mem2.h"
+#include "platform/hw_telemetry.h"
 #include "platform/displaylist_scene_hash.h"
 #include "stack.h"
 #include "graphics/gfx_settings.h"
 #include "graphics/render_block.h"
 
 #define CHUNK_INDEX(x, y, z) ((x) + ((z) + (y) * CHUNK_SIZE) * CHUNK_SIZE)
+
+static struct chunk* s_mesh_diag_head;
+static struct chunk* s_mesh_diag_cursor;
+static bool s_mesh_diag_scanning;
+static struct chunk_dl_diag s_mesh_diag_sum;
+static ptime_t s_mesh_diag_started;
+
+void chunk_mesh_note_installed(struct chunk* c, uint32_t generation) {
+	c->mesh_installed_generation = generation;
+	if(c->mesh_diag_prev) return;
+	c->mesh_diag_next = s_mesh_diag_head;
+	c->mesh_diag_prev = &s_mesh_diag_head;
+	if(s_mesh_diag_head) s_mesh_diag_head->mesh_diag_prev = &c->mesh_diag_next;
+	s_mesh_diag_head = c;
+}
+bool chunk_mesh_installed(const struct chunk* c) {
+	return c && c->mesh_diag_prev != NULL;
+}
+static void chunk_mesh_diag_forget(struct chunk* c) {
+	if(!c->mesh_diag_prev) return;
+	if(s_mesh_diag_cursor == c) s_mesh_diag_cursor = c->mesh_diag_next;
+	*c->mesh_diag_prev = c->mesh_diag_next;
+	if(c->mesh_diag_next) c->mesh_diag_next->mesh_diag_prev = c->mesh_diag_prev;
+	c->mesh_diag_next = NULL;
+	c->mesh_diag_prev = NULL;
+}
+void chunk_mesh_note_removed(struct chunk* c) {
+	chunk_mesh_diag_forget(c);
+}
+void chunk_dl_diag_world_gone(const struct world* w) {
+	/* Cold teardown, after ordinary section owners were released. Extra
+	 * refs (including a deliberately leaked GPU pin) must remain observable
+	 * without dereferencing a destroyed/freed/reused client world. */
+	for(struct chunk* c = s_mesh_diag_head; c; c = c->mesh_diag_next)
+		if(c->world == w) c->mesh_diag_world_gone = true;
+}
+bool chunk_dl_diag_step(struct chunk_dl_diag* out) {
+	ptime_t start = time_get();
+	if(!s_mesh_diag_scanning) {
+		s_mesh_diag_scanning = true;
+		s_mesh_diag_cursor = s_mesh_diag_head;
+		s_mesh_diag_sum = (struct chunk_dl_diag){0};
+		s_mesh_diag_started = start;
+	}
+	for(unsigned n = 0; s_mesh_diag_cursor && n < 32; n++) {
+		if(time_diff_us(start, time_get()) >= 500) break;
+		struct chunk* c = s_mesh_diag_cursor;
+		s_mesh_diag_cursor = c->mesh_diag_next;
+		s_mesh_diag_sum.scanned++;
+		const struct world_section* section = c->mesh_diag_world_gone ? NULL
+			: dict_wsection_get(c->world->sections,
+				SECTION_TO_ID(WCOORD_CHUNK_OFFSET(c->x), WCOORD_CHUNK_OFFSET(c->z)));
+		bool orphan = !section || c->y < 0 || c->y >= WORLD_HEIGHT
+			|| section->column[c->y / CHUNK_SIZE] != c;
+		bool old = c->mesh_installed_generation != c->dirty_generation;
+		if(!orphan && !old) continue;
+		for(unsigned k = 0; k < CHUNK_MESH_LISTS; k++) {
+			if(!c->has_displist[k] || !c->mesh[k].accounted) continue;
+			if(orphan) {
+				s_mesh_diag_sum.orphan_lists++;
+				s_mesh_diag_sum.orphan_bytes += (uint32_t)c->mesh[k].length;
+			} else {
+				s_mesh_diag_sum.old_lists++;
+				s_mesh_diag_sum.old_bytes += (uint32_t)c->mesh[k].length;
+			}
+		}
+	}
+	uint32_t us = (uint32_t)time_diff_us(start, time_get());
+	if(us > s_mesh_diag_sum.max_step_us) s_mesh_diag_sum.max_step_us = us;
+	if(s_mesh_diag_cursor) return false;
+	s_mesh_diag_sum.scan_ms = (uint32_t)time_diff_ms(s_mesh_diag_started, time_get());
+	*out = s_mesh_diag_sum;
+	s_mesh_diag_scanning = false;
+	return true;
+}
 #define CHUNK_LIGHT_INDEX(x, y, z)                                             \
 	((x) + ((z) + (y) * (CHUNK_SIZE + 2)) * (CHUNK_SIZE + 2))
 
@@ -134,6 +210,150 @@ void chunk_guard_reset(void) {
 // column skin) this shell gets. Factored out verbatim from the pre-S2
 // chunk_alloc body; the GUARD ARITHMETIC reasoning below is unchanged by the
 // split.
+static size_t chunk_shell_bytes(void) {
+	size_t align = __alignof__(struct chunk);
+	if(align < sizeof(void*)) align = sizeof(void*);
+	return sizeof(struct chunk) + align + sizeof(void*) + CHUNK_GUARD;
+}
+size_t chunk_shell_request_bytes(void) { return chunk_shell_bytes(); }
+
+// --- MEM1 chunk shell pool (MEM1FIX, 2026-11-10) -----------------------------
+// Real-Wii build #4 (B19 far_walk 30 min, mem1_holes rows): ~1,000 of ~1,100 newlib heap holes
+// sat between two 1128-B chunk shells, and hole bytes grew 207 KB -> 650 KB. Shells live for
+// seconds to minutes and churn ~33/s; dlmalloc best-fit planted them one by one into the space
+// freed by transient record buffers and Blocks arrays, leaving slivers nothing else could use.
+// Shells now come from fixed-size slabs of CHUNK_SHELL_SLAB_SLOTS slots, so no shell sits in the
+// general heap between transients. Each slot is laid out EXACTLY like the old malloc block (base,
+// stash at aligned - sizeof(void*), the struct, the red zone), so chunk_guard_*, the stash read
+// by chunk_destroy and struct chunk are unchanged. Slabs are never freed during play (slab
+// cycling is the MEM2 failure mode): worst-case slack is the startup peak, constant, not a slope.
+// When a slab cannot be allocated (cap reached or malloc refuses 36 KB), a shell falls back to
+// today's plain malloc, counted in fallback_live. No lock: main thread only (world.c owns every
+// chunk_alloc*/chunk_unref site and the server thread never allocates struct chunk).
+#define CHUNK_SHELL_SLAB_SLOTS 32u
+#define CHUNK_SHELL_SLABS_MAX 64u
+#define CHUNK_SHELL_SLOT_ALIGN 32u
+
+static uint8_t* s_shell_slab[CHUNK_SHELL_SLABS_MAX]; // 32-aligned slot 0 of each slab
+static void* s_shell_slab_raw[CHUNK_SHELL_SLABS_MAX]; // the malloc base, for test resets
+static uint32_t s_shell_slabs, s_shell_live, s_shell_free, s_shell_fallback_live;
+static void* s_shell_free_head; // intrusive list through slot byte 0 (free slots only)
+#ifdef CAVEWII_CHUNK_SHELL_POOL_TEST
+static bool s_shell_pool_enabled = true;
+static bool s_shell_slab_fail;
+#endif
+
+static size_t chunk_shell_stride(void) {
+	return (chunk_shell_bytes() + CHUNK_SHELL_SLOT_ALIGN - 1) & ~(size_t)(CHUNK_SHELL_SLOT_ALIGN - 1);
+}
+
+static size_t chunk_shell_slab_request(void) {
+	return chunk_shell_stride() * CHUNK_SHELL_SLAB_SLOTS + CHUNK_SHELL_SLOT_ALIGN;
+}
+
+static bool chunk_shell_slab_grow(void) {
+#ifdef CAVEWII_CHUNK_SHELL_POOL_TEST
+	if(s_shell_slab_fail)
+		return false;
+#endif
+	if(s_shell_slabs == CHUNK_SHELL_SLABS_MAX)
+		return false;
+	void* raw = malloc(chunk_shell_slab_request());
+	if(!raw)
+		return false;
+	mem1_owner_hold(MEM1_CHUNK, raw, chunk_shell_slab_request()); // bytes; shells count churn
+	uint8_t* slab = (uint8_t*)(((uintptr_t)raw + CHUNK_SHELL_SLOT_ALIGN - 1)
+		& ~(uintptr_t)(CHUNK_SHELL_SLOT_ALIGN - 1));
+	s_shell_slab_raw[s_shell_slabs] = raw;
+	s_shell_slab[s_shell_slabs++] = slab;
+	// Push in reverse so the first pops walk the slab upwards.
+	for(uint32_t i = CHUNK_SHELL_SLAB_SLOTS; i-- > 0;) {
+		void* slot = slab + i * chunk_shell_stride();
+		*(void**)slot = s_shell_free_head;
+		s_shell_free_head = slot;
+	}
+	s_shell_free += CHUNK_SHELL_SLAB_SLOTS;
+	return true;
+}
+
+// Addresses compared as integers: base may come from a different malloc block than the slab.
+static bool chunk_shell_in_slab(const void* base) {
+	uintptr_t span = (uintptr_t)(chunk_shell_stride() * CHUNK_SHELL_SLAB_SLOTS);
+	uintptr_t b = (uintptr_t)base;
+	for(uint32_t i = 0; i < s_shell_slabs; i++) {
+		uintptr_t lo = (uintptr_t)s_shell_slab[i];
+		if(b >= lo && b - lo < span)
+			return true;
+	}
+	return false;
+}
+
+// A shell base: a pool slot, else (no slab available) today's malloc block.
+static void* chunk_shell_base_alloc(void) {
+#ifdef CAVEWII_CHUNK_SHELL_POOL_TEST
+	if(s_shell_pool_enabled)
+#endif
+	{
+		if(!s_shell_free_head)
+			(void)chunk_shell_slab_grow();
+		if(s_shell_free_head) {
+			void* slot = s_shell_free_head;
+			s_shell_free_head = *(void**)slot;
+			s_shell_free--;
+			s_shell_live++;
+			mem1_churn_acquire(MEM1_CHUNK, slot, chunk_shell_bytes());
+			return slot;
+		}
+	}
+	void* base = malloc(chunk_shell_bytes());
+	if(!base)
+		return NULL;
+	mem1_owner_acquire(MEM1_CHUNK, base, chunk_shell_bytes());
+	s_shell_fallback_live++;
+	return base;
+}
+
+// Release a shell by its stashed base (every path that used to free(((void**)c)[-1])).
+static void chunk_shell_release(struct chunk* c) {
+	void* base = ((void**)c)[-1];
+	if(chunk_shell_in_slab(base)) {
+		mem1_churn_release(MEM1_CHUNK, base);
+		*(void**)base = s_shell_free_head;
+		s_shell_free_head = base;
+		s_shell_free++;
+		s_shell_live--;
+		return;
+	}
+	mem1_owner_release(MEM1_CHUNK, base, chunk_shell_bytes());
+	s_shell_fallback_live--;
+	free(base);
+}
+
+void chunk_shell_pool_stats(struct chunk_shell_pool_stats* out) {
+	out->slabs = s_shell_slabs;
+	out->live = s_shell_live;
+	out->free_slots = s_shell_free;
+	out->fallback_live = s_shell_fallback_live;
+	out->slab_bytes = s_shell_slabs * (uint32_t)chunk_shell_slab_request();
+	out->slot_stride = (uint32_t)chunk_shell_stride();
+}
+
+#ifdef CAVEWII_CHUNK_SHELL_POOL_TEST
+void chunk_shell_pool_set_enabled(bool enabled) { s_shell_pool_enabled = enabled; }
+void chunk_shell_pool_fail_slabs(bool fail) { s_shell_slab_fail = fail; }
+void chunk_shell_pool_reset(void) {
+	assert(s_shell_live == 0 && s_shell_fallback_live == 0);
+	for(uint32_t i = 0; i < s_shell_slabs; i++) {
+		mem1_owner_unhold(MEM1_CHUNK, s_shell_slab_raw[i], chunk_shell_slab_request());
+		free(s_shell_slab_raw[i]);
+	}
+	s_shell_slabs = s_shell_free = 0;
+	s_shell_free_head = NULL;
+}
+size_t chunk_shell_pool_stride(void) { return chunk_shell_stride(); }
+size_t chunk_shell_pool_slab_request(void) { return chunk_shell_slab_request(); }
+#endif
+
 static struct chunk* chunk_alloc_shell(void) {
 #ifdef CAVEWII_CLIENT_INTERFACE_TEST
 	if(s_chunk_alloc_fail_countdown > 0
@@ -160,8 +380,9 @@ static struct chunk* chunk_alloc_shell(void) {
 	//  (c) the guard STARTS at aligned + sizeof(struct chunk), strictly above the stash at
 	//      aligned - sizeof(void*) (sizeof(struct chunk) > 0), so filling or verifying it can
 	//      never touch the pointer chunk_destroy frees.
-	// chunk_destroy is therefore unchanged: it still frees ((void**)c)[-1] == base.
-	void* base = malloc(sizeof(struct chunk) + align + sizeof(void*) + CHUNK_GUARD);
+	// chunk_destroy is therefore unchanged: it still releases ((void**)c)[-1] == base.
+	// A pool slot is a 32-aligned base of at least chunk_shell_bytes(), so (a)-(c) hold there too.
+	void* base = chunk_shell_base_alloc();
 	if(!base)
 		return NULL;
 
@@ -183,9 +404,13 @@ static struct chunk* chunk_alloc_voxel(enum mem2_pool_id pool) {
 	struct chunk* c = chunk_alloc_shell();
 	if(!c)
 		return NULL;
-	c->blocks = mem2_tag(mem2_alloc_pooled(CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE * 5 / 2, pool), CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE * 5 / 2, CARVE_VOXEL);
+	/* C44: a far-ring block buffer that overflows a full FAR pool into the
+	 * shared heap is recorded in the owner map as far at allocation (a pool
+	 * slot reads pool_far via its slab). The carve-observer tag is unchanged:
+	 * voxel here, retagged far by world.c's far install. */
+	c->blocks = mem2_tag(mem2_alloc_pooled_tagged(CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE * 5 / 2, pool, pool == MEM2_POOL_FAR ? CARVE_FAR : CARVE_VOXEL), CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE * 5 / 2, CARVE_VOXEL);
 	if(!c->blocks) {
-		free(((void**)c)[-1]);
+		chunk_shell_release(c);
 		return NULL;
 	}
 	c->far_skin = NULL;
@@ -226,9 +451,10 @@ struct chunk* chunk_alloc_far_skin(void) {
 	c->blocks = NULL;
 	struct far_column_skin* skin = malloc(sizeof(struct far_column_skin));
 	if(!skin) {
-		free(((void**)c)[-1]);
+		chunk_shell_release(c);
 		return NULL;
 	}
+	mem1_owner_acquire(MEM1_CHUNK, skin, sizeof(*skin));
 	c->far_skin = skin;
 	return c;
 }
@@ -249,6 +475,10 @@ static void chunk_init_shell(struct chunk* c, struct world* world, w_coord_t x,
 		c->has_displist[k] = false;
 	c->rebuild_displist = false;
 	c->dirty_generation = 0;
+	c->mesh_installed_generation = 0;
+	c->mesh_diag_next = NULL;
+	c->mesh_diag_prev = NULL;
+	c->mesh_diag_world_gone = false;
 	c->mesh_block = NULL;
 	c->mesh_block_bytes = 0;
 	c->first_meshed = false; // B2: gate the first mesh on neighbour presence
@@ -289,6 +519,7 @@ static void chunk_init_shell(struct chunk* c, struct world* world, w_coord_t x,
  * re-dirties it and the mesher rebuilds from the (unchanged) blocks. */
 void chunk_mesh_release(struct chunk* c) {
 	assert(c);
+	chunk_mesh_diag_forget(c);
 	for(int k = 0; k < CHUNK_MESH_LISTS; k++) {
 		if(c->has_displist[k])
 			displaylist_destroy(c->mesh + k);
@@ -354,6 +585,8 @@ void chunk_init_far_skin(struct chunk* c, struct world* world, w_coord_t x,
 static void chunk_destroy(struct chunk* c) {
 	SETTLE(chunk_settle_observe, SET_EVICT, c, NULL, 0, 0, 0, 0);
 	assert(c);
+	chunk_mesh_diag_forget(c);
+	hw_mp_fill_forget(c);
 	if(chunk_column_observe_lifetime) chunk_column_observe_lifetime(c, false);
 
 	// Verify the MEM1 red zone FIRST, while every byte of this allocation is still ours.
@@ -369,6 +602,7 @@ static void chunk_destroy(struct chunk* c) {
 	// S2 far-storage compression: the private column-skin copy chunk_alloc_far_skin
 	// mallocs (see chunk.h). free(NULL) is a no-op, so this is safe for every
 	// ordinary (voxel-backed) chunk too.
+	mem1_owner_release(MEM1_CHUNK, c->far_skin, sizeof(struct far_column_skin));
 	free((void*)c->far_skin);
 	if(c->view) column_view_unref(c->view);
 	else column_backing_unref(c->backing);
@@ -379,7 +613,7 @@ static void chunk_destroy(struct chunk* c) {
 	}
 	chunk_mesh_block_release(c);
 
-	free(((void**)c)[-1]); // free the malloc base stashed by chunk_alloc, not c itself
+	chunk_shell_release(c); // the base stashed by chunk_alloc_shell (pool slot or malloc), not c
 }
 
 void chunk_ref(struct chunk* c) {
@@ -692,8 +926,10 @@ bool chunk_check_built(struct chunk* c) {
 	assert(c);
 
 	/* Dormant (split render reach): nothing to build, never offered. */
-	if(c->lod == 2)
+	if(c->lod == 2) {
+		hw_mp_trace_chunk(c, HW_MT_WAIT, HW_MR_DORMANT, c->dirty_generation);
 		return false;
+	}
 	if(c->rebuild_displist) {
 		// In-flight guard: a build for this chunk is already dispatched and not yet
 		// integrated. Don't issue a second concurrent send (it would just race to the
@@ -702,6 +938,8 @@ bool chunk_check_built(struct chunk* c) {
 		// and we re-send next frame with the latest generation. (Also skips the B2
 		// neighbour-wait increment below so the wait counter isn't spuriously advanced.)
 		if(c->mesh_in_flight) {
+			hw_mp_trace_chunk(c, HW_MT_WAIT, HW_MR_INFLIGHT,
+							  c->dirty_generation);
 			SETTLE(chunk_settle_observe, SET_GATE_INFLIGHT, c, NULL, 0, 0, 0,
 				   0);
 			return false;
@@ -712,6 +950,7 @@ bool chunk_check_built(struct chunk* c) {
 		// which this chunk is otherwise eligible (not calls while a job is in
 		// flight), and leave all other chunks free to use the worker meanwhile.
 		if(c->mesh_retry_skip_checks > 0) {
+			hw_mp_trace_chunk(c, HW_MT_WAIT, HW_MR_RETRY, c->dirty_generation);
 			c->mesh_retry_skip_checks--;
 			SETTLE(chunk_settle_observe, SET_GATE_RETRY, c, NULL, 0, 0, 0, 0);
 			return false;
@@ -726,9 +965,13 @@ bool chunk_check_built(struct chunk* c) {
 		// Only full-detail (lod==0) near chunks are gated: far-ring skins (lod==1) are a
 		// coarse LOD meant to fill the distance fast and stream at their own slower rate,
 		// so gating them on neighbours would just time out and waste a re-mesh.
-		if(c->lod == 0 && !c->first_meshed
+		// Online snapshots need no local batching delay [Beta 1.7.3:
+		// NetClientHandler.handleMapChunk -> RenderGlobal.updateRenderers].
+		if(!gstate.remote_session && c->lod == 0 && !c->first_meshed
 		   && c->neighbour_wait < CHUNK_NEIGHBOUR_WAIT_MAX
 		   && !chunk_horizontal_neighbours_ready(c)) {
+			hw_mp_trace_chunk(c, HW_MT_WAIT, HW_MR_NEIGHBOUR,
+							  c->dirty_generation);
 			c->neighbour_wait++;
 			SETTLE(chunk_settle_observe, SET_GATE_NEIGHBOUR, c, NULL, 0, 0, 0,
 				   0);
@@ -736,6 +979,16 @@ bool chunk_check_built(struct chunk* c) {
 		}
 
 		if(chunk_mesher_send(c)) {
+#ifdef PLATFORM_WII
+			struct hw_mp_fill_chunk* fill = hw_mp_fill_find(c);
+			if(fill && fill->arrived_us && !c->first_meshed) {
+				unsigned mask = 0;
+				const enum side sides[4] = {SIDE_LEFT, SIDE_RIGHT, SIDE_FRONT, SIDE_BACK};
+				for(unsigned i = 0; i < 4; i++)
+					if(world_find_chunk_neighbour(c->world, c, sides[i])) mask |= 1u << i;
+				hw_mp_fill_mask(mask);
+			}
+#endif
 			c->rebuild_displist = false;
 			c->first_meshed = true;
 			c->mesh_in_flight = true; // cleared in chunk_mesher_receive
@@ -748,6 +1001,7 @@ bool chunk_check_built(struct chunk* c) {
 
 void chunk_pre_render(struct chunk* c, mat4 view, bool has_fog) {
 	assert(c && view);
+	hw_mp_trace_chunk(c, HW_MT_VISIBLE, HW_MR_NONE, c->dirty_generation);
 
 	glm_translate_to(view, (vec3) {c->x, c->y, c->z}, c->model_view);
 	c->has_fog = has_fog;
@@ -769,6 +1023,18 @@ static void check_matrix_set(struct chunk* c, bool* needs_matrix, float x, float
 // camera position. base = 0 for the untinted (9-byte GX_VTXFMT0) lists, or
 // CHUNK_MESH_PARTS for the biome-tinted (12-byte GX_VTXFMT4) lists. The caller
 // brackets the tinted group with the matching gfx_tint() state.
+#ifdef PLATFORM_WII
+static void chunk_mp_fill_draw(struct chunk* c) {
+	struct hw_mp_fill_chunk* fill = hw_mp_fill_find(c);
+	if(!fill || !fill->arrived_us || !fill->accepted_us || fill->drawn) return;
+	uint32_t now = hw_mp_fill_stamp();
+	if(!now) return;
+	fill->drawn = true;
+	hw_mp_fill_note(HW_MF_DRAW, now - fill->accepted_us);
+	hw_mp_fill_note(HW_MF_TOTAL, now - fill->arrived_us);
+}
+#endif
+
 static void chunk_render_group(struct chunk* c, int base, bool pass, float x,
 							   float y, float z, bool* needs_matrix) {
 	int offset = pass ? 6 : 0;
@@ -776,36 +1042,60 @@ static void chunk_render_group(struct chunk* c, int base, bool pass, float x,
 	if(y < c->y + CHUNK_SIZE && c->has_displist[base + SIDE_BOTTOM + offset]) {
 		check_matrix_set(c, needs_matrix, x, z);
 		SETTLE(chunk_settle_observe, SET_DRAW, c, NULL, 0, 0, 0, 0);
+		hw_mp_trace_chunk(c, HW_MT_DRAW, HW_MR_NONE, c->dirty_generation);
+#ifdef PLATFORM_WII
+		chunk_mp_fill_draw(c);
+#endif
 		displaylist_render(c->mesh + base + SIDE_BOTTOM + offset);
 	}
 
 	if(y > c->y && c->has_displist[base + SIDE_TOP + offset]) {
 		check_matrix_set(c, needs_matrix, x, z);
 		SETTLE(chunk_settle_observe, SET_DRAW, c, NULL, 0, 0, 0, 0);
+		hw_mp_trace_chunk(c, HW_MT_DRAW, HW_MR_NONE, c->dirty_generation);
+#ifdef PLATFORM_WII
+		chunk_mp_fill_draw(c);
+#endif
 		displaylist_render(c->mesh + base + SIDE_TOP + offset);
 	}
 
 	if(x < c->x + CHUNK_SIZE && c->has_displist[base + SIDE_LEFT + offset]) {
 		check_matrix_set(c, needs_matrix, x, z);
 		SETTLE(chunk_settle_observe, SET_DRAW, c, NULL, 0, 0, 0, 0);
+		hw_mp_trace_chunk(c, HW_MT_DRAW, HW_MR_NONE, c->dirty_generation);
+#ifdef PLATFORM_WII
+		chunk_mp_fill_draw(c);
+#endif
 		displaylist_render(c->mesh + base + SIDE_LEFT + offset);
 	}
 
 	if(x > c->x && c->has_displist[base + SIDE_RIGHT + offset]) {
 		check_matrix_set(c, needs_matrix, x, z);
 		SETTLE(chunk_settle_observe, SET_DRAW, c, NULL, 0, 0, 0, 0);
+		hw_mp_trace_chunk(c, HW_MT_DRAW, HW_MR_NONE, c->dirty_generation);
+#ifdef PLATFORM_WII
+		chunk_mp_fill_draw(c);
+#endif
 		displaylist_render(c->mesh + base + SIDE_RIGHT + offset);
 	}
 
 	if(z < c->z + CHUNK_SIZE && c->has_displist[base + SIDE_FRONT + offset]) {
 		check_matrix_set(c, needs_matrix, x, z);
 		SETTLE(chunk_settle_observe, SET_DRAW, c, NULL, 0, 0, 0, 0);
+		hw_mp_trace_chunk(c, HW_MT_DRAW, HW_MR_NONE, c->dirty_generation);
+#ifdef PLATFORM_WII
+		chunk_mp_fill_draw(c);
+#endif
 		displaylist_render(c->mesh + base + SIDE_FRONT + offset);
 	}
 
 	if(z > c->z && c->has_displist[base + SIDE_BACK + offset]) {
 		check_matrix_set(c, needs_matrix, x, z);
 		SETTLE(chunk_settle_observe, SET_DRAW, c, NULL, 0, 0, 0, 0);
+		hw_mp_trace_chunk(c, HW_MT_DRAW, HW_MR_NONE, c->dirty_generation);
+#ifdef PLATFORM_WII
+		chunk_mp_fill_draw(c);
+#endif
 		displaylist_render(c->mesh + base + SIDE_BACK + offset);
 	}
 
@@ -836,6 +1126,10 @@ static void chunk_render_group(struct chunk* c, int base, bool pass, float x,
 	if(!pass && c->has_displist[base + 12]) {
 		check_matrix_set(c, needs_matrix, x, z);
 		SETTLE(chunk_settle_observe, SET_DRAW, c, NULL, 0, 0, 0, 0);
+		hw_mp_trace_chunk(c, HW_MT_DRAW, HW_MR_NONE, c->dirty_generation);
+#ifdef PLATFORM_WII
+		chunk_mp_fill_draw(c);
+#endif
 		if(grass_overlay) {
 			gfx_alpha_test_ref(true, RENDER_GRASS_OVERLAY_ALPHA_REF);
 			displaylist_render(c->mesh + base + 12);

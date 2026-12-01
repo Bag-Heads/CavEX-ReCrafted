@@ -9,34 +9,73 @@
 	(at your option) any later version.
 */
 
-/* Storage minecart's (minecart_type 1) entity-backed chest window
- * [740c583: EntityMinecart.interact minecartType==1 -> displayGUIChest(this);
- * getSizeInventory() returns 27, same as TileEntityChest -- both cited before
- * this file was written]. Deliberately mirrors inventory_chest.c's shape --
- * same CHEST_SIZE/CHEST_SLOT_* layout (storage 0..26, player main 27..53,
- * hotbar 54..62), same on_collect priorities -- differing ONLY in how the
- * storage half is located: by entity id (inv->entity_id) instead of a block
- * position (inv->x/y/z), since a minecart's storage moves with the cart. The
- * player-side hotbar/main writeback on close is IDENTICAL either way and is
- * therefore the SHARED inventory_chest_player_side_on_destroy
- * (inventory_chest.c) rather than a second copy.
+/* Beta ContainerChest.java:8,16,22,27 and Slot.java:26,34 use shared
+ * cart/player inventories. Our window mirrors write cargo through after every
+ * accepted action and synchronize both viewers; close never replays cargo.
+ * Player main/hotbar copies use inventory_chest_player_side_on_destroy.
+ * EntityMinecart.java:811-812 permits a live cart within eight blocks only.
  */
 
 #include "../entity/entity.h"
+#include "../entity/combat.h"
 #include "../entity/entity_minecart.h"
 #include "../item/window_container.h"
 #include "../network/inventory_logic.h"
+#include "client_interface.h"
 #include "inventory_achievements.h"
 #include "../network/server_local.h"
 #include "../network/server_local_state.h" // full server state (split from server_local.h)
 
+static struct entity* find_cart(struct server_local* s, uint32_t entity_id);
+
 static bool inv_pre_action(struct inventory* inv, struct server_player* player, size_t slot, bool right,
 						   set_inv_slot_t changes) {
-	return true;
+	/* Beta EntityMinecart.canInteractWith:811-812; ContainerChest:32-33.
+	 * Recheck at every action, including queued Quick Move, and at tick tail. */
+	struct server_local* s = inv->user;
+	struct entity* cart = find_cart(s, inv->entity_id);
+	struct server_world* world = server_local_world_of(s, player);
+	double dx = cart ? player->x - cart->pos[0] : 0;
+	/* Server EntityPlayerMP.java:41 uses feet posY; our player.y is eye Y. */
+	double dy = cart ? player->y - PLAYER_EYE_HEIGHT - cart->pos[1] : 0;
+	double dz = cart ? player->z - cart->pos[2] : 0;
+	if(!inv->invalidated && cart
+	   && world && world == server_local_entity_world(s, cart)
+	   && dx * dx + dy * dy + dz * dz <= 64.0)
+		return true;
+	inv->invalidated = true;
+	return false;
 }
 
 static void inv_post_action(struct inventory* inv, struct server_player* player, size_t slot, bool right,
 							bool accepted, set_inv_slot_t changes) {
+	struct server_local* s = inv->user;
+	struct entity* cart = find_cart(s, inv->entity_id);
+	if(!accepted || inv->invalidated || !cart) return;
+	/* Beta ContainerChest.java:8,16 and Slot.java:26,34 access the cart's
+	 * IInventory directly. Commit before the next actor can act, and update
+	 * its view too; closing a GUI never commits a stale storage copy. */
+	set_inv_slot_push(changes, slot);
+	set_inv_slot_push(changes, SPECIAL_SLOT_PICKED_ITEM);
+	struct server_player* viewers[] = {&s->player, s->guest_actor};
+	set_inv_slot_it_t it;
+	for(set_inv_slot_it(it, changes); !set_inv_slot_end_p(it); set_inv_slot_next(it)) {
+		size_t changed = *set_inv_slot_ref(it);
+		if(changed >= CHEST_SIZE_STORAGE) continue;
+		cart->data.minecart.inventory[changed] = inv->items[changed];
+		for(size_t k = 0; k < sizeof(viewers) / sizeof(*viewers); k++) {
+			struct inventory* peer = viewers[k] ? viewers[k]->active_inventory : NULL;
+			if(!peer || peer == inv || peer->invalidated
+			   || peer->logic != &inventory_logic_minecart_chest
+			   || peer->entity_id != inv->entity_id) continue;
+			peer->items[changed] = inv->items[changed];
+			server_local_window_reply(peer, &(struct client_rpc){
+				.type = CRPC_INVENTORY_SLOT,
+				.payload.inventory_slot = {.window = WINDOWC_MINECART_CHEST,
+					.slot = (uint8_t)changed, .item = peer->items[changed]},
+			});
+		}
+	}
 }
 
 static bool inv_on_collect(struct inventory* inv, struct server_player* player, struct item_data* item) {
@@ -63,17 +102,13 @@ static bool inv_on_collect(struct inventory* inv, struct server_player* player, 
 	return success;
 }
 
-/* Find the live entity backing this window. Requires BOTH that it is still a
- * minecart AND still minecart_type 1: the type is immutable after spawn (no
- * live path can actually change it under an open window today), so the
- * second half is defence-in-depth matching this codebase's precondition-assert
- * density elsewhere -- a soft reject here, not an assert, to match
- * inv_on_create/inv_on_close's own existing soft-fail convention for a
- * missing backing store (inventory_chest.c's find_chest returning -1). */
+/* Resolve only a live storage cart; a retained dead dictionary entry
+ * cannot authorize a queued action or a new window. */
 static struct entity* find_cart(struct server_local* s, uint32_t entity_id) {
 	struct entity** pp = dict_entity_get(s->entities, entity_id);
 	struct entity* e = pp ? *pp : NULL;
-	if(!e || e->type != ENTITY_MINECART || e->data.minecart.minecart_type != 1)
+	if(!e || e->type != ENTITY_MINECART || e->delay_destroy == 0
+	   || e->data.minecart.minecart_type != 1)
 		return NULL;
 	return e;
 }
@@ -94,76 +129,22 @@ static bool inv_on_create(struct inventory* inv, struct server_player* player) {
 
 	for(size_t k = 0; k < CHEST_SIZE_STORAGE; k++)
 		inv->items[k + CHEST_SLOT_STORAGE] = cart->data.minecart.inventory[k];
+	/* Beta has one player cursor (InventoryPlayer.itemStack), shared by
+	 * containers. Move it into this view so a detached checkpoint can put it
+	 * back into the player's private cursor without retaining a cart id. */
+	inv->picked_item = player->inventory.picked_item;
+	inventory_clear_picked_item(&player->inventory);
 	return true;
 }
 
 static bool inv_on_close(struct inventory* inv, struct server_player* player) {
 	struct server_local* s = inv->user;
-	struct entity* cart = find_cart(s, inv->entity_id);
 	struct item_data picked_item;
 	bool has_picked_item = inventory_get_picked_item(inv, &picked_item);
-
-	if(!cart) {
-		/* The backing entity vanished while the GUI was open. Currently
-		 * UNREACHABLE in this engine (MINECART_SLICE_NOTES.md): nothing can
-		 * destroy a minecart while ANY window is open -- SRPC_ENTITY_ATTACK
-		 * itself refuses whenever active_inventory != the player's own
-		 * inventory, and void-kill (VOID_KILL_Y) only ever applies to the
-		 * player, never to arbitrary entities. Kept as a real, tested
-		 * fallback rather than an unreachable assert, so a FUTURE destroy
-		 * path (TNT, lava, ...) fails safe: spill storage + cursor near the
-		 * PLAYER instead of silently discarding them, the same shape as
-		 * block_chest.c's "block disappeared under an open GUI" handling
-		 * (server_local_spill_active_container). Uses the plain (non-
-		 * death-drop-journal) spawn helpers -- see on_close's own note below
-		 * on why that scope boundary is deliberate. */
-		struct item_data drops[CHEST_SIZE_STORAGE + 1];
-		size_t drop_count = 0;
-		for(size_t k = 0; k < CHEST_SIZE_STORAGE; k++)
-			if(inv->items[k + CHEST_SLOT_STORAGE].id != 0)
-				drops[drop_count++] = inv->items[k + CHEST_SLOT_STORAGE];
-		if(has_picked_item)
-			drops[drop_count++] = picked_item;
-		if(drop_count > 0
-		   && !server_local_spawn_container_item_batch(
-			   (vec3) {player->x, player->y, player->z}, drops,
-			   drop_count, false, s))
-			return false;
-
-		set_inv_slot_t orphan_changes;
-		set_inv_slot_init(orphan_changes);
-		for(size_t k = 0; k < CHEST_SIZE_STORAGE; k++)
-			if(inv->items[k + CHEST_SLOT_STORAGE].id != 0) {
-				inventory_clear_slot(inv, k + CHEST_SLOT_STORAGE);
-				set_inv_slot_push(orphan_changes, k + CHEST_SLOT_STORAGE);
-			}
-		if(has_picked_item) {
-			inventory_clear_picked_item(inv);
-			set_inv_slot_push(orphan_changes, SPECIAL_SLOT_PICKED_ITEM);
-		}
-		server_local_send_inv_changes(orphan_changes, inv,
-									  WINDOWC_MINECART_CHEST);
-		set_inv_slot_clear(orphan_changes);
-		inventory_destroy_owned(inv, player);
-		return true;
-	}
-
-	/* Journal-aware cursor transfer, mirroring inventory_chest.c's inv_on_close
-	 * exactly: server_local_spawn_sourced_item_batch degrades to the plain
-	 * spawn on an ordinary (non-death) close (s->death_drop_active false) and
-	 * validates+transfers from the journal on a Nether death (true). The
-	 * provenance MUST match what server_local_plan_death_drops planned for
-	 * this same cursor -- window WINDOWC_MINECART_CHEST, owner_x/y/z left at
-	 * inv->x/y/z (0/0/0, unused for an entity-keyed inventory either side) --
-	 * or a real journaled death would fail this transfer instead of
-	 * completing it. Without this, EVERY on_close call during an active
-	 * journal (i.e. every ordinary Nether death with a picked-up item and
-	 * this GUI open) hit server_local_spawn_item_batch's own
-	 * "s->death_drop_active -> reject" guard and returned false here,
-	 * forcing the death down the disruptive world-reload recovery fallback
-	 * instead of a clean close -- the dormant twin M1's softlock fix would
-	 * otherwise have exposed. Storage itself (below) needs no such handling:
-	 * it is a plain memory copy into the entity, never a spawn call. */
+	/* Beta EntityMinecart.java:136-163 already drained cargo on death.
+	 * Container.java:154-160 drops only the player's cursor when closing,
+	 * whether or not the cart still exists. Keep the sourced transfer for
+	 * journaled deaths as on an ordinary close. */
 	if(has_picked_item) {
 		struct death_drop_provenance source = {
 			.kind = DEATH_DROP_OWNER_ACTIVE_CURSOR,
@@ -181,8 +162,6 @@ static bool inv_on_close(struct inventory* inv, struct server_player* player) {
 	set_inv_slot_init(changes);
 
 	for(size_t k = 0; k < CHEST_SIZE_STORAGE; k++) {
-		cart->data.minecart.inventory[k] = inv->items[k + CHEST_SLOT_STORAGE];
-
 		if(inv->items[k + CHEST_SLOT_STORAGE].id != 0) {
 			inventory_clear_slot(inv, k + CHEST_SLOT_STORAGE);
 			set_inv_slot_push(changes, k + CHEST_SLOT_STORAGE);

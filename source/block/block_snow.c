@@ -248,7 +248,7 @@ struct block block_snow = {
 };
 
 struct block block_snow_block = {
-	.name = "Snow Block",
+	.name = "Snow",
 	.getSideMask = getSideMask2,
 	.getBoundingBox = getBoundingBox2,
 	.getMaterial = getMaterial,

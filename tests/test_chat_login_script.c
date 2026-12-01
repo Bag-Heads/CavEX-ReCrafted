@@ -24,6 +24,7 @@
  */
 
 #include <assert.h>
+#include "support/test_source_path.h" /* CCACHE-FILEPATH: fixtures via CW_SOURCE_DIR */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,7 @@
 #include "platform/menu_sound.h"
 #include "platform/time.h"
 #include "platform/texture.h"
+#include "support/beta_font_widths.h"
 
 void __wrap_audio_menu_event(enum menu_sound_event event, ptime_t now) {
 	(void)event;
@@ -690,9 +692,10 @@ static void case_happy(void) {
 	for(unsigned k = 0; k < rig.line_count; k++)
 		assert(!line_has(rig.lines[k], "\"ok\":false"));
 
-	/* One p4.key per REQUESTED press: 37 directional + 1 GUI_PAGE + 15 clicks
+	/* One p4.key per REQUESTED press: 38 directional + 1 GUI_PAGE + 15 clicks (UI
+	 * card 16: 54, was 53 -- the five-cell last row costs one more Left)
 	 * (contract section 9 ruling 1), and at least one per-frame trace batch. */
-	assert(rig_count("p4", "key") == 53);
+	assert(rig_count("p4", "key") == 54);
 	assert(rig_count("p2", "trace") >= 1);
 	assert(rig_count("p3", "trace") >= 1);
 	/* Section 12: every batch names its leg, because `t` restarts at each
@@ -728,6 +731,11 @@ static void case_happy(void) {
 					"\"username\":\"" RIG_USERNAME "\""));
 	assert(line_has(rig.lines[rig_find("p0", "session", 0)],
 					"\"platform\":\"pc\""));
+	/* R-UI16a 1: the 54-press route names marker contract 3, so the collector
+	 * counts 54 p4.key for this build and still counts 53 for recordings made
+	 * under contracts 1 and 2 (tools/wii_telemetry_server.py). */
+	assert(line_has(rig.lines[rig_find("p0", "session", 0)], "\"contract\":3")
+		   && "the 54-press route must not wear contract 2");
 	/* The inventory seam's own observation: no recovery modal at chat_open. */
 	assert(line_has(rig.lines[rig_find("p1", "chat_open", 0)],
 					"\"recovery_modal\":false"));
@@ -1742,7 +1750,7 @@ static void case_play_request(void) {
 	assert(!chat_login_play_request(attack_jump, 2)
 		   && "a request was accepted mid-login");
 	rig_run_parked();
-	assert(rig_count("p4", "key") == 53
+	assert(rig_count("p4", "key") == 54
 		   && "the refused request disturbed the typing route");
 
 	/* The request, resolved: item_action_left is [65, 71070] and jump is
@@ -1873,7 +1881,7 @@ static void case_play_restart(void) {
 		   && "only the FIRST login binds");
 	assert(rig_count("run", "ok") == 2 && rig_count("p6", "ack") == 2
 		   && rig_count("p4", "draft") == 2);
-	assert(rig_count("p4", "key") == 106 && "both logins typed the command");
+	assert(rig_count("p4", "key") == 108 && "both logins typed the command");
 	for(unsigned k = 0; k < rig.line_count; k++)
 		assert(!line_has(rig.lines[k], "\"ok\":false"));
 	assert(!rig.done_sent && input_player_frame(0) != NULL);
@@ -2077,44 +2085,14 @@ static void case_actions_reconnect(void) {
  * the same markers, in the same order, on the same frames, with the same
  * per-frame pad request codes. */
 
-/* add_test() gives this test the BUILD directory as its CWD (no
- * WORKING_DIRECTORY property, and CMakeLists.txt is another lane's file), so
- * the golden is found by walking up. Four levels covers build-verify/ under
- * the worktree root and the source root itself. */
+/* The golden is found through tests/support/test_source_path.h:
+ * $CW_SOURCE_DIR (every ctest run, CMakeLists.txt), else the root taken from
+ * __FILE__, else walking up from the CWD (build-verify/ under the root, the
+ * root itself). NULL when it is nowhere. */
 static const char* rec_golden_path(void) {
-	static char path[512];
-	static const char* const up[] = {"", "../", "../../", "../../../"};
-	for(unsigned k = 0; k < sizeof(up) / sizeof(up[0]); k++) {
-		char dir[512];
-		struct stat st;
-		snprintf(dir, sizeof(dir), "%s%s", up[k], REC_GOLDEN_DIR);
-		if(stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
-			/* precision-bounded so GCC can prove no truncation (the
-			 * test_fixture_dir.h convention) */
-			snprintf(path, sizeof(path), "%.400s/%s", dir, REC_GOLDEN_FILE);
-			return path;
-		}
-	}
-	/* An out-of-tree build dir (tools/ci.sh CI_VERIFY_DIR=/tmp/...) has no
-	 * tests/ above its CWD: fall back to this source file's own directory, the
-	 * same __FILE__ anchor test_sort_import_roundtrip's native_file uses. */
-	char dir[512];
-	struct stat st;
-	snprintf(dir, sizeof(dir), "%.400s", __FILE__);
-	char* slash = strrchr(dir, '/');
-	char* back = strrchr(dir, '\\');
-	if(back && (!slash || back > slash))
-		slash = back;
-	if(slash) {
-		/* REC_GOLDEN_DIR is tests/-relative-to-root; strip the "tests/". */
-		snprintf(slash + 1, sizeof(dir) - (size_t)(slash + 1 - dir), "%s",
-				 REC_GOLDEN_DIR + strlen("tests/"));
-		if(stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
-			snprintf(path, sizeof(path), "%.400s/%s", dir, REC_GOLDEN_FILE);
-			return path;
-		}
-	}
-	return NULL;
+	static char path[1024];
+	TEST_SOURCE_PATH(path, REC_GOLDEN_DIR "/" REC_GOLDEN_FILE);
+	return test_source_path_exists(path) ? path : NULL;
 }
 
 static void rec_profile(enum hw_run_profile profile, const char* name) {
@@ -2224,21 +2202,24 @@ static void case_footer_geometry(void) {
 		assert(row.count >= 3 && row.fits);
 		assert(abs(2 * row.strip.x + row.strip.width - widths[w]) <= 1);
 		assert(row.strip.y == (h ? 196 : 428));
+		/* UI card 16 (bD-astra-chat-hb.png): the row is the game's strip and
+		 * reads Move / Type / Tab / Send / Cancel (5 full, 4 split without the
+		 * Move legend). The cells NAME actions but are no pointer targets any
+		 * more: Send and Cancel are keys of the keyboard's last row. */
+		assert(row.count <= (h ? 4 : 5));
 		bool send = false, cancel = false;
 		for(int k = 0; k < row.count; k++) {
 			const struct gutil_hint_cell* c = &row.cells[k];
-			assert(gutil_hint_row_hit(&row, c->rect.x + 1, c->rect.y + 1) == c->item);
-			int role = targets[k] < 2 ? targets[k] : targets[k] - 1;
-			assert(c->glyph[0] == owner.glyphs[roles[role]]);
-			send |= targets[k] == 0; cancel |= targets[k] == 1;
-			if(targets[k] >= 3) {
-				assert(keys[k].width > 0 && keys[k].y + keys[k].height <= row.strip.y);
-				if(!h && targets[k] != 5) {
-					struct gutil_button_bounds expected;
-					assert(osk_chat_key_bounds((widths[w] - 640) / 2,
-						OSK_CHAT_ROW_TABS, page + (targets[k] == 3 ? -1 : 1), &expected));
-					assert(!memcmp(&expected, &keys[k], sizeof expected));
-				}
+			assert(gutil_hint_row_hit(&row, c->rect.x + 1, c->rect.y + 1)
+				== (c->legend ? -1 : c->item));
+			assert(targets[k] == -1 && keys[k].width == 0);
+			if(!strcmp(c->label, "Send")) {
+				send = true;
+				assert(c->glyph[0] == owner.glyphs[IB_GUI_QUICK_MOVE]);
+			}
+			if(!strcmp(c->label, "Cancel")) {
+				cancel = true;
+				assert(c->glyph[0] == owner.glyphs[IB_INVENTORY]);
 			}
 		}
 		assert(send && cancel);
@@ -2246,7 +2227,7 @@ static void case_footer_geometry(void) {
 		screen_chat_test_layout(widths[w], heights[h], &composition, NULL, NULL, NULL);
 		assert(composition.window.y + composition.window.h <= row.strip.y);
 	}
-	puts("PASS chat footer: centred clickable cells, Send/Cancel and page targets, 3 families/full/split/640/802");
+	puts("PASS chat footer: the game strip names Send/Cancel (no pointer cells), 3 families/full/split/640/802");
 }
 
 static void case_socket_row_clearance(void) {
@@ -2308,29 +2289,17 @@ static void case_ui_pack_fonts(void) {
 	uint8_t* saved_atlas = texture_approved_controls.data;
 	texture_approved_controls.data = &atlas; /* metrics only; no graphics calls */
 	for(int f = 0; f < 3; f++) {
-		char path[1024]; snprintf(path, sizeof path, "%s", __FILE__);
-		char* base = strstr(path, "tests"); assert(base); strcpy(base, fonts[f]);
+		char path[1024];
+		if(f == 2) TEST_SOURCE_PATH_OPTIONAL(path, fonts[f]); /* optional pack */
+		else TEST_SOURCE_PATH(path, fonts[f]);
 		FILE* probe = fopen(path, "rb");
 		if(!probe) { assert(f == 2); puts("Beta font unavailable; optional pack case skipped"); continue; }
 		fclose(probe);
 		unsigned char* px = NULL; unsigned w = 0, h = 0;
 		assert(!lodepng_decode32_file(&px, &w, &h, path));
 		assert(w >= 128 && h >= 128 && w % 16 == 0 && h % 16 == 0);
-		unsigned cw = w / 16, ch = h / 16; uint8_t widths[256];
-		for(unsigned cell = 0; cell < 256; cell++) {
-			unsigned ink = 0;
-			for(unsigned x = 0; x < cw; x++) {
-				bool present = false;
-				for(unsigned y = 0; y < ch && !present; y++) {
-					const unsigned char* pixel = px + 4 * ((cell / 16 * ch + y) * w + cell % 16 * cw + x);
-					present = pixel[0] || pixel[1] || pixel[2];
-				}
-				if(!present) break;
-				ink++;
-			}
-			widths[cell] = ink * 8 / cw;
-		}
-		widths[' '] = 4; free(px);
+		uint8_t widths[256];
+		beta_font_widths_rgba(px, w, h, widths); /* gutil_reset_font's rule */ free(px);
 		gutil_test_set_font_widths(widths);
 		printf("UI footer font: %s\n", fonts[f]);
 		case_footer_geometry(); case_socket_row_clearance();

@@ -35,10 +35,12 @@ settle_callback world_settle_observe;
 #include "network/server_world.h"
 #include "platform/gfx.h"
 #include "platform/mem2.h"
+#include "platform/hw_telemetry.h"
 #include "platform/thread.h"
 #include "platform/g9_probe.h"
 #include "platform/g9_capture.h"
 #include "world.h"
+#include "game/client_spawner.h"
 #include "world_visibility.h"
 
 static void world_light_repair_reset(struct world* w);
@@ -355,6 +357,7 @@ void world_test_fail_section_dict_realloc_after(unsigned occurrence) {
 
 void world_unload_section(struct world* w, w_coord_t x, w_coord_t z) {
 	assert(w);
+	client_spawner_unload(w, x, z);
 	if(w->settled_light) {
 		column_light_note_fallback(COLUMN_LIGHT_RESIDENCY);
 		column_light_publication_release(w->settled_light);
@@ -373,6 +376,7 @@ void world_unload_section(struct world* w, w_coord_t x, w_coord_t z) {
 
 void world_unload_all(struct world* w) {
 	assert(w);
+	client_spawner_clear(w);
 	column_light_publication_release(w->settled_light);
 	w->settled_light = NULL;
 
@@ -590,6 +594,7 @@ static void world_bfs(struct world* w, ilist_chunks_t render, float x, float y,
 
 void world_create(struct world* w) {
 	assert(w);
+	w->spawners = NULL;
 	w->settled_light = NULL;
 	w->settled_light_generation = 0;
 	w->settled_light_world_index = 0;
@@ -597,7 +602,7 @@ void world_create(struct world* w) {
 	dict_wsection_init(w->sections);
 	ilist_chunks_init(w->render);
 	ilist_chunks2_init(w->gpu_busy_chunks);
-	stack_create(&w->lighting_updates, 16,
+	stack_create_client(&w->lighting_updates, 16,
 				 sizeof(struct world_modification_entry));
 	lighting_flood_queue_create(&w->lighting_flood_queue);
 	world_light_repair_reset(w);
@@ -620,6 +625,9 @@ void world_create(struct world* w) {
 	w->gpu_lease = (struct world_lease) {0};
 	w->gpu_lease_refused = 0;
 	w->build_focus = false;
+	w->build_focus_first_mesh = false;
+	w->build_focus_strict_radius = 0;
+	w->respawn_first_picks[0] = w->respawn_first_picks[1] = 0;
 	w->build_focus_cx = 0;
 	w->build_focus_cz = 0;
 	w->build_focus_radius = 0;
@@ -656,6 +664,7 @@ void world_destroy(struct world* w) {
 	lighting_flood_queue_destroy(&w->lighting_flood_queue);
 	w->remote_relight = NULL; /* caller-owned storage */
 	dict_wsection_clear(w->sections);
+	chunk_dl_diag_world_gone(w);
 }
 
 size_t world_loaded_chunks(struct world* w) {
@@ -683,6 +692,7 @@ void world_dl_census(struct world* w, uint32_t now_ms,
 	for(dict_wsection_it(it, w->sections); !dict_wsection_end_p(it);
 		dict_wsection_next(it)) {
 		const struct world_section* s = &dict_wsection_ref(it)->value;
+		uint32_t column_lists = 0;
 		for(unsigned cy = 0; cy < COLUMN_HEIGHT; cy++) {
 			const struct chunk* c = s->column[cy];
 			if(!c)
@@ -693,9 +703,13 @@ void world_dl_census(struct world* w, uint32_t now_ms,
 				continue;
 			out->installed_bytes += b;
 			out->installed_lists += n;
+			column_lists += n;
 			uint32_t age = now_ms - c->mesh_installed_ms;
 			out->age_bytes[age < 5000u ? 0 : age < 30000u ? 1 : 2] += b;
 		}
+		if(column_lists > out->max_column_lists) out->max_column_lists = column_lists;
+		if(column_lists > 2u * COLUMN_HEIGHT * CHUNK_MESH_LISTS)
+			out->columns_over_twice_bound++;
 	}
 	ilist_chunks2_it_t gpu;
 	size_t steps = 0;
@@ -777,7 +791,7 @@ void world_memory_usage(struct world* w, struct world_memory* out) {
 				out->mem1_bytes += sizeof(struct far_column_skin);
 			}
 			if(c->mesh_block) {
-				out->mesh_bytes += displaylist_block_allocation_bytes(c->mesh_block_bytes);
+				out->mesh_bytes += displaylist_block_chain_allocation_bytes(c->mesh_block, c->mesh_block_bytes);
 			} else {
 				/* WII-EQUIVALENT bytes on every platform (Fable B2 F6): on the
 				 * Wii a finished list's length is its GX allocation; on PC the
@@ -804,10 +818,12 @@ void world_memory_usage(struct world* w, struct world_memory* out) {
 	out->mem2_bytes = out->voxel_bytes + out->mesh_bytes;
 	for(unsigned v = 0; v < WORLD_RENDER_VIEWS; v++)
 		out->mem1_bytes += w->render_views[v].capacity * sizeof(struct chunk*);
-	out->mem1_bytes += w->lighting_updates.length
-		* w->lighting_updates.element_size;
-	out->mem1_bytes += w->lighting_flood_queue.length
-		* w->lighting_flood_queue.element_size;
+	const struct stack* light_stacks[] = {&w->lighting_updates, &w->lighting_flood_queue};
+	for(unsigned i = 0; i < 2; i++) {
+		size_t bytes = stack_storage_bytes(light_stacks[i]);
+		if(light_stacks[i]->mem2) out->mem2_bytes += bytes;
+		else out->mem1_bytes += bytes;
+	}
 }
 
 struct block_data world_get_block(struct world* w, w_coord_t x, w_coord_t y,
@@ -932,8 +948,17 @@ static bool world_fluid_light_noop(struct world* w, w_coord_t x, w_coord_t y,
 		int dx,dy,dz; blocks_side_offset(side,&dx,&dy,&dz);
 		struct world_section* section=dict_wsection_get(w->sections,
 			SECTION_TO_ID(WCOORD_CHUNK_OFFSET(x+dx),WCOORD_CHUNK_OFFSET(z+dz)));
-		if(!section || section->is_far_lod
-		   || !world_chunk_from_section(w,section,y+dy)) return false;
+		if(!section || section->is_far_lod) {
+			/* Beta MetadataChunkBlock.func_4127_a skips a cell when
+			 * doChunksNearChunkExist(x,0,z,1) is false. A local phase swap
+			 * carries the unchanged stored light: forcing the client source
+			 * here can raise it while the server's boundary is still skipped.
+			 * Keep the remote client's existing admission rule. */
+			return !gstate.remote_session;
+		}
+		/* A sparse vertical subchunk is not an absent Beta column. Its
+		 * input is unproven, so retain the normal forced seed. */
+		if(!world_chunk_from_section(w,section,y+dy)) return false;
 		if(b->can_see_through) {
 			struct block_data n=world_get_block(w,x+dx,y+dy,z+dz);
 			if(!nether && (int)n.sky_light-opacity > sky) sky=(int)n.sky_light-opacity;
@@ -1064,6 +1089,8 @@ void world_set_block(struct world* w, w_coord_t x, w_coord_t y, w_coord_t z,
 		blk.torch_light = old.torch_light;
 	}
 	chunk_set_block(c, W2C_COORD(x), W2C_COORD(y), W2C_COORD(z), blk);
+	if(blk.type == BLOCK_MOB_SPAWNER || w->spawners)
+		client_spawner_block(w, x, y, z, blk.type == BLOCK_MOB_SPAWNER);
 	lighting_heightmap_update(s->heightmap, W2C_COORD(x), y, W2C_COORD(z),
 							  blk.type, wsection_heightmap_get_block, s);
 	/* LIGHT-CLIENT-LOSSLESS (fix-r2): an edit that RAISES the heightmap
@@ -1387,6 +1414,7 @@ bool world_build_far_section(struct world* w, w_coord_t x, w_coord_t z,
 	// Biome grass/foliage tint (same [lx*16+lz] layout as the full-chunk path).
 	memcpy(s->grass_i, grass_i, sizeof(s->grass_i));
 	memcpy(s->grass_j, grass_j, sizeof(s->grass_j));
+	client_spawner_unload(w, cx, cz);
 	return true;
 }
 
@@ -1500,8 +1528,24 @@ static bool world_build_full_section_impl(struct world* w, w_coord_t x, w_coord_
 			chunk_load_packed_slice(s->column[cy], cy * CHUNK_SIZE,
 				ids, metadata, lighting_sky, lighting_torch);
 
+	client_spawner_column(w, x, z, ids);
 	memcpy(s->heightmap, heightmap, sizeof(s->heightmap));
 
+#ifdef PLATFORM_WII
+	/* Online light is authoritative packet data, installed with the voxels. */
+	uint32_t mp_fill_arrived = hw_mp_fill_column_arrived();
+	if(mp_fill_arrived) {
+		uint32_t installed = hw_mp_fill_stamp();
+		hw_mp_fill_note(HW_MF_INSTALL, installed - hw_mp_fill_column_decoded());
+		for(int cy = 0; cy < n_cy; cy++) {
+			struct hw_mp_fill_chunk* fill = hw_mp_fill_track(s->column[cy]);
+			if(fill) {
+				fill->arrived_us = mp_fill_arrived;
+				fill->installed_us = installed;
+			}
+		}
+	}
+#endif
 	for(int cy = 0; cy < n_cy; cy++) {
 		chunk_mark_dirty(s->column[cy]);
 		SETTLE(world_settle_observe, SET_DIRTY_INSTALL, s->column[cy], NULL, 0,
@@ -1573,6 +1617,19 @@ void world_local_publication(struct world* w, struct column_light_publication* p
 	w->settled_light_world_index = world_index;
 }
 
+/* ADMITREUSE: the shell part of the need below, from the same expressions,
+ * so the client admission's shell credit and the need never drift. */
+uint32_t world_local_shared_capacity_shell_charge(void) {
+	size_t align = __alignof__(struct chunk);
+	if(align < sizeof(void*)) align = sizeof(void*);
+	return (uint32_t)(sizeof(struct chunk) + align + sizeof(void*)
+		+ CHUNK_GUARD + 128u);
+}
+uint32_t world_local_shared_capacity_shells(uint32_t columns) {
+	uint64_t shells = columns ? ((uint64_t)columns + 1u) * COLUMN_HEIGHT : 0;
+	return shells > UINT32_MAX ? 0 : (uint32_t)shells;
+}
+
 bool world_local_shared_capacity_mem1_need(uint32_t columns, uint32_t* out) {
 	if(!out || !columns) return false;
 	/* M-lib's open table grows to roundpow2(1 + n / 0.7). Using the
@@ -1589,10 +1646,7 @@ bool world_local_shared_capacity_mem1_need(uint32_t columns, uint32_t* out) {
 	uint64_t buckets = 16;
 	uint64_t wanted = 2ull * columns + 2;
 	while(buckets < wanted) buckets *= 2;
-	size_t align = __alignof__(struct chunk);
-	if(align < sizeof(void*)) align = sizeof(void*);
-	uint64_t shell = sizeof(struct chunk) + align + sizeof(void*)
-		+ CHUNK_GUARD + 128u;
+	uint64_t shell = world_local_shared_capacity_shell_charge();
 	uint64_t chunks = ((uint64_t)columns + 1u) * COLUMN_HEIGHT * shell;
 	uint64_t dict = 2ull * (buckets + 2) * sizeof(dict_wsection_freelist_ct)
 		+ (2ull * buckets + columns) * sizeof(m_indexhash_t) + 3u * 128u;
@@ -2196,6 +2250,10 @@ void world_update_lighting(struct world* w) {
 	g9_client_light_mark(w, 3, true, 0);
 	SETTLE(world_settle_observe, SET_LIGHT_BEGIN, NULL, NULL, 0, 0, 0, 0);
 	assert(w);
+#ifdef PLATFORM_WII
+	uint32_t mp_fill_light_begin = gstate.remote_session ? hw_mp_fill_stamp() : 0;
+	if(mp_fill_light_begin) hw_mp_fill_queue(5, world_remote_relight_pending(w));
+#endif
 
 	const bool nether = (w->dimension == WORLD_DIM_NETHER);
 	size_t budget = LIGHTING_CLIENT_POPS_PER_FRAME;
@@ -2286,6 +2344,10 @@ void world_update_lighting(struct world* w) {
 								  &sl);
 				}
 				g9_client_light_mark(w, 3, false, work);
+#ifdef PLATFORM_WII
+				if(mp_fill_light_begin)
+					hw_mp_fill_note(HW_MF_LIGHT, hw_mp_fill_stamp() - mp_fill_light_begin);
+#endif
 				return; // nothing in flight and nothing queued
 			}
 
@@ -2372,6 +2434,10 @@ void world_update_lighting(struct world* w) {
 			   (uint32_t)stack_size(&w->lighting_flood_queue), budget == 0};
 		SETTLE_DETAIL(world_settle_observe, SET_LIGHT_END, NULL, &sl);
 	}
+#ifdef PLATFORM_WII
+	if(mp_fill_light_begin)
+		hw_mp_fill_note(HW_MF_LIGHT, hw_mp_fill_stamp() - mp_fill_light_begin);
+#endif
 }
 
 struct chunk* world_find_chunk_neighbour(struct world* w, struct chunk* c,
@@ -2793,6 +2859,69 @@ void world_near_ring_status(struct world* w, w_coord_t center_cx,
 		*out_mesh_pending = pending;
 }
 
+// GUEST-RESPAWN-STUCK (2026-11-25): the same disk as world_near_ring_status,
+// but counting only near chunks that have NOTHING to draw yet: a build is owed
+// or in flight AND no mesh generation was ever installed. A chunk that is
+// merely being RE-meshed (a block or light change after its first mesh) still
+// draws its previous mesh and is not counted. Unlike out_mesh_pending this
+// count does not rise again because a meshed chunk is re-dirtied, however busy
+// the world is -- which is what a one-shot arrival gate (the respawn
+// readiness) needs; "everything settled in the same frame" may never come in
+// a live world. (It does rise when a mesh is REMOVED: the repeated-OOM drop,
+// a demotion to lod 2.)
+//
+// `strict` false -- the whole respawn ring (maintainer 2026-11-26: a respawn
+// keeps the FULL wait): lod 0 chunks only, the same near-chunk definition as
+// world_near_ring_status, so a far-tier or dormant chunk of the ring is not
+// waited for, exactly as before. `strict` true -- the arrival core: see the
+// comment in the loop.
+void world_near_ring_unbuilt(struct world* w, w_coord_t center_cx,
+							 w_coord_t center_cz, int radius, bool strict,
+							 int* out_missing, int* out_unbuilt) {
+	assert(w);
+	int missing = 0, unbuilt = 0;
+	for(w_coord_t dz = -radius; dz <= radius; dz++) {
+		for(w_coord_t dx = -radius; dx <= radius; dx++) {
+			struct world_section* s = dict_wsection_get(
+				w->sections, SECTION_TO_ID(center_cx + dx, center_cz + dz));
+			if(!s) {
+				missing++;
+				continue;
+			}
+			for(size_t k = 0; k < COLUMN_HEIGHT; k++) {
+				struct chunk* c = s->column[k];
+				// STRICT (the arrival core):
+				// Every drawn tier (lod 0 full, lod 1 skin): a mesh is
+				// owed and none was ever installed. Not lod 0 only: with
+				// lod.high_detail_radius 0 the core's edge columns stay
+				// lod 1 for good, and a never-meshed lod 1 chunk seen
+				// before this respawn's first LOD pass has nothing to
+				// draw either. The respawn focus builds a lod 1 core
+				// chunk's first mesh too (world_build_focus_pass).
+				// lod == 2 (dormant: lists released, never builds) is
+				// unbuilt as well: the respawn's hidden arrival camera has
+				// not been through world_update_lod yet (main.c checks
+				// readiness before the LOD pass). That pass always moves
+				// it to a drawn tier: the arrival core is within 1 chunk
+				// of the camera, inside the near+1 band for every near
+				// radius (>= 0).
+				if(!c)
+					continue;
+				const bool nothing_drawn
+					= (c->rebuild_displist || c->mesh_in_flight)
+					&& !chunk_mesh_installed(c);
+				if(strict ? (c->lod == 2 || nothing_drawn)
+						  : (c->lod == 0 && nothing_drawn))
+					unbuilt++;
+			}
+		}
+	}
+	if(out_missing)
+		*out_missing = missing;
+	if(out_unbuilt)
+		*out_unbuilt = unbuilt;
+}
+
 // H-2 band-2 (far) admission rule (2026-09-04, replacing the original
 // 2026-09-03 `near_mesh_pending == 0`). Pure RENDER SCHEDULING ORDER -- which
 // chunk's bytes reach the GPU first -- never a simulation value, so no Beta
@@ -2878,6 +3007,10 @@ static int s_anchor_offset;
 static bool s_guest_anchor;
 static double s_guest_anchor_x, s_guest_anchor_z;
 
+static bool s_guest_profile; /* JOIN-BOUND; main thread only */
+void world_set_anchor_guest_profile(bool on) {
+	s_guest_profile = on;
+}
 void world_set_guest_anchor(bool active, double x, double z) {
 	s_guest_anchor = active;
 	s_guest_anchor_x = x;
@@ -2919,7 +3052,7 @@ void world_anchor_status(struct world* w, double x, double y, double z,
 				 * is never streamed nor drawn: a policy exclusion, not a
 				 * missing column. Near (simulation) columns always count. */
 				bool far_excluded = !near && s_split_render_reach
-					&& (s_anchor_sep || s_guest_anchor)
+					&& (s_anchor_sep || s_guest_anchor || s_guest_profile)
 					&& (abs(dx) > s_split_render_reach || abs(dz) > s_split_render_reach);
 				if(far_excluded)
 					continue;
@@ -3089,6 +3222,15 @@ void world_set_build_focus(struct world* w, bool enabled, w_coord_t cx,
 	w->build_focus_cx = cx;
 	w->build_focus_cz = cz;
 	w->build_focus_radius = radius >= 1 ? radius : 0;
+	w->build_focus_first_mesh = false;
+	w->build_focus_strict_radius = 0;
+}
+
+void world_set_respawn_build_focus(struct world* w, w_coord_t cx, w_coord_t cz,
+								   int radius, int strict_radius) {
+	world_set_build_focus(w, true, cx, cz, radius);
+	w->build_focus_first_mesh = w->build_focus;
+	w->build_focus_strict_radius = w->build_focus ? strict_radius : 0;
 }
 
 bool world_build_focus_wanted(bool remote_session, bool loading_screen) {
@@ -3112,8 +3254,13 @@ bool world_build_focus_wanted(bool remote_session, bool loading_screen) {
 // not a player's (no player input reaches the world there). Bounded:
 // (2r+1)^2 direct lookups (121 at r=5), main thread only, no lock, so it can
 // never stall the server writer (the 10-03 seqlock lesson).
-static size_t world_build_focus_band(struct world* w, size_t tokens,
-									 bool allow_far) {
+// GUEST-RESPAWN-STUCK: `first_mesh_only` offers only chunks that have no
+// mesh installed yet. The respawn focus runs that pass first: with the plain
+// ring order a chunk that keeps being re-dirtied early in the walk (a block
+// or light change inside the core) took the mesher's in-flight room every
+// round trip and the never-meshed chunks later in the walk were never sent.
+static size_t world_build_focus_pass(struct world* w, size_t tokens,
+									 bool allow_far, bool first_mesh_only) {
 	const int r = w->build_focus_radius;
 	for(int ring = 0; ring <= r && tokens > 0; ring++) {
 		for(int dz = -ring; dz <= ring && tokens > 0; dz++) {
@@ -3131,9 +3278,22 @@ static size_t world_build_focus_band(struct world* w, size_t tokens,
 					struct chunk* c = s->column[k];
 					if(!c)
 						continue;
+					// The respawn's first-mesh pass offers exactly what the
+					// respawn readiness waits for and nothing else: a
+					// never-meshed lod 0 chunk anywhere in the ring, and a
+					// never-meshed chunk of any drawn tier inside the
+					// strict core (there the far gate does not hold a
+					// first mesh back). A far-tier chunk outside the core
+					// is not waited for, so it gets no priority here and
+					// keeps its ordinary far admission in the passes below.
+					if(first_mesh_only
+					   && (chunk_mesh_installed(c)
+						   || (c->lod != 0
+							   && ring > w->build_focus_strict_radius)))
+						continue;
 					SETTLE(world_settle_observe, SET_VISIT, c, NULL, 0, 0, 0,
 						   0);
-					if(c->lod == 1 && !allow_far) {
+					if(c->lod == 1 && !allow_far && !first_mesh_only) {
 						SETTLE(world_settle_observe, SET_GATE_FAR, c, NULL, 0,
 							   0, 0, 0);
 						continue;
@@ -3147,9 +3307,74 @@ static size_t world_build_focus_band(struct world* w, size_t tokens,
 	return tokens;
 }
 
+// GUEST-RESPAWN-STUCK: the respawn core's FIRST meshes, offered before any
+// other world's build this frame (clin_frame_build). With two live worlds the
+// second one's share was reserved only while its near ring had lod 0 work
+// pending, and the mesher's free entries went to whichever world built first:
+// a busy host in the other world could keep a waiting respawn core (lod 1
+// edge columns, or one entry returning per frame) without service until the
+// server's respawn deadline. Only never-meshed chunks of the focus disk,
+// while they have no mesh. Not a hard latency bound for the other world: an
+// OOM retry or a removed mesh brings a chunk back into this pass.
+// Returns the tokens left. A no-op unless this world holds a respawn focus.
+size_t world_build_respawn_first_meshes(struct world* w, size_t tokens) {
+	assert(w);
+	if(!w->build_focus || !w->build_focus_first_mesh || !tokens
+	   || thread_g9_lease_defer())
+		return tokens;
+	return world_build_focus_pass(w, tokens, false, true);
+}
+
+// The respawn's priority is shared by TURNS, because tokens do not bound the
+// mesher's free entries: when only one entry comes back per frame, whoever
+// builds first takes it. A turn is counted when a job was REALLY dispatched,
+// never by frame number: mesher results come back periodically, and a
+// frame-numbered turn can fall into step with them so that one side meets
+// free entries every time and the other never does (seen in the tests: the
+// respawn starved until the server's deadline). After
+// WORLD_RESPAWN_PICKS_PER_YIELD frames on which the respawn's first-mesh pass
+// dispatched something, the playing pane builds first, and keeps the first
+// pick until IT has dispatched a job; the respawn still builds after it in
+// the same frame, so entries the pane cannot use are not wasted. The respawn
+// keeps most first picks (it has a server deadline; the pane only shows an
+// edit a few frames late).
+#define WORLD_RESPAWN_PICKS_PER_YIELD 3
+bool world_respawn_priority_turn(const struct world* w, bool other_world) {
+	return w->respawn_first_picks[other_world ? 1 : 0]
+		< WORLD_RESPAWN_PICKS_PER_YIELD;
+}
+void world_respawn_priority_note(struct world* w, bool other_world,
+								 bool respawn_dispatched, bool other_dispatched) {
+	uint8_t* picks = &w->respawn_first_picks[other_world ? 1 : 0];
+	if(respawn_dispatched && *picks < UINT8_MAX)
+		(*picks)++;
+	if(other_dispatched)
+		*picks = 0;
+}
+
+static size_t world_build_focus_band(struct world* w, size_t tokens,
+									 bool allow_far) {
+	// The respawn focus reorders FIRST meshes only (its disk is the whole
+	// server-view ring: offering every re-mesh in it first would hold back the
+	// playing pane's own urgent work for nothing the readiness waits for).
+	if(w->build_focus_first_mesh)
+		return world_build_focus_pass(w, tokens, allow_far, true);
+	return world_build_focus_pass(w, tokens, allow_far, false);
+}
+
 size_t world_build_chunks(struct world* w, size_t tokens, bool allow_far) {
 	assert(w);
 	if(thread_g9_lease_defer()) return tokens;
+#ifdef PLATFORM_WII
+	uint32_t mp_fill_begin = gstate.remote_session ? hw_mp_fill_stamp() : 0;
+	const size_t mp_fill_offered = tokens;
+	if(mp_fill_begin) {
+		hw_mp_fill_queue(2, stack_size(&w->lighting_updates));
+		hw_mp_fill_queue(3, stack_size(&w->lighting_flood_queue));
+		hw_mp_fill_queue(4, chunk_mesher_pending());
+		hw_mp_fill_queue(5, world_remote_relight_pending(w));
+	}
+#endif
 	w->build_frame++;
 
 	const size_t cap = world_ilist_walk_cap(w);
@@ -3157,8 +3382,24 @@ size_t world_build_chunks(struct world* w, size_t tokens, bool allow_far) {
 
 	// REL-MP-COREFIRST: remote loading screen only (w->build_focus is false
 	// everywhere else, and then this is a single bool test).
-	if(w->build_focus)
+	// GUEST-RESPAWN-STUCK: a respawn's first-mesh focus shares the first pick
+	// with this world's own urgent work by turns (world_respawn_priority_turn):
+	// on its turn it runs here, before band 0; otherwise right after band 0.
+	const bool respawn_focus = w->build_focus && w->build_focus_first_mesh;
+	const bool respawn_after_urgent
+		= respawn_focus && !world_respawn_priority_turn(w, false);
+	if(w->build_focus && !respawn_after_urgent) {
+		const size_t before = tokens;
 		tokens = world_build_focus_band(w, tokens, allow_far);
+		if(respawn_focus)
+			world_respawn_priority_note(w, false, tokens < before, false);
+	}
+	const size_t tokens_before_urgent = tokens;
+	// On the pane's turn band 0 gets ONE dispatch ahead of the respawn's first
+	// meshes, not the whole frame: with a slow mesher a whole batch per turn
+	// cost the respawn its server deadline (seen in the tests). The rest of
+	// the urgent work follows in the ordinary passes and on later frames.
+	size_t urgent_first = respawn_after_urgent ? 1 : SIZE_MAX;
 
 	// H-2 band 0 (2026-09-03 maintainer ruling): urgent chunks (player edits +
 	// lateral neighbours, a just-installed section's lateral neighbours) get
@@ -3174,10 +3415,10 @@ size_t world_build_chunks(struct world* w, size_t tokens, bool allow_far) {
 	// majority of frames (no edit pending).
 	ilist_chunks_it_t it_urgent;
 	ilist_chunks_it(it_urgent, w->render);
-	while(tokens > 0 && !ilist_chunks_end_p(it_urgent)) {
+	while(tokens > 0 && urgent_first > 0 && !ilist_chunks_end_p(it_urgent)) {
 		if(++steps > cap) {
 			s_ilist_overrun++;
-			return tokens;
+			goto mp_fill_done;
 		}
 		struct chunk* c = ilist_chunks_ref(it_urgent);
 		if(c->mesh_urgent) {
@@ -3195,21 +3436,23 @@ size_t world_build_chunks(struct world* w, size_t tokens, bool allow_far) {
 			SETTLE(world_settle_observe, SET_VISIT, c, NULL, 0, 0, 0, 0);
 			if(c->lod == 1 && !allow_far)
 				SETTLE(world_settle_observe, SET_GATE_FAR, c, NULL, 0, 0, 0, 0);
-			if(!(c->lod == 1 && !allow_far) && chunk_check_built(c))
+			if(!(c->lod == 1 && !allow_far) && chunk_check_built(c)) {
 				tokens--;
+				urgent_first--;
+			}
 			world_urgent_settle_check(w, c);
 		}
 		ilist_chunks_next(it_urgent);
 	}
 
-	if(tokens > 0 && w->mesh_urgent_count > 0) {
+	if(tokens > 0 && urgent_first > 0 && w->mesh_urgent_count > 0) {
 		dict_wsection_it_t it_urgent2;
 		dict_wsection_it(it_urgent2, w->sections);
-		while(tokens > 0 && w->mesh_urgent_count > 0
+		while(tokens > 0 && urgent_first > 0 && w->mesh_urgent_count > 0
 			  && !dict_wsection_end_p(it_urgent2)) {
 			struct world_section* s = &dict_wsection_ref(it_urgent2)->value;
 			for(size_t k = 0; k < COLUMN_HEIGHT && tokens > 0
-				&& w->mesh_urgent_count > 0;
+				&& urgent_first > 0 && w->mesh_urgent_count > 0;
 				k++) {
 				struct chunk* c = s->column[k];
 				if(c && c->mesh_urgent) {
@@ -3222,13 +3465,23 @@ size_t world_build_chunks(struct world* w, size_t tokens, bool allow_far) {
 					if(c->lod == 1 && !allow_far)
 						SETTLE(world_settle_observe, SET_GATE_FAR, c, NULL, 0,
 							   0, 0, 0);
-					if(!(c->lod == 1 && !allow_far) && chunk_check_built(c))
+					if(!(c->lod == 1 && !allow_far) && chunk_check_built(c)) {
 						tokens--;
+						urgent_first--;
+					}
 					world_urgent_settle_check(w, c);
 				}
 			}
 			dict_wsection_next(it_urgent2);
 		}
+	}
+
+	if(respawn_after_urgent) {
+		// The playing pane's urgent work had the first pick this frame; the
+		// turn goes back to the respawn once it really dispatched something.
+		world_respawn_priority_note(w, false, false,
+									tokens < tokens_before_urgent);
+		tokens = world_build_focus_band(w, tokens, allow_far);
 	}
 
 	steps = 0;
@@ -3241,7 +3494,7 @@ size_t world_build_chunks(struct world* w, size_t tokens, bool allow_far) {
 		// deferred meshes, and main keeps running (and keeps releasing chunk slots).
 		if(++steps > cap) {
 			s_ilist_overrun++;
-			return tokens;
+			goto mp_fill_done;
 		}
 
 		struct chunk* c = ilist_chunks_ref(it);
@@ -3283,6 +3536,11 @@ size_t world_build_chunks(struct world* w, size_t tokens, bool allow_far) {
 		dict_wsection_next(it2);
 	}
 
+mp_fill_done:
+#ifdef PLATFORM_WII
+	if(mp_fill_begin)
+		hw_mp_fill_frame(mp_fill_offered, tokens, hw_mp_fill_stamp() - mp_fill_begin);
+#endif
 	return tokens;
 }
 
@@ -3431,17 +3689,11 @@ static size_t world_render_list(struct world* w, struct camera* c,
 		gfx_write_buffers(false, true, true);
 
 		mat4 matrix_anim;
-		// CLAMP: time_diff_ms returns int32_t; multiplying by 7 in 32-bit
-		// arithmetic overflows once the session/world has been open ~85h
-		// (INT32_MAX/7 ms). Widen to int64_t for the multiply/divide/mod so
-		// the exact same formula never overflows; every value that fit
-		// before is unchanged (this only widens the intermediate).
-		int anim = (int)((int64_t)time_diff_ms(w->anim_timer, time_get()) * 7
-						  / 800 % 28);
-		glm_translate_make(
-			matrix_anim,
-			(vec3) {(anim / 14) * 0.4921875F, (anim % 14) * 0.0703125F, 0.0F});
-
+		/* Beta RenderEngine.updateDynamicTextures updates fixed atlas cells
+		 * at 20 Hz. Clock-driven strip offsets would select stale baked art. */
+		glm_mat4_identity(matrix_anim);
+		portal_fx_anim_prepare(0);
+		dynamic_fx_anim_prepare();
 		gfx_matrix_texture(true, matrix_anim);
 		gfx_bind_texture(&texture_anim);
 

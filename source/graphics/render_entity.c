@@ -35,6 +35,7 @@
 #include "render_block.h"
 #include "render_entity_anchor.h" // M2 head fix: shared body/head composition
 #include "render_biped_swing_pose.h" // MP visual-parity pass items 2+3
+#include "render_worn_block.h" // PUMPKIN-HEAD-PARITY: Beta renderSpecials worn block
 #include "../entity/combat.h" // emissive-tint flash decision lives here (audit #17f);
                               // the swell/hurt tint is now applied by the caller
 #include "../item/items.h" // direct include (was transitive via blocks.h pre-split)
@@ -49,6 +50,30 @@ static uint8_t vertex_light[24], vertex_light_inv[24];
 // fn, mirroring render_entity_update_light. Scales the biped/spider/creeper swing
 // so a stopped mob settles its limbs instead of freezing mid-stride.
 static float limb_swing_amount = 1.0f;
+/* SEASONAL-CODE (approved addition, render-only; source/game/seasonal.h):
+ * the head block for the NEXT model draw only. entity_monster.c's renderer
+ * sets it for a Halloween-flagged zombie / skeleton / zombie pigman right
+ * before the model call and clears it right after; render_entity_biped (the
+ * zombie / skeleton / pigman / player model) also consumes it, so it can
+ * never stick to the next entity. Non-biped models never read it. It is
+ * never read from or written to the entity: nothing is stored, saved or
+ * sent. */
+static int s_seasonal_head_block;
+static uint32_t s_seasonal_heads_drawn; /* counts render_item_block_worn calls */
+uint32_t render_entity_seasonal_heads_drawn(void) {
+    return s_seasonal_heads_drawn;
+}
+void render_entity_set_seasonal_head(int block_id) {
+    s_seasonal_head_block
+        = (block_id == BLOCK_PUMPKIN || block_id == BLOCK_PUMPKIN_LIT) ? block_id : 0;
+}
+static int render_entity_take_seasonal_head(void) {
+    int b = s_seasonal_head_block;
+    s_seasonal_head_block = 0;
+    return b;
+}
+
+
 void render_entity_set_limb_swing(float amt) {
     limb_swing_amount = amt < 0.0f ? 0.0f : (amt > 1.0f ? 1.0f : amt);
 }
@@ -647,6 +672,29 @@ void render_entity_creeper(mat4 view, float headYawDeg, float bodyYawDeg, int fr
 // ModelZombie's arms-reaching-forward override (zombie/skeleton), false is
 // plain ModelBiped's arms-at-the-sides pose (player). Both share the exact
 // same swing term (limbAnim[]); only the resting base differs.
+/* Equipped items stay OUT of the hurt/death (and colour-multiplier) overlay,
+ * as in Beta: RenderLiving.doRenderLiving draws renderEquippedItems at
+ * RenderLiving.java:64 -- the held item (RenderBiped.renderEquippedItems) and
+ * RenderPlayer.renderSpecials' worn block -- BEFORE the overlay block at
+ * :67-98, whose red pass (depth test EQUAL :72, red at alpha 0.4
+ * :74/:79) re-renders only mainModel (:75) and the armour renderPassModel
+ * (:80). CaveWii's callers hold gfx_entity_tint across the whole model call,
+ * so the equipped draws suspend it and restore it exactly. Untinted: no tint
+ * calls at all. (PUMPKIN-HEAD-PARITY r2/r3) */
+static bool render_entity_equipped_tint_off(float saved[4]) {
+    gfx_entity_tint_current(&saved[0], &saved[1], &saved[2], &saved[3]);
+    if(saved[3] <= 0.0f)
+        return false;
+    gfx_entity_tint(0.0f, 0.0f, 0.0f, 0.0f);
+    return true;
+}
+
+static void render_entity_equipped_tint_restore(bool was_on,
+                                                const float saved[4]) {
+    if(was_on)
+        gfx_entity_tint(saved[0], saved[1], saved[2], saved[3]);
+}
+
 static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
                                 float headPitchDeg,
                                 int frame, struct tex_gfx* tex, bool thin,
@@ -717,8 +765,17 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
         if(pose.head_point_y_px_delta != 0.0f)
             glm_translate(head_body_mv,
                           (vec3){0, pose.head_point_y_px_delta / 16.0f, 0});
+        // HEAD-PITCH-INVERTED: headPitchDeg is Beta's rotationPitch, positive
+        // = looking DOWN [EntityLiving.java:821-823 getLook y =
+        // sin(-rotationPitch)], passed as the head pitch [RenderLiving.java:
+        // 36,54] and applied as bipedHead.rotateAngleX [ModelBiped.java:71]
+        // in Beta's Y-DOWN model space [RenderLiving.java:42 glScalef(-1,-1,
+        // 1)]. These boxes are Y-UP, so an X rotation flips sign at this
+        // boundary, exactly as lines above do for body_rot_x and the arms;
+        // unflipped, a player looking down was drawn looking up. The swing
+        // pose above keeps Beta's own sign (ModelBiped.java:116).
         render_entity_head_mv(head_body_mv, neck, headYawDeg, bodyYawDeg,
-                              headPitchDeg, head_mv);
+                              -headPitchDeg, head_mv);
         gfx_matrix_modelview(head_mv);
     }
     // Beta ModelBiped head texOffs(0,0) addBox(-4,-8,-4,8,8,8), slotted like the
@@ -839,6 +896,9 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
     // is_riding is false (the SAME "no other caller's output changes"
     // guarantee the swing/sneak pose above already carries).
     struct biped_riding_pose ride = render_biped_riding_pose();
+    // Reflect Beta ModelBiped's Y-down X angles at the render boundary.
+    ride.leg_rot_x = -ride.leg_rot_x;
+    ride.arm_rot_x_delta = -ride.arm_rot_x_delta;
     const float limbBaseX[4] = {
         is_riding ? ride.leg_rot_x : 0.0f, is_riding ? ride.leg_rot_x : 0.0f,
         armBase, armBase
@@ -968,8 +1028,12 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
         // centring translate is the v2-frame equivalent).
         glm_translate(hand_model, (vec3) {-0.5f, -0.15f, -1.0f / 32.0f});
         glm_mat4_mul(right_arm_mv, hand_model, hand_mv);
+        // Not hurt-tinted in Beta (render_entity_equipped_tint_off).
+        float held_tint[4];
+        bool held_tint_on = render_entity_equipped_tint_off(held_tint);
         items[held_item]->renderItem(items[held_item], &stack, hand_mv, false,
                                      R_ITEM_ENV_MOB_HAND);
+        render_entity_equipped_tint_restore(held_tint_on, held_tint);
     }
 
     /* Animation-parity pass (2026-09-03) item 5: RenderPlayer's armor-layer
@@ -1088,6 +1152,63 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
         // (or the next entity's own first bind) must not inherit the last
         // armor texture left bound here.
         gfx_bind_texture(tex->data ? tex : &texture_creeper);
+
+        /* PUMPKIN-HEAD-PARITY: Beta RenderPlayer.renderSpecials
+         * (RenderPlayer.java:103-117), called from RenderPlayer's own
+         * renderEquippedItems after the armour passes (RenderLiving.java:
+         * 55-62): a BLOCK in the helmet slot (armorItemInSlot(3),
+         * shiftedIndex < 256 -- in Beta only the pumpkin, SlotArmor.java:18)
+         * is drawn on the head: bipedHead.postRender (= head_mv), then for a
+         * 3D render type T(0,-0.25,0) Ry(180) S(10/16,-10/16,10/16) and
+         * renderBlockOnInventory(block, damage 0). The frame mapping and the
+         * transform live in render_worn_block.h (pinned by
+         * tests/test_pumpkin_head.c). Player-only: armor_ids is NULL for
+         * every mob caller, and Beta mobs never wear anything
+         * (RenderBiped.renderEquippedItems draws only the held item). Same
+         * matrix for the local body (split partner's view) and remote
+         * players, since both come through render_entity_player.
+         * Only blocks drawn by the 3D block-item path are shown: Beta's
+         * non-3D branch (a flat icon with no transform) is unreachable by
+         * hand, since only the pumpkin fits the helmet slot. */
+        int worn = armor_ids[ARMOR_TYPE_HELMET];
+        if(render_worn_block_id_ok(worn) && worn < ITEMS_MAX && items[worn]
+           && items[worn]->renderItem == render_item_block) {
+            mat4 worn_model, worn_mv;
+            render_worn_block_model(worn_model);
+            glm_mat4_mul(head_mv, worn_model, worn_mv);
+            // Not hurt-tinted in Beta (render_entity_equipped_tint_off).
+            float worn_tint[4];
+            bool worn_tint_on = render_entity_equipped_tint_off(worn_tint);
+            // vertex_light holds the wearer's light (render_entity_update_light),
+            // Beta's entity brightness for renderBlockOnInventory.
+            bool worn_drawn = render_item_block_worn(
+                worn, RENDER_WORN_BLOCK_METADATA, vertex_light[0], worn_mv);
+            render_entity_equipped_tint_restore(worn_tint_on, worn_tint);
+            if(worn_drawn)
+                gfx_bind_texture(tex->data ? tex : &texture_creeper);
+        }
+    }
+    /* SEASONAL-CODE (approved non-Beta ADDITION, render-only): a Halloween
+     * head on a zombie / skeleton / zombie pigman (armor_ids == NULL: the mob
+     * callers; a player keeps its own helmet slot above and never gets one).
+     * Drawn exactly like the player's worn pumpkin -- same head frame, same
+     * Beta renderSpecials transform (render_worn_block.h), the mob's own
+     * light, never hurt-tinted -- with the pack's own pumpkin block tiles.
+     * Draw only: no armour, no light emission (the jack-o'-lantern head lights
+     * nothing; the light engine never sees it), no drops, no sun protection. */
+    const int seasonal_head = render_entity_take_seasonal_head(); // consumed by THIS draw
+    if(!armor_ids && seasonal_head > 0) {
+        mat4 worn_model, worn_mv;
+        render_worn_block_model(worn_model);
+        glm_mat4_mul(head_mv, worn_model, worn_mv);
+        float worn_tint[4];
+        bool worn_tint_on = render_entity_equipped_tint_off(worn_tint);
+        bool worn_drawn = render_item_block_worn(
+            seasonal_head, RENDER_WORN_BLOCK_METADATA, vertex_light[0], worn_mv);
+        s_seasonal_heads_drawn++;
+        render_entity_equipped_tint_restore(worn_tint_on, worn_tint);
+        if(worn_drawn)
+            gfx_bind_texture(tex->data ? tex : &texture_creeper);
     }
 
     gfx_lighting(true);
@@ -1124,9 +1245,10 @@ void render_entity_zombie_cue(mat4 view, float headYawDeg, float bodyYawDeg,
 void render_entity_player(mat4 view, float headYawDeg, float bodyYawDeg,
 						  float headPitchDeg, int frame, int held_item,
 						  bool is_sneak, float swing_progress,
-						  bool is_riding, const uint16_t armor_ids[4]) {
+						  bool is_riding, const uint16_t armor_ids[4],
+						  struct tex_gfx* skin) {
 	render_entity_biped(view, headYawDeg, bodyYawDeg, headPitchDeg, frame,
-						&texture_mob_char, false, false, held_item, is_sneak,
+						skin, false, false, held_item, is_sneak,
 						swing_progress, is_riding, armor_ids, 0.0F);
 }
 

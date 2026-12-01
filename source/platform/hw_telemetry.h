@@ -7,6 +7,8 @@
 #ifndef PLATFORM_HW_TELEMETRY_H
 #define PLATFORM_HW_TELEMETRY_H
 
+#include "hw_tel_diag.h"
+#include "../particle_diag.h" /* C82: CW_PARTICLE_DIAG (default 0) + the "pfx" window */
 #include "../tps_observer.h"
 #include "g9_priority_lease.h"
 /* ci-1101/46: no thread.h here -- under PLATFORM_WII it pulls <gccore.h>, which the
@@ -17,6 +19,391 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+/* Join by up_ms to the heap_probe in the same run stream. No duplicated
+ * identity strings: even maximally escaped IDs cannot inflate this record. */
+struct mem1_churn;
+struct memdiag_carve;
+size_t hw_telemetry_format_carve_extents(char*, size_t, const struct memdiag_carve*);
+struct hw_memdiag_pool {
+	uint64_t up_ms;
+	uint32_t slabs, segments, used, reserved_bytes, overflow, carve_fail;
+	uint32_t event_seq, events_lost, events_pending, shrinks, shrink_fail;
+	uint8_t occupancy[16];
+	uint32_t dl_lists, dl_bytes;
+	uint32_t far_reserved, far_used, far_bytes, far_overflow, view_reserved;
+	uint32_t sample_us, prior_emit_us_max;
+};
+size_t hw_telemetry_format_memdiag_pool(char*, size_t, const struct hw_memdiag_pool*);
+bool hw_telemetry_diag_pending(enum hw_tel_diag_kind kind);
+bool hw_telemetry_diag_stage(enum hw_tel_diag_kind kind, const char* line);
+void hw_telemetry_diag_frame_end(void);
+#ifdef CAVEWII_HW_TELEMETRY_TEST
+void hw_telemetry_test_diag_frame(uint64_t now_ms, bool connected);
+uint32_t hw_telemetry_test_diag_waits(void);
+uint32_t hw_telemetry_test_diag_no_client(void);
+#endif
+void hw_telemetry_memdiag_flush(void);
+/* C42 admit_diag (HW_DIAG_ADMIT): one client capacity-admission decision
+ * (struct hw_admit_diag, hw_tel_diag.h). Ungraded diagnostic row. */
+size_t hw_telemetry_format_admit_diag(char*, size_t, const struct hw_admit_diag*);
+/* C42 screen_diag (HW_DIAG_SCREEN): the open screen of local players 0 and 1
+ * as short stable names (NULL = "none"; names must be [a-z0-9_]), plus the
+ * modal/confirm/pause state. Ungraded; never part of the heartbeat. */
+struct hw_screen_diag {
+	uint64_t up_ms;
+	uint32_t changes;              /* screen changes seen since boot */
+	uint32_t since_ms;             /* ms the current pair has been unchanged */
+	const char* screen[2];
+	bool present[2];               /* player slot in use */
+	bool confirm_open, exit_pending, paused, world_loaded, switch_pending;
+	const char* prev_screen0;      /* player 0's previous screen */
+};
+size_t hw_telemetry_format_screen_diag(char*, size_t, const struct hw_screen_diag*);
+size_t hw_telemetry_format_mem1_churn(char*, size_t, uint64_t, uint32_t,
+    const struct mem1_churn*, const uint32_t nbt_parse[2]);
+size_t hw_telemetry_format_mem1_churn_v2(char*, size_t, uint64_t, uint32_t,
+	const struct mem1_churn*, const uint32_t nbt_parse[2], uint32_t tree_frees,
+    bool heap_valid, const uint32_t holes[5], const uint32_t hole_bytes[5]);
+/* Free chunk extents, including top: <=64, <=256, <=4096, <=65536, larger. */
+void hw_heap_histogram_add(uint32_t holes[5], uint32_t bytes[5], uint32_t extent);
+/* Independent, minute-rate event; never expands the heartbeat ABI. */
+struct hw_heap_probe {
+	uint64_t up_ms;
+	bool valid;
+	uint32_t heap_arena_kb, uord_kb, ford_kb, keep_kb, arena1_kb;
+	uint32_t arena2_lo, heap_largest_kb, probe_us, mem2_refusals;
+	/* SAVE-ON-CARVE-EMPTY: the save-owned reserve held (0 = none, KiB).
+	 * save_rsv_peak_kb: largest single-save working peak since boot, KiB
+	 * rounded up, EXCLUDING the permanent save zlib state (save_rsv_kb minus
+	 * that state is the room a save has). save_rsv_fb: in-save requests the
+	 * reserve could not hold that went to the carve instead (process total).
+	 * save_rsv_leak: saves that ended with reserve bytes still live (a bug).
+	 * save_rsv_valid false (the published copy could not be read within its
+	 * retry bound): the four fields are OMITTED from the row, never zeros. */
+	uint32_t save_rsv_kb, save_rsv_peak_kb, save_rsv_fb, save_rsv_leak;
+	bool save_rsv_valid;
+};
+/* Fill the save_rsv_* fields from `read` (nbt_save_reserve_stats in the
+ * product; a pointer, so this file needs no cNBT linkage). */
+struct nbt_save_reserve_stats;
+void hw_telemetry_heap_probe_save_rsv(struct hw_heap_probe* p,
+	bool (*read)(struct nbt_save_reserve_stats*));
+size_t hw_telemetry_format_heap_probe(char*, size_t, const char*, const char*,
+	const char*, const struct hw_heap_probe*);
+/* MEM1HOLES: minute-rate retained diagnostic row (HW_DIAG_HOLES), joined to
+ * heap_probe by up_ms. sizes[] are REQUESTED bytes of the tagged MEM1 owners
+ * (mem1_holes.h MEM1_SIZE_*), set once by main; owner_bytes = mem1_owner. */
+struct mem1_holes;
+struct hw_mem1_holes_row {
+	uint64_t up_ms;
+	bool valid;
+	uint32_t walk_us, prior_emit_us_max, skipped;
+	const struct mem1_holes* walk;
+	const uint32_t* sizes;       /* MEM1_SIZES entries */
+	const uint32_t* owner_bytes; /* MEM1_OWNERS (4) entries */
+	const uint32_t* shell;       /* MEM1FIX pool: slabs, live, free, fallback_live; NULL = omitted */
+	const uint32_t* nbt_scratch; /* hits, busy, size, live, peak_live, ineligible; NULL = omitted */
+	const uint32_t* filebuf;     /* C27: hits, fallback, live, peak_live, slots; NULL = omitted */
+};
+/* profile, build_id; the observer packet appends run_id (C79). */
+size_t hw_telemetry_format_mem1_holes(char*, size_t, const char*,
+	const char*, const struct hw_mem1_holes_row*);
+void hw_telemetry_mem1_holes_sizes(const uint32_t* sizes, unsigned count);
+/* MEM1FIX: main registers the chunk shell pool's counters (chunk.c) for the mem1_holes row. */
+void hw_telemetry_mem1_holes_shell_source(void (*fn)(uint32_t out[4]));
+/* C27 FILEBUF: main registers region_archive_filebuf_counters (5 values). */
+void hw_telemetry_mem1_holes_filebuf_source(void (*fn)(uint32_t out[5]));
+size_t hw_telemetry_format_mem2_census(char*, size_t, const char*, const char*,
+	const char*, uint64_t, uint32_t);
+/* Monotonic, allocation-free refusal census, including pre-telemetry failures. */
+void hw_telemetry_mem2_refusal(void);
+void hw_telemetry_mem2_refusal_class(const char* site);
+#ifdef PLATFORM_WII
+#define HW_MEM2_REFUSAL() hw_telemetry_mem2_refusal_class(__func__)
+#else
+#define HW_MEM2_REFUSAL() ((void)0)
+#endif
+#ifdef CAVEWII_HW_TELEMETRY_TEST
+bool hw_telemetry_test_heap_probe_due(uint64_t now, bool reset);
+#endif
+
+/* MAPFILL S0 (2026-11-06): per-stage chunk-work cost, an independent
+ * once-per-second "chunk_cost" event. Measurement only: every hook reads the
+ * clock and adds to counters; nothing here feeds back into simulation, and the
+ * heartbeat wire bytes are untouched. Counters are cumulative since boot
+ * (post-processing diffs consecutive lines), uint32 micro-seconds, wrapping
+ * like server_world's work profile. Stage names are the wire names. */
+enum hw_chunk_stage {
+	HW_CC_FRAME,         /* main-thread frame interval (hw_frame_evidence_note) */
+	HW_CC_UPDATE,        /* one whole server_local_update, wall time */
+	HW_CC_LOAD_DISK,     /* region stat/open/read/inflate/install: a saved chunk */
+	HW_CC_LOAD_MISS,     /* region stat/open/contains probe that found no chunk */
+	HW_CC_TERRAIN,       /* worldgen_generate_chunk_provider: fresh terrain */
+	HW_CC_TERRAIN_LIGHT, /* height-edge light schedule + backing adopt + install */
+	HW_CC_POPULATE,      /* one completed quadrant populate transaction, whole */
+	HW_CC_DECORATE,      /* its inner worldgen_populate / worldgen_hell_populate */
+	HW_CC_LIGHT_DRAIN,   /* server_world_light_drain */
+	HW_CC_SAVE,          /* server_world_save_chunk (evict / checkpoint) */
+	HW_CC_PROVIDER_CALL, /* one public load_chunk / ensure_populated(_far) call */
+	HW_CC_STAGES
+};
+#define HW_CC_DIMS 2    /* 0 = Overworld, 1 = Nether (or any other) */
+#define HW_CC_BUCKETS 12 /* upper bounds, us: 500 1k 2k 4k 8k 16667 33400 50k 100k 200k 500k inf */
+#define HW_CC_POPS_MAX 4 /* populations one provider call can run (cur/W/N/NW) */
+struct hw_chunk_cost_hist {
+	uint32_t count, max_us, sum_us;
+	uint32_t bucket[HW_CC_BUCKETS];
+};
+#define HW_CC_MAPGEN_WORDS 29u /* HELD-MAP: + cap refusals, cap streak max, cap fallbacks */
+struct hw_chunk_cost {
+	struct hw_chunk_cost_hist stage[HW_CC_STAGES][HW_CC_DIMS];
+	uint32_t pops_per_call[HW_CC_DIMS][HW_CC_POPS_MAX + 1];
+	/* MAPFILL S2: the held-map generation counters the server tail publishes
+	 * (map_fill_gen_stats, see server_local_map_gen_tail): units, saved
+	 * (installed from the worker's record), owed_done, failed,
+	 * pin_force_drops, overbudget, queue_peak, pins_peak, unit_max_us,
+	 * fill_ticks_last, idle_slack, idle_owed_prev, hol_waits (head-of-line
+	 * waits: slack/pending/failed/owned/light), order_holds (walking met an
+	 * owed Nether population), owed_hold_max (longest owed front, updates),
+	 * WII1: io_waits, io_wait_max_us (publication waits inside a map step),
+	 * unit_max_fresh_us, unit_max_saved_us, unit_max_owed_us (the longest
+	 * step per kind); WII2 21-26: ob_elapsed_us, ob_pred_us, ob_actual_us,
+	 * ob_update_us (the worst overbudget update: elapsed at admission,
+	 * predicted, measured step, whole update), reserve_us (the measured
+	 * outside-the-admission span charged), hold_map_kept (hotbar slot
+	 * restored by debug.autopilot_hold_map). Latest values, not sums. */
+	uint32_t mapgen[HW_CC_MAPGEN_WORDS];
+};
+/* Notes are no-ops until the recorder is enabled: lazily, in strict MEM2, by
+ * the first due emit with telemetry active (Wii) or by hw_chunk_cost_reset
+ * (PC/tests). A refused allocation is counted and retried, never fatal. */
+void hw_chunk_cost_note(enum hw_chunk_stage stage, unsigned dim, uint32_t us);
+/* HELD-MAP-3: a capture of the server-thread stage notes (the mask below),
+ * recorder enabled or not, telemetry on or off (NULL = none). map_fill arms it
+ * only around its own unit on the server thread, to split the unit's wall
+ * time per stage for its map_stages row. Plain stores only, no clock read. */
+#ifndef CW_MAPSTAGE_DIAG
+#define CW_MAPSTAGE_DIAG 0 /* map_fill.h: the DIAGNOSTIC-build switch */
+#endif
+#if CW_MAPSTAGE_DIAG
+#define HW_CC_CAPTURE_MAX 10u
+#define HW_CC_CAPTURE_MASK ((1u << HW_CC_LOAD_DISK) | (1u << HW_CC_LOAD_MISS) 	| (1u << HW_CC_TERRAIN) | (1u << HW_CC_TERRAIN_LIGHT) | (1u << HW_CC_POPULATE) 	| (1u << HW_CC_LIGHT_DRAIN) | (1u << HW_CC_SAVE))
+struct hw_chunk_cost_capture {
+	uint8_t n, lost;
+	uint8_t stage[HW_CC_CAPTURE_MAX];
+	uint32_t us[HW_CC_CAPTURE_MAX];
+};
+void hw_chunk_cost_set_capture(struct hw_chunk_cost_capture* cap);
+#endif
+void hw_chunk_cost_note_pops(unsigned dim, unsigned pops);
+void hw_chunk_cost_note_mapgen(const uint32_t* words, unsigned n);
+void hw_chunk_cost_snapshot(struct hw_chunk_cost* out); /* zeros when disabled */
+void hw_chunk_cost_reset(void); /* enables (allocates once) and zeroes */
+uint32_t hw_chunk_cost_alloc_refusals(void);
+unsigned hw_chunk_cost_bucket(uint32_t us);
+uint32_t hw_chunk_cost_bucket_upper_us(unsigned bucket);
+/* p99 = upper bound of the first bucket whose cumulative count reaches 99 %;
+ * the open last bucket reports max_us. 0 when the histogram is empty. */
+uint32_t hw_chunk_cost_p99_us(const struct hw_chunk_cost_hist* h);
+size_t hw_telemetry_format_chunk_cost(char* dst, size_t cap, const char* run_id,
+	const char* profile, const char* build_id, uint64_t up_ms,
+	const struct hw_chunk_cost* c);
+
+/* SDSTALL: one server-owned, disjoint accounting tree per update. Nested
+ * spans charge only their deepest active child; residual closes the partition.
+ * All storage is inside the existing lazy strict-MEM2 recorder. No caller may
+ * use these observations to make a simulation/scheduling decision. */
+enum hw_update_span {
+	HW_US_RESIDUAL, HW_US_CHECKPOINT, HW_US_LIGHT_TRIAL, HW_US_SAVE_LOOP,
+	HW_US_REGION_SYNC, HW_US_BATCH_END, HW_US_EPILOGUE, HW_US_IO_WAIT,
+	HW_US_REGION_CLOSE, HW_US_FSYNC, HW_US_SPANS
+};
+enum hw_update_cost_kind { HW_UC_LOAD, HW_UC_MISS, HW_UC_SAVE, HW_UC_PROVIDER, HW_UC_COSTS };
+#define HW_UW_SLOTS 3 /* session slots 0/1, then standalone/unknown */
+struct hw_update_cost { uint32_t count, sum_us, max_us; };
+struct hw_update_sample {
+	uint32_t sequence, elapsed_us, deadline_us, slack_us, overrun_us;
+	uint32_t host_start_dim, host_end_dim, phase_start, phase_end, reason;
+	uint32_t span_us[HW_US_SPANS];
+	struct hw_update_cost cost[HW_UC_COSTS][HW_UW_SLOTS][HW_CC_DIMS];
+};
+struct hw_update_window {
+	uint32_t sequence, updates, window_us;
+	struct hw_update_sample worst;
+	/* Window-local, all updates; p99 uses the chunk_cost upper-bound bins. */
+	struct hw_chunk_cost_hist dispatch[HW_CC_DIMS], elapsed, slack, overrun;
+};
+uint32_t hw_update_now_us(void); /* wrapping monotonic microseconds */
+void hw_update_begin_at(uint32_t now_us, unsigned host_dim, unsigned phase,
+	uint32_t deadline_us);
+void hw_update_end_at(uint32_t now_us, unsigned host_dim, unsigned phase);
+unsigned hw_update_span_enter_at(unsigned span, uint32_t now_us);
+void hw_update_span_leave_at(unsigned previous, uint32_t now_us);
+unsigned hw_update_span_enter(unsigned span);
+void hw_update_span_leave(unsigned previous);
+#ifndef HW_UPDATE_IMPLEMENTATION
+/* Focused archive/pool binaries intentionally omit the recorder. Defined
+ * weak no-ops keep PE/MinGW linkable (undefined weak calls do not). Full
+ * apps/tests link hw_telemetry.c's strong definitions, as service_observer
+ * does. No recorder, no span clock, allocation or storage. */
+__attribute__((weak)) unsigned hw_update_span_enter(unsigned span) {
+	(void)span; return HW_US_SPANS;
+}
+__attribute__((weak)) void hw_update_span_leave(unsigned previous) {
+	(void)previous;
+}
+#endif
+void hw_update_reason(unsigned reason); /* 1 portal, 2 death, 3 unload, 4 guest, 5 other */
+void hw_update_cost_note(unsigned cost, unsigned slot, unsigned dim, uint32_t us);
+void hw_update_provider_enter(void);
+void hw_update_provider_leave(unsigned slot, unsigned dim, uint32_t us);
+/* Bounded atomic-word seqlock read: false on no completed window/contention.
+ * Reset is a quiescent test operation and enables the shared lazy recorder. */
+bool hw_update_snapshot(struct hw_update_window* out);
+void hw_update_reset(void);
+size_t hw_telemetry_format_update_worst(char*, size_t, const char*, const char*,
+	const char*, uint64_t, const struct hw_update_window*);
+/* Main-thread pump, also used by the PC transport regression. */
+void hw_telemetry_emit_update_worst(const char* build_id, uint64_t now_ms);
+
+/* F2 online fill: independent cumulative 1 Hz event, no heartbeat fields.
+ * Single writer per stage (worker for WQUEUE/WORK, main for the others).
+ * Microsecond stamps/sums wrap at 2^32; the measurement window is 10 minutes.
+ * Legacy telemetry OR the enabled recorder lazily allocates the tracking table;
+ * ordinary note/find hooks do no allocation, formatting, I/O or locking. */
+enum hw_mp_fill_stage {
+	HW_MF_DECODE, HW_MF_INFLATE, HW_MF_INSTALL, HW_MF_ADMIT,
+	HW_MF_GATHER, HW_MF_WQUEUE, HW_MF_WORK, HW_MF_RESULT,
+	HW_MF_DRAW, HW_MF_TOTAL, HW_MF_YIELD, HW_MF_LIGHT, HW_MF_STAGES
+};
+#define HW_MF_BUCKETS 15
+#define HW_MF_QUEUES 6 /* retained, events, light updates, flood, mesher, MP light active */
+struct hw_mp_fill_hist {
+	uint32_t count, sum_us, max_us, bucket[HW_MF_BUCKETS];
+};
+struct hw_mp_fill {
+	struct hw_mp_fill_hist stage[HW_MF_STAGES];
+	uint32_t queue[HW_MF_QUEUES], queue_max[HW_MF_QUEUES];
+	uint32_t frames, tokens, used, exhausted, frame_us, frame_max_us;
+	uint32_t used_hist[10]; /* 0..8 successful sends; index 9 = >8 */
+	uint32_t outcomes[3]; /* accepted, stale, retry (all online mesh jobs) */
+	uint32_t masks[16]; /* L/R/front/back present at first successful send */
+	uint32_t tracking_dropped; /* table full/probe limit/allocation refusal */
+};
+/* Main-thread only, keyed by shell lifetime; never stored in struct chunk.
+ * 4096 slots, at most 32 probes. Untracked samples are counted, not evicted. */
+#define HW_MF_TRACK_SLOTS 4096u
+struct hw_mp_fill_chunk {
+	const void* key;
+	uint32_t arrived_us, installed_us, accepted_us;
+	bool drawn;
+};
+/* Optional identity is indexed by the legacy table slot, but resides ONLY
+ * in the opt-in recorder. The default telemetry table keeps its old layout. */
+struct hw_mp_trace_chunk {
+	/* MPFILL-ATTR: main-owned identity, independent of pointer reuse. */
+	uint32_t connection, epoch;
+	uint64_t packet;
+	int32_t x, y, z;
+	uint32_t trace_generation;
+	uint32_t trace_incarnation;
+	uint16_t trace_reason;
+	bool trace_visible, trace_admitted, trace_accepted, trace_drawn;
+};
+struct hw_mp_trace_chunk* hw_mp_trace_find(const void* key);
+struct hw_mp_fill_chunk* hw_mp_fill_find(const void* key);
+struct hw_mp_fill_chunk* hw_mp_fill_track(const void* key);
+void hw_mp_fill_forget(const void* key);
+void hw_mp_fill_note(enum hw_mp_fill_stage, uint32_t us);
+void hw_mp_fill_queue(unsigned index, uint32_t depth);
+void hw_mp_fill_frame(uint32_t offered, uint32_t remaining, uint32_t us);
+void hw_mp_fill_mask(unsigned mask);
+void hw_mp_fill_outcome(unsigned outcome);
+void hw_mp_fill_snapshot(struct hw_mp_fill*);
+size_t hw_telemetry_format_mp_fill(char*, size_t, const char*, const char*,
+	const char*, uint64_t, const struct hw_mp_fill*);
+/* Synchronous main-thread column-publication context, cleared after the call. */
+void hw_mp_fill_column(uint32_t arrived, uint32_t decoded);
+uint32_t hw_mp_fill_column_arrived(void);
+uint32_t hw_mp_fill_column_decoded(void);
+uint32_t hw_mp_fill_stamp(void);
+
+/* Passive attribution. Arm/disarm on main while network/mesher producers are
+ * stopped. Recorder default OFF (debug.mp_fill_attribution_int=1); its bounded
+ * MEM2 ring allocates only when enabled. Legacy telemetry tracking remains
+ * independent. No hot-path formatting or IO.
+ * Try-lock only: contention/full ring loses observations, never blocks play.
+ * Records use a wrapping microsecond clock; compare windows < 2^31 us.
+ * y=-1 denotes a wire column. x/z are column coordinates; y is slice index.
+ * 'visible' means admitted to the CPU render list, not GPU occlusion proof. */
+enum hw_mp_trace_stage {
+	HW_MT_FIRST,
+	HW_MT_LAST,
+	HW_MT_EVENT,
+	HW_MT_RETAIN,
+	HW_MT_PROMOTE,
+	HW_MT_INFLATED,
+	HW_MT_INSTALL,
+	HW_MT_LIGHT,
+	HW_MT_WAIT,
+	HW_MT_ADMIT,
+	HW_MT_ACCEPT,
+	HW_MT_VISIBLE,
+	HW_MT_DRAW,
+	HW_MT_RETIRE,
+	HW_MT_INFLATE_STEP,
+	HW_MT_STAGE_COUNT
+};
+enum hw_mp_trace_reason {
+	HW_MR_NONE,
+	HW_MR_SERIAL,
+	HW_MR_RADIUS,
+	HW_MR_EPOCH,
+	HW_MR_CAP,
+	HW_MR_MEMORY,
+	HW_MR_SLOT,
+	HW_MR_SCRATCH,
+	HW_MR_EVENT_ORDER,
+	HW_MR_UNVISITED,
+	HW_MR_DORMANT,
+	HW_MR_INFLIGHT,
+	HW_MR_RETRY,
+	HW_MR_NEIGHBOUR,
+	HW_MR_MESH_CAP,
+	HW_MR_LEASE,
+	HW_MR_TOKEN,
+	HW_MR_STALE,
+	HW_MR_EMPTY,
+	HW_MR_REASON_COUNT
+};
+struct hw_mp_trace_record {
+	uint64_t packet;
+	uint32_t connection, epoch, us, generation, incarnation;
+	int32_t x, y, z;
+	uint16_t stage, reason;
+};
+/* B8 join burst exceeded 2048 slots; opt-in strict-MEM2 storage only. */
+#define HW_MP_TRACE_CAP 8192u
+bool hw_mp_trace_enable(bool enabled);
+bool hw_mp_trace_enabled(void);
+uint32_t hw_mp_trace_connection(void);
+uint32_t hw_mp_trace_stamp(void);
+void hw_mp_trace_push(struct hw_mp_trace_record record);
+bool hw_mp_trace_pop(struct hw_mp_trace_record* record);
+uint32_t hw_mp_trace_dropped(void);
+size_t hw_mp_trace_bytes(void);
+size_t hw_mp_trace_allocated_bytes(void);
+#define HW_MP_TRACE_WAIT_SLOTS 2048u
+bool hw_mp_trace_wait(unsigned slot, uint32_t connection, uint64_t packet,
+                      enum hw_mp_trace_reason reason);
+size_t hw_telemetry_format_mp_chunk(char*, size_t, const char*, const char*,
+									const char*,
+									const struct hw_mp_trace_record*,
+									uint32_t dropped);
+void hw_mp_trace_bind(const void* key, struct hw_mp_trace_record identity);
+void hw_mp_trace_chunk(const void* key, enum hw_mp_trace_stage stage,
+					   enum hw_mp_trace_reason reason, uint32_t generation);
 
 /* R19 lease owner callback; IRQ-safe, stores/restores sender's known base. */
 bool hw_telemetry_lease_priority(uint8_t priority);
@@ -150,7 +537,20 @@ bool hw_telemetry_lease_priority(uint8_t priority);
  * M3 remeasured BOTH additions: saturated P2 + dims pool + lqd v3 + g9p
  * occupies 13,795 bytes. The minimum slot with >=200 bytes spare is 13,995;
  * async CW_TEL_LINE and the collector cap must match this value. */
-#define HW_TELEMETRY_HEARTBEAT_LINE_SIZE 13995u
+/* PAYLOADS-TELEMETRY: +9 bytes for always-present "wpay":0/1. */
+#define HW_TELEMETRY_HEARTBEAT_LINE_SIZE 14004u
+/* Widest PERF-STALL tail piece + NUL: ,"tks":[ + 13 x 4294967295 +
+ * 12 commas + ]} = 153 B. C76 "fxs": ,"fxs":[ + 12 x 4294967295 +
+ * 11 commas + ]} = 141 B. */
+#define HW_PERF_STALL_PIECE_MAX 160u
+#if CW_PARTICLE_DIAG
+/* C82 "pfx" at its widest (layout v2): ,"pfx":{"s":[ (13) + ],"t":[ (7) +
+ * ],"es":[ (8) + ],"ec":[ (8) + ]}} (3, the line's own closing brace moves
+ * after it) less that brace = 38 B, 101 values x 10 digits, 97 commas =
+ * 1,145 B added (tests/test_hw_telemetry.c asserts the exact width).
+ * Written in place at the line tail, never through a stack piece buffer. */
+#define HW_PFX_PIECE_MAX 1145u
+#endif
 #define HW_TELEMETRY_RZA_FIELDS 22u
 #define HW_TELEMETRY_RZI_MAX 4u
 #define HW_TELEMETRY_RZI_FIELDS 5u
@@ -189,25 +589,19 @@ bool hw_telemetry_lease_priority(uint8_t priority);
 // proof paths remain available.
 #define HW_TELEMETRY_DHCP_MAX_RETRIES 3
 
-// Crash-report mailbox paths, shared by the writer (wii/watchdog.c wd_emit_dump)
-// and the reader (hw_telemetry_emit_crash_mailbox). On Wii these MUST be absolute
-// sd:/ paths: the HBC-launch CWD is the device root, so the old CWD-relative
-// names only landed at sd:/ by accident, and the stage-server fetch
-// (tools/wii_stage_server stage_manifest_paths.h) hardcodes the absolute paths.
-// PC unit tests keep CWD-relative names.
-// FALLBACK report paths (2026-07-27): the app directory on the same card. A root open can
-// fail on its own -- a full FAT root directory, or a root-only write error -- while a
-// subdirectory open still succeeds. They live HERE, beside the primaries, because a
-// fallback nobody collects is not a fallback: the writer (wii/watchdog.c), the crash-
-// mailbox replay (hw_telemetry_emit_crash_mailbox) and the stage-server fetch
-// (tools/wii_stage_server stage_manifest_paths.h, tools/run_staged_wii_hardware.ps1) must
-// all name the same two paths, and one #define per path is what keeps them in step.
+// Crash-report mailbox paths shared by the fault writer and replay reader.
+// Wii paths are immutable selected-device filenames, fixed before handlers and
+// workers start; PC paths remain CWD-relative. Fallbacks stay on the same
+// device under apps/cavex-recrafted. Stage's SD-only collector works for SD/rig-alias
+// runs; physical USB reports must be collected from USB (usb_boot_manual.md).
 #ifdef PLATFORM_WII
-#define HW_TELEMETRY_HANG_REPORT_PATH "sd:/hang_report.txt"
-#define HW_TELEMETRY_FBGUARD_REPORT_PATH "sd:/fbguard_report.txt"
-#define HW_TELEMETRY_HANG_REPORT_FALLBACK_PATH "sd:/apps/CavEX/hang_report.txt"
+#include "../util.h"
+#define HW_TELEMETRY_HANG_REPORT_PATH storage_file(STORAGE_HANG_REPORT)
+#define HW_TELEMETRY_FBGUARD_REPORT_PATH storage_file(STORAGE_FBGUARD_REPORT)
+#define HW_TELEMETRY_HANG_REPORT_FALLBACK_PATH                                 \
+	storage_file(STORAGE_HANG_FALLBACK)
 #define HW_TELEMETRY_FBGUARD_REPORT_FALLBACK_PATH                              \
-	"sd:/apps/CavEX/fbguard_report.txt"
+	storage_file(STORAGE_FBGUARD_FALLBACK)
 #else
 #define HW_TELEMETRY_HANG_REPORT_PATH "hang_report.txt"
 #define HW_TELEMETRY_FBGUARD_REPORT_PATH "fbguard_report.txt"
@@ -466,6 +860,13 @@ struct hw_split_dims_evidence {
 	 * "host_trip" (walk released while the host goes to the Nether and back)
 	 * come before "pane_wait". */
 	const char* phase;
+	/* P2FIRST leg order ("debug.split_dims_order"): 0 host first, 1 guest
+	 * first. Formatted as "dims_order" only when non-zero, so an order-0
+	 * line is byte-identical to the line before the field existed. Order 1
+	 * adds the phases "host_out" (the host steps out of its frame before
+	 * the guest leaves it) and "guest_back" (the guest walks out of the pane
+	 * it arrived in and back in; its dwell reports "hold"). */
+	int order;
 	/* The host switch (main.c split_dims_host_step): "wait" (host frame lit
 	 * or pending), "away" (host view in the Nether), "back" (host view home,
 	 * waiting for the vacated world to drain and be released), "done",
@@ -555,6 +956,21 @@ struct hw_telemetry_heartbeat {
 	uint32_t rzi[HW_TELEMETRY_RZI_MAX][HW_TELEMETRY_RZI_FIELDS];
 	uint32_t rzi_count; /* "rzi": induced-attempt marks (closure item 12) */
 	uint32_t rzf;		/* "rzf": runtime fault phases seen (item 12) */
+	/* JOIN-BOUND (diagnostics only): "guest_join":[phase, last refusal
+	 * reason, server updates waited], emitted only while a Player 2 Join is
+	 * unadmitted (legacy wire bytes otherwise). phase = enum
+	 * client_guest_phase, reason = enum local_guest_join_reason (as the
+	 * server named it to this generation), updates = the server's whole-Join
+	 * count published for THIS generation (0 if the published count belongs
+	 * to another one). One atomic word on the server side: race-safe. */
+	bool guest_join_valid;
+	uint32_t guest_join[3];
+	/* JOIN-BOUND (diagnostics only): "join_fault":[status-lane invariant
+	 * violations, capacity tickets without an owner slot, Joins that timed
+	 * out without sending their capacity request]; counted since boot and
+	 * emitted only once any is nonzero (legacy wire bytes otherwise). */
+	bool join_fault_valid;
+	uint32_t join_fault[3];
 	/* Wire order: PREP, SIM, SAVE, EVICT, SCAN, GEN, SLOT, COPY, SEND,
 	 * FAR, TAIL. main.c checks this schema against the server profiler. */
 	uint32_t server_work_us[11];
@@ -608,6 +1024,12 @@ struct hw_telemetry_heartbeat {
 	int heap_blocks;  // mallinfo ordblks: how many pieces the free space is in
 	int heap_top_kb;  // mallinfo keepcost: the top chunk, the largest cheap grow
 	int mem1_free_kb;
+	/* Live requested MEM1 bytes (not libc arena high-water or allocator
+	 * overhead): shells/skins, archive indices, publications, entity index. */
+	uint32_t mem1_owner_bytes[4];
+	uint32_t heap_column_bytes; /* backing headers, both heaps; live * sizeof */
+	uint32_t heap_light_bytes;  /* server scratch + client relight capacities, both heaps */
+	bool mem1_census_valid;
 	int mem2_free_kb;
 	uint32_t mem2_spill;
 	uint32_t mem2_oom;
@@ -901,6 +1323,7 @@ struct hw_telemetry_heartbeat {
 	uint32_t wd_worker;
 	uint32_t wd_hb_gap_max_ms;
 	bool world_loaded;
+	bool world_payloads; // wpay: effective payload policy, observation only.
 	// menus_dwell scenario evidence (source/game/menu_autopilot.h). max_step is
 	// the monotonic high-water mark of script steps reached this run -- the
 	// collector's menus scenario gate requires it to reach
@@ -1274,6 +1697,51 @@ struct hw_telemetry_heartbeat {
 	// sleep ms, spare. Emitted as
 	// "tclk":[..] when any entry is non-zero.
 	uint32_t srv_tclk[14];
+	// PERF-STALL (diagnostic): the main loop's 20 Hz client tick (ms_tick) split
+	// into its parts over the frames since the previous heartbeat, microseconds:
+	// [frames that ran >=1 tick-loop pass (a paused pass counts: its parts are 0
+	// and its time is rest), sum fx (cloud/particles/display/water/
+	// needle/chat), sum pre (entity gate, soak route, autopilot), sum host
+	// dispatch (local player + client entities), sum guest (split P2 input +
+	// tick), sum rest (bob/rain/lightning/inactive), sum total, then the five
+	// part maxima and the total maximum of any one frame]. "tks":[..] when any
+	// entry is non-zero.
+	uint32_t tks[13];
+	// PERF-STALL (diagnostic): local server loop outcomes since the previous
+	// heartbeat, each loop iteration counted in exactly one: [tick admitted at
+	// once, pacer not due (sleep), tick admitted after a catch-up limiter
+	// wait, paused, player not finished loading, input ack pending], then the
+	// state at the last iteration as bits (1 = input_ack_pending != 0,
+	// 2 = finished_loading). All six counts 0 with time passing = the thread
+	// did not run (starved). "srv_why":[..] when any entry is non-zero.
+	uint32_t srv_why[7];
+	// C76 PERF-STALL (diagnostic): the fx feeder and main's yields since the
+	// previous heartbeat: [fx piece sums us: cloud, particles, display,
+	// water, needle, chat; live particle maxima per atlas layer after
+	// particle_update: terrain, particles, items; main 1 ms yields; longest
+	// main run without blocking us; that run's biggest bucket (0 fx, 1 pre,
+	// 2 host, 3 guest, 4 other)]. "fxs":[..] when any entry is non-zero, the
+	// LAST best-effort tail piece (after tks), whole or left out.
+	uint32_t fxs[12];
+#if CW_PARTICLE_DIAG
+	// C82 PERF-PARTICLE-DIAG (diagnostic, perf_stress_5m only; NULL on every
+	// other profile, which keeps their bytes): the particle path's 1 s window
+	// (particle_diag.h). Emitted as the heartbeat's LAST best-effort tail
+	// piece, after fxs, whole or left out (a left-out window shows as a gap
+	// in s[1], the window sequence):
+	//   ,"pfx":{"s":[PDS_COUNT],"t":[PDT_COUNT],"es":[PDE_COUNT],"ec":[PDE_COUNT]}
+	// s = particle_diag_scalar, t = particle-ticks by particle_diag_type,
+	// es = admitted spawns by particle_diag_emitter, ec = collision-path
+	// particle-ticks by emitter. Widest: HW_PFX_PIECE_MAX.
+	const struct particle_diag_window* pfx;
+#endif
+	// PERF-STALL: gstate.paused. "paused":true/false whenever it is true or
+	// tks/srv_why is non-zero (every in-world beat), absent otherwise; the
+	// collector judges server_time_stalled only on "paused":false.
+	// tks / srv_why / paused are a best-effort line TAIL (hw_telemetry.c):
+	// each piece is appended whole only while the line still fits the slot,
+	// in priority order paused, srv_why, tks; never an OVERFLOW line.
+	bool paused;
 	// Split render reach in effect (two cameras active), 0 otherwise. The
 	// collector records it: a reduced-reach PASS never inherits the
 	// full-presentation meaning (Astra debate 2026-09-11, G).
@@ -1344,6 +1812,36 @@ int hw_telemetry_debug_listen_flags(void);
 void hw_telemetry_emit_boot(const char* build_id);
 bool hw_telemetry_sd_probes_enabled(void);
 void hw_telemetry_emit_heartbeat(const struct hw_telemetry_heartbeat* hb);
+/* HB-ENDSKIP: tick for an end-of-run heartbeat. Normally returns
+ * (*next_tick)++ exactly as before. When periodic_this_frame (main's 1 Hz
+ * heartbeat of this same frame was the last heartbeat published, with tick
+ * *next_tick - 1) and that line is still unsent in the heartbeat lane, it
+ * holds the lane and returns *next_tick - 1 WITHOUT advancing: the final
+ * resample replaces the unsent periodic line under the same tick instead of
+ * leaving a one-tick hole on the wire (wii/b46n_fr1 ticks 404 -> 406).
+ * Main thread only. Always pair with hw_telemetry_final_heartbeat_done()
+ * after the emit: it hands the lane back if the final line was not admitted. */
+uint32_t hw_telemetry_final_heartbeat_tick(uint32_t* next_tick,
+										   bool periodic_this_frame);
+void hw_telemetry_final_heartbeat_done(void);
+/* RELOADBEAT (B69 b69b9_pj): a pack Apply's sound re-decode runs ~6 s on the
+ * main thread (b69c2_pjdiag audio_reload ms 5917), so main's 1 Hz heartbeat
+ * stopped and the collector's 5 s rule failed the journey. The loaders'
+ * service (main.c boot_gate_apply_service, called every <= ~390 ms during the
+ * reload) asks this whether to emit the normal heartbeat itself. Due only
+ * while main's declared long phase is WDM_PACK_RELOAD, and at main's own
+ * cadence: not before 1000 ms since the last heartbeat; then the 1 s phase
+ * is kept (last += 1000) unless 2000 ms or more passed (last = now), the same
+ * rule as main's wait-heartbeat service. `sent` false = no heartbeat yet:
+ * due now, last = now. */
+enum hw_loader_beat {
+	HW_LOADER_BEAT_NOT_DUE = 0,
+	HW_LOADER_BEAT_DUE_KEEP_PHASE, /* emit; last heartbeat time += 1000 ms */
+	HW_LOADER_BEAT_DUE_RESET,	  /* emit; last heartbeat time = now */
+};
+enum hw_loader_beat hw_telemetry_loader_beat_due(uint32_t wd_main_phase,
+												 bool sent,
+												 int64_t since_last_ms);
 /* colcap-1006 (ASTRA-CC-R2 item 5): heartbeat-cadence source for the
  * mem2_carve_largest_* pair. mem2_init registers it on the Wii; NULL (PC,
  * tests) leaves the caller's fields as they are. The probe returns validity. */
@@ -1351,9 +1849,10 @@ void hw_telemetry_set_carve_largest_probe(bool (*probe)(uint32_t* bytes));
 /* colcap-1006 (ASTRA-CC-R2 item 5): one column-pool demand-growth attempt,
  * captured under mem2's allocator lock at the instant of the carve and
  * published after the lock is released. *_before values come from one
- * bounded heap walk taken immediately before the slab carve; before_valid
+ * bounded heap walk taken immediately before the segment carve; before_valid
  * false means that walk could not be trusted (then both are 0). */
 struct hw_column_pool_grow {
+	uint32_t segments_after; /* carved physical reservations, not slab capacity */
 	uint32_t seq;
 	uint32_t requested_bytes;
 	uint32_t free_bytes_before;
@@ -1365,16 +1864,18 @@ struct hw_column_pool_grow {
 size_t hw_telemetry_format_column_pool_grow(char* dst, size_t dst_size,
 											const struct hw_column_pool_grow* ev);
 bool hw_telemetry_emit_column_pool_grow(const struct hw_column_pool_grow* ev);
-/* colcap-1006 (ASTRA-CC-R3 item 4): one wholly empty non-boot column slab
- * handed back to the carve, captured under mem2's lock and published after
+/* colcap-1006 (ASTRA-CC-R3 item 4): one empty column segment handed back
+ * to the carve, captured under mem2's lock and published after
  * it is released. `seq` shares the grow events' counter; `slab` is the
- * index the slab had (>= the boot slabs); released_bytes is the carve
- * request it had made (lead + slots * stride). */
+ * index the slab had; released_bytes is the carve request it had made.
+ * Ordinary shrink keeps the boot floor. remote_handoff marks only the
+ * explicit idle-pool hand-back after the local world has retired. */
 struct hw_column_pool_shrink {
 	uint32_t seq;
 	uint32_t slab;
 	uint32_t released_bytes;
 	uint32_t slabs_before, slabs_after;
+	bool remote_handoff;
 };
 size_t hw_telemetry_format_column_pool_shrink(char* dst, size_t dst_size,
 	const struct hw_column_pool_shrink* ev);
@@ -1410,6 +1911,18 @@ struct hw_telemetry_send_fail_state {
 	// bytes are NEVER retried (libogc queues a partial AND reports the
 	// error -- see the 2026-09-02 stage-fetch corruption RCA).
 	bool resync;
+	/* TELCUT r2 (2026-11-12): a row whose body was STARTED but not finished
+	 * (a transport error after >= 0 known bytes; libogc may hide more) is a
+	 * counted cut: `cuts` is cumulative (also added to tel_drop on the
+	 * sender), and the next row on the wire is preceded by the resync LF and
+	 * one {"event":"tel_cut",...} marker naming it, so the malformed prefix
+	 * is never an unexplained line. Pending until the marker is sent. */
+	uint32_t cuts;
+	bool cut_pending;
+	int cut_errno;
+	uint32_t cut_queued; /* body bytes known on the wire (a lower bound) */
+	uint32_t cut_len;    /* the row's full body length */
+	char cut_event[24];  /* the row's "event" name, [A-Za-z0-9_] only */
 };
 void hw_telemetry_send_fail_state_reset(struct hw_telemetry_send_fail_state* st);
 // Call after a heartbeat line sends successfully: clears the consecutive-
@@ -1424,6 +1937,20 @@ void hw_telemetry_send_fail_state_note_success(
 // afterward to know whether to call hw_telemetry_quiesce().
 void hw_telemetry_send_fail_classify(struct hw_telemetry_send_fail_state* st,
 									 int neg_errno, bool* out_close_socket);
+// TEL128 (2026-11-07): pull-mode peer-loss recovery. A hard send error that
+// proves the PEER is gone (-ENOTCONN, -ECONNRESET, -EPIPE) used to quiesce
+// the stream for the rest of the run even though the collector reconnects to
+// the same listener. Returns true when the caller must net_close() the dead
+// client and re-accept: `st` leaves quiescence (consec_fail 0, no resync owed
+// -- a fresh TCP stream carries no ambiguous prefix) while fail_count and
+// last_errno stay as sticky evidence. Bounded: at most
+// HW_TELEMETRY_PULL_RECONNECT_BUDGET recoveries per run (`*reconnects`
+// counts them); after that, and for every other hard errno, the old
+// quiesce-forever behaviour stands.
+#define HW_TELEMETRY_PULL_RECONNECT_BUDGET 8u
+bool hw_telemetry_send_fail_peer_lost(int neg_errno);
+bool hw_telemetry_pull_link_recover(struct hw_telemetry_send_fail_state* st,
+									bool close_socket, uint32_t* reconnects);
 #ifdef CAVEWII_HW_TELEMETRY_TEST
 // Test seam for the escalating transient back-pressure pacing ladder (2026-
 // 09-07 fix round): consec_fail 1/2/3 -> 2000/8000/32000 (us), clamped to the
@@ -1491,8 +2018,10 @@ bool hw_telemetry_test_nonblock_flag_confirm(int32_t setfl_ret,
  * committed, and a writability poll that times out BEFORE any byte (wire
  * framing still clean, so retrying is safe) is retried up to
  * HW_TELEMETRY_CRITICAL_POLL_TRIES times (<= 1 s at the 250 ms deadline,
- * well inside the collector's 5 s stale limit). Observer lines keep the
- * original abandon-on-deadline behaviour unchanged. */
+ * well inside the collector's 5 s stale limit). Since TELCUT (2026-11-12)
+ * EVERY line is finished once its first byte is committed; the deadline
+ * only refuses a line's start. A transport errno mid-line is a counted cut
+ * (tel_drop + a tel_cut marker row, see send_line_with). */
 #define HW_TELEMETRY_CRITICAL_POLL_TRIES 4u
 bool hw_telemetry_line_is_critical(const char* line);
 
@@ -1548,6 +2077,20 @@ bool hw_telemetry_drop_names_line(char* out, size_t cap, uint32_t* seen_seq);
 typedef bool (*hw_telemetry_test_sink_fn)(const char* line, void* user);
 typedef int (*hw_telemetry_test_send_fn)(const char* data, size_t len, void* user);
 void hw_telemetry_test_set_sink(hw_telemetry_test_sink_fn sink, void* user);
+// C79: the heartbeat's chunk_cost step (Wii: inside hw_telemetry_emit_heartbeat).
+void hw_telemetry_test_chunk_cost_heartbeat(const char* build_id);
+// C79: emit_heap_probe's (Wii-only) send step for heap_probe / mem1_churn v1.
+bool hw_telemetry_test_hb_diag_send_raw(const char* line);
+// C79 R88: the queue's MEM2 arena allocation fails (and an existing one is freed).
+void hw_telemetry_test_hb_diag_alloc_fail(bool fail);
+// C79-NAMES: the bytes the Wii writes to the card's sender trace file.
+const char* hw_telemetry_test_tel_trace_file(void);
+// C79-NAMES r2: inject trace-file open (1) / short-write (2) / close (3) failure.
+void hw_telemetry_test_trace_io_fail(int mode);
+// C79-NAMES r2: one pass of the sender loop's trace-file names step.
+void hw_telemetry_test_sender_names_step(void);
+// C79-NAMES r2: the sender's first-stop trace (quiesce).
+void hw_telemetry_test_trace_stop_quiesce(void);
 // PC proof seam for the production four-slot admission and byte-sender path.
 void hw_telemetry_test_async_sender_begin(void);
 const char* hw_telemetry_test_async_sender_peek(void);
@@ -1623,6 +2166,20 @@ struct hw_telemetry_fps_sample {
 struct hw_telemetry_fps_sample hw_telemetry_sample_fps(
 	struct hw_telemetry_fps_window* window, uint32_t frame_counter, uint64_t now_us);
 
+/* LFREASON: process-lifetime first stop, retained through terminal heartbeats.
+ * Bytes are exact uint32 (saturated only for impossible >4GiB host requests).
+ * result: 0 not attempted/unknown, 1 allocator NULL, 2 bound, 3 injected.
+ * buffer: 0 unavailable, 1 seeds, 2 undo columns, 3 pins. */
+struct hw_light_stop {
+	uint32_t reason, line, requested, capacity, result, buffer;
+	char site[32]; /* caller prefix; line disambiguates longer function names */
+};
+void hw_telemetry_light_stop(const struct hw_light_stop* stop);
+bool hw_telemetry_light_stop_get(struct hw_light_stop* out);
+#ifdef CAVEWII_HW_TELEMETRY_TEST
+void hw_telemetry_test_light_stop_reset(void);
+#endif
+
 size_t hw_telemetry_format_heartbeat(
 	char* dst, size_t dst_size, const char* run_id, const char* profile,
 	const struct hw_telemetry_heartbeat* hb);
@@ -1630,6 +2187,16 @@ size_t hw_telemetry_format_profile_done(char* dst, size_t dst_size,
 										const char* run_id,
 										const char* profile,
 										const char* status);
+/* VEH-ROBOT-B22 r3: an ungraded count on the completion row, written as
+ * ,"diag_dropped":N only when N != 0 (other rows byte-identical). The vehicle
+ * driver sets it once per run, before its profile_done. */
+void hw_telemetry_set_profile_done_diag_dropped(uint32_t n);
+uint32_t hw_telemetry_profile_done_diag_dropped(void);
+size_t hw_telemetry_format_profile_done_diag(char* dst, size_t dst_size,
+											 const char* run_id,
+											 const char* profile,
+											 const char* status,
+											 uint32_t diag_dropped);
 size_t hw_telemetry_format_dump_chunk(char* dst, size_t dst_size,
 									  const char* run_id, const char* profile,
 									  const char* event, const char* cause,
@@ -1642,7 +2209,8 @@ bool hw_telemetry_emit_anchor_frames(const struct hw_anchor_evidence* a);
 bool hw_telemetry_emit_observer(const char* line);
 void hw_telemetry_save_path_note(const char* marker, uint32_t elapsed_us,
 	const uint32_t stats[3], const unsigned cache[3]);
-/* Offered-piston profile: cumulative per-marker count/total/max, paced at
+/* Paced profiles (split_offer_piston_2m, host_vehicle_smoke_8m):
+ * cumulative per-marker count/total/max, paced at
  * four summaries/s, with exact-byte retry. Main calls once/frame; true means
  * the current tail is admitted before it may enqueue profile_done. */
 bool hw_telemetry_save_path_pump(uint32_t now_ms);
@@ -1657,6 +2225,9 @@ size_t hw_telemetry_format_perf_guard(char* dst, size_t cap, const uint32_t word
  * hw_telemetry_observer_deferred_count(), never in tel_drop, which keeps its
  * meaning "a record that never reached the wire". */
 bool hw_telemetry_emit_observer_retry(const char* line);
+/* Journey admission only: NULL on success; distinguish bounded-ring pressure
+ * from permanent refusal without changing other producers' boolean API. */
+const char* hw_telemetry_npj_emit(const char* line);
 uint32_t hw_telemetry_observer_deferred_count(void);
 /* SPLIT-SPILL (2026-10-14): overlay fallback + carve-spill attribution.
  * The widest heartbeat already sits on its 200 B spare floor (13,795 of
@@ -1688,13 +2259,74 @@ bool hw_telemetry_overlay_spill_due(const struct hw_overlay_spill* cur,
 	const struct hw_overlay_spill* sent);
 /* Watchdog-LWP-only HANG breadcrumb: lock-free best-effort publish, no wake/IOS. */
 bool hw_telemetry_emit_watchdog_start(const char* line);
+/* C79 VEH-TELROWS: main's heartbeat-block observer rows (freeze_diag with
+ * watchdog_start=true on the Wii, rpc_watch with false). On the strict paced
+ * profiles (host_vehicle_smoke_8m, split_offer_piston_2m) they join the retained heartbeat-diagnostic queue
+ * (with chunk_cost, update_worst, heap_probe, mem1_churn v1, mp_fill) that
+ * main's frame tail releases into the sender; elsewhere this is exactly
+ * hw_telemetry_emit_watchdog_start / hw_telemetry_emit_observer. */
+bool hw_telemetry_emit_heartbeat_observer(const char* line, bool watchdog_start);
+/* True once that queue is empty (always on other profiles). The vehicle and
+ * piston drivers' profile_done waits for it: no queued row follows the fence. */
+bool hw_telemetry_hb_diag_drained(void);
+/* NULL: drained, send profile_done; "": wait; else a named failure reason
+ * (queued rows counted + named as tel_drop): "hb_diag_quiesced" or
+ * "hb_diag_deadline" (5 s). On failure the sender LWP appends the full
+ * tel_drop_names row to the card's sender trace file and, while the transport
+ * works, it is sent ahead of profile_done; main waits at most 1 s more for
+ * both. A trace-file failure is appended to the reason: ",names_open_fail",
+ * ",names_short_write", ",names_close_fail" or ",names_timeout"; a failed
+ * first-stop append after the names line, if known by then, adds
+ * ",first_stop_open_fail" / ",first_stop_short_write" / ",first_stop_close_fail". */
+const char* hw_telemetry_hb_diag_completion(void);
+/* Apply a non-NULL completion result to the driver's status: "ok" ->
+ * "fail:<done>"; an existing failure keeps its reason and gains every
+ * trace-file suffix (everything after the first ','). */
+void hw_telemetry_hb_diag_status(char* status, size_t cap, const char* done);
 #ifdef PLATFORM_WII
 struct thread_saved_context;
 bool hw_telemetry_sender_context_snapshot(struct thread_saved_context* out);
 #endif
 bool hw_telemetry_emit_portal_quit_server(const char* marker,
 					 uint32_t tick, const char* switch_state);
+/* S4 diagnostic only: the SRPC_UNLOAD_WORLD rejection terms at one instant. */
+struct hw_portal_quit_barrier {
+	uint32_t request_id, input_ready_epoch, input_ack_pending;
+	int world_switch_phase;
+	bool death_world_evict, has_pos, finished_loading, actor_inert;
+	bool transfer_open, a2w_host_presentation, unload_rejected;
+};
+bool hw_telemetry_portal_quit_active(void);
+bool hw_telemetry_emit_portal_quit_barrier(const char* marker, uint32_t tick,
+	const struct hw_portal_quit_barrier* state);
 uint32_t hw_telemetry_portal_quit_up_ms(void);
 void hw_telemetry_portal_quit_switch_begun(void);
+/* S4: completed-update observation; never changes portal simulation. */
+void hw_telemetry_portal_quit_sample(float progress, bool switching);
+bool hw_telemetry_portal_quit_snapshot(float* progress);
+/* One main producer, one server producer; main pumps retained receipts. */
+bool hw_telemetry_emit_portal_quit(const char* line);
+bool hw_telemetry_portal_quit_pump(void);
+bool hw_telemetry_try_emit_profile_done(const char* status);
+
+/* The counters every retained diagnostic row carries (C20). PRESENT-FIX, test
+ * builds: plus hw_present_lost = travel_present rows that got no place because
+ * three were still unsent (portal_notice.c; the local server is the only
+ * writer). It rides every later diagnostic row, so a refused LAST row of a
+ * run is visible on the PC. Round 2 (R168): a run that ends right after the
+ * loss sends no later diagnostic row (completion quiesces first), so the
+ * terminal profile_done record carries the count too, when it is not zero
+ * (HW_DONE_PRESENT_LOST, hw_telemetry.c); the sender reads it when it admits
+ * the record. Shipping builds: formats and code unchanged. */
+#if CW_TEST_PROFILES
+extern uint32_t hw_present_lost;
+#define HW_DIAG_COUNTERS_FORMAT \
+	",\"diag_skips\":%u,\"diag_waits\":%u,\"diag_no_client\":%u,\"present_lost\":%u"
+#define HW_DIAG_COUNTERS_MORE , __atomic_load_n(&hw_present_lost, __ATOMIC_RELAXED)
+#else
+#define HW_DONE_PRESENT_LOST(done) ((void)0)
+#define HW_DIAG_COUNTERS_FORMAT ",\"diag_skips\":%u,\"diag_waits\":%u,\"diag_no_client\":%u"
+#define HW_DIAG_COUNTERS_MORE
+#endif
 
 #endif

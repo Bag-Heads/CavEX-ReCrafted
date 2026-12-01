@@ -190,6 +190,11 @@ struct archived_arrow_state {
 struct archived_egg_state {
 	uint32_t owner_source_id; /* thrower relation; remapped like the arrow's */
 	int32_t age;              /* Beta ticksinAir (owner grace; no air cap) */
+	/* C35 r2: EntitySnowball's xTile/yTile/zTile/inTile/shake/inGround
+	 * (EntitySnowball.java:236-254); constructor values -1/-1/-1/0/0/0. */
+	int16_t x_tile, y_tile, z_tile;
+	uint8_t in_tile, shake;
+	bool in_ground;
 };
 
 struct archived_primed_tnt_state {
@@ -298,6 +303,11 @@ struct chunk_entities {
 struct nbt_list* chunk_entities_build(const struct chunk_entities* entities,
 									 void** arena_out);
 void chunk_entities_build_free(void* arena);
+/* Recovery only: serialize and independently decode every fresh row, then
+ * compare count, identity, position and item payload against the snapshot.
+ * False never authorizes replacement (including allocation refusal). */
+bool chunk_entities_fresh_valid(const nbt_node* generated,
+	const struct chunk_entities* current, w_coord_t x, w_coord_t z);
 nbt_node* chunk_entities_preserve(const nbt_node* original,
 	const nbt_node* generated, const struct chunk_entities* current,
 	bool native, w_coord_t x, w_coord_t z);
@@ -310,7 +320,7 @@ nbt_node* chunk_entities_preserve(const nbt_node* original,
 enum chunk_entities_preserve_fail {
 	CEP_NONE = 0,
 	CEP_LIST_TYPE,          /* original/generated not TAG_LIST */
-	CEP_IMPORT_COHORT,      /* imported cohort row without paired provenance */
+	CEP_IMPORT_COHORT,      /* retired (DUPCLASS): unreachable, an unwritable row is never admitted; kept so later sub-codes keep their numbers */
 	CEP_CLONE,              /* nbt_clone(original) failed (OOM) */
 	CEP_COUNT_MISMATCH,     /* generated count != current->count */
 	CEP_ALLOC,              /* matched[] / append node allocation failed */
@@ -342,6 +352,9 @@ uint32_t chunk_entities_preserve_index_fallbacks(void);
 #ifdef CAVEWII_PRESERVE_TEST
 /* Review fix (3), test builds only: hash every POS key to one constant. */
 void chunk_entities_preserve_test_constant_hash(bool on);
+/* DUPCLASS r2 (R29 #1), test builds only: the next `n` Beta-normalisation
+ * scratch copies fail as if out of memory. */
+void chunk_entities_test_fail_normalise(int n);
 #endif
 
 /* Raw-list predicate for persistence bookkeeping. Unlike parse count, this is

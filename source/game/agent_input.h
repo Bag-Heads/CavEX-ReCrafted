@@ -42,8 +42,8 @@ bool agent_input_armed(void);
 
 // True iff a MENU button (CHAT / HOME / the GUI directions / click / backspace /
 // send / page / previous) has been named at least once, i.e. the bridge owns the
-// menu surface right now. RESET gives every menu button back to native input and
-// this returns false again.
+// menu surface right now (as of the last agent_input_poll). RESET gives every menu
+// button back to native input and this returns false again from the next poll.
 //
 // B1b (Astra 2026-09-17, "APPROVE B1b's agent-armed PC controller mode, scoped to
 // chat and explicit bridge activation"): the chat composer reads THIS, not
@@ -51,6 +51,27 @@ bool agent_input_armed(void);
 // mode. An armed rig that only walks the player keeps ordinary PC text entry, so
 // nothing changes for a human at the keyboard.
 bool agent_input_menu_claimed(void);
+
+// UI10-DRV (card 10 merge gate H1): the input_pointer script the bridge installs
+// while it owns the menus (agent_input_menu_claimed). It answers "no pointer"
+// (returns true, *available = false), like a Wiimote aimed off screen, so card 10's
+// settled-pointer rule lets the agent's GUI_DOWN + GUI_CLICK act even when the GLFW
+// cursor sits inside the window. Returns false (native pointer) when not claimed.
+// agent_input_poll installs it on the first frame of a MENU ROUTE and removes it
+// (NULL) when the route ends; an armed rig that never names a menu button never
+// touches the pointer seam.
+// UI10-DRV r2: a route opens on the frame a menu command is latched and ends when
+// the game has left in-game play and returned to it (pause closed, rejoin reached
+// the world; see agent_input_note_ingame) or on RESET, so a later container check
+// with the real mouse works without a RESET. The claim and the pointer answer are a
+// per-frame snapshot taken under the lock in agent_input_poll: a command landing
+// mid-frame takes effect at the next poll for both the presses and the pointer.
+bool agent_input_pointer_script(float* x, float* y, float* angle, bool* available);
+
+// UI10-DRV r2: main reports, once per frame BEFORE agent_input_poll, whether player
+// 0's current screen is in-game play. Until the first report the menu route ends
+// only on RESET (the r1 behaviour).
+void agent_input_note_ingame(bool ingame);
 
 // input_held / input_pressed / input_released hooks. Return true and write the agent's
 // value to *out IFF the bridge is armed AND owns button b (movement + action buttons).

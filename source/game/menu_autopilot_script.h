@@ -70,6 +70,14 @@
 	    of abandoning the whole run (menu_ap_state.sign_wait_timed_out latches
 	    so the caller can log which run this was). See docs/deviations.md for
 	    the record.
+	    WALKER-REAL r2 (2026-11-23, maintainer rule "robot tests must be
+	    real"): that skip now needs an explicit opt-in (sign_optional,
+	    debug.menus_dwell_sign_optional; no shipped profile sets it).
+	    Without it the timeout is a NAMED FAILURE at STEP_WAIT_SIGN. Also
+	    bounded and named since r2: the front_end_blocked hold
+	    (FRONT_END_HOLD_MAX), the sign edit / prompt / save (each observed
+	    on the editor) and the opt-in pack legs (each confirmed by the
+	    screen).
 	  * STEP_CWORLD_MODE_CONFIRM (2026-09-02 hardening): a single bare
 	    one-frame press cannot be trusted to land -- staged_menus_dwell_
 	    20260902_063552 (real-Wii) froze after a run whose adversarial review
@@ -147,6 +155,10 @@ enum menu_ap_screen {
 	MENU_AP_SCREEN_RENAME_WORLD, /* screen_rename_world (A7 part 2) */
 	MENU_AP_SCREEN_CONFIRM,		 /* screen_confirm, the generic yes/no modal (A7 part 2) */
 	MENU_AP_SCREEN_CONVERT_BACKUP, /* screen_convert_backup (ui-build-1026/T16a; appended) */
+	/* WALKER-CREATIVE (appended): screen_creative_picker, the full-screen
+	 * Creative item picker. In a Creative world the inventory button opens
+	 * it instead of screen_inventory (screen_ingame.c). */
+	MENU_AP_SCREEN_CREATIVE_PICKER,
 };
 
 /* What the IMPURE caller can see of the live front-end this tick (A7 part 2).
@@ -216,6 +228,33 @@ struct menu_ap_observation {
 	bool texpacks_pending_selected;
 	bool texpacks_busy;
 	int texpacks_pick_row;
+	/* WALKER-REAL: screen_texpacks_row_presses() / _pressed_row(): row
+	 * activations the screen itself counted, and the last one's row. */
+	unsigned texpacks_row_presses;
+	int texpacks_pressed_row;
+	/* WALKER-REAL r2: screen_texpacks_active_row(): the row of the pack in
+	 * use (-1 none). Moves only when a switch really finished. */
+	int texpacks_active_row;
+	/* WALKER-REAL r2, the sign editor (screen.h screen_sign_*): a hash of
+	 * the shown text (0 = no editor), the count of non-space cells (-1 = no
+	 * editor), the keep / discard prompt, and the screen's own count of
+	 * saves (Done on changed text, every write accepted, close sent) with
+	 * the text signature of the last one. */
+	unsigned sign_text_sig;
+	int sign_text_cells;
+	bool sign_prompt_open;
+	unsigned sign_saves;
+	unsigned sign_saved_sig;
+	/* WALKER-SIGN-B, the sign editor's own focus model (screen.h
+	 * screen_sign_walk_view): what the ONE highlight is on (enum
+	 * menu_ap_sign_focus; NONE = no editor, the prompt is up, or nobody
+	 * answered), its rectangle, and the Done key's rectangle (sign_done_w 0 =
+	 * the keyboard shows no Done key). The leave step walks the highlight to
+	 * Done from these alone, so it follows whatever layout the editor has
+	 * (full screen r20 keys, the split pane's compact keys). */
+	int sign_focus_kind;
+	int sign_focus_x, sign_focus_y, sign_focus_w, sign_focus_h;
+	int sign_done_x, sign_done_y, sign_done_w, sign_done_h;
 	/* ui-build-1026 T15, Create World (screen.h screen_cworld_*): the focus
 	 * target (enum menu_ap_cworld_focus), the Details card, the OSK modal's
 	 * profile / focused key (-1 when closed), and the committed-text
@@ -235,7 +274,21 @@ struct menu_ap_observation {
 	 * consumed until admission). While true the script holds: no press, no
 	 * dwell/wait/stall clock, no step change -- a walk started under the
 	 * cards could only run out of presses (walk_failed_step=1). */
-	bool front_end_blocked;
+	bool front_end_blocked; /* WALKER-REAL r2: the hold is bounded (menu_ap_state.front_end_hold) */
+	/* WALKER-CREATIVE, the full-screen Creative picker
+	 * (screen_creative_picker_walk_view; -1 / 0 when it is not up): the open
+	 * tab and the tab count (the Inventory tab is the last); group tabs: the
+	 * highlighted catalogue entry and its item id; Inventory tab: the
+	 * focused WIRE slot (armour 5..8) and its cell, and the armour column;
+	 * the picker's own Take count and the last Take's id; window 0's empty
+	 * hotbar + bag slots, and the slots holding the highlighted / the last
+	 * taken item. */
+	int picker_tab, picker_tabs, picker_cell, picker_item;
+	int picker_slot, picker_slot_x, picker_slot_y, picker_slot_w;
+	int picker_armour_x, picker_armour_y, picker_armour_w, picker_armour_h;
+	unsigned picker_takes;
+	int picker_take_id;
+	int picker_free_slots, picker_item_slots, picker_take_slots;
 };
 
 /* Mirrors of screen.h's enum screen_cworld_focus and widget_osk.h's OSK
@@ -251,12 +304,23 @@ enum menu_ap_cworld_focus {
 	MENU_AP_CWORLD_DETAILS,
 	MENU_AP_CWORLD_CANCEL,
 	MENU_AP_CWORLD_DETAILS_BACK,
+	/* UI card 04: the locked Create tab's strip (NEW_SEED / DETAILS /
+	 * DETAILS_BACK are never reported any more). */
+	MENU_AP_CWORLD_TAB_LOAD,
+	MENU_AP_CWORLD_TAB_CREATE,
+	MENU_AP_CWORLD_TAB_JOIN,
 };
+/* UI card 04: the Create editors are card 03's shared keyboard.
+ * DESIGN-BUILD 11-22 (lane 2, r21 "worldname"): the NAME editor is the r21
+ * world-name keyboard (OSK_FRONT_PROFILE_NAME20); the seed editor stays on
+ * the default profile. */
+#define MENU_AP_OSK_PROFILE_DEFAULT 0
 #define MENU_AP_OSK_PROFILE_CREATE_NAME 1
 #define MENU_AP_OSK_PROFILE_CREATE_SEED 2
+#define MENU_AP_OSK_PROFILE_NAME20 3
 #define MENU_AP_OSK_CHAR_FIRST 5 /* OSK_FRONT_CHAR_FIRST */
 #define MENU_AP_OSK_CHAR_CELLS 30 /* page cells before OSK_FRONT_CASE */
-#define MENU_AP_CRAFT_TABS 8 /* RECIPE_CATALOG_CATEGORIES (recipe_browser.h) */
+#define MENU_AP_CRAFT_TABS 9 /* RECIPE_STATION_PAGES (recipe_browser.h): Can make now + 8 categories (UI card 13) */
 
 /* Mirrors of screen.h's enum screen_pause_focus / screen_title_focus, by
  * VALUE (pinned by _Static_assert in menu_autopilot.c). */
@@ -388,7 +452,8 @@ struct menu_ap_state {
 	 * with Sort itself (parked by the maintainer 2026-10-25). */
 	bool furnace_reached, chest_reached, large_chest_reached, dispenser_reached;
 	bool pack_legs;		 /* opt-in (debug.menus_dwell_pack_legs): each apply stalls the main thread 3-5+ s on the card */
-	int pack_applies;	 /* texture-pack Apply clicks issued (default, earth-and-ash, default) */
+	int pack_applies;	 /* WALKER-REAL r2: pack legs the SCREEN confirmed (one counted press on the leg's row, the reload over, that row's pack in use): default, earth-and-ash, default */
+	bool pack_leg_ok;	 /* the running pack leg's apply is confirmed; the capture dwell may run */
 	bool quit_reached;	 /* Save and quit brought the title back (unload settled) */
 	bool quit_failed;	 /* Save and quit never left the pause within WAIT_QUIT (save refused) */
 	bool sign_reached;	 /* bonus evidence: did the script ever observe MENU_AP_SCREEN_SIGN */
@@ -398,9 +463,15 @@ struct menu_ap_state {
 	bool title_tutorial_seen;
 	/* ui-build-1026 T15, Texture packs one-click: the row the pick aimed at
 	 * (-1 before the pick), and the latch that the pick selected it with ONE
-	 * pointer click, left Apply unpressed and held through a full dwell. */
+	 * pointer click, left Apply unpressed and held through a full dwell.
+	 * WALKER-REAL: the latch needs the screen's own row-press count to have
+	 * gone up by exactly one, on that row (texpacks_press_base). */
 	int texpacks_pick_target;
 	bool texpacks_pick_seen;
+	/* WALKER-REAL: the screen's row-press count on the tick the pick's click
+	 * was issued. The pick is real only when the screen then counts exactly
+	 * ONE more press, on the aimed row. */
+	unsigned texpacks_press_base;
 	/* ui-build-1026 T15, Create World sub-legs (enum menu_ap_cworld_sub):
 	 * which one the shared steps are running, the text signature latched
 	 * before the open (Cancel must restore it), and the per-sub-leg
@@ -416,6 +487,19 @@ struct menu_ap_state {
 	 * Crafting -> Inventory (tap) all held under observation. */
 	int inv_tab_before;
 	bool inv_pages_seen;
+	/* WALKER-CREATIVE, the Creative leg (a target_creative run: the
+	 * inventory button opens the Creative picker). The tab seen before the
+	 * tab press and the one expected after it; the Take's latches (the
+	 * picker's Take count, the item, window 0's free slots and the slots
+	 * already holding that item, all on the press tick); presses spent on
+	 * the observed walks; and the leg's evidence: a tab switch, ONE Take
+	 * that landed in window 0, the armour column focused, the picker closed
+	 * back to the game. Every miss is walk_fail naming the step. */
+	int cpk_tab_before, cpk_tab_expect;
+	unsigned cpk_takes_base;
+	int cpk_take_item, cpk_free_base, cpk_item_base;
+	int cpk_presses;
+	bool cpk_tab_seen, cpk_take_seen, cpk_armour_seen, cpk_leg_done;
 	int max_step;		 /* monotonic high-water mark of steps reached; the PASS-gate evidence */
 	/* One-shot latch (2026-09-02): set exactly once, the tick STEP_WAIT_SIGN's
 	 * soft wait times out (never reset except by menu_ap_script_reset). Lets
@@ -423,6 +507,27 @@ struct menu_ap_state {
 	 * was on a real hardware trace, instead of the timeout being silently
 	 * indistinguishable from any other soft-skip. */
 	bool sign_wait_timed_out;
+	/* WALKER-REAL r2. sign_optional (menu_ap_script_set_sign_optional;
+	 * debug.menus_dwell_sign_optional): only then does the sign wait's
+	 * timeout skip the leg; otherwise it is a named failure at the wait.
+	 * The edit's evidence: the text signature / cell count / save count when
+	 * the edit click was issued, the signature once the edit was OBSERVED
+	 * (one more cell), and the latches: the edit was seen, the prompt was
+	 * seen, the save was seen with the edited text. */
+	bool sign_optional;
+	unsigned sign_sig_base, sign_edit_sig, sign_saves_base;
+	int sign_cells_base;
+	bool sign_edit_seen, sign_prompt_seen, sign_save_seen;
+	/* WALKER-SIGN-B: the leave step's observed walk to the Done key --
+	 * presses spent on it (MENU_AP_SIGN_DONE_WALK_MAX), and the latch that
+	 * the Done press went out with the highlight OBSERVED on Done. */
+	int sign_done_presses;
+	bool sign_done_issued;
+	/* WALKER-REAL r2: seconds the front end has been blocked in one stretch
+	 * (boot cards own input). Past FRONT_END_HOLD_MAX the hold ends as a
+	 * named failure: front_end_hold_failed, map_fail = the held step + 1. */
+	float front_end_hold;
+	bool front_end_hold_failed;
 	/* Set once by menu_ap_script_reset() and never changed thereafter: which
 	 * Game Mode STEP_CWORLD_MODE_CONFIRM should verify landed before Create.
 	 * false (the default passed by every caller except the --cw-cworld-mode
@@ -621,7 +726,7 @@ enum menu_ap_sub {
 
 /* ui-build-1026 T15: the Create World sub-legs, in walk order. */
 enum menu_ap_cworld_sub {
-	MENU_AP_CWORLD_SUB_DETAILS = 0, /* Details card: open, dwell, Close */
+	MENU_AP_CWORLD_SUB_DETAILS = 0, /* RETIRED (UI card 04: no Details card); never walked */
 	MENU_AP_CWORLD_SUB_NAME_OSK,	/* name OSK: open, one key, Cancel keeps the old name */
 	MENU_AP_CWORLD_SUB_SEED_OSK,	/* seed keypad: open, one key, Cancel keeps the old seed */
 	MENU_AP_CWORLD_SUB_COUNT,
@@ -634,6 +739,40 @@ void menu_ap_script_reset(struct menu_ap_state* s, bool target_creative);
 /* After reset: run the three texture-pack applies (see pack_legs). Off by
  * default so a plain menus_dwell certification never stalls its heartbeats. */
 void menu_ap_script_enable_pack_legs(struct menu_ap_state* s, bool on);
+/* After reset (WALKER-REAL r2): allow the sign leg to be SKIPPED when the
+ * sign editor never opens. Off by default: the timeout is then a named
+ * failure at the sign wait. Only debug.menus_dwell_sign_optional turns it on
+ * (a card / world without the demo wall sign); no shipped profile does. */
+void menu_ap_script_set_sign_optional(struct menu_ap_state* s, bool on);
+
+/* WALKER-SIGN-B: what the sign editor's highlight is on (the caller maps
+ * screen.h's SCREEN_SIGN_FOCUS_* onto these). */
+enum menu_ap_sign_focus {
+	MENU_AP_SIGN_FOCUS_NONE,
+	MENU_AP_SIGN_FOCUS_CHAR,  /* a character key: A types it */
+	MENU_AP_SIGN_FOCUS_DONE,  /* the Done key: A saves */
+	MENU_AP_SIGN_FOCUS_KEY,	  /* any other key (tab, Space, Backspace, Cancel) */
+	MENU_AP_SIGN_FOCUS_LINE,  /* Prev line / Next line */
+	MENU_AP_SIGN_FOCUS_BOARD, /* a board line */
+};
+/* The walk to the Done key, one decision (exposed so a test can drive a REAL
+ * editor with it). From the observed rectangles only: the highlight is
+ * moved to Done's ROW first (IB_GUI_DOWN when its centre is above the Done
+ * key, IB_GUI_UP when below), then along it (IB_GUI_RIGHT / IB_GUI_LEFT by
+ * the centres). Returns the button, MENU_AP_SIGN_DONE_REACHED once the
+ * highlight is on Done, or MENU_AP_SIGN_DONE_BLIND when the editor reports
+ * no highlight or no Done key (never a blind press). The walk gives up
+ * after MENU_AP_SIGN_DONE_WALK_MAX presses (the longest real route is 6:
+ * a line button, the tab row, three key rows, then along the last row). */
+#define MENU_AP_SIGN_DONE_REACHED (-1)
+#define MENU_AP_SIGN_DONE_BLIND (-2)
+#define MENU_AP_SIGN_DONE_WALK_MAX 16
+int menu_ap_sign_done_button(const struct menu_ap_observation* obs);
+/* WALKER-CREATIVE: the Creative picker armour walk -- the D-pad button that
+ * moves the OBSERVED Inventory-tab focus one step toward the armour column,
+ * -1 once an armour slot (wire 5..8) is focused, -2 when no focus is
+ * reported (blind: no press). */
+int menu_ap_cpk_armour_button(const struct menu_ap_observation* obs);
 
 /* The OBSERVED focus walk's one decision (step_walk), exposed so a test can
  * drive a REAL screen with it: the button that moves `focus` one step toward
@@ -726,7 +865,26 @@ int menu_ap_script_step_walk_failed(void);
 /* STEP_PAUSE_OPEN (HOME from in-game -> pause) and STEP_WAIT_OPTIONS, for
  * tests that drive the walker's pause legs against the REAL pause screen. */
 int menu_ap_script_step_pause_entry(void);
+/* WALKER-SIGN-B: the sign leg's leave step (Cancel -> prompt -> Back -> the
+ * walk to Done -> Done), the wait that proves the one save, and the step
+ * the leg hands over to (STEP_INVENTORY_OPEN) -- for tests that drive the
+ * leg against the REAL sign editor and name its gates. */
+int menu_ap_script_step_sign_leave(void);
+int menu_ap_script_step_sign_saved(void);
+int menu_ap_script_step_after_sign(void);
 int menu_ap_script_step_wait_options(void);
+/* WALKER-CREATIVE: STEP_WAIT_INVENTORY (the wait after the inventory button,
+ * which a Creative run now passes on the Creative picker), the Creative
+ * leg's first and last steps, and the step it hands over to
+ * (STEP_FURNACE_AIM), for tests that drive the leg against the REAL picker. */
+int menu_ap_script_step_wait_inventory(void);
+int menu_ap_script_step_creative_first(void);
+int menu_ap_script_step_creative_last(void);
+int menu_ap_script_step_after_creative(void);
+/* Press bound of the Creative leg's observed walks (to the Inventory tab,
+ * then to the armour column). Never a correctness parameter: a walk that
+ * runs out is a named failure, never a blind press. */
+#define MENU_AP_CPK_WALK_MAX 12
 
 /* The step ordinal that proves the FULL script completed -- since push-0921
  * A7 part 1 that is the NO-POINTER leg's terminal step, so the gate can only
@@ -742,7 +900,7 @@ int menu_ap_script_step_required_for_pass(void);
  * A second, SEPARATE pure machine (its own state, its own step ordinals) so
  * the menus_dwell step contract (MENUS_DWELL_STEP_CONTRACT, pinned by
  * tests/test_menus_dwell_contract.c) does not move by one ordinal. It drives
- *   Title -> Play -> Select World -> the fixture's red "Must be converted"
+ *   Title -> Play -> Select World -> the fixture's orange "Needs converting"
  *   row -> Play -> "Back up this world?" (Cancel focused) -> Back up &
  *   convert -> copy progress -> convert -> Done -> Back to worlds
  * on ONE disposable fixture world, found by its DIRECTORY name, never by
@@ -835,7 +993,7 @@ struct menu_ap_copy_obs {
 	int sworld_rows;		  /* rows in the list */
 	int sworld_selected;	  /* the selected row, -1 none */
 	int fixture_row;		  /* row whose DIRECTORY is the fixture, -1 absent */
-	bool fixture_needs_convert; /* ... and it carries "Must be converted" */
+	bool fixture_needs_convert; /* ... and it carries "Needs converting" */
 	int backup_row;			  /* row whose directory is "<fixture> (backup)" */
 	bool partial_visible;	  /* any row for a world_copy temp/reservation */
 	/* screen_convert_backup */

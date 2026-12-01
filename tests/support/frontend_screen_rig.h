@@ -139,6 +139,10 @@ u32 PAD_ScanPads(void) {
 }
 u16 PAD_ButtonsHeld(int c) { return fe_pad[c].held; }
 u16 PAD_ButtonsDown(int c) { return fe_pad[c].down; }
+/* Digital shoulder presses in this rig model full analogue travel (T12). */
+uint8_t PAD_TriggerL(int c) { return (fe_pad[c].held & PAD_TRIGGER_L) ? 255 : 0; }
+uint8_t PAD_TriggerR(int c) { return (fe_pad[c].held & PAD_TRIGGER_R) ? 255 : 0; }
+
 s8 PAD_StickX(int c) { return fe_pad[c].x; }
 s8 PAD_StickY(int c) { return fe_pad[c].y; }
 s8 PAD_SubStickX(int c) { return fe_pad[c].cx; }
@@ -228,6 +232,13 @@ bool menu_autopilot_force_button(enum input_button b, bool* out) {
 	(void)out;
 	return false;
 }
+const struct input_player_frame* menu_autopilot_player_frame(unsigned player,
+	const struct input_player_frame* hardware,
+	struct input_player_frame* storage) {
+	(void)player;
+	(void)storage;
+	return hardware;
+}
 bool menu_autopilot_force_pointer(float* x, float* y, float* angle,
 								  bool* valid) {
 	(void)x;
@@ -290,20 +301,62 @@ struct tex_gfx texture_controller_pictures, texture_approved_controls,
 	texture_gui_widgets, texture_gui_chest, texture_pointer, texture_items;
 void gfx_blending(enum gfx_blend mode) { (void)mode; } /* hint strip / card A set MODE_BLEND */
 void gfx_texture(bool enabled) { (void)enabled; }
-void gfx_bind_texture(struct tex_gfx* t) { (void)t; }
+/* SEASONAL-EASTER-LOGOS r2: observable texture / alpha-test state and a
+ * configurable logo frame set, so a case can run the PRODUCTION title draw
+ * across the animation time (test_title_logo_anim). Defaults: one static
+ * logo (texture_title_logo), nothing recorded -- what every other case
+ * relied on. A test that links the real texture.c / gfx must not include
+ * this rig. */
+static struct tex_gfx* fe_bound_tex;
+static bool fe_alpha_test_on = true;
+static struct tex_gfx fe_logo_frames[4];
+static unsigned fe_logo_frame_n; /* 0 = the default single static logo */
+struct fe_flt_draw {
+	const struct tex_gfx* tex;
+	uint8_t alpha[4];
+	bool alpha_test;
+	float x0, y0, x1, y1;
+};
+static struct fe_flt_draw fe_flt_draws[16];
+static unsigned fe_flt_draw_n;
+void gfx_bind_texture(struct tex_gfx* t) { fe_bound_tex = t; }
+void gfx_alpha_test(bool enable) { fe_alpha_test_on = enable; }
+unsigned tex_title_logo_frame_count(void) {
+	if(fe_logo_frame_n)
+		return fe_logo_frame_n;
+	return texture_title_logo.data ? 1u : 0u;
+}
+const struct tex_gfx* tex_title_logo_frame(unsigned k) {
+	if(fe_logo_frame_n)
+		return k < fe_logo_frame_n ? &fe_logo_frames[k] : NULL;
+	return k == 0 && texture_title_logo.data ? &texture_title_logo : NULL;
+}
+/* UI-HANDSON (2026-11-23): an optional tap on the integer quads, so a case
+ * can ask WHICH COLOUR a control was painted in ("the Create rows are the
+ * Load rows' colour, in every pack"). NULL (the default) keeps the no-op
+ * double every other case relies on. */
+static void (*fe_quad_tap)(size_t count, const int16_t* v,
+						   const uint8_t* color);
 void gfx_draw_quads(size_t count, const int16_t* v, const uint8_t* color,
 					const uint16_t* uv) {
-	(void)count;
-	(void)v;
-	(void)color;
 	(void)uv;
+	if(fe_quad_tap)
+		fe_quad_tap(count, v, color);
 }
 void gfx_draw_quads_flt(size_t count, const float* v, const uint8_t* color,
 						const float* uv) {
-	(void)count;
-	(void)v;
-	(void)color;
 	(void)uv;
+	if(count == 4 && fe_flt_draw_n < sizeof fe_flt_draws / sizeof fe_flt_draws[0]) {
+		struct fe_flt_draw* d = &fe_flt_draws[fe_flt_draw_n++];
+		d->tex = fe_bound_tex;
+		for(int k = 0; k < 4; k++)
+			d->alpha[k] = color[k * 4 + 3];
+		d->alpha_test = fe_alpha_test_on;
+		d->x0 = v[0];
+		d->y0 = v[1];
+		d->x1 = v[6];
+		d->y1 = v[7];
+	}
 }
 /* gui_util's bounded inventory-icon draw transaction. */
 static unsigned fe_icon_render_phase;
@@ -350,13 +403,16 @@ void tex_gfx_lookup(struct tex_gfx* t, int x, int y, uint8_t* color) {
 	(void)y;
 	memset(color, 255, 4);
 }
-/* Bounded rendering fixture for Load's two inventory icons. It records the
- * real gui_util renderer dispatch; pixel/pack appearance remains native proof. */
+/* Bounded rendering fixture for Load's inventory icons (cobblestone 4 and the
+ * crafting table 58 on rows; UI card 04: the grass block 2 of the empty-list
+ * picture). It records the real gui_util renderer dispatch; pixel/pack
+ * appearance remains native proof. */
 static unsigned fe_load_icon_draws;
 static void fe_load_icon_render(struct item* definition, struct item_data* item,
 							   mat4 model, bool inventory, enum render_item_env env) {
 	(void)definition;
-	assert(item && (item->id == 4 || item->id == 58) && item->count == 1);
+	assert(item && (item->id == 4 || item->id == 58 || item->id == 2)
+		   && item->count == 1);
 	assert(inventory && env == R_ITEM_ENV_INVENTORY);
 	assert(model[0][0] > 0 && model[1][1] > 0);
 	assert(fe_icon_render_phase == 3);
@@ -365,10 +421,17 @@ static void fe_load_icon_render(struct item* definition, struct item_data* item,
 }
 struct item* item_get(struct item_data* item) {
 	static struct item icon = {.renderItem = fe_load_icon_render};
-	assert(item && (item->id == 4 || item->id == 58));
+	assert(item && (item->id == 4 || item->id == 58 || item->id == 2));
 	assert(fe_icon_render_phase == 0);
 	fe_icon_render_phase = 1;
 	return &icon;
+}
+/* container_menu.c / screen_creative_picker.c name stacks through it
+ * (PARITY-TEXT); these screens never show an item name. */
+const char* item_display_name(const struct item_data* item) {
+	(void)item;
+	assert(false);
+	return NULL;
 }
 
 /* ---- the screens this suite does not drive ------------------------------ */
@@ -449,10 +512,23 @@ void screen_cworld_java_trim(const char* in, char* out, size_t out_cap) {
  * screen's own reachability rules key on (a WORLD_ROW_UNREADABLE row refuses
  * Play, which would hide the very defect case (c) is about). Nothing here
  * touches worldgen or NBT. */
+/* DESIGN-GAPS-2 round 2: a case may name ONE directory (a substring of its
+ * path) per fact, so a list can hold a Creative world, a world that needs
+ * converting and an unreadable save next to ordinary ones. All NULL (the
+ * default) = every row "present, survival, current version", as before. */
+static const char* fe_archive_creative_dir;
+static const char* fe_archive_legacy_dir;
+static const char* fe_archive_unreadable_dir;
+static char fe_la_plain, fe_la_creative, fe_la_legacy;
 bool level_archive_create(struct level_archive* la, string_t filename) {
-	(void)filename;
+	const char* path = string_get_cstr(filename);
 	memset(la, 0, sizeof(*la));
-	la->data = (void*)&fe_screen_sets; /* non-NULL: destroy asserts on it */
+	if(fe_archive_unreadable_dir && strstr(path, fe_archive_unreadable_dir))
+		return false;
+	/* non-NULL: destroy asserts on it; the address names the row's kind */
+	la->data = fe_archive_creative_dir && strstr(path, fe_archive_creative_dir) ? (void*)&fe_la_creative
+		: fe_archive_legacy_dir && strstr(path, fe_archive_legacy_dir) ? (void*)&fe_la_legacy
+		: (void*)&fe_la_plain;
 	return true;
 }
 #ifdef TEST_FRONTEND_PLAY_FLOW
@@ -504,8 +580,7 @@ bool level_archive_write_player(struct level_archive* la, vec3 position,
 	return false;
 }
 bool level_archive_is_creative(const struct level_archive* la) {
-	(void)la;
-	return false;
+	return la->data == (void*)&fe_la_creative;
 }
 /* convert-notice-1024: the rig's rows are CavEX-created worlds at the current
  * save version, so Play loads directly (no Beta convert notice) exactly as
@@ -515,14 +590,14 @@ bool level_archive_was_created_by_cavewii(const struct level_archive* la) {
 	return true;
 }
 int32_t level_archive_get_save_version(const struct level_archive* la) {
-	(void)la;
-	return CAVEWII_SAVE_VERSION_CURRENT;
+	return la->data == (void*)&fe_la_legacy ? CAVEWII_SAVE_VERSION_CURRENT - 1
+											: CAVEWII_SAVE_VERSION_CURRENT;
 }
 /* dropin-1029: the convert notice now also asks where the world came from;
  * the rig's rows are CavEX-created (LEVEL_ORIGIN_CAVEWII). */
 enum level_world_origin level_archive_world_origin(const struct level_archive* la) {
-	(void)la;
-	return LEVEL_ORIGIN_CAVEWII;
+	return la->data == (void*)&fe_la_legacy ? LEVEL_ORIGIN_CAVEWII_LEGACY
+											: LEVEL_ORIGIN_CAVEWII;
 }
 bool level_archive_save(struct level_archive* la) {
 	(void)la;
@@ -564,9 +639,13 @@ bool split_recovery_rig_create_allowed(const char* directory) {
 static unsigned fe_rpcs;
 static int fe_rpc_last = -1;
 static int fe_rpc_item = -1;
+static char fe_rpc_world[512]; /* DESIGN-GAPS-2 r2: the path the last SRPC_LOAD_WORLD carried */
 bool svin_rpc_send(struct server_rpc* call) {
 	fe_rpcs++;
 	fe_rpc_last = (int)call->type;
+	if(call->type == SRPC_LOAD_WORLD)
+		snprintf(fe_rpc_world, sizeof(fe_rpc_world), "%s",
+				 string_get_cstr(call->payload.load_world.name));
 	if(call->type == SRPC_CREATIVE_GIVE)
 		fe_rpc_item = (int)call->payload.creative_give.id;
 	return true;
@@ -577,32 +656,50 @@ bool clin_send_unload_world(void) { return true; }
 
 /* No case in this suite opens a socket, pings, or connects: the connect
  * screen is driven only through its ERROR page (Retry / Back), which
- * mpc_error/mpc_state reach without a transport. */
-struct server_remote* mp_session_remote(void) { return NULL; }
+ * mpc_error/mpc_state reach without a transport.
+ * UI05-ERRWORDS r2: a case may opt in to a fake transport (fe_mp_live) to
+ * drive the screen's REAL outcomes: the request is accepted, and the status
+ * the screen polls is fe_mp_status; fe_mp_drop queues a dropped-request
+ * notice; fe_net_state / fe_net_error stand in for the Wii network bring-up.
+ * Every default is the old behaviour. */
+static bool fe_mp_live;
+static struct server_remote_status fe_mp_status;
+static char fe_mp_drop[64];
+static enum net_bringup_state fe_net_state = NET_BRINGUP_READY;
+static char fe_net_error[96];
+struct server_remote* mp_session_remote(void) {
+	return fe_mp_live ? (struct server_remote*)&fe_mp_status : NULL;
+}
 bool mp_session_request_connect(const char* host, uint16_t port,
 								const char* username) {
 	(void)host;
 	(void)port;
 	(void)username;
-	return false;
+	return fe_mp_live;
 }
 void mp_session_cancel_pending(void) {}
 bool mp_session_take_drop_notice(char* reason_out, size_t reason_cap) {
-	(void)reason_out;
-	(void)reason_cap;
-	return false;
+	if(!fe_mp_live || !fe_mp_drop[0])
+		return false;
+	if(reason_out && reason_cap)
+		snprintf(reason_out, reason_cap, "%s", fe_mp_drop);
+	fe_mp_drop[0] = '\0';
+	return true;
 }
 void server_remote_get_status(struct server_remote* remote,
 							  struct server_remote_status* status) {
-	(void)remote;
+	if(fe_mp_live && remote == (struct server_remote*)&fe_mp_status) {
+		*status = fe_mp_status;
+		return;
+	}
 	memset(status, 0, sizeof(*status));
 }
 void net_bringup_request(void) {}
 void net_bringup_cancel(void) {}
 enum net_bringup_state net_bringup_status(char* error, size_t error_size) {
 	if(error && error_size)
-		error[0] = '\0';
-	return NET_BRINGUP_READY;
+		snprintf(error, error_size, "%s", fe_net_error);
+	return fe_net_state;
 }
 bool net_socket_platform_init(char* error, size_t error_size) {
 	(void)error;
@@ -668,6 +765,12 @@ bool client_session_convert_start(struct client_session* session,
 								  const char* path) {
 	(void)session;
 	(void)path;
+	return false;
+}
+bool client_session_convert_start_typed(struct client_session* session,
+	const struct svin_convert_request* req) {
+	(void)session;
+	(void)req;
 	return false;
 }
 bool client_session_convert_poll(struct client_session* session) {

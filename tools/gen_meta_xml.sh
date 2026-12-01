@@ -95,7 +95,7 @@ case "$VERSION" in
 		;;
 esac
 
-sed -e "s/@CW_VERSION@/$VERSION/" -e "s/@CW_RELEASE_DATE@/$DATE/" "$TEMPLATE" > "$OUT" || {
+sed -e "/^<!--$/,/^-->$/d" -e "s/@CW_VERSION@/$VERSION/" -e "s/@CW_RELEASE_DATE@/$DATE/" "$TEMPLATE" > "$OUT" || {
 	echo "[gen-meta-xml] FAIL: sed substitution into $OUT failed" >&2
 	exit 2
 }

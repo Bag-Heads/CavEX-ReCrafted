@@ -11,7 +11,15 @@
  * DOWN to "Save and quit" -> CLICK -> the server saves and unloads -> title ->
  * the named autoload reopens the SAME folder through screen_select_world ->
  * loaded -> verdict. Every wait has its own budget; the total cap (170 s)
- * fires inside the 180 s profile window. */
+ * fires inside the 180 s profile window.
+ *
+ * Opt-in hw-run soak: the first cycle retains that full proof and then
+ * saves/closes the reopened world. Another 49 cycles create fresh deduped
+ * worlds, load, save and close them through the same UI hooks. Thus 50 new
+ * worlds, one existing-world reload and 51 save/closes; no split host. Cycles
+ * are paced evenly over the requested duration with TITLE dwells through
+ * the normal frame loop. The server-owned fixture is never reset/reapplied
+ * while its thread is running. Normal play and the default route are intact. */
 #ifndef GAME_SAVE_RELOAD_SCRIPT_H
 #define GAME_SAVE_RELOAD_SCRIPT_H
 
@@ -23,6 +31,10 @@
 /* Post-reload stability: the reopened world must stay loaded and in game
  * this long before the verdict (also gives the collector its >= 30 beats). */
 #define SRS_POST_RELOAD_DWELL_MS 30000u
+/* Opt-in S5: one full fixture reload, then 49 fresh-world save/close cycles.
+ * Each cycle keeps its normal 170 s cap; no fixture reset races the server. */
+#define SRS_SOAK_CYCLES 50u
+#define SRS_SOAK_FINISH_GRACE_MS (SRS_TOTAL_CAP_MS + 30000u)
 
 enum srs_phase {
 	SRS_TITLE = 0,
@@ -69,13 +81,21 @@ struct srs_state {
 	uint32_t phase_ms, last_press_ms, fixture_ms;
 	unsigned presses, loaded_edges;
 	bool prev_loaded, created, reload_armed;
+	bool close_after_reload, closing, generic;
 	const char* reason; /* failure reason (static string) */
 };
 
 void srs_init(struct srs_state* st);
+void srs_init_soak_cycle(struct srs_state* st, bool first);
 void srs_tick(struct srs_state* st, const struct srs_obs* o,
 			  struct srs_out* out);
 const char* srs_phase_name(enum srs_phase p);
+/* UI10-DRV (card 10 merge gate H1): true while the driver owns the pause
+ * menu -- HOME, DOWN to "Save and quit", the Select and the frame it lands
+ * (SRS_PAUSE / SRS_FOCUS / SRS_CLICK). There the device answers "no
+ * pointer", so card 10's settled-pointer rule lets the D-pad + Select act
+ * (a live mouse/IR would turn the Select into a no-op or a highlight move). */
+bool srs_pointer_owned(const struct srs_state* st);
 
 /* ---- device wiring (save_reload_script.c, main thread) ---------------- */
 struct save_reload_hooks {
@@ -90,6 +110,12 @@ bool save_reload_armed(void);
 void save_reload_frame(const struct srs_obs* obs, const char* world_folder);
 /* menu_autopilot_force_button's first question: the driver's press. */
 bool save_reload_force_button(int button, bool* out);
+/* The input_pointer script installed by save_reload_arm: answers "no
+ * pointer" (returns true, *available = false) while the armed, unfinished
+ * driver owns the pause (srs_pointer_owned); returns false otherwise so the
+ * native pointer path runs. Exposed for the unit pin. */
+bool save_reload_pointer_script(float* x, float* y, float* angle,
+								bool* available);
 /* NULL until the run is over; then "ok" or the failure reason. */
 const char* save_reload_status(void);
 

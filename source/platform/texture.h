@@ -53,6 +53,10 @@ enum tex_format {
 	TEX_FMT_RGBA32,
 	TEX_FMT_I8,
 	TEX_FMT_IA4,
+	/* The image handed to tex_gfx_load is ONE byte per pixel (not RGBA) and is
+	 * uploaded as it is: GX I8 / GL luminance. For generated masks, so a
+	 * width x height mask costs width x height bytes at every step. */
+	TEX_FMT_I8_PLANE,
 };
 
 struct tex_gfx {
@@ -85,6 +89,7 @@ extern struct tex_gfx texture_items;
  * existing item-model fallback when neither selected nor bundled pack supplies it. */
 extern struct tex_gfx texture_arrow;
 extern struct tex_gfx texture_minecart;
+extern struct tex_gfx texture_boat;
 // Beta's painting motive atlas ("/art/kz.png" [740c583: RenderPainting.
 // func_158_a]), 256x256. Absent from the bundled fCavEX pack (Mojang IP,
 // same policy as every other Beta-exclusive asset) -- .data stays NULL until
@@ -176,6 +181,14 @@ extern struct tex_gfx texture_map_live_split;
 void tex_map_live_init(void);
 uint32_t tex_map_live_generation(void);
 extern struct tex_gfx texture_water;
+// PARITY-HANDSON: Beta 1.7.3 misc/pumpkinblur.png, the worn-pumpkin
+// first-person blur (graphics/pumpkin_blur.h). A Beta pack draws the sheet
+// from the player's own jar. Earth & Ash has its own CC0 view since
+// EA-PUMPKINBLUR (assets/misc/pumpkinblur.png) and the Isabella II pack
+// carries its own; a pack without the file (an older Beta import) gets the
+// Earth & Ash one through the bundled fallback. .data stays NULL
+// only when no root has the file, and pumpkin_blur_draw then draws nothing.
+extern struct tex_gfx texture_pumpkin_blur;
 // Beta 1.7.3 misc/dial.png -- TextureWatchFX's rotated dial-ring texture. Mojang
 // IP, never bundled (same policy as every other Beta-exclusive asset absent from
 // the fCavEX pack, e.g. texture_painting's art/kz.png); .data stays NULL until a
@@ -185,6 +198,43 @@ extern struct tex_gfx texture_water;
 extern struct tex_gfx texture_dial;
 
 extern struct tex_gfx texture_mob_char;
+/* SKINS (0.1.2, client-side only): one texture per local profile plus the
+ * picker previews (player_skin.h slots), 64x32 RGBA16 = 4,096 B each, held
+ * only for a non-Default choice. Never part of the pack or its cache, so a
+ * pack change keeps them; an empty slot (Default, or any bad file) resolves
+ * to texture_mob_char, which follows the pack. Loads are menu/boot-time and
+ * fenced like tex_init. tex_player_skin(PLAYER_SKIN_SLOT_PACK) is the pack
+ * skin; network players always draw that. */
+struct tex_gfx* tex_player_skin(int slot);
+/* file "" or NULL = Default. False (slot left empty, one log line) on any
+ * bad file. Saved choices load once, at the end of the first tex_init. */
+bool tex_player_skin_load(int slot, const char* file);
+/* Move a preview texture (`from`, a preview slot) into a profile slot
+ * without another read; _take_preview = from the first picker's preview. */
+void tex_player_skin_take(int slot, int from);
+void tex_player_skin_take_preview(int slot);
+/* UI card 07, the pickers (picker 0 = solo or Player 1's pane, 1 = Player
+ * 2's pane). _preview: ONE bounded decode of `file` into that picker's
+ * preview slot, also filling list entry `cell`'s face. _face_load: ONE
+ * bounded decode for the face only. TEX_SKIN_BAD_FILE: the file cannot be
+ * used (nothing kept); TEX_SKIN_NO_MEMORY: the file decoded but a texture
+ * (preview slot / face sheet) could not be allocated -- try again later,
+ * never "Can't use" (r2). *face_cached: the face cell was written.
+ * (A decode-internal allocation failure inside the shared PNG decoder still
+ * reads as a bad file: the decoder does not report it apart.)
+ * _faces: the picker's face sheet (8x8 cell per entry, player_skin.h), NULL
+ * while no face is decoded. _picker_free: the sheet and the preview slot go
+ * (fenced); called on every close, forced ones included. */
+enum tex_skin_result { TEX_SKIN_OK, TEX_SKIN_BAD_FILE, TEX_SKIN_NO_MEMORY };
+enum tex_skin_result tex_player_skin_preview(unsigned picker, unsigned cell,
+											 const char* file,
+											 bool* face_cached);
+enum tex_skin_result tex_player_skin_face_load(unsigned picker, unsigned cell,
+											   const char* file);
+struct tex_gfx* tex_player_skin_faces(unsigned picker);
+void tex_player_skin_picker_free(unsigned picker);
+/* "<root>/skins" on Wii (launcher-independent), "skins" on PC. */
+const char* tex_player_skin_dir(char* buf, size_t cap);
 
 extern struct tex_gfx texture_armor_chain1;
 extern struct tex_gfx texture_armor_chain2;
@@ -211,13 +261,44 @@ void tex_init_post(void);
 // Optional pack assets may remain absent without failing initialization.
 bool tex_init(void);
 
+/* DESIGN-BUILD 11-22 (plan R2.3 / R3.2; standing rule: every texture pack
+ * has its own menu textures, which switch with the pack). Both run once at
+ * the end of every pack load in tex_init -- after a fresh load AND after a
+ * pack-cache restore, so the two give the same result -- and read only
+ * texture slots that load just filled:
+ *   tex_menu_material_refresh  samples the active pack's own gui/crafting.png
+ *     (through tex_gfx_lookup, never the raw data: GX texels on the Wii, RGBA
+ *     on PC) and sets the menu material (gui_util.h menu_material_*). A
+ *     sheet that is missing, not a multiple of 256 or transparent at a
+ *     sample keeps the neutral values.
+ *   tex_armour_outline_refresh  if the active pack's items.png has no armour
+ *     slot outlines (column 15, rows 0..3), loads the BUNDLED pack's outlines
+ *     from its 16x64 sheet gui/armour-outlines.png (the same four cells; the
+ *     whole items.png is never decoded for them) and hands the texture to
+ *     the painters (menu_armour_outline_set_strip); otherwise, or when the
+ *     bundled set has no such sheet, the painters keep using the pack's own
+ *     sheet.
+ * tex_armour_strip_cut is the pure half: true when an RGBA items sheet (256
+ * grid, any integer scale; HD sheets are point-sampled) holds outline art
+ * there, and with `out` (16 * 64 * 4 bytes) the four cells cut top to
+ * bottom. */
+#define TEX_ARMOUR_STRIP_W 16
+#define TEX_ARMOUR_STRIP_H 64
+void tex_menu_material_refresh(void);
+void tex_armour_outline_refresh(void);
+bool tex_armour_strip_cut(const uint8_t* rgba, size_t width, size_t height,
+						  uint8_t* out);
+/* The bundled outline sheet's reader: see tex_armour_strip_load in
+ * texture.c. Exposed for tests/test_armour_outline_peak.c. */
+bool tex_armour_strip_load(const char* strip_png, uint8_t** rgba);
+
 uint8_t* tex_read(const char* filename, size_t* width, size_t* height);
 /* True for the controller-art sheets that always load from the bundled
- * assets (SD-root assets/ on Wii) and never from a texture pack. */
+ * assets (selected-root assets/ on Wii) and never from a texture pack. */
 bool tex_bundled_only(const char* filename);
 /* The roots a bundled-only file (and the boot credits) is looked up in, in
-   order: Wii {"sd:/assets", "assets"} (the app-folder copy when the player
-   installed only apps/CavEX/), PC {"assets"}. Returns the count written
+   order: Wii {"<root>/assets", "assets"} (the app-folder copy when the player
+   installed only apps/cavex-recrafted/), PC {"assets"}. Returns the count written
    (at most `max`). The _for variant takes the platform explicitly so a PC
    test can check the Wii list. */
 size_t tex_bundled_roots_for(bool wii, const char** roots, size_t max);
@@ -225,6 +306,57 @@ size_t tex_bundled_roots(const char** roots, size_t max);
 uint8_t* tex_read_gfx(const char* filename, size_t* width, size_t* height,
 					  enum tex_format type);
 uint8_t* tex_read_atlas(const char* filename, size_t* width, size_t* height);
+/* SEASONAL-CODE + SEASONAL-OVERLAY-GEN (addition, cosmetic only;
+ * docs/seasonal_looks.md): tex_init reads the season once per pack load
+ * (tex_seasonal_refresh, before the pack cache is keyed) and parses that
+ * season's splashes.txt. During that load, every file with a seasonal
+ * counterpart (seasonal_resource) takes it from the root that supplied the
+ * normal file: tiles are copied into the normal sheet before the atlas is
+ * cut / the texture uploaded, whole images are decoded instead of the
+ * normal one at exactly its size. Off / NONE: nothing seasonal is opened. */
+void tex_seasonal_refresh(void);
+
+/* What the last tex_init's seasonal pass did (tests / measurement only; no
+ * behaviour reads it). peak_bytes = the most bytes the seasonal code held at
+ * once (encoded + decoded buffers it allocated; lodepng's internal scratch
+ * is measured separately by tests/test_seasonal_real_packs.c). */
+struct tex_seasonal_stats {
+	int season;
+	unsigned files_opened; /* files + folders opened, all read-only */
+	unsigned tiles_applied, tiles_refused, names_ignored;
+	unsigned whole_applied, whole_refused;
+	unsigned legacy_sets_applied;
+	unsigned splash_lines;
+	unsigned leaf_layers; /* leaf light layers loaded (christmas) */
+	/* The leaf light tint mask on screen: its uploaded bytes (one per atlas
+	 * pixel; 0 = none). A resident texture beside the normal set; the plane
+	 * it is uploaded from is counted in peak_bytes while it lives. */
+	size_t leaf_mask_bytes;
+	unsigned leaf_skipped; /* 1: no leaf lights (a layer passed the ceiling,
+							  or render.mipmaps filters the atlas) */
+	unsigned ceiling_refusals; /* decodes refused by the 64 KiB ceiling */
+	size_t bytes_read;
+	/* Incremental transient: the most bytes held at once beside the normal
+	 * image (tiles, light layers, legacy set, splash text), the decoder's
+	 * real allocation peak included (file + IDAT copy + exact scanline
+	 * buffer + budgeted inflate state + image buffers; texture.c). */
+	size_t peak_bytes;
+	size_t decoder_peak_bytes; /* the largest single beside-decode, incl. held */
+	/* A whole image is decoded INSTEAD of its normal file (freed first):
+	 * its decoder peak replaces the parent's own decode of that file. */
+	size_t whole_decoder_peak_bytes;
+};
+const struct tex_seasonal_stats* tex_seasonal_stats(void);
+
+/* SEASONAL-EASTER-LOGOS: the title logo's frames (cosmetic only). Frame 0 is
+ * texture_title_logo (the static logo: the normal one, or the day class's
+ * seasonal one); frames 1.. are the class's precomposited animation frames,
+ * resident all-or-none from tex_init (0 extra outside an animated class or
+ * when any frame failed). Count 0 = no logo at all. */
+unsigned tex_title_logo_frame_count(void);
+const struct tex_gfx* tex_title_logo_frame(unsigned k);
+/* Frees the animation frames (tex_init does it first, inside its fence). */
+void tex_title_logo_frames_drop(void);
 
 /* GX's converters consume fixed 4x4 or 8x4 tiles. Apply the same validation
  * on PC so a pack accepted there cannot fail only after it reaches a Wii. */
@@ -236,7 +368,8 @@ static inline bool tex_gfx_dimensions_valid(size_t width, size_t height,
 										 enum tex_format type) {
 	if(!tex_image_dimensions_valid(width, height))
 		return false;
-	size_t wmod = (type == TEX_FMT_I8 || type == TEX_FMT_IA4) ? 8 : 4;
+	size_t wmod = (type == TEX_FMT_I8 || type == TEX_FMT_IA4
+		|| type == TEX_FMT_I8_PLANE) ? 8 : 4;
 	return (width % wmod) == 0 && (height % 4) == 0;
 }
 
@@ -276,13 +409,55 @@ bool tex_gfx_load_file(struct tex_gfx* tex, const char* filename,
  * behind a failed load). That free is the same hazard tex_init() has, so a
  * caller replacing a texture the frame in flight may still be reading must
  * bracket with tex_init_pre()/tex_init_post() exactly as tex_init does. */
-#define TEX_PREVIEW_DIM 40
+/* DESIGN-GAPS-2 round 2: 32 (was 40) -- the pack row draws its tile 32 x 32
+ * (r20 P20 packs), so the thumbnail is shown texel for texel. */
+#define TEX_PREVIEW_DIM 32
 bool tex_preview_load(struct tex_gfx* tex, const char* pack_root);
+/* The terrain.png thumbnail: the picture's GRASS BLOCK (r20-fable-packs.png
+ * draws one on every row), baked from THIS pack's own atlas -- never the live
+ * one. `atlas` is the decoded RGBA terrain sheet (width and height multiples
+ * of 16); `out` receives TEX_PREVIEW_DIM x TEX_PREVIEW_DIM RGBA: an
+ * inventory-style block as the pictures' renderer builds it (creative-disc-
+ * 1111/render.py iso(): half width 15, top face 7.5 rows deep, sides 16.5
+ * rows tall) from cell 0 (the grass top, tinted 124,189,80) and cell 3 (the
+ * grass side: left face x 0.80, right face x 0.60). Pixels outside the
+ * block are fully transparent. Pure: no file, no texture, no allocation. */
+void tex_preview_block(const uint8_t* atlas, size_t width, size_t height,
+					   uint8_t* out);
+/* The region of a preview source that is scaled into the thumbnail: the
+ * whole image of a pack.png (the author's cover), or for terrain.png (`atlas`)
+ * the ONE cell of its 16x16 grid that shows the grass block's side. Pure. */
+void tex_preview_source(bool atlas, size_t width, size_t height, size_t* x,
+						size_t* y, size_t* w, size_t* h);
 void tex_gfx_clear(struct tex_gfx* tex);
 /* Optional pack-owned Nether scene. Never falls back to another pack. */
 int tex_scene_backdrop_state_of(const char* pack, bool nether);
 int tex_scene_backdrop_publish(const char* pack, const uint8_t* rgba, unsigned w, unsigned h, bool nether);
 bool tex_scene_background_load(bool nether);
+#define TEX_BACKDROP_LOST_API 1
+/* UI-HANDSON: the pack HAS a backdrop for that scene (bundled, author art or
+ * a verified generated one) but the last load left the slot empty (decode or
+ * upload refused, e.g. no memory while a world is resident). Cleared by the
+ * next load of that scene. tex_menu_background_lost is the Overworld scene. */
+#define TEX_BACKDROP_KEEP_API 1
+/* UI-HANDSON r2: while ON (set around a pack reload that runs with a world
+ * resident), a backdrop load that cannot show the NEW pack's picture -- its
+ * decode failed, or the pack has none yet -- KEEPS the picture already on
+ * the GPU instead of clearing the slot, so a loading screen inside the world
+ * (respawn, split start, portal) never falls back to dirt. The slot is then
+ * reported lost (it is not this pack's picture); the title loads the right
+ * one with keep OFF. tex_scene_background_shown: the caller uploaded the
+ * pack's picture itself (the bake's pixels), nothing is lost. */
+void tex_backdrop_keep_previous(bool on);
+/* For the pack cache's restore of an absent backdrop slot: true = keep is ON
+ * and the slot holds a picture; leave it (it is now reported lost). False for
+ * any other texture. */
+bool tex_backdrop_keep_absent(struct tex_gfx* tex);
+void tex_scene_background_shown(bool nether);
+bool tex_menu_background_lost(void);
+bool tex_scene_background_lost(bool nether);
+/* Test seam: the n-th generated-backdrop decode from now fails (0 = off). */
+void tex_backdrop_test_fail_decode(unsigned nth);
 /* pack-cache-0927 backend hooks (texture_cache.c). The texel buffer a cache
    hit reads into is allocated where the backend's own loader would put it
    (Wii: MEM2 CARVE_TEXTURE; PC: malloc). tex_gfx_restore installs it exactly
@@ -300,6 +475,17 @@ bool tex_gfx_restore(struct tex_gfx* tex, void* data, size_t data_bytes,
    2 = the bundled-only controller-art root. NULL = none (the default). */
 typedef void (*tex_read_observer_fn)(int root_tag, const char* filename);
 void tex_set_read_observer(tex_read_observer_fn fn);
+/* BLUR-TOPUP r3: where a pack WITHOUT its own misc/pumpkinblur.png may get
+   the sheet from (main.c registers beta_import_pack_blur: an older imported
+   Beta pack reads it from the player's jar, in memory). Asked once per fresh
+   pack load, never for the bundled pack and never when the pack has the
+   file. Returns malloc'd width*height*4 RGBA (ownership passes to the
+   loader) or NULL = load the pack/bundled file as usual. *importer_pack =
+   the answer depends on a jar outside the pack, so this load is not
+   published to the pack cache. NULL = none (the default; tests). */
+typedef uint8_t* (*tex_pack_blur_fn)(const char* pack_dir, size_t* width,
+									 size_t* height, bool* importer_pack);
+void tex_set_pack_blur_source(tex_pack_blur_fn fn);
 /* Resolved path of a root tag for the CURRENT configuration. */
 const char* tex_root_for_tag(int root_tag);
 void tex_gfx_bind(struct tex_gfx* tex, int slot);
@@ -318,6 +504,21 @@ void tex_gfx_subimage(struct tex_gfx* tex, int x, int y, int w, int h,
 // one 20Hz client tick (drive it gated by !paused). No-op until the slot is captured.
 void water_fx_anim_init(void);
 void water_fx_anim_tick(void);
+
+/* Beta TexturePortalFX. Tick once per unpaused client tick; prepare the
+ * currently sampled anim.png strip cell immediately before pass 1 draws.
+ * The 28-slot scroll remains for other materials; portal uses all 32 Beta
+ * frames at 20 Hz. Pack reload resets the upload tags, not the clock. */
+bool portal_fx_anim_init(void);
+void portal_fx_anim_tick(void);
+void portal_fx_anim_prepare(unsigned strip);
+
+/* Beta live lava/water/fire: strict-MEM2 states, registration tick once,
+ * primary client clock only. Prepare uploads current fixed cells once per
+ * tick before any world/entity/first-person consumer samples anim.png. */
+bool dynamic_fx_anim_init(void);
+void dynamic_fx_anim_tick(void);
+void dynamic_fx_anim_prepare(void);
 
 // Beta 1.7.3 TextureCompassFX / TextureWatchFX animated item-icon needles (see
 // source/graphics/compass_fx.h and watch_fx.h for the ported algorithms).
@@ -361,6 +562,9 @@ const char* tex_backdrop_publish_reason(int r);
 bool tex_menu_background_load(void);
 /* Runtime-armed test seams (never armed by the engine). */
 void tex_backdrop_test_fail(int op, unsigned nth);
+/* Test-only power cut: the publish stops dead after step N. 1 png.tmp
+ * written, 2 id.tmp written, 5 old .id aside, 3 old PNG aside, 4 new PNG
+ * in, 6 new .id in, 7 .png.bak removed. 0 = off. */
 void tex_backdrop_test_stop_after(unsigned step);
 
 #endif

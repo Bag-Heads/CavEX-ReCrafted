@@ -33,8 +33,10 @@ uint64_t gettime(void) { return clock_ticks; }
 void settime(uint64_t value) { clock_ticks = value; }
 static struct hw_run_config hw_run;
 static struct hw_anchor_evidence s_anchor;
+/* MAIN_ANCHOR_HEARTBEAT_STATE */
 static ptime_t s_anchor_started, hw_started, hw_last_heartbeat, hw_profile_done_at;
 static bool hw_heartbeat_sent, hw_watchdog_injected, hw_profile_done_sent;
+static bool hw_vehicle_final_hb; /* C79: vehicle arm's final-heartbeat latch */
 /* The completion slice includes the named-save proof's auto-exit interlock.
  * Normal clock scenarios leave it disabled; the focused scenario below pins
  * the safety rule that a failed live-world save cannot exit the process. */
@@ -64,6 +66,9 @@ static char s_chat_login_status[96];
 static bool s_vehicle_done_pending;
 static char s_vehicle_status[96];
 static uint32_t hw_tick, hw_frame_counter;
+/* HB-ENDSKIP: VERBATIM from main() -- the periodic heartbeat's frame/next
+ * tick and HW_HB_PERIODIC_THIS_FRAME, read by the sliced completion block. */
+/* MAIN_HB_PERIODIC_DECL */
 /* push-0921/C1: the integer millisecond the NEXT emitted heartbeat carries as
  * "anchor_ms" (main.c's frame-top hw_anchor_evidence_note -> hw_telemetry.c
  * a->elapsed_ms -> the "anchor_ms" wire field), and what the fake emitter
@@ -113,6 +118,11 @@ static const void* s_completion_heartbeat_server;
 #define region_archive_io_busy() (0u)
 #define watchdog_main_census_current() (0u)
 #define hw_telemetry_emit_observer(line) ((void)0)
+/* C79: the heartbeat-block observer entry and the vehicle queue gate. */
+#define hw_telemetry_emit_heartbeat_observer(line, wd) ((void)(line), (void)(wd), true)
+#define hw_telemetry_hb_diag_drained() (true)
+#define hw_telemetry_hb_diag_completion() ((const char*)0)
+#define hw_telemetry_hb_diag_status(s, cap, done) ((void)(s), (void)(cap), (void)(done))
 /* G9 service observer (default OFF): its shutdown-state edge sits inside
  * the sliced completion block; compile it out like the other observers. */
 #define SERVICE_OBSERVER(call) ((void)0)
@@ -130,6 +140,20 @@ static const void* s_completion_heartbeat_server;
 /* SPEC R12: the save_reload_3m completion arm is dormant here too. */
 #define save_reload_armed() (false)
 #define save_reload_status() ((const char*)0)
+/* SPLITMENU-PERF: the split_menus_perf_5m completion arm (CW_TEST_PROFILES
+ * builds) is dormant here too; the real driver is inert unless armed. */
+#define split_menus_perf_armed() (false)
+#define split_menus_perf_status() ((const char*)0)
+/* NETHER-DEATH-PROFILE: the split_nether_death_3m completion arm is dormant
+ * here too (its driver is never armed). */
+#define snd_armed() (false)
+static bool s_snd_done_pending;
+static char s_snd_status[96];
+/* GUEST-RESPAWN-PROFILE: the split_guest_respawn_3m completion arm is
+ * dormant here too (its driver is never armed). */
+#define sgr_armed() (false)
+static bool s_sgr_done_pending;
+static char s_sgr_status[96];
 /* colcap-1006 R5 item 3: split_regrow_8m's anchor route is dormant here
  * (hw_run.anchor_cycle is false). */
 #define anchor_cycle_step(s, sep, ms) ((void)(s), (void)(sep), (void)(ms))
@@ -145,7 +169,7 @@ static struct {
  * assignment into the production struct. */
 static struct hw_telemetry_heartbeat hb;
 static bool start_next, quiesced;
-static unsigned heartbeats, completions;
+static unsigned heartbeats, completions, completion_attempts, completion_refusals;
 #define WDM_HEARTBEAT 0
 /* Carve accounting is not what this test grades: -1 is the documented "no
  * reading" value, which hw_anchor_evidence_note skips. */
@@ -190,11 +214,32 @@ static void emit_hw_heartbeat(uint32_t tick, int far_radius, int far_effective,
     /* hw_telemetry.c prints hb.anchor.elapsed_ms as the wire's "anchor_ms";
      * the emitter never re-samples the clock for that field (:1522). */
     last_heartbeat_anchor_ms = hb.anchor.elapsed_ms;
+/* MAIN_ANCHOR_HEARTBEAT_DRAIN */
 }
+/* Mock the sender ownership decision: true holds the unsent periodic line;
+ * false means the sender already took it. The real lane is tested in C. */
+uint32_t hw_telemetry_final_heartbeat_tick(uint32_t* next_tick,
+                                           bool periodic_this_frame) {
+    if(periodic_this_frame)
+        return *next_tick - 1u; /* unsent periodic line held for replacement */
+    return (*next_tick)++;
+}
+void hw_telemetry_final_heartbeat_done(void) {}
+/* VERBATIM from source/main.c: every end-of-run heartbeat goes through it. */
+/* MAIN_FINAL_HEARTBEAT */
 void hw_telemetry_emit_profile_done(const char* status) {
     assert(!strcmp(status, "ok"));
     completion_anchor_ms = last_heartbeat_anchor_ms;
     completions++;
+}
+bool hw_telemetry_try_emit_profile_done(const char* status) {
+    completion_attempts++;
+    if(completion_refusals) {
+        completion_refusals--;
+        return false;
+    }
+    hw_telemetry_emit_profile_done(status);
+    return true;
 }
 void hw_telemetry_quiesce(void) { quiesced = true; }
 void tps_observer_frame(bool measuring) { (void)measuring; }
@@ -215,13 +260,15 @@ static void reset(void) {
     memset(&s_anchor, 0, sizeof s_anchor);
     s_anchor_started = hw_started = hw_last_heartbeat = hw_profile_done_at = 0;
     hw_heartbeat_sent = hw_watchdog_injected = hw_profile_done_sent = false;
+    hw_vehicle_final_hb = false;
     hw_save_quit_enabled = false;
     hw_save_quit_state = HW_SAVE_QUIT_OFF;
     s_split_recovery_done_pending = s_chat_login_done_pending = false;
     s_vehicle_done_pending = false;
     hw_tick = hw_frame_counter = 0;
+    hw_hb_periodic_frame = hw_hb_periodic_next = 0;
     gstate.quit = start_next = quiesced = false;
-    heartbeats = completions = 0;
+    heartbeats = completions = completion_attempts = completion_refusals = 0;
     last_heartbeat_anchor_ms = completion_anchor_ms = 0;
     clock_ticks = 0;
 }
@@ -350,14 +397,89 @@ static int scenario_failed_save_blocks_auto_exit(void) {
     return 0;
 }
 
+static int scenario_split_recovery_completion_retry(void) {
+    reset();
+    frame_skew_ms = 0;
+    hw_run_config_init(&hw_run);
+    hw_run_apply_profile(&hw_run, HW_RUN_PROFILE_SPLIT_RECOVERY_6M);
+    hw_run.enabled = true;
+    hw_run.auto_exit = true;
+    hw_run.auto_exit_grace_seconds = 5.0F;
+    assert(hw_run.split_recovery);
+    clock_ticks = time_add_ms(0, 360000);
+    frame();
+    assert(!completions && !quiesced && !gstate.quit);
+    s_split_recovery_done_pending = true;
+    strcpy(s_split_recovery_status, "ok");
+    completion_refusals = 2;
+    for(unsigned attempt = 1; attempt <= 2; attempt++) {
+        clock_ticks = time_add_ms(clock_ticks, 16);
+        frame();
+        assert(completion_attempts == attempt);
+        assert(!completions && !hw_profile_done_sent && !quiesced && !gstate.quit);
+    }
+    clock_ticks = time_add_ms(clock_ticks, 16);
+    frame();
+    assert(completion_attempts == 3 && completions == 1);
+    assert(hw_profile_done_sent && quiesced && !gstate.quit);
+    clock_ticks = time_add_ms(hw_profile_done_at, 4999);
+    frame();
+    assert(completions == 1 && completion_attempts == 3 && !gstate.quit);
+    clock_ticks = time_add_ms(hw_profile_done_at, 5000);
+    frame();
+    assert(completions == 1 && completion_attempts == 3 && gstate.quit);
+    puts("PASS split_recovery_6m: two refused completions stay live; admitted once, quiesced, auto-exited");
+    return 0;
+}
+
+/* b52_sp81: slice both the production drain and final emitter. The mocked
+ * sender holds the periodic line unsent, then the final build replaces it.
+ * Only the final snapshot survives; an emptied array must fail this test. */
+static int scenario_terminal_frames(void) {
+    for(unsigned count = 1; count <= HW_ANCHOR_FRAME_CAP; count++) {
+        for(unsigned held = 0; held < 2; held++) {
+            reset();
+            s_anchor.enabled = s_anchor.measuring = true;
+            s_anchor.frame_count = s_anchor.frame_total = count;
+            for(unsigned i = 0; i < count; i++)
+                s_anchor.frame_us[i] = 16000u + i;
+            uint32_t next = 380;
+            emit_hw_heartbeat(next++, 6, 6, 21752);
+            struct hw_anchor_evidence periodic = hb.anchor;
+            assert(s_anchor.frame_count == 0);
+            emit_final_hw_heartbeat(&next, held, 6, 6, 21752);
+            assert(hb.anchor.frame_total == count);
+            assert(hb.anchor.frame_count == (held ? count : 0)
+                && "unsent periodic samples lost in terminal replacement");
+            assert((held ? 0 : periodic.frame_count) + hb.anchor.frame_count == count);
+            if(held)
+                assert(!memcmp(hb.anchor.frame_us, periodic.frame_us,
+                               count * sizeof(uint32_t)));
+            assert(s_anchor.frame_count == 0);
+            /* A later, fresh final beat must never replay an earlier batch. */
+            emit_final_hw_heartbeat(&next, false, 6, 6, 21753);
+            assert(hb.anchor.frame_count == 0);
+        }
+    }
+    puts("PASS terminal replacement retains exact samples (1..256, including 60); "
+         "sender-taken/fresh beats do not duplicate them");
+    return 0;
+}
+
 int main(void) {
+    if(scenario_terminal_frames())
+        return 1;
+    reset();
     int status = scenario_no_skew();
     if(status)
         return status;
     status = scenario_one_ms_skew();
     if(status)
         return status;
-    return scenario_failed_save_blocks_auto_exit();
+    status = scenario_failed_save_blocks_auto_exit();
+    if(status)
+        return status;
+    return scenario_split_recovery_completion_retry();
 }
 '''
 
@@ -378,6 +500,8 @@ def main():
     parser.add_argument("--cc", required=True)
     args = parser.parse_args()
     source = (ROOT / "source/main.c").read_text(encoding="utf-8")
+    assert (".world_loaded = gstate.world_loaded,\n"
+            "\t\t.world_payloads = clin_world_payloads_enabled(),") in source
     telemetry = (ROOT / "source/platform/hw_telemetry.c").read_text(
         encoding="utf-8")
     start = source.index("\t\tptime_t profile_hb =")
@@ -392,6 +516,21 @@ def main():
         "frame-top anchor note")
     publish = slice_between(source, "\t\thb.anchor = s_anchor;", "\n",
                             "heartbeat anchor publication")
+    anchor_end = source.index(";", source.index("static struct hw_anchor_evidence s_anchor")) + 1
+    anchor_state = source[anchor_end:source.index("static struct server_local* s_anchor_server;", anchor_end)]
+    drain_start = source.index('\n', source.index('\t\tfprintf(stderr, "[carve-census] packet failure\\n");')) + 1
+    anchor_drain = source[drain_start:source.index("\n}", drain_start)]
+    # HB-ENDSKIP: main()'s periodic-heartbeat state (declaration + macro) and
+    # the end-of-run emitter the completion block now calls, both verbatim.
+    hb_periodic_decl = slice_between(
+        source, "\tuint32_t hw_hb_periodic_frame = 0",
+        "\tuint32_t mpm_client_tick", "periodic heartbeat state")
+    final_heartbeat = slice_between(
+        source, "static void emit_final_hw_heartbeat(",
+        "\n}\n", "emit_final_hw_heartbeat") + "\n}\n"
+    if "hw_telemetry_final_heartbeat_tick(" not in final_heartbeat \
+            or "emit_hw_heartbeat(t," not in final_heartbeat:
+        raise AssertionError("emit_final_hw_heartbeat slice lost its tick/emit calls")
     writer = slice_between(telemetry, "void hw_anchor_evidence_note(",
                            "\nstatic bool emit_observer_packet(",
                            "hw_anchor_evidence_note")
@@ -419,6 +558,10 @@ def main():
             .replace("/* HW_TELEMETRY_ANCHOR_NOTE */", writer)
             .replace("/* MAIN_ANCHOR_NOTE_BLOCK */", note_block)
             .replace("/* MAIN_HEARTBEAT_ANCHOR_PUBLISH */", publish)
+            .replace("/* MAIN_ANCHOR_HEARTBEAT_STATE */", anchor_state)
+            .replace("/* MAIN_ANCHOR_HEARTBEAT_DRAIN */", anchor_drain)
+            .replace("/* MAIN_HB_PERIODIC_DECL */", hb_periodic_decl)
+            .replace("/* MAIN_FINAL_HEARTBEAT */", final_heartbeat)
             .replace("/* MAIN_COMPLETION_BLOCK */", source[start:end]),
             encoding="utf-8")
         exe = work / "anchor_clock.exe"

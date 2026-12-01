@@ -143,7 +143,8 @@ def main() -> int:
         # wiring in a scratch repo, independent of a local Wii build or SD.
         repo = Path(td) / "repo"
         (repo / "tools").mkdir(parents=True)
-        for name in ("run_wii_hardware.ps1", "invoke_wii_power_cycle.ps1"):
+        for name in ("run_wii_hardware.ps1", "invoke_wii_power_cycle.ps1",
+                     "soak_options.ps1"):
             shutil.copyfile(source_repo / "tools" / name, repo / "tools" / name)
         # The real collector imports its sibling evidence graders at startup.
         for module in (source_repo / "tools").glob("*.py"):

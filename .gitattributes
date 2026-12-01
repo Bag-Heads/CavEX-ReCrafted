@@ -73,3 +73,6 @@ Makefile text eol=lf
 # Same rule for the copies inside the optional Isabella II pack source
 # (packs/isabella-ii/, shipped as texturepacks/isabella-ii/ in the release zip).
 /packs/isabella-ii/*.txt -text
+
+# Frozen B4 evidence and SHA-256 receipts must retain their exact bytes.
+/tests/fixtures/robotfix_b4/** binary

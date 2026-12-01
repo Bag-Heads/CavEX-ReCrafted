@@ -29,12 +29,22 @@
 #include "platform/displaylist.h"
 #include "platform/gfx.h"
 #include "platform/guard_scan.h"
+#include "platform/hw_telemetry.h"
+#include "platform/mem2.h"
 
 // --- link stubs -------------------------------------------------------------
 // chunk.c is one translation unit: its render/mesh/neighbour paths must resolve even though
 // only chunk_alloc / chunk_init / chunk_ref / chunk_unref run here. None of these is reachable
 // from an alloc/destroy cycle, so an abort body would be equally correct and less portable.
 struct game_state gstate;
+
+/* chunk.c reports per-chunk online-fill attribution (7062ee218); the telemetry recorder is not
+ * linked here and nothing in an alloc/destroy cycle needs it. */
+void hw_mp_trace_chunk(const void* key, enum hw_mp_trace_stage stage,
+					   enum hw_mp_trace_reason reason, uint32_t generation) {
+	(void)key; (void)stage; (void)reason; (void)generation;
+}
+void hw_mp_fill_forget(const void* key) { (void)key; }
 
 /* This narrow allocator fixture never installs a local column. */
 void column_backing_ref(struct column_backing* backing) { assert(!backing); }
@@ -162,6 +172,82 @@ static void test_guard_scan_equiv(void) {
 		p[2] = p[5] = 0xA5;
 	}
 	puts("Guard scan equivalence PASS: every 16KB offset, four alignments, all byte values/tails, earliest of multiple faults");
+}
+
+// MEM1FIX: chunk shells come from fixed-size slabs, not one malloc each (real-Wii build #4 showed
+// ~1,000 heap holes walled in by 1128-B shells). Run after the guard cases, with nothing live.
+static void test_chunk_shell_pool(void) {
+	struct chunk_shell_pool_stats st;
+	uint32_t owner_before[MEM1_OWNERS], owner_now[MEM1_OWNERS];
+	chunk_shell_pool_reset();
+	mem1_owner_snapshot(owner_before);
+	const size_t stride = chunk_shell_pool_stride();
+	assert(stride % 32 == 0 && stride >= chunk_shell_request_bytes());
+
+	enum { N = 100 };
+	static struct chunk* c[N + 28];
+	for(int i = 0; i < N; i++)
+		c[i] = guard_test_alloc();
+	chunk_shell_pool_stats(&st);
+	assert(st.fallback_live == 0 && st.live == N);
+	assert(st.slabs == (N + 31) / 32 && st.free_slots == st.slabs * 32 - N);
+	// A fresh slab hands out consecutive slots, one stride apart.
+	for(int i = 1; i < 32; i++)
+		assert((uintptr_t)c[i] - (uintptr_t)c[i - 1] == stride);
+	// Owner bytes: one request per slab, not per shell; the guard is intact in every slot.
+	mem1_owner_snapshot(owner_now);
+	assert(owner_now[MEM1_CHUNK] - owner_before[MEM1_CHUNK]
+		== st.slabs * (uint32_t)chunk_shell_pool_slab_request());
+	assert(st.slab_bytes == st.slabs * (uint32_t)chunk_shell_pool_slab_request());
+
+	// LIFO reuse: the 50 freed slots are exactly the 50 handed out next; no new slab.
+	uintptr_t freed[50];
+	for(int i = 0; i < 50; i++) {
+		freed[i] = (uintptr_t)c[N - 1 - i];
+		chunk_unref(c[N - 1 - i]);
+	}
+	for(int i = 0; i < 50; i++) {
+		c[N - 1 - i] = guard_test_alloc();
+		bool found = false;
+		for(int k = 0; k < 50; k++)
+			found |= freed[k] == (uintptr_t)c[N - 1 - i];
+		assert(found);
+	}
+	chunk_shell_pool_stats(&st);
+	assert(st.slabs == (N + 31) / 32 && st.live == N && st.fallback_live == 0);
+
+	// Slab refusal: with the free list drained and no new slab, a shell falls back to the old
+	// malloc path, is counted, and is released by plain free.
+	for(int i = N; i < N + 28; i++)
+		c[i] = guard_test_alloc();
+	chunk_shell_pool_stats(&st);
+	assert(st.free_slots == 0 && st.fallback_live == 0);
+	chunk_shell_pool_fail_slabs(true);
+	struct chunk* fb = guard_test_alloc();
+	chunk_shell_pool_stats(&st);
+	assert(st.fallback_live == 1 && st.free_slots == 0);
+	chunk_unref(fb);
+	chunk_shell_pool_fail_slabs(false);
+	chunk_shell_pool_stats(&st);
+	assert(st.fallback_live == 0);
+
+	// Pool disabled = the pre-pool malloc path still works and balances.
+	chunk_shell_pool_set_enabled(false);
+	struct chunk* old = guard_test_alloc();
+	chunk_shell_pool_stats(&st);
+	assert(st.fallback_live == 1);
+	chunk_unref(old);
+	chunk_shell_pool_set_enabled(true);
+
+	for(int i = 0; i < N + 28; i++)
+		chunk_unref(c[i]);
+	chunk_shell_pool_stats(&st);
+	assert(st.live == 0 && st.fallback_live == 0 && chunk_guard_hits() == 0);
+	chunk_shell_pool_reset();
+	mem1_owner_snapshot(owner_now);
+	assert(owner_now[MEM1_CHUNK] == owner_before[MEM1_CHUNK]);
+	printf("chunk shell pool: %u-B slots, %u-B slabs of 32, LIFO reuse, fallback, accounting OK\n",
+		   (unsigned)stride, (unsigned)chunk_shell_pool_slab_request());
 }
 
 int main(void) {
@@ -307,6 +393,9 @@ int main(void) {
 		   (unsigned)sizeof(struct chunk), (unsigned)CHUNK_GUARD,
 		   100.0 * (double)CHUNK_GUARD / (double)sizeof(struct chunk),
 		   (unsigned)((968u * CHUNK_GUARD) / 1024u));
+
+	chunk_guard_reset();
+	test_chunk_shell_pool();
 
 	printf("test_chunk_guard: PASS\n");
 	return 0;

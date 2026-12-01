@@ -45,6 +45,9 @@
 #include "spawn_search_wait.h" /* R3: the create wait's idle */ /* asyncsnd-0926: the world-entry gate */
 #include "loading_tips.h"
 #include "widget_slotlist.h"
+#include "menu_header.h" /* UI card 04: safe area, tab strip */
+#include "widget_osk.h"  /* UI card 04: osk_pointer_rest_step (the pointer rule) */
+#include "r20_paint.h" /* DESIGN-GAPS-2: the r20 title strip */
 
 #include <assert.h>
 #include <dirent.h>
@@ -87,10 +90,20 @@ enum sworld_button {
 	SWORLD_BUTTON_TAB_LOAD = 0,
 	SWORLD_BUTTON_TAB_CREATE,
 	SWORLD_BUTTON_TAB_JOIN,
+	/* UI card 04: the locked Load tab has no page arrows (-/+ are the TAB
+	 * keys, the list scrolls with the selection). The ids stay so every
+	 * observer value keeps its meaning; they are never enabled, drawn or
+	 * hit. */
 	SWORLD_BUTTON_PREV,
 	SWORLD_BUTTON_NEXT,
-	SWORLD_BUTTON_PLAY, /* also the Retry / Create-a-world slot */
+	/* The LEFT action slot. No rows: "Create a world" on an empty list,
+	 * "Retry" after a failed enumeration. With rows (DESIGN-GAPS-2,
+	 * r20-fable-tabs.png): the drawn "Play" button, which plays the SELECTED
+	 * world exactly as A on its row does; World options... is the middle
+	 * button. */
+	SWORLD_BUTTON_PLAY,
 	SWORLD_BUTTON_OPTIONS,
+	SWORLD_BUTTON_BACK, /* UI card 04: the drawn Back button (right slot) */
 	SWORLD_BUTTON_COUNT,
 };
 enum sworld_modal_row {
@@ -99,16 +112,17 @@ enum sworld_modal_row {
 	SWORLD_MODAL_BACK,
 	SWORLD_MODAL_COUNT,
 };
-#define SW_ROW_Y0 110
+/* DESIGN-GAPS-2 (r20-fable-tabs.png, Q.listrow): three 44 px one-line rows,
+ * 48 apart, from canvas y 140 (the box's top + 52). */
+#define SW_ROW_Y0 140
 #define SW_ROW_PITCH 48
-#define SW_ROWS_VISIBLE 4
-/* SCREEN-LOCAL PAGING (load-visual, LOAD-NATIVE-REVIEW item 1): the approved
- * list is four aligned rows per page starting at canvas y 110. widget_slotlist
- * deliberately negative-centres a short list (Beta's GuiSlot) and is NOT
- * changed; it stays the selection model only. page_first is the index of the
- * first row on the shown page (a multiple of SW_ROWS_VISIBLE), and every
- * draw / hit / navigation position is computed from the LOCAL visible index
- * row - page_first (never from an unbounded size_t cast to a pixel). */
+#define SW_ROW_H 44
+#define SW_ROWS_VISIBLE 3
+/* THE LIST WINDOW: page_first is the index of the first VISIBLE row. It
+ * follows the selection (the selected row is always shown: it scrolls by one
+ * row at the edges), and every draw / hit / navigation position is computed
+ * from the LOCAL visible index row - page_first (never from an unbounded
+ * size_t cast to a pixel). widget_slotlist stays the selection model only. */
 static size_t page_first;
 static void sworld_reveal_selection(void); /* defined with the paging helpers */
 static int focus_button = -1;
@@ -117,7 +131,11 @@ static bool modal_open;
 static int modal_row = SWORLD_MODAL_BACK;
 static char modal_path[512];
 static char modal_name[160];
-static struct gutil_menu_activate_state sworld_predict;
+static int sworld_predict_target = -1; /* GUTIL_MENU_TARGET_NONE */
+/* UI card 04: THE POINTER RULE's memory (osk_pointer_rest_step) for the Load
+ * tab and for its World options card. */
+static struct osk_pointer_rest sworld_rest;
+static struct osk_pointer_rest modal_rest;
 /* The visible status line (a refused management path / remember), drawn in
  * the page band and exported through screen_sworld_test_hint; cleared on
  * every reset. */
@@ -193,7 +211,8 @@ static size_t screen_sworld_count(void) {
 enum world_row_state {
 	WORLD_ROW_PENDING = 0, // enumerated; level.dat not read yet
 	WORLD_ROW_OK,		   // level.dat parsed
-	WORLD_ROW_UNREADABLE   // level.dat absent, corrupt, or unsupported
+	WORLD_ROW_UNREADABLE,  // level.dat absent, corrupt, or unsupported
+	WORLD_ROW_NESTED       // exactly one child contains level.dat
 };
 
 struct world_option {
@@ -232,6 +251,14 @@ static uint32_t resolve_step_max_ms = 0; // worst single resolve step this boot
  * / empty-list text cannot reach it. Autoload by that exact directory name
  * (hardware-profile harness) still opens it: see sworld_hidden_autoload_path. */
 static unsigned sworld_tutorial_hidden = 0; /* folders seen/skipped by last reset */
+static char sworld_journey_tutorial[96];
+
+void screen_sworld_set_journey_tutorial_directory(const char* directory) {
+	/* Explicit hw_run-only exception: expose just the requested directory to
+	 * the ordinary controller navigation. No Tutorial title-row fallback. */
+	snprintf(sworld_journey_tutorial, sizeof sworld_journey_tutorial,
+		"%s", directory ? directory : "");
+}
 
 static unsigned sworld_tutorial_bit(const char* name) {
 	if(strcmp(name, SCREEN_TITLE_TUTORIAL_DIR) == 0)
@@ -296,12 +323,11 @@ static void screen_sworld_reset(struct screen* s, int width, int height) {
 	pointer_owns_focus = false;
 	pointer_available = false;
 	pointer_button = -1;
-	sworld_predict = (struct gutil_menu_activate_state) {
-		.pressed = true,
-		.hovered = GUTIL_MENU_TARGET_NONE,
-		.selection_origin = sworld_origin,
-		.selected = GUTIL_MENU_TARGET_NONE,
-	};
+	sworld_predict_target = GUTIL_MENU_TARGET_NONE;
+	/* UI card 04: the pointer rule's memory starts as "not on screen last
+	 * frame", so the first frame never answers a press with the pointer. */
+	sworld_rest = (struct osk_pointer_rest) {false, -1};
+	modal_rest = (struct osk_pointer_rest) {false, -1};
 	/* The approved list band: rows of 48 px pitch from canvas y 110, four
 	 * visible inside the 214 px panel (the slotlist keeps the scroll /
 	 * selection model; this screen draws and hit-tests its own row rects).
@@ -320,7 +346,7 @@ static void screen_sworld_reset(struct screen* s, int width, int height) {
 		fprintf(stderr,
 				"[world-list] list owner allocation failed; showing Retry\n");
 		list_error = true;
-		focus_button = SWORLD_BUTTON_TAB_LOAD;
+		focus_button = SWORLD_BUTTON_PLAY; /* Retry */
 		return;
 	}
 	stack_create(worlds, 8, sizeof(struct world_option));
@@ -359,7 +385,7 @@ static void screen_sworld_reset(struct screen* s, int width, int height) {
 		}
 		struct dirent* dir;
 		while(journals_ok && (dir = readdir(d))) {
-			if(*dir->d_name != '.'
+			if(*dir->d_name != '.' && strcmp(dir->d_name, "__MACOSX")
 			   && world_dir_is_directory(saves_path, dir->d_name)) {
 				string_t marker;
 				string_init_printf(marker, "%s/%s/.incomplete", saves_path, dir->d_name);
@@ -373,7 +399,7 @@ static void screen_sworld_reset(struct screen* s, int width, int height) {
 				string_clear(destination);
 				if(journaled) continue;
 				unsigned tutorial_bit = sworld_tutorial_bit(dir->d_name);
-				if(tutorial_bit) {
+				if(tutorial_bit && strcmp(dir->d_name, sworld_journey_tutorial)) {
 					sworld_tutorial_hidden |= tutorial_bit;
 					continue;
 				}
@@ -441,8 +467,10 @@ static void screen_sworld_reset(struct screen* s, int width, int height) {
 		sworld_reveal_selection(); /* the page the restored row is on */
 		focus_button = -1;
 	} else {
+		/* bA-astra-load-empty.png: "Create a world" is highlighted (one press
+		 * starts Create); after a failed enumeration the same slot is Retry. */
 		page_first = 0;
-		focus_button = SWORLD_BUTTON_TAB_LOAD;
+		focus_button = SWORLD_BUTTON_PLAY;
 	}
 }
 
@@ -643,71 +671,128 @@ static void sworld_remove_incomplete_directory(string_t directory) {
 	(void)sworld_rmdir(string_get_cstr(directory));
 }
 
-/* Beta ISaveFormat.deleteWorldDirectory [740c583 GuiSelectWorld
- * .deleteWorld]: delete the world tree recursively. Classify each path before
- * opening it, including the selected world root. */
-static void sworld_delete_tree(const char* path, int depth) {
-	/* The Wii path keeps its original filesystem behavior. */
+/* Deletion is a menu IO job, not a simulation tick. Bound directory work
+ * per frame; retain open parent cursors so a large directory is walked once.
+ * Classify without following links on PC, including the selected root. */
+struct sworld_delete_node {
+	struct sworld_delete_node* parent;
+	DIR* dir;
+	char* path;
+};
+struct sworld_delete_job {
+	struct sworld_delete_node* top;
+	bool failed;
+};
+static struct sworld_delete_job sworld_delete_job;
+
+static bool sworld_delete_push(struct sworld_delete_job* job, const char* path) {
+	struct sworld_delete_node* node = calloc(1, sizeof *node);
+	size_t n = strlen(path) + 1;
+	if(node) node->path = malloc(n);
+	if(!node || !node->path) {
+		free(node);
+		return false;
+	}
+	memcpy(node->path, path, n);
+	node->parent = job->top;
+	job->top = node;
+	return true;
+}
+static void sworld_delete_pop(struct sworld_delete_job* job) {
+	struct sworld_delete_node* node = job->top;
+	job->top = node->parent;
+	if(node->dir) closedir(node->dir);
+	free(node->path);
+	free(node);
+}
+static void sworld_delete_fail(struct sworld_delete_job* job, const char* stage) {
+	fprintf(stderr, "[world] delete %s failed: %s (errno=%d)\n", stage,
+		job->top ? job->top->path : "", errno);
+	job->failed = true;
+	while(job->top) sworld_delete_pop(job);
+}
+static bool sworld_delete_begin(struct sworld_delete_job* job, const char* path) {
+	if(job->top || !path || !path[0]) return false;
+	job->failed = false;
+	if(!sworld_delete_push(job, path)) {
+		errno = ENOMEM;
+		sworld_delete_fail(job, "allocation");
+		return false;
+	}
+	return true;
+}
+static size_t sworld_delete_step(struct sworld_delete_job* job, size_t budget) {
+	size_t work = 0;
+	while(job->top && work < budget) {
+		struct sworld_delete_node* node = job->top;
+		work++;
+		if(!node->dir) {
+			bool directory = false, link = false;
 #if defined(_WIN32) && !defined(PLATFORM_WII)
-	DWORD attributes = GetFileAttributesA(path);
-	if(attributes == INVALID_FILE_ATTRIBUTES) {
-		if(GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
-			fprintf(stderr, "[world] cannot classify for delete: %s\n", path);
-		return;
-	}
-	if(attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-		BOOL removed = (attributes & FILE_ATTRIBUTE_DIRECTORY)
-			? RemoveDirectoryA(path) : DeleteFileA(path);
-		if(!removed)
-			fprintf(stderr, "[world] cannot remove link: %s\n", path);
-		return;
-	}
-	if(!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-		if(!DeleteFileA(path))
-			fprintf(stderr, "[world] cannot remove file: %s\n", path);
-		return;
-	}
-#elif !defined(PLATFORM_WII)
-	struct stat st;
-	if(lstat(path, &st) != 0) {
-		if(errno != ENOENT)
-			fprintf(stderr, "[world] cannot classify for delete: %s\n", path);
-		return;
-	}
-	if(S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
-		if(unlink(path) != 0)
-			fprintf(stderr, "[world] cannot remove entry: %s\n", path);
-		return;
-	}
+			DWORD attributes = GetFileAttributesA(node->path);
+			if(attributes == INVALID_FILE_ATTRIBUTES) {
+				DWORD error = GetLastError();
+				if(error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+					sworld_delete_pop(job); continue;
+				}
+				fprintf(stderr, "[world] delete classify Win32 error=%lu: %s\n",
+					(unsigned long)error, node->path);
+				sworld_delete_fail(job, "classify"); break;
+			}
+			directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+			link = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+			struct stat st;
+#ifdef PLATFORM_WII
+			int rc = stat(node->path, &st); /* libfat has no symbolic links */
+#else
+			int rc = lstat(node->path, &st);
 #endif
-	if(depth > 4)
-		return;
-	DIR* d = opendir(path);
-	if(d) {
-		struct dirent* e;
-		while((e = readdir(d))) {
-			if(!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
-				continue;
-			string_t p;
-			string_init_printf(p, "%s/%s", path, e->d_name);
-			#if defined(PLATFORM_WII)
-			if(world_dir_is_directory(path, e->d_name))
-				sworld_delete_tree(string_get_cstr(p), depth + 1);
-			else
-				(void)remove(string_get_cstr(p));
-			#else
-			sworld_delete_tree(string_get_cstr(p), depth + 1);
-			#endif
-			string_clear(p);
+			if(rc != 0) {
+				if(errno == ENOENT) { sworld_delete_pop(job); continue; }
+				sworld_delete_fail(job, "classify"); break;
+			}
+			directory = S_ISDIR(st.st_mode);
+#ifndef PLATFORM_WII
+			link = S_ISLNK(st.st_mode);
+#endif
+#endif
+			if(!directory || link) {
+				int rc = directory ? sworld_rmdir(node->path) : remove(node->path);
+				if(rc != 0) { sworld_delete_fail(job, "remove entry"); break; }
+				sworld_delete_pop(job); continue;
+			}
+			node->dir = opendir(node->path);
+			if(!node->dir) { sworld_delete_fail(job, "open directory"); break; }
+			continue;
 		}
-		closedir(d);
+		errno = 0;
+		struct dirent* entry = readdir(node->dir);
+		if(!entry) {
+			if(errno) { sworld_delete_fail(job, "read directory"); break; }
+			closedir(node->dir); node->dir = NULL;
+			if(sworld_rmdir(node->path) != 0) {
+				sworld_delete_fail(job, "remove directory"); break;
+			}
+			sworld_delete_pop(job); continue;
+		}
+		if(!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+		string_t child;
+		string_init_printf(child, "%s/%s", node->path, entry->d_name);
+		bool ok = sworld_delete_push(job, string_get_cstr(child));
+		string_clear(child);
+		if(!ok) { errno = ENOMEM; sworld_delete_fail(job, "allocation"); }
 	}
-	#if defined(PLATFORM_WII)
-	(void)sworld_rmdir(path);
-	#else
-	if(sworld_rmdir(path) != 0)
-		fprintf(stderr, "[world] cannot remove directory: %s\n", path);
-	#endif
+	return work;
+}
+
+/* Existing noninteractive fixture cleanup callers finish synchronously. The
+ * user-facing Delete callback below only queues this same traversal. */
+static void sworld_delete_tree(const char* path, int depth) {
+	(void)depth;
+	struct sworld_delete_job job = {0};
+	if(sworld_delete_begin(&job, path))
+		while(job.top) (void)sworld_delete_step(&job, 8);
 }
 
 /* The confirm callback (screen_confirm contract: the callback owns the
@@ -715,10 +800,14 @@ static void sworld_delete_tree(const char* path, int depth) {
  * Re-entering select-world re-enumerates [740c583 loadSaves-after-delete]. */
 static char sworld_delete_path[512];
 static void sworld_delete_confirmed(bool yes) {
-	if(yes && sworld_delete_path[0])
-		sworld_delete_tree(sworld_delete_path, 0);
+	bool started = yes && sworld_delete_path[0]
+		&& sworld_delete_begin(&sworld_delete_job, sworld_delete_path);
 	sworld_delete_path[0] = 0;
 	screen_set(&screen_select_world);
+	if(started)
+		snprintf(sworld_status, sizeof sworld_status, "Deleting world...");
+	else if(yes)
+		snprintf(sworld_status, sizeof sworld_status, "World delete could not start.");
 }
 
 /* Beta's dialog folder reservation [740c583 GuiCreateWorld
@@ -868,9 +957,13 @@ static bool sworld_finish_create(string_t dir, const char* display_name,
 	 * loads AND populates the chunks it probes, drawing World.rand on the
 	 * way, so the raw-terrain probe walked a different path for some seeds
 	 * (sweep seed 3141592653589793238). Blocks like the old probe did. */
+	/* wave 2b: the new world's wait starts here: the spawn frame shows the
+	 * loading tips once the search has lasted their delay
+	 * (lworld_spawn_tip_paint), in the mode the dialog chose. */
+	loading_reason_begin_new_world(creative);
 	const bool spawn_ok = server_local_create_spawns(
 		string_get_cstr(dir), seed, superflat, start_nether, world_spawn,
-		player_spawn, spawn_search_wait_idle, NULL);
+		player_spawn, spawn_search_wait_idle, (void*)display_name);
 	/* REL-03b (maintainer ruling 2026-10-17): a failed search left only the
 	 * placeholder spawn. Beta never saves a world without its sand spawn
 	 * (World.java:215-227), so stop here: nothing is persisted, the reserved
@@ -884,6 +977,7 @@ static bool sworld_finish_create(string_t dir, const char* display_name,
 		snprintf(sworld_status, sizeof(sworld_status),
 				 "Couldn't find a spawn point - world not created");
 		sworld_remove_incomplete_directory(dir);
+		loading_reason_end(0);
 		return false;
 	}
 
@@ -898,7 +992,10 @@ static bool sworld_finish_create(string_t dir, const char* display_name,
 		/* asyncsnd-0926 world-entry gate (loading_notice.h): the load request
 		 * is sent now, or parked behind the sound gate while the opt-in async
 		 * registry is still loading; either way the next screen is set. */
-		loading_reason_begin(0, NEW_WORLD);
+		/* (the episode began before the spawn search; its tip clock and the
+		 * tip on screen carry into the loading screen) */
+		if(loading_reason_get(0) != NEW_WORLD)
+			loading_reason_begin(0, NEW_WORLD);
 		if(loading_notice_gate_load_world(string_get_cstr(dir),
 										  &screen_select_world))
 			return true;
@@ -911,6 +1008,7 @@ static bool sworld_finish_create(string_t dir, const char* display_name,
 	fprintf(stderr, "[world] failed to persist new world %s\n",
 			string_get_cstr(dir));
 	sworld_remove_incomplete_directory(dir);
+	loading_reason_end(0);
 	return false;
 }
 
@@ -1021,7 +1119,20 @@ enum vehicle_rig_slot vehicle_smoke_rig_prepare_slot(const char* rig_path,
 		struct stat taken;
 		if(stat(target, &taken) == 0)
 			continue;
+#ifdef _WIN32
+		/* Windows may briefly sharing-lock a just-written file; Wii is unaffected. */
+		int renamed = rename(rig_path, target);
+		for(unsigned retry = 0; renamed != 0 && errno == EACCES && retry < 40;
+			retry++) {
+			Sleep(25);
+			if(stat(target, &taken) == 0)
+				return VEHICLE_RIG_SLOT_REFUSED;
+			renamed = rename(rig_path, target);
+		}
+		if(renamed != 0 || stat(rig_path, &taken) == 0)
+#else
 		if(rename(rig_path, target) != 0 || stat(rig_path, &taken) == 0)
+#endif
 			return VEHICLE_RIG_SLOT_REFUSED;
 		if(archived && archived_cap)
 			snprintf(archived, archived_cap, "%s", target);
@@ -1138,6 +1249,27 @@ bool screen_sworld_create_from_dialog(const char* display_name,
 	return ok;
 }
 
+/* Diagnose an extra extraction folder without changing the user's files. */
+static bool sworld_nested(const char* path) {
+	string_t probe;
+	string_init_printf(probe, "%s/level.dat", path);
+	struct stat st;
+	bool missing = stat(string_get_cstr(probe), &st) != 0 && errno == ENOENT;
+	if(!missing) { string_clear(probe); return false; }
+	DIR* d = opendir(path);
+	size_t matches = 0;
+	struct dirent* e;
+	while(d && (e = readdir(d))) {
+		if(e->d_name[0] == '.' || !strcmp(e->d_name, "__MACOSX")) continue;
+		if(!world_dir_is_directory(path, e->d_name)) continue;
+		string_printf(probe, "%s/%s/level.dat", path, e->d_name);
+		if(stat(string_get_cstr(probe), &st) == 0 && S_ISREG(st.st_mode)) matches++;
+	}
+	if(d) closedir(d);
+	string_clear(probe);
+	return matches == 1;
+}
+
 /* Resolve up to `budget` PENDING rows. Returns the number of level_archive_create calls
    made -- the WORK-PER-CALL unit the tests assert on. Never assert on elapsed time: a PC
    SSD hides the SD cost this exists to bound. */
@@ -1163,7 +1295,8 @@ static size_t screen_sworld_resolve_step(size_t budget) {
 			// Do NOT level_archive_destroy() a failed create: it already cleared
 			// file_name and left data NULL, and destroy asserts on data -- which the
 			// suite's forced -UNDEBUG would fire.
-			e->state = WORLD_ROW_UNREADABLE;
+			e->state = sworld_nested(string_get_cstr(e->path))
+				? WORLD_ROW_NESTED : WORLD_ROW_UNREADABLE;
 			continue;
 		}
 		char name[64];
@@ -1234,148 +1367,187 @@ static size_t screen_sworld_resolve_budgeted(void) {
 	return screen_sworld_resolve_step((size_t)k);
 }
 
-/* THE APPROVED LOAD TAB (design-wiring/load-green; LOAD-GREEN-BRIEF.md,
- * docs/ui_design/approved/native-play-flow.md). Select World IS the Load tab
- * of the retained Play session (play_session.h). Composed on a 640x480 canvas
- * scaled by height/480 and centred horizontally, like the title and the pack
- * screen, in PHYSICAL pixels:
- *   title "Play game"       88,14  26 px
- *   tabs Load/Create/Join   88+156*i, 50  152x46
- *   paper panel             88,94  464x214 ; four 46 px rows at 100,110+48*i 440 wide
- *   Prev / Next             100,310 / 208,310  44x44
- *   Play                    100,366 276x44 ; World options 392,366 148x44
- *   empty list: "Create a world" 100,242 440x44 in the panel (the Play slot)
- *   enumeration error: "Retry" 208,222 224x44 in the panel (the Play slot)
- *   footer y 432 h 36: Move / Select / Back from the detected bindings
- * Beta's five-button strip [740c583 GuiSelectWorld.initButtons] is replaced by
- * the approved composition; Rename and Delete live in the local "World
- * options" modal (Rename / Delete / Back, opening on Back), Create is the
- * Create tab, Cancel is the footer Back (Close / HOME). The TRANSACTIONS are
- * unchanged: sworld_play_selected, the rename screen, the delete confirm.
+/* THE LOCKED LOAD TAB (UI card 04; DESIGN-LOCK "Load = Astra",
+ * tmp/jobs/ui-overhaul-1117/bA/astra/out/bA-astra-load*.png). Select World
+ * IS the Load tab of the retained Play session (play_session.h). Composed on
+ * a 640x480 canvas scaled by height/480 and centred horizontally, in
+ * PHYSICAL pixels:
+ *   tabs Load/Create/Join   screen_play_tabs_layout: from 54,56, 34 high
+ *   light card              44,90 552x326
+ *   title strip             54,100 532x28 "Saved worlds"
+ *   rows                    56,138+64*i 528x56, three visible; the list
+ *                           window follows the selection
+ *   status line             56,330 (a refused management path / remember)
+ *   actions                 56,366 256x40 (World options... | Create a world
+ *                           | Retry) and 328,366 256x40 (Back)
+ *   hint row                the locked row (gutil_hint_row_layout_locked) in
+ *                           the full-screen safe rectangle: Move (legend) /
+ *                           A Play|Select / -+ Tab / Back
+ * Beta's five-button strip [740c583 GuiSelectWorld.initButtons] maps onto
+ * the lock: A on the selected world plays it (Beta's double-click
+ * [740c583 GuiWorldSlot.elementClicked] becomes one A on the highlighted row),
+ * Rename and Delete live in the local "World options" card (Rename / Delete /
+ * Back, opening on Back), Create is the Create tab, Cancel is Back. The
+ * TRANSACTIONS are unchanged: sworld_play_selected, the rename screen, the
+ * delete confirm.
+ *
+ * THE POINTER RULE (maintainer, cards 01/02; widget_osk.h
+ * osk_pointer_rest_step is the rule's memory, reused here): with the pointer
+ * ON SCREEN, A acts ONLY on the control or row the pointer has rested on for
+ * one full frame (same target at the end of the last frame and now, fresh A,
+ * no direction this frame); nothing over blank space, the hint row or the
+ * card; nothing on the frame the pointer comes back or is lost. With the
+ * pointer OFF screen for a full frame, the D-pad focus + A acts. The
+ * highlight follows the pointer when it MOVES onto an enabled target
+ * (gutil_menu_pointer_focus), so there is one highlight.
  *
  * ONE id space for everything the screen can activate (Astra ruling 2), the
  * SAME ids for the pointer hit test and the D-pad ring: enum sworld_button
- * (declared near the top of this file, with the modal rows, the state and
- * the canvas mapping, because the reset seeds them). The World options
- * modal's rows are Rename / Delete / Back, visual order; it opens on Back.
- *
- * Canvas numbers (ratified by root, 2026-09-23). */
-#define SW_TITLE_X 88
-#define SW_TITLE_Y 14
-#define SW_TITLE_FONT 26
-#define SW_TAB_X0 88
-#define SW_TAB_PITCH 156
-#define SW_TAB_Y 50
-#define SW_TAB_W 152
-#define SW_TAB_H 46
-#define SW_PANEL_X 88
-#define SW_PANEL_Y 94
-#define SW_PANEL_W 464
-#define SW_PANEL_H 214
-#define SW_ROW_X 100
-#define SW_ROW_W 440
-#define SW_ROW_H 46
-#define SW_PREV_X 100
-#define SW_NEXT_X 208
-#define SW_PAGE_Y 310
-#define SW_PAGE_S 44
-#define SW_PLAY_X 100
-#define SW_ACTION_Y 366
-#define SW_PLAY_W 276
-#define SW_OPTIONS_X 392
-#define SW_OPTIONS_W 148
-#define SW_ACTION_H 44
-#define SW_EMPTY_X 100
-#define SW_EMPTY_Y 242
-#define SW_EMPTY_W 440
-#define SW_RETRY_X 208
-#define SW_RETRY_Y 222
-#define SW_RETRY_W 224
-#define SW_FOOTER_Y 432
-#define SW_FOOTER_H 36
-#define SW_FOOTER_GAP 24
-#define SW_MODAL_W 280
-#define SW_MODAL_ROW_H 44
-#define SW_MODAL_PAD 12
+ * (declared near the top of this file) and SWORLD_TARGET_ROW(i). */
+/* DESIGN-BUILD 11-22 (P20 tabs): the tabs STAND ON the box (rows 56..89, the
+ * box's top edge is row 90), each its label + 34 wide (82 / 102 / 74), 2
+ * apart, from the box's x + 10; the kit paints the open tab into the box. */
+#define SW_TAB_X 52
+#define SW_TAB_Y 54
+#define SW_TAB_H 34
+#define SW_TAB_GAP 2
+#define SW_TAB_W_LOAD 82
+#define SW_TAB_W_CREATE 102
+#define SW_TAB_W_JOIN 74
+/* DESIGN-GAPS-2: the box, strip, rows and buttons of r20-fable-tabs.png
+ * (render_r20_fable.py tabs_specimen: boxed(556 x 330 at y 88), U.strip,
+ * Q.listrow at y + 52 + 48 k, Q.brow at y + ph - 54). The Create and Join
+ * tabs share this box (screen_play_box) so nothing moves when the tab
+ * changes. */
+#define SW_PANEL_X 42
+#define SW_PANEL_Y 88
+#define SW_PANEL_W 556
+#define SW_PANEL_H 330
+#define SW_STRIP_X 54
+#define SW_STRIP_Y 100
+#define SW_STRIP_W 532
+#define SW_STRIP_H 30
+#define SW_ROW_X 56
+#define SW_ROW_W 528
+#define SW_STATUS_Y 298
+#define SW_ACTION_Y 364
+#define SW_ACTION_H 40
+#define SW_ACTION_GAP 8
+/* Q.brow: n equal buttons, 8 apart, across the rows' width: three of 170
+ * with rows (Play | World options... | Back), two of 260 without. */
+#define SW_ACTION_W3 170
+#define SW_ACTION_W2 260
+#define SW_LEFT_X 56
 
 /* The Load state that is not the list (declared at the top): focus_button =
  * one of the ids above or -1 ("on the selected row"); list_error = the
  * enumeration FAILED (missing / unreadable saves directory, or the list
- * owner allocation); modal_open / modal_row = the local World options modal,
+ * owner allocation); modal_open / modal_row = the local World options card,
  * whose modal_path / modal_name capture the row it acts on even if the list
  * re-sorts under it (same 512-byte bound as sworld_delete_path);
- * sworld_predict = the inputs the NEXT activate press is decided against,
- * captured at the end of update like the title's title_predict. */
+ * sworld_predict_target = the target the NEXT fresh A would act on, captured
+ * at the end of update for the Join observer. */
 
 static bool sworld_list_empty(void) { return screen_sworld_count() == 0; }
 
+/* The play-session tab strip (Load / Create / Join, in that order), shared by
+ * the Load and Create tabs and offered to the Join tab (card 05): card 02's
+ * frozen menu_tab_strip_layout + gutil_tab_strip_draw with fixed widths
+ * (82 / 102 / 74 canvas px, gap 2, from 54,56, 34 high: the joined strip of
+ * P20 tabs, standing on the box). ONE layout for draw and hit.
+ * screen_play_tabs_draw is called AFTER the screen's box is painted: the
+ * open tab is joined to it (gutil_tab_strip.joined). */
+static const char* const sworld_tab_labels[3] = {"Load", "Create", "Join"};
+void screen_play_tabs_layout(int width, int height, int active,
+							 struct menu_tab_strip* out) {
+	struct sworld_canvas c = sworld_canvas_of(width, height);
+	int widths[3] = {sw_d(&c, SW_TAB_W_LOAD), sw_d(&c, SW_TAB_W_CREATE),
+					 sw_d(&c, SW_TAB_W_JOIN)};
+	(void)menu_tab_strip_layout(
+		(struct menu_rect) {sw_x(&c, SW_TAB_X), sw_d(&c, SW_TAB_Y),
+							sw_d(&c, SW_PANEL_W - 20), sw_d(&c, SW_TAB_H)},
+		widths, 3, active, sw_d(&c, SW_TAB_GAP), 0, out);
+}
+void screen_play_tabs_draw(const struct menu_tab_strip* strip, int focus) {
+	struct gutil_button_bounds tabs[3];
+	for(int k = 0; k < 3; k++)
+		tabs[k] = (struct gutil_button_bounds) {strip->tabs[k].x, strip->tabs[k].y,
+												strip->tabs[k].w, strip->tabs[k].h};
+	gutil_tab_strip_draw(&(struct gutil_tab_strip) {.count = 3,
+													  .active = strip->active,
+													  .focus = focus,
+													  .tabs = tabs,
+													  .labels = sworld_tab_labels,
+													  .joined = true});
+}
+
 /* The ONE rect per control -- what render2D paints and what the pointer is
- * tested against. The Play slot is Retry while the enumeration failed and
- * "Create a world" while the list is empty. */
+ * tested against. The left action slot is World options... with rows,
+ * "Create a world" on an empty list and "Retry" after a failed enumeration;
+ * Prev / Next have no rect (UI card 04: never drawn, never hit). */
 static struct fep_rect sworld_button_rect_fep(int width, int height, int button) {
 	struct sworld_canvas c = sworld_canvas_of(width, height);
 	switch(button) {
 		case SWORLD_BUTTON_TAB_LOAD:
 		case SWORLD_BUTTON_TAB_CREATE:
-		case SWORLD_BUTTON_TAB_JOIN:
-			return fep_rect(sw_x(&c, SW_TAB_X0 + SW_TAB_PITCH * button),
-							sw_d(&c, SW_TAB_Y), sw_d(&c, SW_TAB_W),
-							sw_d(&c, SW_TAB_H));
-		case SWORLD_BUTTON_PREV:
-			return fep_rect(sw_x(&c, SW_PREV_X), sw_d(&c, SW_PAGE_Y),
-							sw_d(&c, SW_PAGE_S), sw_d(&c, SW_PAGE_S));
-		case SWORLD_BUTTON_NEXT:
-			return fep_rect(sw_x(&c, SW_NEXT_X), sw_d(&c, SW_PAGE_Y),
-							sw_d(&c, SW_PAGE_S), sw_d(&c, SW_PAGE_S));
+		case SWORLD_BUTTON_TAB_JOIN: {
+			struct menu_tab_strip strip;
+			screen_play_tabs_layout(width, height, 0, &strip);
+			struct menu_rect t = strip.tabs[button - SWORLD_BUTTON_TAB_LOAD];
+			/* the drawn face: a closed word tab starts 8 rows lower (the kit) */
+			struct gutil_button_bounds face = gutil_word_tab_face(
+				(struct gutil_button_bounds) {t.x, t.y, t.w, t.h},
+				button == SWORLD_BUTTON_TAB_LOAD);
+			return fep_rect(face.x, face.y, face.width, face.height);
+		}
 		case SWORLD_BUTTON_PLAY:
-			if(list_error)
-				return fep_rect(sw_x(&c, SW_RETRY_X), sw_d(&c, SW_RETRY_Y),
-								sw_d(&c, SW_RETRY_W), sw_d(&c, SW_ACTION_H));
-			if(sworld_list_empty())
-				return fep_rect(sw_x(&c, SW_EMPTY_X), sw_d(&c, SW_EMPTY_Y),
-								sw_d(&c, SW_EMPTY_W), sw_d(&c, SW_ACTION_H));
-			return fep_rect(sw_x(&c, SW_PLAY_X), sw_d(&c, SW_ACTION_Y),
-							sw_d(&c, SW_PLAY_W), sw_d(&c, SW_ACTION_H));
-		default:
-			return fep_rect(sw_x(&c, SW_OPTIONS_X), sw_d(&c, SW_ACTION_Y),
-							sw_d(&c, SW_OPTIONS_W), sw_d(&c, SW_ACTION_H));
+		case SWORLD_BUTTON_OPTIONS:
+		case SWORLD_BUTTON_BACK: {
+			/* slot 0 = Play (or Create a world / Retry), then with rows
+			 * World options..., then Back -- always the last */
+			bool three = !list_error && !sworld_list_empty();
+			int bw = three ? SW_ACTION_W3 : SW_ACTION_W2;
+			int slot = button == SWORLD_BUTTON_PLAY ? 0
+				: button == SWORLD_BUTTON_OPTIONS ? 1 : three ? 2 : 1;
+			if(button == SWORLD_BUTTON_OPTIONS && !three)
+				return fep_rect(0, 0, 0, 0); /* not on the screen */
+			return fep_rect(sw_x(&c, SW_LEFT_X + slot * (bw + SW_ACTION_GAP)),
+							sw_d(&c, SW_ACTION_Y), sw_d(&c, bw),
+							sw_d(&c, SW_ACTION_H));
+		}
+		default: return fep_rect(0, 0, 0, 0);
 	}
 }
 
-/* Row `row`'s drawn rect: the panel's row band, minus the slotlist's scroll
- * (widget_slotlist stays the scroll / selection MODEL; its 220-unit row
- * drawing and hit band are bypassed on this screen only, like the pack
- * screen). */
+/* Row `row`'s drawn rect inside the list window; an EMPTY rect (which
+ * fep_rect_hit refuses and the render skips) off the window. */
 static struct fep_rect sworld_row_rect(int width, int height, size_t row) {
 	struct sworld_canvas c = sworld_canvas_of(width, height);
-	/* Off the shown page: an EMPTY rect, which fep_rect_hit refuses and the
-	 * render skips -- the row is neither drawn nor pressable. */
 	if(row < page_first || row - page_first >= SW_ROWS_VISIBLE)
 		return fep_rect(0, 0, 0, 0);
-	int local = (int)(row - page_first); /* 0..3 by construction */
+	int local = (int)(row - page_first); /* 0..2 by construction */
 	return fep_rect(sw_x(&c, SW_ROW_X), sw_d(&c, SW_ROW_Y0 + SW_ROW_PITCH * local),
 					sw_d(&c, SW_ROW_W), sw_d(&c, SW_ROW_H));
 }
 
-/* Paging helpers: pages of SW_ROWS_VISIBLE, count ceil(n / 4); Prev / Next
- * exist only above one page. */
-static bool sworld_paging(void) {
-	return screen_sworld_count() > SW_ROWS_VISIBLE;
-}
-static size_t sworld_page_count(void) {
-	size_t n = screen_sworld_count();
-	return n == 0 ? 1 : (n + SW_ROWS_VISIBLE - 1) / SW_ROWS_VISIBLE;
-}
-/* Show the page the selected row is on (the selection-reveal rule). */
+/* THE LIST WINDOW follows the selection: the selected row is always one of
+ * the three shown (scrolled by the least amount), and the window never shows
+ * blank rows below the last world. */
 static void sworld_reveal_selection(void) {
-	if(gui_selection < screen_sworld_count())
-		page_first = gui_selection / SW_ROWS_VISIBLE * SW_ROWS_VISIBLE;
-	else
+	size_t n = screen_sworld_count();
+	if(gui_selection >= n) {
+		page_first = 0;
+		return;
+	}
+	if(gui_selection < page_first)
+		page_first = gui_selection;
+	else if(gui_selection >= page_first + SW_ROWS_VISIBLE)
+		page_first = gui_selection - (SW_ROWS_VISIBLE - 1);
+	if(n > SW_ROWS_VISIBLE && page_first > n - SW_ROWS_VISIBLE)
+		page_first = n - SW_ROWS_VISIBLE;
+	if(n <= SW_ROWS_VISIBLE)
 		page_first = 0;
 }
-/* Step a full page; the selection follows onto the new page's first row when
- * it would otherwise be off-screen, so the focused row is always revealed. */
-static void sworld_page_step(int dir);
 
 static struct fep_rect sworld_panel_rect(int width, int height) {
 	struct sworld_canvas c = sworld_canvas_of(width, height);
@@ -1410,30 +1582,24 @@ static bool sworld_remember_selected(void) {
 
 static bool sworld_button_enabled(int button) {
 	const struct world_option* e = sworld_selected_row();
+	bool rows = !list_error && !sworld_list_empty();
 	switch(button) {
 		case SWORLD_BUTTON_TAB_LOAD:
 		case SWORLD_BUTTON_TAB_CREATE:
-		case SWORLD_BUTTON_TAB_JOIN: return true;
-		case SWORLD_BUTTON_PREV:
-			return !list_error && sworld_paging() && page_first > 0;
-		case SWORLD_BUTTON_NEXT:
-			return !list_error && sworld_paging()
-				&& page_first + SW_ROWS_VISIBLE < screen_sworld_count();
+		case SWORLD_BUTTON_TAB_JOIN:
+		case SWORLD_BUTTON_BACK: return true;
 		case SWORLD_BUTTON_PLAY:
-			if(list_error || sworld_list_empty())
-				return true; /* Retry / Create a world */
-			/* INTERACTIVE Play needs a RESOLVED, readable row: a pending row
-			 * is not offered until its level.dat has been read (the autoload
-			 * path above keeps its own pending-is-loadable rule, unchanged),
-			 * and an unreadable one is never offered. */
-			return e && e->state == WORLD_ROW_OK;
+			/* The empty list's "Create a world" and the error's Retry; with
+			 * rows the drawn Play button (DESIGN-GAPS-2), which needs what
+			 * A on the row needs: a RESOLVED, readable selected world. */
+			return !rows || (e != NULL && e->state == WORLD_ROW_OK);
 		case SWORLD_BUTTON_OPTIONS:
 			/* ANY enumerated world can be managed (root correction,
 			 * load-fix1): a corrupt save must remain deletable through the
-			 * confirmation, so the modal opens for unreadable and pending rows
-			 * too. Rename alone waits for a readable row (the modal gates it). */
-			return e != NULL;
-		default: return false;
+			 * confirmation, so the card opens for unreadable and pending rows
+			 * too. Rename alone waits for a readable row (the card gates it). */
+			return rows && e != NULL;
+		default: return false; /* Prev / Next: not on the locked Load tab */
 	}
 }
 
@@ -1502,7 +1668,7 @@ static void sworld_play_selected(void) {
 		= (const struct world_option*)worlds->data + gui_selection;
 	/* A PENDING row is loadable because the server needs only its path.
 	 * Preserve the incremental-list refusal for an UNREADABLE row. */
-	if(e->state == WORLD_ROW_UNREADABLE)
+	if(e->state == WORLD_ROW_UNREADABLE || e->state == WORLD_ROW_NESTED)
 		return;
 	bool needs_convert = false;
 	sworld_arm_client_creative(e, &needs_convert);
@@ -1529,16 +1695,22 @@ static void sworld_play_selected(void) {
  * list re-sorts under it). The 512-byte path bound is checked at capture. */
 static void sworld_delete_selected(void) {
 	snprintf(sworld_delete_path, sizeof(sworld_delete_path), "%s", modal_path);
-	/* [740c583 GuiSelectWorld.actionPerformed id 2]: deleteQuestion,
-	 * "'<name>' " + deleteWarning, deleteButton, gui.cancel. */
-	char warn[256];
-	snprintf(warn, sizeof(warn), "'%s' will be lost forever! (A long time!)",
-			 modal_name);
-	/* YES erases the directory, so Cancel is the answer that changes
-	 * nothing. */
-	screen_confirm_setup("Are you sure you want to delete this world?", warn,
-					 "Delete", "Cancel", SCREEN_CONFIRM_ANSWER_NO,
-					 sworld_delete_confirmed);
+	/* UI card 01 (bA-astra-confirm-delete.png): the typed dialog names the
+	 * world (the raw captured modal_name, never parsed from a display line)
+	 * and says plainly that deletion is permanent. YES erases the directory,
+	 * so Back is the answer that changes nothing -- and the one it opens on.
+	 * The deletion itself (sworld_delete_confirmed) is unchanged. */
+	struct screen_confirm_spec spec = {
+		.title = "Delete world?",
+		.subject = modal_name,
+		.consequence = "You can't get this world back.",
+		.yes_label = "Delete world",
+		.no_label = "Back",
+		.safe_answer = SCREEN_CONFIRM_ANSWER_NO,
+		.cb = sworld_delete_confirmed,
+		.destructive = true, /* YES erases the world directory */
+	};
+	screen_confirm_setup_subject(&spec);
 	screen_set(&screen_confirm);
 }
 
@@ -1576,6 +1748,10 @@ static void sworld_open_options(void) {
 	modal_row = SWORLD_MODAL_BACK; /* the safe initial answer */
 	modal_origin = GUTIL_MENU_ORIGIN_DEFAULT;
 	modal_pfocus = (struct gutil_menu_focus) {0};
+	/* The card's first frame is a "return" frame for the pointer rule: the
+	 * press that opened it, or a pointer already over a card button, never
+	 * answers it. */
+	modal_rest = (struct osk_pointer_rest) {false, -1};
 }
 
 static bool sworld_modal_row_enabled(int row) {
@@ -1584,26 +1760,25 @@ static bool sworld_modal_row_enabled(int row) {
 	return row == SWORLD_MODAL_DELETE || row == SWORLD_MODAL_BACK;
 }
 
-/* The modal card and its rows: ONE rect function for draw and hit. */
-/* The approved World options modal (console-revision.js, proofs/
- * beta--worlds--options.png): panel 80,120 480x252; heading 104,138 w432
- * 24 px; the captured world name 104,178 w432 20 px; its mode / date centred
- * at y 210; Rename 104,252 208x44; Delete world 328,252 208x44; Back 328,308
- * 208x44. ONE rect per row for hit and draw. */
-#define SW_MODAL_X 80
-#define SW_MODAL_Y 120
-#define SW_MODAL_PANEL_W 480
+/* The World options card (UI card 04, card 01's light card + title strip
+ * look; no locked drawing of its own): card 160,104 320x252; title strip
+ * 170,114 300x28 "World options"; the captured world's name at y 152 and its
+ * mode / date at y 174; Rename / Delete world / Back, 256x40 at x 192,
+ * y 208 / 256 / 304, top to bottom (the D-pad walks them as a list). ONE rect
+ * per row for hit and draw. */
+#define SW_MODAL_X 160
+#define SW_MODAL_Y 104
+#define SW_MODAL_PANEL_W 320
 #define SW_MODAL_PANEL_H 252
-#define SW_MODAL_HEAD_X 104
-#define SW_MODAL_HEAD_Y 138
-#define SW_MODAL_TEXT_W 432
-#define SW_MODAL_HEAD_FONT 24
-#define SW_MODAL_NAME_Y 178
-#define SW_MODAL_NAME_FONT 20
-#define SW_MODAL_META_Y 210
-#define SW_MODAL_META_FONT 13
-#define SW_MODAL_BTN_W 208
-#define SW_MODAL_BTN_H 44
+#define SW_MODAL_TEXT_X 176
+#define SW_MODAL_TEXT_W 288
+#define SW_MODAL_NAME_Y 152
+#define SW_MODAL_META_Y 174
+#define SW_MODAL_BTN_X 192
+#define SW_MODAL_BTN_Y 208
+#define SW_MODAL_BTN_PITCH 48
+#define SW_MODAL_BTN_W 256
+#define SW_MODAL_BTN_H 40
 static struct fep_rect sworld_modal_card_rect(int width, int height) {
 	struct sworld_canvas c = sworld_canvas_of(width, height);
 	return fep_rect(sw_x(&c, SW_MODAL_X), sw_d(&c, SW_MODAL_Y),
@@ -1611,10 +1786,9 @@ static struct fep_rect sworld_modal_card_rect(int width, int height) {
 }
 static struct fep_rect sworld_modal_row_rect(int width, int height, int row) {
 	struct sworld_canvas c = sworld_canvas_of(width, height);
-	int x = row == SWORLD_MODAL_RENAME ? 104 : 328;
-	int y = row == SWORLD_MODAL_BACK ? 308 : 252;
-	return fep_rect(sw_x(&c, x), sw_d(&c, y), sw_d(&c, SW_MODAL_BTN_W),
-					sw_d(&c, SW_MODAL_BTN_H));
+	return fep_rect(sw_x(&c, SW_MODAL_BTN_X),
+					sw_d(&c, SW_MODAL_BTN_Y + SW_MODAL_BTN_PITCH * row),
+					sw_d(&c, SW_MODAL_BTN_W), sw_d(&c, SW_MODAL_BTN_H));
 }
 
 /* Switch to a sibling tab: the selection is remembered FIRST (the hand-off
@@ -1647,42 +1821,49 @@ static void sworld_activate_button(int button) {
 	switch(button) {
 		case SWORLD_BUTTON_TAB_CREATE:
 		case SWORLD_BUTTON_TAB_JOIN: sworld_switch_tab(button); break;
-		case SWORLD_BUTTON_PREV: sworld_page_step(-1); break;
-		case SWORLD_BUTTON_NEXT: sworld_page_step(1); break;
 		case SWORLD_BUTTON_PLAY:
-			if(list_error) {
+			if(!list_error && !sworld_list_empty()) {
+				/* DESIGN-GAPS-2: Play = A on the selected row (the click
+				 * above is the row's click; same transaction) */
+				sworld_remember_selected();
+				sworld_play_selected();
+			} else if(list_error) {
 				/* Retry: the REAL enumeration again, in place, and the ring
 				 * stays on this slot so a second Retry is one more press. */
 				screen_sworld_reset(&screen_select_world, gfx_width(),
 									gfx_height());
-				focus_button = SWORLD_BUTTON_PLAY;
-			} else if(sworld_list_empty()) {
-				sworld_switch_tab(SWORLD_BUTTON_TAB_CREATE); /* Create a world */
+				if(list_error || sworld_list_empty())
+					focus_button = SWORLD_BUTTON_PLAY;
 			} else {
-				sworld_remember_selected();
-				sworld_play_selected();
+				sworld_switch_tab(SWORLD_BUTTON_TAB_CREATE); /* Create a world */
 			}
 			break;
 		case SWORLD_BUTTON_OPTIONS: sworld_open_options(); break;
+		case SWORLD_BUTTON_BACK:
+			/* Beta's Cancel id 0: back to the title, the selection
+			 * remembered on the way out (hand-off rule). */
+			sworld_remember_selected();
+			screen_set(&screen_title);
+			break;
 		default: break;
 	}
 }
 
+/* The control under the sprite: only the DRAWN controls (an enabled button,
+ * the three tabs). */
 static int sworld_pointer_button(int width, int height) {
 	if(!pointer_available)
 		return -1;
 	for(int button = 0; button < SWORLD_BUTTON_COUNT; button++) {
-		/* Prev / Next / options are absent while the panel shows Retry or
-		 * "Create a world"; only the drawn controls are hit-tested. */
-		if(!sworld_button_enabled(button) && button != SWORLD_BUTTON_OPTIONS
-		   && button != SWORLD_BUTTON_PLAY)
-			continue;
-		if((list_error || sworld_list_empty())
-		   && (button == SWORLD_BUTTON_PREV || button == SWORLD_BUTTON_NEXT
-			   || button == SWORLD_BUTTON_OPTIONS))
+		if(!sworld_button_enabled(button))
 			continue;
 		struct fep_rect r = sworld_button_rect_fep(width, height, button);
-		if(fep_rect_hit(r, pointer_x, pointer_y))
+		/* round 3: a tab is hit only on its painted pixels */
+		bool is_tab = button == SWORLD_BUTTON_TAB_LOAD || button == SWORLD_BUTTON_TAB_CREATE
+			|| button == SWORLD_BUTTON_TAB_JOIN;
+		if(is_tab ? gutil_tab_face_hit((struct gutil_button_bounds) {r.x, r.y, r.w, r.h},
+					   pointer_x, pointer_y)
+				  : fep_rect_hit(r, pointer_x, pointer_y))
 			return button;
 	}
 	return -1;
@@ -1716,25 +1897,22 @@ static bool sworld_target_enabled(int target) {
 	return sworld_button_enabled(target);
 }
 
-/* The row under the sprite, through THIS screen's row rects and only inside
- * the panel's list band. */
-/* The LIST BAND the rows are drawn (scissored) into: canvas y 110..300 --
- * the rows' own band, NOT the paper panel (94..308). A row scrolled partly
- * out of it is clipped in the render, so it must be clipped in the hit test
- * by the SAME rect, or a press at y 100 after one Next would select a row the
- * player cannot see. */
+/* The LIST BAND: the three visible rows' own band, canvas y 138..330 (the
+ * window never draws a row partly). Draw and hit both read the row rects. */
 static struct fep_rect sworld_list_band(int width, int height) {
 	struct sworld_canvas c = sworld_canvas_of(width, height);
 	int top = sw_d(&c, SW_ROW_Y0);
-	int bottom = sw_d(&c, SW_PANEL_Y + SW_PANEL_H - 8);
-	return fep_rect(sw_x(&c, SW_PANEL_X), top, sw_d(&c, SW_PANEL_W), bottom - top);
+	int bottom = sw_d(&c, SW_ROW_Y0 + SW_ROW_PITCH * (SW_ROWS_VISIBLE - 1)
+						  + SW_ROW_H);
+	return fep_rect(sw_x(&c, SW_ROW_X), top, sw_d(&c, SW_ROW_W), bottom - top);
 }
 
 static int sworld_row_at(int width, int height, float x, float y) {
 	struct fep_rect band = sworld_list_band(width, height);
 	if(!fep_rect_hit(band, x, y))
 		return -1;
-	for(size_t row = 0; row < screen_sworld_count(); row++)
+	for(size_t row = page_first;
+		row < screen_sworld_count() && row < page_first + SW_ROWS_VISIBLE; row++)
 		if(fep_rect_hit(sworld_row_rect(width, height, row), x, y))
 			return (int)row;
 	return -1;
@@ -1752,16 +1930,24 @@ static int sworld_pointer_target(void) {
 	return row < 0 ? GUTIL_MENU_TARGET_NONE : SWORLD_TARGET_ROW(row);
 }
 
-/* A ROW press SELECTS it and hands focus to the explicit Play button -- it
- * never launches (Load contract). Beta's row-click-to-open [740c583
- * GuiWorldSlot.elementClicked] becomes the two-step select + Play. */
+/* A ROW activation PLAYS that world (UI card 04: "A on the selected world
+ * plays it, one press"; Beta's double-click [740c583
+ * GuiWorldSlot.elementClicked] on the highlighted row). The row becomes the
+ * selection first. A row that cannot be played yet (still being read, or
+ * unreadable) is only selected -- the old interactive rule: Play needs a
+ * RESOLVED, readable row; the autoload path keeps its own rule. */
 static void sworld_activate_target(int target) {
 	if(sworld_target_is_row(target)) {
 		gui_selection = (size_t)(target - SWORLD_BUTTON_COUNT);
 		slotlist_select(&world_slots, gui_selection, true);
+		sworld_reveal_selection();
+		focus_button = -1;
 		sworld_remember_selected();
-		focus_button = SWORLD_BUTTON_PLAY;
+		const struct world_option* e = sworld_selected_row();
+		if(!e || e->state != WORLD_ROW_OK)
+			return;
 		audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+		sworld_play_selected();
 		return;
 	}
 	sworld_activate_button(target);
@@ -1781,63 +1967,58 @@ static void sworld_focus_target_set(int target) {
 		focus_button = target;
 }
 
-/* Directional navigation across the composition (one step, already knowing
- * exactly one of up/down/left/right is pressed):
- *   header tabs: LEFT/RIGHT wrap through Load / Create / Join; DOWN -> the
- *     selected row, or the Play slot (Create a world / Retry) with no rows.
- *   rows: UP from the first -> the Load tab; UP/DOWN otherwise move the
- *     selection; DOWN from the last -> Prev.
- *   Prev / Next: LEFT/RIGHT swap; UP -> the selected row; DOWN -> Play.
- *   Play / World options: LEFT/RIGHT swap (a disabled options is skipped);
- *     UP -> Prev (or the selected row / header when there is no page row). */
-/* The page control the ring lands on from the rows / the action row: the
- * first ENABLED one (Next before Prev, the direction a reader expects), or
- * -1 when the list is one page (no page controls exist). */
-static int sworld_page_control(void) {
-	if(!sworld_paging())
-		return -1;
-	if(sworld_button_enabled(SWORLD_BUTTON_NEXT))
-		return SWORLD_BUTTON_NEXT;
-	if(sworld_button_enabled(SWORLD_BUTTON_PREV))
-		return SWORLD_BUTTON_PREV;
-	return -1;
+/* Directional navigation across the locked composition (one step, already
+ * knowing exactly one of up/down/left/right is pressed):
+ *   tabs: LEFT/RIGHT wrap through Load / Create / Join (focus only; A or
+ *     -/+ switches); DOWN -> the selected row, or the left action with no
+ *     rows.
+ *   rows: UP/DOWN move the selection (the window follows); UP from the first
+ *     row -> the Load tab; DOWN from the last row and RIGHT -> Play (the
+ *     first enabled action; maintainer call 2)
+ *   actions (Play | World options... | Back): LEFT/RIGHT step over the
+ *     enabled ones; UP -> the selected row (or
+ *     the Load tab with no rows); DOWN -> the Load tab (the ring wraps, the
+ *     route every mp_* profile walks to Join). */
+/* DESIGN-GAPS-2: the action row left to right is Play | World options... |
+ * Back with rows, (Create a world | Retry) | Back without.
+ * sworld_left_action = where the ring ENTERS the row: the first ENABLED
+ * button. Maintainer call 2 (2026-11-23): DOWN from the last row and RIGHT
+ * from a row land on PLAY (it was World options...); on a world that is
+ * still being read or unreadable Play is disabled and the ring enters on
+ * World options..., then Back. The robots that walk this screen read the
+ * focus they are on (menu_autopilot np_route, mp_play_map, the convert
+ * walker, the new-player journey) and already answer a Play focus.
+ * sworld_action_step = one LEFT / RIGHT step over the ENABLED buttons,
+ * clamped at the ends. */
+static const int sworld_action_order[3] = {SWORLD_BUTTON_PLAY,
+										   SWORLD_BUTTON_OPTIONS,
+										   SWORLD_BUTTON_BACK};
+static int sworld_left_action(void) {
+	for(int k = 0; k < 3; k++)
+		if(sworld_button_enabled(sworld_action_order[k]))
+			return sworld_action_order[k];
+	return SWORLD_BUTTON_BACK;
 }
-
-static void sworld_page_step(int dir) {
-	if(!sworld_paging())
-		return;
-	size_t pages = sworld_page_count();
-	size_t page = page_first / SW_ROWS_VISIBLE;
-	if(dir < 0 && page == 0)
-		return;
-	if(dir > 0 && page + 1 >= pages)
-		return;
-	page = dir < 0 ? page - 1 : page + 1;
-	page_first = page * SW_ROWS_VISIBLE;
-	if(gui_selection < page_first || gui_selection - page_first >= SW_ROWS_VISIBLE) {
-		gui_selection = page_first;
-		slotlist_select(&world_slots, gui_selection, true);
-		sworld_remember_selected();
-	}
-	/* A boundary arrow that just became disabled hands the ring to the other
-	 * one (or Play), so focus never rests on a dead control. */
-	if(focus_button >= 0 && !sworld_button_enabled(focus_button)) {
-		int pc = sworld_page_control();
-		focus_button = pc >= 0 ? pc : SWORLD_BUTTON_PLAY;
-	}
+static int sworld_action_step(int from, int dir) {
+	int at = 0;
+	for(int k = 0; k < 3; k++)
+		if(sworld_action_order[k] == from)
+			at = k;
+	for(int k = at + dir; k >= 0 && k < 3; k += dir)
+		if(sworld_button_enabled(sworld_action_order[k]))
+			return sworld_action_order[k];
+	return from;
 }
 
 static void sworld_navigate(bool up, bool down, bool left, bool right) {
 	bool rows = !list_error && !sworld_list_empty();
 	if(focus_button < 0) {
 		if(!rows) {
-			focus_button = SWORLD_BUTTON_TAB_LOAD;
+			focus_button = sworld_left_action();
 			return;
 		}
-		/* The action entry acts on the selected world, even in a long list. */
 		if(right) {
-			focus_button = sworld_button_enabled(SWORLD_BUTTON_PLAY)
-				? SWORLD_BUTTON_PLAY : SWORLD_BUTTON_OPTIONS;
+			focus_button = sworld_left_action();
 			sworld_reveal_selection();
 			return;
 		}
@@ -1853,10 +2034,7 @@ static void sworld_navigate(bool up, bool down, bool left, bool right) {
 			sworld_reveal_selection();
 			sworld_remember_selected();
 		} else if(down) {
-			/* DOWN off the last row: an enabled page control when paging,
-			 * else Play. */
-			int pc = sworld_page_control();
-			focus_button = pc >= 0 ? pc : SWORLD_BUTTON_PLAY;
+			focus_button = sworld_left_action();
 		}
 		return;
 	}
@@ -1875,50 +2053,48 @@ static void sworld_navigate(bool up, bool down, bool left, bool right) {
 			else if(down) {
 				if(rows) {
 					focus_button = -1;
+					sworld_reveal_selection();
 					slotlist_select(&world_slots, gui_selection, true);
 				} else
-					focus_button = SWORLD_BUTTON_PLAY;
+					focus_button = sworld_left_action();
 			}
-			break;
-		case SWORLD_BUTTON_PREV:
-		case SWORLD_BUTTON_NEXT:
-			if(right && sworld_button_enabled(SWORLD_BUTTON_NEXT))
-				focus_button = SWORLD_BUTTON_NEXT;
-			else if(left && sworld_button_enabled(SWORLD_BUTTON_PREV))
-				focus_button = SWORLD_BUTTON_PREV;
-			else if(up) {
-				focus_button = -1;
-				sworld_reveal_selection();
-				slotlist_select(&world_slots, gui_selection, true);
-			} else if(down)
-				focus_button = SWORLD_BUTTON_PLAY;
 			break;
 		case SWORLD_BUTTON_PLAY:
 		case SWORLD_BUTTON_OPTIONS:
-			if(right && rows && sworld_button_enabled(SWORLD_BUTTON_OPTIONS))
-				focus_button = SWORLD_BUTTON_OPTIONS;
+		case SWORLD_BUTTON_BACK:
+			if(right)
+				focus_button = sworld_action_step(focus_button, 1);
 			else if(left)
-				focus_button = SWORLD_BUTTON_PLAY;
+				focus_button = sworld_action_step(focus_button, -1);
 			else if(down)
 				focus_button = SWORLD_BUTTON_TAB_LOAD;
 			else if(up) {
 				if(!rows)
 					focus_button = SWORLD_BUTTON_TAB_LOAD;
 				else {
-					/* UP from the action row: a page control when paging,
-					 * else the selected row. */
-					int pc = sworld_page_control();
-					if(pc >= 0)
-						focus_button = pc;
-					else {
-						focus_button = -1;
-						sworld_reveal_selection();
-					}
+					focus_button = -1;
+					sworld_reveal_selection();
+					slotlist_select(&world_slots, gui_selection, true);
 				}
 			}
 			break;
-		default: break;
+		default:
+			/* Prev / Next are never a resting place on this tab. */
+			focus_button = sworld_left_action();
+			break;
 	}
+}
+
+/* -/+ (IB_GUI_PREVIOUS / IB_GUI_PAGE) are the TAB keys on the locked play
+ * tabs (card 02's menu_tab_step: one tab per press, wrapping). From Load,
+ * "-" opens Join and "+" opens Create; the selection is remembered first.
+ * Nothing is created or loaded. */
+static void sworld_tab_keys(bool previous, bool next) {
+	unsigned to = menu_tab_step(0, 3, previous, next);
+	if(to == 0)
+		return;
+	audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+	sworld_switch_tab(to == 1 ? SWORLD_BUTTON_TAB_CREATE : SWORLD_BUTTON_TAB_JOIN);
 }
 
 /* THE MODAL owns the whole frame while it is up: UP/DOWN move its ring, A
@@ -1939,28 +2115,30 @@ static void sworld_modal_activate(int row) {
 	}
 }
 
-/* THE MODAL runs the CANONICAL activation rule on its three rows -- the same
- * gutil_menu_pointer_focus / gutil_menu_activate_decide every screen uses --
- * so navigation + activate on one frame is consumed (UP + A from Back moves
- * to Delete and opens NOTHING), a held button supplies no second press, a
- * pointer over another row is a focus-only first, and a press over empty
- * space (the list BEHIND the card) is refused. Every path returns here: no
- * input reaches the list, the tabs or the actions while the card is up. */
+/* THE CARD owns the whole frame while it is up (no input reaches the list,
+ * the tabs or the actions). UI card 04 applies THE POINTER RULE to its three
+ * rows: with the pointer on screen A answers only the row the pointer has
+ * rested on for a full frame (fresh A, no direction this frame) -- never the
+ * D-pad's highlight, nothing over the card or the list behind it, nothing on
+ * the frame the pointer comes back or is lost; the frame it is LOST puts the
+ * highlight back on Back, the safe answer. Pointer off screen for a full
+ * frame: UP/DOWN + A. Close / HOME close the card (= Back) and keep the
+ * selected world. */
 static void sworld_modal_update(void) {
+	bool was_valid = modal_rest.valid;
 	pointer_available = input_pointer(&pointer_x, &pointer_y, &pointer_angle);
 	bool gui_up = input_pressed(IB_GUI_UP), gui_down = input_pressed(IB_GUI_DOWN);
 	bool navigating = gui_up || gui_down;
 	bool pointer_owner = gutil_menu_pointer_focus(&modal_pfocus, pointer_available,
 												  pointer_x, pointer_y, navigating);
-	int hovered = GUTIL_MENU_TARGET_NONE;
+	int hovered = -1;
 	if(pointer_available)
 		for(int k = 0; k < SWORLD_MODAL_COUNT; k++)
 			if(fep_rect_hit(sworld_modal_row_rect(gfx_width(), gfx_height(), k),
 							pointer_x, pointer_y))
 				hovered = k;
-	bool hovered_enabled = hovered != GUTIL_MENU_TARGET_NONE
-		&& sworld_modal_row_enabled(hovered);
-	if(pointer_owner && hovered_enabled) {
+	int rest = osk_pointer_rest_step(&modal_rest, pointer_available, hovered);
+	if(pointer_owner && hovered >= 0 && sworld_modal_row_enabled(hovered)) {
 		modal_row = hovered;
 		modal_origin = GUTIL_MENU_ORIGIN_POINTER;
 	}
@@ -1975,31 +2153,26 @@ static void sworld_modal_update(void) {
 			modal_row = k;
 		modal_origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
 	}
-	bool click_pressed = input_pressed(IB_GUI_CLICK);
-	struct gutil_menu_decision decision
-		= gutil_menu_activate_decide((struct gutil_menu_activate_state) {
-			.pressed = click_pressed,
-			.navigated = navigating,
-			.pointer_valid = pointer_available,
-			.selection_origin = modal_origin,
-			.hovered = hovered,
-			.hovered_enabled = hovered_enabled,
-			.selected = modal_row,
-			.selected_enabled = sworld_modal_row_enabled(modal_row),
-			/* Delete opens a CONFIRMATION; the destructive answer lives there. */
-			.selected_destructive = false,
-		});
-	if(decision.action == GUTIL_MENU_FOCUS_ONLY)
-		modal_row = decision.target;
-	modal_origin = decision.selection_origin;
-	if(decision.action == GUTIL_MENU_ACTIVATE) {
-		sworld_modal_activate(decision.target);
+	if(was_valid && !pointer_available) {
+		/* The loss frame ENDS on the safe answer, whatever else this frame
+		 * carried (a D-pad press included). */
+		modal_row = SWORLD_MODAL_BACK;
+		modal_origin = GUTIL_MENU_ORIGIN_DEFAULT;
+	}
+	if(input_pressed(IB_GUI_CLICK)) {
+		/* Consumed whatever happens (R-C): a press never reaches Close. */
+		if(navigating)
+			return;
+		int target = rest >= 0 ? rest
+			: rest == OSK_REST_DPAD ? modal_row : -1;
+		if(target >= 0 && sworld_modal_row_enabled(target)) {
+			modal_row = target;
+			sworld_modal_activate(target);
+		}
 		return;
 	}
-	if(click_pressed)
-		return; /* consumed: a click behind the card activates nothing */
 	if(input_pressed(IB_INVENTORY) || input_pressed(IB_HOME))
-		modal_open = false; /* Close = Back */
+		modal_open = false; /* Close = Back: nothing changes */
 }
 
 /* THE CONTEXTUAL NAVIGATION HINT (Astra ruling 6, push-0921 A19). One pure
@@ -2045,8 +2218,10 @@ static int sworld_strip_top(int width, int height) {
 
 /* See screen.h for the contract. A pure mapping of sworld_focus_target()'s id
  * space onto the published names -- the SAME function the render and the
- * activation decision read, so this cannot drift from what is highlighted.
- * Production-visible on purpose: lane B's walker links the real screen. */
+ * activation read, so this cannot drift from what is highlighted.
+ * Production-visible on purpose: lane B's walker links the real screen.
+ * UI card 04: the drawn Back button reports SCREEN_SWORLD_FOCUS_CANCEL; PREV /
+ * NEXT / PLAY (with rows) are never reported any more -- a ROW is the Play. */
 int screen_sworld_focus_target(void) {
 	if(modal_open) {
 		switch(modal_row) {
@@ -2064,33 +2239,33 @@ int screen_sworld_focus_target(void) {
 		case SWORLD_BUTTON_TAB_LOAD: return SCREEN_SWORLD_FOCUS_TAB_LOAD;
 		case SWORLD_BUTTON_TAB_CREATE: return SCREEN_SWORLD_FOCUS_TAB_CREATE;
 		case SWORLD_BUTTON_TAB_JOIN: return SCREEN_SWORLD_FOCUS_TAB_JOIN;
-		case SWORLD_BUTTON_PREV: return SCREEN_SWORLD_FOCUS_PREV;
-		case SWORLD_BUTTON_NEXT: return SCREEN_SWORLD_FOCUS_NEXT;
 		case SWORLD_BUTTON_PLAY:
 			return list_error ? SCREEN_SWORLD_FOCUS_RETRY
 				: sworld_list_empty() ? SCREEN_SWORLD_FOCUS_CREATE
 									  : SCREEN_SWORLD_FOCUS_PLAY;
 		case SWORLD_BUTTON_OPTIONS: return SCREEN_SWORLD_FOCUS_OPTIONS;
+		case SWORLD_BUTTON_BACK: return SCREEN_SWORLD_FOCUS_CANCEL;
 		default: return SCREEN_SWORLD_FOCUS_NONE;
 	}
 }
 
 /* CROSS-LANE OBSERVER (VISUAL-COORDINATION.md section 6 item 2; consumer:
  * Fable's mp_play core). "Would a fresh activate press THIS frame open the
- * JOIN tab?" -- the title helper's exact shape: false when another screen is
- * live, false while the activate button is still held with its edge spent,
- * otherwise the SAME gutil_menu_activate_decide the press asks, on the inputs
- * the last update left, with target = the Join tab header.
+ * JOIN tab?" -- false when another screen is live, while the card is up, or
+ * while the activate button is still held with its edge spent; otherwise the
+ * SAME pointer rule the press asks (UI card 04), on what the last update
+ * left: with the pointer on screen the target under it (a press next frame
+ * acts on it once it has rested there), with the pointer off screen the
+ * D-pad focus.
  *
  * ROUTE for the core (GUI_DOWN + re-ask never by index): the Load tab opens
- * with focus on the selected ROW (or on the Load tab header when there are no
- * worlds). GUI_UP from the first row reaches the header; GUI_RIGHT on the
- * header walks Load -> Create -> Join (wrapping), and this observer turns true
- * on the Join header. A press there stores the selection, sets the session
- * tab to Join and opens the multiplayer setup screen, whose own
- * screen_mps_focus_is_join then answers for the server row + Join.
- * screen_load_focus_is_join (Join-tab semantics) is the Join slice's, not
- * defined here. */
+ * with focus on the selected ROW (or on "Create a world" when there are no
+ * worlds). RIGHT from a row reaches Play (maintainer call 2, 2026-11-23; it
+ * was World options...); DOWN from the action row
+ * wraps to the Load tab header; GUI_RIGHT on the header walks Load -> Create
+ * -> Join (wrapping), and this observer turns true on the Join header. A press
+ * there stores the selection, sets the session tab to Join and opens the
+ * multiplayer setup screen. */
 bool screen_load_focus_is_join_tab(void) {
 	if(gstate.players[0].current_screen != &screen_select_world)
 		return false;
@@ -2098,10 +2273,7 @@ bool screen_load_focus_is_join_tab(void) {
 		return false;
 	if(input_held(IB_GUI_CLICK) && !input_pressed(IB_GUI_CLICK))
 		return false;
-	struct gutil_menu_decision decision
-		= gutil_menu_activate_decide(sworld_predict);
-	return decision.action == GUTIL_MENU_ACTIVATE
-		&& decision.target == SWORLD_BUTTON_TAB_JOIN;
+	return sworld_predict_target == SWORLD_BUTTON_TAB_JOIN;
 }
 
 /* See screen.h. The same count every other reader uses, so it cannot drift
@@ -2114,6 +2286,10 @@ int screen_sworld_row_count(void) {
  * route (see screen.h). No side effects; the same rows render2D draws. */
 bool screen_sworld_settled(void) {
 	return resolve_cursor >= screen_sworld_count();
+}
+
+bool screen_sworld_list_failed(void) {
+	return list_error;
 }
 
 int screen_sworld_selected_row(void) {
@@ -2145,7 +2321,7 @@ bool screen_sworld_partial_copy_visible(void) {
 	for(size_t i = 0; i < screen_sworld_count(); i++) {
 		const struct world_option* e
 			= (const struct world_option*)worlds->data + i;
-		if(e->state == WORLD_ROW_UNREADABLE
+		if((e->state == WORLD_ROW_UNREADABLE || e->state == WORLD_ROW_NESTED)
 		   && strstr(string_get_cstr(e->directory), " (backup"))
 			return true;
 	}
@@ -2228,6 +2404,17 @@ static bool sworld_hidden_autoload_path(const char* name, char* out, size_t cap)
 }
 
 static void screen_sworld_update(struct screen* s, float dt) {
+	if(sworld_delete_job.top) {
+		(void)sworld_delete_step(&sworld_delete_job, 8);
+		if(!sworld_delete_job.top) {
+			bool failed = sworld_delete_job.failed;
+			screen_sworld_reset(s, gfx_width(), gfx_height());
+			snprintf(sworld_status, sizeof sworld_status, "%s",
+				failed ? "World could not be fully deleted." : "World deleted.");
+		}
+		return; /* Keep frames rendering; no Play/Rename/Delete races. */
+	}
+
 	if(dt > 0.0F && true) menu_motion_time = fmodf(menu_motion_time + dt, 128.0F);
 	// K rows per frame. K is NOT a Beta number -- Beta enumerates the whole list eagerly.
 	// It is a WATCHDOG-SAFETY number: one frame's worth of opens must stay under the
@@ -2271,8 +2458,7 @@ static void screen_sworld_update(struct screen* s, float dt) {
 			return;
 		}
 	}
-	if(!autoload_done && autoload_name && autoload_name[0]
-	   && screen_sworld_count() > 0) {
+	if(!autoload_done && autoload_name && autoload_name[0]) {
 		size_t idx = 0;
 		// A value other than "1" selects the world by its directory name -- known at
 		// ENUMERATION time, so this branch needs no resolve and works on frame one.
@@ -2295,6 +2481,8 @@ static void screen_sworld_update(struct screen* s, float dt) {
 						"[autoload] world \"%s\" not found in %zu saves -- staying on "
 						"the menu\n",
 						autoload_name, screen_sworld_count());
+				snprintf(sworld_status, sizeof sworld_status,
+					"Autoload world not found. Choose another world.");
 				autoload_done = 1;
 				return;
 			}
@@ -2370,84 +2558,63 @@ static void screen_sworld_update(struct screen* s, float dt) {
 												  pointer_x, pointer_y,
 												  navigating);
 	int hovered = sworld_pointer_target();
-	/* While the pointer OWNS focus the ring follows the sprite across the
-	 * controls -- the unchanged Options arbitration. It deliberately does NOT
-	 * follow onto list ROWS: Beta's GuiSlot selects a row on the CLICK, not on
-	 * hover [740c583 GuiSlot.drawScreen]. */
+	/* THE POINTER RULE's memory, every frame (see the header of this block). */
+	int rest = osk_pointer_rest_step(&sworld_rest, pointer_available,
+									 hovered == GUTIL_MENU_TARGET_NONE ? -1
+																	  : hovered);
+	/* While the pointer OWNS focus (it moved this frame) the ONE highlight
+	 * follows it onto an enabled control or row; a row it moves onto becomes
+	 * the selected world (one highlight: the selection IS the row focus). */
+	/* Only when the hovered target CHANGES (R-UI04a P2-1): ownership stays
+	 * true every frame the pointer rests, and re-selecting the same row would
+	 * re-remember it (a heap copy + free in play_session) every idle frame. */
 	if(pointer_owns_focus && hovered != GUTIL_MENU_TARGET_NONE
+	   && hovered != sworld_focus_target()
 	   && sworld_target_enabled(hovered)) {
-		/* Rows select on click, but pointer movement owns the next activation. */
 		sworld_origin = GUTIL_MENU_ORIGIN_POINTER;
-		if(!sworld_target_is_row(hovered))
-			sworld_focus_target_set(hovered);
+		sworld_focus_target_set(hovered);
 	}
 	if(navigating) {
 		sworld_origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
 		sworld_navigate(gui_up, gui_down, gui_left, gui_right);
 	}
 
-	/* The CANONICAL menu page roles, not the hotbar ones (Astra Lane A item
-	 * 3; the shipped Remote / Classic tables bind both pairs to one button).
-	 * The MOTION is Beta's own GuiSlot scroll step. */
 	bool click_pressed = input_pressed(IB_GUI_CLICK);
-	slotlist_pointer_scroll(
-		&world_slots, pointer_y,
-		pointer_available && pointer_button < 0
-			&& (click_pressed || input_held(IB_GUI_CLICK)));
-
-	/* The ONE activation path (ruling 2 item 1): controls AND list rows go
-	 * through the same decision, so a sprite resting on a row while the
-	 * highlight is on World options activates NEITHER -- unless the sprite is on
-	 * a ROW: one click on any row SELECTS it and moves focus to Play (never
-	 * launches; ui-build-1026 T01). Play then needs its own press. */
-	struct gutil_menu_decision decision
-		= gutil_menu_activate_decide((struct gutil_menu_activate_state) {
-			.pressed = click_pressed,
-			.navigated = navigating,
-			.pointer_valid = pointer_available,
-			.selection_origin = sworld_origin,
-			.hovered = hovered,
-			.hovered_enabled = sworld_target_enabled(hovered),
-			.selected = sworld_focus_target(),
-			.selected_enabled = sworld_target_enabled(sworld_focus_target()),
-			/* R-D: this screen's targets open screens, they do not destroy
-			 * anything by themselves; Delete opens a CONFIRMATION. */
-			.selected_destructive = false,
-			/* T01: a row press only selects + focuses Play (never launches),
-			 * so ONE click on a row chooses it. */
-			.hovered_selects_only = sworld_target_is_row(hovered),
-		});
-	if(decision.action == GUTIL_MENU_FOCUS_ONLY)
-		sworld_focus_target_set(decision.target);
-	sworld_origin = decision.selection_origin;
-	sworld_predict = (struct gutil_menu_activate_state) {
-		.pressed = true, /* the observer asks "IF a press arrived" */
-		.navigated = false,
-		.pointer_valid = pointer_available,
-		.selection_origin = sworld_origin,
-		.hovered = hovered,
-		.hovered_enabled = sworld_target_enabled(hovered),
-		.selected = sworld_focus_target(),
-		.selected_enabled = sworld_target_enabled(sworld_focus_target()),
-		.hovered_selects_only = sworld_target_is_row(hovered),
-	};
-	if(decision.action == GUTIL_MENU_ACTIVATE) {
-		sworld_activate_target(decision.target);
+	/* What a fresh A NEXT frame would act on (the Join observer). */
+	sworld_predict_target = pointer_available
+		? (hovered != GUTIL_MENU_TARGET_NONE && sworld_target_enabled(hovered)
+			   ? hovered : GUTIL_MENU_TARGET_NONE)
+		: (sworld_target_enabled(sworld_focus_target()) ? sworld_focus_target()
+														: GUTIL_MENU_TARGET_NONE);
+	if(click_pressed) {
+		/* THE ONE activation path, controls and rows alike. A press is
+		 * consumed whatever it does (R-C): it never reaches the tab keys or
+		 * Back below. A frame that also carries a direction acts on nothing
+		 * (R-B). */
+		if(navigating)
+			return;
+		int target = rest >= 0 ? rest
+			: rest == OSK_REST_DPAD ? sworld_focus_target()
+									: GUTIL_MENU_TARGET_NONE;
+		if(target != GUTIL_MENU_TARGET_NONE && sworld_target_enabled(target)) {
+			if(rest >= 0) {
+				sworld_origin = GUTIL_MENU_ORIGIN_POINTER;
+				sworld_focus_target_set(target);
+			}
+			sworld_activate_target(target);
+		}
 		return;
 	}
-	/* R-C: a press the rule CONSUMED reaches nothing else this frame --
-	 * neither the page roles below nor Close (review A6-4). */
-	if(click_pressed)
+
+	/* -/+ = the play-session TAB keys (UI card 04: no list paging). */
+	bool tab_prev = input_pressed(IB_GUI_PREVIOUS);
+	bool tab_next = input_pressed(IB_GUI_PAGE);
+	if(tab_prev != tab_next) {
+		sworld_tab_keys(tab_prev, tab_next);
 		return;
+	}
 
-	/* The CANONICAL menu page roles; see the note above. Full pages here (the
-	 * screen-local paging), the same step Prev / Next take. */
-	if(input_pressed(IB_GUI_PREVIOUS))
-		sworld_page_step(-1);
-	if(input_pressed(IB_GUI_PAGE))
-		sworld_page_step(1);
-
-	/* Footer Back: the Close role and HOME (Beta's Cancel id 0) return to the
+	/* Back: the Close role and HOME (Beta's Cancel id 0) return to the
 	 * title. The selection is remembered on the way out (hand-off rule). */
 	if(input_pressed(IB_HOME) || input_pressed(IB_INVENTORY)) {
 		audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
@@ -2456,23 +2623,18 @@ static void screen_sworld_update(struct screen* s, float dt) {
 	}
 }
 
-/* One world row: the pack's widget material over the dark card, the REAL
- * name (with the LCE-style "(Creative)" suffix, maintainer decision 2,
- * 2026-09-01) and the real directory / date / size -- or the truthful
- * "reading..." / "unreadable" -- as DARK ink with no heavy shadow, fitted to
- * the card. The selected row carries the coloured outline, the focused one
- * the bright ring. */
 /* The mode / date line of a RESOLVED row: "Survival - 09/23/26" (real
  * state, real last-played date); pending and unreadable rows say so and
- * claim nothing else. Shared by the row card and the modal. */
+ * claim nothing else. The World options card and the test hook read it. */
 static void sworld_meta_text(const struct world_option* opt, char* out,
 							 size_t cap) {
 	if(opt->state == WORLD_ROW_PENDING) {
 		snprintf(out, cap, "Reading...");
 		return;
 	}
-	if(opt->state == WORLD_ROW_UNREADABLE) {
-		snprintf(out, cap, "Unreadable save");
+	if(opt->state == WORLD_ROW_UNREADABLE || opt->state == WORLD_ROW_NESTED) {
+		snprintf(out, cap, opt->state == WORLD_ROW_NESTED
+			 ? "This world is inside another folder" : "Unreadable save");
 		return;
 	}
 	char tmp_time[32];
@@ -2486,329 +2648,320 @@ static void sworld_meta_text(const struct world_option* opt, char* out,
 			 tmp_time);
 }
 
-/* The approved row (proofs/beta--worlds--default.png): a 34 px ITEM ICON from
- * the active pack's own atlas -- cobblestone for Survival, the crafting table
- * for Creative, drawn only once the mode is KNOWN -- then the real name at
- * 19 px and the mode / date at 13 px, both fitted to the space the icon
- * leaves. Selected-but-unfocused rows carry the muted approved accent, the
- * focused row the bright ring. */
-#define SW_ROW_ICON 34
-#define SW_ROW_NAME_FONT 19
-#define SW_ROW_META_FONT 13
+/* The locked row's date, "18 Nov 2026" (no leading zero), from the real
+ * last-played time; empty for a row that is not resolved. */
+static void sworld_date_text(const struct world_option* opt, char* out,
+							 size_t cap) {
+	out[0] = 0;
+	if(opt->state != WORLD_ROW_OK || cap < 2)
+		return;
+	time_t t = (time_t)opt->last_access;
+	struct tm* tmv = gmtime(&t);
+	if(!tmv)
+		return;
+	char tmp[32];
+	if(!strftime(tmp, sizeof(tmp), "%d %b %Y", tmv))
+		return;
+	snprintf(out, cap, "%s", tmp[0] == '0' ? tmp + 1 : tmp);
+}
+
+/* ONE row look for the Create form, the Load list's (r20-fable-tabs.png,
+ * Q.listrow; the form is bAB2-astra-create.png), at the SAME bounds the
+ * pointer hit-tests: the kit's well -- the active pack's menu material (dark
+ * top/left edge, light bottom/right edge, strip fill) -- and, on the FOCUSED
+ * row, the blue fill 2 units inside it (the one highlight), whose text the
+ * caller draws in Beta's hover ink 0xFFFFA0. Exactly what sworld_draw_row_card
+ * paints for a world row.
+ *
+ * UI-HANDSON (2026-11-23, maintainer hands-on on 48fde32: "colour mismatch on
+ * the Create world menu"): this was a fixed Beta grey (0x8B) in a black +
+ * 0xD8 frame. In the Beta pack that is the well's own colour, so nothing
+ * showed; in Earth & Ash (and Isabella II) the Create rows were a cold grey
+ * with a white edge inside a box, a title strip and Load rows that all take
+ * the pack's colours. Untextured quads only. */
+void screen_world_form_row(int x, int y, int w, int h, bool focused) {
+	int e = GFX_GUI_SCALE / 2 > 0 ? GFX_GUI_SCALE / 2 : 1;
+	gutil_well(&(struct gutil_button_bounds) {x, y, w, h});
+	if(focused)
+		fep_fill(fep_rect(x + 2 * e, y + 2 * e, w - 4 * e, h - 4 * e), 0x7E,
+				 0x88, 0xBF, 0xFF);
+}
+
+/* One world row (DESIGN-GAPS-2: r20-fable-tabs.png, Q.listrow): the kit's
+ * 44 px well, one line. A 32 px item icon from the active pack at (+8, +6)
+ * (cobblestone for Survival, the crafting table for Creative, drawn only
+ * once the mode is KNOWN), the REAL name at (+50, +14), and right-aligned 14
+ * px inside the right edge the pale "<mode>  <last played>" -- or the orange
+ * convert tag alone, or the truthful grey "Reading..." / "Unreadable save".
+ * All 16 px; the name is fitted to the room the right-hand words leave. The
+ * focused row is the blue fill with the yellow name (the one highlight). */
+#define SW_ROW_ICON 32
+#define SW_ROW_FONT 16
+/* The row's right-hand words and their colour (render and test hook). */
+static void sworld_row_right_text(const struct world_option* opt, char* meta,
+								  size_t cap, uint8_t rgb[3]) {
+	rgb[0] = rgb[1] = rgb[2] = GUTIL_PALE;
+	if(opt->state == WORLD_ROW_OK && opt->needs_convert) {
+		snprintf(meta, cap, "%s", IMPORT_CONVERT_TAG);
+		rgb[0] = 0xFF; /* the orange tag of the locked drawing */
+		rgb[1] = 0xAA;
+		rgb[2] = 0x00;
+	} else if(opt->state == WORLD_ROW_OK) {
+		char date[32];
+		sworld_date_text(opt, date, sizeof(date));
+		snprintf(meta, cap, date[0] ? "%s  %s" : "%s",
+				 opt->creative ? "Creative" : "Survival", date);
+	} else {
+		snprintf(meta, cap, "%s",
+				 opt->state == WORLD_ROW_PENDING ? "Reading..."
+				 : opt->state == WORLD_ROW_NESTED
+					 ? "This world is inside another folder"
+					 : "Unreadable save");
+		rgb[0] = rgb[1] = rgb[2] = 0xB0;
+	}
+}
+/* The title strip's count ("3 worlds"; empty: none shown). */
+static void sworld_count_text(char* count, size_t cap) {
+	size_t n = list_error ? 0 : screen_sworld_count();
+	count[0] = 0;
+	if(n)
+		snprintf(count, cap, n == 1 ? "%u world" : "%u worlds", (unsigned)n);
+}
 static void sworld_draw_row_card(int width, int height, size_t idx) {
 	struct sworld_canvas c = sworld_canvas_of(width, height);
 	struct fep_rect r = sworld_row_rect(width, height, idx);
 	if(r.w <= 0)
-		return; /* off the shown page */
+		return; /* outside the list window */
 	struct world_option opt;
 	stack_at(worlds, &opt, idx);
-	bool selected = idx == gui_selection;
 	bool focused = sworld_focus_target() == SWORLD_TARGET_ROW(idx);
-	fep_widget_row(r, focused);
+	bool selected = idx == gui_selection;
+	int u = sw_d(&c, 1) > 0 ? sw_d(&c, 1) : 1;
+	gutil_well(&(struct gutil_button_bounds) {r.x, r.y, r.w, r.h});
 	if(focused)
-		fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
-	else if(selected)
-		fep_outline(r, GFX_GUI_SCALE, 0xB8, 0xA8, 0x78, 0xFF);
+		fep_fill(fep_rect(r.x + 2 * u, r.y + 2 * u, r.w - 4 * u, r.h - 4 * u),
+				 0x7E, 0x88, 0xBF, 0xFF);
+	else if(selected) {
+		/* The selected world while the highlight is on a control (Play and
+		 * World options... act on it): a plain 1-unit white edge, never the
+		 * blue highlight. */
+		fep_outline(r, u, 0xFF, 0xFF, 0xFF, 0xFF);
+	}
 
-	int pad = sw_d(&c, 6), icon = sw_d(&c, SW_ROW_ICON);
-	int text_x = r.x + pad + icon + sw_d(&c, 10);
-	int text_w = r.x + r.w - pad - text_x;
+	int icon = sw_d(&c, SW_ROW_ICON);
 	if(opt.state == WORLD_ROW_OK) {
 		/* Beta ids: cobblestone 4, crafting table 58 -- the pack's own art
 		 * through the real item renderer, never a fixture image. */
 		struct item_data icon_item = {0};
 		icon_item.id = opt.creative ? 58 : 4;
 		icon_item.count = 1;
-		gutil_draw_item_sized(&icon_item, r.x + pad, r.y + (r.h - icon) / 2, icon,
-							  0);
+		gutil_draw_item_sized(&icon_item, r.x + sw_d(&c, 8), r.y + sw_d(&c, 6),
+							  icon, 0);
 	}
-
-	int name_font = sw_d(&c, SW_ROW_NAME_FONT);
-	int meta_font = sw_d(&c, SW_ROW_META_FONT);
+	int f = sw_d(&c, SW_ROW_FONT);
+	int ty = r.y + sw_d(&c, 14);
+	int text_x = r.x + sw_d(&c, 50);
+	int right = r.x + r.w - sw_d(&c, 14);
+	char meta[96];
+	uint8_t ink[3];
+	sworld_row_right_text(&opt, meta, sizeof(meta), ink);
 	char fitted[192];
-	fep_text_fit(fitted, sizeof(fitted), string_get_cstr(opt.name), name_font,
-				 text_w);
-	gutil_text_rgb(text_x, r.y + sw_d(&c, 4), fitted, name_font, true, 0xF4, 0xF4,
-				   0xED);
-	int meta_y = r.y + r.h - sw_d(&c, 4) - meta_font;
-	if(opt.state == WORLD_ROW_OK && opt.needs_convert) {
-		/* ui-build-1026/T09 (approved convert-load): a white-on-#801010
-		 * "Must be converted" chip replaces the mode / date line (10.5:1). */
-		int pad_x = sw_d(&c, 4), pad_y = sw_d(&c, 2);
-		fep_text_fit(fitted, sizeof(fitted), IMPORT_CONVERT_TAG, meta_font,
-					 text_w - 2 * pad_x);
-		int tw = gutil_font_width(fitted, meta_font);
-		fep_fill(fep_rect(text_x, meta_y - pad_y, tw + 2 * pad_x,
-						  meta_font + 2 * pad_y),
-				 0x80, 0x10, 0x10, 0xFF);
-		gutil_text_rgb(text_x + pad_x, meta_y, fitted, meta_font, false, 0xFF,
-					   0xFF, 0xFF);
+	fep_text_fit(fitted, sizeof(fitted), meta, f, (right - text_x) * 2 / 3);
+	int meta_w = gutil_font_width(fitted, f);
+	gutil_text_rgb(right - meta_w, ty, fitted, f, true, ink[0], ink[1], ink[2]);
+	fep_text_fit(fitted, sizeof(fitted), string_get_cstr(opt.name), f,
+				 right - meta_w - sw_d(&c, 12) - text_x);
+	/* an unselected row's name is white, as the pictures; the highlighted
+	 * row's is the yellow */
+	gutil_text_rgb(text_x, ty, fitted, f, true, 0xFF, 0xFF,
+				   focused ? 0xA0 : 0xFF);
+}
+
+/* An action button: card 01's Beta button row at the SAME bounds the pointer
+ * hit-tests (the blue row with yellow ink when focused). */
+static void sworld_draw_button(int width, int height, int button,
+							   const char* label) {
+	struct fep_rect r = sworld_button_rect_fep(width, height, button);
+	if(r.w <= 0)
+		return;
+	bool enabled = sworld_button_enabled(button);
+	bool focused = enabled && sworld_focus_target() == button;
+	char text[48];
+	fep_text_fit(text, sizeof(text), label, 8 * GFX_GUI_SCALE,
+				 r.w - 6 * GFX_GUI_SCALE);
+	struct gutil_button_bounds q = {r.x, r.y, r.w, r.h};
+	if((r.w / GFX_GUI_SCALE) % 2 || r.w % GFX_GUI_SCALE) {
+		/* DESIGN-GAPS-2: the picture's three buttons are 170 px (Q.brow:
+		 * (528 - 16) / 3), which is not a whole even number of the kit
+		 * row's texels: the same Beta button row with its two ends
+		 * unstretched (r20_keycap), 16 px label, same inks */
+		r20_keycap(&q, text, 8 * GFX_GUI_SCALE, enabled, focused, 0);
 		return;
 	}
-	char meta[64];
-	sworld_meta_text(&opt, meta, sizeof(meta));
-	fep_text_fit(fitted, sizeof(fitted), meta, meta_font, text_w);
-	gutil_text_rgb(text_x, meta_y, fitted, meta_font, false, 0xC8, 0xC8, 0xC0);
+	gutil_menu_row_draw(&q, text, enabled, focused);
 }
 
-static void sworld_draw_button(int width, int height, int button,
-							   const char* label, int font) {
-	struct fep_rect r = sworld_button_rect_fep(width, height, button);
-	bool enabled = sworld_button_enabled(button);
-	bool focused = sworld_focus_target() == button;
-	fep_widget(r, enabled && focused);
-	if(focused)
-		fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
-	if(!enabled)
-		fep_fill(r, 0, 0, 0, 0x70);
-	char text[48];
-	fep_text_fit(text, sizeof(text), label, font, r.w - 2 * GFX_GUI_SCALE);
-	int tw = gutil_font_width(text, font);
-	uint8_t ink = enabled ? (focused ? 0xFF : 0xF4) : 0xA0;
-	gutil_text_rgb(r.x + (r.w - tw) / 2, r.y + (r.h - font) / 2, text, font,
-				   true, ink, ink, enabled && focused ? 0xA0 : ink);
-}
-
-/* The approved footer: Move / Select / Back from the real prompt helper and
- * the detected bindings, measured then centred (the pack screen's accepted
- * footer, kept local). */
-static void sworld_draw_footer(int width, int height) {
-	static const enum input_button btn[3] = {IB_GUI_UP, IB_GUI_CLICK,
-											 IB_INVENTORY};
-	static const char* const lbl[3] = {"Move", "Select", "Back"};
+/* The hint row (bA-astra-load.png): Move (the D-pad legend) / A Play on a
+ * row, Select elsewhere / -+ Tab / Back, under card 01's locked policy in the
+ * full-screen safe rectangle, from the owner's own prompt frame. The SAME
+ * items the render draws (screen_sworld_test_hint_row reads this). */
+#define SWORLD_HINT_LEGENDS (1u << 0)
+static bool sworld_hint_row(int width, int height, struct gutil_hint_row* row) {
 	struct input_player_frame prompts;
 	input_prompt_frame(0, &prompts);
-	/* The centred hint row (controller UI redesign 10-31, A1 helper). */
-	struct gutil_hint_item items[3];
-	for(int k = 0; k < 3; k++)
-		items[k] = (struct gutil_hint_item) {{btn[k]}, 1, lbl[k], k, k == 2};
-	struct gutil_hint_row row;
-	if(gutil_hint_row_layout(&prompts, 0, 0, width, height, false,
-							 GUTIL_HINT_ALIGN_CENTRE, items, 3, &row))
-		gutil_hint_row_draw(&row);
+	bool one = prompts.glyphs[IB_GUI_UP] == prompts.glyphs[IB_GUI_DOWN];
+	int hint_target = sworld_focus_target();
+	bool on_row = sworld_target_is_row(hint_target)
+		|| (hint_target == SWORLD_BUTTON_PLAY && !list_error
+			&& !sworld_list_empty()); /* the Play button plays too */
+	const struct gutil_hint_item items[] = {
+		{{IB_GUI_UP, IB_GUI_DOWN}, one ? 1 : 2, "Move", 0, false},
+		{{IB_GUI_CLICK}, 1, on_row ? "Play" : "Select", 2, false},
+		{{IB_GUI_PREVIOUS, IB_GUI_PAGE}, 2, "Tab", 1, false},
+		{{IB_INVENTORY}, 1, "Back", 3, true}};
+	struct menu_rect safe = menu_safe_rect(MENU_PANE_FULL, 0, 0, width, height);
+	return gutil_hint_row_layout_locked(
+		&prompts, (struct gutil_button_bounds) {safe.x, safe.y, safe.w, safe.h},
+		false, GUTIL_HINT_ALIGN_CENTRE, items,
+		(int)(sizeof(items) / sizeof(items[0])), SWORLD_HINT_LEGENDS, row);
 }
 
 static void screen_sworld_render2D(struct screen* s, int width, int height) {
 	(void)s;
 	struct sworld_canvas c = sworld_canvas_of(width, height);
-	if(!fep_backdrop_at(width, height, 90, menu_motion_time, true))
+	if(!fep_backdrop_at(width, height, FEP_BACKDROP_WASH_MENU, menu_motion_time, true))
 		gutil_bg();
 
-	/* The heading at the composition's 88,14 in the 26 px face. */
-	gutil_text(sw_x(&c, SW_TITLE_X), sw_d(&c, SW_TITLE_Y), "Play game",
-			   sw_d(&c, SW_TITLE_FONT), true);
-
-	/* toast-1030 (round2 bug 14): "Player 1 Connected" covered "Play game"
-	 * from the shared whole-screen corner. The notice mounts in the header
-	 * field right of the title (326..616, above the tabs at 50) instead; the
-	 * "Saved worlds" caption that lives there steps aside while one is up. */
-	bool notice_up = gutil_connection_notice_width(
-						 0, gstate.players[1].local_player != NULL, false) > 0;
+	/* toast-1030 (round2 bug 14): a connection notice mounts in the header
+	 * field right of the tabs, never over them. */
 	{
-		struct sworld_canvas nc = sworld_canvas_of(width, height);
-		int nx = sw_x(&nc, 326);
-		screen_notice_compose(nx, sw_d(&nc, 14), sw_x(&nc, 616) - nx,
-							  sw_d(&nc, 32), false);
-	}
-	/* "Saved worlds", right-aligned in the 226 px header field at 326,18,
-	 * 15 px. */
-	if(!notice_up) {
-		int f = sw_d(&c, 15);
-		const char* sub = "Saved worlds";
-		gutil_text_rgb(sw_x(&c, 326 + 226) - gutil_font_width(sub, f), sw_d(&c, 18),
-					   sub, f, true, 0xD8, 0xD8, 0xD0);
+		int nx = sw_x(&c, 326);
+		screen_notice_compose(nx, sw_d(&c, 14), sw_x(&c, 616) - nx,
+							  sw_d(&c, 32), false);
 	}
 
-	/* The tab header. INACTIVE tabs are plain: the paper material tinted
-	 * grey with a dark, unshadowed label -- no widget strip. The ACTIVE Load
-	 * tab is paper CONTINUOUS with the panel (drawn before the panel, no
-	 * bevel between them) with a 4 px underline inset 12. Only the ring
-	 * that really has focus gets the bright inset outline; there is no
-	 * "active" outline. Everything here is the pack's own crafting-panel
-	 * cell and the shared neutral greys; nothing inspects the pack's name. */
-	static const char* const tab_label[3] = {"Load", "Create", "Join"};
+	/* The light card, then the tabs joined to it (the open tab paints over
+	 * the card's top edge: no line under it). */
 	struct fep_rect panel = sworld_panel_rect(width, height);
-	for(int t = SWORLD_BUTTON_TAB_LOAD; t <= SWORLD_BUTTON_TAB_JOIN; t++) {
-		struct fep_rect r = sworld_button_rect_fep(width, height, t);
-		bool active = t == SWORLD_BUTTON_TAB_LOAD;
-		bool focused = sworld_focus_target() == t;
-		fep_paper(r);
-		if(!active)
-			fep_fill(r, 0x40, 0x40, 0x40, 0x70); /* the grey tint */
-		int f = sw_d(&c, 20);
-		int tw = gutil_font_width(tab_label[t], f);
-		uint8_t ink = active ? 0x28 : 0x50;
-		gutil_text_rgb(r.x + (r.w - tw) / 2, r.y + (r.h - f) / 2, tab_label[t], f,
-					   false, ink, ink, ink);
-		if(active) {
-			int inset = sw_d(&c, 12), ul = sw_d(&c, 4);
-			fep_fill(fep_rect(r.x + inset, r.y + r.h - ul, r.w - 2 * inset, ul),
-					 0xB8, 0xA8, 0x78, 0xFF);
-		}
-		if(focused)
-			fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
+	gutil_light_card(&(struct gutil_button_bounds) {panel.x, panel.y, panel.w,
+													 panel.h});
+	struct menu_tab_strip strip;
+	screen_play_tabs_layout(width, height, 0, &strip);
+	int tf = modal_open ? -1 : sworld_focus_target();
+	screen_play_tabs_draw(&strip, tf >= SWORLD_BUTTON_TAB_LOAD
+							  && tf <= SWORLD_BUTTON_TAB_JOIN ? tf : -1);
+	{
+		/* DESIGN-GAPS-2 (r20-fable-tabs.png, U.strip): the 30 px strip, the
+		 * title at (+10, +8) and at the right the pale world count -- only
+		 * once the list is known and has worlds */
+		char title[48], count[24];
+		int sw = sw_d(&c, SW_STRIP_W);
+		sworld_count_text(count, sizeof(count));
+		fep_text_fit(title, sizeof(title), "Saved worlds", 16,
+					 sw - 32 - gutil_font_width(count, 16));
+		struct gutil_button_bounds strip = {sw_x(&c, SW_STRIP_X),
+											sw_d(&c, SW_STRIP_Y), sw,
+											sw_d(&c, SW_STRIP_H)};
+		r20_strip(&strip, title, NULL, 0, 0, 0);
+		/* the count's letters end 10 px inside the well (U.strip: text_r at
+		 * x + w - 22; the font's width carries a trailing 2 px column) */
+		if(count[0])
+			gutil_text_rgb(strip.x + strip.width - 8 - gutil_font_width(count, 16),
+						   strip.y + 8, count, 16, true, GUTIL_PALE, GUTIL_PALE,
+						   GUTIL_PALE);
 	}
 
-	/* The paper panel (continuous with the active tab), the list inside. */
-	fep_paper(panel);
-	{
-		/* A bevel on three sides only: the top edge under the active tab
-		 * stays open so the tab and the panel read as ONE surface. */
-		int e = GFX_GUI_SCALE;
-		struct fep_rect load_tab
-			= sworld_button_rect_fep(width, height, SWORLD_BUTTON_TAB_LOAD);
-		gfx_texture(false);
-		fep_solid(fep_rect(panel.x, panel.y, load_tab.x - panel.x, e), 0xFF, 0xFF,
-				  0xFF, 0x60);
-		fep_solid(fep_rect(load_tab.x + load_tab.w, panel.y,
-						   panel.x + panel.w - load_tab.x - load_tab.w, e),
-				  0xFF, 0xFF, 0xFF, 0x60);
-		fep_solid(fep_rect(panel.x, panel.y + e, e, panel.h - 2 * e), 0xFF, 0xFF,
-				  0xFF, 0x60);
-		fep_solid(fep_rect(panel.x, panel.y + panel.h - e, panel.w, e), 0x00, 0x00,
-				  0x00, 0x70);
-		fep_solid(fep_rect(panel.x + panel.w - e, panel.y + e, e, panel.h - 2 * e),
-				  0x00, 0x00, 0x00, 0x70);
-		gfx_texture(true);
-	}
+	int f = 8 * GFX_GUI_SCALE;
 	if(list_error) {
 		char fitted[96];
-		fep_text_fit(fitted, sizeof(fitted), sworld_nav_hint(), sw_d(&c, 16),
-					 panel.w - sw_d(&c, 24));
-		gutil_text_rgb(panel.x + (panel.w - gutil_font_width(fitted, sw_d(&c, 16))) / 2,
-					   sw_d(&c, 160), fitted, sw_d(&c, 16), false, 0xC0, 0x30,
-					   0x30);
-		sworld_draw_button(width, height, SWORLD_BUTTON_PLAY, "Retry",
-						   sw_d(&c, 20));
+		fep_text_fit(fitted, sizeof(fitted), sworld_nav_hint(), f,
+					 panel.w - sw_d(&c, 32));
+		gutil_text_rgb(panel.x + (panel.w - gutil_font_width(fitted, f)) / 2,
+					   sw_d(&c, 220), fitted, f, false, 0xA0, 0x20, 0x20);
+		sworld_draw_button(width, height, SWORLD_BUTTON_PLAY, "Retry");
 	} else if(sworld_list_empty()) {
-		const char* none = "No saved worlds yet.";
-		int f = sw_d(&c, 16);
-		gutil_text_rgb(panel.x + (panel.w - gutil_font_width(none, f)) / 2,
-					   sw_d(&c, 180), none, f, false, 0x30, 0x30, 0x30);
-		sworld_draw_button(width, height, SWORLD_BUTTON_PLAY, "Create a world",
-						   sw_d(&c, 20));
+		/* bA-astra-load-empty.png: the pack's grass block, the two lines,
+		 * "Create a world" in the left action slot. */
+		int icon = sw_d(&c, 58);
+		struct item_data grass = {.id = 2, .count = 1};
+		gutil_draw_item_sized(&grass, sw_x(&c, 320) - icon / 2, sw_d(&c, 150), icon,
+							  0);
+		const char* head = "No saved worlds yet";
+		const char* sub = "Create your first world to start playing.";
+		gutil_text_rgb(sw_x(&c, 320) - gutil_font_width(head, f) / 2, sw_d(&c, 234),
+					   head, f, false, GUTIL_INK_RGB);
+		char fitted[96];
+		fep_text_fit(fitted, sizeof(fitted), sub, f, panel.w - sw_d(&c, 32));
+		gutil_text_rgb(sw_x(&c, 320) - gutil_font_width(fitted, f) / 2,
+					   sw_d(&c, 264), fitted, f, false, GUTIL_INK_RGB);
+		sworld_draw_button(width, height, SWORLD_BUTTON_PLAY, "Create a world");
 	} else {
-		/* The SAME band the hit test uses (sworld_list_band): 110..300. */
-		struct fep_rect band = sworld_list_band(width, height);
-		int top = band.y, bottom = band.y + band.h;
-		gfx_scissor(true, (uint32_t)(c.ox > 0 ? c.ox : 0), (uint32_t)top,
-					(uint32_t)sw_d(&c, 640), (uint32_t)(bottom - top));
-		for(size_t row = 0; row < screen_sworld_count(); row++) {
-			struct fep_rect r = sworld_row_rect(width, height, row);
-			if(r.y + r.h <= top || r.y >= bottom)
-				continue;
+		for(size_t row = page_first;
+			row < screen_sworld_count() && row < page_first + SW_ROWS_VISIBLE; row++)
 			sworld_draw_row_card(width, height, row);
-		}
-		gfx_scissor(false, 0, 0, 0, 0);
-		/* The page band: one page -> "N worlds" at 108,325 and no arrows;
-		 * more -> Prev / Next 44x44 with the boundary arrow disabled and the
-		 * "page/pages" count at 148,325 in a 60 px field. */
-		char count[32];
-		int cf = sw_d(&c, 14);
-		if(sworld_paging()) {
-			sworld_draw_button(width, height, SWORLD_BUTTON_PREV, "<",
-							   sw_d(&c, 20));
-			sworld_draw_button(width, height, SWORLD_BUTTON_NEXT, ">",
-							   sw_d(&c, 20));
-			snprintf(count, sizeof(count), "%zu/%zu",
-					 page_first / SW_ROWS_VISIBLE + 1, sworld_page_count());
-			int cw = gutil_font_width(count, cf);
-			gutil_text_rgb(sw_x(&c, 148) + (sw_d(&c, 60) - cw) / 2, sw_d(&c, 325),
-						   count, cf, true, 0xF4, 0xF4, 0xED);
-		} else {
-			size_t n = screen_sworld_count();
-			snprintf(count, sizeof(count), "%zu world%s", n, n == 1 ? "" : "s");
-			gutil_text_rgb(sw_x(&c, 108), sw_d(&c, 325), count, cf, true, 0xF4,
-						   0xF4, 0xED);
-		}
-		/* PRIMARY: "Play world" on the pack's widget material. */
-		sworld_draw_button(width, height, SWORLD_BUTTON_PLAY, "Play world",
-						   sw_d(&c, 20));
-		/* QUIETER: "World options" is a TEXT action outside the panel -- no
-		 * filled widget strip; only real focus draws the ring. Same 148x44
-		 * hit rect. */
-		{
-			struct fep_rect r
-				= sworld_button_rect_fep(width, height, SWORLD_BUTTON_OPTIONS);
-			bool enabled = sworld_button_enabled(SWORLD_BUTTON_OPTIONS);
-			bool focused = sworld_focus_target() == SWORLD_BUTTON_OPTIONS;
-			if(focused)
-				fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
-			int f = sw_d(&c, 16);
-			char text[32];
-			fep_text_fit(text, sizeof(text), "World options", f, r.w - 2 * GFX_GUI_SCALE);
-			int tw = gutil_font_width(text, f);
-			uint8_t ink = enabled ? (focused ? 0xFF : 0xD8) : 0x80;
-			gutil_text_rgb(r.x + (r.w - tw) / 2, r.y + (r.h - f) / 2, text, f, true,
-						   ink, ink, enabled && focused ? 0xA0 : ink);
-		}
+		sworld_draw_button(width, height, SWORLD_BUTTON_PLAY, "Play");
+		sworld_draw_button(width, height, SWORLD_BUTTON_OPTIONS,
+						   "World options...");
 	}
+	sworld_draw_button(width, height, SWORLD_BUTTON_BACK, "Back");
 
-	/* The visible status line (a refused management path / remember): to the
-	 * RIGHT of the page count, fitted so it cannot collide with it, red on
-	 * the paper. */
+	/* The visible status line (a refused management path / remember / the
+	 * delete result) between the list and the actions, fitted, dark red. */
 	if(!list_error && sworld_status[0]) {
 		char fitted[128];
-		int f = sw_d(&c, 13);
-		int x = sw_x(&c, sworld_paging() ? 264 : 200);
-		int room = sw_x(&c, 540) - x;
-		fep_text_fit(fitted, sizeof(fitted), sworld_status, f, room);
-		gutil_text_rgb(x, sw_d(&c, 325), fitted, f, false, 0xB0, 0x30, 0x30);
+		int sf = sw_d(&c, 14);
+		fep_text_fit(fitted, sizeof(fitted), sworld_status, sf, sw_d(&c, SW_ROW_W));
+		gutil_text_rgb(sw_x(&c, SW_ROW_X), sw_d(&c, SW_STATUS_Y), fitted, sf, false,
+					   0xA0, 0x20, 0x20);
 	}
 
-	/* The footer is hidden under the modal (the card owns the frame). */
-	if(!modal_open)
-		sworld_draw_footer(width, height);
+	/* The hint row is hidden under the card (the card owns the frame). */
+	if(!modal_open) {
+		struct gutil_hint_row row;
+		if(sworld_hint_row(width, height, &row))
+			gutil_hint_row_draw(&row);
+	}
 
-	/* The World options modal over everything: a paper card with three rows
-	 * from the SAME rect functions the hit test uses; the focused one ringed,
-	 * a disabled Rename dimmed. */
+	/* The World options card over everything: card 01's light card, title
+	 * strip and Beta button rows, from the SAME rect functions the hit test
+	 * uses; the focused one is the blue highlight, a disabled Rename dimmed. */
 	if(modal_open) {
 		fep_fill(fep_rect(0, 0, width, height), 0, 0, 0, 0xA0);
 		struct fep_rect card = sworld_modal_card_rect(width, height);
-		fep_paper(card);
-		fep_bevel(card);
-		/* Heading, the CAPTURED world's name and its mode / date -- dark
-		 * unshadowed ink on the paper, fitted to the 432 px text field. */
+		gutil_light_card(&(struct gutil_button_bounds) {card.x, card.y, card.w,
+														 card.h});
 		{
-			int hf = sw_d(&c, SW_MODAL_HEAD_FONT), nf = sw_d(&c, SW_MODAL_NAME_FONT);
-			int mf = sw_d(&c, SW_MODAL_META_FONT), tw = sw_d(&c, SW_MODAL_TEXT_W);
 			char fitted[192];
-			gutil_text_rgb(sw_x(&c, SW_MODAL_HEAD_X), sw_d(&c, SW_MODAL_HEAD_Y),
-						   "World options", hf, false, 0x28, 0x28, 0x28);
-			fep_text_fit(fitted, sizeof(fitted), modal_name, nf, tw);
-			gutil_text_rgb(sw_x(&c, SW_MODAL_HEAD_X), sw_d(&c, SW_MODAL_NAME_Y),
-						   fitted, nf, false, 0x28, 0x28, 0x28);
+			int tw = sw_d(&c, SW_MODAL_TEXT_W);
+			int stw = card.w - sw_d(&c, 20);
+			fep_text_fit(fitted, sizeof(fitted), "World options", f,
+						 stw - 6 * GFX_GUI_SCALE);
+			gutil_title_strip(&(struct gutil_button_bounds) {card.x + sw_d(&c, 10),
+															  card.y + sw_d(&c, 10),
+															  stw, sw_d(&c, 28)},
+							  fitted);
+			fep_text_fit(fitted, sizeof(fitted), modal_name, f, tw);
+			gutil_text_rgb(sw_x(&c, SW_MODAL_TEXT_X), sw_d(&c, SW_MODAL_NAME_Y),
+						   fitted, f, false, GUTIL_INK_RGB);
 			const struct world_option* e = sworld_selected_row();
 			char meta[64] = "";
 			if(e && strcmp(string_get_cstr(e->path), modal_path) == 0)
 				sworld_meta_text(e, meta, sizeof(meta));
-			fep_text_fit(fitted, sizeof(fitted), meta, mf, tw);
-			int mw = gutil_font_width(fitted, mf);
-			gutil_text_rgb(sw_x(&c, 320) - mw / 2, sw_d(&c, SW_MODAL_META_Y), fitted,
-						   mf, false, 0x50, 0x50, 0x50);
+			fep_text_fit(fitted, sizeof(fitted), meta, sw_d(&c, 14), tw);
+			gutil_text_rgb(sw_x(&c, SW_MODAL_TEXT_X), sw_d(&c, SW_MODAL_META_Y),
+						   fitted, sw_d(&c, 14), false, GUTIL_INK_RGB);
 		}
 		static const char* const rows[SWORLD_MODAL_COUNT] = {"Rename",
 															 "Delete world", "Back"};
 		for(int k = 0; k < SWORLD_MODAL_COUNT; k++) {
 			struct fep_rect r = sworld_modal_row_rect(width, height, k);
 			bool enabled = sworld_modal_row_enabled(k);
-			bool focused = modal_row == k;
-			fep_widget(r, enabled && focused);
-			if(focused)
-				fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
-			if(!enabled)
-				fep_fill(r, 0, 0, 0, 0x70);
-			int f = sw_d(&c, 20);
-			int tw = gutil_font_width(rows[k], f);
-			uint8_t ink = enabled ? 0xFF : 0xA0;
-			gutil_text_rgb(r.x + (r.w - tw) / 2, r.y + (r.h - f) / 2, rows[k], f,
-						   true, ink, ink, enabled && focused ? 0xA0 : ink);
+			gutil_menu_row_draw(&(struct gutil_button_bounds) {r.x, r.y, r.w, r.h},
+								rows[k], enabled, enabled && modal_row == k);
 		}
 	}
 
-	/* The cursor stays visible over the modal: the modal's rows are pointer
-	 * targets. */
+	/* The cursor stays visible over the card: its rows are pointer targets. */
 	if(pointer_available) {
 		gfx_bind_texture(&texture_pointer);
 		gutil_texquad_rt_any(pointer_x, pointer_y, glm_rad(pointer_angle), 0,
@@ -2888,6 +3041,39 @@ int screen_sworld_test_row(size_t idx, const char** name, const char** directory
 	return (int)e->state;
 }
 
+void screen_sworld_test_row_meta(size_t idx, char* out, size_t cap) {
+	assert(worlds && idx < screen_sworld_count());
+	sworld_meta_text((const struct world_option*)worlds->data + idx, out, cap);
+}
+
+/* DESIGN-GAPS-2: the row's right-hand words as drawn ("Survival  5 Nov
+ * 2026", the convert tag, a truthful state), the strip's count, and the
+ * box / strip rectangles the render paints. Read-only. */
+void screen_sworld_test_row_right(size_t idx, char* out, size_t cap);
+void screen_sworld_test_row_right(size_t idx, char* out, size_t cap) {
+	uint8_t ink[3];
+	assert(worlds && idx < screen_sworld_count());
+	sworld_row_right_text((const struct world_option*)worlds->data + idx, out,
+						  cap, ink);
+}
+/* Is `button` (an enum sworld_button id) enabled right now? */
+bool screen_sworld_test_button_enabled(int button);
+bool screen_sworld_test_button_enabled(int button) {
+	return sworld_button_enabled(button);
+}
+void screen_sworld_test_count(char* out, size_t cap);
+void screen_sworld_test_count(char* out, size_t cap) {
+	sworld_count_text(out, cap);
+}
+void screen_sworld_test_box(int width, int height, int box[4], int strip[4]);
+void screen_sworld_test_box(int width, int height, int box[4], int strip[4]) {
+	struct sworld_canvas c = sworld_canvas_of(width, height);
+	struct fep_rect panel = sworld_panel_rect(width, height);
+	box[0] = panel.x; box[1] = panel.y; box[2] = panel.w; box[3] = panel.h;
+	strip[0] = sw_x(&c, SW_STRIP_X); strip[1] = sw_d(&c, SW_STRIP_Y);
+	strip[2] = sw_d(&c, SW_STRIP_W); strip[3] = sw_d(&c, SW_STRIP_H);
+}
+
 bool screen_sworld_test_row_creative(size_t idx) {
 	if(!worlds || idx >= screen_sworld_count())
 		return false;
@@ -2902,9 +3088,9 @@ size_t screen_sworld_test_next_selection(size_t cur, size_t count, bool up, bool
  * viewport offset a page role moves, and the row a page role must NOT lose.
  * Nothing here changes state. */
 int screen_sworld_test_scroll(void) {
-	/* The screen-local page offset in canvas pixels: page index times the
-	 * page height (4 rows of 48). Zero on the first page. */
-	return (int)(page_first / SW_ROWS_VISIBLE) * SW_ROWS_VISIBLE * SW_ROW_PITCH;
+	/* The list window's offset in canvas pixels: first visible row times the
+	 * row pitch (UI card 04: the window follows the selection). */
+	return (int)page_first * SW_ROW_PITCH;
 }
 
 size_t screen_sworld_test_gui_selection(void) { return gui_selection; }
@@ -2975,6 +3161,37 @@ int screen_sworld_test_row_target(size_t row) {
 	return SWORLD_TARGET_ROW(row);
 }
 
+/* UI card 04: the drawn (== hit) rect of a target id (a control, or
+ * SWORLD_TARGET_ROW(i)), or of World options card row `k` when `modal` is
+ * set; false for a target with no rect (Prev / Next, a row outside the list
+ * window). Read-only. */
+bool screen_sworld_test_target_rect(int target, bool modal, int* x, int* y,
+									int* w, int* h) {
+	int width = gfx_width(), height = gfx_height();
+	struct fep_rect r = modal ? sworld_modal_row_rect(width, height, target)
+		: sworld_target_is_row(target)
+		? sworld_row_rect(width, height, (size_t)(target - SWORLD_BUTTON_COUNT))
+		: sworld_button_rect_fep(width, height, target);
+	if(x) *x = r.x;
+	if(y) *y = r.y;
+	if(w) *w = r.w;
+	if(h) *h = r.h;
+	return r.w > 0 && r.h > 0;
+}
+
+/* UI card 04: the hint row's labels as render2D lays them out, in draw
+ * order. */
+int screen_sworld_test_hint_labels(const char** labels, int cap) {
+	struct gutil_hint_row row;
+	if(!sworld_hint_row(gfx_width(), gfx_height(), &row))
+		return 0;
+	int n = 0;
+	for(int k = 0; k < row.count && n < cap; k++)
+		labels[n++] = row.cells[k].label;
+	return n;
+}
+size_t screen_sworld_test_window_first(void) { return page_first; }
+
 /* WHICH world a Delete armed (push-0921 A15). sworld_delete_path is what
  * sworld_delete_confirmed would erase on YES, so this is the delete's TARGET
  * stated as the thing that would actually be destroyed -- a stronger claim
@@ -3019,6 +3236,16 @@ bool screen_sworld_test_reserve_directory(const char* saves_path,
 	}
 	string_clear(directory);
 	return ok;
+}
+
+bool screen_sworld_test_delete_begin(const char* path) {
+	return sworld_delete_begin(&sworld_delete_job, path);
+}
+size_t screen_sworld_test_delete_step(size_t budget, bool* active, bool* failed) {
+	size_t work = sworld_delete_step(&sworld_delete_job, budget);
+	*active = sworld_delete_job.top != NULL;
+	*failed = sworld_delete_job.failed;
+	return work;
 }
 
 void screen_sworld_test_delete_tree(const char* path) {

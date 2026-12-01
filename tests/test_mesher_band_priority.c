@@ -58,12 +58,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "block/blocks.h"
 #include "block/blocks_data.h"
 #include "chunk.h"
 #include "chunk_mesher.h"
+#include "game/game_state.h"
 #include "network/client_interface.h"
 #include "platform/displaylist.h"
 #include "platform/thread.h"
@@ -227,6 +229,131 @@ static void test_urgent_residency(void) {
 	}
 	puts("R3 PASS: urgency retired once on eviction, replacement, unload-all "
 		 "and shutdown; stale worker completion preserves replacement urgency");
+}
+
+/* F2: NetClientHandler.handleMapChunk -> World.setChunkData marks dirty
+ * renderers; RenderGlobal.updateRenderers submits them without requiring four
+ * neighbouring columns (Beta 1.7.3 client decompile, lines 294-297/925-1032).
+ * The local batching optimization must not delay online edge columns. */
+/* The same bulk installer used by clin_chunk for remote CRPC_CHUNK. */
+static void install_online_column(w_coord_t x, w_coord_t z) {
+	static uint8_t ids[16 * 16 * 128], nibble[16 * 16 * 64];
+	static uint8_t sky[16 * 16 * 64], height[256], tint[256];
+	memset(ids, 0, sizeof ids);
+	memset(sky, 0xff, sizeof sky);
+	memset(height, YF + 1, sizeof height);
+	for(int lx = 0; lx < 16; lx++)
+		for(int lz = 0; lz < 16; lz++)
+			ids[(lx * 16 + lz) * 128 + YF] = BLOCK_STONE;
+	assert(gstate.remote_session);
+	assert(world_build_full_section(&w, x, z, ids, nibble, sky, nibble,
+		height, tint, tint));
+}
+
+static unsigned neighbour_mask(struct chunk* c) {
+	const enum side sides[4] = {SIDE_LEFT, SIDE_RIGHT, SIDE_FRONT, SIDE_BACK};
+	unsigned mask = 0;
+	for(unsigned i = 0; i < 4; i++)
+		if(world_find_chunk_neighbour(c->world, c, sides[i])) mask |= 1u << i;
+	return mask;
+}
+
+static void test_remote_first_mesh(void) {
+	struct chunk* c = build_scene_at(CHUNK_SIZE * 400, CHUNK_SIZE * 400, 2);
+	assert(c && !c->first_meshed && c->lod == 0);
+	assert(!world_find_chunk_neighbour(&w, c, SIDE_LEFT));
+	assert(!world_find_chunk_neighbour(&w, c, SIDE_RIGHT));
+	assert(!world_find_chunk_neighbour(&w, c, SIDE_FRONT));
+	assert(!world_find_chunk_neighbour(&w, c, SIDE_BACK));
+
+	gstate.remote_session = false;
+	for(int check = 0; check < 30; check++)
+		assert(!chunk_check_built(c) && !c->mesh_in_flight);
+	assert(c->neighbour_wait == 30);
+	assert(chunk_check_built(c) && wait_for_mesh(c));
+
+	uint8_t* data[CHUNK_MESH_LISTS] = {0};
+	size_t bytes[CHUNK_MESH_LISTS] = {0};
+	size_t indices[CHUNK_MESH_LISTS] = {0};
+	bool has[CHUNK_MESH_LISTS], tinted[CHUNK_MESH_LISTS];
+	uint8_t reachable[sizeof(c->reachable)];
+	memcpy(reachable, c->reachable, sizeof(reachable));
+	for(int k = 0; k < CHUNK_MESH_LISTS; k++) {
+		has[k] = c->has_displist[k];
+		if(!has[k])
+			continue;
+		tinted[k] = c->mesh[k].tinted;
+		indices[k] = c->mesh[k].index;
+		bytes[k] = indices[k] * (tinted[k] ? 25u : 22u);
+		if(bytes[k]) {
+			data[k] = malloc(bytes[k]);
+			assert(data[k]);
+			memcpy(data[k], c->mesh[k].data, bytes[k]);
+		}
+	}
+	chunk_mesh_release(c);
+	c->first_meshed = false;
+	c->neighbour_wait = 0;
+	c->rebuild_displist = true;
+	chunk_mark_dirty(c);
+	gstate.remote_session = true;
+	bool sent = chunk_check_built(c);
+	if(!sent)
+		fprintf(stderr, "F2 FAIL: online first mesh refused; neighbour_wait=%u\n",
+			(unsigned)c->neighbour_wait);
+	assert(sent && c->mesh_in_flight && c->neighbour_wait == 0);
+	assert(wait_for_mesh(c));
+	for(int k = 0; k < CHUNK_MESH_LISTS; k++) {
+		assert(c->has_displist[k] == has[k]);
+		if(has[k]) {
+			assert(c->mesh[k].tinted == tinted[k]);
+			assert(c->mesh[k].index == indices[k]);
+			assert(!bytes[k] || !memcmp(data[k], c->mesh[k].data, bytes[k]));
+		}
+		free(data[k]);
+	}
+	assert(!memcmp(reachable, c->reachable, sizeof(reachable)));
+	/* A later neighbour still invalidates the already-visible border and
+	 * rebuilds through the normal worker. No update is suppressed. */
+	uint64_t isolated = mesh_fingerprint(c);
+	/* Direct chunk_check_built does not run world urgency retirement. */
+	if(c->mesh_urgent) {
+		c->mesh_urgent = false;
+		w.mesh_urgent_count--;
+	}
+	assert(!c->rebuild_displist && !c->mesh_urgent);
+	install_online_column(c->x + CHUNK_SIZE, c->z);
+	assert(c->rebuild_displist && c->mesh_urgent && c->first_meshed);
+	assert(neighbour_mask(c) == 2);
+	assert(chunk_check_built(c) && wait_for_mesh(c));
+	assert(mesh_fingerprint(c) != isolated); /* the shared stone border changed */
+	/* Installation during an in-flight job must leave another build pending. */
+	c->rebuild_displist = true;
+	assert(chunk_check_built(c) && c->mesh_in_flight);
+	install_online_column(c->x - CHUNK_SIZE, c->z);
+	assert(c->rebuild_displist && wait_for_mesh(c));
+	assert(c->rebuild_displist);
+	assert(chunk_check_built(c) && wait_for_mesh(c));
+	install_online_column(c->x, c->z - CHUNK_SIZE);
+	install_online_column(c->x, c->z + CHUNK_SIZE);
+	/* Test the ORIGINAL local predicate on online-installed interior sections:
+	 * no flag is missing, no column/section lookup mismatch, at every height. */
+	install_online_column(c->x, c->z);
+	gstate.remote_session = false;
+	for(int y = 0; y < WORLD_HEIGHT; y += CHUNK_SIZE) {
+		struct chunk* interior = world_find_chunk(&w, CHUNK_SIZE * 400, y,
+			CHUNK_SIZE * 400);
+		assert(interior && !interior->first_meshed);
+		unsigned mask = neighbour_mask(interior);
+		assert(mask == 15);
+		assert(chunk_check_built(interior) && wait_for_mesh(interior));
+		printf("F2 LOOKUP: online-installed interior (%d,%d,%d) mask=0x%x "
+			"local-predicate wait=%u\n", interior->x, interior->y, interior->z,
+			mask, (unsigned)interior->neighbour_wait);
+		assert(interior->neighbour_wait == 0);
+	}
+	puts("F2 PASS: local waits 30 checks; online submits on check 1; every "
+		"mesh byte/reachability bit equal; online column install rebuilds borders");
 }
 
 int main(void) {
@@ -557,6 +684,7 @@ int main(void) {
 		thread_msleep(1);
 	}
 
+	test_remote_first_mesh();
 	chunk_mesher_shutdown();
 	g_drain_run = 0;
 	thread_join(&drain);

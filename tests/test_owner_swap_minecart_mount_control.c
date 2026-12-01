@@ -28,7 +28,8 @@
  *            intent desired=false dismounts.
  *   red   -- the same at the guest (queue admission, mount with the guest
  *            body flagged riding, throttle) plus the other-rider refusal.
- *            WILL_FAIL until wired. */
+ *            RED on base (queue refusal); GREEN with MINECART-P2
+ *            (2026-11-11), which wires both verbs for the guest. */
 #include "support/owner_swap_harness.h"
 
 #define TEST_NAME "test_owner_swap_minecart_mount_control"
@@ -40,6 +41,16 @@ static struct server_rpc ride_intent(const struct server_local* s, uint32_t id,
 		.payload.minecart_ride_intent = {.entity_id = id,
 			.input_epoch = s->input_epoch_counter, .request_seq = ++ride_seq,
 			.desired_occupied = desired}};
+}
+/* MINECART-P2: the guest correlates its intent with its lifetime generation
+ * plus SRPC_GUEST_RIDE_EPOCH_BIT (it has no input-handoff epoch of its own). */
+static struct server_rpc guest_ride_intent(const struct server_local* s,
+	uint32_t id, bool desired) {
+	return (struct server_rpc) {.type = SRPC_MINECART_RIDE_INTENT,
+		.payload.minecart_ride_intent = {.entity_id = id,
+			.input_epoch = (uint32_t)s->guest_generation
+				| SRPC_GUEST_RIDE_EPOCH_BIT,
+			.request_seq = ++ride_seq, .desired_occupied = desired}};
 }
 static struct server_rpc control_tuple(const struct entity* cart, uint32_t seq,
 	uint32_t positive, uint32_t negative) {
@@ -126,7 +137,12 @@ static void case_red(void) {
 		"setup: host riding its own cart");
 
 	/* --- the guest mounts ITS cart -------------------------------------- */
-	struct server_rpc gmount = ride_intent(s, guest_cart->id, true);
+	/* A stale epoch (the host's) must not mount anything. */
+	struct server_rpc gstale = ride_intent(s, guest_cart->id, true);
+	(void)guest_send(s, &gstale);
+	check(empty_cart(guest_cart) && !g->riding_minecart,
+		"guest: an intent stamped with a foreign epoch is inert");
+	struct server_rpc gmount = guest_ride_intent(s, guest_cart->id, true);
 	check(guest_send(s, &gmount),
 		"queue: the guest's RIDE_INTENT is admitted by svin_rpc_send_from "
 		"[row #6: RED on base -- not in the slot-1 verb class]");
@@ -135,6 +151,10 @@ static void case_red(void) {
 		"guest: RIDE_INTENT desired=true mounts ITS cart with the guest body "
 		"flagged riding (EntityMinecart.interact for the interacting player)"
 		"  [row #6: RED on base]");
+	check(guest_cart->data.minecart.occupant_id == s->guest_entity_id
+		&& actor_ident_equal(guest_cart->data.minecart.rider_actor,
+			guest_ident(s)),
+		"guest: the cart records the GUEST's wire id and lifetime as rider");
 	check(occupied_by_host(host_cart) && h->riding_minecart,
 		"host: its own ride is untouched by the guest's intent");
 	check(!guest_cart->data.minecart.occupied
@@ -154,7 +174,31 @@ static void case_red(void) {
 		"host: the guest's throttle never lands on the host's cart");
 
 	/* --- other-rider refusal both ways ----------------------------------- */
-	struct server_rpc steal = ride_intent(s, host_cart->id, true);
+	struct server_rpc hcontrol = control_tuple(guest_cart, 2, 2, 0);
+	host_control(s, &hcontrol);
+	check(guest_cart->data.minecart.pending_throttle == 1,
+		"host: the host's throttle never lands on the guest's cart");
+	/* R26 (Sol) 2: nor may it CONSUME the guest's cumulative counters --
+	 * otherwise the guest's own (2,2,0) is discarded as already accepted. */
+	check(guest_cart->data.minecart.control_seq == 1
+		&& guest_cart->data.minecart.control_positive_steps == 1,
+		"host: a host tuple on the guest's cart leaves the guest's counters alone");
+	uint32_t gepoch = guest_cart->data.minecart.ride_epoch;
+	struct server_rpc hcorrupt = control_tuple(guest_cart, 9, 0, 0);
+	host_control(s, &hcorrupt);
+	check(guest_cart->data.minecart.ride_epoch == gepoch,
+		"host: a corrupt host tuple cannot re-epoch the guest's ride");
+	struct server_rpc gsecond = control_tuple(guest_cart, 2, 2, 0);
+	(void)guest_control(s, &gsecond);
+	check(guest_cart->data.minecart.pending_throttle == 2,
+		"guest: its own next tuple (2,2,0) still lands after the host's");
+	struct server_rpc gcontrol_host = control_tuple(host_cart, 1, 1, 0);
+	uint32_t host_epoch_before = host_cart->data.minecart.ride_epoch;
+	(void)guest_control(s, &gcontrol_host);
+	check(host_cart->data.minecart.pending_throttle == 0
+		&& host_cart->data.minecart.ride_epoch == host_epoch_before,
+		"guest: a tuple aimed at the HOST's cart neither pushes nor re-epochs it");
+	struct server_rpc steal = guest_ride_intent(s, host_cart->id, true);
 	(void)guest_send(s, &steal);
 	check(occupied_by_host(host_cart) && h->riding_minecart,
 		"guest: an intent on the cart the HOST rides is a no-op "
@@ -168,7 +212,7 @@ static void case_red(void) {
 	}
 
 	/* --- dismount --------------------------------------------------------- */
-	struct server_rpc gdismount = ride_intent(s, guest_cart->id, false);
+	struct server_rpc gdismount = guest_ride_intent(s, guest_cart->id, false);
 	(void)guest_send(s, &gdismount);
 	check(empty_cart(guest_cart) && !g->riding_minecart,
 		"guest: desired=false leaves ITS cart empty and the body not riding");

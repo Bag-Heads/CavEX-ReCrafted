@@ -63,5 +63,30 @@ void render_item_flat(struct item* item, struct item_data* stack, mat4 view,
 					  bool fullbright, enum render_item_env env);
 void render_item_block(struct item* item, struct item_data* stack, mat4 view,
 					   bool fullbright, enum render_item_env env);
+/* PUMPKIN-HEAD-PARITY: Beta RenderPlayer.renderSpecials' worn block (the
+ * pumpkin): unit block [0,1]^3 under `view`, given metadata (item damage),
+ * lit with the wearer's entity light. False when nothing was drawn. */
+bool render_item_block_worn(int id, uint8_t metadata, uint8_t light,
+							mat4 view);
+/* C35 r3 (R33 P2), C41: a falling block as Beta draws it
+ * (renderBlockFallingSand: render_item_falling_shape's faces and bounds, see
+ * render_item.c). False when nothing was drawn (no such falling id, or no
+ * 3D path). */
+bool render_item_falling_block(uint8_t id, mat4 view);
+
+/* C41 FALLTEX: what render_item_falling_block draws for a carried block id,
+ * per Beta side (0 bottom, 1 top, 2 -z, 3 +z, 4 -x, 5 +x, the order of
+ * RenderBlocks.renderBlockFallingSand): the CaveWii atlas cell of
+ * Beta's getBlockTextureFromSide(side), the static block bounds in 1/16
+ * block, and which texture the cells index (anim = texture_anim, the
+ * block's own `transparent` choice). Pure: no GX state. False for an id no
+ * falling entity can carry. */
+struct render_item_falling_shape {
+	uint8_t cell[6];
+	uint8_t min[3], max[3]; /* x, y, z in 1/16 block */
+	bool anim;
+};
+bool render_item_falling_shape(uint8_t id,
+							   struct render_item_falling_shape* out);
 
 #endif

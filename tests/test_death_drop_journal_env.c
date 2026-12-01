@@ -42,6 +42,8 @@
 #include "block/dispenser_logic.h"
 #include "entity/combat.h"
 #include "network/server_dispenser.h"
+#include "cNBT/nbt.h"
+#include "item/item_nbt.h"
 #include "item/items.h"
 #include "network/client_interface.h"
 #include "network/complex_block_archive.h"
@@ -96,6 +98,10 @@ static char s_fixture_WORLD_BATCH_LIVE[128];
 #define WORLD_BATCH_LIVE s_fixture_WORLD_BATCH_LIVE
 static char s_fixture_WORLD_BATCH_CUT[128];
 #define WORLD_BATCH_CUT s_fixture_WORLD_BATCH_CUT
+static char s_fixture_WORLD_TAGGED_LIVE[128];
+#define WORLD_TAGGED_LIVE s_fixture_WORLD_TAGGED_LIVE
+static char s_fixture_WORLD_TAGGED_CRASH[128];
+#define WORLD_TAGGED_CRASH s_fixture_WORLD_TAGGED_CRASH
 static volatile int drain_run = 1;
 static void* drain_client(void* unused) {
 	(void)unused;
@@ -181,10 +187,52 @@ static uint32_t journal_fixture_checksum(const uint8_t* bytes, size_t length) {
 	return hash;
 }
 
-/* Convert a just-written v3 journal into the exact v2 layout. This fixture
+static void rewrite_journal_checksum(uint8_t* bytes, size_t length) {
+	uint32_t checksum = journal_fixture_checksum(bytes, length - 4);
+	bytes[length - 4] = (uint8_t)(checksum >> 24);
+	bytes[length - 3] = (uint8_t)(checksum >> 16);
+	bytes[length - 2] = (uint8_t)(checksum >> 8);
+	bytes[length - 1] = (uint8_t)checksum;
+}
+
+/* C37: convert a just-written v4 journal whose stacks carry no tag (every
+ * tag length 0) into the exact v3 layout: v4 only inserted a u16 tag length
+ * after each record's and container slot's id/Count/Damage. */
+static void rewrite_current_journal_as_v3(const char* root) {
+	char path[256];
+	snprintf(path, sizeof(path), "%s/death_drops.dat", root);
+	uint8_t bytes[8192], out[8192];
+	FILE* f = fopen(path, "rb");
+	assert(f);
+	size_t length = fread(bytes, 1, sizeof(bytes), f);
+	assert(!ferror(f) && fgetc(f) == EOF && fclose(f) == 0);
+	assert(length >= 56 && bytes[4] == 0 && bytes[5] == 4);
+	size_t count = ((size_t)bytes[12] << 8) | bytes[13];
+	size_t slots = ((size_t)bytes[14] << 8) | bytes[15];
+	size_t at = 52, n = 52;
+	memcpy(out, bytes, 52);
+	out[5] = 3;
+	for(size_t i = 0; i < count + slots; i++) {
+		size_t tail = i < count ? 42 : 15;
+		memcpy(out + n, bytes + at, 5);
+		assert(bytes[at + 5] == 0 && bytes[at + 6] == 0);
+		memcpy(out + n + 5, bytes + at + 7, tail);
+		at += 7 + tail;
+		n += 5 + tail;
+	}
+	assert(at + 4 == length);
+	n += 4;
+	rewrite_journal_checksum(out, n);
+	f = fopen(path, "wb");
+	assert(f);
+	assert(fwrite(out, n, 1, f) == 1 && fclose(f) == 0);
+}
+
+/* Convert a just-written journal into the exact v2 layout. This fixture
  * proves old crash journals remain readable and, because v2 had no final
  * Player.Spawn fields, recovery preserves the existing personal spawn. */
 static void rewrite_current_journal_as_v2(const char* root) {
+	rewrite_current_journal_as_v3(root);
 	char path[256];
 	snprintf(path, sizeof(path), "%s/death_drops.dat", root);
 	uint8_t bytes[8192];
@@ -222,10 +270,11 @@ static void rewrite_first_v3_record_id(const char* root, uint16_t id) {
 	assert(f);
 	size_t length = fread(bytes, 1, sizeof(bytes), f);
 	assert(!ferror(f) && fgetc(f) == EOF && fclose(f) == 0);
-	/* v3 fixed header (39) + personal-spawn payload (13), then record[0].id. */
+	/* v3/v4 fixed header (39) + personal-spawn payload (13), then
+	 * record[0].id. */
 	const size_t record_offset = 52;
 	assert(length >= record_offset + 2 + 4);
-	assert(bytes[4] == 0 && bytes[5] == 3);
+	assert(bytes[4] == 0 && bytes[5] == 4);
 	bytes[record_offset] = (uint8_t)(id >> 8);
 	bytes[record_offset + 1] = (uint8_t)id;
 	uint32_t checksum = journal_fixture_checksum(bytes, length - 4);
@@ -1969,6 +2018,514 @@ static void test_nether_death_clears_obstructed_overworld_bed(void) {
 	puts("  death journal: obstructed archived bed clears durably on Overworld reload");
 }
 
+/* DEATHNBT: a player holding an imported item that carries extra NBT (a "tag"
+ * compound kept as a CaveWii template, nbt_record 1..254) and a pinned record
+ * (nbt_record 255) dies in the Nether. Beta drops every stack exactly once:
+ * EntityPlayer.onDeath -> inventory.dropAllItems (EntityPlayer.java:236-246,
+ * InventoryPlayer.java:398-416), and Beta's ItemStack holds only
+ * id/Count/Damage (ItemStack.java:95-108, :287-290), so nothing about extra NBT
+ * can stop a death. Before the fix death_drop_journal.c's item_slot_valid
+ * refused any nbt_record != 0, the PREPARED journal was never published, and
+ * the Respawn press failed forever: the player stayed dead in the Nether with
+ * the inventory still held. */
+static struct item_data tagged_sword(void) {
+	static const uint8_t raw[] = {
+		0x0A, 0x00, 0x00,
+		0x01, 0x00, 0x04, 'S', 'l', 'o', 't', 0x00,
+		0x02, 0x00, 0x02, 'i', 'd', 0x01, 0x14, /* 276 diamond sword */
+		0x01, 0x00, 0x05, 'C', 'o', 'u', 'n', 't', 0x01,
+		0x02, 0x00, 0x06, 'D', 'a', 'm', 'a', 'g', 'e', 0x00, 0x05,
+		0x0A, 0x00, 0x03, 't', 'a', 'g',
+		0x03, 0x00, 0x0A, 'R', 'e', 'p', 'a', 'i', 'r', 'C', 'o', 's', 't',
+		0x00, 0x00, 0x00, 0x02,
+		/* C37: a renamed item (tag.display.Name). */
+		0x0A, 0x00, 0x07, 'd', 'i', 's', 'p', 'l', 'a', 'y',
+		0x08, 0x00, 0x04, 'N', 'a', 'm', 'e', 0x00, 0x0C,
+		'N', 'e', 't', 'h', 'e', 'r', ' ', 'B', 'l', 'a', 'd', 'e',
+		0x00,
+		0x00,
+		0x00,
+	};
+	nbt_node* n = nbt_parse(raw, sizeof(raw));
+	assert(n);
+	struct item_data item = {.id = 276, .count = 1, .durability = 5};
+	item_nbt_capture(n, &item);
+	nbt_free(n);
+	assert(item.nbt_record != 0 && !item_data_pinned(&item));
+	return item;
+}
+
+/* C37: the stack's emitted Item compound (what entity_archive writes for an
+ * EntityItem, slot -1) still carries tag.display.Name "Nether Blade". */
+static bool item_has_name(const struct item_data* it) {
+	static const char name[] = "Nether Blade";
+	if(it->nbt_record == 0 || item_data_pinned(it))
+		return false;
+	nbt_node raw;
+	assert(item_nbt_emit(&raw, it, -1));
+	bool found = false;
+	const unsigned char* b = raw.payload.tag_byte_array.data;
+	size_t n = (size_t)raw.payload.tag_byte_array.length;
+	for(size_t i = 0; i + sizeof(name) - 1 <= n && !found; i++)
+		found = memcmp(b + i, name, sizeof(name) - 1) == 0;
+	free(raw.payload.tag_byte_array.data);
+	return found;
+}
+
+static void read_tagged_death_entities(const char* root, uint32_t tx,
+									   struct item_data out[3]) {
+	string_t name;
+	string_init_set_str(name, root);
+	struct region_archive region;
+	assert(region_archive_create(&region, name, 0, 0, WORLD_DIM_NETHER));
+	struct server_chunk chunk = {0};
+	struct chunk_tile_entities tile_entities = {0};
+	struct chunk_entities entities = {0};
+	assert(region_archive_get_chunk(
+		&region, 0, 0, &chunk, &tile_entities, &entities));
+	bool seen[3] = {false};
+	size_t count = 0;
+	for(size_t i = 0; i < entities.count; i++)
+		if(entities.entities[i].kind == ARCHIVED_ENTITY_ITEM
+		   && entities.entities[i].data.item.death_transaction == tx) {
+			size_t sequence = entities.entities[i].data.item.death_sequence;
+			assert(sequence < 3 && !seen[sequence]);
+			seen[sequence] = true;
+			out[sequence] = entities.entities[i].data.item.item;
+			count++;
+		}
+	assert(count == 3);
+	chunk_entities_free(&entities);
+	tile_entities_parse_free(&tile_entities);
+	free_chunk(&chunk);
+	region_archive_destroy(&region);
+	string_clear(name);
+}
+
+static void assert_tagged_death_drops(const struct item_data got[3],
+									  bool live) {
+	bool apple = false, sword = false, diamond = false;
+	for(size_t i = 0; i < 3; i++) {
+		const struct item_data* it = &got[i];
+		assert(!item_data_pinned(it));
+		if(it->id == ITEM_APPLE) {
+			assert(!apple && it->count == 7 && it->durability == 0);
+			apple = true;
+		} else if(it->id == 276) {
+			assert(!sword && it->count == 1 && it->durability == 5);
+			/* Live: the entity keeps the imported template exactly as an
+			 * Overworld death drop does (entity_archive add_item emits it).
+			 * C37: a crash replay keeps it too (journal v4 tag bytes). */
+			(void)live;
+			if(!item_has_name(it))
+				fprintf(stderr, "  C37 %s replay: sword nbt_record=%u, Name lost\n",
+					   live ? "live" : "crash", (unsigned)it->nbt_record);
+			assert(item_has_name(it));
+			sword = true;
+		} else if(it->id == ITEM_DIAMOND) {
+			assert(!diamond && it->count == 3 && it->durability == 0);
+			diamond = true;
+		} else {
+			assert(!"unexpected death drop");
+		}
+	}
+	assert(apple && sword && diamond);
+}
+
+static void setup_tagged_death(struct server_local* server, const char* root) {
+	remove_world_files(root);
+	make_world_dirs(root);
+	create_level_with_hotbar(root, ITEM_APPLE);
+	init_server(server, root);
+	inventory_set_slot(&server->player.inventory, INVENTORY_SLOT_HOTBAR + 1,
+					   tagged_sword());
+	inventory_set_slot(
+		&server->player.inventory, INVENTORY_SLOT_MAIN + 4,
+		(struct item_data) {.id = ITEM_DIAMOND, .count = 3,
+							.nbt_record = UINT8_MAX});
+	assert(server_local_set_player_health(server, 0));
+	assert(server->player.health <= 0);
+	bool respawned = server_local_respawn_request(server);
+	printf("  DEATHNBT respawn_request=%d journal=%p\n", (int)respawned,
+		   (void*)server->death_drop_journal);
+	assert(respawned);
+	assert(server->death_drop_active && server->death_drop_journal);
+	assert(server->death_drop_journal->count == 3);
+	for(size_t i = 0; i < INVENTORY_SIZE; i++)
+		assert(server->player.inventory.items[i].id == 0);
+}
+
+static void test_tagged_and_pinned_items_drop_once(void) {
+	/* Live path: no crash. */
+	struct server_local server;
+	setup_tagged_death(&server, WORLD_TAGGED_LIVE);
+	uint32_t tx = server.death_drop_journal->transaction_id;
+	assert(server_local_test_death_world_reload(&server));
+	assert(!server.death_drop_active);
+	discard_server(&server);
+	assert(!file_exists(test_fixture_join(WORLD_TAGGED_LIVE,
+										  "/death_drops.dat")));
+	assert_level_inventory_empty(WORLD_TAGGED_LIVE);
+	struct item_data got[3] = {{0}};
+	read_tagged_death_entities(WORLD_TAGGED_LIVE, tx, got);
+	assert_tagged_death_drops(got, true);
+
+	/* Crash after PREPARED, before any checkpoint: startup recovery replays
+	 * the journal once. */
+	setup_tagged_death(&server, WORLD_TAGGED_CRASH);
+	tx = server.death_drop_journal->transaction_id;
+	discard_server(&server);
+	string_t name;
+	string_init_set_str(name, WORLD_TAGGED_CRASH);
+	struct level_archive level;
+	assert(level_archive_create(&level, name));
+	assert(death_drop_recover_if_needed(name, &level));
+	level_archive_destroy(&level);
+	string_clear(name);
+	assert(!file_exists(test_fixture_join(WORLD_TAGGED_CRASH,
+										  "/death_drops.dat")));
+	assert_level_inventory_empty(WORLD_TAGGED_CRASH);
+	memset(got, 0, sizeof(got));
+	read_tagged_death_entities(WORLD_TAGGED_CRASH, tx, got);
+	assert_tagged_death_drops(got, false);
+	puts("  death journal: tagged + pinned items never refuse a Nether death;"
+		 " each drops exactly once (live and crash replay)");
+}
+
+/* C37: journal v4 tag bytes. Normal stores/loads, old versions, oversize and
+ * unknown records, a torn file and a lying tag length. */
+static struct death_drop_journal* tag_journal(struct item_data item,
+											  bool container) {
+	struct death_drop_journal* j = death_drop_journal_alloc();
+	assert(j);
+	j->phase = DEATH_DROP_JOURNAL_PREPARED;
+	j->transaction_id = UINT32_C(0x0C370001);
+	j->source_dimension = WORLD_DIM_NETHER;
+	j->final_position[0] = 8.5F;
+	j->final_position[1] = 70.0F;
+	j->final_position[2] = 8.5F;
+	j->final_dimension = WORLD_DIM_OVERWORLD;
+	j->final_health = MAX_PLAYER_HEALTH;
+	j->final_player_spawn_known = true;
+	j->count = 1;
+	j->records[0] = (struct death_drop_record) {
+		.item = item,
+		.pos = {8.5F, 70.0F, 8.5F},
+		.provenance = {
+			.kind = DEATH_DROP_OWNER_PLAYER_SLOT,
+			.window = WINDOWC_INVENTORY,
+			.slot = INVENTORY_SLOT_HOTBAR,
+		},
+	};
+	if(container) {
+		j->container_count = 1;
+		j->container_slots[0] = (struct death_drop_container_slot) {
+			.item = item,
+			.window = WINDOWC_CHEST,
+			.owner_slot = 2,
+			.owner_x = 8,
+			.owner_y = 70,
+			.owner_z = 8,
+		};
+	}
+	return j;
+}
+
+static size_t journal_file_bytes(const char* root, uint8_t* out,
+								 size_t capacity) {
+	char path[256];
+	snprintf(path, sizeof(path), "%s/death_drops.dat", root);
+	FILE* f = fopen(path, "rb");
+	assert(f);
+	size_t length = fread(out, 1, capacity, f);
+	assert(!ferror(f) && fgetc(f) == EOF && fclose(f) == 0);
+	return length;
+}
+
+static void journal_file_write(const char* root, const uint8_t* bytes,
+							   size_t length) {
+	char path[256];
+	snprintf(path, sizeof(path), "%s/death_drops.dat", root);
+	FILE* f = fopen(path, "wb");
+	assert(f);
+	assert(fwrite(bytes, length, 1, f) == 1 && fclose(f) == 0);
+}
+
+/* C37 r2 (Sol R34): a named sword with the same id/Count/Damage as A but
+ * its own tag.display.Name. */
+static struct item_data named_sword(const char* label) {
+	uint8_t raw[192];
+	size_t n = 0, len = strlen(label);
+	static const uint8_t head[] = {
+		0x0A, 0x00, 0x00,
+		0x01, 0x00, 0x04, 'S', 'l', 'o', 't', 0x00,
+		0x02, 0x00, 0x02, 'i', 'd', 0x01, 0x14,
+		0x01, 0x00, 0x05, 'C', 'o', 'u', 'n', 't', 0x01,
+		0x02, 0x00, 0x06, 'D', 'a', 'm', 'a', 'g', 'e', 0x00, 0x05,
+		0x0A, 0x00, 0x03, 't', 'a', 'g',
+		0x0A, 0x00, 0x07, 'd', 'i', 's', 'p', 'l', 'a', 'y',
+		0x08, 0x00, 0x04, 'N', 'a', 'm', 'e',
+	};
+	assert(len < 64);
+	memcpy(raw, head, sizeof(head));
+	n = sizeof(head);
+	raw[n++] = 0x00;
+	raw[n++] = (uint8_t)len;
+	memcpy(raw + n, label, len);
+	n += len;
+	raw[n++] = 0x00; /* display */
+	raw[n++] = 0x00; /* tag */
+	raw[n++] = 0x00; /* root */
+	nbt_node* node = nbt_parse(raw, n);
+	assert(node);
+	struct item_data item = {.id = 276, .count = 1, .durability = 5};
+	item_nbt_capture(node, &item);
+	nbt_free(node);
+	assert(item.nbt_record != 0 && !item_data_pinned(&item));
+	return item;
+}
+
+static bool item_has_label(const struct item_data* it, const char* label) {
+	if(it->nbt_record == 0 || item_data_pinned(it))
+		return false;
+	nbt_node raw;
+	assert(item_nbt_emit(&raw, it, -1));
+	size_t len = strlen(label);
+	bool found = false;
+	const unsigned char* b = raw.payload.tag_byte_array.data;
+	size_t n = (size_t)raw.payload.tag_byte_array.length;
+	for(size_t i = 0; i + len <= n && !found; i++)
+		found = memcmp(b + i, label, len) == 0;
+	free(raw.payload.tag_byte_array.data);
+	return found;
+}
+
+/* Sol R34 scenario: named swords A and B (identical id/Count/Damage) are
+ * swapped between an open chest and the hotbar; iron-chest clicks leave
+ * backing storage unchanged until close (inventory_iron_chest.c:45,123), so
+ * the durable chest still holds A, the journal's post-close slot holds B and
+ * the death drop is A. Crash after PREPARED, before the post-close
+ * checkpoint. Recovery must write B into the chest (A drops once), not keep
+ * A because the scalars match. */
+static void test_tagged_container_swap_replay(void) {
+	const char* root = WORLD_TAGGED_CRASH;
+	string_t name;
+	string_init_set_str(name, root);
+	struct item_data a = tagged_sword();
+	struct item_data b = named_sword("Blade Two B");
+	assert(b.nbt_record != a.nbt_record && item_has_label(&a, "Nether Blade")
+		   && item_has_label(&b, "Blade Two B"));
+	const int32_t cx = 4, cy = 70, cz = 4;
+
+	struct region_archive region;
+	assert(region_archive_create(&region, name, 0, 0, WORLD_DIM_NETHER));
+	struct server_chunk chunk = {0};
+	struct chunk_tile_entities tes = {0};
+	struct chunk_entities entities = {0};
+	assert(region_archive_get_chunk(&region, 0, 0, &chunk, &tes, &entities));
+	struct te_chest* grown
+		= realloc(tes.chests, sizeof(*grown) * (size_t)(tes.n_chest + 1));
+	assert(grown);
+	tes.chests = grown;
+	memset(&tes.chests[tes.n_chest], 0, sizeof(*grown));
+	tes.chests[tes.n_chest].x = cx;
+	tes.chests[tes.n_chest].y = cy;
+	tes.chests[tes.n_chest].z = cz;
+	tes.chests[tes.n_chest].items[2] = a;
+	tes.n_chest++;
+	assert(region_archive_set_chunk(&region, 0, 0, &chunk, &tes, &entities));
+	assert(region_archive_sync(&region));
+	chunk_entities_free(&entities);
+	tile_entities_parse_free(&tes);
+	free_chunk(&chunk);
+	region_archive_destroy(&region);
+
+	struct death_drop_journal* j = tag_journal(a, true);
+	j->transaction_id = UINT32_C(0x0C370002);
+	j->records[0].pos[0] = 4.5F;
+	j->records[0].pos[2] = 4.5F;
+	j->container_slots[0].item = b;
+	j->container_slots[0].owner_x = cx;
+	j->container_slots[0].owner_y = cy;
+	j->container_slots[0].owner_z = cz;
+	assert(death_drop_journal_store(name, j)
+		   == DEATH_DROP_JOURNAL_STORE_DURABLE);
+	death_drop_journal_free(j);
+	struct level_archive level;
+	assert(level_archive_create(&level, name));
+	assert(death_drop_recover_if_needed(name, &level));
+	level_archive_destroy(&level);
+	assert(!file_exists(test_fixture_join(root, "/death_drops.dat")));
+
+	assert(region_archive_create(&region, name, 0, 0, WORLD_DIM_NETHER));
+	memset(&chunk, 0, sizeof(chunk));
+	memset(&tes, 0, sizeof(tes));
+	memset(&entities, 0, sizeof(entities));
+	assert(region_archive_get_chunk(&region, 0, 0, &chunk, &tes, &entities));
+	bool chest_seen = false;
+	for(int k = 0; k < tes.n_chest; k++)
+		if(tes.chests[k].x == cx && tes.chests[k].y == cy
+		   && tes.chests[k].z == cz) {
+			const struct item_data* slot = &tes.chests[k].items[2];
+			if(!item_has_label(slot, "Blade Two B"))
+				fprintf(stderr, "  C37r2 chest slot 2: record=%u keeps %s\n",
+						(unsigned)slot->nbt_record,
+						item_has_label(slot, "Nether Blade") ? "A" : "?");
+			assert(slot->id == 276 && slot->count == 1
+				   && slot->durability == 5);
+			assert(item_has_label(slot, "Blade Two B"));
+			assert(!item_has_label(slot, "Nether Blade"));
+			chest_seen = true;
+		}
+	assert(chest_seen);
+	size_t drops = 0;
+	for(size_t i = 0; i < entities.count; i++)
+		if(entities.entities[i].kind == ARCHIVED_ENTITY_ITEM
+		   && entities.entities[i].data.item.death_transaction
+			   == UINT32_C(0x0C370002)) {
+			assert(item_has_label(&entities.entities[i].data.item.item,
+								  "Nether Blade"));
+			drops++;
+		}
+	assert(drops == 1);
+	chunk_entities_free(&entities);
+	tile_entities_parse_free(&tes);
+	free_chunk(&chunk);
+	region_archive_destroy(&region);
+	string_clear(name);
+	puts("  death journal: swapped same-scalar named stacks replay by tag"
+		 " (chest gets B, A drops once)");
+}
+
+static void test_journal_tags_versions_and_fallbacks(void) {
+	const char* root = WORLD_TAGGED_CRASH;
+	string_t name;
+	string_init_set_str(name, root);
+	struct item_data sword = tagged_sword();
+	struct item_data plain = sword;
+	plain.nbt_record = 0;
+	static uint8_t tagged_bytes[8192], plain_bytes[8192], bytes[8192];
+
+	/* Untagged stack: today's bytes plus one zero u16 per stack. */
+	struct death_drop_journal* j = tag_journal(plain, true);
+	assert(death_drop_journal_store(name, j)
+		   == DEATH_DROP_JOURNAL_STORE_DURABLE);
+	size_t plain_len = journal_file_bytes(root, plain_bytes,
+										  sizeof(plain_bytes));
+	death_drop_journal_free(j);
+
+	/* Tagged record and container slot: bytes kept in the file; plain load
+	 * writes no template and returns Beta's form; load_tags re-interns the
+	 * very same template (same handle, Name intact). */
+	unsigned fallbacks = death_drop_journal_tag_fallbacks();
+	j = tag_journal(sword, true);
+	assert(death_drop_journal_store(name, j)
+		   == DEATH_DROP_JOURNAL_STORE_DURABLE);
+	size_t tagged_len = journal_file_bytes(root, tagged_bytes,
+										   sizeof(tagged_bytes));
+	assert(tagged_len > plain_len + 2 * 40);
+	assert(death_drop_journal_tag_fallbacks() == fallbacks);
+	unsigned templates = item_nbt_templates();
+	assert(death_drop_journal_load(name, j) == DEATH_DROP_JOURNAL_LOAD_OK);
+	assert(j->records[0].item.nbt_record == 0
+		   && j->container_slots[0].item.nbt_record == 0);
+	assert(death_drop_journal_load_tags(name, j)
+		   == DEATH_DROP_JOURNAL_LOAD_OK);
+	assert(item_nbt_templates() == templates);
+	assert(j->records[0].item.nbt_record == sword.nbt_record
+		   && j->container_slots[0].item.nbt_record == sword.nbt_record);
+	assert(item_has_name(&j->records[0].item)
+		   && item_has_name(&j->container_slots[0].item));
+	assert(j->records[0].item.id == 276 && j->records[0].item.count == 1
+		   && j->records[0].item.durability == 5);
+	death_drop_journal_free(j);
+
+	/* Old version: a v3 journal (no tag field) replays exactly as before. */
+	j = tag_journal(plain, true);
+	assert(death_drop_journal_store(name, j)
+		   == DEATH_DROP_JOURNAL_STORE_DURABLE);
+	rewrite_current_journal_as_v3(root);
+	struct death_drop_journal* v3 = death_drop_journal_alloc();
+	assert(v3);
+	assert(death_drop_journal_load_tags(name, v3)
+		   == DEATH_DROP_JOURNAL_LOAD_OK);
+	assert(v3->count == 1 && v3->container_count == 1
+		   && v3->records[0].item.id == 276
+		   && v3->records[0].item.count == 1
+		   && v3->records[0].item.durability == 5
+		   && v3->records[0].item.nbt_record == 0
+		   && v3->container_slots[0].item.nbt_record == 0
+		   && v3->final_player_spawn_known);
+	death_drop_journal_free(v3);
+	death_drop_journal_free(j);
+
+	/* Oversize (store cap lowered below this template) and an unknown
+	 * record: written in Beta's form, byte-identical to the plain journal,
+	 * and counted -- never silently. */
+	death_drop_journal_test_set_tag_cap(8);
+	fallbacks = death_drop_journal_tag_fallbacks();
+	j = tag_journal(sword, true);
+	assert(death_drop_journal_store(name, j)
+		   == DEATH_DROP_JOURNAL_STORE_DURABLE);
+	assert(death_drop_journal_tag_fallbacks() == fallbacks + 2);
+	size_t len = journal_file_bytes(root, bytes, sizeof(bytes));
+	assert(len == plain_len && memcmp(bytes, plain_bytes, len) == 0);
+	assert(death_drop_journal_load_tags(name, j)
+		   == DEATH_DROP_JOURNAL_LOAD_OK);
+	assert(j->records[0].item.nbt_record == 0
+		   && j->container_slots[0].item.nbt_record == 0);
+	death_drop_journal_free(j);
+	death_drop_journal_test_set_tag_cap(DEATH_DROP_JOURNAL_MAX_TAG_BYTES);
+	assert(item_nbt_templates() < 254);
+	struct item_data unknown = plain;
+	unknown.nbt_record = 254;
+	j = tag_journal(unknown, false);
+	fallbacks = death_drop_journal_tag_fallbacks();
+	assert(death_drop_journal_store(name, j)
+		   == DEATH_DROP_JOURNAL_STORE_DURABLE);
+	assert(death_drop_journal_tag_fallbacks() == fallbacks + 1);
+	assert(death_drop_journal_load_tags(name, j)
+		   == DEATH_DROP_JOURNAL_LOAD_OK);
+	assert(j->records[0].item.nbt_record == 0);
+	death_drop_journal_free(j);
+	/* Pinned: today's form, not a fallback. */
+	struct item_data pinned = plain;
+	pinned.nbt_record = UINT8_MAX;
+	j = tag_journal(pinned, true);
+	fallbacks = death_drop_journal_tag_fallbacks();
+	assert(death_drop_journal_store(name, j)
+		   == DEATH_DROP_JOURNAL_STORE_DURABLE);
+	assert(death_drop_journal_tag_fallbacks() == fallbacks);
+	len = journal_file_bytes(root, bytes, sizeof(bytes));
+	assert(len == plain_len && memcmp(bytes, plain_bytes, len) == 0);
+	death_drop_journal_free(j);
+
+	/* Torn: a tagged journal cut short is an error, never a guess; recovery
+	 * refuses and leaves the journal for the next attempt. */
+	journal_file_write(root, tagged_bytes, tagged_len - 9);
+	j = death_drop_journal_alloc();
+	assert(j);
+	assert(death_drop_journal_load_tags(name, j)
+		   == DEATH_DROP_JOURNAL_LOAD_ERROR);
+	struct level_archive level;
+	assert(level_archive_create(&level, name));
+	assert(!death_drop_recover_if_needed(name, &level));
+	level_archive_destroy(&level);
+	assert(file_exists(test_fixture_join(root, "/death_drops.dat")));
+	/* A checksum-valid tag length above the cap is corruption too. */
+	memcpy(bytes, tagged_bytes, tagged_len);
+	bytes[52 + 5] = 0x01;
+	bytes[52 + 6] = 0x01;
+	rewrite_journal_checksum(bytes, tagged_len);
+	journal_file_write(root, bytes, tagged_len);
+	assert(death_drop_journal_load(name, j) == DEATH_DROP_JOURNAL_LOAD_ERROR);
+	death_drop_journal_free(j);
+	assert(death_drop_journal_remove(name));
+	string_clear(name);
+	puts("  death journal: v4 tags round-trip; v3 replays as before; oversize/"
+		 "unknown fall back counted; torn/lying tag refused");
+}
+
 int main(void) {
 	test_fixture_dir("test_death_drop_journal_a", s_fixture_WORLD_A, sizeof s_fixture_WORLD_A);
 	test_fixture_dir("test_death_drop_journal_b", s_fixture_WORLD_B, sizeof s_fixture_WORLD_B);
@@ -1989,6 +2546,8 @@ int main(void) {
 	test_fixture_dir("test_death_drop_journal_q", s_fixture_WORLD_DISPENSER_REPLAY, sizeof s_fixture_WORLD_DISPENSER_REPLAY);
 	test_fixture_dir("test_death_drop_journal_r", s_fixture_WORLD_BATCH_LIVE, sizeof s_fixture_WORLD_BATCH_LIVE);
 	test_fixture_dir("test_death_drop_journal_s", s_fixture_WORLD_BATCH_CUT, sizeof s_fixture_WORLD_BATCH_CUT);
+	test_fixture_dir("test_death_drop_journal_t", s_fixture_WORLD_TAGGED_LIVE, sizeof s_fixture_WORLD_TAGGED_LIVE);
+	test_fixture_dir("test_death_drop_journal_u", s_fixture_WORLD_TAGGED_CRASH, sizeof s_fixture_WORLD_TAGGED_CRASH);
 	assert(clin_init());
 	assert(svin_init());
 	blocks_init();
@@ -2014,6 +2573,9 @@ int main(void) {
 	test_nether_death_resolves_saved_overworld_bed();
 	test_nether_death_clears_obstructed_overworld_bed();
 	test_dispenser_death_commits_and_replays();
+	test_tagged_and_pinned_items_drop_once();
+	test_journal_tags_versions_and_fallbacks();
+	test_tagged_container_swap_replay();
 	drain_run = 0;
 	thread_join(&drain);
 	const char* worlds[] = {
@@ -2026,6 +2588,8 @@ int main(void) {
 		WORLD_DISPENSER_LIVE,
 		WORLD_DISPENSER_REPLAY,
 		WORLD_BATCH_LIVE,
+		WORLD_TAGGED_LIVE,
+		WORLD_TAGGED_CRASH,
 	};
 	for(size_t i = 0; i < sizeof(worlds) / sizeof(worlds[0]); i++)
 		remove_world_dirs(worlds[i]);

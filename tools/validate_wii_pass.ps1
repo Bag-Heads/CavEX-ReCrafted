@@ -1,7 +1,7 @@
 param(
     [string]$PassPath = "",
     [string]$ExpectedRunId = "",
-    [ValidateSet("heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","menus_dwell_creative","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","")]
+    [ValidateSet("heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","menus_dwell_creative","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m","")]
     [string]$ExpectedProfile = "",
     [string]$ExpectedBuild = "",
     [Alias("cw-vehicle-kind")]
@@ -21,8 +21,14 @@ function Get-BuildStampHash {
     # while the expected stamp is recomputed at VALIDATE time, so full equality
     # spuriously failed any build that crossed midnight before its run
     # (mirrors build_stamp_hash in tools/wii_telemetry_server.py).
+    # MEM1-HEADROOM R126: a variant suffix after the date (-dev, -testprof) is
+    # identity and is KEPT; only the date is dropped, so a shipping and a
+    # -testprof .dol of the same SHA never compare equal.
     param([string]$Stamp)
     if([string]::IsNullOrEmpty($Stamp)) { return "" }
+    if($Stamp -cmatch '^(.*)_[0-9]{2}\.[0-9]{2}((?:-[A-Za-z][A-Za-z0-9]*)*)$') {
+        return $Matches[1] + $Matches[2]
+    }
     $i = $Stamp.LastIndexOf("_")
     if($i -gt 0) { return $Stamp.Substring(0, $i) }
     return $Stamp
@@ -35,7 +41,7 @@ function Test-BuildStampsMatch {
     param([string]$Actual, [string]$Expected)
     $a = Get-BuildStampHash $Actual
     $e = Get-BuildStampHash $Expected
-    if($a -in @("", "nogit") -or $e -in @("", "nogit")) {
+    if(($a -split "-", 2)[0] -in @("", "nogit") -or ($e -split "-", 2)[0] -in @("", "nogit")) {
         return ([string]$Actual) -eq ([string]$Expected)
     }
     return $a -eq $e
@@ -54,6 +60,10 @@ function Get-MinHeartbeatsForProfile {
         "pool_selftest_3m" { return 30 }
         # Matches wii_telemetry_server.py PROFILES["save_reload_3m"]["min_hb"].
         "save_reload_3m" { return 30 }
+        # Matches wii_telemetry_server.py PROFILES["split_menus_perf_5m"]["min_hb"].
+        "split_menus_perf_5m" { return 60 }
+        # Matches wii_telemetry_server.py PROFILES["pickup_reload_3m"]["min_hb"].
+        "pickup_reload_3m" { return 20 }
         "split_regrow_8m" { return 300 }
         # Matches wii_telemetry_server.py PROFILES["split_offer_piston_2m"]["min_hb"].
         "split_offer_piston_2m" { return 10 }
@@ -149,6 +159,36 @@ function Assert-WiiPassArtifact {
         if($LASTEXITCODE -ne 0) { throw "vehicle PASS raw replay/manifest validation failed." }
     } elseif(-not [string]::IsNullOrWhiteSpace($VehicleKind)) {
         throw "-VehicleKind is allowed only for host_vehicle_smoke_8m."
+    }
+    if($pass.profile -eq "split_menus_perf_5m") {
+        # SPLITMENU-PERF: the collector's evidence block must be present and
+        # clean, with all twelve measured windows. It carries NUMBERS, not a
+        # budget verdict: the frame-time budget is the lead's decision.
+        if($null -eq $pass.split_menus_perf -or $null -ne $pass.split_menus_perf.error -or
+           @($pass.split_menus_perf.windows).Count -ne 12) {
+            throw "split_menus_perf_5m PASS has no clean split_menus_perf evidence block with 12 windows"
+        }
+    }
+    if($pass.profile -eq "split_guest_respawn_3m") {
+        # GUEST-RESPAWN-PROFILE: the collector's evidence block must be
+        # present and clean, with three presses and two measured respawns.
+        if($null -eq $pass.guest_respawn -or @($pass.guest_respawn.errors).Count -ne 0 -or
+           $pass.guest_respawn.verdict -ne "ok" -or $pass.guest_respawn.presses -ne 3 -or
+           $pass.guest_respawn.respawns -ne 2) {
+            throw "split_guest_respawn_3m PASS has no clean guest_respawn evidence block (verdict ok, 3 presses, 2 respawns)"
+        }
+    }
+    if($pass.profile -eq "pickup_reload_3m") {
+        # PICKUP-WII-ROW: the collector's own evidence block must be present
+        # and clean. A "cut" leg PASS is only the reload leg's input; the row
+        # verdict is the "reload" leg's PASS (tools/pickup_reload_evidence.py).
+        if($null -eq $pass.pickup_reload -or $null -ne $pass.pickup_reload.error -or
+           $pass.pickup_reload.leg -notin @("cut", "reload")) {
+            throw "pickup_reload_3m PASS has no clean pickup_reload evidence block"
+        }
+        if($pass.pickup_reload.leg -eq "cut") {
+            Write-Host "[pickup_reload] CUT LEG ONLY: this PASS is not the row verdict; run the reload leg with -PickupCutResult $Path"
+        }
     }
     $minHeartbeats = Get-MinHeartbeatsForProfile ([string]$pass.profile)
     try {
@@ -372,6 +412,34 @@ function Invoke-SelfTest {
         $ok = Assert-WiiPassArtifact -Path $midnight -RunId "run42" -Profile "heartbeat_selftest" -Build "abc_06.29"
         if($ok.build_id -ne "abc_06.28") {
             throw "selftest rejected same-hash cross-midnight build stamp"
+        }
+
+        # MEM1-HEADROOM R126: the variant suffix is identity, only the date is not.
+        if((Get-BuildStampHash "abc+0123abcd_11.15-testprof") -ne "abc+0123abcd-testprof") {
+            throw "selftest dropped the -testprof variant suffix"
+        }
+        if(Test-BuildStampsMatch "abc_11.15-testprof" "abc_11.15") {
+            throw "selftest matched a -testprof stamp to the shipping stamp"
+        }
+        if(Test-BuildStampsMatch "abc_11.15" "abc_11.15-testprof") {
+            throw "selftest matched a shipping stamp to the -testprof stamp"
+        }
+        if(-not (Test-BuildStampsMatch "abc_11.16-testprof" "abc_11.15-testprof")) {
+            throw "selftest rejected a cross-midnight -testprof stamp"
+        }
+        if(Test-BuildStampsMatch "nogit_11.14-testprof" "nogit_11.15-testprof") {
+            throw "selftest accepted a cross-day nogit -testprof stamp"
+        }
+        $variant = Join-Path $root "variant.json"
+        Write-TestPass -Path $variant -Build "abc_06.29-testprof"
+        $failed = $false
+        try {
+            $null = Assert-WiiPassArtifact -Path $variant -RunId "run42" -Profile "heartbeat_selftest" -Build "abc_06.29"
+        } catch {
+            $failed = $_.Exception.Message -match "build_id mismatch"
+        }
+        if(-not $failed) {
+            throw "selftest validated a -testprof PASS against the shipping build"
         }
 
         # Degraded 'nogit' stamps compare by full string: a stale nogit .dol

@@ -110,8 +110,8 @@ def fetch_handler(conn: socket.socket) -> None:
             "port": 0,
             "capabilities": ["fetch", "manifest"],
             "files": [
-                {"path": "sd:/hang_report.txt", "exists": False, "bytes": 0},
-                {"path": "sd:/fbguard_report.txt", "exists": False, "bytes": 0},
+                {"path": "sd:/apps/cavex-recrafted/hang_report.txt", "exists": False, "bytes": 0},
+                {"path": "sd:/apps/cavex-recrafted/fbguard_report.txt", "exists": False, "bytes": 0},
                 {
                     "path": "sd:/lighting_bench.txt",
                     "exists": True,

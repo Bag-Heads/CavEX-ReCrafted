@@ -13,6 +13,9 @@
 #define CW_DOL_ARGV_STRUCT_OFFSET 8u
 #define CW_DOL_ARGV_STRUCT_BYTES 24u
 #define CW_RUN_ARGV0 "boot.dol"
+#define CW_RUN_ARGV0_MAX_BYTES 64u
+#define CW_RUN_COMMAND_LINE_MAX_BYTES \
+	(CW_RUN_ARGS_MAX_BYTES + CW_RUN_ARGV0_MAX_BYTES + 3u)
 
 typedef struct cw_dol_info {
 	uint32_t entry_point;
@@ -27,6 +30,10 @@ typedef struct cw_dol_info {
 
 typedef struct cw_run_args_info {
 	uint32_t argc;
+	/* Optional first-line argv0=<value> is stage metadata, not a game token.
+	 * It counts toward the unchanged 511-byte input limit. */
+	size_t args_offset;
+	char argv0[CW_RUN_ARGV0_MAX_BYTES + 1u];
 } cw_run_args_info;
 
 typedef struct cw_dol_load_section {

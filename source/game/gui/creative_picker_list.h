@@ -44,4 +44,32 @@ size_t creative_picker_count(void);
  * Returns false when index is out of range. */
 bool creative_picker_entry(size_t index, struct item_data* out);
 
+/* UI card 14 (r11-creative-wii-hb2.png): the six icon tabs. A group is a
+ * PARTITION of the list above -- every entry is in exactly one group, and a
+ * group shows its entries in the list's own order (featured first, then the
+ * ascending sweep). No entry is added, removed or re-ordered; the catalogue
+ * index of an entry never changes. */
+enum creative_group {
+	CREATIVE_GROUP_BLOCKS,
+	CREATIVE_GROUP_PLANTS,
+	CREATIVE_GROUP_REDSTONE,
+	CREATIVE_GROUP_TOOLS,
+	CREATIVE_GROUP_FOOD,
+	CREATIVE_GROUP_MISC,
+	CREATIVE_GROUP_COUNT
+};
+/* The group of an item (by id only: every dye colour is in one group). */
+enum creative_group creative_picker_group(const struct item_data* it);
+/* "Blocks", "Plants", "Redstone", "Tools", "Food", "Other". */
+const char* creative_picker_group_name(enum creative_group group);
+/* The item drawn in the group's tab. */
+struct item_data creative_picker_group_icon(enum creative_group group);
+size_t creative_picker_group_count(enum creative_group group);
+/* Up to `cap` consecutive entries of `group` starting at in-group position
+ * `first`, in ONE pass over the list: out[k] the grantable stack,
+ * index[k] (may be NULL) its catalogue index. Returns how many were
+ * written (fewer than cap at the group's end). */
+size_t creative_picker_group_page(enum creative_group group, size_t first,
+	struct item_data* out, uint16_t* index, size_t cap);
+
 #endif

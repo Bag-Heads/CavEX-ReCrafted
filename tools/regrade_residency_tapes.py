@@ -90,8 +90,8 @@ def freeze(src: Path, dst: Path) -> dict:
                                                "world_slot", "guest", "seed")
             if heartbeats and key in heartbeats[0]
         },
-        "staged_config_sha256": staged_hashes.get("sd:/config.json"),
-        "staged_run_args_sha256": staged_hashes.get("sd:/apps/CavEX/cw_run_args.txt"),
+        "staged_config_sha256": staged_hashes.get("sd:/apps/cavex-recrafted/config.json", staged_hashes.get("sd:/config.json")),
+        "staged_run_args_sha256": staged_hashes.get("sd:/apps/cavex-recrafted/cw_run_args.txt", staged_hashes.get("sd:/apps/CavEX/cw_run_args.txt")),
         "staged_config_contents": "not retained with source run",
     }
     metadata = {

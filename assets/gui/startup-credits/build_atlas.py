@@ -117,6 +117,30 @@ for it in c2:
     else:
         ctext(y, sc, INK, s)
     y += sc
+# SEASONAL-CREDITS (2026-11-24): a text-only seasonal art card after "Built on",
+# same rules as card 2 (centred block in the safe area, centred lines). Pack-
+# and date-independent. Its last line must end above the footer band.
+c3 = [("Seasonal art", 24, INK), 20,
+      ("CavEX ReCrafted contributors", 16, INK), 6,
+      ("Original decoration artwork: CC0 1.0", 16, INK), 20,
+      ("INSPIRATION ONLY", 16, ORANGE), 10,
+      ("WhyJan's Christmas Texture Pack", 16, INK), 6,
+      ("u/Expert-Profession-36", 16, INK), 6,
+      ("Christmas Paintings (CurseForge)", 16, INK), 20,
+      ("No files or pixels copied from these packs.", 16, INK), 6,
+      ("No endorsement implied.", 16, INK), 20,
+      ("Full details: NOTICE", 16, INK)]
+c3_h = sum(i if isinstance(i, int) else i[1] for i in c3) + 2
+y = SAFE + (H - 2 * SAFE - c3_h) // 2
+lines.append("card")
+for it in c3:
+    if isinstance(it, int):
+        y += it
+        continue
+    s, sc, rgb = it
+    ctext(y, sc, rgb, s)
+    y += sc
+assert y + 2 < FOOT_Y - 8, y
 lines.append("footer %d 16 %s" % (FOOT_Y, FOOT))
 lines.append("end")
 with open(os.path.join(OUT, "credits.txt"), "w", newline="\n") as f:

@@ -577,6 +577,28 @@ def no_demand_and_demand_closure():
 
 
 @case
+def portal_quit_stationary_policy():
+    # P0-P2 preparation and a stationary portal/quit/reload are not a
+    # 32-block residency walk. Safety still applies to both present actors.
+    profile = "split_portal_quit_4m"
+    text = tape(zipb(idle(), idle()), profile)
+    v = check("portal quit owns stationary policy", text, profile, expect="PASS")
+    assert v["required_legs"] == []
+    assert v["moving_override"] == ""
+    check("portal quit explicit guest movement", text, profile,
+          opts=["--residency-require-moving", "guest"], codes=["no_moving_segment"])
+    for actor in (0, 1):
+        rows = [idle(), idle()]
+        rows[actor][-1]["pending"] = 1
+        check(f"portal quit actor {actor} pending", tape(zipb(*rows), profile),
+              profile, codes=["pending_at_completion"])
+        rows = [idle(), idle()]
+        rows[actor][-1]["failures"] = 1
+        check(f"portal quit actor {actor} failure", tape(zipb(*rows), profile),
+              profile, codes=["uninduced_failure"])
+
+
+@case
 def profile_policies_and_precedence():
     for profile in ("heartbeat_selftest", "redstone_clock_2m", "far_idle_2m", "perf_stress_5m"):
         v = check(profile, tape(zipb(idle()), profile), profile, expect="PASS")

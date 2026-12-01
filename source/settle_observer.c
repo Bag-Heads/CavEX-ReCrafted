@@ -781,7 +781,7 @@ bool settle_observer_start(void) {
 	if(!state) {
 		/* The ONLY MEM2 allocation in the observer's whole lifecycle: first
 		 * arm. Resets recycle in place and re-arms reuse the carried block. */
-		struct settle_state* allocated = mem2_alloc_strict(sizeof(*allocated));
+		struct settle_state* allocated = mem2_alloc_strict_tagged(sizeof(*allocated), MEM2_T_SETTLE);
 		if(!allocated)
 			return false;
 		state = allocated;

@@ -33,6 +33,13 @@ struct stack {
 	// from an arena). stack_push will not grow it (overflow asserts) and
 	// stack_destroy will not free it. Set by stack_create_fixed.
 	bool fixed;
+	bool mem2; /* strict MEM2 relight scratch, never libc fallback */
+	/* Paged storage (strict MEM2, entries never move). Client relight queues
+	 * (page_entries 0: a 128-entry first page, then 1024-entry pages) and the
+	 * server drain frontier (lighting_drain_queue_init: fixed 254-entry, <= 4 KiB
+	 * pages, LIGHT-QUEUE-CARVE-STOP). */
+	bool client_paged;
+	size_t page_entries; /* paged: entries per page; 0 = the client layout */
 };
 
 void stack_create(struct stack* stk, size_t inital_size, size_t element_size);
@@ -42,6 +49,29 @@ void stack_create(struct stack* stk, size_t inital_size, size_t element_size);
 // `capacity` asserts. Use when the worst-case depth is known up front and
 // the backing memory comes from somewhere other than malloc (e.g. an arena),
 // to avoid a malloc/free pair per use.
+void stack_create_mem2(struct stack* stk, size_t initial_size, size_t element_size);
+bool stack_reserve_mem2(struct stack* stk, size_t need);
+
+/* Client entries are exactly 16 bytes. The first strict-MEM2 page holds up
+ * to 128 entries (the requested initial capacity); later pages hold 1024.
+ * Reserve is transactional, including promotion of an existing client queue.
+ * Fixed buffers keep their existing representation and capacity. */
+void stack_create_client(struct stack* stk, size_t initial_size, size_t element_size);
+bool stack_reserve_client(struct stack* stk, size_t need);
+size_t stack_storage_bytes(const struct stack* stk);
+/* Paged stacks only. The entries of the page holding `index` (< length), its
+ * first index and its capacity; O(1) from the neighbouring page (cursor). */
+void* stack_paged_page(struct stack* stk, size_t index, size_t* base,
+	size_t* capacity);
+/* Paged stacks only, at depth <= keep_entries: free whole pages from the end
+ * while at least keep_entries of capacity remain. */
+void stack_paged_trim(struct stack* stk, size_t keep_entries);
+/* The requested bytes of one page of `page_entries` entries (header
+ * included) and of a paged stack's owner block (planners, accounting). The
+ * page list is linked (no table): growth is one page allocation each. */
+size_t stack_paged_page_bytes(size_t page_entries);
+size_t stack_paged_owner_bytes(void);
+
 void stack_create_fixed(struct stack* stk, void* buffer, size_t capacity,
 						size_t element_size);
 
@@ -62,6 +92,16 @@ bool stack_pop(struct stack* stk, void* obj);
 void stack_clear(struct stack* stk);
 
 void stack_destroy(struct stack* stk);
+/* Release owned backing storage with its allocator. Fixed buffers are borrowed. */
+void stack_storage_free(struct stack* stk);
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+/* Refuse any single strict queue allocation above `cap` bytes (0 = off). */
+void stack_test_strict_alloc_cap(size_t cap);
+/* Strict allocations served while a cap was armed, and the largest. */
+void stack_test_strict_alloc_stats(size_t* n, size_t* max);
+/* Every strict allocation request since boot (served or refused). */
+size_t stack_test_strict_alloc_attempts(void);
+#endif
 
 // Count of grow-pushes refused because realloc OOM'd (the push was DROPPED, not
 // crashed). 0 in healthy operation; non-zero flags heap exhaustion / a runaway

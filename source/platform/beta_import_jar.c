@@ -14,15 +14,15 @@
  * client jar.
  *
  * What the helper writes for a real (1x) b1.7.3.jar, and what this writes:
- *   - each of the 55 client-jar textures at its canonical size: the helper's
+ *   - each of the 57 client-jar textures at its canonical size: the helper's
  *     convert_image passes those bytes through untouched after a decode
  *     check, so these are copied byte for byte (gui/container.png lands as
  *     gui/chest.png, helper source_names);
  *   - gui_2.png  = compose_gui2(bundled gui_2.png, gui/gui.png, gui/icons.png)
  *   - anim.png   = compose_anim(beta-base anim.png, terrain.png)
  *     both via tex_beta_compose.c (pixel-identical to the helper, proven by
- *     test_tex_beta_compose), encoded with lodepng: decoded RGBA equals the
- *     helper's; the PNG bytes differ only by encoder (Pillow vs lodepng);
+ *     test_tex_beta_compose), encoded with zlib (png_encode_rgba8): decoded RGBA equals the
+ *     helper's; the PNG bytes differ only by encoder (Pillow vs zlib);
  *   - pointer.png = the bundled Beta pointer (assets/pointer.png is a byte
  *     copy of packs/beta-base/pointer.png).
  *
@@ -34,7 +34,9 @@
  * 16 KB input + 16 KB output buffer and zlib's ~44 KB inflate state while an
  * entry streams; then one PNG decode (<= 256 KiB) at a time to validate. */
 
+#include "../util.h"
 #include "beta_import_internal.h"
+#include "png_write.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -46,7 +48,7 @@
 #include "tex_beta_compose.h"
 #include "texture_decode.h"
 
-/* ---- the 55 client-jar textures (conversion_map.json, map 1.4.0) -------- */
+/* ---- the 57 client-jar textures (conversion_map.json, map 1.7.0) -------- */
 
 const struct bi_texture bi_textures[BI_TEXTURE_COUNT] = {
 	{"armor/chain_1.png", {"armor/chain_1.png", NULL}, 64, 32},
@@ -73,12 +75,16 @@ const struct bi_texture bi_textures[BI_TEXTURE_COUNT] = {
 	{"gui/items.png", {"gui/items.png", NULL}, 256, 256},
 	{"gui/trap.png", {"gui/trap.png", NULL}, 256, 256},
 	{"item/arrows.png", {"item/arrows.png", NULL}, 32, 32},
+	/* Beta RenderBoat.func_157_a; TexturedQuad's 64x32 UV normalization. */
+	{"item/boat.png", {"item/boat.png", NULL}, 64, 32},
 	{"item/cart.png", {"item/cart.png", NULL}, 64, 32},
 	{"misc/dial.png", {"misc/dial.png", NULL}, 16, 16},
 	{"misc/foliagecolor.png", {"misc/foliagecolor.png", NULL}, 256, 256},
 	{"misc/grasscolor.png", {"misc/grasscolor.png", NULL}, 256, 256},
 	{"misc/mapbg.png", {"misc/mapbg.png", NULL}, 64, 64},
 	{"misc/mapicons.png", {"misc/mapicons.png", NULL}, 32, 32},
+	/* PARITY-HANDSON: GuiIngame.renderPumpkinBlur's sheet (owned jar: 256x256) */
+	{"misc/pumpkinblur.png", {"misc/pumpkinblur.png", NULL}, 256, 256},
 	{"misc/shadow.png", {"misc/shadow.png", NULL}, 64, 64},
 	{"misc/water.png", {"misc/water.png", NULL}, 16, 16},
 	{"mob/char.png", {"mob/char.png", NULL}, 64, 32},
@@ -144,7 +150,9 @@ const char* bi_zip_err_str(enum bi_zip_err e) {
 		case BI_ZIP_METHOD: return "it uses an unsupported compression";
 		case BI_ZIP_BAD_LOCAL: return "an entry header is damaged";
 		case BI_ZIP_CORRUPT: return "it is damaged (checksum mismatch)";
-		case BI_ZIP_SINK: return "the SD card write failed";
+		case BI_ZIP_SINK:
+			return storage_message("the SD card write failed",
+								   "the USB drive write failed");
 		case BI_ZIP_CANCELLED: return "cancelled";
 	}
 	return "unknown error";
@@ -282,6 +290,24 @@ enum bi_zip_err bi_zip_extract(bi_zip* z, const bi_zip_entry* e,
 	if(e->csize == 0 ? e->usize != 0
 					 : e->usize / ZIP_MAX_RATIO > e->csize)
 		return BI_ZIP_TOO_BIG; /* helper "compression_bomb" */
+	/* The input ceiling (BLUR-TOPUP r5; Astra r3 + r4). Compressed bytes are
+	 * read and inflated before the size/CRC check can refuse anything, so
+	 * the amount is bounded up front by ABSOLUTE limits only:
+	 * - ZIP_MAX_ENTRY, the per-entry maximum this reader already applies to
+	 *   the uncompressed size (helper limits.file_bytes); and
+	 * - the archive's own size: an entry can't hold more bytes than the file.
+	 * Deliberately NOT a csize-to-usize ratio. Round 4 tried
+	 * usize + usize/8 + 1024 and it refused legitimate entries: deflate has
+	 * no upper bound on its output (every flush adds a valid block; Astra
+	 * measured 512 bytes -> 3,586 with sync flushes), so odd zip tools in
+	 * player-made packs could trip it. The worst case is therefore a 32 MB
+	 * read, on the import's worker thread with cancel; the one read that
+	 * runs on the main thread (bi_jar_read_texture_rgba) has its own 1 MB
+	 * cap. */
+	if(e->csize > ZIP_MAX_ENTRY)
+		return BI_ZIP_TOO_BIG;
+	if((long)e->csize > z->file_size)
+		return BI_ZIP_BAD_LOCAL;
 	if(e->method == 0 && e->csize != e->usize)
 		return BI_ZIP_CORRUPT;
 
@@ -493,15 +519,21 @@ static bool png_validate(const char* path, unsigned w, unsigned h,
 	return true;
 }
 
+/* IMPORT-LODEPNG-OOM: encoded with the shared zlib PNG writer
+ * (png_write.c png_encode_rgba8), not lodepng's encoder. Under memory pressure
+ * lodepng's encoder could write a damaged PNG and still report success
+ * (lodepng.c WRITEBIT drops bits when its allocation fails) or crash
+ * (bpmnode_sort uses an unchecked malloc); zlib reports every allocation
+ * failure. *oom tells "out of memory" from a write failure; either fails the
+ * import, which keeps the previous pack. The decoded pixels are unchanged
+ * (test_beta_import_e2e compares them with the Pack Helper's). */
 static bool write_png_rgba(const char* dir, const char* rel,
-						   const uint8_t* rgba) {
-	unsigned char* png = NULL;
+						   const uint8_t* rgba, bool* oom) {
 	size_t len = 0;
-	if(lodepng_encode32(&png, &len, rgba, TEX_BETA_CANON, TEX_BETA_CANON) != 0
-	   || !png) {
-		free(png);
+	uint8_t* png = png_encode_rgba8(rgba, TEX_BETA_CANON, TEX_BETA_CANON,
+									&len, oom);
+	if(!png)
 		return false;
-	}
 	char path[BI_PATH_MAX];
 	FILE* f = open_out(dir, rel, path, sizeof(path));
 	bool ok = f && fwrite(png, 1, len, f) == len;
@@ -530,12 +562,187 @@ static bool copy_file(const char* src, const char* dir, const char* rel) {
 	return ok;
 }
 
+/* Central-directory fingerprints read from the maintainer's local b1.7.3.jar.
+ * No jar contents are embedded. Extraction still verifies actual payload CRCs. */
+static bool jar_beta_textures(bi_zip* z) {
+	bool terrain = false, items = false;
+	bi_zip_entry e;
+	for(size_t i = 0; i < bi_zip_count(z); i++) {
+		if(!bi_zip_entry_at(z, i, &e)) return false;
+		if(name_ieq(e.name, "terrain.png")) {
+			if(e.crc != UINT32_C(0xa27c8dc3)) return false;
+			terrain = true;
+		}
+		if(name_ieq(e.name, "gui/items.png")) {
+			if(e.crc != UINT32_C(0xcd9bfaca)) return false;
+			items = true;
+		}
+	}
+	return terrain && items;
+}
+
+bool bi_jar_is_beta(const char* path) {
+	bi_zip* z = NULL;
+	if(bi_zip_open(path, &z) != BI_ZIP_OK) return false;
+	bool ok = jar_beta_textures(z);
+	bi_zip_close(z);
+	return ok;
+}
+
+/* ---- BLUR-TOPUP r3: one importer texture read from the jar into memory ----
+ * Read-only: the jar is opened "rb" by the zip reader and nothing is created,
+ * written, renamed or deleted anywhere. Same steps as the import of that
+ * file: Beta fingerprint, last matching entry, the CRC- and size-checked
+ * stream, then png_validate's rules and the bounded decode -- on bytes in
+ * memory instead of a staged file. */
+
+/* The most bytes one sheet may be, as a PNG (usize) AND as stored in the jar
+ * (csize); checked before anything is read, because this runs on the main
+ * thread inside the pack load with no cancel. Why 1 MB: the sheets read this
+ * way are 256x256. Raw, that is 262,400 bytes as 8-bit RGBA and 524,544 as
+ * 16-bit RGBA (scanlines + filter bytes), and a PNG that does not compress
+ * at all is that plus well under 1% (zlib stored blocks, chunk headers). So
+ * no valid 256x256 PNG needs more than about 530 KB. The jar's deflate
+ * layer normally adds 0.03% + 13 bytes; a tool that flushes often adds more
+ * (deflate has no hard bound), which the rest of the 1 MB absorbs: about
+ * double the largest honest PNG. An entry over it is refused and the bundled
+ * view is used. The worst read is thus 1 MB of card I/O. */
+#define BI_MEM_TEXTURE_MAX (1024u * 1024u)
+
+struct mem_sink {
+	uint8_t* data;
+	size_t len, cap;
+};
+
+static bool mem_sink_write(void* user, const uint8_t* data, size_t n) {
+	struct mem_sink* s = user;
+	if(n > s->cap - s->len)
+		return false;
+	memcpy(s->data + s->len, data, n);
+	s->len += n;
+	return true;
+}
+
+/* png_validate for bytes in memory (keep the two in step): signature, IHDR
+ * first, exact canonical size, no acTL, full bounded decode. Returns the
+ * RGBA8 pixels (caller frees) or NULL with why set. */
+static uint8_t* png_validate_decode_mem(const uint8_t* d, size_t n, unsigned w,
+										unsigned h, char* why, size_t why_len) {
+	static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+	if(n < 24 || memcmp(d, sig, 8) != 0 || rd32(d + 8) != 0x0d000000u
+	   || memcmp(d + 12, "IHDR", 4) != 0) {
+		snprintf(why, why_len, "is not a real PNG image");
+		return NULL;
+	}
+	unsigned pw = ((unsigned)d[16] << 24) | ((unsigned)d[17] << 16)
+		| ((unsigned)d[18] << 8) | d[19];
+	unsigned ph = ((unsigned)d[20] << 24) | ((unsigned)d[21] << 16)
+		| ((unsigned)d[22] << 8) | d[23];
+	if(pw != w || ph != h) {
+		snprintf(why, why_len, "is %ux%u, not %ux%u", pw, ph, w, h);
+		return NULL;
+	}
+	/* Walk chunk headers: refuse acTL (animated PNG). */
+	size_t pos = 8;
+	while(pos <= n && n - pos >= 8) {
+		const uint8_t* ch = d + pos;
+		uint32_t len = ((uint32_t)ch[0] << 24) | ((uint32_t)ch[1] << 16)
+			| ((uint32_t)ch[2] << 8) | ch[3];
+		if(memcmp(ch + 4, "acTL", 4) == 0) {
+			snprintf(why, why_len, "is an animated PNG");
+			return NULL;
+		}
+		if(memcmp(ch + 4, "IEND", 4) == 0 || len > (1u << 30))
+			break;
+		pos += 12 + (size_t)len;
+	}
+	size_t dw = 0, dh = 0;
+	enum tex_png_decode_status st;
+	uint8_t* px = tex_png_decode32_bounded_mem(d, n, w, h, &dw, &dh, &st);
+	if(!px)
+		snprintf(why, why_len, "is damaged (PNG decode failed)");
+	return px;
+}
+
+uint8_t* bi_jar_read_texture_rgba(const char* jar, const char* dest, size_t* w,
+								  size_t* h, bool* no_entry, char* why,
+								  size_t why_len) {
+	*no_entry = false;
+	why[0] = '\0';
+	size_t t = 0;
+	while(t < BI_TEXTURE_COUNT && strcmp(bi_textures[t].dest, dest) != 0)
+		t++;
+	if(t == BI_TEXTURE_COUNT) {
+		snprintf(why, why_len, "%s is not an importer texture", dest);
+		return NULL;
+	}
+	bi_zip* z = NULL;
+	enum bi_zip_err err = bi_zip_open(jar, &z);
+	if(err != BI_ZIP_OK) {
+		snprintf(why, why_len, "can't read the jar: %s", bi_zip_err_str(err));
+		return NULL;
+	}
+	if(!jar_beta_textures(z)) {
+		bi_zip_close(z);
+		snprintf(why, why_len, "the jar is not Beta 1.7.3");
+		return NULL;
+	}
+	/* Same pick as the import: last matching entry in archive order. */
+	long pick = -1;
+	bi_zip_entry e;
+	for(size_t i = 0; i < bi_zip_count(z); i++) {
+		bi_zip_entry_at(z, i, &e);
+		for(int s = 0; s < 2; s++)
+			if(bi_textures[t].source[s] && name_ieq(e.name, bi_textures[t].source[s]))
+				pick = (long)i;
+	}
+	if(pick < 0) {
+		bi_zip_close(z);
+		*no_entry = true;
+		snprintf(why, why_len, "the jar has no %s", dest);
+		return NULL;
+	}
+	bi_zip_entry_at(z, (size_t)pick, &e);
+	struct mem_sink sink = {NULL, 0, e.usize};
+	if(e.usize == 0 || e.usize > BI_MEM_TEXTURE_MAX
+	   || e.csize > BI_MEM_TEXTURE_MAX || !(sink.data = malloc(e.usize))) {
+		bi_zip_close(z);
+		snprintf(why, why_len, "%s: %lu bytes (%lu in the jar) can't be held",
+				 e.name, (unsigned long)e.usize, (unsigned long)e.csize);
+		return NULL;
+	}
+	err = bi_zip_extract(z, &e, mem_sink_write, &sink, NULL);
+	bi_zip_close(z);
+	uint8_t* px = NULL;
+	if(err != BI_ZIP_OK || sink.len != e.usize) {
+		snprintf(why, why_len, "%s: %s", e.name,
+				 err != BI_ZIP_OK ? bi_zip_err_str(err) : "short entry");
+	} else {
+		char pv[64];
+		px = png_validate_decode_mem(sink.data, sink.len, bi_textures[t].w,
+									 bi_textures[t].h, pv, sizeof(pv));
+		if(!px)
+			snprintf(why, why_len, "%s %s", e.name, pv);
+	}
+	free(sink.data);
+	if(px) {
+		*w = bi_textures[t].w;
+		*h = bi_textures[t].h;
+	}
+	return px;
+}
+
 bool bi_jar_extract_textures(const char* jar, const char* staging_dir,
 							 bi_ctx* ctx) {
 	bi_zip* z = NULL;
 	enum bi_zip_err err = bi_zip_open(jar, &z);
 	if(err != BI_ZIP_OK) {
 		ctx_fail(ctx, "Can't read the jar: %s.", bi_zip_err_str(err), NULL);
+		return false;
+	}
+	if(!jar_beta_textures(z)) {
+		bi_zip_close(z);
+		ctx_fail(ctx, "This jar is not Beta 1.7.3", NULL, NULL);
 		return false;
 	}
 	const size_t total = BI_TEXTURE_COUNT + 4; /* + splashes, gui_2, anim, pointer */
@@ -575,8 +782,13 @@ bool bi_jar_extract_textures(const char* jar, const char* staging_dir,
 	}
 	if(!has_class) {
 		bi_zip_close(z);
-		ctx_fail(ctx, "This is not the Beta 1.7.3 jar. Copy b1.7.3.jar to "
-				 "sd:/beta/.", NULL, NULL);
+		ctx_fail(ctx,
+				 storage_message(
+					 "This is not the Beta 1.7.3 jar. Copy b1.7.3.jar to "
+					 "sd:/apps/cavex-recrafted/beta/.",
+					 "This is not the Beta 1.7.3 jar. Copy b1.7.3.jar to "
+					 "usb:/apps/cavex-recrafted/beta/."),
+				 NULL, NULL);
 		return false;
 	}
 	size_t missing = 0;
@@ -613,7 +825,9 @@ bool bi_jar_extract_textures(const char* jar, const char* staging_dir,
 		FILE* f = open_out(staging_dir, dest, path, sizeof(path));
 		if(!f) {
 			bi_zip_close(z);
-			ctx_fail(ctx, "Can't write %s to the SD card.",
+			ctx_fail(ctx,
+					 storage_message("Can't write %s to the SD card.",
+									 "Can't write %s to the USB drive."),
 					 dest, NULL);
 			return false;
 		}
@@ -650,11 +864,18 @@ bool bi_jar_extract_textures(const char* jar, const char* staging_dir,
 	/* Compositions, exactly the helper's (tex_beta_compose.c). */
 	const char* assets = ctx->assets_dir;
 	uint8_t* gui2 = tex_beta_compose_gui2(staging_dir, assets, NULL);
-	bool ok = gui2 && write_png_rgba(staging_dir, "gui_2.png", gui2);
+#ifdef PLATFORM_WII
+	if(!gui2 && strcmp(assets, storage_file(STORAGE_ASSETS)) == 0)
+		gui2 = tex_beta_compose_gui2(staging_dir, "assets", NULL);
+#endif
+	bool oom = false;
+	bool ok = gui2 && write_png_rgba(staging_dir, "gui_2.png", gui2, &oom);
 	free(gui2);
 	if(!ok) {
-		ctx_fail(ctx, "Can't build the HUD sheet (gui_2.png). Reinstall "
-				 "CavEX if this repeats.", NULL, NULL);
+		ctx_fail(ctx, oom ? "Not enough memory to build the HUD sheet "
+							"(gui_2.png). Nothing was changed."
+						  : "Can't build the HUD sheet (gui_2.png). Reinstall "
+							"CavEX if this repeats.", NULL, NULL);
 		return false;
 	}
 	bi_progress_step(ctx, BI_TEXTURE_COUNT + 2);
@@ -664,18 +885,31 @@ bool bi_jar_extract_textures(const char* jar, const char* staging_dir,
 	char anim_base[BI_PATH_MAX];
 	snprintf(anim_base, sizeof(anim_base), "%s/%s", assets, TEX_BETA_BASE_ANIM);
 	uint8_t* anim = tex_beta_compose_anim(staging_dir, anim_base, NULL);
-	ok = anim && write_png_rgba(staging_dir, "anim.png", anim);
+#ifdef PLATFORM_WII
+	if(!anim && strcmp(assets, storage_file(STORAGE_ASSETS)) == 0)
+		anim = tex_beta_compose_anim(staging_dir, "assets/" TEX_BETA_BASE_ANIM,
+									 NULL);
+#endif
+	oom = false;
+	ok = anim && write_png_rgba(staging_dir, "anim.png", anim, &oom);
 	free(anim);
 	if(!ok) {
-		ctx_fail(ctx, "Can't build the animation sheet (anim.png). Reinstall "
-				 "CavEX if this repeats.", NULL, NULL);
+		ctx_fail(ctx, oom ? "Not enough memory to build the animation sheet "
+							"(anim.png). Nothing was changed."
+						  : "Can't build the animation sheet (anim.png). Reinstall "
+							"CavEX if this repeats.", NULL, NULL);
 		return false;
 	}
 	bi_progress_step(ctx, BI_TEXTURE_COUNT + 3);
 
 	char pointer[BI_PATH_MAX];
 	snprintf(pointer, sizeof(pointer), "%s/pointer.png", assets);
-	if(!copy_file(pointer, staging_dir, "pointer.png")) {
+	bool copied = copy_file(pointer, staging_dir, "pointer.png");
+#ifdef PLATFORM_WII
+	if(!copied && strcmp(assets, storage_file(STORAGE_ASSETS)) == 0)
+		copied = copy_file("assets/pointer.png", staging_dir, "pointer.png");
+#endif
+	if(!copied) {
 		ctx_fail(ctx, "Can't copy the pointer. Reinstall CavEX if this "
 				 "repeats.", NULL, NULL);
 		return false;

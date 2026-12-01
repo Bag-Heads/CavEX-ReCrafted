@@ -213,6 +213,7 @@ static void LWP_SetThreadPriority(lwp_t id, uint8_t priority) {
 #define thread_g9_tick_boost_begin native_tick_boost_begin
 #define thread_g9_tick_boost_end native_tick_boost_end
 #define thread_g9_tick_boost_snapshot native_tick_boost_snapshot
+#define thread_g9_tick_boost_instant native_tick_boost_instant
 void native_lease_end(void);
 void native_lease_checkpoint(void);
 /* Compile the unchanged native lease branch only in this test file. Engine
@@ -258,6 +259,7 @@ void native_lease_checkpoint(void);
 #undef thread_g9_tick_boost_begin
 #undef thread_g9_tick_boost_end
 #undef thread_g9_tick_boost_snapshot
+#undef thread_g9_tick_boost_instant
 
 #define WRAP_VOID(name, args, call) \
 	void __real_thread_g9_##name args; \
@@ -311,7 +313,10 @@ void __wrap_g9_capture_pop(void) {
 		/* Kernel has just decremented index; popped storage is still present. */
 		struct pop { w_coord_t x,y,z; bool forced; };
 		struct pop p;
-		memcpy(&p,(struct pop*)active_world->light_frontier.data+active_world->light_frontier.index,sizeof p);
+		/* the frontier is paged (LIGHT-QUEUE-CARVE-STOP): the slot's page */
+		size_t base, cap, at = active_world->light_frontier.index;
+		const struct pop* page = stack_paged_page(&active_world->light_frontier, at, &base, &cap);
+		memcpy(&p, page + (at - base), sizeof p);
 		int32_t row[] = {1,p.x,p.y,p.z,p.forced}; hash_words(&server_trace,row,5);
 		server_pops++; final_pop_at = wall_us();
 	}
@@ -663,17 +668,24 @@ static struct result replay(enum seam mode,bool parked) {
 static unsigned tick_boost_unit_checks(void) {
 	unsigned bad = 0;
 	struct config cfg = {.root = json_value_init_object()}; assert(cfg.root);
-	assert(config_set_int(&cfg,"experimental.g9_tick_boost_int",2));
+	assert(config_set_int(&cfg,"experimental.g9_tick_boost_int",0));
 	assert(config_set_int(&cfg,"experimental.g9_tick_boost_cap_ms_int",500));
 	struct config_g9_tick_boost k = config_read_g9_tick_boost(&cfg);
-	bad += k.enabled || k.cap_ms != 60; /* non-0|1 is OFF; out-of-range cap = default */
+	bad += k.enabled || k.cap_ms != 60; /* explicit OFF; out-of-range cap = default */
 	assert(config_set_int(&cfg,"experimental.g9_tick_boost_int",1));
 	assert(config_set_int(&cfg,"experimental.g9_tick_boost_cap_ms_int",40));
 	k = config_read_g9_tick_boost(&cfg);
 	bad += !k.enabled || k.cap_ms != 40;
 	config_destroy(&cfg);
 	struct config empty = {.root = json_value_init_object()}; assert(empty.root);
-	k = config_read_g9_tick_boost(&empty); bad += k.enabled || k.cap_ms != 60; /* default OFF */
+	struct config_g9_tick_boost defaults = config_read_g9_tick_boost(&empty);
+	bad += !defaults.enabled; /* shipped default: boost ON (maintainer 2026-11-09) */
+	assert(config_set_int(&empty,"experimental.g9_tick_boost_int",0));
+	k = config_read_g9_tick_boost(&empty); bad += k.enabled || k.cap_ms != 60; /* explicit OFF */
+	/* Invalid values use the same fallback as an absent key, whether OFF or ON. */
+	assert(config_set_int(&empty,"experimental.g9_tick_boost_int",2));
+	k = config_read_g9_tick_boost(&empty);
+	bad += k.enabled != defaults.enabled || k.cap_ms != defaults.cap_ms;
 	config_destroy(&empty);
 	bad += thread_g9_tick_boost_enabled(); /* the real engine instance defaults OFF */
 	role = MAIN; native_lease_configure(false,8000,500); native_lease_sender(sender);

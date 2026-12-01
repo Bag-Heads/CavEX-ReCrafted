@@ -677,7 +677,7 @@ enum backdrop_bake_state backdrop_bake_step(struct backdrop_bake* b,
 			size_t out_bytes = (size_t)BACKDROP_BAKE_OUT_W * BACKDROP_BAKE_OUT_H * 4;
 			if(!bb_alloc_allowed())
 				return bb_fail(b, BACKDROP_BAKE_ERR_ALLOC);
-			b->out = mem2_alloc(out_bytes);
+			b->out = mem2_alloc_tagged(out_bytes, MEM2_T_UI);
 			if(!b->out)
 				return bb_fail(b, BACKDROP_BAKE_ERR_ALLOC);
 			bb_account(b, (long)out_bytes);

@@ -346,13 +346,15 @@ void server_local_emit_footstep_world(struct server_world* w, w_coord_t fx,
 // m* are the entity's PER-TICK motion components (Beta motionX/Y/Z units).
 // Callers own the was_in_water false->true edge detection.
 void server_local_emit_splash(vec3 at, float mx, float my, float mz);
-// The full per-tick splash edge (post-move wet probe + latch + earshot-culled
-// emit) for any server entity that reaches Beta's Entity.onEntityUpdate --
-// living entities, items, arrows (each calls super.onUpdate(); minecart/TNT/
-// falling sand do not and stay splashless). Call once per tick after the move;
-// `was_in_water` is the caller's latch, init TRUE at spawn (Beta's
-// isFirstUpdate guard: spawning/restoring INTO water never splashes).
-void server_local_splash_tick(struct server_local* s, struct entity* e,
+/* Entity.java:168-198: draws pitch2, bubbles3*N, splashes2*N from the
+ * ENTITY stream even without listeners. No server particle rendering. */
+void server_local_water_entry(struct server_local* s, struct server_world* w,
+	struct java_random* rng, vec3 at, float width,
+	float mx, float my, float mz);
+// Inherited base water probe/flow/entry BEFORE subclass logic. Returns the
+// cached isInWater verdict. Latch starts TRUE for first-update suppression;
+// minecart/TNT/falling sand/painting omit super and never call this.
+bool server_local_splash_tick(struct server_local* s, struct entity* e,
 							  bool* was_in_water);
 // The same edge with the caller's Beta inWater verdict (mobs/items since
 // next-gaps-0924/W2 P3: entity_handle_water_movement, at the tick top).
@@ -565,6 +567,20 @@ struct entity;
  * reservation or a stopped drain): nothing more is published or saved. */
 bool server_local_light_stopped(const struct server_local* s);
 bool server_local_world_live(const struct server_world* w);
+/* HOLDMAP debug setting (main.c debug.autopilot_hold_map=1, _hold_map_dim
+ * 0 Overworld / -1 Nether, _hold_map_slot 0..8): every present player gets a
+ * fresh empty map in that hotbar slot once loaded and in that dimension, and
+ * keeps it held. mode 0 = off (default, nothing touched). */
+void server_local_hold_map_set_config(int mode, int dimension, int slot);
+void server_local_hold_map_stats(uint32_t* created, uint32_t* kept);
+/* WII2: the measured reserve the map admission charges (test seam). */
+uint32_t server_local_test_map_gen_reserve_us(void);
+/* TAIL (test builds only): sleep this long at the end of every update, after
+ * the map step -- a slow epilogue the reserve must count. 0 = off. */
+void server_local_test_set_epilogue_delay_ms(unsigned ms);
+/* MAPFILL S2 config: debug.mapgen_interval / _pin_max / _deadline_ms (0 keeps). */
+void server_local_map_gen_set_config(unsigned interval, unsigned pin_max,
+									 unsigned deadline_ms);
 /* WORLD-RETIRE-SRV (Fable B2-A2T F1, the server producer of the client's
  * CRPC_WORLD_RELEASE {retiring=false}; Astra A2 plan "LIVE with zero resident columns"): for
  * every LIVE world other than the routed slot 0 with NO eligible actor, save
@@ -1105,6 +1121,8 @@ struct entity* server_local_test_window_drop_spawn(struct server_local* s,
 bool server_local_test_tick_entities_w(struct server_local* s,
 									   struct server_world* w);
 void server_local_test_tick_item_updates(struct server_local* s);
+/* MAPFILL S2: the update tail's held-map step (unthrottled = oracle replay only). */
+void server_local_test_map_gen_service(struct server_local* s, bool unthrottled);
 void server_local_test_tick_item_updates_w(struct server_local* s,
 										   struct server_world* w);
 void server_local_test_spawn_mobs_w(struct server_local* s,
@@ -1200,8 +1218,15 @@ void server_local_test_create_without_thread(
 // Portal tests use this to exercise real near-chunk streaming and the actual
 // finished_loading/CRPC_PLAYER_POS completion gate.
 void server_local_test_update_once(struct server_local* s);
+/* CKPT-ORDER test seams (server_local.c). */
+void server_local_test_ckpt_undo_off(bool off);
+void server_local_test_ckpt_fault(int point);
 bool server_local_test_checkpoint_live_world(struct server_local* s,
 											 const char* reason);
+/* LIGHT-QUEUE-CARVE-STOP: the short-floor retry period in ticks (0 = the
+ * default LIGHT_FLOOR_RETRY_TICKS, 600), and the period in force. */
+void server_local_test_light_floor_retry_every(unsigned ticks);
+unsigned server_local_test_light_floor_retry_period(void);
 /* Pin level.dat LastPlayed (0 = the wall clock) for byte-exact runs. */
 void server_local_test_set_last_played(int64_t ms);
 /* G8-BLAST-VELOCITY v4: replay the queued packet events only (test fixtures
@@ -1520,6 +1545,16 @@ struct server_local_rz_wire {
 	uint32_t rzf; /* enum server_local_rzf phases seen */
 };
 void server_local_rz_actor_telemetry(struct server_local_rz_wire* out);
+/* JOIN-BOUND diagnostics (any thread): the whole-Join count the server last
+ * published, as (generation & 0xFFFF) << 16 | min(updates, 0xFFFF). One
+ * atomic word, so a reader never sees one generation's count under another's
+ * tag. 0 before any Join. */
+uint32_t server_local_guest_join_diag(void);
+/* JOIN-BOUND diagnostics, any thread, counted since boot (0 in a correct
+ * build / a healthy client): [0] a returned capacity ticket found no owner
+ * slot; [1] a Join timed out without ever sending its capacity request
+ * because earlier requests stayed unanswered. Heartbeat "join_fault"[1..2]. */
+void server_local_guest_join_faults(uint32_t out[2]);
 /* Closure item 12: the runtime residency fault (route E). Any thread may
  * REQUEST it; the server thread consumes the request at its next update and
  * arms it there for the named actor (0 host, 1 guest) -- its CURRENT live

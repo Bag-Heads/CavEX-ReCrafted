@@ -54,7 +54,7 @@ param(
     [string[]]$Keep = @(),
     [string]$KeepFile = "",
     [int]$Port = 39019,
-    [ValidateSet('saves','saves_app')][string]$Root = 'saves',
+    [ValidateSet('recrafted')][string]$Root = 'recrafted',
     [string]$Batch = "",
     [switch]$Execute,
     [switch]$SkipRootBinding,
@@ -631,7 +631,7 @@ try {
         Write-Host "[ROOT] '$rootToken' ($probeAbs) re-verified by identity: same root_abs, and all $(@($recordedKeep).Count) recorded keeper(s) still present. No count is involved."
     } else {
         $countByRoot = @{}
-        foreach($cand in @('saves','saves_app')) {
+        foreach($cand in @('recrafted')) {
             try {
                 $inv = Get-CwSavesInventory -Stream $stream -Root $cand -PageSize $PageSize
                 $countByRoot[$cand] = @(@($inv.Entries) | Where-Object { $_.is_dir }).Count
@@ -639,8 +639,8 @@ try {
                 $countByRoot[$cand] = -1
             }
         }
-        $evidence = "count: saves=$($countByRoot['saves']) saves_app=$($countByRoot['saves_app']) (threshold $ExpectWorldCountAtLeast)"
-        $plausible = @(@('saves','saves_app') | Where-Object { $countByRoot[$_] -ge $ExpectWorldCountAtLeast })
+        $evidence = "count: recrafted=$($countByRoot['recrafted']) (threshold $ExpectWorldCountAtLeast)"
+        $plausible = @(@('recrafted') | Where-Object { $countByRoot[$_] -ge $ExpectWorldCountAtLeast })
         if(@($plausible).Count -ne 1) {
             Write-CwFail ("ROOT BINDING STOP: exactly one candidate root may hold >= $ExpectWorldCountAtLeast world directories at BIND time; got $(@($plausible).Count) ($evidence).")
             $exitCode = $script:CwSavesExit.RootAmbiguous
@@ -665,7 +665,7 @@ try {
         # (a) and (c) follow, both on the connection already open, and ALL
         # THREE must agree or the bind STOPs (C11 re-review, N3).
 
-        # (a) the game's own configuration. sd:/config.json has been in the
+        # (a) the game's own configuration. sd:/apps/cavex-recrafted/config.json has been in the
         # stage server's manifest allow-list since 2026-09-17 and `fetch` is
         # advertised, so this widens nothing.
         # T7: "could not READ the config" and "the config has no paths key"
@@ -683,12 +683,12 @@ try {
         $configErr = ""
         try {
             try {
-                $cfgBytes = Get-CwStageFetchBytes -Stream $stream -RemotePath 'sd:/config.json' -MaxBytes 262144
+                $cfgBytes = Get-CwStageFetchBytes -Stream $stream -RemotePath 'sd:/apps/cavex-recrafted/config.json' -MaxBytes 262144
             } catch {
                 # Fresh cards ship defaults only; Stage reports open_failed for absence.
                 # Authentication, read, and parse failures remain ambiguous.
                 if($_.Exception.Message -notmatch '^fetch failed:.*"reason"\s*:\s*"(?:not_found|open_failed)"') { throw }
-                $cfgBytes = Get-CwStageFetchBytes -Stream $stream -RemotePath 'sd:/config_wii.json' -MaxBytes 262144
+                $cfgBytes = Get-CwStageFetchBytes -Stream $stream -RemotePath 'sd:/apps/cavex-recrafted/config_wii.json' -MaxBytes 262144
             }
             $cfg = [System.Text.Encoding]::UTF8.GetString($cfgBytes) | ConvertFrom-Json
             $configRead = $true
@@ -701,7 +701,7 @@ try {
             $configErr = $_.Exception.Message
         }
         if(-not $configRead) {
-            Write-CwFail ("ROOT BINDING STOP: signal (a) could not be READ -- fetching or parsing sd:/config.json (or fresh-card config_wii.json) failed ($configErr). That is not the same as a card whose config has no paths key, and this tool will not treat it as one. Astra change 1: count alone is insufficient; stop on ambiguity.")
+            Write-CwFail ("ROOT BINDING STOP: signal (a) could not be READ -- fetching or parsing sd:/apps/cavex-recrafted/config.json (or fresh-card config_wii.json) failed ($configErr). That is not the same as a card whose config has no paths key, and this tool will not treat it as one. Astra change 1: count alone is insufficient; stop on ambiguity.")
             $exitCode = $script:CwSavesExit.RootAmbiguous
             exit $exitCode
         }

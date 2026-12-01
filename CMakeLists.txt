@@ -56,6 +56,25 @@ find_package(GLEW REQUIRED)
 
 include(CTest)
 
+# CCACHE-FILEPATH: every ctest test gets CW_SOURCE_DIR=<this source root> in
+# its environment; tests find fixtures and source files through
+# tests/support/test_source_path.h instead of cutting up __FILE__ (relative
+# under -ffile-prefix-map, so it broke for tests that chdir into a sandbox or
+# run from an out-of-tree build dir). Runtime only: no compile command
+# changes, so compiler-cache hits across clones are unaffected. Deferred to
+# the end of this file so tests added anywhere below (and any ENVIRONMENT set
+# on them) are covered; ENVIRONMENT is appended, never replaced.
+function(_cw_tests_source_dir_env)
+	get_property(_cw_tests DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY TESTS)
+	foreach(_cw_t IN LISTS _cw_tests)
+		set_property(TEST "${_cw_t}" APPEND PROPERTY ENVIRONMENT
+			"CW_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}")
+	endforeach()
+endfunction()
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.19)
+	cmake_language(DEFER CALL _cw_tests_source_dir_env)
+endif()
+
 # ---- Canonical engine source manifests (docs/build_architecture.md) ----
 # ONE authoritative list; every PC target consumes these manifests, never an
 # ad-hoc file list or a copy of another target's SOURCES. The manifest-drift
@@ -290,12 +309,14 @@ set(CAVEX_SERVER_SOURCES
 	source/network/level_archive.c
 	source/network/world_copy.c
 	source/network/map_data.c
+	source/network/map_fill.c
 	source/network/map_data_archive.c
 	source/network/map_idcounts.c
 	source/network/region_archive.c
 	source/network/save_path.c
 	source/network/region_pool.c
 	source/network/checkpoint_journal_guard.c
+	source/network/ckpt_undo.c
 	source/network/server_dispenser.c
 	source/network/server_furnace.c
 	source/network/server_interface.c
@@ -306,6 +327,7 @@ set(CAVEX_SERVER_SOURCES
 	source/network/server_local.c
 	source/network/server_local_guest.c
 	source/network/vehicle_smoke_probe.c
+	source/network/ride_refuse_diag.c
 	source/network/split_offer_piston_probe.c
 	source/network/save_reload_probe.c
 	source/network/server_spawner.c
@@ -345,6 +367,8 @@ set(CAVEX_CLIENT_SOURCES
 	source/game/gui/backdrop_bake.c
 	source/game/gui/startup_credits.c
 	source/game/gui/loading_notice.c
+	source/game/gui/portal_notice.c
+	source/game/gui/portal_notice_draw.c
 	source/game/gui/spawn_search_wait.c
 	source/game/gui/screen_inventory.c
 	source/game/gui/screen_iron_chest.c
@@ -360,6 +384,7 @@ set(CAVEX_CLIENT_SOURCES
 	source/game/gui/chat_hud.c
 	source/game/gui/screen_pause.c
 	source/game/gui/screen_achievements.c
+	source/game/gui/screen_statistics.c
 	source/game/gui/screen_stats_save.c
 	source/game/gui/container_menu.c
 	source/game/gui/container_compact.c
@@ -368,6 +393,7 @@ set(CAVEX_CLIENT_SOURCES
 	source/game/gui/local_pause.c
 	source/game/gui/menu_header.c
 	source/game/gui/screen_options.c
+	source/game/gui/screen_skins.c
 	source/game/gui/screen_video_settings.c
 	source/game/gui/screen_controller_settings.c
 	source/game/gui/screen_creative_picker.c
@@ -389,7 +415,10 @@ set(CAVEX_CLIENT_SOURCES
 	source/game/menu_autopilot_script.c
 	source/game/menu_autopilot.c
 	source/game/mp_reconnect_soak.c
+	source/graphics/portal_fx.c
+	source/graphics/dynamic_texture_fx.c
 	source/game/client_display_tick.c
+	source/game/client_spawner.c
 	source/game/game_state.c
 	source/game/client_session.c
 	source/game/hw_run.c
@@ -398,7 +427,11 @@ set(CAVEX_CLIENT_SOURCES
 	source/game/split_portal_quit_script.c
 	source/game/vehicle_smoke_script.c
 	source/game/split_offer_piston_script.c
+	source/game/split_nether_death_script.c
+	source/game/split_guest_respawn_script.c
 	source/game/save_reload_script.c
+	source/game/split_menus_perf_script.c
+	source/game/new_player_journey.c
 	source/game/chat_login_script.c
 	source/game/mp_play_script.c
 	source/game/mp_pause_menu_script.c
@@ -409,10 +442,12 @@ set(CAVEX_CLIENT_SOURCES
 	source/graphics/watch_fx.c
 	source/graphics/gfx_util.c
 	source/graphics/gui_util.c
+	source/graphics/menu_material.c
 	source/graphics/render_block.c
 	source/graphics/render_item.c
 	source/graphics/render_model.c
 	source/graphics/render_entity.c
+	source/graphics/render_boat_model.c
 	source/graphics/render_entity_fire.c
 	source/graphics/render_name_tag.c
 	source/graphics/render_name_tag_draw.c
@@ -420,6 +455,7 @@ set(CAVEX_CLIENT_SOURCES
 	source/graphics/render_sign_text.c
 	source/graphics/render_sign_text_draw.c
 	source/graphics/render_weather.c
+	source/graphics/pumpkin_blur.c
 	source/graphics/render_lightning.c
 	source/graphics/texture_atlas.c
 	source/graphics/water_fx.c
@@ -443,10 +479,17 @@ set(CAVEX_CLIENT_SOURCES
 	source/platform/controller_events.c
 	source/platform/input_glyph.c
 	source/platform/time.c
+	source/platform/power_quit.c
 	source/platform/texture.c
+	source/platform/png_write.c
+	source/platform/player_skin.c
 	source/platform/tex_beta_compose.c
+	source/platform/storage_migrate.c
+	source/platform/storage_migrate_screen.c
+	source/platform/storage_diag.c
 	source/platform/beta_import.c
 	source/platform/beta_import_jar.c
+	source/platform/beta_import_season.c
 	source/platform/beta_import_sound.c
 	source/platform/texture_decode.c
 	source/platform/texture_mip.c
@@ -474,6 +517,11 @@ set(CAVEX_ENGINE_CORE_SOURCES
 	source/util.c
 	source/config.c
 	source/texturepacks.c
+	# SEASONAL-CODE (0.1.2 addition, cosmetic only): season from the console
+	# date, render-only Halloween heads, Christmas chest tile slots, splashes.
+	source/game/seasonal.c
+	# SEASONAL-EASTER-LOGOS: title-logo animation timing (cosmetic only).
+	source/game/seasonal_logo_anim.c
 	source/particle.c
 	source/lodepng/lodepng.c
 	source/parson/parson.c
@@ -529,7 +577,6 @@ set(CAVEX_NON_PC_SOURCES
 	# offline texture-FX generators (never linked; see fire-lava-fx notes)
 	source/graphics/flame_fx.c
 	source/graphics/lava_fx.c
-	source/graphics/portal_fx.c
 	source/graphics/water_flow_fx.c
 	# textually #included by the source/platform/*.c wrappers, not own TUs
 	source/platform/pc/audio.c
@@ -661,6 +708,20 @@ target_include_directories(soak_stream PRIVATE
 set_target_properties(soak_stream PROPERTIES C_STANDARD 99)
 target_link_libraries(soak_stream ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 
+# MEMLEAK: native-only lifetime census; allocator wrappers never enter the app.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+	add_executable(mem1_stream tools/mem1_stream.c tests/support/mem1_trace.c)
+	target_link_libraries(mem1_stream cavex_prod_core cavex_prod_input
+		${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+	target_include_directories(mem1_stream PRIVATE source third_party)
+	target_compile_options(mem1_stream PRIVATE -UNDEBUG)
+	target_link_options(mem1_stream PRIVATE -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free)
+	if(UNIX)
+		# The fixed-address native executable lets addr2line resolve the trace.
+		target_link_options(mem1_stream PRIVATE -no-pie)
+	endif()
+endif()
+
 # pack-cache-0927 HOST tool (NOT a test, never Wii): the PC producer of the
 # opt-in pack caches (audio + textures) and of the helper digest manifest.
 # opt-in audio pack cache. Runs the PRODUCTION registry scan (production
@@ -716,6 +777,7 @@ if(BUILD_TESTING)
 # playable/production boundary check rejects it like every CAVEWII_*_TEST.
 set(CAVEX_TEST_ENGINE_DEFINES
 	PLATFORM_PC CGLM_ALL_UNALIGNED
+	CW_MAPSTAGE_DIAG=1 # C81-A: held-map stage diagnostic ON in the test pools (release default 0)
 	CAVEWII_TESTING
 	CAVEWII_RAND_SEED_TEST
 	CAVEWII_SERVER_LOCAL_TEST CAVEWII_CLIENT_INTERFACE_TEST
@@ -724,8 +786,17 @@ set(CAVEX_TEST_ENGINE_DEFINES
 	CAVEWII_COMPLEX_BLOCK_ARCHIVE_TEST CAVEWII_TILE_ENTITIES_STORE_TEST
 	CAVEWII_FLUID_LIFECYCLE_TEST CAVEWII_FAR_SLOT_DEADLOCK_TEST
 	CAVEWII_BLOCK_FIRE_TEST CAVEWII_DEATH_DROP_TEST
+	# CKPT-DEATH-DAMAGED r3: item_nbt's record-read allocation-failure hook
+	# (item_nbt_test_fail_alloc_at; dormant: armed only at run time, default 0)
+	# and entity_archive's two runtime-armed PRESERVE hooks (default off).
+	CAVEWII_PRESERVE_TEST
 	CAVEWII_PORTAL_TELEPORTER_TEST CAVEWII_PISTON_RENDER_TEST
-	CAVEWII_DISPLAYLIST_TEST CAVEWII_PARTICLE_TEST)
+	CAVEWII_DISPLAYLIST_TEST CAVEWII_PARTICLE_TEST
+	# C82 PERF-PARTICLE-DIAG: the particle diagnostic's compile-time switch
+	# (source/particle_diag.h, default 0 = release/dev/PC game: hooks absent).
+	# Test pools compile it in (armed at run time only by the tests that ask),
+	# so every pool consumer sees one struct layout.
+	CW_PARTICLE_DIAG=1)
 add_library(cavex_test_core OBJECT
 	${CAVEX_ENGINE_CORE_SOURCES}
 	tests/support/test_engine_marker.c)
@@ -977,6 +1048,20 @@ add_executable(test_displaylist_block_equiv tests/test_displaylist_block_equiv.c
 target_include_directories(test_displaylist_block_equiv PRIVATE tests/support/gx_finalize ${CMAKE_CURRENT_SOURCE_DIR}/source)
 target_link_libraries(test_displaylist_block_equiv m)
 add_test(NAME test_displaylist_block_equiv COMMAND test_displaylist_block_equiv)
+# PACKCAP (merge/FABLE-SP8FIX.md, row SP8-REGRESS-B7): packed blocks are capped at
+# 32 KiB of stream bytes; same per-list bytes, every block freed once, per-block fence.
+add_executable(test_displaylist_pack_cap tests/test_displaylist_pack_cap.c
+	source/platform/displaylist_scene_hash.c)
+target_include_directories(test_displaylist_pack_cap PRIVATE tests/support/gx_finalize ${CMAKE_CURRENT_SOURCE_DIR}/source)
+target_link_libraries(test_displaylist_pack_cap m)
+add_test(NAME test_displaylist_pack_cap COMMAND test_displaylist_pack_cap)
+# SEASONAL-FANCY-OOM: a list that overflows the per-build scratch ends exact-size
+# (the December leaf-light generation left 1.3 MB of grow capacity in the carve).
+add_executable(test_displaylist_spill_exact tests/test_displaylist_spill_exact.c
+	source/platform/displaylist_scene_hash.c)
+target_include_directories(test_displaylist_spill_exact PRIVATE tests/support/gx_finalize ${CMAKE_CURRENT_SOURCE_DIR}/source)
+target_link_libraries(test_displaylist_spill_exact m)
+add_test(NAME test_displaylist_spill_exact COMMAND test_displaylist_spill_exact)
 
 # L205: the same lifetime implementation in both real backends, delayed GPU,
 # poisoned allocator, and worker/main queue backpressure on the PC host.
@@ -1020,6 +1105,16 @@ target_compile_definitions(test_mem2_pool PRIVATE PLATFORM_PC)
 # four threads under a mutex (the allocator-lock contract).
 target_link_libraries(test_mem2_pool m pthread)
 add_test(NAME test_mem2_pool COMMAND test_mem2_pool)
+
+# S3MEM: fragmented column regrowth, transactional segments and slot bytes.
+add_executable(test_column_pool_fragmented_regrow tests/test_column_pool_fragmented_regrow.c)
+target_include_directories(test_column_pool_fragmented_regrow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source)
+add_test(NAME test_column_pool_fragmented_regrow COMMAND test_column_pool_fragmented_regrow)
+
+add_executable(test_mem2_pool_segments tests/test_mem2_pool_segments.c source/platform/mem2.c)
+target_include_directories(test_mem2_pool_segments PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source)
+target_compile_definitions(test_mem2_pool_segments PRIVATE PLATFORM_PC)
+add_test(NAME test_mem2_pool_segments COMMAND test_mem2_pool_segments)
 
 # colcap-1006 (ASTRA-CC-R5 item 2): the pool_selftest_3m driver (Wii column-
 # pool T1 proof) on the PC column-pool emulation, with the real ordered scene
@@ -1152,12 +1247,37 @@ target_include_directories(test_daylight_curve PRIVATE
 target_link_libraries(test_daylight_curve m)
 add_test(NAME test_daylight_curve COMMAND test_daylight_curve)
 
+# T20: render clocks retain partial ticks on long-running worlds/servers.
+add_executable(test_daytime_render tests/test_daytime_render.c
+	source/daytime.c source/worldgen/beta_math.c source/platform/time.c
+	source/util.c source/game/game_state.c)
+target_compile_definitions(test_daytime_render PRIVATE PLATFORM_PC)
+target_include_directories(test_daytime_render PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_libraries(test_daytime_render m)
+add_test(NAME test_daytime_render COMMAND test_daytime_render)
+
 # parity-render2-0924/U1: Beta player brightness tints the underwater overlay.
 add_executable(test_underwater_overlay_tint
 	source/light_brightness.c tests/test_underwater_overlay_tint.c)
 target_link_libraries(test_underwater_overlay_tint m)
 add_test(NAME test_underwater_overlay_tint COMMAND test_underwater_overlay_tint
 	WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}) # caller-wiring source guard
+# PARITY-HANDSON (maintainer hands-on 48fde32): Beta's worn-pumpkin blur
+# (GuiIngame.java:39-42,264-282; production pumpkin_blur.c with recording
+# doubles) and the menu figure's cursor look (GuiInventory.java:40-55), plus
+# caller-wiring source guards (main.c, container_compact.c, recipe_browser.c,
+# screen_creative_picker.c).
+add_executable(test_parity_handson tests/test_parity_handson.c
+	source/graphics/pumpkin_blur.c)
+target_compile_definitions(test_parity_handson PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
+target_compile_options(test_parity_handson PRIVATE -UNDEBUG)
+target_include_directories(test_parity_handson PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_parity_handson PROPERTIES C_STANDARD 99)
+target_link_libraries(test_parity_handson GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_parity_handson COMMAND test_parity_handson
+	WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 # next-gaps-0924/R1b: Beta RenderLiving hurt/death wash (brightness,0,0) at 0.4 over
 # the model, brightness = the model's own lightmap entry (light_brightness_current).
 add_executable(test_hurt_wash_parity
@@ -1443,6 +1563,25 @@ target_compile_definitions(test_level_archive_recovery PRIVATE
 set_target_properties(test_level_archive_recovery PROPERTIES C_STANDARD 99)
 target_link_libraries(test_level_archive_recovery ZLIB::ZLIB m)
 add_test(NAME test_level_archive_recovery COMMAND test_level_archive_recovery)
+set_tests_properties(test_level_archive_recovery PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Host MEM2 emulation has a distinct allocator on Windows. Link-only guards
+# exercise production archive/spill paths without an engine compile profile.
+if(WIN32)
+get_target_property(_mem2_owner_sources test_level_archive_recovery SOURCES)
+list(REMOVE_ITEM _mem2_owner_sources tests/test_level_archive_recovery.c)
+add_executable(test_mem2_ownership ${_mem2_owner_sources}
+    source/stack.c tests/test_mem2_ownership.c
+    tests/support/mem2_owner_guard.c)
+target_compile_definitions(test_mem2_ownership PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
+target_include_directories(test_mem2_ownership PRIVATE source third_party)
+target_compile_options(test_mem2_ownership PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(test_mem2_ownership PRIVATE -Wl,--gc-sections
+    -Wl,--wrap=free -Wl,--wrap=realloc -Wl,--wrap=_aligned_malloc
+    -Wl,--wrap=_aligned_free -Wl,--wrap=__imp__aligned_malloc
+    -Wl,--wrap=__imp__aligned_free -Wl,--wrap=rename)
+target_link_libraries(test_mem2_ownership PRIVATE ZLIB::ZLIB m)
+endif()
 
 # IMP-PLAYER-DEFAULT: Beta health defaults for imported level.dat without Player/Health.
 add_executable(test_level_archive_player_health
@@ -1480,7 +1619,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
   target_link_options(test_sort_import_roundtrip PRIVATE
     "-Wl,--wrap=fwrite" "-Wl,--wrap=fflush" "-Wl,--wrap=rename" "-Wl,--wrap=remove"
     "-Wl,--wrap=fclose" "-Wl,--wrap=fread" "-Wl,--wrap=ferror"
-    "-Wl,--wrap=inflateInit2_" "-Wl,--wrap=malloc")
+    "-Wl,--wrap=inflateInit2_" "-Wl,--wrap=inflateReset" "-Wl,--wrap=malloc")
   if(WIN32)
     target_link_options(test_sort_import_roundtrip PRIVATE "-Wl,--wrap=_commit" "-Wl,--wrap=__imp__commit")
   else()
@@ -1602,20 +1741,36 @@ add_executable(test_hw_telemetry
 	source/platform/watchdog.c
 	# watchdog.c times the server phases (watchdog_srv_phase_take): it needs the clock.
 	source/platform/time.c
+	# C79: the ride_refuse row builder, so its mailbox row is tested as built.
+	source/network/ride_refuse_diag.c
+	# SAVE-ON-CARVE-EMPTY r3: the real reserve-stats reader and its
+	# publication counter, so the heap_probe row is tested as emitted.
+	source/cNBT/buffer.c
 	tests/test_hw_telemetry.c
 )
 target_link_libraries(test_hw_telemetry m)
 # Count/reject heap requests across the real measurement lifecycle in the
 # focused fixture, including calls from hw_run.c and the telemetry emitter.
 target_link_options(test_hw_telemetry PRIVATE
-	-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
+	-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=time_get)
 target_compile_definitions(test_hw_telemetry PRIVATE
-	PLATFORM_PC CGLM_ALL_UNALIGNED CAVEWII_HW_TELEMETRY_TEST)
+	PLATFORM_PC CGLM_ALL_UNALIGNED CAVEWII_HW_TELEMETRY_TEST
+	CW_PARTICLE_DIAG=1) # C82: the "pfx" piece exists only in diagnostic builds
 target_include_directories(test_hw_telemetry PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/source
 )
 set_target_properties(test_hw_telemetry PROPERTIES C_STANDARD 99)
 add_test(NAME test_hw_telemetry COMMAND test_hw_telemetry)
+add_test(NAME test_hw_telemetry_s4 COMMAND test_hw_telemetry --s4-only)
+# C79 VEH-TELROWS: strict-profile heartbeat queue model + single-key rows (fresh process).
+add_test(NAME test_hw_telemetry_c79 COMMAND test_hw_telemetry --c79-veh-telrows)
+# C82 PERF-PARTICLE-DIAG: the heartbeat "pfx" tail piece (format, width,
+# left-out whole, single-key row through the real sender) (fresh process).
+add_test(NAME test_hw_telemetry_c82 COMMAND test_hw_telemetry --c82-pfx)
+# RESPAWN-TIMING r2 (Astra r1 #1): main.c's respawn_timing emit step
+# (respawn_timing_offer.h) against the real ring: a refusal is deferred, never
+# a tel_drop, and the record is emitted exactly once, unchanged.
+add_test(NAME test_hw_telemetry_respawn_timing COMMAND test_hw_telemetry --respawn-timing-row)
 
 # hw1030n: the spawn-search wait keeps the telemetry heartbeat alive through a
 # long Beta walk and shows the probe count (real spawn_search_wait.c, fake
@@ -1687,6 +1842,30 @@ target_compile_definitions(test_hw_run_args_parse PRIVATE
 	PLATFORM_PC CGLM_ALL_UNALIGNED)
 set_target_properties(test_hw_run_args_parse PROPERTIES C_STANDARD 99)
 add_test(NAME test_hw_run_args_parse COMMAND test_hw_run_args_parse)
+# MEM1-HEADROOM item A: the same parser compiled as the shipping Wii .dol
+# compiles it (CW_TEST_PROFILES=0, source/game/test_profiles.h): the two
+# test-only driver profiles fail --cw-profile explicitly, every other one parses.
+add_executable(test_hw_run_args_parse_ship
+	source/game/hw_run.c
+	tests/test_hw_run_args_parse.c
+)
+target_include_directories(test_hw_run_args_parse_ship PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_compile_definitions(test_hw_run_args_parse_ship PRIVATE
+	PLATFORM_PC CGLM_ALL_UNALIGNED CW_TEST_PROFILES=0)
+set_target_properties(test_hw_run_args_parse_ship PROPERTIES C_STANDARD 99)
+# Own working dir: both executables write ARGS_PATH relative to the cwd, so
+# under ctest -j they must not share one.
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hw_run_args_parse_ship")
+add_test(NAME test_hw_run_args_parse_ship
+	COMMAND test_hw_run_args_parse_ship --profiles-in-build
+	WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/hw_run_args_parse_ship")
+add_executable(test_new_player_journey source/game/new_player_journey.c
+    source/game/hw_run.c tests/test_new_player_journey.c)
+target_include_directories(test_new_player_journey PRIVATE source)
+set_target_properties(test_new_player_journey PROPERTIES C_STANDARD 99)
+add_test(NAME test_new_player_journey COMMAND test_new_player_journey)
 
 add_executable(test_stage_sha256
 	tools/wii_stage_server/source/sha256.c
@@ -1792,6 +1971,7 @@ add_test(NAME test_stage_netinit COMMAND test_stage_netinit)
 add_executable(test_stage_runprep
 	tools/wii_stage_server/source/dol_launch.c
 	tools/wii_stage_server/source/dol_runprep.c
+	tools/wii_stage_server/source/sha256.c
 	tests/test_stage_runprep.c
 )
 target_link_libraries(test_stage_runprep m)
@@ -1828,6 +2008,41 @@ target_include_directories(test_texture_packs PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
 add_test(NAME test_texture_packs COMMAND test_texture_packs)
+target_link_options(test_texture_packs PRIVATE -Wl,--wrap=storage_home)
+set_tests_properties(test_texture_packs PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+add_executable(test_storage_migration tests/test_storage_migration.c)
+target_link_libraries(test_storage_migration cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+    ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_storage_migration PRIVATE source third_party)
+set_target_properties(test_storage_migration PROPERTIES C_STANDARD 99)
+add_test(NAME test_storage_migration COMMAND test_storage_migration
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/storage_migration")
+
+add_executable(test_storage_diag tests/test_storage_diag.c source/platform/storage_diag.c)
+target_include_directories(test_storage_diag PRIVATE source)
+set_target_properties(test_storage_diag PROPERTIES C_STANDARD 99)
+add_test(NAME test_storage_diag COMMAND test_storage_diag)
+# UI card 17: the first-start upgrade copy screen, rendered into a PC buffer.
+add_executable(test_upgrade_screen tests/test_upgrade_screen.c source/platform/storage_migrate_screen.c)
+target_include_directories(test_upgrade_screen PRIVATE source)
+set_target_properties(test_upgrade_screen PROPERTIES C_STANDARD 99)
+add_test(NAME test_upgrade_screen COMMAND test_upgrade_screen)
+
+# fix012-1104 T8: focused production storage policy, PC and Wii path gates.
+foreach(_cw_storage test_storage_root test_storage_wii_config)
+	add_executable(${_cw_storage} tests/test_storage_root.c
+		source/util.c source/config.c source/parson/parson.c source/texturepacks.c)
+	if(_cw_storage STREQUAL "test_storage_wii_config")
+		target_compile_definitions(${_cw_storage} PRIVATE PLATFORM_WII)
+	else()
+		target_compile_definitions(${_cw_storage} PRIVATE PLATFORM_PC)
+	endif()
+	target_include_directories(${_cw_storage} PRIVATE source third_party)
+	target_link_libraries(${_cw_storage} m)
+	set_target_properties(${_cw_storage} PROPERTIES C_STANDARD 99)
+	add_test(NAME ${_cw_storage} COMMAND ${_cw_storage})
+endforeach()
 
 # Pack Helper audio/texture separation: actual config transactions plus the
 # production effect/music registries (legacy fallback, explicit audio root,
@@ -1859,6 +2074,61 @@ target_include_directories(test_texture_decode_safety PRIVATE
 set_target_properties(test_texture_decode_safety PROPERTIES C_STANDARD 99)
 add_test(NAME test_texture_decode_safety COMMAND test_texture_decode_safety)
 
+# SKINS (0.1.2): client-side player skins. Focused: the skins/ scan (order,
+# 32 cap, png only), every rejection reason on real fixture files, stored
+# names that cannot leave skins/, the per-profile config round-trip and the
+# network-body rule. The _gl test drives the real tex_init: saved choices
+# load once at boot, a pack change keeps the skin while Default follows.
+add_executable(test_player_skin
+	source/platform/player_skin.c
+	source/platform/texture_decode.c
+	source/lodepng/lodepng.c
+	source/config.c
+	source/parson/parson.c
+	source/util.c
+	tests/test_player_skin.c
+)
+target_compile_definitions(test_player_skin PRIVATE PLATFORM_PC)
+target_link_libraries(test_player_skin m)
+target_include_directories(test_player_skin PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests
+)
+set_target_properties(test_player_skin PROPERTIES C_STANDARD 99)
+add_test(NAME test_player_skin COMMAND test_player_skin)
+add_executable(test_player_skin_gl tests/test_player_skin_gl.c)
+target_link_libraries(test_player_skin_gl cavex_test_core cavex_test_world
+	cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw
+	GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_player_skin_gl PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests
+)
+set_target_properties(test_player_skin_gl PROPERTIES C_STANDARD 99)
+add_test(NAME test_player_skin_gl COMMAND test_player_skin_gl)
+# UI card 07: Skins from Options and Pause -- the picker (preview vs use, bad
+# PNG rows, cancel, reopen, two owners at once, one decode per frame, zero
+# idle reads, faces, pointer rule, split route, online gate, layout) on the
+# real PC GL texture slots. config_save counted/failed, sounds silenced, the
+# two skin file entry points counted (then the real ones).
+add_executable(test_ui_lock_skin_picker tests/test_ui_lock_skin_picker.c)
+target_link_libraries(test_ui_lock_skin_picker cavex_test_core cavex_test_world
+	cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw
+	GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_ui_lock_skin_picker PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests
+)
+set_target_properties(test_ui_lock_skin_picker PROPERTIES C_STANDARD 99)
+target_link_options(test_ui_lock_skin_picker PRIVATE
+	"-Wl,--wrap=audio_menu_event" "-Wl,--wrap=audio_play_ui"
+	"-Wl,--wrap=config_save" "-Wl,--wrap=player_skin_read"
+	"-Wl,--wrap=player_skin_scan")
+add_test(NAME test_ui_lock_skin_picker COMMAND test_ui_lock_skin_picker)
+
 # Raw-jar texture packs (tex_beta_compose.h): the load-time chest/gui_2/anim
 # compositions must equal the Pack Helper's own output pixel for pixel. The
 # Python driver generates a fixture jar layout (never real Mojang files), runs
@@ -1882,6 +2152,43 @@ target_include_directories(tex_beta_compose_probe PRIVATE
 )
 set_target_properties(tex_beta_compose_probe PROPERTIES C_STANDARD 99)
 find_package(Python3 COMPONENTS Interpreter QUIET)
+if(WIN32)
+    add_test(NAME test_mem2_ownership COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mem2_ownership.py $<TARGET_FILE:test_mem2_ownership>)
+endif()
+if(Python3_Interpreter_FOUND AND NOT MSVC)
+	add_test(NAME test_npj_telemetry_main COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_npj_telemetry_main.py ${CMAKE_C_COMPILER})
+	add_test(NAME test_stage_connection COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage_connection.py ${CMAKE_C_COMPILER})
+	# C82 PERF-PARTICLE-DIAG r2: the pfx report's completeness check and
+	# calibrated decide line on synthetic runs (never infers scheduling).
+	add_test(NAME test_pfx_report COMMAND ${Python3_EXECUTABLE} -I
+		${CMAKE_CURRENT_SOURCE_DIR}/tools/pfx_report.py --selftest)
+	add_test(NAME test_stage_diag COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage_diag.py ${CMAKE_C_COMPILER})
+	add_test(NAME test_storage_diag_main COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_storage_diag_main.py ${CMAKE_C_COMPILER})
+	add_test(NAME test_uifix_main COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_uifix_main.py ${CMAKE_C_COMPILER})
+endif()
+add_test(NAME test_startup_path_repair COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_startup_path_repair.py"
+    --cc "${CMAKE_C_COMPILER}" --source "${CMAKE_CURRENT_SOURCE_DIR}")
+if(Python3_Interpreter_FOUND AND NOT MSVC)
+	add_test(NAME test_astra_startup COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_astra_startup.py ${CMAKE_C_COMPILER})
+	add_test(NAME test_sd_trace_gate COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sd_trace_gate.py ${CMAKE_C_COMPILER})
+endif()
+if(Python3_Interpreter_FOUND)
+    add_test(NAME test_new_player_collector COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_new_player_collector.py)
+    foreach(_fixture_test IN ITEMS test_new_player_fixtures test_make_world_fixture test_remote_player_fixtures)
+        add_test(NAME ${_fixture_test} COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/${_fixture_test}.py)
+    endforeach()
+endif()
 if(Python3_Interpreter_FOUND)
 	add_test(NAME test_tex_beta_compose
 		COMMAND ${Python3_EXECUTABLE} -B
@@ -1899,8 +2206,10 @@ endif()
 set(_cw_beta_import_sources
 	source/platform/beta_import.c
 	source/platform/beta_import_jar.c
+	source/platform/beta_import_season.c
 	source/platform/beta_import_sound.c
 	source/platform/pack_cache.c
+	source/platform/png_write.c
 	source/platform/tex_beta_compose.c
 	source/platform/texture_decode.c
 	source/lodepng/lodepng.c
@@ -1918,7 +2227,62 @@ foreach(_cw_t test_beta_import beta_import_probe)
 	target_link_libraries(${_cw_t} ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB m)
 	set_target_properties(${_cw_t} PROPERTIES C_STANDARD 99)
 endforeach()
+# IMPORT-KEEP-SOUNDS: the probe's sync-oom-ogg mode fails each Ogg PCM
+# allocation (real DEC_OOM memory-skip path) and sync-fail-carry-read fails
+# read-opens inside the old pack, sync-fail-readdir fails one folder scan
+# mid-way (env CW_FAULT_DIR/CW_FAULT_AFTER); pass-through otherwise.
+target_link_options(beta_import_probe PRIVATE -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=fopen
+	-Wl,--wrap=opendir -Wl,--wrap=readdir
+	-Wl,--wrap=stb_vorbis_stream_length_in_samples)
+# IMPORT-SAFE: stat (path + occurrence) and folder-rename fault seams, env-armed
+# (CW_STAT_FAULT_*, CW_RENAME_FAIL_*); MinGW-w64 compiles stat() to stat64i32.
+if(WIN32)
+	target_link_options(beta_import_probe PRIVATE -Wl,--wrap=stat64i32 -Wl,--wrap=rename)
+else()
+	target_link_options(beta_import_probe PRIVATE -Wl,--wrap=stat -Wl,--wrap=rename)
+endif()
 add_test(NAME test_beta_import COMMAND test_beta_import)
+set_tests_properties(test_beta_import PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+# BLUR-TOPUP r3: an older imported Beta pack without misc/pumpkinblur.png
+# reads the sheet from the player's jar at texture load, in memory, read-only.
+add_executable(test_beta_import_jar_blur tests/test_beta_import_jar_blur.c ${_cw_beta_import_sources})
+target_compile_definitions(test_beta_import_jar_blur PRIVATE PLATFORM_PC)
+target_compile_options(test_beta_import_jar_blur PRIVATE -UNDEBUG -Wno-format-truncation)
+target_include_directories(test_beta_import_jar_blur PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_libraries(test_beta_import_jar_blur ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB m)
+set_target_properties(test_beta_import_jar_blur PROPERTIES C_STANDARD 99)
+add_test(NAME test_beta_import_jar_blur COMMAND test_beta_import_jar_blur
+	"${CMAKE_CURRENT_SOURCE_DIR}/source")
+set_tests_properties(test_beta_import_jar_blur PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+# SEASONAL-BETACOMPOSE: holiday looks composed at import from a synthetic jar
+# and the bundled CC0 layers; allocator / fopen / fwrite / progress seams drive
+# OOM, full-card, cancel and peak checks (pass-through otherwise).
+add_executable(test_beta_import_season tests/test_beta_import_season.c ${_cw_beta_import_sources})
+target_compile_definitions(test_beta_import_season PRIVATE PLATFORM_PC)
+target_compile_options(test_beta_import_season PRIVATE -UNDEBUG -Wno-format-truncation)
+target_include_directories(test_beta_import_season PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_libraries(test_beta_import_season ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB m)
+target_link_options(test_beta_import_season PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc
+	-Wl,--wrap=realloc -Wl,--wrap=free -Wl,--wrap=fopen -Wl,--wrap=fwrite
+	-Wl,--wrap=bi_progress_step -Wl,--wrap=bi_season_compose -Wl,--wrap=fread
+	-Wl,--wrap=tex_beta_compose_gui2 -Wl,--wrap=tex_beta_compose_anim)
+if(WIN32) # MinGW-w64 compiles stat() to stat64i32 (as beta_import_probe)
+	target_link_options(test_beta_import_season PRIVATE -Wl,--wrap=stat64i32)
+else()
+	target_link_options(test_beta_import_season PRIVATE -Wl,--wrap=stat)
+endif()
+set_target_properties(test_beta_import_season PROPERTIES C_STANDARD 99)
+add_test(NAME test_beta_import_season COMMAND test_beta_import_season
+	"${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(test_beta_import_season PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+# SEASONAL-BETA-E2E (lead ruling (d)): the importer's emit mode writes a REAL
+# imported Beta pack (fixture), which test_seasonal_beta_pack_e2e loads.
+add_test(NAME test_beta_season_emit COMMAND test_beta_import_season
+	"${CMAKE_CURRENT_SOURCE_DIR}" emit "${CMAKE_CURRENT_BINARY_DIR}/beta_season_emit")
+set_tests_properties(test_beta_season_emit PROPERTIES
+	WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" FIXTURES_SETUP beta_season_pack)
 if(Python3_Interpreter_FOUND)
 	add_test(NAME test_beta_import_e2e
 		COMMAND ${Python3_EXECUTABLE} -B
@@ -1927,13 +2291,34 @@ if(Python3_Interpreter_FOUND)
 			--sound-tool $<TARGET_FILE:test_beta_import_sound>
 		WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
+# IMPORT-KEEP-SOUNDS: a jar-only or memory-skipped re-import over a pack
+# with sound/, music/, records/ keeps every old file the new import lacks.
+if(Python3_Interpreter_FOUND)
+	add_test(NAME test_beta_import_keep_sounds
+		COMMAND ${Python3_EXECUTABLE} -B
+			${CMAKE_CURRENT_SOURCE_DIR}/tests/test_beta_import_keep_sounds.py
+			--probe $<TARGET_FILE:beta_import_probe>
+		WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
+# IMPORT-SAFE-SLIM (maintainer 2026-11-17 "never delete"): the import resolves
+# the old pack once, keeps it as Beta-1.7.3-old-N, and no power cut, failed
+# rename or lookup error loses a file (every file hashed before and after).
+if(Python3_Interpreter_FOUND)
+	add_test(NAME test_beta_import_safe
+		COMMAND ${Python3_EXECUTABLE} -B
+			${CMAKE_CURRENT_SOURCE_DIR}/tests/test_beta_import_safe.py
+			--probe $<TARGET_FILE:beta_import_probe>
+		WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
 
 # ingame-import-1030 follow-up: a pack folder with spaces ("My Pack") lists,
 # selects, saves and resolves through the real texture resolver; the
 # manifest display name (texturepacks_display_name) is read from it.
 add_executable(test_pack_path_spaces
 	tests/test_pack_path_spaces.c
-	source/platform/texture.c
+	source/platform/texture.c source/platform/png_write.c source/game/seasonal.c
+	source/graphics/menu_material.c
+	source/platform/player_skin.c
 	source/platform/tex_beta_compose.c
 	source/platform/texture_decode.c
 	source/platform/texture_mip.c
@@ -1947,7 +2332,7 @@ target_compile_definitions(test_pack_path_spaces PRIVATE PLATFORM_PC CGLM_ALL_UN
 target_include_directories(test_pack_path_spaces PRIVATE source third_party tests)
 target_compile_options(test_pack_path_spaces PRIVATE -O2 -UNDEBUG -ffunction-sections -fdata-sections)
 target_link_options(test_pack_path_spaces PRIVATE -Wl,--gc-sections)
-target_link_libraries(test_pack_path_spaces m)
+target_link_libraries(test_pack_path_spaces m ZLIB::ZLIB)
 set_target_properties(test_pack_path_spaces PROPERTIES
 	C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION TRUE)
 add_test(NAME test_pack_path_spaces COMMAND test_pack_path_spaces)
@@ -1958,7 +2343,9 @@ set_tests_properties(test_pack_path_spaces PROPERTIES
 # needed to compare decoded controller pixels before GPU upload.
 add_executable(test_shared_controller_textures
     tests/test_shared_controller_textures.c
-    source/platform/texture.c
+    source/platform/texture.c source/platform/png_write.c source/game/seasonal.c
+    source/graphics/menu_material.c
+    source/platform/player_skin.c
     source/platform/tex_beta_compose.c
     source/platform/texture_decode.c
     source/platform/texture_mip.c
@@ -1971,7 +2358,7 @@ target_compile_definitions(test_shared_controller_textures PRIVATE PLATFORM_PC C
 target_include_directories(test_shared_controller_textures PRIVATE source third_party tests)
 target_compile_options(test_shared_controller_textures PRIVATE -O2 -ffunction-sections -fdata-sections)
 target_link_options(test_shared_controller_textures PRIVATE -Wl,--gc-sections)
-target_link_libraries(test_shared_controller_textures m)
+target_link_libraries(test_shared_controller_textures m ZLIB::ZLIB)
 set_target_properties(test_shared_controller_textures PROPERTIES
     C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION TRUE)
 add_test(NAME test_shared_controller_textures COMMAND test_shared_controller_textures)
@@ -1982,7 +2369,9 @@ set_tests_properties(test_shared_controller_textures PROPERTIES
 # folder's assets/) on the REAL resolver, same link shape as above.
 add_executable(test_bundled_asset_fallback
     tests/test_bundled_asset_fallback.c
-    source/platform/texture.c
+    source/platform/texture.c source/platform/png_write.c source/game/seasonal.c
+    source/graphics/menu_material.c
+    source/platform/player_skin.c
     source/platform/tex_beta_compose.c
     source/platform/texture_decode.c
     source/platform/texture_mip.c
@@ -1995,11 +2384,87 @@ target_compile_definitions(test_bundled_asset_fallback PRIVATE PLATFORM_PC CGLM_
 target_include_directories(test_bundled_asset_fallback PRIVATE source third_party tests)
 target_compile_options(test_bundled_asset_fallback PRIVATE -O2 -ffunction-sections -fdata-sections)
 target_link_options(test_bundled_asset_fallback PRIVATE -Wl,--gc-sections)
-target_link_libraries(test_bundled_asset_fallback m)
+target_link_libraries(test_bundled_asset_fallback m ZLIB::ZLIB)
 set_target_properties(test_bundled_asset_fallback PROPERTIES
     C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION TRUE)
 add_test(NAME test_bundled_asset_fallback COMMAND test_bundled_asset_fallback)
 set_tests_properties(test_bundled_asset_fallback PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+# DESIGN-BUILD 11-22 (plan R2.3 / R3.2): pack material. The pure unit against
+# the real GX encoder, and the switch test on the REAL resolver + refresh
+# (the test_bundled_asset_fallback link shape: LTO + gc-sections drop the
+# renderer paths, no GL context).
+add_executable(test_ui_lock_pack_material
+    tests/test_ui_lock_pack_material.c
+    source/graphics/menu_material.c
+    source/platform/tex_gx_conv.c
+    source/platform/texture_mip.c
+    source/lodepng/lodepng.c
+)
+target_compile_definitions(test_ui_lock_pack_material PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
+target_include_directories(test_ui_lock_pack_material PRIVATE source third_party tests)
+target_link_libraries(test_ui_lock_pack_material m)
+set_target_properties(test_ui_lock_pack_material PROPERTIES C_STANDARD 99)
+add_test(NAME test_ui_lock_pack_material COMMAND test_ui_lock_pack_material)
+set_tests_properties(test_ui_lock_pack_material PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(test_pack_material_switch
+    tests/test_pack_material_switch.c
+    source/platform/texture.c source/platform/png_write.c source/game/seasonal.c
+    source/graphics/menu_material.c
+    source/platform/player_skin.c
+    source/platform/tex_beta_compose.c
+    source/platform/texture_decode.c
+    source/platform/texture_mip.c
+    source/config.c
+    source/parson/parson.c
+    source/lodepng/lodepng.c
+    source/util.c
+)
+target_compile_definitions(test_pack_material_switch PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
+target_include_directories(test_pack_material_switch PRIVATE source third_party tests)
+target_compile_options(test_pack_material_switch PRIVATE -O2 -ffunction-sections -fdata-sections)
+target_link_options(test_pack_material_switch PRIVATE -Wl,--gc-sections)
+target_link_libraries(test_pack_material_switch m ZLIB::ZLIB)
+set_target_properties(test_pack_material_switch PROPERTIES
+    C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION TRUE)
+add_test(NAME test_pack_material_switch COMMAND test_pack_material_switch)
+set_tests_properties(test_pack_material_switch PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+# ARMOUR-PEAK: the armour outline fallback loads the bundled 16 x 64 sheet
+# gui/armour-outlines.png, never the whole items.png. The REAL loader
+# (texture.c, the test_pack_material_switch link shape) under a counting
+# allocator (tests/support/count_alloc.h is force-included into every source
+# of this target and sends malloc / calloc / realloc / free to the test's
+# counting versions): the strip is
+# byte-equal to the four items.png cells, each pack shows the same outlines
+# as before, and the transient peak is pinned.
+add_executable(test_armour_outline_peak
+    tests/test_armour_outline_peak.c
+    source/platform/texture.c source/platform/png_write.c source/game/seasonal.c
+    source/graphics/menu_material.c
+    source/platform/player_skin.c
+    source/platform/tex_beta_compose.c
+    source/platform/texture_decode.c
+    source/platform/texture_mip.c
+    source/config.c
+    source/parson/parson.c
+    source/lodepng/lodepng.c
+    source/util.c
+)
+target_compile_definitions(test_armour_outline_peak PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
+target_include_directories(test_armour_outline_peak PRIVATE source third_party tests)
+target_compile_options(test_armour_outline_peak PRIVATE -O2 -ffunction-sections -fdata-sections
+    -include ${CMAKE_CURRENT_SOURCE_DIR}/tests/support/count_alloc.h)
+target_link_options(test_armour_outline_peak PRIVATE -Wl,--gc-sections)
+target_link_libraries(test_armour_outline_peak m ZLIB::ZLIB)
+set_target_properties(test_armour_outline_peak PROPERTIES
+    C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION TRUE)
+add_test(NAME test_armour_outline_peak COMMAND test_armour_outline_peak)
+set_tests_properties(test_armour_outline_peak PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # BG-BAKE-1028 task 3: the generated menu-backdrop cache. The REAL resolver/
@@ -2009,7 +2474,9 @@ set_tests_properties(test_bundled_asset_fallback PROPERTIES
 # open/write/close/rename/alloc/read-only failures, corrupt pairs, two packs.
 add_executable(test_backdrop_cache
     tests/test_backdrop_cache.c
-    source/platform/texture.c
+    source/platform/texture.c source/platform/png_write.c source/game/seasonal.c
+    source/graphics/menu_material.c
+    source/platform/player_skin.c
     source/platform/tex_beta_compose.c
     source/platform/texture_decode.c
     source/platform/texture_mip.c
@@ -2022,11 +2489,45 @@ target_compile_definitions(test_backdrop_cache PRIVATE PLATFORM_PC CGLM_ALL_UNAL
 target_include_directories(test_backdrop_cache PRIVATE source third_party tests)
 target_compile_options(test_backdrop_cache PRIVATE -O2 -ffunction-sections -fdata-sections)
 target_link_options(test_backdrop_cache PRIVATE -Wl,--gc-sections)
-target_link_libraries(test_backdrop_cache m)
+target_link_libraries(test_backdrop_cache m ZLIB::ZLIB)
 set_target_properties(test_backdrop_cache PROPERTIES
     C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION TRUE)
 add_test(NAME test_backdrop_cache COMMAND test_backdrop_cache)
 set_tests_properties(test_backdrop_cache PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+# LODEPNG-ENCODER-SWEEP: every PNG the game writes goes through png_write.c
+# (zlib); one allocation faulted per write (backdrop publish, the file
+# writer), damaged-or-clobbered outcomes counted, plus a source gate.
+add_executable(test_png_write_oom
+    tests/test_png_write_oom.c
+    source/platform/texture.c source/platform/png_write.c source/game/seasonal.c
+    source/graphics/menu_material.c
+    source/platform/player_skin.c
+    source/platform/tex_beta_compose.c
+    source/platform/texture_decode.c
+    source/platform/texture_mip.c
+    source/config.c
+    source/parson/parson.c
+    source/lodepng/lodepng.c
+    source/util.c
+)
+target_compile_definitions(test_png_write_oom PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
+target_include_directories(test_png_write_oom PRIVATE source third_party tests)
+target_compile_options(test_png_write_oom PRIVATE -O2 -ffunction-sections -fdata-sections)
+target_link_options(test_png_write_oom PRIVATE -Wl,--gc-sections -Wl,--wrap=malloc
+    -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=fopen -Wl,--wrap=fwrite
+    -Wl,--wrap=rename -Wl,--wrap=remove -Wl,--wrap=fflush -Wl,--wrap=fclose)
+if(WIN32) # MinGW-w64 compiles stat() to stat64i32
+    target_link_options(test_png_write_oom PRIVATE -Wl,--wrap=stat64i32)
+else()
+    target_link_options(test_png_write_oom PRIVATE -Wl,--wrap=stat)
+endif()
+target_link_libraries(test_png_write_oom m ZLIB::ZLIB)
+set_target_properties(test_png_write_oom PROPERTIES
+    C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION TRUE)
+add_test(NAME test_png_write_oom COMMAND test_png_write_oom "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(test_png_write_oom PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # GLYPH/1 (Astra pack-0926 #1): controller glyphs never come from a pack.
@@ -2035,7 +2536,9 @@ set_tests_properties(test_backdrop_cache PROPERTIES
 # painters (gui_util.c) over a headless quad observer.
 add_executable(test_controller_glyph_pack_proof
     tests/test_controller_glyph_pack_proof.c
-    source/platform/texture.c
+    source/platform/texture.c source/platform/png_write.c source/game/seasonal.c
+    source/graphics/menu_material.c
+    source/platform/player_skin.c
     source/platform/tex_beta_compose.c
     source/platform/texture_decode.c
     source/platform/texture_mip.c
@@ -2052,7 +2555,7 @@ target_compile_definitions(test_controller_glyph_pack_proof PRIVATE PLATFORM_PC 
 target_include_directories(test_controller_glyph_pack_proof PRIVATE source third_party tests)
 target_compile_options(test_controller_glyph_pack_proof PRIVATE -O2 -ffunction-sections -fdata-sections)
 target_link_options(test_controller_glyph_pack_proof PRIVATE -Wl,--gc-sections)
-target_link_libraries(test_controller_glyph_pack_proof m)
+target_link_libraries(test_controller_glyph_pack_proof m ZLIB::ZLIB)
 set_target_properties(test_controller_glyph_pack_proof PROPERTIES
     C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION TRUE)
 add_test(NAME test_controller_glyph_pack_proof COMMAND test_controller_glyph_pack_proof)
@@ -2094,6 +2597,79 @@ target_compile_definitions(test_texture_atlas_failure PRIVATE
 	PLATFORM_PC CGLM_ALL_UNALIGNED)
 set_target_properties(test_texture_atlas_failure PROPERTIES C_STANDARD 99)
 add_test(NAME test_texture_atlas_failure COMMAND test_texture_atlas_failure)
+
+# SEASONAL-PERF-FIX (2026-11-26): the December leaf light mask's memory and
+# failure path on the real texture_atlas.c (stub tex_read_atlas hands over the
+# light layers like texture.c). Every allocation of the target is counted
+# (tests/support/count_alloc.h force-included), so one calloc can fail with
+# no product hook: no mask -> oak leaves plain, spruce lit, no leak.
+add_executable(test_seasonal_leaf_mask_alloc
+	source/graphics/texture_atlas.c
+	source/platform/texture_mip.c
+	tests/test_seasonal_leaf_mask_alloc.c
+)
+target_link_libraries(test_seasonal_leaf_mask_alloc m)
+target_include_directories(test_seasonal_leaf_mask_alloc PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests
+)
+target_compile_definitions(test_seasonal_leaf_mask_alloc PRIVATE
+	PLATFORM_PC CGLM_ALL_UNALIGNED)
+target_compile_options(test_seasonal_leaf_mask_alloc PRIVATE -UNDEBUG
+	-include ${CMAKE_CURRENT_SOURCE_DIR}/tests/support/count_alloc.h)
+set_target_properties(test_seasonal_leaf_mask_alloc PROPERTIES C_STANDARD 99)
+add_test(NAME test_seasonal_leaf_mask_alloc COMMAND test_seasonal_leaf_mask_alloc)
+
+# SEASONAL-PERF-FIX: PC parity of the one-quad leaf lights on the REAL PC
+# pipeline (gfx_setup + tex_init in December + gfx_bind_texture/gfx_tint_mask,
+# hidden window, offscreen FBO): one RAW face + the tint mask == the parent's
+# baked + holed RAW quads pixel for pixel; the mask follows its atlas.
+add_executable(test_seasonal_leaf_mask_gl tests/test_seasonal_leaf_mask_gl.c)
+target_link_libraries(test_seasonal_leaf_mask_gl cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_seasonal_leaf_mask_gl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+if(WIN32)
+	target_link_libraries(test_seasonal_leaf_mask_gl ws2_32)
+endif()
+set_target_properties(test_seasonal_leaf_mask_gl PROPERTIES C_STANDARD 99)
+add_test(NAME test_seasonal_leaf_mask_gl COMMAND test_seasonal_leaf_mask_gl)
+set_tests_properties(test_seasonal_leaf_mask_gl PROPERTIES
+	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+# SEASONAL-PERF-FIX: TEX_FMT_I8_PLANE (the leaf light mask upload format)
+# through the real converter == TEX_FMT_I8 of the same values as RGBA.
+add_executable(test_tex_i8_plane_equiv
+	tests/test_tex_i8_plane_equiv.c
+	source/platform/tex_gx_conv.c
+	source/platform/texture_mip.c
+)
+target_link_libraries(test_tex_i8_plane_equiv m)
+target_include_directories(test_tex_i8_plane_equiv PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_compile_options(test_tex_i8_plane_equiv PRIVATE -UNDEBUG)
+set_target_properties(test_tex_i8_plane_equiv PROPERTIES C_STANDARD 99)
+add_test(NAME test_tex_i8_plane_equiv COMMAND test_tex_i8_plane_equiv)
+
+# SEASONAL-PERF-FIX r3: the atlas and its leaf light mask are ONE pair: a
+# failed mask or atlas upload keeps the installed pair (ids, bytes, gfx
+# binding), frees the new one, leaks nothing. Faults via the test-only seam
+# in pc/texture.c (tex_test_upload_hook); heap via malloc wraps.
+add_executable(test_seasonal_leaf_mask_pair tests/test_seasonal_leaf_mask_pair.c)
+target_link_libraries(test_seasonal_leaf_mask_pair cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m
+	"-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free")
+target_include_directories(test_seasonal_leaf_mask_pair PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+if(WIN32)
+	target_link_libraries(test_seasonal_leaf_mask_pair ws2_32)
+endif()
+set_target_properties(test_seasonal_leaf_mask_pair PROPERTIES C_STANDARD 99)
+add_test(NAME test_seasonal_leaf_mask_pair COMMAND test_seasonal_leaf_mask_pair)
+set_tests_properties(test_seasonal_leaf_mask_pair PROPERTIES
+	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME test_seasonal_leaf_mask_pair_first COMMAND test_seasonal_leaf_mask_pair first)
+set_tests_properties(test_seasonal_leaf_mask_pair_first PROPERTIES
+	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Phase 2 hostile-mob mechanics: per-mob stat table + weighted spawn picker.
 # source/util.c: rand_gen_int/struct random_gen, needed by the skeleton dual-drop-
@@ -2168,6 +2744,280 @@ target_include_directories(test_head_anchor PRIVATE
 target_compile_definitions(test_head_anchor PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
 target_link_libraries(test_head_anchor m)
 add_test(NAME test_head_anchor COMMAND test_head_anchor)
+# PUMPKIN-HEAD-PARITY: a worn pumpkin is drawn on the player's head as Beta
+# RenderPlayer.renderSpecials does (head centre, 10/16, Ry180, carved face
+# forward), and render_entity_biped draws it through the shared helper.
+# Production render_entity.c compiled with recording doubles (the
+# test_entity_box_uv shape).
+add_executable(test_pumpkin_head
+	tests/test_pumpkin_head.c
+	source/graphics/render_entity.c
+	source/entity/monsters_object.c
+	source/config.c
+	source/parson/parson.c
+	source/block/aabb.c
+)
+target_compile_definitions(test_pumpkin_head PRIVATE PLATFORM_PC)
+target_compile_options(test_pumpkin_head PRIVATE -UNDEBUG -ffp-contract=off)
+target_include_directories(test_pumpkin_head PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/source/graphics
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_pumpkin_head PROPERTIES C_STANDARD 99)
+target_link_libraries(test_pumpkin_head m)
+add_test(NAME test_pumpkin_head COMMAND test_pumpkin_head)
+# HEAD-PITCH-INVERTED: the player head (and its helmet layer / worn pumpkin)
+# tilts as Beta's rotationPitch (+ = down) through the production
+# render_entity_player; pitch 0 byte-identical. Same doubles as test_pumpkin_head.
+add_executable(test_head_pitch_sign
+	tests/test_head_pitch_sign.c
+	source/graphics/render_entity.c
+	source/entity/monsters_object.c
+	source/config.c
+	source/parson/parson.c
+	source/block/aabb.c
+)
+target_compile_definitions(test_head_pitch_sign PRIVATE PLATFORM_PC)
+target_compile_options(test_head_pitch_sign PRIVATE -UNDEBUG -ffp-contract=off)
+target_include_directories(test_head_pitch_sign PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/source/graphics
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_head_pitch_sign PROPERTIES C_STANDARD 99)
+target_link_libraries(test_head_pitch_sign m)
+add_test(NAME test_head_pitch_sign COMMAND test_head_pitch_sign)
+# HEAD-PITCH-INVERTED (2): the split copy (production
+# entity_local_player_render_other) -> the real renderer above.
+if(Python3_Interpreter_FOUND)
+	add_test(NAME test_head_pitch_split COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_head_pitch_split.py
+		${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_C_COMPILER}
+		$<TARGET_FILE:test_head_pitch_sign>
+		WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+# SEASONAL-CODE (0.1.2 approved addition, cosmetic only; docs/seasonal_looks.md).
+# Pure date/season, head-hash and chest-slot tests link seasonal.c alone.
+foreach(_seas test_seasonal_date test_seasonal_head_hash test_seasonal_chest_slots
+		test_seasonal_layout)
+	add_executable(${_seas} tests/${_seas}.c source/game/seasonal.c)
+	target_compile_definitions(${_seas} PRIVATE PLATFORM_PC)
+	target_compile_options(${_seas} PRIVATE -UNDEBUG)
+	target_include_directories(${_seas} PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/source
+		${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+	set_target_properties(${_seas} PROPERTIES C_STANDARD 99)
+	target_link_libraries(${_seas} m)
+	add_test(NAME ${_seas} COMMAND ${_seas})
+endforeach()
+# SEASONAL-EASTER-LOGOS: computus vs the Royal Observatory of Belgium table,
+# day classes, snapshot, per-day splash table, logo animation goldens (pure).
+add_executable(test_seasonal_easter tests/test_seasonal_easter.c
+	source/game/seasonal.c source/game/seasonal_logo_anim.c)
+target_compile_definitions(test_seasonal_easter PRIVATE PLATFORM_PC
+	SEAS_EASTER_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/easter_rob_1900_2199.txt")
+target_compile_options(test_seasonal_easter PRIVATE -UNDEBUG)
+target_include_directories(test_seasonal_easter PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_seasonal_easter PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_easter m)
+add_test(NAME test_seasonal_easter COMMAND test_seasonal_easter)
+# The shipped logo frames: alpha == the normal logo, compositing goldens,
+# footprints, and the photosensitivity count of the animation as drawn.
+add_executable(test_seasonal_logo_assets tests/test_seasonal_logo_assets.c
+	source/game/seasonal.c source/game/seasonal_logo_anim.c source/lodepng/lodepng.c)
+target_compile_definitions(test_seasonal_logo_assets PRIVATE PLATFORM_PC
+	SEAS_ASSETS="${CMAKE_CURRENT_SOURCE_DIR}/assets/")
+target_compile_options(test_seasonal_logo_assets PRIVATE -UNDEBUG)
+target_include_directories(test_seasonal_logo_assets PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_logo_assets PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_logo_assets m)
+add_test(NAME test_seasonal_logo_assets COMMAND test_seasonal_logo_assets)
+# The frames through the production tex_init: per class, atomic fallback on
+# missing/corrupt/wrong-size/other-alpha/allocation failure, transitions.
+add_executable(test_seasonal_logo_frames tests/test_seasonal_logo_frames.c)
+target_link_libraries(test_seasonal_logo_frames cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_logo_frames PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_logo_frames PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_logo_frames ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m
+	-Wl,--wrap=fopen -Wl,--wrap=malloc)
+add_test(NAME test_seasonal_logo_frames COMMAND test_seasonal_logo_frames)
+# The render-only head through the shared worn-block path (test_pumpkin_head rig)
+# plus the 50-zombie CPU-submission perf proxy.
+add_executable(test_seasonal_head_render
+	tests/test_seasonal_head_render.c
+	source/graphics/render_entity.c
+	source/entity/monsters_object.c
+	source/config.c
+	source/parson/parson.c
+	source/block/aabb.c
+)
+target_compile_definitions(test_seasonal_head_render PRIVATE PLATFORM_PC)
+target_compile_options(test_seasonal_head_render PRIVATE -UNDEBUG -ffp-contract=off)
+target_include_directories(test_seasonal_head_render PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/source/graphics
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_seasonal_head_render PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_head_render m)
+add_test(NAME test_seasonal_head_render COMMAND test_seasonal_head_render)
+# THE GATE: byte-identical saves + per-tick simulation with the season forced
+# NONE / NONE / HALLOWEEN / CHRISTMAS (one child process per arm), and no
+# seasonal reference in simulation/save/network sources.
+add_executable(test_seasonal_no_rule_change tests/test_seasonal_no_rule_change.c)
+target_link_libraries(test_seasonal_no_rule_change cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_no_rule_change PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_no_rule_change PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_no_rule_change ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_seasonal_no_rule_change COMMAND test_seasonal_no_rule_change)
+set_tests_properties(test_seasonal_no_rule_change PROPERTIES TIMEOUT 1500) # r2: 21 arms
+# The chest slots end to end: real files, the production tex_init, the atlas
+# overlay and the pack cache (complete / partial / wrong size / other pack /
+# bundled-fallback terrain / Halloween key), the test_tex_pack_cache shape.
+add_executable(test_seasonal_chest_pack tests/test_seasonal_chest_pack.c)
+target_link_libraries(test_seasonal_chest_pack cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_chest_pack PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_chest_pack PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_chest_pack ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_seasonal_chest_pack COMMAND test_seasonal_chest_pack)
+# SEASONAL-OVERLAY-GEN: the data-driven layout end to end (every resource
+# class, partial/corrupt/legacy/source-root fallback, pack/season switching,
+# cold/warm cache, zero SD mutations, splashes, upload shape).
+add_executable(test_seasonal_overlay_gen tests/test_seasonal_overlay_gen.c)
+target_link_libraries(test_seasonal_overlay_gen cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_overlay_gen PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_overlay_gen PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_overlay_gen ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_seasonal_overlay_gen COMMAND test_seasonal_overlay_gen)
+# Round 2: December leaf lights through the production atlas + chunk mesher +
+# piston-moving renderer; Off / no-layer output byte-identical to the parent's.
+add_executable(test_seasonal_leaf_lights tests/test_seasonal_leaf_lights.c)
+target_link_libraries(test_seasonal_leaf_lights cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_leaf_lights PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_leaf_lights PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_leaf_lights ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_seasonal_leaf_lights COMMAND test_seasonal_leaf_lights)
+# EASTER-TEXTURES: the grass-top flower layer + Easter blossom through the
+# production atlas, mesher and piston-moving renderer (the leaf rig).
+add_executable(test_seasonal_grass_flowers tests/test_seasonal_grass_flowers.c)
+target_link_libraries(test_seasonal_grass_flowers cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_grass_flowers PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_grass_flowers PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_grass_flowers ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_seasonal_grass_flowers COMMAND test_seasonal_grass_flowers)
+# EASTER-TEXTURES r2: the grass scene's PARENT goldens. Never a ctest: build
+# with the parent render sources checked out and run; it prints the digests
+# test_seasonal_grass_flowers pins. Uses only symbols the parent has.
+add_executable(test_seasonal_grass_parent EXCLUDE_FROM_ALL tests/test_seasonal_grass_parent.c)
+target_link_libraries(test_seasonal_grass_parent cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_grass_parent PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_grass_parent PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_grass_parent ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+# EASTER-TEXTURES r2: the Easter mob skins -- lead amendment (any pack's own
+# Easter skins override the bundled fallback) + part B rule (a partial set keeps
+# the pack's normal skins, never the bundled Easter ones).
+add_executable(test_seasonal_mob_skins tests/test_seasonal_mob_skins.c)
+target_link_libraries(test_seasonal_mob_skins cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_mob_skins PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_mob_skins PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_mob_skins ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_seasonal_mob_skins COMMAND test_seasonal_mob_skins)
+# SEASONAL-BETA-E2E (lead ruling (d)): the seasonal reader uses exactly what the
+# Beta importer writes (Christmas, Holy Week, Easter; the sheep fallback).
+add_executable(test_seasonal_beta_pack_e2e tests/test_seasonal_beta_pack_e2e.c)
+target_link_libraries(test_seasonal_beta_pack_e2e cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_beta_pack_e2e PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_beta_pack_e2e PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_beta_pack_e2e ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_seasonal_beta_pack_e2e COMMAND test_seasonal_beta_pack_e2e
+	"${CMAKE_CURRENT_BINARY_DIR}/beta_season_emit" "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(test_seasonal_beta_pack_e2e PROPERTIES FIXTURES_REQUIRED beta_season_pack)
+# Round 2: parent-vs-tip memory measurement (same file builds at the parent).
+add_executable(test_seasonal_mem_compare tests/test_seasonal_mem_compare.c)
+target_link_libraries(test_seasonal_mem_compare cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_mem_compare PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_mem_compare PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_mem_compare ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m
+	"-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free")
+add_test(NAME test_seasonal_mem_compare COMMAND test_seasonal_mem_compare
+	"${CMAKE_CURRENT_SOURCE_DIR}")
+# Round 4: the REAL allocation peak of every seasonal decode held beside the
+# terrain sheet (malloc/realloc/free + fopen wrapped), and the legacy chest set
+# all-or-nothing under injected open / allocation faults.
+add_executable(test_seasonal_decode_peak tests/test_seasonal_decode_peak.c)
+target_link_libraries(test_seasonal_decode_peak cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_decode_peak PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_decode_peak PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_decode_peak ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m
+	"-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=fopen")
+add_test(NAME test_seasonal_decode_peak COMMAND test_seasonal_decode_peak)
+# The SHIPPED seasonal art through tex_init (read-only in the source tree) plus
+# the PC memory/upload/latency measurement (malloc wrapped via --wrap).
+add_executable(test_seasonal_real_packs tests/test_seasonal_real_packs.c)
+target_link_libraries(test_seasonal_real_packs cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_real_packs PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_real_packs PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_real_packs ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m
+	"-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=fopen")
+add_test(NAME test_seasonal_real_packs COMMAND test_seasonal_real_packs
+	"${CMAKE_CURRENT_SOURCE_DIR}")
+# The same gate built against the PARENT sources (SEASONAL_GATE_PARENT: no
+# seasonal calls) produces the pinned parent golden; never a ctest. Build it only
+# with the parent's source files checked out (see the test header).
+add_executable(test_seasonal_gate_parent EXCLUDE_FROM_ALL tests/test_seasonal_no_rule_change.c)
+target_compile_definitions(test_seasonal_gate_parent PRIVATE SEASONAL_GATE_PARENT)
+target_link_libraries(test_seasonal_gate_parent cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_seasonal_gate_parent PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_seasonal_gate_parent PROPERTIES C_STANDARD 99)
+target_link_libraries(test_seasonal_gate_parent ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+# Actual biped draw transforms (production render_entity_biped compiled with
+# matrix capture) vs Beta's Y-down -> Y-up mapping, sneak/pitch/all facings.
+if(Python3_Interpreter_FOUND)
+	add_test(NAME test_biped_render_pose COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_biped_render_pose.py
+		${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_C_COMPILER}
+		WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+endif()
 
 # next-gaps-0924/G8: Beta death tilt (RenderLiving.rotateCorpse sqrt curve, spider 180,
 # squid none) through the shared production composition (render_entity_anchor.h + combat.h).
@@ -2610,6 +3460,65 @@ target_compile_definitions(test_backdrop_bake PRIVATE PLATFORM_PC)
 target_link_libraries(test_backdrop_bake m)
 add_test(NAME test_backdrop_bake COMMAND test_backdrop_bake)
 
+# JOURNEYFIX: the journey closes Packs before the real title-only bake.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/packbg_main.inc
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/slice_packbg_main.py
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/packbg_main.inc
+    DEPENDS source/main.c tests/slice_packbg_main.py VERBATIM)
+get_target_property(_cw_journey_bake_sources test_backdrop_bake SOURCES)
+list(REMOVE_ITEM _cw_journey_bake_sources source/platform/time.c
+    source/platform/mem2.c tests/test_backdrop_bake.c)
+add_executable(test_new_player_journey_apply
+    ${CMAKE_CURRENT_BINARY_DIR}/packbg_main.inc
+    tests/test_new_player_journey_apply.c source/game/new_player_journey.c
+    source/game/gui/screen_texturepacks.c source/game/gui/screen_beta_import.c
+    source/texturepacks.c tests/support/fake_beta_import.c
+    tests/support/fake_leaf_lights_hold.c
+    ${_cw_journey_bake_sources})
+target_link_libraries(test_new_player_journey_apply cavex_frontend_input_pool m)
+target_compile_definitions(test_new_player_journey_apply PRIVATE
+    PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST CAVEWII_RAND_SEED_TEST)
+target_include_directories(test_new_player_journey_apply PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR} tests/support/wii_input source third_party)
+set_target_properties(test_new_player_journey_apply PROPERTIES C_STANDARD 99)
+target_link_options(test_new_player_journey_apply PRIVATE
+    -Wl,--wrap=path_from_root -Wl,--wrap=gutil_text_rgb
+    -Wl,--wrap=backdrop_bake_request_recipe)
+add_test(NAME test_new_player_journey_apply COMMAND test_new_player_journey_apply)
+add_test(NAME test_new_player_journey_apply_warm COMMAND test_new_player_journey_apply warm)
+add_test(NAME test_new_player_journey_apply_upload_failure
+    COMMAND test_new_player_journey_apply upload-fail)
+set_tests_properties(test_new_player_journey_apply test_new_player_journey_apply_warm
+    test_new_player_journey_apply_upload_failure PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+# RELOADBEAT (B69 b69b9_pj): main.c's loader-service code, sliced verbatim,
+# beats at main's cadence through the live sender during a declared
+# WDM_PACK_RELOAD (credits-failed path, 9 s reload); the python half replays
+# the rows through the pinned collector's stale rule and HBDUP check.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/reloadbeat_main.inc
+	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/slice_reloadbeat_main.py
+		${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/reloadbeat_main.inc
+	DEPENDS source/main.c tests/slice_reloadbeat_main.py VERBATIM)
+add_executable(test_reload_heartbeat
+	${CMAKE_CURRENT_BINARY_DIR}/reloadbeat_main.inc
+	tests/test_reload_heartbeat.c
+	source/game/hw_run.c
+	source/platform/hw_telemetry.c
+	source/platform/thread.c
+	source/platform/watchdog.c
+	source/platform/time.c
+)
+target_link_libraries(test_reload_heartbeat m)
+target_compile_definitions(test_reload_heartbeat PRIVATE
+	PLATFORM_PC CGLM_ALL_UNALIGNED CAVEWII_HW_TELEMETRY_TEST)
+target_include_directories(test_reload_heartbeat PRIVATE
+	${CMAKE_CURRENT_BINARY_DIR}
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+)
+set_target_properties(test_reload_heartbeat PROPERTIES C_STANDARD 99)
+add_test(NAME test_reload_heartbeat COMMAND test_reload_heartbeat)
+
 # BOOT-CREDITS-1028 T5: fast first-boot settle == legacy settle (real world light).
 add_executable(test_backdrop_settle_equiv tests/test_backdrop_settle_equiv.c)
 target_link_libraries(test_backdrop_settle_equiv cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
@@ -2643,6 +3552,17 @@ target_include_directories(test_mem1_budget PRIVATE
 target_link_libraries(test_mem1_budget m)
 add_test(NAME test_mem1_budget COMMAND test_mem1_budget)
 
+add_executable(test_mem1_entity_index tests/test_mem1_entity_index.c)
+target_link_libraries(test_mem1_entity_index cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_mem1_entity_index PRIVATE source third_party)
+add_test(NAME test_mem1_entity_index COMMAND test_mem1_entity_index)
+add_executable(test_mem1_owners tests/test_mem1_owners.c)
+target_link_libraries(test_mem1_owners cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_mem1_owners PRIVATE source third_party)
+add_test(NAME test_mem1_owners COMMAND test_mem1_owners)
+
 # oracle-diff: differential worldgen parity gate. dump_chunk emits a chunk in the
 # canonical KEY<TAB>VALUE text format (see .claude/skills/oracle-diff/); the
 # test_oracle_worldgen CTest regenerates it and diffs against a committed golden
@@ -2674,6 +3594,73 @@ add_test(NAME test_mem1_budget COMMAND test_mem1_budget)
 # 	${CMAKE_CURRENT_SOURCE_DIR}/third_party
 # )
 # [public snapshot: needs private files] target_link_libraries(dump_chunk m)
+
+# Offline route geometry capture: use the actual population provider (fluid,
+# snow, shared Nether RNG), as in test_worldgen_jar_parity; no new engine flavor.
+add_executable(dump_soak_terrain tools/soak_terrain.c)
+target_link_libraries(dump_soak_terrain cavex_test_core cavex_test_world
+	cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT}
+	ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(dump_soak_terrain PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_BINARY_DIR})
+set_target_properties(dump_soak_terrain PROPERTIES C_STANDARD 99)
+target_compile_options(dump_soak_terrain PRIVATE -UNDEBUG)
+file(GLOB_RECURSE _cw_soak_hash_files RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+	"source/*.c" "source/*.h" "source/*.inc")
+list(APPEND _cw_soak_hash_files tools/soak_terrain.c)
+list(SORT _cw_soak_hash_files)
+set(_cw_soak_hash_input "")
+foreach(_cw_soak_path IN LISTS _cw_soak_hash_files)
+	file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${_cw_soak_path}" _cw_soak_file_hash)
+	string(APPEND _cw_soak_hash_input "${_cw_soak_path}:${_cw_soak_file_hash}\n")
+	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+		"${CMAKE_CURRENT_SOURCE_DIR}/${_cw_soak_path}")
+endforeach()
+string(SHA256 _cw_soak_source_hash "${_cw_soak_hash_input}")
+string(TIMESTAMP _cw_soak_build_utc "%Y-%m-%dT%H:%M:%SZ" UTC)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/soak_terrain_build.h"
+	CONTENT "#define CAVEWII_SOAK_SOURCE_SHA256 \"${_cw_soak_source_hash}\"\n#define CAVEWII_SOAK_BUILD_UTC \"${_cw_soak_build_utc}\"\n")
+add_executable(test_soak_waypoint tests/test_soak_waypoint.c)
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/soak_portal_setup_slice.h"
+	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/slice_soak_portal_setup.py
+		${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/soak_portal_setup_slice.h
+	DEPENDS source/main.c tests/slice_soak_portal_setup.py VERBATIM)
+add_executable(dump_soak_portal_setup tests/test_soak_portal_setup.c
+	${CMAKE_CURRENT_BINARY_DIR}/soak_portal_setup_slice.h)
+target_link_libraries(dump_soak_portal_setup cavex_test_core cavex_test_world
+	cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT}
+	ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(dump_soak_portal_setup PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_BINARY_DIR})
+set_target_properties(dump_soak_portal_setup PROPERTIES C_STANDARD 99)
+target_compile_options(dump_soak_portal_setup PRIVATE -UNDEBUG -O2 -ffunction-sections -fdata-sections)
+target_link_options(dump_soak_portal_setup PRIVATE -Wl,--gc-sections -Wl,--wrap=time_get)
+target_include_directories(test_soak_waypoint PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(test_soak_waypoint m)
+add_test(NAME test_soak_waypoint COMMAND test_soak_waypoint)
+if(Python3_Interpreter_FOUND)
+	add_test(NAME test_plan_soak_route COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_plan_soak_route.py)
+	add_test(NAME test_soak_distance COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_soak_distance.py)
+	add_test(NAME test_soak_route_options COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_soak_route_options.py)
+	add_test(NAME test_soak_terrain_outputs COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_soak_terrain_outputs.py
+		--bin $<TARGET_FILE:dump_soak_terrain>)
+	add_test(NAME test_soak_fixture COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_soak_fixture.py
+		--bin $<TARGET_FILE:dump_soak_terrain>)
+	add_test(NAME test_soak_process COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_soak_process.py)
+	add_test(NAME test_soak_save_provenance COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_soak_save_provenance.py)
+	add_test(NAME test_soak_search COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_soak_search.py)
+endif()
 
 # oracle-diff LIGHTING capture tool (tests/oracle/dump_light.c): builds the
 # synthetic "arena1" scenario and emits the settled sky/block light field in
@@ -2719,6 +3706,24 @@ if(Python3_Interpreter_FOUND)
 	# Beta RenderArrow mesh/UV/light/state and optional texture fallback.
 	add_test(NAME test_arrow_render COMMAND ${Python3_EXECUTABLE}
 		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_arrow_render.py
+		--cc ${CMAKE_C_COMPILER})
+	# WALKERFIX: one-command soak route rebind (fail-closed).
+	add_test(NAME test_soak_rebind COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_soak_rebind.py)
+	# ROBOTFIX: actual B4 arguments/artifacts, Windows ACL and loopback protocol.
+	add_test(NAME test_robotfix_b4 COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_robotfix_b4.py)
+	set_tests_properties(test_robotfix_b4 PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE
+		ENVIRONMENT "CW_ROBOT_HW_ARGS_PROBE=$<TARGET_FILE:test_hw_run_args_parse>;CW_LAUNCH_PLAN_VERIFIER=$<TARGET_FILE:verify_wii_launch_plan>")
+	# SDSTALL: update_worst telemetry analyser (worst server update per second).
+	add_test(NAME test_analyse_update_worst COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_analyse_update_worst.py)
+	# F2: mp_fill telemetry analyser (per-stage tables for the online Wii fill run).
+	add_test(NAME test_analyse_mp_fill COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_analyse_mp_fill.py)
+	# Beta RenderFish: bobber sprite from the pack's particles atlas + rod line.
+	add_test(NAME test_fish_bobber_render COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fish_bobber_render.py
 		--cc ${CMAKE_C_COMPILER})
 	# Focused production thrown-item billboard geometry/UV/light regression.
 	add_test(NAME test_thrown_billboard COMMAND ${Python3_EXECUTABLE}
@@ -2848,6 +3853,13 @@ if(Python3_Interpreter_FOUND)
 	# This collector subtest needs the private original-Beta McRegion save.
 	add_test(NAME test_wii_telemetry_world_copy COMMAND ${Python3_EXECUTABLE}
 		${CMAKE_CURRENT_SOURCE_DIR}/tools/wii_telemetry_server.py --world-copy-selftest)
+	# TEL128: a 6 s TCP pull stall + one reconnect stays FAIL telemetry_link_lost.
+	add_test(NAME test_telemetry_link_lost COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_telemetry_link_lost.py)
+	set_tests_properties(test_telemetry_link_lost PROPERTIES TIMEOUT 120)
+	add_test(NAME test_telemetry_writer COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_telemetry_writer.py)
+	set_tests_properties(test_telemetry_writer PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE LABELS "cw_tools")
 	add_test(NAME test_heartbeat_fps_window COMMAND ${Python3_EXECUTABLE}
 		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_heartbeat_fps_window.py
 		--bin $<TARGET_FILE:test_hw_telemetry>)
@@ -2883,6 +3895,13 @@ if(Python3_Interpreter_FOUND)
 	# counters (tel_fail/tel_wto/tel_hb_repl/...), replayed offline.
 	add_test(NAME test_telemetry_heartbeat_gap COMMAND ${Python3_EXECUTABLE}
 		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_telemetry_heartbeat_gap.py)
+	# RELOADBEAT: loader-service heartbeats through the pinned collector's
+	# own line parser and unchanged 5 s stale rule (control: without them, the
+	# b69b9_pj heartbeat_stale_after_start verdict).
+	add_test(NAME test_reload_heartbeat_collector COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_reload_heartbeat_collector.py
+		$<TARGET_FILE:test_reload_heartbeat>)
+	set_tests_properties(test_reload_heartbeat_collector PROPERTIES TIMEOUT 120)
 	# splitdims-profile-0926: split_dims_6m collector verdicts
 	# (SplitDimsEvidence): dims-active PASS, dims_not_active FAIL, and every
 	# rejection class, offline.
@@ -2896,6 +3915,11 @@ if(Python3_Interpreter_FOUND)
 	# colcap-1006 (ASTRA-CC-R5 item 2): pool_selftest_3m grading + the
 	# cross-run ordered-GX verdict, fed the real C formatter's events
 	# (test_pool_selftest --emit-events, run from the build dir).
+	add_test(NAME test_column_pool_wii_return COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_column_pool_wii_return.py)
+	add_test(NAME test_mp_pool_handoff COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mp_pool_handoff.py)
+
 	add_test(NAME test_pool_selftest_collector COMMAND ${Python3_EXECUTABLE}
 		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pool_selftest_collector.py)
 	set_tests_properties(test_pool_selftest_collector PROPERTIES
@@ -2985,6 +4009,10 @@ if(Python3_Interpreter_FOUND)
 			${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_wii_stack_usage.sh)
 	endif()
 	if(POWERSHELL_EXECUTABLE)
+		add_test(NAME test_stage_argv0 COMMAND ${POWERSHELL_EXECUTABLE}
+			-NoProfile -ExecutionPolicy Bypass
+			-File ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage_argv0.ps1)
+		set_tests_properties(test_stage_argv0 PROPERTIES LABELS cw_tools)
 		add_test(NAME test_run_staged_tnt_forwarding COMMAND ${Python3_EXECUTABLE}
 			${CMAKE_CURRENT_SOURCE_DIR}/tests/test_run_staged_tnt_forwarding.py
 			--powershell ${POWERSHELL_EXECUTABLE})
@@ -3069,6 +4097,14 @@ if(Python3_Interpreter_FOUND)
 		# accept a well-behaved one.
 		add_test(NAME test_fetch_wii_stage_file_sha_mismatch COMMAND ${Python3_EXECUTABLE}
 			${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fetch_wii_stage_file_sha_mismatch.py
+			--repo ${CMAKE_CURRENT_SOURCE_DIR}
+			--powershell ${POWERSHELL_EXECUTABLE})
+		add_test(NAME test_stage_usb_tools COMMAND ${Python3_EXECUTABLE}
+			${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage_usb_tools.py
+			--repo ${CMAKE_CURRENT_SOURCE_DIR}
+			--powershell ${POWERSHELL_EXECUTABLE})
+		add_test(NAME test_stage_fetch_retries COMMAND ${Python3_EXECUTABLE}
+			${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage_fetch_retries.py
 			--repo ${CMAKE_CURRENT_SOURCE_DIR}
 			--powershell ${POWERSHELL_EXECUTABLE})
 		# 2026-09-02 put_wii_stage_file.ps1 (generic CWSTAGE4 file PUT,
@@ -3187,6 +4223,17 @@ endif()
 if(Python3_Interpreter_FOUND)
 	add_test(NAME test_anim_pack_colours COMMAND ${Python3_EXECUTABLE}
 		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_anim_pack_colours.py)
+	# EA-R2-INTEGRATE: the bundled Earth & Ash terrain / item sheets are the
+	# woodcut art the generators draw (reproducible, 256x256 RGBA, Beta cells,
+	# grey tint cells, armour-slot outlines, clock / compass contracts). Pillow.
+	add_test(NAME test_ea_woodcut_pack COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ea_woodcut_pack.py)
+	# EA-REDO (lead amendment (3), INTEG-1122 batch 9): the r2-grain redo is what
+	# ea_redo_terrain.py draws on the woodcut (atlas + six re-derived seasonal
+	# tiles, texel for texel); a corrupted texel fails. Pillow; runs from the repo root.
+	add_test(NAME test_ea_redo_terrain COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ea_redo_terrain.py)
+	set_tests_properties(test_ea_redo_terrain PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
 # Offline spawn finder: locate a dramatic on-land mountain spawn for a seed.
@@ -3612,6 +4659,25 @@ target_include_directories(test_tnt_texture PRIVATE
 )
 add_test(NAME test_tnt_texture COMMAND test_tnt_texture)
 
+add_executable(test_dynamic_texture_wiring tests/test_dynamic_texture_wiring.c)
+target_link_libraries(test_dynamic_texture_wiring cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_dynamic_texture_wiring PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+if(WIN32)
+    target_link_libraries(test_dynamic_texture_wiring ws2_32)
+endif()
+target_link_options(test_dynamic_texture_wiring PRIVATE -Wl,--wrap=mem2_alloc_strict -Wl,--wrap=tex_gfx_subimage -Wl,--wrap=gfx_matrix_texture)
+add_test(NAME test_dynamic_texture_wiring COMMAND test_dynamic_texture_wiring ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/dynamic/frames-100.rgba)
+set_tests_properties(test_dynamic_texture_wiring PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+# VISUALS-2 B5: recovered Java per-tick texture oracle and timing.
+add_executable(test_dynamic_texture_fx tests/test_dynamic_texture_fx.c
+    source/graphics/dynamic_texture_fx.c source/worldgen/java_random.c
+    source/worldgen/beta_math.c)
+target_include_directories(test_dynamic_texture_fx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source)
+target_link_libraries(test_dynamic_texture_fx m)
+target_compile_options(test_dynamic_texture_fx PRIVATE -O2 -ffp-contract=off)
+add_test(NAME test_dynamic_texture_fx COMMAND test_dynamic_texture_fx ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/dynamic)
+
 # Beta 1.7.3 TextureWaterFX port guard: pins the per-texel colour formula (clamp ->
 # v^2 -> R/G/B/A with Blue pinned at 255), the resting flat tile, channel ranges
 # across many live ticks, animation, and fixed-seed determinism. water_fx.c is PURE
@@ -3657,6 +4723,92 @@ target_include_directories(test_lava_fx PRIVATE
 target_link_libraries(test_lava_fx m)
 add_test(NAME test_lava_fx COMMAND test_lava_fx)
 
+# VISUALS-1: production display sampler and graphics paths.
+add_executable(test_spawner_capture EXCLUDE_FROM_ALL tests/test_spawner_capture.c)
+target_link_libraries(test_spawner_capture cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_spawner_capture PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_spawner_capture PROPERTIES C_STANDARD 99)
+target_link_libraries(test_spawner_capture ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+if(WIN32)
+	target_link_libraries(test_spawner_capture ws2_32)
+endif()
+set_source_files_properties(tests/test_spawner_capture.c PROPERTIES COMPILE_DEFINITIONS "CW_BUILD_ID=\"${CW_GIT_HASH}_${CW_BUILD_DATE}\"")
+
+add_executable(test_visuals_capture EXCLUDE_FROM_ALL tests/test_visuals_capture.c)
+target_link_libraries(test_visuals_capture cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_visuals_capture PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_visuals_capture PROPERTIES C_STANDARD 99)
+target_link_libraries(test_visuals_capture ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+if(WIN32)
+	target_link_libraries(test_visuals_capture ws2_32)
+endif()
+set_source_files_properties(tests/test_visuals_capture.c PROPERTIES COMPILE_DEFINITIONS "CW_BUILD_ID=\"${CW_GIT_HASH}_${CW_BUILD_DATE}\"")
+
+add_executable(test_spawner_visuals tests/test_spawner_visuals.c)
+target_link_libraries(test_spawner_visuals cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_spawner_visuals PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_spawner_visuals PROPERTIES C_STANDARD 99)
+target_link_libraries(test_spawner_visuals ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+if(WIN32)
+	target_link_libraries(test_spawner_visuals ws2_32)
+endif()
+add_test(NAME test_spawner_visuals COMMAND test_spawner_visuals)
+set_tests_properties(test_spawner_visuals PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+# VISUALS-2: real particle admission and block/entity cosmetic paths.
+add_executable(test_visuals2 tests/test_visuals2.c)
+target_link_libraries(test_visuals2 cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_visuals2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_visuals2 PROPERTIES C_STANDARD 99)
+if(WIN32)
+    target_link_libraries(test_visuals2 ws2_32)
+endif()
+add_test(NAME test_visuals2_b0 COMMAND test_visuals2 0)
+set_tests_properties(test_visuals2_b0 PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+# VISUALS-2 B4: retain every batch in the regular test inventory.
+foreach(_v2_batch RANGE 1 4)
+    add_test(NAME test_visuals2_b${_v2_batch} COMMAND test_visuals2 ${_v2_batch})
+    set_tests_properties(test_visuals2_b${_v2_batch} PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endforeach()
+
+
+add_executable(test_visuals_portal tests/test_visuals_portal.c)
+target_link_libraries(test_visuals_portal cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_visuals_portal PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_visuals_portal PROPERTIES C_STANDARD 99)
+target_link_libraries(test_visuals_portal ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+if(WIN32)
+	target_link_libraries(test_visuals_portal ws2_32)
+endif()
+add_test(NAME test_visuals_portal COMMAND test_visuals_portal)
+set_tests_properties(test_visuals_portal PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_executable(test_portal_animation_wiring tests/test_portal_animation_wiring.c)
+target_link_libraries(test_portal_animation_wiring cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_portal_animation_wiring PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_portal_animation_wiring PROPERTIES C_STANDARD 99)
+target_link_libraries(test_portal_animation_wiring ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+if(WIN32)
+	target_link_libraries(test_portal_animation_wiring ws2_32)
+endif()
+add_test(NAME test_portal_animation_wiring COMMAND test_portal_animation_wiring ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/portal/frames.rgba)
+set_tests_properties(test_portal_animation_wiring PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
 # Beta 1.7.3 TexturePortalFX port guard: pins the purple colour ramp (incl. the
 # authentic byte WRAP above intensity 1), fixed-seed(100) determinism of the
 # whole 32-frame strip (FNV self-golden), and the spiral rotation.
@@ -3671,7 +4823,8 @@ target_include_directories(test_portal_fx PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
 target_link_libraries(test_portal_fx m)
-add_test(NAME test_portal_fx COMMAND test_portal_fx)
+add_test(NAME test_portal_fx COMMAND test_portal_fx
+	${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/portal/frames.rgba)
 
 # ead-fx-ramp: offline RGB ramps preserve Beta alpha and the no-ramp filmstrips.
 add_executable(test_anim_fx_ramp
@@ -4069,6 +5222,33 @@ add_test(NAME test_far_water_surface COMMAND test_far_water_surface)
 # Byte-for-byte equivalence guard for the batched lighting flood (P1): one
 # lighting_update_at_blocks == N x lighting_update_at_block. Pure unit -- links only
 # the lighting engine + stack, with a local block table + flat grid harness.
+# S2LQ: real client storage under fragmented strict allocation; no stack adapter.
+foreach(_s2lq queue flood)
+	add_executable(test_s2lq_fragmented_${_s2lq}
+		tests/test_s2lq_fragmented_${_s2lq}.c source/stack.c source/lighting.c)
+	target_compile_definitions(test_s2lq_fragmented_${_s2lq} PRIVATE PLATFORM_PC)
+	target_include_directories(test_s2lq_fragmented_${_s2lq} PRIVATE source third_party)
+	target_link_libraries(test_s2lq_fragmented_${_s2lq} m)
+	if(WIN32)
+		target_link_options(test_s2lq_fragmented_${_s2lq} PRIVATE
+			"-Wl,--wrap=_aligned_malloc" "-Wl,--wrap=__imp__aligned_malloc"
+			"-Wl,--wrap=_aligned_free" "-Wl,--wrap=__imp__aligned_free")
+	else()
+		target_link_options(test_s2lq_fragmented_${_s2lq} PRIVATE
+			"-Wl,--wrap=posix_memalign" "-Wl,--wrap=free")
+	endif()
+endforeach()
+add_test(NAME test_s2lq_fragmented_queue COMMAND test_s2lq_fragmented_queue)
+add_test(NAME test_s2lq_fragmented_flood COMMAND test_s2lq_fragmented_flood
+	fragmented s2lq-writes.bin s2lq-field.bin)
+add_executable(test_s2lq_client_worlds tests/test_s2lq_client_worlds.c)
+target_link_libraries(test_s2lq_client_worlds
+	cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_s2lq_client_worlds PRIVATE source third_party)
+set_target_properties(test_s2lq_client_worlds PROPERTIES C_STANDARD 99)
+add_test(NAME test_s2lq_client_worlds COMMAND test_s2lq_client_worlds)
+
 add_executable(test_lighting_multi
 	source/lighting.c
 	source/stack.c
@@ -4513,7 +5693,8 @@ add_executable(test_region_entities
 	tests/test_region_entities.c
 
 	source/item/item_nbt.c)
-target_compile_definitions(test_region_entities PRIVATE PLATFORM_PC)
+target_compile_definitions(test_region_entities PRIVATE PLATFORM_PC
+	CAVEWII_PRESERVE_TEST) # DUPCLASS r2: normalisation allocation-failure hook
 target_include_directories(test_region_entities PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/source
 	${CMAKE_CURRENT_SOURCE_DIR}/third_party
@@ -4606,6 +5787,76 @@ target_include_directories(test_entity_same_pos_save PRIVATE
 )
 target_link_libraries(test_entity_same_pos_save m ZLIB::ZLIB ${CMAKE_THREAD_LIBS_INIT})
 add_test(NAME test_entity_same_pos_save COMMAND test_entity_same_pos_save)
+
+add_executable(test_chunk_recovery tests/test_chunk_recovery.c)
+set_target_properties(test_chunk_recovery PROPERTIES C_STANDARD 99)
+target_include_directories(test_chunk_recovery PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_libraries(test_chunk_recovery cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_chunk_recovery COMMAND test_chunk_recovery ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/lighting/g9_option_b/fixtures/no-downgrade/original-jar.bin.gz)
+set_tests_properties(test_chunk_recovery PROPERTIES TIMEOUT 600)
+add_test(NAME test_sweep_transition_refusal COMMAND test_chunk_recovery --sweep-transition)
+set_tests_properties(test_sweep_transition_refusal PROPERTIES TIMEOUT 60)
+
+add_executable(test_save_file_fuzz tests/test_save_file_fuzz.c)
+target_link_libraries(test_save_file_fuzz cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_save_file_fuzz PRIVATE source third_party)
+add_test(NAME test_save_file_fuzz COMMAND test_save_file_fuzz)
+set_tests_properties(test_save_file_fuzz PROPERTIES TIMEOUT 90)
+
+# OLDSAVES: synthetic historical saves and explicit private corpus opt-in.
+add_executable(test_oldsaves_native tests/test_oldsaves_native.c)
+target_link_libraries(test_oldsaves_native cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_oldsaves_native PRIVATE source third_party)
+set_target_properties(test_oldsaves_native PROPERTIES C_STANDARD 99)
+if(Python3_Interpreter_FOUND)
+	foreach(_oldsaves_version 0.1.0-initial 0.1.0 0.1.1 current current-item-tag current-item-shapes)
+		add_test(NAME test_oldsaves__${_oldsaves_version}
+			COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/oldsaves.py
+			matrix --case ${_oldsaves_version} --native $<TARGET_FILE:test_oldsaves_native>)
+		set_tests_properties(test_oldsaves__${_oldsaves_version} PROPERTIES TIMEOUT 180)
+	endforeach()
+	add_test(NAME test_oldsaves_beta_schema COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tools/oldsaves.py schema --native $<TARGET_FILE:test_oldsaves_native>)
+	set_tests_properties(test_oldsaves_beta_schema PROPERTIES TIMEOUT 180)
+	add_test(NAME test_oldsaves_real_private COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tools/oldsaves.py real --native $<TARGET_FILE:test_oldsaves_native>)
+	set_tests_properties(test_oldsaves_real_private PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 7200)
+	add_test(NAME test_oldsaves_runner COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_oldsaves_runner.py)
+	# UPGSTRESS: the "UPG Stress" upgrade fixture and its exact comparison
+	# tool. test_upgstress_native opens the fixture with the real archive +
+	# server code inside a Wii-sized load square, runs the production entity /
+	# item / furnace / spawner ticks and leaves through Save and quit.
+	add_executable(test_upgstress_native tests/test_upgstress_native.c)
+	target_link_libraries(test_upgstress_native cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+		${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+	target_include_directories(test_upgstress_native PRIVATE source third_party)
+	set_target_properties(test_upgstress_native PROPERTIES C_STANDARD 99)
+	add_test(NAME test_upgrade_stress COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_upgrade_stress.py)
+	set_tests_properties(test_upgrade_stress PROPERTIES TIMEOUT 900
+		ENVIRONMENT "CW_UPGSTRESS_NATIVE=$<TARGET_FILE:test_upgstress_native>;CW_UPGSTRESS_OLDSAVES_NATIVE=$<TARGET_FILE:test_oldsaves_native>")
+	# SAVESWEEP: generated adapter reuses the native census and real checkpoint.
+	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/save_sweep.py)
+	execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/save_sweep.py
+		--emit-driver ${CMAKE_CURRENT_BINARY_DIR}/test_save_sweep_native.c
+		RESULT_VARIABLE _save_sweep_driver_result)
+	if(NOT _save_sweep_driver_result EQUAL 0)
+		message(FATAL_ERROR "SAVESWEEP driver generation failed")
+	endif()
+	add_executable(test_save_sweep_native ${CMAKE_CURRENT_BINARY_DIR}/test_save_sweep_native.c)
+	target_link_libraries(test_save_sweep_native cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+		${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+	target_include_directories(test_save_sweep_native PRIVATE tests source third_party)
+	set_target_properties(test_save_sweep_native PROPERTIES C_STANDARD 99)
+	add_test(NAME test_save_sweep COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_save_sweep.py --native $<TARGET_FILE:test_save_sweep_native>)
+	set_tests_properties(test_save_sweep PROPERTIES TIMEOUT 600 LABELS cw_tools)
+endif()
+
+add_test(NAME test_g9_save_io_durability__recovery COMMAND test_g9_save_io_durability recovery)
+
 
 # lava-aabb-0924/H2: chunk_entities_preserve owner-index equivalence -- the
 # production O(n log n) merge vs the pre-H2 linear-scan oracle (one shared body,
@@ -4828,6 +6079,64 @@ target_link_libraries(test_region_multichunk_read_equiv
 	m ZLIB::ZLIB ${CMAKE_THREAD_LIBS_INIT})
 add_test(NAME test_region_multichunk_read_equiv COMMAND test_region_multichunk_read_equiv)
 
+get_target_property(_nbt_pool_region_sources test_region_multichunk_read_equiv SOURCES)
+list(REMOVE_ITEM _nbt_pool_region_sources tests/test_region_multichunk_read_equiv.c)
+add_executable(test_region_nbt_pool ${_nbt_pool_region_sources} tests/test_region_nbt_pool.c)
+target_compile_definitions(test_region_nbt_pool PRIVATE PLATFORM_PC CAVEWII_REGION_ARCHIVE_TEST)
+target_include_directories(test_region_nbt_pool PRIVATE source third_party)
+target_link_libraries(test_region_nbt_pool PRIVATE m ZLIB::ZLIB Threads::Threads)
+target_link_options(test_region_nbt_pool PRIVATE
+    -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=nbt_parse_compressed)
+add_test(NAME test_region_nbt_pool COMMAND test_region_nbt_pool)
+
+# SAVE-ON-CARVE-EMPTY: a chunk save never depends on MEM2 carve headroom. The
+# PC pool allocator is link-wrapped to refuse requests above the Wii's largest
+# carve hole (21,312 B, r5_ab_b11_dec_fancy); saves must still store records
+# byte-identical to free-carve saves, from the save reserve taken at open.
+add_executable(test_save_carve_reserve ${_nbt_pool_region_sources} tests/test_save_carve_reserve.c)
+target_compile_definitions(test_save_carve_reserve PRIVATE PLATFORM_PC CAVEWII_REGION_ARCHIVE_TEST)
+target_include_directories(test_save_carve_reserve PRIVATE source third_party)
+target_link_libraries(test_save_carve_reserve PRIVATE m ZLIB::ZLIB Threads::Threads)
+if(WIN32)
+    target_link_options(test_save_carve_reserve PRIVATE
+        -Wl,--wrap=_aligned_malloc -Wl,--wrap=__imp__aligned_malloc)
+else()
+    target_link_options(test_save_carve_reserve PRIVATE -Wl,--wrap=posix_memalign)
+endif()
+add_test(NAME test_save_carve_reserve COMMAND test_save_carve_reserve)
+# The region save alone, in a fresh process, with the reserve refused at open:
+# the pre-reserve failure (stage compress) is what the seam reproduces.
+add_test(NAME test_save_carve_reserve__region_save_without_reserve
+	COMMAND test_save_carve_reserve refusal)
+# r2: the COMPLETE checkpoint (chunks + level.dat + player) commits under the
+# same full-carve seam and reloads equal; a refused reserve reaches the menu
+# load's CRPC_LOAD_FAILED card text.
+add_executable(test_save_carve_checkpoint tests/test_save_carve_checkpoint.c)
+target_link_libraries(test_save_carve_checkpoint cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_save_carve_checkpoint PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_save_carve_checkpoint PROPERTIES C_STANDARD 99)
+if(WIN32)
+    target_link_options(test_save_carve_checkpoint PRIVATE
+        -Wl,--wrap=_aligned_malloc -Wl,--wrap=__imp__aligned_malloc)
+else()
+    target_link_options(test_save_carve_checkpoint PRIVATE -Wl,--wrap=posix_memalign)
+endif()
+foreach(_scc_mode cold_large_level snapshot_refused host_guest_map menu_refusal level_gzip_bytes)
+	add_test(NAME test_save_carve_checkpoint__${_scc_mode}
+		COMMAND test_save_carve_checkpoint ${_scc_mode})
+	set_tests_properties(test_save_carve_checkpoint__${_scc_mode} PROPERTIES TIMEOUT 300)
+endforeach()
+
+# C27 FILEBUF: pooled process-lifetime stdio buffers for region-file streams
+# (claims, counted fallback, no reuse while open, region bytes pool on == off).
+add_executable(test_region_filebuf_pool ${_nbt_pool_region_sources} tests/test_region_filebuf_pool.c)
+target_compile_definitions(test_region_filebuf_pool PRIVATE PLATFORM_PC CAVEWII_REGION_ARCHIVE_TEST)
+target_include_directories(test_region_filebuf_pool PRIVATE source third_party tests)
+target_link_libraries(test_region_filebuf_pool PRIVATE m ZLIB::ZLIB Threads::Threads)
+add_test(NAME test_region_filebuf_pool COMMAND test_region_filebuf_pool)
+
+
 # Cross-session region-boundary load regression (2026-06-12 persistence audit:
 # load_chunk must open the OWNING region on demand, never regenerate a saved
 # chunk). Drives the REAL server_world load path, so it builds the full engine
@@ -4914,13 +6223,15 @@ target_include_directories(test_map_item PRIVATE
 set_target_properties(test_map_item PROPERTIES C_STANDARD 99)
 target_link_libraries(test_map_item ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 add_test(NAME test_map_item COMMAND test_map_item)
-foreach(_map_case map_demo_option map_scan_unloaded_history)
+foreach(_map_case map_demo_option map_scan_unloaded_history region_map_snapshot) # [public snapshot: test_map_fill needs private files]
     add_executable(test_${_map_case} tests/test_${_map_case}.c)
     target_link_libraries(test_${_map_case} cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
     target_include_directories(test_${_map_case} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     set_target_properties(test_${_map_case} PROPERTIES C_STANDARD 99)
     add_test(NAME test_${_map_case} COMMAND test_${_map_case})
 endforeach()
+# [public snapshot: needs private files] add_test(NAME test_map_fill_absent COMMAND test_map_fill absent)
+# [public snapshot: needs private files] set_tests_properties(test_map_fill test_map_fill_absent PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
 add_executable(test_map_marker_backpressure tests/test_map_marker_backpressure.c)
 target_link_libraries(test_map_marker_backpressure cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
 	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
@@ -5508,7 +6819,7 @@ target_include_directories(test_dropin_beta_import PRIVATE
 )
 set_target_properties(test_dropin_beta_import PROPERTIES C_STANDARD 99)
 target_link_libraries(test_dropin_beta_import ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
-add_test(NAME test_dropin_beta_import COMMAND test_dropin_beta_import
+add_test(NAME test_dropin_beta_import COMMAND test_dropin_beta_import "${CMAKE_CURRENT_BINARY_DIR}"
 	WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
 # hw1029c/HEAP: a real Beta 1.7.3 world (multi-MB region files) loads within the
@@ -5586,6 +6897,21 @@ target_include_directories(test_import_convert_notice PRIVATE
 set_target_properties(test_import_convert_notice PROPERTIES C_STANDARD 99)
 target_link_libraries(test_import_convert_notice ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 add_test(NAME test_import_convert_notice COMMAND test_import_convert_notice)
+
+# UI card 09: back up and convert an old world on the card 01 light card --
+# safe start (Back), one row of actions per stage, backed-up vs skipped words
+# from the real outcome, failed vs completed, draw == hit, repaint does no
+# copy step or SD query.
+add_executable(test_ui_lock_convert_panels tests/test_ui_lock_convert_panels.c)
+target_link_libraries(test_ui_lock_convert_panels cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_ui_lock_convert_panels PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_convert_panels PROPERTIES C_STANDARD 99)
+target_link_libraries(test_ui_lock_convert_panels ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_ui_lock_convert_panels COMMAND test_ui_lock_convert_panels)
+set_tests_properties(test_ui_lock_convert_panels PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_options(test_ui_lock_convert_panels PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gfx_draw_quads_flt" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=input_pointer_enable" "-Wl,--wrap=input_held" "-Wl,--wrap=input_pressed" "-Wl,--wrap=input_pointer" "-Wl,--wrap=gfx_blending" "-Wl,--wrap=gfx_alpha_test" "-Wl,--wrap=input_prompt_frame" "-Wl,--wrap=audio_play_ui")
 
 # FH-08: zombie spawn egg relocated off Beta's item-id space (360 -> the
 # NET-NEW 500) -- registry, foreign-360-safety, identity, and functional
@@ -6012,7 +7338,8 @@ target_link_libraries(test_redstone_lighting_churn_env ${CMAKE_THREAD_LIBS_INIT}
 add_test(NAME test_redstone_lighting_churn_env COMMAND test_redstone_lighting_churn_env)
 
 # Vendored cNBT int/long array deep-copy + compare correctness (lean target: only the two cNBT files).
-add_executable(test_cnbt_arrays tests/test_cnbt_arrays.c source/cNBT/nbt_treeops.c source/cNBT/nbt_util.c)
+add_executable(test_cnbt_arrays tests/test_cnbt_arrays.c source/cNBT/nbt_treeops.c source/cNBT/nbt_util.c
+    source/cNBT/buffer.c) # nbt_free routes a retained image by address (SAVE-ON-CARVE-EMPTY)
 target_link_libraries(test_cnbt_arrays m)
 target_compile_definitions(test_cnbt_arrays PRIVATE PLATFORM_PC)
 target_include_directories(test_cnbt_arrays PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source)
@@ -6037,6 +7364,32 @@ set_target_properties(test_cnbt_limits PROPERTIES C_STANDARD 99)
 target_link_libraries(test_cnbt_limits ZLIB::ZLIB)
 add_test(NAME test_cnbt_limits COMMAND test_cnbt_limits)
 
+# NBTSCRATCH: exact-size persistent parse slots and heap fallback lifetimes.
+add_executable(test_nbt_scratch
+    source/cNBT/buffer.c source/cNBT/nbt_loading.c source/cNBT/nbt_parsing.c
+    source/cNBT/nbt_treeops.c source/cNBT/nbt_util.c tests/test_nbt_scratch.c)
+target_compile_definitions(test_nbt_scratch PRIVATE PLATFORM_PC CAVEWII_NBT_SCRATCH_TEST)
+target_include_directories(test_nbt_scratch PRIVATE source third_party)
+target_link_libraries(test_nbt_scratch ZLIB::ZLIB m)
+set_target_properties(test_nbt_scratch PROPERTIES C_STANDARD 99)
+add_test(NAME test_nbt_scratch COMMAND test_nbt_scratch)
+# MAPSNAP: map_overbudget v2 (boost/cap instants, frame/VI ids, closing
+# partition). Same pooled objects as test_map_overbudget; the real thread.c
+# tick boost and hw_telemetry.c recorder come from cavex_test_core.
+if(BUILD_TESTING)
+add_executable(test_mapob_snap tests/test_mapob_snap.c)
+target_sources(test_mapob_snap PRIVATE "$<FILTER:$<TARGET_OBJECTS:cavex_test_core>,EXCLUDE,map_fill[.]c[.](obj|o)$>")
+target_link_libraries(test_mapob_snap cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_mapob_snap PRIVATE source third_party tests)
+target_compile_definitions(test_mapob_snap PRIVATE ${CAVEX_TEST_ENGINE_DEFINES})
+target_compile_options(test_mapob_snap PRIVATE -UNDEBUG)
+set_target_properties(test_mapob_snap PROPERTIES C_STANDARD 99)
+add_test(NAME test_mapob_snap COMMAND test_mapob_snap)
+if(Python3_EXECUTABLE)
+add_test(NAME test_mapob_snap_collector COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mapob_snap_collector.py)
+endif()
+endif()
+
 # T1 equivalence test for the 2026-09-01 cNBT buffer pre-size fix
 # (source/cNBT/buffer.c buffer_reserve_exact + nbt_dump_binary_hint/
 # nbt_dump_compressed_hint, wired into region_archive.c's chunk-save path):
@@ -6060,6 +7413,36 @@ target_include_directories(test_nbt_buffer_size_hint PRIVATE
 set_target_properties(test_nbt_buffer_size_hint PROPERTIES C_STANDARD 99)
 target_link_libraries(test_nbt_buffer_size_hint ZLIB::ZLIB)
 add_test(NAME test_nbt_buffer_size_hint COMMAND test_nbt_buffer_size_hint)
+
+# ZLIBPOOL storage equivalence against the frozen original codec, with
+# allocation interception and simultaneous main/worker callers.
+add_executable(test_nbt_pool
+    source/cNBT/buffer.c source/cNBT/nbt_loading.c source/cNBT/nbt_parsing.c
+    source/cNBT/nbt_treeops.c source/cNBT/nbt_util.c
+    tests/test_nbt_pool.c tests/support/nbt_pool_reference.c)
+target_compile_definitions(test_nbt_pool PRIVATE PLATFORM_PC)
+target_include_directories(test_nbt_pool PRIVATE source third_party)
+target_link_libraries(test_nbt_pool ZLIB::ZLIB Threads::Threads m)
+target_link_options(test_nbt_pool PRIVATE
+    -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
+set_target_properties(test_nbt_pool PROPERTIES C_STANDARD 99)
+add_test(NAME test_nbt_pool COMMAND test_nbt_pool)
+
+add_executable(test_nbt_save_retry tests/test_nbt_save_retry.c)
+target_compile_definitions(test_nbt_save_retry PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
+target_include_directories(test_nbt_save_retry PRIVATE source third_party)
+target_link_libraries(test_nbt_save_retry PRIVATE
+    cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+    ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+if(WIN32)
+    target_link_options(test_nbt_save_retry PRIVATE
+        -Wl,--wrap=_aligned_malloc -Wl,--wrap=__imp__aligned_malloc)
+else()
+    target_link_options(test_nbt_save_retry PRIVATE -Wl,--wrap=posix_memalign)
+endif()
+add_test(NAME test_nbt_save_retry COMMAND test_nbt_save_retry)
+
+
 
 # Faithfulness golden: flowing fluids schedule at Beta tickRate (water=5, lava=30), not the default 1.
 add_executable(test_fluid_tick_rate tests/test_fluid_tick_rate.c)
@@ -6385,6 +7768,247 @@ target_include_directories(test_quit_unsavable_env PRIVATE
 set_target_properties(test_quit_unsavable_env PROPERTIES C_STANDARD 99)
 add_test(NAME test_quit_unsavable_env COMMAND test_quit_unsavable_env)
 
+# CKPT-ORDER: the live-world checkpoint is all-or-nothing (undo journal,
+# level.dat last): a failed or cut save never duplicates or loses an item.
+# The second run switches the journal off and must FAIL (the cases need it).
+add_executable(test_checkpoint_order tests/test_checkpoint_order.c)
+target_link_libraries(test_checkpoint_order cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_checkpoint_order PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_checkpoint_order PROPERTIES C_STANDARD 99)
+add_test(NAME test_checkpoint_order COMMAND test_checkpoint_order)
+add_executable(test_travel_stall_diag tests/test_travel_stall_diag.c)
+target_link_libraries(test_travel_stall_diag cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_travel_stall_diag PRIVATE source third_party)
+set_target_properties(test_travel_stall_diag PROPERTIES C_STANDARD 99)
+target_link_options(test_travel_stall_diag PRIVATE -Wl,--wrap=time -Wl,--wrap=hw_telemetry_diag_stage
+	-Wl,--wrap=hw_telemetry_diag_pending) # PRESENT-FIX: the test can be main's mailbox
+if(WIN32)
+ target_link_options(test_travel_stall_diag PRIVATE -Wl,--wrap=_time64)
+endif()
+add_test(NAME test_travel_stall_diag COMMAND test_travel_stall_diag)
+set_tests_properties(test_travel_stall_diag PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+# TRAVEL-FIX: notice off / late / displayed leave the same card, byte for byte,
+# after the same ordered mutations and ticks (commit, cut, refused + retry).
+if(Python3_Interpreter_FOUND)
+	add_test(NAME test_travel_notice_equiv COMMAND ${Python3_EXECUTABLE}
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_travel_notice_equiv.py $<TARGET_FILE:test_travel_stall_diag>)
+	set_tests_properties(test_travel_notice_equiv PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 600)
+endif()
+add_test(NAME test_checkpoint_order__needs_undo COMMAND test_checkpoint_order noundo)
+set_tests_properties(test_checkpoint_order__needs_undo PROPERTIES WILL_FAIL TRUE)
+# Round 3: a real split-screen guest picks an item up in the Nether; the real
+# Leave / Save and quit RPCs and the portal / death checkpoint kinds, one
+# fixture per process (the owner-swap admission harness).
+foreach(_cw_ckpt_guest_case leave leave_cut unload unload_fail unload_cut portal death)
+	add_test(NAME test_checkpoint_order__guest_${_cw_ckpt_guest_case}
+		COMMAND test_checkpoint_order guest_${_cw_ckpt_guest_case})
+	set_tests_properties(test_checkpoint_order__guest_${_cw_ckpt_guest_case} PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+endforeach()
+# C80 CKPT-GUEST-TRAVEL: the same guest pickup, then the guest's own A2-T
+# travel commit (real transfer request + update): committed, cut inside it,
+# a refused level.dat then the retry, and the reverse direction (pickup in the
+# host's Overworld, travel to the Nether).
+foreach(_cw_ckpt_travel_case travel travel_cut travel_fail travel_rev travel_deferred_refused
+		travel_dst_cut travel_dst_step_cut travel_dst_step_cut4 travel_dst_deferred_refused) # C84
+	add_test(NAME test_checkpoint_order__guest_${_cw_ckpt_travel_case}
+		COMMAND test_checkpoint_order guest_${_cw_ckpt_travel_case})
+	set_tests_properties(test_checkpoint_order__guest_${_cw_ckpt_travel_case} PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+endforeach()
+# TRAVEL-FIX: the same travel, cut and refused-level.dat cases with the loading
+# notice requested ("notice": no display answers, every request waits its full
+# 100 ms; "notice_fast": a display thread answers and reports frames). Every
+# card mutation of the destination AND the commit checkpoint must run under a
+# notice, and the notice is cleared after a commit, a cut and a refusal.
+foreach(_cw_ckpt_notice_case travel travel_cut travel_fail)
+	add_test(NAME test_checkpoint_order__guest_${_cw_ckpt_notice_case}_notice
+		COMMAND test_checkpoint_order guest_${_cw_ckpt_notice_case} notice)
+	set_tests_properties(test_checkpoint_order__guest_${_cw_ckpt_notice_case}_notice PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+endforeach()
+add_test(NAME test_checkpoint_order__guest_travel_notice_fast
+	COMMAND test_checkpoint_order guest_travel notice_fast)
+set_tests_properties(test_checkpoint_order__guest_travel_notice_fast PROPERTIES
+	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+# C83 AUTOSAVE-TRAVEL-DUP: an autosave falling due while the guest's travel is
+# open (after its destination checkpoint) is deferred: a cut inside the commit
+# keeps the item once, and the autosave runs after the abort / the commit.
+foreach(_cw_ckpt_autosave_case travel_autosave travel_autosave_commit travel_autosave_cap travel_autosave_cap_stuck travel_autosave_sweep
+		travel_autosave_move travel_autosave_move_timeout) # C83-LAND: the combined entity-only sweep/cut cases
+	add_test(NAME test_checkpoint_order__guest_${_cw_ckpt_autosave_case}
+		COMMAND test_checkpoint_order guest_${_cw_ckpt_autosave_case})
+	set_tests_properties(test_checkpoint_order__guest_${_cw_ckpt_autosave_case} PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+endforeach()
+
+# SPLIT-DEATH-FREEZE round 0, EVIDENCE ONLY: the host's Nether death with a
+# guest attached (other dimension / same dimension; world spawn far / near),
+# 400 real updates recorded, then the guest's Leave. Prints, judges nothing
+# after its setup checks.
+add_executable(test_split_death_freeze tests/test_split_death_freeze.c)
+target_link_libraries(test_split_death_freeze cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_split_death_freeze PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_split_death_freeze PROPERTIES C_STANDARD 99)
+foreach(_cw_sdf_case other_dim same_dim)
+	foreach(_cw_sdf_spawn far near)
+		add_test(NAME test_split_death_freeze__${_cw_sdf_case}_${_cw_sdf_spawn}
+			COMMAND test_split_death_freeze ${_cw_sdf_case} ${_cw_sdf_spawn})
+		set_tests_properties(test_split_death_freeze__${_cw_sdf_case}_${_cw_sdf_spawn} PROPERTIES
+			WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+	endforeach()
+endforeach()
+# SDF r2: a second host death after the rehome (the Overworld in a secondary
+# slot) and a refused Overworld admission (carve headroom 0 until t=200).
+foreach(_cw_sdf_r2 "same_dim;near;second" "other_dim;near;second" "same_dim;far;refused")
+	string(REPLACE ";" "_" _cw_sdf_r2_name "${_cw_sdf_r2}")
+	add_test(NAME test_split_death_freeze__${_cw_sdf_r2_name}
+		COMMAND test_split_death_freeze ${_cw_sdf_r2})
+	set_tests_properties(test_split_death_freeze__${_cw_sdf_r2_name} PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+endforeach()
+# NETHER-RESPAWN (b51_nd1/nd2): slot 0 the Overworld, the host (and guest)
+# transferred into a slot-1 Nether; the host dies and the real SRPC_RESPAWN
+# must respawn it in the Overworld through the transfer path.
+add_executable(test_nether_respawn_route tests/test_nether_respawn_route.c)
+target_link_libraries(test_nether_respawn_route cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_nether_respawn_route PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_nether_respawn_route PROPERTIES C_STANDARD 99)
+foreach(_cw_nr_case split split_refused solo second_death guest_death leave_dead save_quit_dead client_deaths client_ow_death client_guest_race)
+	add_test(NAME test_nether_respawn_route__${_cw_nr_case}
+		COMMAND test_nether_respawn_route ${_cw_nr_case})
+	set_tests_properties(test_nether_respawn_route__${_cw_nr_case} PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+endforeach()
+# NETHER-DEATH-PROFILE: split_nether_death_3m. The pure driver on synthetic
+# observations, and the server_local.c test-only lethal hook on the real
+# update path (refused when the profile is off; applied in the Nether when on).
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/snd_refill_slice.h"
+	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/slice_snd_refill.py
+		${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/snd_refill_slice.h
+	DEPENDS source/main.c tests/slice_snd_refill.py VERBATIM)
+add_executable(test_split_nether_death_script tests/test_split_nether_death_script.c
+	${CMAKE_CURRENT_BINARY_DIR}/snd_refill_slice.h)
+target_link_libraries(test_split_nether_death_script cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_split_nether_death_script PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_BINARY_DIR})
+set_target_properties(test_split_nether_death_script PROPERTIES C_STANDARD 99)
+foreach(_cw_snd_case dormant happy frozen stuck2 refused target dig_refused dig_no_target travel refill_empty refill_kit)
+	add_test(NAME test_split_nether_death_script__${_cw_snd_case}
+		COMMAND test_split_nether_death_script ${_cw_snd_case})
+endforeach()
+add_executable(test_nether_death_hook tests/test_nether_death_hook.c)
+target_link_libraries(test_nether_death_hook cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_nether_death_hook PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_nether_death_hook PROPERTIES C_STANDARD 99)
+foreach(_cw_ndh_case off applied)
+	add_test(NAME test_nether_death_hook__${_cw_ndh_case}
+		COMMAND test_nether_death_hook ${_cw_ndh_case})
+	set_tests_properties(test_nether_death_hook__${_cw_ndh_case} PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+endforeach()
+# GUEST-RESPAWN-PROFILE: split_guest_respawn_3m. The pure driver on a
+# synthetic guest, and the server_local.c guest lethal hook + respawn snapshot
+# on the real update path (refused when off; applied; snapshot == state).
+add_executable(test_split_guest_respawn_script tests/test_split_guest_respawn_script.c)
+target_link_libraries(test_split_guest_respawn_script cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_split_guest_respawn_script PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_split_guest_respawn_script PROPERTIES C_STANDARD 99)
+foreach(_cw_sgr_case dormant happy stuck stuck_silent slow missed rejoin_alive refused rows ended_before_leave)
+	add_test(NAME test_split_guest_respawn_script__${_cw_sgr_case}
+		COMMAND test_split_guest_respawn_script ${_cw_sgr_case})
+endforeach()
+add_executable(test_guest_death_hook tests/test_guest_death_hook.c)
+target_link_libraries(test_guest_death_hook cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_guest_death_hook PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_guest_death_hook PROPERTIES C_STANDARD 99)
+foreach(_cw_gdh_case off applied respawn)
+	add_test(NAME test_guest_death_hook__${_cw_gdh_case}
+		COMMAND test_guest_death_hook ${_cw_gdh_case})
+	set_tests_properties(test_guest_death_hook__${_cw_gdh_case} PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+endforeach()
+# NETHER-DEATH-PROFILE R3 (b50_nd3): the shipping split death arbitration
+# (sliced verbatim from main.c) against the REAL controller-recovery consumer
+# with no host controller, with and without the driver's host frame.
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/death_arbitrate_slice.h"
+	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/slice_death_arbitrate.py
+		${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/death_arbitrate_slice.h
+	DEPENDS source/main.c tests/slice_death_arbitrate.py VERBATIM)
+add_executable(test_nether_death_host_frame tests/test_nether_death_host_frame.c
+	${CMAKE_CURRENT_BINARY_DIR}/death_arbitrate_slice.h)
+target_link_libraries(test_nether_death_host_frame cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_nether_death_host_frame PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_BINARY_DIR})
+set_target_properties(test_nether_death_host_frame PROPERTIES C_STANDARD 99)
+target_link_options(test_nether_death_host_frame PRIVATE
+	-Wl,--wrap=screen_death_update_viewport -Wl,--wrap=screen_death_owner_update
+	-Wl,--wrap=gfx_width -Wl,--wrap=audio_menu_event)
+foreach(_cw_ndhf_case noframe driver resume)
+	add_test(NAME test_nether_death_host_frame__${_cw_ndhf_case}
+		COMMAND test_nether_death_host_frame ${_cw_ndhf_case})
+endforeach()
+if(BUILD_TESTING AND Python3_EXECUTABLE)
+add_test(NAME test_nether_death_collector COMMAND ${Python3_EXECUTABLE}
+	${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nether_death_collector.py)
+set_tests_properties(test_nether_death_collector PROPERTIES TIMEOUT 120)
+# GUEST-RESPAWN-PROFILE: the collector's split_guest_respawn_3m grading.
+add_test(NAME test_guest_respawn_collector COMMAND ${Python3_EXECUTABLE}
+	${CMAKE_CURRENT_SOURCE_DIR}/tests/test_guest_respawn_collector.py)
+set_tests_properties(test_guest_respawn_collector PROPERTIES TIMEOUT 120)
+endif()
+# CKPT-DEATH (Sol R85): the host's Nether death save with a guest attached is
+# the same all-or-nothing checkpoint for every held world (real health writer,
+# real Respawn RPC, real update), plus the guest-death mirror and the legacy
+# portal's refusal while a guest is attached.
+foreach(_cw_ckpt_death_case host host_cut host_fail same_dim same_chunk guest_dies portal_refused host_cut4 solo prepare_cut solo_damaged solo_damaged_cut solo_damaged_cut4 solo_damaged_cut4_keep solo_damaged_cut4_keep_oom slot1_nether slot1_ow slot1_solo slot1_prepare_cut slot1_cut slot1_cut4 slot1_damaged slot1_terminal slot1_resume slot1_resume_terminal slot1_twice slot1_prepare_refused slot1_plan_refused slot1_keep slot1_keep_oom slot1_container)
+	add_test(NAME test_checkpoint_order__death_${_cw_ckpt_death_case}
+		COMMAND test_checkpoint_order death_${_cw_ckpt_death_case})
+	set_tests_properties(test_checkpoint_order__death_${_cw_ckpt_death_case} PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+endforeach()
+# PICKUP-CHUNK (Sol R118): the ordinary autosave rewrites an entity-only chunk
+# by Beta's needsSaving(false) rule (hasEntities, lastSaveTime + 600).
+# PICKUP-WII-ROW: pickup_row = pickup_reload_3m's test-profile hook (spawn,
+# hold until saved on the ground, pickup, entity-only write, the rows) on PC.
+foreach(_cw_ckpt_autosave_case pickup cadence move pickup_row)
+	add_test(NAME test_checkpoint_order__autosave_${_cw_ckpt_autosave_case}
+		COMMAND test_checkpoint_order autosave_${_cw_ckpt_autosave_case})
+	set_tests_properties(test_checkpoint_order__autosave_${_cw_ckpt_autosave_case} PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+endforeach()
+
+add_executable(test_power_quit tests/test_power_quit.c)
+target_link_libraries(test_power_quit cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_power_quit PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+add_test(NAME test_power_quit COMMAND test_power_quit)
+
 # CREATIVE MODE phase 1 (net-new, maintainer exception 2026-08-25,
 # docs/creative_mode.md): the server damage funnel under creative on/off --
 # invulnerability gates + the default-path-unchanged equivalence check.
@@ -6571,6 +8195,107 @@ set_tests_properties(test_light_no_downgrade PROPERTIES TIMEOUT 300)
 # [public snapshot: needs private files] add_test(NAME test_worldgen_jar_parity COMMAND test_worldgen_jar_parity ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/lighting/g9_option_b/fixtures/no-downgrade/original-jar.bin.gz)
 # [public snapshot: needs private files] set_tests_properties(test_worldgen_jar_parity PROPERTIES TIMEOUT 300)
 
+# MAPFILL Phase A (2026-11-06): replay a real-Beta held-map tape (private
+# oracle, tests/oracle/mapfill/beta-1.7.3/trace/map_trace.py; the tape holds
+# Mojang-derived bytes and lives outside git) through CaveWii's existing
+# provider in Beta's insertion order and diff to the first divergence.
+# SKIP 77 without CW_MAPFILL_TAPE: only a real replay here is evidence.
+add_executable(test_map_trace_replay tests/test_map_trace_replay.c)
+target_link_libraries(test_map_trace_replay cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_map_trace_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_map_trace_replay PROPERTIES C_STANDARD 99)
+target_compile_options(test_map_trace_replay PRIVATE -UNDEBUG)
+target_compile_definitions(test_map_trace_replay PRIVATE ${CAVEX_TEST_ENGINE_DEFINES})
+# CW_MAPFILL_TAPE is read by the test at RUN time (never frozen at configure).
+add_test(NAME test_map_trace_replay COMMAND test_map_trace_replay --digests ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/mapfill/beta-1.7.3/trace/TAPE-DIGESTS.json)
+set_tests_properties(test_map_trace_replay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 LABELS "private_oracle")
+# MAPFILL S2 (2026-11-07): the same tapes through the REAL held-map path (sweep
+# requests in Beta's visit order + the update tail's one insertion per tick):
+# Overworld (48 sweeps: order, bytes, RNG, final colours), Nether (dim -1,
+# shared hellRNG) and a radius-5 prewalk square (mixed residency). Each tape
+# has its own env var; unset -> SKIP 77 (proves nothing).
+add_test(NAME test_map_gen_servicer COMMAND test_map_trace_replay --servicer --digests ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/mapfill/beta-1.7.3/trace/TAPE-DIGESTS.json)
+set_tests_properties(test_map_gen_servicer PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400 LABELS "private_oracle")
+add_test(NAME test_map_gen_servicer_nether COMMAND test_map_trace_replay --servicer --tape-env CW_MAPFILL_TAPE_NETHER --digest-key tape_nether --digests ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/mapfill/beta-1.7.3/trace/TAPE-DIGESTS.json)
+set_tests_properties(test_map_gen_servicer_nether PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 LABELS "private_oracle")
+add_test(NAME test_map_gen_servicer_prewalk COMMAND test_map_trace_replay --servicer --tape-env CW_MAPFILL_TAPE_PREWALK --digest-key tape_prewalk --digests ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/mapfill/beta-1.7.3/trace/TAPE-DIGESTS.json)
+set_tests_properties(test_map_gen_servicer_prewalk PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400 LABELS "private_oracle")
+# MAPFILL S2 r3: MIXED saved + fresh histories (the recorder's --unload-prewalk:
+# Beta saved the prewalk square through its ChunkLoader and dropped it; the
+# hold loads it back from disk, TerrainPopulated=0 edge included). The saved
+# heads must come through the IO worker's record with no stat/read on the tick.
+add_test(NAME test_map_gen_servicer_ow_unload COMMAND test_map_trace_replay --servicer --tape-env CW_MAPFILL_TAPE_OW_UNLOAD --digest-key tape_ow_unload --digests ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/mapfill/beta-1.7.3/trace/TAPE-DIGESTS.json)
+set_tests_properties(test_map_gen_servicer_ow_unload PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400 LABELS "private_oracle")
+add_test(NAME test_map_gen_servicer_nether_unload COMMAND test_map_trace_replay --servicer --tape-env CW_MAPFILL_TAPE_NETHER_UNLOAD --digest-key tape_nether_unload --digests ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/mapfill/beta-1.7.3/trace/TAPE-DIGESTS.json)
+set_tests_properties(test_map_gen_servicer_nether_unload PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 LABELS "private_oracle")
+# MAPFILL S2: admission, pins, 128-block reach on the real tail (no tape).
+add_executable(test_map_gen_admission tests/test_map_gen_admission.c)
+target_link_libraries(test_map_gen_admission cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_map_gen_admission PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_map_gen_admission PROPERTIES C_STANDARD 99)
+target_compile_options(test_map_gen_admission PRIVATE -UNDEBUG)
+target_compile_definitions(test_map_gen_admission PRIVATE ${CAVEX_TEST_ENGINE_DEFINES})
+add_test(NAME test_map_gen_admission COMMAND test_map_gen_admission)
+set_tests_properties(test_map_gen_admission PROPERTIES TIMEOUT 900)
+add_test(NAME test_map_gen_admission_starved COMMAND test_map_gen_admission)
+set_tests_properties(test_map_gen_admission_starved PROPERTIES ENVIRONMENT "CW_DIAG_GATE=50" TIMEOUT 900)
+# MAPFILL S2 r2: the held map through the PRODUCTION update (streaming, both
+# evictors, saves, end-of-update map step): fill/quiescence, contention,
+# refusal order, Nether a2w eviction, emulated column pool.
+add_executable(test_map_gen_live tests/test_map_gen_live.c)
+target_link_libraries(test_map_gen_live cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_map_gen_live PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_map_gen_live PROPERTIES C_STANDARD 99)
+target_compile_options(test_map_gen_live PRIVATE -UNDEBUG)
+target_compile_definitions(test_map_gen_live PRIVATE ${CAVEX_TEST_ENGINE_DEFINES})
+add_test(NAME test_map_gen_live COMMAND test_map_gen_live)
+set_tests_properties(test_map_gen_live PROPERTIES TIMEOUT 1200)
+add_test(NAME test_map_gen_live_starved COMMAND test_map_gen_live)
+set_tests_properties(test_map_gen_live_starved PROPERTIES ENVIRONMENT "CW_DIAG_GATE=3" TIMEOUT 1200)
+# MAPFILL S2 r3b: two held maps in split-screen (real guest admission, split
+# radius 4, two lanes, independent windows, cancel + recovery) through the
+# production update body.
+add_executable(test_map_gen_split tests/test_map_gen_split.c)
+target_link_libraries(test_map_gen_split cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_map_gen_split PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_map_gen_split PROPERTIES C_STANDARD 99)
+target_compile_options(test_map_gen_split PRIVATE -UNDEBUG)
+target_compile_definitions(test_map_gen_split PRIVATE ${CAVEX_TEST_ENGINE_DEFINES})
+add_test(NAME test_map_gen_split COMMAND test_map_gen_split)
+set_tests_properties(test_map_gen_split PROPERTIES TIMEOUT 1200)
+# HOLDMAP (2026-11-07): the debug.autopilot_hold_map setting that puts a fresh
+# map into a present player's hotbar for the Wii proof runs (off by default).
+add_executable(test_hold_map tests/test_hold_map.c)
+target_link_libraries(test_hold_map cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_hold_map PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_hold_map PROPERTIES C_STANDARD 99)
+target_compile_options(test_hold_map PRIVATE -UNDEBUG)
+target_compile_definitions(test_hold_map PRIVATE ${CAVEX_TEST_ENGINE_DEFINES})
+add_test(NAME test_hold_map COMMAND test_hold_map)
+set_tests_properties(test_hold_map PROPERTIES TIMEOUT 900)
+
+# DISC (2026-11-06): dungeon chests hold music discs like Beta; pins the seed
+# 12345 quadrant (1,-1) chests slot for slot against the real jar (no tape).
+add_executable(test_dungeon_disc_seed12345 tests/test_dungeon_disc_seed12345.c)
+target_link_libraries(test_dungeon_disc_seed12345 cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_dungeon_disc_seed12345 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_dungeon_disc_seed12345 PROPERTIES C_STANDARD 99)
+target_compile_options(test_dungeon_disc_seed12345 PRIVATE -UNDEBUG)
+target_compile_definitions(test_dungeon_disc_seed12345 PRIVATE ${CAVEX_TEST_ENGINE_DEFINES})
+add_test(NAME test_dungeon_disc_seed12345 COMMAND test_dungeon_disc_seed12345)
+set_tests_properties(test_dungeon_disc_seed12345 PROPERTIES TIMEOUT 300)
+
+# S7 (CAUSE-B8): the dawn/dusk phase transition is a no-op (Beta has no per-block
+# day/night callback); seed 12345 byte-identical scan-forced vs skip, plus edge timing.
+add_executable(test_day_night_transition_noop tests/test_day_night_transition_noop.c)
+target_link_libraries(test_day_night_transition_noop cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_day_night_transition_noop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_day_night_transition_noop PROPERTIES C_STANDARD 99)
+target_compile_options(test_day_night_transition_noop PRIVATE -UNDEBUG)
+target_compile_definitions(test_day_night_transition_noop PRIVATE ${CAVEX_TEST_ENGINE_DEFINES})
+add_test(NAME test_day_night_transition_noop COMMAND test_day_night_transition_noop)
+set_tests_properties(test_day_night_transition_noop PROPERTIES TIMEOUT 300)
+
 # [public snapshot: needs private files] add_executable(test_light_queue_equiv tests/test_light_queue_equiv.c
 # 	tools/wii_stage_server/source/sha256.c) # the debt golden's digest
 # [public snapshot: needs private files] target_link_libraries(test_light_queue_equiv cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
@@ -6597,6 +8322,21 @@ set_tests_properties(test_light_no_downgrade PROPERTIES TIMEOUT 300)
 foreach(_g9_q equiv explosion fault lifecycle provision shutdown phases drain_loss drain_stop_update contain checkpoint beta_oracle consumers workloads hw_workload packet_delivery packet_delivery_nether
 	generated_nether_beta nether_population_height_beta automatic_population_beta automatic_population_hold nether_provider_rng_beta generation_height_order_beta nether_plain_rollback g9x_dirty_reload g9x_snow_oom g9x_observer_reuse g9x_region_budget g9x_memory_progress g9x_publication g9x_drain_t1_equiv)
 	# [public snapshot: needs private files] add_test(NAME test_light_queue_equiv__${_g9_q} COMMAND test_light_queue_equiv ${_g9_q})
+endforeach()
+# LIGHT-QUEUE-CARVE-STOP: gameplay light storage in 4 KiB pages + a reserved
+# floor; a fragmented carve (no single allocation above 21,312 B) never stops
+# the world, results byte-identical; post-drain exhaustion saves first.
+add_executable(test_light_queue_pages tests/test_light_queue_pages.c)
+target_link_libraries(test_light_queue_pages cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_light_queue_pages PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_light_queue_pages PROPERTIES C_STANDARD 99)
+target_link_libraries(test_light_queue_pages ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+foreach(_lqp carve_explosion chained midtick floor_short hold air_blast loading_trim directory two_worlds stack_edges trial_cap account_refusals two_world_episodes)
+	add_test(NAME test_light_queue_pages__${_lqp} COMMAND test_light_queue_pages ${_lqp})
+	set_tests_properties(test_light_queue_pages__${_lqp} PROPERTIES TIMEOUT 300)
 endforeach()
 # G9X-2: the case's CFR-derived assertions PLUS the same script replayed
 # through the instrumented original JAR (live JVM), compared step by step.
@@ -6828,6 +8568,18 @@ target_link_libraries(test_g9_trial_kernel_equiv
 set_target_properties(test_g9_trial_kernel_equiv PROPERTIES C_STANDARD 99)
 add_test(NAME test_g9_trial_kernel_equiv COMMAND test_g9_trial_kernel_equiv)
 
+# LIGHTCEIL: captured real Nether frontier, expected bytes from original Beta.
+add_executable(test_lightceil tests/test_lightceil.c)
+target_include_directories(test_lightceil PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(test_lightceil
+	cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+set_target_properties(test_lightceil PROPERTIES C_STANDARD 99)
+add_test(NAME test_lightceil COMMAND test_lightceil
+	${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle/lighting/lightceil)
+
 # ASTRA-G9-R5 point 9/13: the perf_stress_5m budget gate reads the per-window
 # rt/wt maxima (lqd v2), proven on the retained real g9_1 tape.
 add_test(NAME test_g9_window_max_collector COMMAND ${Python3_EXECUTABLE}
@@ -6839,6 +8591,11 @@ set_tests_properties(test_g9_window_max_collector PROPERTIES SKIP_RETURN_CODE 77
 # attribution; a malformed one never raises and never fails a run).
 add_test(NAME test_lqd_wait_collector COMMAND ${Python3_EXECUTABLE}
 	${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lqd_wait_collector.py)
+
+# FLYFIX: fly_soak diagnostic lines ride the watchdog_dump channel; the collector
+# records cause=fly_soak as informational and still FAILs any real dump.
+add_test(NAME test_fly_soak_collector COMMAND ${Python3_EXECUTABLE}
+	${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fly_soak_collector.py)
 
 # REL-MP-GATE: mp_lan_walk_10m/mp_connect_smoke FAIL mp_session_ended when the session ends or the
 # world unloads after the login window, proven on the retained hw1018 (RED)
@@ -6936,7 +8693,7 @@ target_include_directories(test_rpc_pending_output PRIVATE
 )
 set_target_properties(test_rpc_pending_output PROPERTIES C_STANDARD 99)
 target_link_libraries(test_rpc_pending_output ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
-foreach(_rpc_c stalled saturation mixed generation exhaustion shutdown ownership simulation fifo_bypass terminal_kept cancel oom_recovery deadline stall_recovers chunk_busy telemetry_race burst pack_barrier pack_exhaustion)
+foreach(_rpc_c stalled saturation mixed generation exhaustion shutdown ownership simulation fifo_bypass terminal_kept cancel oom_recovery deadline stall_recovers chunk_busy telemetry_race burst pack_barrier pack_exhaustion reserve_no_park)
 	add_test(NAME test_rpc_pending_output__${_rpc_c} COMMAND test_rpc_pending_output ${_rpc_c})
 endforeach()
 
@@ -7286,6 +9043,23 @@ target_include_directories(test_piston_chunk_mesh_env PRIVATE
 set_target_properties(test_piston_chunk_mesh_env PROPERTIES C_STANDARD 99)
 target_link_libraries(test_piston_chunk_mesh_env ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 add_test(NAME test_piston_chunk_mesh_env COMMAND test_piston_chunk_mesh_env)
+# GUEST-RESPAWN-STUCK r2 (Astra r1 findings 1-2, 2026-11-26): the mesh
+# lifecycle the respawn readiness relies on, through the real client world,
+# chunk_check_built and the real mesher worker: installed -> two OOMs drop
+# the lists -> readiness refuses -> replacement (oom); a never-meshed chunk
+# demoted to lod 2 while its first mesh is in flight installs nothing
+# (demote); the provisional stale first mesh (local installs, remote discards).
+add_executable(test_respawn_mesh_readiness tests/test_respawn_mesh_readiness.c)
+target_link_libraries(test_respawn_mesh_readiness cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_respawn_mesh_readiness PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_respawn_mesh_readiness PROPERTIES C_STANDARD 99)
+target_link_libraries(test_respawn_mesh_readiness ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+foreach(_case oom demote provisional)
+	add_test(NAME test_respawn_mesh_readiness__${_case} COMMAND test_respawn_mesh_readiness ${_case})
+endforeach()
 
 # C1 (candidate, hardware-unconfirmed, 2026-09-02): chunk_mesher_shutdown() proof.
 # Drives the REAL chunk_mesher worker (chunk_mesher_init -> chunk_mesher_send on
@@ -7403,6 +9177,19 @@ target_include_directories(test_leaves_graphics_level PRIVATE
 set_target_properties(test_leaves_graphics_level PROPERTIES C_STANDARD 99)
 target_link_libraries(test_leaves_graphics_level ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 add_test(NAME test_leaves_graphics_level COMMAND test_leaves_graphics_level)
+# C41 FALLTEX: a falling block draws Beta's renderBlockFallingSand faces
+# (getBlockTextureFromSide per side, no tint) at the block's static bounds,
+# for all 57 ids a FallingSand can carry; bounded faces crop like Beta.
+add_executable(test_falling_block_render tests/test_falling_block_render.c)
+target_link_libraries(test_falling_block_render cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_falling_block_render PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/tests
+)
+set_target_properties(test_falling_block_render PROPERTIES C_STANDARD 99)
+target_link_libraries(test_falling_block_render ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_falling_block_render COMMAND test_falling_block_render)
 
 # H-2 (2026-09-03 maintainer ruling, responsiveness lane): golden + scheduling
 # proof that world_build_chunks' band priority (band 0 urgent, band 1 near,
@@ -7837,6 +9624,22 @@ foreach(_cw_f1case replay reset leave dispatch transfer remote frame sleeping te
 	add_test(NAME test_f1_r4_${_cw_f1case} COMMAND test_f1_r4 ${_cw_f1case})
 	set_tests_properties(test_f1_r4_${_cw_f1case} PROPERTIES TIMEOUT 60)
 endforeach()
+# HEAD-PITCH-INVERTED (3): looking 30 deg up sends Packet13 pitch -30.0f
+# (Beta + = down), through test_f1_r4's real producer -> remote dispatch rig.
+add_executable(test_head_pitch_wire tests/test_head_pitch_wire.c
+	source/network/mp_codec.c source/network/mp_session.c
+	source/network/server_remote.c source/network/server_remote_transport.c
+	source/network/server_remote_protocol.c source/network/server_remote_entities.c
+	source/network/server_remote_chunks.c source/platform/net_socket.c)
+target_link_libraries(test_head_pitch_wire cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_head_pitch_wire PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_head_pitch_wire PROPERTIES C_STANDARD 99)
+if(WIN32)
+	target_link_libraries(test_head_pitch_wire ws2_32)
+endif()
+add_test(NAME test_head_pitch_wire COMMAND test_head_pitch_wire)
+set_tests_properties(test_head_pitch_wire PROPERTIES TIMEOUT 60)
 foreach(_cw_f1count 32 33 34 40 101 250)
 	add_test(NAME test_f1_r4_pressure_${_cw_f1count} COMMAND test_f1_r4 pressure ${_cw_f1count})
 	set_tests_properties(test_f1_r4_pressure_${_cw_f1count} PROPERTIES TIMEOUT 60)
@@ -7940,6 +9743,21 @@ set_target_properties(test_entity_push_golden PROPERTIES C_STANDARD 99)
 target_link_libraries(test_entity_push_golden ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 add_test(NAME test_entity_push_golden COMMAND test_entity_push_golden)
 set_tests_properties(test_entity_push_golden PROPERTIES TIMEOUT 300)
+# PIG-REALBODY: P2's walk home out of the pig pen with the real local-player body, a real server pig and the script's own planner/creep/stuck rules (b57_pig1)
+add_executable(test_vehicle_pig_realbody tests/test_vehicle_pig_realbody.c)
+target_link_libraries(test_vehicle_pig_realbody cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_vehicle_pig_realbody PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_vehicle_pig_realbody PROPERTIES C_STANDARD 99)
+target_link_libraries(test_vehicle_pig_realbody ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_vehicle_pig_realbody COMMAND test_vehicle_pig_realbody)
+set_tests_properties(test_vehicle_pig_realbody PROPERTIES TIMEOUT 300)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/pigwin")
+add_test(NAME test_vehicle_pig_ride_windows COMMAND test_vehicle_pig_realbody ride-windows
+	WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/pigwin")
+set_tests_properties(test_vehicle_pig_ride_windows PROPERTIES TIMEOUT 300)
 
 # next-gaps-0924/GOLDEN-0925: focused first-divergence assertions for the five
 # whole-sim goldens moved by the W2-MOVE parity commits (Astra ruling 8).
@@ -8443,6 +10261,27 @@ add_test(NAME test_mp_arm_swing COMMAND test_mp_arm_swing)
 set_tests_properties(test_mp_arm_swing PROPERTIES
 	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 120)
 
+# CREATIVE-REMOTE-STALE: a remote join after a local creative world runs under
+# survival rules (HUD rows, Beta dig timing); returning to a local creative
+# world re-arms creative. It asserts on wall-clock dig time, so it is in
+# _cw_timing_tests (RUN_SERIAL). The author's build-only RED twin
+# (-DCREATIVE_STALE_BASE_RED, merge/CREATIVESTALE-cmake-local.diff) is not
+# registered here: it would be a new compile profile.
+add_executable(test_mp_creative_stale tests/test_mp_creative_stale.c
+	source/game/agent_input.c ${CAVEX_MP_SOURCES})
+target_link_libraries(test_mp_creative_stale cavex_test_core cavex_test_world
+	cavex_test_tickq cavex_test_input_agent
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+if(WIN32)
+	target_link_libraries(test_mp_creative_stale ws2_32)
+endif()
+target_compile_definitions(test_mp_creative_stale PRIVATE CAVEWII_AGENT_BRIDGE)
+target_include_directories(test_mp_creative_stale PRIVATE source third_party tests)
+set_target_properties(test_mp_creative_stale PROPERTIES C_STANDARD 99)
+add_test(NAME test_mp_creative_stale COMMAND test_mp_creative_stale)
+set_tests_properties(test_mp_creative_stale PROPERTIES
+	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 120)
+
 # next-gaps-0924/m2: another angler's fishing hook is visible online
 # (docs/intent/m2-mp-remote-bobber.md). Packet23 type 90 bytes through the
 # real decoder + process_event into the real client entity store.
@@ -8522,6 +10361,25 @@ target_link_libraries(test_menu_sound_events m)
 add_test(NAME test_menu_sound_events COMMAND test_menu_sound_events)
 set_tests_properties(test_menu_sound_events PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
+# SPLIT-SOUND: nearest-split-player listener math through the real audio.c
+# voice logic behind a recording backend double (test_menu_sound_events mold).
+add_executable(test_split_sound_listeners tests/test_split_sound_listeners.c source/platform/time.c)
+target_include_directories(test_split_sound_listeners PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_compile_definitions(test_split_sound_listeners PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
+target_link_libraries(test_split_sound_listeners m)
+add_test(NAME test_split_sound_listeners COMMAND test_split_sound_listeners)
+
+# SPLIT-SOUND item 3: the display-tick sampler around every split pane.
+add_executable(test_split_ambience tests/test_split_ambience.c)
+target_link_libraries(test_split_ambience cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_split_ambience PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_split_ambience PROPERTIES C_STANDARD 99)
+if(WIN32)
+    target_link_libraries(test_split_ambience ws2_32)
+endif()
+add_test(NAME test_split_ambience COMMAND test_split_ambience)
+set_tests_properties(test_split_ambience PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
 add_executable(test_menu_sound_priority tests/test_menu_sound_priority.c source/platform/time.c)
 target_include_directories(test_menu_sound_priority PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_compile_definitions(test_menu_sound_priority PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
@@ -8550,9 +10408,96 @@ set_target_properties(test_ui_geometry PROPERTIES C_STANDARD 99)
 target_link_libraries(test_ui_geometry ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 add_test(NAME test_ui_geometry COMMAND test_ui_geometry)
 set_tests_properties(test_ui_geometry PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_options(test_ui_geometry PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gutil_draw_item" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=input_pointer_enable" "-Wl,--wrap=tex_gfx_lookup" "-Wl,--wrap=audio_menu_event" "-Wl,--wrap=input_held" "-Wl,--wrap=input_pressed" "-Wl,--wrap=input_pointer" "-Wl,--wrap=gfx_blending" "-Wl,--wrap=gfx_alpha_test" "-Wl,--wrap=input_prompt_frame" "-Wl,--wrap=gutil_text_rgb")
+target_link_options(test_ui_geometry PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gutil_draw_item" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=input_pointer_enable" "-Wl,--wrap=tex_gfx_lookup" "-Wl,--wrap=audio_menu_event" "-Wl,--wrap=input_held" "-Wl,--wrap=input_pressed" "-Wl,--wrap=input_pointer" "-Wl,--wrap=gfx_blending" "-Wl,--wrap=gfx_alpha_test" "-Wl,--wrap=input_prompt_frame" "-Wl,--wrap=gutil_text_rgb" "-Wl,--wrap=gutil_draw_item_sized")
 
-target_link_options(test_sort_presentation PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gfx_matrix_modelview" "-Wl,--wrap=gfx_write_buffers" "-Wl,--wrap=gfx_lighting" "-Wl,--wrap=gfx_cull_func" "-Wl,--wrap=gutil_draw_item" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=input_pointer_enable" "-Wl,--wrap=tex_gfx_lookup" "-Wl,--wrap=audio_menu_event" "-Wl,--wrap=input_held" "-Wl,--wrap=input_pressed" "-Wl,--wrap=input_pointer")
+# UI card 01 (ui-overhaul-1117 BUILD-PLAN): shared safe area, confirmation card,
+# locked hint row (5/4 caps, Move+Back reserved, remaps, chords, legend), the
+# typed delete confirmation (draw == hit, safe default, pointer-loss guard)
+# and the legacy byte-identity digest.
+add_executable(test_ui_lock_focus_footer tests/test_ui_lock_focus_footer.c)
+target_link_libraries(test_ui_lock_focus_footer cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_ui_lock_focus_footer PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_focus_footer PROPERTIES C_STANDARD 99)
+target_link_libraries(test_ui_lock_focus_footer ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_ui_lock_focus_footer COMMAND test_ui_lock_focus_footer)
+set_tests_properties(test_ui_lock_focus_footer PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_options(test_ui_lock_focus_footer PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=input_pointer_enable" "-Wl,--wrap=input_held" "-Wl,--wrap=input_pressed" "-Wl,--wrap=input_pointer" "-Wl,--wrap=gfx_blending" "-Wl,--wrap=gfx_alpha_test" "-Wl,--wrap=input_prompt_frame" "-Wl,--wrap=audio_play_ui" "-Wl,--wrap=gfx_draw_quads_flt" "-Wl,--wrap=gfx_alpha_test_ref" "-Wl,--wrap=gfx_depth_range" "-Wl,--wrap=gfx_write_buffers" "-Wl,--wrap=gfx_cull_func" "-Wl,--wrap=gfx_lighting" "-Wl,--wrap=gfx_scissor" "-Wl,--wrap=gfx_matrix_modelview" "-Wl,--wrap=gfx_draw_lines" "-Wl,--wrap=gutil_draw_item_sized" "-Wl,--wrap=audio_menu_event" "-Wl,--wrap=_time64" "-Wl,--wrap=time")
+# UI card 02: tab and slot navigation, dispenser first (one hotbar). Drives the
+# production container_compact / container_menu / HUD draw through the shared
+# test pools; only the gfx/input/audio edge is doubled.
+add_executable(test_ui_lock_slot_navigation tests/test_ui_lock_slot_navigation.c)
+target_link_libraries(test_ui_lock_slot_navigation cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_ui_lock_slot_navigation PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_slot_navigation PROPERTIES C_STANDARD 99)
+target_link_libraries(test_ui_lock_slot_navigation ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_ui_lock_slot_navigation COMMAND test_ui_lock_slot_navigation)
+set_tests_properties(test_ui_lock_slot_navigation PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_options(test_ui_lock_slot_navigation PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gfx_blending" "-Wl,--wrap=gfx_alpha_test" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=input_prompt_frame" "-Wl,--wrap=audio_menu_event" "-Wl,--wrap=gutil_draw_item" "-Wl,--wrap=gutil_draw_item_sized")
+# UI card 13: crafting station catalog (personal inventory + table).
+add_executable(test_ui_lock_craft_catalog tests/test_ui_lock_craft_catalog.c)
+target_link_libraries(test_ui_lock_craft_catalog cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_ui_lock_craft_catalog PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_craft_catalog PROPERTIES C_STANDARD 99)
+target_link_libraries(test_ui_lock_craft_catalog ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_ui_lock_craft_catalog COMMAND test_ui_lock_craft_catalog)
+set_tests_properties(test_ui_lock_craft_catalog PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_options(test_ui_lock_craft_catalog PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gfx_blending" "-Wl,--wrap=gfx_alpha_test" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=gfx_write_buffers" "-Wl,--wrap=gfx_depth_range" "-Wl,--wrap=input_prompt_frame" "-Wl,--wrap=audio_menu_event" "-Wl,--wrap=gutil_draw_item" "-Wl,--wrap=gutil_draw_item_sized" "-Wl,--wrap=container_inventory_portrait" "-Wl,--wrap=inventory_crafting_one_batch_preflight" "-Wl,--wrap=gutil_font_width" "-Wl,--wrap=hud_menu_draw_hotbar" "-Wl,--wrap=hud_menu_draw_owned")
+# UI card 14: Creative one box of seven tabs.
+add_executable(test_ui_lock_creative_pages tests/test_ui_lock_creative_pages.c)
+target_link_libraries(test_ui_lock_creative_pages cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_ui_lock_creative_pages PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_creative_pages PROPERTIES C_STANDARD 99)
+target_link_libraries(test_ui_lock_creative_pages ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_ui_lock_creative_pages COMMAND test_ui_lock_creative_pages)
+set_tests_properties(test_ui_lock_creative_pages PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_options(test_ui_lock_creative_pages PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gfx_blending" "-Wl,--wrap=gfx_alpha_test" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=input_prompt_frame" "-Wl,--wrap=audio_menu_event" "-Wl,--wrap=gutil_draw_item" "-Wl,--wrap=gutil_draw_item_sized" "-Wl,--wrap=container_inventory_portrait" "-Wl,--wrap=hud_menu_draw_hotbar" "-Wl,--wrap=creative_picker_group_page")
+# UI card 15: chests, Large Chest and furnace in the locked look.
+add_executable(test_ui_lock_storage_views tests/test_ui_lock_storage_views.c)
+target_link_libraries(test_ui_lock_storage_views cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_ui_lock_storage_views PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_storage_views PROPERTIES C_STANDARD 99)
+target_link_libraries(test_ui_lock_storage_views ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_ui_lock_storage_views COMMAND test_ui_lock_storage_views)
+set_tests_properties(test_ui_lock_storage_views PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_options(test_ui_lock_storage_views PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gfx_blending" "-Wl,--wrap=gfx_alpha_test" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=input_prompt_frame" "-Wl,--wrap=audio_menu_event" "-Wl,--wrap=gutil_draw_item" "-Wl,--wrap=gutil_draw_item_sized")
+# UI card 11: button hints during play (Always / First minutes / Off). The
+# production HUD frame through the shared test pools; only the gfx leaf, the
+# clock, the config readers (counted) and the allocator (counted) are doubled.
+add_executable(test_ui_lock_hud_hints tests/test_ui_lock_hud_hints.c)
+target_link_libraries(test_ui_lock_hud_hints cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_ui_lock_hud_hints PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_hud_hints PROPERTIES C_STANDARD 99)
+target_link_libraries(test_ui_lock_hud_hints ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_ui_lock_hud_hints COMMAND test_ui_lock_hud_hints)
+set_tests_properties(test_ui_lock_hud_hints PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_options(test_ui_lock_hud_hints PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gutil_draw_item" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=tex_gfx_lookup" "-Wl,--wrap=gfx_blending" "-Wl,--wrap=gfx_alpha_test" "-Wl,--wrap=time_get" "-Wl,--wrap=config_read_int" "-Wl,--wrap=config_read_flag" "-Wl,--wrap=config_read_string" "-Wl,--wrap=config_read_int_array" "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=svin_rpc_send")
+# UI card 10: Pause, controller changes and save dialogs. Production pause /
+# local pause / stats-save / recovery code through the shared test pools; only
+# the gfx/input/audio edge is doubled.
+add_executable(test_ui_lock_pause_events tests/test_ui_lock_pause_events.c)
+target_link_libraries(test_ui_lock_pause_events cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_ui_lock_pause_events PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_pause_events PROPERTIES C_STANDARD 99)
+target_link_libraries(test_ui_lock_pause_events ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_ui_lock_pause_events COMMAND test_ui_lock_pause_events)
+set_tests_properties(test_ui_lock_pause_events PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_options(test_ui_lock_pause_events PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gfx_blending" "-Wl,--wrap=gfx_alpha_test" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=input_prompt_frame" "-Wl,--wrap=audio_menu_event" "-Wl,--wrap=input_pointer_enable" "-Wl,--wrap=input_pressed" "-Wl,--wrap=input_pointer" "-Wl,--wrap=time_get" "-Wl,--wrap=svin_rpc_send" "-Wl,--wrap=gutil_text" "-Wl,--wrap=gutil_text_rgb" "-Wl,--wrap=gutil_menu_row_draw" "-Wl,--wrap=gutil_light_card" "-Wl,--wrap=gutil_title_strip" "-Wl,--wrap=gutil_controller_picture" "-Wl,--wrap=gutil_picture_frame" "-Wl,--wrap=gutil_hint_row_draw" "-Wl,--wrap=hud_menu_draw_hotbar" "-Wl,--wrap=hud_menu_draw_owned" "-Wl,--wrap=input_player_device" "-Wl,--wrap=input_devices" "-Wl,--wrap=achievements_request_save" "-Wl,--wrap=achievements_save_durable" "-Wl,--wrap=achievements_save_serial" "-Wl,--wrap=achievements_save_busy" "-Wl,--wrap=achievements_slot_save_failed" "-Wl,--wrap=achievements_acknowledge_save_error" "-Wl,--wrap=achievements_debug_status" "-Wl,--wrap=input_held" "-Wl,--wrap=input_player_frame")
+
+target_link_options(test_sort_presentation PRIVATE "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_draw_quads" "-Wl,--wrap=gfx_matrix_modelview" "-Wl,--wrap=gfx_write_buffers" "-Wl,--wrap=gfx_lighting" "-Wl,--wrap=gfx_cull_func" "-Wl,--wrap=gutil_draw_item" "-Wl,--wrap=gutil_draw_item_sized" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=input_pointer_enable" "-Wl,--wrap=tex_gfx_lookup" "-Wl,--wrap=audio_menu_event" "-Wl,--wrap=input_held" "-Wl,--wrap=input_pressed" "-Wl,--wrap=input_pointer")
 
 add_executable(test_container_menu tests/test_container_menu.c)
 target_link_libraries(test_container_menu cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
@@ -8610,6 +10555,19 @@ target_link_libraries(test_chest_back_sound ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB
 target_link_options(test_chest_back_sound PRIVATE "-Wl,--wrap=audio_menu_event")
 add_test(NAME test_chest_back_sound COMMAND test_chest_back_sound)
 
+# CONTAINER-REOPEN (2026-11-23): a container closed in full screen never comes
+# back in player 1's pane on a split join; one still open carries over. Drives
+# the shipping close step, screen_split_container_base and local_menu_host_frame.
+add_executable(test_container_reopen_join tests/test_container_reopen_join.c)
+target_link_libraries(test_container_reopen_join cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_container_reopen_join PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_container_reopen_join PROPERTIES C_STANDARD 99)
+target_link_libraries(test_container_reopen_join ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_link_options(test_container_reopen_join PRIVATE "-Wl,--wrap=audio_menu_event")
+add_test(NAME test_container_reopen_join COMMAND test_container_reopen_join)
+
 add_executable(test_chest_item_sound_commit tests/test_chest_item_sound_commit.c)
 target_link_libraries(test_chest_item_sound_commit cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
 target_include_directories(test_chest_item_sound_commit PRIVATE
@@ -8631,6 +10589,17 @@ target_include_directories(test_local_pause PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 set_target_properties(test_local_pause PROPERTIES C_STANDARD 99)
 target_link_options(test_local_pause PRIVATE "-Wl,--wrap=audio_menu_event")
 add_test(NAME test_local_pause COMMAND test_local_pause)
+# UI card 06: Options and Controls for each player. Owner preferences by saved
+# profile (old config, save/reload, look per pad), the pane options pages
+# (simultaneous edits, deferred file write, Player 2 refused a shared write),
+# the pick call's owner + online gate, and the Game menu route. config_save is
+# wrapped (counted / made to fail), audio_menu_event as in test_local_pause.
+add_executable(test_ui_lock_owner_options tests/test_ui_lock_owner_options.c)
+target_link_libraries(test_ui_lock_owner_options cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_ui_lock_owner_options PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_owner_options PROPERTIES C_STANDARD 99)
+target_link_options(test_ui_lock_owner_options PRIVATE "-Wl,--wrap=audio_menu_event" "-Wl,--wrap=config_save")
+add_test(NAME test_ui_lock_owner_options COMMAND test_ui_lock_owner_options)
 # stale-bugs-verify-0924/V1: verify 09-16 Classic unplug and pending-Leave host quit.
 add_executable(test_split_stale_reports tests/test_split_stale_reports.c)
 target_link_libraries(test_split_stale_reports cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
@@ -8726,8 +10695,31 @@ target_include_directories(test_save_reload_script PRIVATE ${CMAKE_CURRENT_SOURC
 set_target_properties(test_save_reload_script PROPERTIES C_STANDARD 99)
 target_link_libraries(test_save_reload_script ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 add_test(NAME test_save_reload_script COMMAND test_save_reload_script)
+# SPLITMENU-PERF split_menus_perf_5m: the menu frame-time robot's phase machine
+# on a simulated console (inert unless armed, row order, full half through the
+# global seam / split half through owned frames, the frame-time numbers of a
+# known distribution, refused rows retried unchanged, every named failure).
+# Pure: the driver file alone, no engine library.
+add_executable(test_split_menus_perf_script tests/test_split_menus_perf_script.c
+	source/game/split_menus_perf_script.c)
+target_include_directories(test_split_menus_perf_script PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_compile_definitions(test_split_menus_perf_script PRIVATE PLATFORM_PC)
+set_target_properties(test_split_menus_perf_script PROPERTIES C_STANDARD 99)
+add_test(NAME test_split_menus_perf_script COMMAND test_split_menus_perf_script)
+if(Python3_Interpreter_FOUND)
+    # ... and its collector contract (tools/split_menus_perf_evidence.py) on
+    # fixture tapes, plus the profile's wiring in the staging tools.
+    add_test(NAME test_split_menus_perf_collector COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_split_menus_perf_collector.py)
+endif()
 if(Python3_Interpreter_FOUND)
     add_test(NAME test_save_reload_collector COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_save_reload_collector.py)
+    # PICKUP-WII-ROW: pickup_reload_3m's collector contract on fixture tapes
+    # (cut leg, reload leg, dup/loss/rollback refusals) and its wiring.
+    add_test(NAME test_pickup_reload_collector COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pickup_reload_collector.py)
+    add_test(NAME test_leak_judge COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_leak_judge.py)
+    add_test(NAME test_mem1_attribution COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mem1_attribution.py)
+    add_test(NAME test_soak_collector COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_soak_collector.py)
+    add_test(NAME test_world_switch_soak COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_world_switch_soak.py)
 endif()
 
 # vehicle-smoke-1004 (CONTRACT-v1): host_vehicle_smoke_8m producer/driver.
@@ -8773,6 +10765,9 @@ set_tests_properties(test_vehicle_smoke_script__guest_probes PROPERTIES ENVIRONM
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__misroute")
 add_test(NAME test_vehicle_smoke_script__misroute COMMAND test_vehicle_smoke_script misroute WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__misroute")
 set_tests_properties(test_vehicle_smoke_script__misroute PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__misroute;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__misroute")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__predicted_mount")
+add_test(NAME test_vehicle_smoke_script__predicted_mount COMMAND test_vehicle_smoke_script predicted_mount WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__predicted_mount")
+set_tests_properties(test_vehicle_smoke_script__predicted_mount PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__predicted_mount;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__predicted_mount")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__death")
 add_test(NAME test_vehicle_smoke_script__death COMMAND test_vehicle_smoke_script death WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__death")
 set_tests_properties(test_vehicle_smoke_script__death PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__death;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__death")
@@ -8810,6 +10805,16 @@ set_tests_properties(test_vehicle_smoke_script__two_home_lethal PROPERTIES ENVIR
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__hull_aim")
 add_test(NAME test_vehicle_smoke_script__hull_aim COMMAND test_vehicle_smoke_script hull-aim WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__hull_aim")
 set_tests_properties(test_vehicle_smoke_script__hull_aim PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__hull_aim;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__hull_aim")
+# C52 VEHICLE robot reach: the guest's stand + aim against the real 3.0 m pick
+add_executable(test_vehicle_guest_reach tests/test_vehicle_guest_reach.c)
+target_link_libraries(test_vehicle_guest_reach cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_vehicle_guest_reach PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_vehicle_guest_reach PROPERTIES C_STANDARD 99)
+target_link_libraries(test_vehicle_guest_reach ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_vehicle_guest_reach COMMAND test_vehicle_guest_reach)
 # vehicle-smoke-1004 O25: boat-yaw
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__boat_yaw")
 add_test(NAME test_vehicle_smoke_script__boat_yaw COMMAND test_vehicle_smoke_script boat-yaw WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__boat_yaw")
@@ -8846,6 +10851,27 @@ set_tests_properties(test_vehicle_smoke_script__epochs PROPERTIES ENVIRONMENT "T
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__cart_route")
 add_test(NAME test_vehicle_smoke_script__cart_route COMMAND test_vehicle_smoke_script cart_route WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__cart_route")
 set_tests_properties(test_vehicle_smoke_script__cart_route PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__cart_route;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__cart_route")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__guest_stale_ride")
+add_test(NAME test_vehicle_smoke_script__guest_stale_ride COMMAND test_vehicle_smoke_script guest_stale_ride WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__guest_stale_ride")
+set_tests_properties(test_vehicle_smoke_script__guest_stale_ride PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__guest_stale_ride;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__guest_stale_ride")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__cart_brake")
+add_test(NAME test_vehicle_smoke_script__cart_brake COMMAND test_vehicle_smoke_script cart-brake WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__cart_brake")
+set_tests_properties(test_vehicle_smoke_script__cart_brake PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__cart_brake;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__cart_brake")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__home_stuck")
+add_test(NAME test_vehicle_smoke_script__home_stuck COMMAND test_vehicle_smoke_script home-stuck WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__home_stuck")
+set_tests_properties(test_vehicle_smoke_script__home_stuck PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__home_stuck;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__home_stuck")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__diag_rows")
+add_test(NAME test_vehicle_smoke_script__diag_rows COMMAND test_vehicle_smoke_script diag-rows WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__diag_rows")
+set_tests_properties(test_vehicle_smoke_script__diag_rows PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__diag_rows;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__diag_rows")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__dismount_grade")
+add_test(NAME test_vehicle_smoke_script__dismount_grade COMMAND test_vehicle_smoke_script dismount-grade WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__dismount_grade")
+set_tests_properties(test_vehicle_smoke_script__dismount_grade PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__dismount_grade;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__dismount_grade")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__dtrack_release")
+add_test(NAME test_vehicle_smoke_script__dtrack_release COMMAND test_vehicle_smoke_script dtrack-release WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__dtrack_release")
+set_tests_properties(test_vehicle_smoke_script__dtrack_release PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__dtrack_release;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__dtrack_release")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__diag_drain")
+add_test(NAME test_vehicle_smoke_script__diag_drain COMMAND test_vehicle_smoke_script diag-drain WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__diag_drain")
+set_tests_properties(test_vehicle_smoke_script__diag_drain PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__diag_drain;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_smoke/test_vehicle_smoke_script__diag_drain")
 # vehicle-smoke-1004 (G01, Sol): the host_vehicle_smoke_8m collector contract
 # -- closed schemas, seq/retry, phase/operation/serial predicates and the
 # three-kind matrix, graded through the live parser on synthetic tapes.
@@ -9027,6 +11053,23 @@ foreach(_pair 1 2 3 5 6 7)
 	add_test(NAME test_vehicle_owner_seams__guest_switch_${_pair} COMMAND test_vehicle_owner_seams guest-switch ${_pair} WORKING_DIRECTORY "${_dir}")
 	set_tests_properties(test_vehicle_owner_seams__guest_switch_${_pair} PROPERTIES ENVIRONMENT "TMP=${_dir};TEMP=${_dir}" TIMEOUT 300)
 endforeach()
+# DISMOUNT-POS (C55): Beta toggle-off dismount spot, local host/guest/client halves.
+add_executable(test_vehicle_dismount_pos tests/test_vehicle_dismount_pos.c)
+target_link_libraries(test_vehicle_dismount_pos cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_vehicle_dismount_pos PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_vehicle_dismount_pos PROPERTIES C_STANDARD 99)
+target_link_libraries(test_vehicle_dismount_pos ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+foreach(_case "host;0" "host;1" "host;2" "guest;0" "guest;1" "guest;2" "ceiling;0" "client;0" "client;1" "switch;0" "movingpig;0" "guestfull;0" "clientcorr;0" "clientcorr;1" "xdim;0" "xdim;1")
+	list(GET _case 0 _w)
+	list(GET _case 1 _k)
+	set(_dir "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_dismount_pos__${_w}_${_k}")
+	file(MAKE_DIRECTORY "${_dir}")
+	add_test(NAME test_vehicle_dismount_pos__${_w}_${_k} COMMAND test_vehicle_dismount_pos ${_w} ${_k} WORKING_DIRECTORY "${_dir}")
+	set_tests_properties(test_vehicle_dismount_pos__${_w}_${_k} PROPERTIES ENVIRONMENT "TMP=${_dir};TEMP=${_dir}" TIMEOUT 300)
+endforeach()
 foreach(_kind 0 1)
 	foreach(_world 0 1)
 		set(_dir "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__destroy_${_kind}_${_world}")
@@ -9185,18 +11228,48 @@ set_tests_properties(test_vehicle_lifecycle_seams__accept_host_transfer PROPERTI
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_hazards")
 add_test(NAME test_vehicle_lifecycle_seams__respawn_hazards COMMAND test_vehicle_lifecycle_seams respawn-hazards WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_hazards")
 set_tests_properties(test_vehicle_lifecycle_seams__respawn_hazards PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_hazards;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_hazards")
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_melee")
-add_test(NAME test_vehicle_lifecycle_seams__respawn_melee COMMAND test_vehicle_lifecycle_seams respawn-melee WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_melee")
-set_tests_properties(test_vehicle_lifecycle_seams__respawn_melee PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_melee;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_melee")
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_0")
-add_test(NAME test_vehicle_lifecycle_seams__respawn_damage_core_0 COMMAND test_vehicle_lifecycle_seams respawn-damage-core 0 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_0")
-set_tests_properties(test_vehicle_lifecycle_seams__respawn_damage_core_0 PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_0;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_0")
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_1")
-add_test(NAME test_vehicle_lifecycle_seams__respawn_damage_core_1 COMMAND test_vehicle_lifecycle_seams respawn-damage-core 1 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_1")
-set_tests_properties(test_vehicle_lifecycle_seams__respawn_damage_core_1 PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_1;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_1")
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_2")
-add_test(NAME test_vehicle_lifecycle_seams__respawn_damage_core_2 COMMAND test_vehicle_lifecycle_seams respawn-damage-core 2 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_2")
-set_tests_properties(test_vehicle_lifecycle_seams__respawn_damage_core_2 PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_2;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__respawn_damage_core_2")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_melee")
+add_test(NAME test_vehicle_lifecycle_seams__strict_respawn_melee COMMAND test_vehicle_lifecycle_seams respawn-melee WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_melee")
+set_tests_properties(test_vehicle_lifecycle_seams__strict_respawn_melee PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_melee;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_melee")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_0")
+add_test(NAME test_vehicle_lifecycle_seams__strict_respawn_damage_core_0 COMMAND test_vehicle_lifecycle_seams respawn-damage-core 0 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_0")
+set_tests_properties(test_vehicle_lifecycle_seams__strict_respawn_damage_core_0 PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_0;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_0")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_1")
+add_test(NAME test_vehicle_lifecycle_seams__strict_respawn_damage_core_1 COMMAND test_vehicle_lifecycle_seams respawn-damage-core 1 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_1")
+set_tests_properties(test_vehicle_lifecycle_seams__strict_respawn_damage_core_1 PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_1;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_1")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_2")
+add_test(NAME test_vehicle_lifecycle_seams__strict_respawn_damage_core_2 COMMAND test_vehicle_lifecycle_seams respawn-damage-core 2 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_2")
+set_tests_properties(test_vehicle_lifecycle_seams__strict_respawn_damage_core_2 PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_2;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__strict_respawn_damage_core_2")
+# JOIN-BOUND re-pin (2026-11-25): the old full-inbox pressure as POSITIVE checks
+# (admitted whole and in order, exactly one INSTALLED/READY, READY before any
+# damage, no server wait); the 18 cases above now pin the remaining refusal.
+foreach(_case "accept_host_transfer_orig;accept-host-transfer-orig;0;0" "respawn_orig_0;respawn-orig;0;0" "respawn_orig_1;respawn-orig;0;1" "respawn_orig_2;respawn-orig;0;2" "respawn_orig_3;respawn-orig;0;3" "respawn_orig_4;respawn-orig;0;4" "respawn_orig_5;respawn-orig;0;5")
+	list(GET _case 0 _name)
+	list(GET _case 1 _mode)
+	list(GET _case 2 _kind)
+	list(GET _case 3 _cause)
+	set(_dir "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__${_name}")
+	file(MAKE_DIRECTORY "${_dir}")
+	add_test(NAME test_vehicle_lifecycle_seams__${_name} COMMAND test_vehicle_lifecycle_seams ${_mode} ${_kind} ${_cause} WORKING_DIRECTORY "${_dir}")
+	set_tests_properties(test_vehicle_lifecycle_seams__${_name} PROPERTIES ENVIRONMENT "TMP=${_dir};TEMP=${_dir}" TIMEOUT 300)
+endforeach()
+# GUEST-RESPAWN-STUCK (hands-on #1, 2026-11-25): a dead guest's respawn ends
+# (alive + view ready inside the 600-update LOADING bound) through the real
+# death screen, Join and client respawn terrain path (deterministic mesher
+# round trip): no churn (control), block churn outside and inside the 3x3
+# arrival core (inside with a mesher slower than the churn), the hands-on
+# Respawn -> Leave while LOADING -> Join -> Respawn sequence under in-core
+# churn (the slow in-core case also pins the provisional first mesh in
+# chunk_mesher_receive); plus the readiness counter (world_near_ring_unbuilt).
+foreach(_case "respawn_ready_control;respawn-ready;0" "respawn_ready_churn_outside_core;respawn-ready;1" "respawn_ready_churn_core_slow;respawn-ready;2" "respawn_ready_leave_rejoin;respawn-ready-leave;0" "ring_unbuilt;ring-unbuilt;0" "respawn_ready_dormant_core;respawn-ready-dormant;0" "respawn_ready_converge;respawn-ready-converge;0" "host_respawn_ready;host-respawn-ready;0" "respawn_focus_slot;respawn-focus-slot;0" "respawn_ready_far_core_near0;respawn-ready-far-core;0" "respawn_ready_far_core_prelod;respawn-ready-far-core;1" "respawn_cross_world_far_edges;respawn-cross-world;0" "respawn_cross_world_one_entry;respawn-cross-world;1" "respawn_ring_outside_core;respawn-ring-outside-core;0" "respawn_cross_world_far_edges_one_entry;respawn-cross-world;2" "respawn_cross_world_outer_far;respawn-cross-world-outer;0" "respawn_host_edit;respawn-host-edit;0" "respawn_host_edit_one_entry;respawn-host-edit;1" "respawn_timing_guest;respawn-timing-row;0" "respawn_timing_host;respawn-timing-row;1" "respawn_timing_not_completed;respawn-timing-row;2" "respawn_timing_scope;respawn-timing-scope;0" "respawn_timing_immutable_refused;respawn-timing-immutable;0" "respawn_timing_immutable_rebind;respawn-timing-immutable;1" "respawn_timing_presses;respawn-timing-presses;0" "respawn_timing_next_frame;respawn-timing-frames;0")
+	list(GET _case 0 _name)
+	list(GET _case 1 _mode)
+	list(GET _case 2 _kind)
+	set(_dir "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_vehicle_lifecycle_seams__${_name}")
+	file(MAKE_DIRECTORY "${_dir}")
+	add_test(NAME test_vehicle_lifecycle_seams__${_name} COMMAND test_vehicle_lifecycle_seams ${_mode} ${_kind} WORKING_DIRECTORY "${_dir}")
+	set_tests_properties(test_vehicle_lifecycle_seams__${_name} PROPERTIES ENVIRONMENT "TMP=${_dir};TEMP=${_dir}" TIMEOUT 300)
+endforeach()
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_local_guest__vehicle_record_0_0")
 add_test(NAME test_local_guest__vehicle_record_0_0 COMMAND test_local_guest vehicle-record 0 0 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_local_guest__vehicle_record_0_0")
 set_tests_properties(test_local_guest__vehicle_record_0_0 PROPERTIES ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_local_guest__vehicle_record_0_0;TEMP=${CMAKE_CURRENT_BINARY_DIR}/vehicle_seams/test_local_guest__vehicle_record_0_0")
@@ -9248,6 +11321,24 @@ target_include_directories(test_split_recovery_script PRIVATE ${CMAKE_CURRENT_SO
 set_target_properties(test_split_recovery_script PROPERTIES C_STANDARD 99)
 target_link_options(test_split_recovery_script PRIVATE "-Wl,--wrap=audio_menu_event")
 add_test(NAME test_split_recovery_script COMMAND test_split_recovery_script)
+# ROBOT-R12KIT (2026-11-22): the robot's opt-in guest kit (debug.sr_r12_kit=1),
+# server half, on the real server update path with a really admitted guest:
+# off = nothing, on = exactly the r12 picture's 13 stacks (server + client
+# echo, host untouched, one-shot), nonempty = a guest holding anything is left
+# alone, otherworld = armed in any world but the rig world: no kit, cancelled.
+# One case per process, like test_nether_death_hook.
+add_executable(test_sr_r12_kit_hook tests/test_sr_r12_kit_hook.c)
+target_link_libraries(test_sr_r12_kit_hook cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_sr_r12_kit_hook PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_sr_r12_kit_hook PROPERTIES C_STANDARD 99)
+foreach(_cw_r12kit_case off on nonempty otherworld)
+	add_test(NAME test_sr_r12_kit_hook__${_cw_r12kit_case}
+		COMMAND test_sr_r12_kit_hook ${_cw_r12kit_case})
+	set_tests_properties(test_sr_r12_kit_hook__${_cw_r12kit_case} PROPERTIES
+		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+endforeach()
 
 # mp_chat_login_3m (2026-09-17, b1-chat-keyboard-0917): the scripted chat/OSK
 # command-delivery phase driver. Same shape as test_split_recovery_script above
@@ -9352,6 +11443,10 @@ target_include_directories(test_autopilot_death_recovery PRIVATE
 set_target_properties(test_autopilot_death_recovery PROPERTIES C_STANDARD 99)
 target_link_libraries(test_autopilot_death_recovery ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 add_test(NAME test_autopilot_death_recovery COMMAND test_autopilot_death_recovery)
+# ROBOTWADE (B23 far_walk_6m / split_anchor_6m too_many_local_replans): the
+# soak walker wades the real B23 spring water (pulled PlannedSoak42 cells in
+# tests/support/b23_wade_water.h) and still refuses 2-deep water honestly.
+add_test(NAME test_autopilot_soak_wade COMMAND test_autopilot_death_recovery --soak-wade-unit)
 
 # push-0921/B18 (review B17 H4): ap_script_route_rank is the one thing the
 # script seam changes inside a SHARED production function (autopilot_probe_route,
@@ -9441,13 +11536,15 @@ add_test(NAME test_audio_env COMMAND test_audio_env
 # Mojang), runs both, and diffs the trees.
 add_executable(test_beta_import_sound tests/test_beta_import_sound.c
 	source/platform/beta_import_sound.c source/platform/pack_cache.c
-	tests/beta_import_vorbis_pc.c)
+	source/util.c tests/beta_import_vorbis_pc.c)
+target_compile_definitions(test_beta_import_sound PRIVATE PLATFORM_PC)
 target_include_directories(test_beta_import_sound PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/source
 	${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
 set_target_properties(test_beta_import_sound PROPERTIES C_STANDARD 99)
 target_link_libraries(test_beta_import_sound m)
+target_link_options(test_beta_import_sound PRIVATE -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=stb_vorbis_stream_length_in_samples)
 if(Python3_Interpreter_FOUND)
 	add_test(NAME test_beta_import_sound COMMAND ${Python3_EXECUTABLE}
 		${CMAKE_CURRENT_SOURCE_DIR}/tests/test_beta_import_sound.py
@@ -9479,6 +11576,15 @@ target_include_directories(test_itemreed_snow_place PRIVATE ${CMAKE_CURRENT_SOUR
 set_target_properties(test_itemreed_snow_place PROPERTIES C_STANDARD 99)
 add_test(NAME test_itemreed_snow_place COMMAND test_itemreed_snow_place)
 set_tests_properties(test_itemreed_snow_place PROPERTIES
+	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+
+add_executable(test_split_fishing_owner tests/test_split_fishing_owner.c)
+target_link_libraries(test_split_fishing_owner cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_split_fishing_owner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+set_target_properties(test_split_fishing_owner PROPERTIES C_STANDARD 99)
+add_test(NAME test_split_fishing_owner COMMAND test_split_fishing_owner)
+set_tests_properties(test_split_fishing_owner PROPERTIES
 	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
 
 add_executable(test_fire_punch_fizz tests/test_fire_punch_fizz.c)
@@ -9830,6 +11936,17 @@ set_target_properties(test_attack_assist PROPERTIES C_STANDARD 99)
 target_link_libraries(test_attack_assist ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 add_test(NAME test_attack_assist COMMAND test_attack_assist)
 
+# C56 CART-DISMOUNT: Beta getMouseOver pick (entity wins only when strictly nearer than the block hit, in double)
+add_executable(test_pick_entity_occlusion tests/test_pick_entity_occlusion.c)
+target_link_libraries(test_pick_entity_occlusion cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_pick_entity_occlusion PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_pick_entity_occlusion PROPERTIES C_STANDARD 99)
+target_link_libraries(test_pick_entity_occlusion ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_pick_entity_occlusion COMMAND test_pick_entity_occlusion)
+
 # vehicle-smoke-1004 G1: minecart off-rail physics golden
 add_executable(test_minecart_offrail_golden tests/test_minecart_offrail_golden.c)
 target_link_libraries(test_minecart_offrail_golden cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
@@ -10024,6 +12141,17 @@ set_target_properties(test_text_color_codes PROPERTIES C_STANDARD 99)
 target_link_options(test_text_color_codes PRIVATE -Wl,--wrap=gfx_bind_texture -Wl,--wrap=gfx_draw_quads)
 add_test(NAME test_text_color_codes COMMAND test_text_color_codes)
 
+# PARITY-TEXT: Beta glyph advance (space = 4, right-edge scan) through the
+# REAL gutil_reset_font/gutil_font_width, and every Beta block/item name
+# (en_US.lang through getItemNameIS) through item_display_name.
+add_executable(test_beta_text_parity tests/test_beta_text_parity.c)
+target_link_libraries(test_beta_text_parity cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_beta_text_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_beta_text_parity PROPERTIES C_STANDARD 99)
+target_link_options(test_beta_text_parity PRIVATE -Wl,--wrap=tex_gfx_lookup)
+add_test(NAME test_beta_text_parity COMMAND test_beta_text_parity)
+
 # MP name-tag geometry golden. Links the pure builder ALONE -- no GL/GX, no
 # entity dict -- mirroring test_sign_text_quads's own rig for exactly the
 # same reason (render_name_tag.c is its own TU precisely so this can happen).
@@ -10120,6 +12248,80 @@ target_include_directories(test_boat_env PRIVATE
 set_target_properties(test_boat_env PROPERTIES C_STANDARD 99)
 target_link_libraries(test_boat_env ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 add_test(NAME test_boat_env COMMAND test_boat_env)
+# BOAT-SOLID (C60): a boat is solid to the local player (Beta World.getCollidingBoundingBoxes).
+add_executable(test_boat_solid_env tests/test_boat_solid_env.c)
+target_link_libraries(test_boat_solid_env cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_boat_solid_env PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_boat_solid_env PROPERTIES C_STANDARD 99)
+target_link_libraries(test_boat_solid_env ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_boat_solid_env COMMAND test_boat_solid_env)
+
+# C82 PERF-PARTICLE-DIAG: particle path counters exact on a scripted scene
+# (entity scan calls/visits, types, emitters) and diag off == on (T1).
+add_executable(test_particle_diag tests/test_particle_diag.c)
+target_link_libraries(test_particle_diag cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_particle_diag PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_particle_diag PROPERTIES C_STANDARD 99)
+target_link_libraries(test_particle_diag ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_particle_diag COMMAND test_particle_diag)
+
+# PERF-PARTICLE-FIX (T1): per-update boat snapshot vs the old per-move full
+# entity-list walk, byte-identical particle state every tick (equivalence),
+# plus its PC micro-bench test_particle_boat_lookup_bench (no add_test: read
+# its stdout; a test_ name because only test_/dump_ targets may link the
+# test pools, whose force-walk seam runs the old path; its main defines NDEBUG).
+add_executable(test_particle_boat_lookup tests/test_particle_boat_lookup.c)
+target_link_libraries(test_particle_boat_lookup cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_particle_boat_lookup PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_particle_boat_lookup PROPERTIES C_STANDARD 99)
+target_link_libraries(test_particle_boat_lookup ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_particle_boat_lookup COMMAND test_particle_boat_lookup)
+add_executable(test_particle_boat_lookup_bench tests/test_particle_boat_lookup_bench.c)
+target_link_libraries(test_particle_boat_lookup_bench cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_particle_boat_lookup_bench PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_particle_boat_lookup_bench PROPERTIES C_STANDARD 99)
+target_link_libraries(test_particle_boat_lookup_bench ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+
+# PFX-BLOCK (T1): one block-box gather per particle move vs the old per-axis
+# cell walk, byte-identical particle state every tick and identical
+# entity_try_move results for every mover kind (equivalence), plus its PC
+# micro-bench test_particle_block_collision_bench (no add_test; test_ name for
+# the test pools' force-walk seam; its main defines NDEBUG).
+add_executable(test_particle_block_collision tests/test_particle_block_collision.c)
+target_link_libraries(test_particle_block_collision cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_particle_block_collision PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_particle_block_collision PROPERTIES C_STANDARD 99)
+target_link_libraries(test_particle_block_collision ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_particle_block_collision COMMAND test_particle_block_collision)
+add_executable(test_particle_block_collision_bench tests/test_particle_block_collision_bench.c)
+target_link_libraries(test_particle_block_collision_bench cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_particle_block_collision_bench PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_particle_block_collision_bench PROPERTIES C_STANDARD 99)
+target_link_libraries(test_particle_block_collision_bench ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+
+add_executable(test_boat_render tests/test_boat_render.c)
+target_link_libraries(test_boat_render cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_compile_options(test_boat_render PRIVATE -UNDEBUG -ffp-contract=off)
+target_include_directories(test_boat_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_boat_render PROPERTIES C_STANDARD 99)
+target_link_libraries(test_boat_render ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_link_options(test_boat_render PRIVATE
+	-Wl,--wrap=gfx_lookup_light,--wrap=gfx_matrix_modelview,--wrap=gfx_bind_texture
+	-Wl,--wrap=gfx_lighting,--wrap=gfx_texture,--wrap=gfx_draw_quads_flt)
+add_test(NAME test_boat_render COMMAND test_boat_render)
 
 # F3/F4: focused client-side ride-intent + camera/reconciliation tests.
 # Compiled with CAVEWII_AGENT_BRIDGE so the agent input hooks drive real
@@ -10134,6 +12336,8 @@ target_include_directories(test_minecart_client PRIVATE
 )
 set_target_properties(test_minecart_client PROPERTIES C_STANDARD 99)
 target_link_libraries(test_minecart_client ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+# R24: test_rail_stat_emission observes the production On A Rail GE_RIDE.
+target_link_options(test_minecart_client PRIVATE -Wl,--wrap=game_event_emit)
 add_test(NAME test_minecart_client COMMAND test_minecart_client)
 
 # Rider intent -> signed axis step. Pure helper, so no world/server harness.
@@ -10396,7 +12600,10 @@ if(_cw_audio_sdk_headers)
 	target_include_directories(test_g9_audio_bound SYSTEM PRIVATE ${_cw_audio_sdk_headers})
 	set_target_properties(test_g9_audio_bound PROPERTIES C_STANDARD 99)
 	add_test(NAME test_g9_audio_bound COMMAND test_g9_audio_bound)
-	set_tests_properties(test_g9_audio_bound PROPERTIES TIMEOUT 10)
+	# Hang guard only: every clock in this test is mocked and every loop is bounded (8 ms median,
+	# 0.305 s max over 100 runs). 10 s was the suite's only sub-30 s TIMEOUT and fired once on a -j8
+	# process-start stall (11-06); 30 s matches the rest of the suite.
+	set_tests_properties(test_g9_audio_bound PROPERTIES TIMEOUT 30)
 endif()
 # R15 Step 1: HOST-only replay + unchanged native lease behind SDK dispatch doubles.
 if(WIN32) # QueryThreadCycleTime/GetThreadTimes and process affinity adapter.
@@ -10441,10 +12648,12 @@ endif()
 add_executable(test_chunk_guard
 	source/chunk.c
 	source/platform/mem2.c
+	source/platform/time.c
 	source/platform/displaylist_scene_hash.c
 	tests/test_chunk_guard.c
 )
-target_compile_definitions(test_chunk_guard PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
+target_compile_definitions(test_chunk_guard PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED
+	CAVEWII_CHUNK_SHELL_POOL_TEST)
 target_include_directories(test_chunk_guard PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/source
 	${CMAKE_CURRENT_SOURCE_DIR}/third_party
@@ -10463,6 +12672,13 @@ target_include_directories(test_server_tick_pacing PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/source
 )
 add_test(NAME test_server_tick_pacing COMMAND test_server_tick_pacing)
+# C76 PERF-STALL: main's guaranteed slice for the local server thread
+# (main_frame_yield.h): deterministic scheduler model + main.c wiring check.
+add_executable(test_main_frame_yield tests/test_main_frame_yield.c)
+target_compile_definitions(test_main_frame_yield PRIVATE PLATFORM_PC
+	CW_MAIN_C="${CMAKE_CURRENT_SOURCE_DIR}/source/main.c")
+target_include_directories(test_main_frame_yield PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source)
+add_test(NAME test_main_frame_yield COMMAND test_main_frame_yield)
 # REL-10-tests (R10): MAIN pacing eligibility over the whole local server tick.
 # Production thread.c checkpoint + the existing server tick boundary calls;
 # time_get is wrapped to a fake clock and MAIN's usleep is recorded, not slept.
@@ -10689,6 +12905,17 @@ set_target_properties(test_painting_env PROPERTIES C_STANDARD 99)
 target_link_libraries(test_painting_env ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 add_test(NAME test_painting_env COMMAND test_painting_env)
 
+# fix012-1104 T10: exhausted painting/record stacks through the place RPC.
+add_executable(test_item_use_last_stack tests/test_item_use_last_stack.c)
+target_link_libraries(test_item_use_last_stack cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_item_use_last_stack PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_item_use_last_stack PROPERTIES C_STANDARD 99)
+target_link_libraries(test_item_use_last_stack ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+add_test(NAME test_item_use_last_stack COMMAND test_item_use_last_stack)
+
 # Batch I (audit register worldgen-saves #1, the largest confirmed parity
 # gap): Beta 1.7.3 falling sand/gravel. Pure archive-layer round trip for
 # ARCHIVED_ENTITY_FALLING_SAND's single "Tile" tag (test_wolf_persistence.c's
@@ -10805,6 +13032,36 @@ if(WIN32)
 	target_link_libraries(test_mp_s0_env ws2_32)
 endif()
 add_test(NAME test_mp_s0_env COMMAND test_mp_s0_env)
+
+# DESIGN-BUILD 11-22 R3.3 (lane 1 request, merge/lane1/CMAKE-REQUEST-lane3.patch):
+# the r20 / r21 split containers at packet level -- real container_compact +
+# server_remote + mp_codec against the loopback peer of test_mp_s0_env
+# (tests/support/mp_loopback_peer.h). The test file is lane 1's and lands with
+# lane 1's branch; until it is in the tree this block (and its count line at
+# the inventory check below) is skipped, so either merge order configures.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mp_container_wire.c)
+add_executable(test_mp_container_wire source/network/mp_codec.c
+	source/network/mp_session.c
+	source/network/server_remote.c
+	source/network/server_remote_transport.c
+	source/network/server_remote_protocol.c
+	source/network/server_remote_entities.c
+	source/network/server_remote_chunks.c
+	source/platform/net_socket.c
+	tests/test_mp_container_wire.c
+)
+target_link_libraries(test_mp_container_wire cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_mp_container_wire PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+set_target_properties(test_mp_container_wire PROPERTIES C_STANDARD 99)
+target_link_libraries(test_mp_container_wire ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+if(WIN32)
+	target_link_libraries(test_mp_container_wire ws2_32)
+endif()
+add_test(NAME test_mp_container_wire COMMAND test_mp_container_wire)
+endif()
 
 # remote-mob-fire-0924/R1: Beta Packet40 watcher byte 0 drives remote mob fire.
 add_executable(test_remote_mob_fire source/network/mp_codec.c
@@ -10978,6 +13235,8 @@ if(WIN32)
 	target_link_libraries(test_mp_chunk_order ws2_32)
 endif()
 add_test(NAME test_mp_chunk_order COMMAND test_mp_chunk_order)
+set_tests_properties(test_mp_chunk_order PROPERTIES ENVIRONMENT
+	"REMOTEABS_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/remoteabs;REMOTEABS_WIRE=1")
 
 # IN-008 (integ-1011): replay the recorded real-Beta walk stream
 # (tests/fixtures/mp_walk/stream.bin) through the production remote transport
@@ -11235,6 +13494,20 @@ target_include_directories(test_client_sky_matches_server PRIVATE ${CMAKE_CURREN
 set_target_properties(test_client_sky_matches_server PROPERTIES C_STANDARD 99)
 add_test(NAME test_client_sky_matches_server COMMAND test_client_sky_matches_server)
 set_tests_properties(test_client_sky_matches_server PROPERTIES TIMEOUT 300)
+add_test(NAME test_client_sky_matches_server__starved_fluid
+	COMMAND test_client_sky_matches_server starved-fluid)
+set_tests_properties(test_client_sky_matches_server__starved_fluid PROPERTIES TIMEOUT 60)
+add_test(NAME test_client_sky_matches_server__starved_sky
+	COMMAND test_client_sky_matches_server starved-sky)
+set_tests_properties(test_client_sky_matches_server__starved_sky PROPERTIES TIMEOUT 60)
+foreach(_cw_sky_replay absent far)
+	add_test(NAME test_client_sky_matches_server__replay_${_cw_sky_replay}
+		COMMAND test_client_sky_matches_server sky-replay
+			${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/client_sky_re_admit_4242.bin.gz
+			${_cw_sky_replay})
+	set_tests_properties(test_client_sky_matches_server__replay_${_cw_sky_replay}
+		PROPERTIES TIMEOUT 60)
+endforeach()
 
 # Multiplayer setup screen (screen_multiplayer_setup.c, maintainer-requested
 # 2026-08-31 v1/v2, v3 2026-08-31 later-Minecraft-style upgrade): the pure,
@@ -11337,6 +13610,7 @@ add_executable(test_input_glyphs
     source/platform/time.c
     source/platform/input_glyph.c
     source/graphics/gui_util.c
+    source/graphics/menu_material.c
     source/config.c
     source/parson/parson.c
     source/lodepng/lodepng.c)
@@ -11511,6 +13785,7 @@ add_executable(test_input_wii_adapter
     source/platform/controller_events.c
     source/platform/input_glyph.c
     source/graphics/gui_util.c
+    source/graphics/menu_material.c
     source/config.c
     source/parson/parson.c)
 target_compile_definitions(test_input_wii_adapter PRIVATE PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST)
@@ -11538,6 +13813,7 @@ add_executable(test_menu_ir_jitter_golden
     source/platform/controller_events.c
     source/platform/input_glyph.c
     source/graphics/gui_util.c
+    source/graphics/menu_material.c
     source/config.c
     source/parson/parson.c)
 target_compile_definitions(test_menu_ir_jitter_golden PRIVATE PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST)
@@ -11564,37 +13840,48 @@ set_tests_properties(test_menu_ir_jitter_golden PROPERTIES WORKING_DIRECTORY "${
 # Both real-screen controller suites use the same Wii input profile and
 # device doubles. Pool their shared frontend TUs once; screens unique to each
 # suite stay explicit. This is separate from the PC full-engine test pools.
-set(CAVEX_FRONTEND_INPUT_TEST_SOURCES
-    source/game/gui/screen_select_world.c
-    source/game/gui/loading_tips.c
-    source/game/gui/screen_title.c
-    source/game/gui/screen_confirm.c
-    # ui-build-1026/T09: select world opens the convert backup screen, which
-    # drives world_copy (+ its cNBT metadata helpers).
-    source/game/gui/screen_convert_backup.c
-    source/network/world_copy.c
+# These controller tests emulate Wii input on the host. Keep cNBT/light
+# storage on the host backend, as in the other focused cNBT tests.
+add_library(cavex_frontend_storage_pool STATIC
     source/cNBT/buffer.c
     source/cNBT/nbt_loading.c
     source/cNBT/nbt_parsing.c
     source/cNBT/nbt_treeops.c
     source/cNBT/nbt_util.c
+    source/stack.c)
+target_compile_definitions(cavex_frontend_storage_pool PRIVATE PLATFORM_PC)
+target_include_directories(cavex_frontend_storage_pool PRIVATE source third_party)
+target_compile_options(cavex_frontend_storage_pool PRIVATE -UNDEBUG)
+set_target_properties(cavex_frontend_storage_pool PROPERTIES C_STANDARD 99)
+target_link_libraries(cavex_frontend_storage_pool PUBLIC ZLIB::ZLIB)
+set(CAVEX_FRONTEND_INPUT_TEST_SOURCES
+    source/game/gui/screen_select_world.c
+    source/game/gui/loading_tips.c
+    source/game/gui/screen_title.c
+    source/game/seasonal.c
+    source/game/seasonal_logo_anim.c
+    source/game/gui/screen_confirm.c
+    # ui-build-1026/T09: select world opens the convert backup screen, which
+    # drives world_copy (+ its cNBT metadata helpers).
+    source/game/gui/screen_convert_backup.c
+    source/network/world_copy.c
     source/game/gui/widget_slotlist.c
     source/game/gui/widget_osk.c
     source/game/gui/play_session.c
     source/game/gui/cworld_form_model.c
-    source/stack.c
     source/util.c
     source/platform/input.c
     source/platform/input_inventory.c
     source/platform/controller_events.c
     source/platform/input_glyph.c
     source/graphics/gui_util.c
+    source/graphics/menu_material.c
     source/config.c
     source/parson/parson.c
     source/game/gui/widget_osk_frontend.c
 )
 add_library(cavex_frontend_input_pool OBJECT ${CAVEX_FRONTEND_INPUT_TEST_SOURCES})
-target_link_libraries(cavex_frontend_input_pool PUBLIC ZLIB::ZLIB) # T09: world_copy/cNBT
+target_link_libraries(cavex_frontend_input_pool PUBLIC cavex_frontend_storage_pool) # T09: world_copy/cNBT
 target_compile_definitions(cavex_frontend_input_pool PRIVATE
     PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST
     CAVEWII_RAND_SEED_TEST)
@@ -11615,7 +13902,8 @@ add_executable(test_frontend_no_pointer
     # ingame-import-1030: the Import button opens this screen; the worker
     # is the scriptable double (no SD card / thread in this rig).
     source/game/gui/screen_beta_import.c
-    tests/support/fake_beta_import.c)
+    tests/support/fake_beta_import.c
+    tests/support/fake_leaf_lights_hold.c)
 target_link_libraries(test_frontend_no_pointer cavex_frontend_input_pool)
 target_compile_definitions(test_frontend_no_pointer PRIVATE
     PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST)
@@ -11642,7 +13930,8 @@ add_executable(test_menu_one_click_rows
     # ingame-import-1030: the Import button opens this screen; the worker
     # is the scriptable double (no SD card / thread in this rig).
     source/game/gui/screen_beta_import.c
-    tests/support/fake_beta_import.c)
+    tests/support/fake_beta_import.c
+    tests/support/fake_leaf_lights_hold.c)
 target_link_libraries(test_menu_one_click_rows cavex_frontend_input_pool)
 target_compile_definitions(test_menu_one_click_rows PRIVATE
     PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST)
@@ -11653,6 +13942,37 @@ set_target_properties(test_menu_one_click_rows PROPERTIES C_STANDARD 99)
 target_link_libraries(test_menu_one_click_rows m)
 add_test(NAME test_menu_one_click_rows COMMAND test_menu_one_click_rows)
 set_tests_properties(test_menu_one_click_rows PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+# UI card 05: Join list scroll, name gate, Add server, connect error / retry
+# and the pointer rule on both screens. Same real-screen Wii input rig and TU
+# set as test_frontend_no_pointer (its source is #included whole, main
+# renamed); own sandbox dir for ctest -j.
+add_executable(test_ui_lock_join_route
+    tests/test_ui_lock_join_route.c
+    source/game/gui/screen_texturepacks.c
+    source/game/gui/screen_creative_picker.c
+    source/game/gui/screen_multiplayer_setup.c
+    source/game/gui/screen_multiplayer_connect.c
+    source/network/mp_codec.c
+    source/texturepacks.c
+    source/game/gui/screen_beta_import.c
+    tests/support/fake_beta_import.c
+    tests/support/fake_leaf_lights_hold.c)
+target_link_libraries(test_ui_lock_join_route cavex_frontend_input_pool)
+target_compile_definitions(test_ui_lock_join_route PRIVATE
+    PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST)
+target_include_directories(test_ui_lock_join_route PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/support/wii_input
+    ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_join_route PROPERTIES C_STANDARD 99)
+target_link_libraries(test_ui_lock_join_route m)
+# r3: draw evidence -- the test records what render2D hands to the hint row
+# and text draws (then calls the real ones).
+target_link_options(test_ui_lock_join_route PRIVATE
+    -Wl,--wrap=gutil_hint_row_draw -Wl,--wrap=gutil_text_rgb)
+add_test(NAME test_ui_lock_join_route COMMAND test_ui_lock_join_route)
+set_tests_properties(test_ui_lock_join_route PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_executable(test_texturepacks_screen
@@ -11676,11 +13996,11 @@ target_include_directories(test_texturepacks_screen PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 set_target_properties(test_texturepacks_screen PROPERTIES C_STANDARD 99)
 target_link_libraries(test_texturepacks_screen m)
-add_test(NAME test_texturepacks_screen COMMAND test_texturepacks_screen)
+add_test(NAME test_texturepacks_screen COMMAND test_texturepacks_screen --build-dir "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(test_texturepacks_screen PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
-target_link_options(test_texturepacks_screen PRIVATE -Wl,--wrap=gutil_prompt_glyph -Wl,--wrap=gutil_hint_row_draw -Wl,--wrap=path_from_sd_root)
+target_link_options(test_texturepacks_screen PRIVATE -Wl,--wrap=gutil_prompt_glyph -Wl,--wrap=gutil_hint_row_draw -Wl,--wrap=path_from_root)
 
 # ingame-import-1030 (coder C): the "Import Beta 1.7.3" button and progress
 # screen -- real screens, real Wii input for all three controller families
@@ -11696,7 +14016,8 @@ add_executable(test_beta_import_ui
     source/network/mp_codec.c
     source/texturepacks.c
     source/game/gui/screen_beta_import.c
-    tests/support/fake_beta_import.c)
+    tests/support/fake_beta_import.c
+    tests/support/fake_leaf_lights_hold.c)
 target_link_libraries(test_beta_import_ui cavex_frontend_input_pool)
 target_compile_definitions(test_beta_import_ui PRIVATE
     PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST)
@@ -11706,7 +14027,7 @@ target_include_directories(test_beta_import_ui PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 set_target_properties(test_beta_import_ui PROPERTIES C_STANDARD 99)
 target_link_libraries(test_beta_import_ui m)
-target_link_options(test_beta_import_ui PRIVATE -Wl,--wrap=path_from_sd_root
+target_link_options(test_beta_import_ui PRIVATE -Wl,--wrap=path_from_root
     -Wl,--wrap=gutil_text_rgb -Wl,--wrap=tex_init -Wl,--wrap=audio_registry_reload
     -Wl,--wrap=gfx_bind_texture -Wl,--wrap=screen_notice_compose)
 add_test(NAME test_beta_import_ui COMMAND test_beta_import_ui)
@@ -11723,6 +14044,106 @@ target_include_directories(test_beta_import_ui_capture PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 set_target_properties(test_beta_import_ui_capture PROPERTIES C_STANDARD 99)
 target_link_options(test_beta_import_ui_capture PRIVATE -Wl,--wrap=input_prompt_frame)
+# SPLITINV-R12: PC captures of the split crafting station in the r12 layout
+# (real recipe_station_render into the GL framebuffer, a 640x240 viewport per
+# pane); a tool, not a test -- it needs a window. Built on request:
+#   cmake --build build-focus --target test_split_inventory_capture
+add_executable(test_split_inventory_capture EXCLUDE_FROM_ALL tests/capture_split_inventory.c)
+target_link_libraries(test_split_inventory_capture cavex_test_core cavex_test_world
+    cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw
+    GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_split_inventory_capture PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_split_inventory_capture PROPERTIES C_STANDARD 99)
+
+# DESIGN-BUILD 11-22 (plan R2.1): the ONE parameterised PC capture harness of
+# the r20/r21 menu pictures (real screen code into the GL framebuffer; args
+# --screen --state --width 640|802 --pad --pane --pack --out, see the file
+# header). A tool, not a test -- it needs a window. Built on request, in each
+# lane's own clone and build folder:
+#   cmake --build build-focus --target test_ui_screens_capture
+# The commit is compiled in: ui_capture_rev.h is rewritten (only when it
+# changes) on EVERY build of the target from `git rev-parse HEAD`, with
+# "-dirty" when the tree has uncommitted or untracked files; the harness
+# stamps it on every PNG and refuses a dirty build for acceptance captures.
+file(WRITE ${CMAKE_BINARY_DIR}/ui_capture_rev.cmake [=[
+execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY "${SRC}"
+    OUTPUT_VARIABLE rev OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+execute_process(COMMAND git status --porcelain WORKING_DIRECTORY "${SRC}"
+    OUTPUT_VARIABLE dirty OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(rev STREQUAL "")
+    set(rev "unknown-dirty")
+else()
+    string(SUBSTRING "${rev}" 0 12 rev)
+    if(NOT dirty STREQUAL "")
+        string(APPEND rev "-dirty")
+    endif()
+endif()
+set(text "#define UI_CAPTURE_REV \"${rev}\"
+")
+set(old "")
+if(EXISTS "${OUT}")
+    file(READ "${OUT}" old)
+endif()
+if(NOT old STREQUAL text)
+    file(WRITE "${OUT}" "${text}")
+endif()
+]=])
+add_custom_target(ui_capture_rev
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+        -DOUT=${CMAKE_BINARY_DIR}/ui_capture/ui_capture_rev.h
+        -P ${CMAKE_BINARY_DIR}/ui_capture_rev.cmake
+    BYPRODUCTS ${CMAKE_BINARY_DIR}/ui_capture/ui_capture_rev.h
+    VERBATIM)
+# Wave 2: the connect card and the Add a server form live in the MP client
+# TUs, which the shared engine pool leaves out on purpose.
+add_executable(test_ui_screens_capture EXCLUDE_FROM_ALL tests/capture_ui_screens.c
+    ${CAVEX_MP_SOURCES})
+if(WIN32)
+    target_link_libraries(test_ui_screens_capture ws2_32)
+endif()
+add_dependencies(test_ui_screens_capture ui_capture_rev)
+target_link_libraries(test_ui_screens_capture cavex_test_core cavex_test_world
+    cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw
+    GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_ui_screens_capture PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    ${CMAKE_BINARY_DIR}/ui_capture)
+set_target_properties(test_ui_screens_capture PROPERTIES C_STANDARD 99)
+target_link_options(test_ui_screens_capture PRIVATE
+    -Wl,--wrap=input_prompt_frame -Wl,--wrap=input_player_frame
+    -Wl,--wrap=gfx_draw_quads -Wl,--wrap=gfx_draw_quads_flt
+    -Wl,--wrap=gfx_draw_lines)
+
+# UI-HANDSON 3 r3 (Astra r1 blocking 3): a texture pack switch from split
+# play with the REAL tex_init, the real PC GL backend (hidden window) and two
+# live split views: per-pane GL state, the box on both panes, input routing,
+# no stale / leaked texture names, pixel-equal panes after E&A -> Isabella II
+# -> E&A, and the measured heap peak of the switch (malloc family wrapped).
+# The capture harness's own TU (its sessions, frames and pane views), with
+# this test's main.
+add_executable(test_split_pack_switch tests/test_split_pack_switch.c
+    ${CAVEX_MP_SOURCES})
+if(WIN32)
+    target_link_libraries(test_split_pack_switch ws2_32)
+endif()
+add_dependencies(test_split_pack_switch ui_capture_rev)
+target_link_libraries(test_split_pack_switch cavex_test_core cavex_test_world
+    cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw
+    GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_split_pack_switch PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_BINARY_DIR}/ui_capture)
+set_target_properties(test_split_pack_switch PROPERTIES C_STANDARD 99)
+target_link_options(test_split_pack_switch PRIVATE
+    -Wl,--wrap=input_prompt_frame -Wl,--wrap=input_player_frame
+    -Wl,--wrap=gfx_draw_quads -Wl,--wrap=gfx_draw_quads_flt
+    -Wl,--wrap=gfx_draw_lines
+    -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+add_test(NAME test_split_pack_switch COMMAND test_split_pack_switch)
+set_tests_properties(test_split_pack_switch PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "CAVEWII_HEADLESS=1")
 
 # ui-build-1026/T03: the title's Tutorial world row (load / honest dialog /
 # walker seam + the walker's own walk decision on the real title). Same rig
@@ -11739,7 +14160,8 @@ add_executable(test_title_tutorial
     # ingame-import-1030: the Import button opens this screen; the worker
     # is the scriptable double (no SD card / thread in this rig).
     source/game/gui/screen_beta_import.c
-    tests/support/fake_beta_import.c)
+    tests/support/fake_beta_import.c
+    tests/support/fake_leaf_lights_hold.c)
 target_link_libraries(test_title_tutorial cavex_frontend_input_pool)
 target_compile_definitions(test_title_tutorial PRIVATE
     PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST)
@@ -11775,6 +14197,29 @@ target_include_directories(test_title_splash_absent PRIVATE
 set_target_properties(test_title_splash_absent PROPERTIES C_STANDARD 99)
 target_link_libraries(test_title_splash_absent m)
 add_test(NAME test_title_splash_absent COMMAND test_title_splash_absent)
+# SEASONAL-EASTER-LOGOS r2: the production title logo draw across the animation time.
+add_executable(test_title_logo_anim
+    tests/test_title_logo_anim.c
+    source/game/menu_autopilot_script.c
+    source/game/gui/screen_texturepacks.c
+    source/game/gui/screen_creative_picker.c
+    source/game/gui/screen_multiplayer_setup.c
+    source/game/gui/screen_multiplayer_connect.c
+    source/network/mp_codec.c
+    source/texturepacks.c
+    source/game/gui/screen_beta_import.c
+    tests/support/fake_beta_import.c)
+target_link_libraries(test_title_logo_anim cavex_frontend_input_pool)
+target_compile_definitions(test_title_logo_anim PRIVATE
+    PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST)
+target_include_directories(test_title_logo_anim PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/support/wii_input
+    ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_title_logo_anim PROPERTIES C_STANDARD 99)
+target_link_libraries(test_title_logo_anim m)
+add_test(NAME test_title_logo_anim COMMAND test_title_logo_anim)
+set_tests_properties(test_title_logo_anim PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(test_title_splash_absent PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
@@ -11786,6 +14231,7 @@ set_tests_properties(test_title_splash_absent PROPERTIES
 add_executable(test_menu_activate_rule
     tests/test_menu_activate_rule.c
     source/graphics/gui_util.c
+    source/graphics/menu_material.c
     source/platform/input_glyph.c
     source/platform/input_inventory.c
     source/platform/time.c
@@ -12086,6 +14532,13 @@ endif()
 add_test(NAME test_save_path_ops_equiv COMMAND test_save_path_ops_equiv)
 set_tests_properties(test_save_path_ops_equiv PROPERTIES TIMEOUT 300)
 
+add_executable(test_save_path_device_guard tests/test_save_path_device_guard.c
+	source/network/save_path.c)
+target_compile_definitions(test_save_path_device_guard PRIVATE PLATFORM_PC)
+target_include_directories(test_save_path_device_guard PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source)
+add_test(NAME test_save_path_device_guard COMMAND test_save_path_device_guard)
+
 add_executable(test_save_path_cache_equiv tests/test_save_path_cache_equiv.c)
 target_link_libraries(test_save_path_cache_equiv cavex_test_core cavex_test_world
 	cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB
@@ -12106,7 +14559,7 @@ set_tests_properties(test_save_path_cache_equiv PROPERTIES TIMEOUT 300)
 # P04: exercise the exact Wii branch/wrappers with distinct native/POSIX cwd.
 # The real SDK ABI is independently compiled and the release link is audited.
 add_executable(test_save_path_native_equiv tests/test_save_path_native_equiv.c
-	source/network/save_path.c)
+	source/network/save_path.c source/util.c)
 target_compile_definitions(test_save_path_native_equiv PRIVATE PLATFORM_WII)
 target_include_directories(test_save_path_native_equiv PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/tests/support/p04_sdk
@@ -12116,6 +14569,18 @@ target_link_options(test_save_path_native_equiv PRIVATE -Wl,--wrap=getcwd)
 set_target_properties(test_save_path_native_equiv PROPERTIES C_STANDARD 11)
 add_test(NAME test_save_path_native_equiv COMMAND test_save_path_native_equiv)
 set_tests_properties(test_save_path_native_equiv PROPERTIES TIMEOUT 60)
+
+# T18: exact Wii wrappers; fault/hang report I/O bypasses a held path gate.
+add_executable(test_save_path_fault_report tests/test_save_path_fault_report.c
+	source/network/save_path.c source/util.c)
+target_compile_definitions(test_save_path_fault_report PRIVATE PLATFORM_WII)
+target_include_directories(test_save_path_fault_report PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/tests/support/p04_sdk
+	${CMAKE_CURRENT_SOURCE_DIR}/source)
+target_link_libraries(test_save_path_fault_report ${CMAKE_THREAD_LIBS_INIT})
+set_target_properties(test_save_path_fault_report PROPERTIES C_STANDARD 11)
+add_test(NAME test_save_path_fault_report COMMAND test_save_path_fault_report)
+set_tests_properties(test_save_path_fault_report PROPERTIES TIMEOUT 40)
 
 foreach(_a2s_t test_a2_region_pool test_a2_region_donor_faults test_a2_save_bytes_equiv)
 	# P03: keep the original four-slot fixtures untouched; new capacity-driven
@@ -12183,6 +14648,9 @@ target_link_libraries(test_split_column_cap cavex_test_core cavex_test_world cav
 	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 target_include_directories(test_split_column_cap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 set_target_properties(test_split_column_cap PROPERTIES C_STANDARD 99)
+# PARITY-NEAR (C68): the Teleporter parity cases hand the Teleporter one fixed
+# seed (test binary only; server_transfer.c keeps its clock+tick seed).
+target_link_options(test_split_column_cap PRIVATE -Wl,--wrap=portal_teleporter_begin_w)
 # colcap-1006/CC2: cap 256 (sep256 GREEN), sustained readiness, two real bodies across
 # Overworld/Nether (host/guest reversed, coincident cross-world coordinates), movement
 # legs, reservation failure/retry RNG, and the R2 item-5 telemetry contract.
@@ -12216,6 +14684,27 @@ set_tests_properties(test_split_column_cap_teleporter_parity_secondary_pin PROPE
 set_tests_properties(test_split_column_cap_teleporter_parity_secondary_near PROPERTIES
 	FIXTURES_REQUIRED colcap_teleporter_parity_secondary
 	RESOURCE_LOCK colcap_teleporter_parity_secondary)
+# Manual native GL capture, with the same configured source stamp as the app.
+add_executable(test_portal_notice_capture EXCLUDE_FROM_ALL tests/test_portal_notice_capture.c)
+target_link_libraries(test_portal_notice_capture cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+    ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_portal_notice_capture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_source_files_properties(tests/test_portal_notice_capture.c PROPERTIES COMPILE_DEFINITIONS "CW_BUILD_ID=\"${CW_GIT_HASH}_${CW_BUILD_DATE}\"")
+set_target_properties(test_portal_notice_capture PROPERTIES C_STANDARD 99)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME test_portal_notice_backend COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_portal_notice_backend.py ${CMAKE_C_COMPILER})
+endif()
+add_executable(test_portal_notice_transfer tests/test_portal_notice_transfer.c)
+target_link_libraries(test_portal_notice_transfer cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+    ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_portal_notice_transfer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_portal_notice_transfer PROPERTIES C_STANDARD 99)
+foreach(_portal_case host guest single delayed timeout rollback baseline)
+    add_test(NAME test_portal_notice_${_portal_case} COMMAND test_portal_notice_transfer ${_portal_case})
+    set_tests_properties(test_portal_notice_${_portal_case} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 120)
+endforeach()
 add_executable(test_a2_transfer_transaction tests/test_a2_transfer_transaction.c)
 target_link_libraries(test_a2_transfer_transaction cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
 	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
@@ -12224,7 +14713,7 @@ set_target_properties(test_a2_transfer_transaction PROPERTIES C_STANDARD 99)
 # host set GREEN (2026-09-26); `opposite` (a guest COMMIT) waits for lane C's
 # transition adapter + Astra's guest-admission ruling.
 set(_cw_a2t_red) # opposite GREEN with lane C's adapter (a2t-guest-0927)
-foreach(_cw_a2t_case host_to_nether rollback opposite duplicate once_only death_respawn reload retired_freed reload_reopen memory_refusal capacity_landing landing_timeout landing_stale retire_checkpoint_fail retire_persists_entities unload_secondary autosave_secondary commit_save_fail travel_gate guest_landing portal_flag_off portal_transfer cap_release cap_lifecycle slot0_anchor landing_real guest_landing_real landing_real_coarse a2w_walk owner_loading_hazards owner_loading_concurrent_transfer a2w_batch_failure a2w_guest_pending same_world_back_to_back cap_population cap_population_retry_equiv departed_restore_host departed_restore_empty cap_request_on0 cap_request_on3 cap_request_on5 cap_request_off0 cap_request_off5 cap_teleporter_wait cap_retained_backing cap_activation cap_ready_target cap_radius_on cap_radius_off landing_residency landing_residency_timeout)
+foreach(_cw_a2t_case s4_portal_quit host_to_nether rollback opposite duplicate once_only death_respawn reload retired_freed reload_reopen memory_refusal capacity_landing landing_timeout landing_stale retire_checkpoint_fail retire_persists_entities unload_secondary autosave_secondary commit_save_fail travel_gate guest_landing portal_flag_off portal_transfer cap_release cap_lifecycle slot0_anchor landing_real guest_landing_real landing_real_coarse a2w_walk owner_loading_hazards owner_loading_concurrent_transfer a2w_batch_failure a2w_guest_pending same_world_back_to_back cap_population cap_population_retry_equiv departed_restore_host departed_restore_empty restore_stuck_outer restore_transient restore_dst_save restore_stuck_core restore_split_host load_failed_heading restore_partner_shedding restore_partial_outer restore_partial_inbox restore_after_terminal restore_death_first restore_rollback_first restore_rollback_closed respawn_guard_overworld_control respawn_guard_overworld_terminal respawn_guard_overworld_stopped respawn_guard_nether_control respawn_guard_nether_terminal respawn_guard_nether_stopped cap_request_on0 cap_request_on3 cap_request_on5 cap_request_off0 cap_request_off5 cap_teleporter_wait cap_retained_backing cap_activation cap_ready_target cap_radius_on cap_radius_off landing_residency landing_residency_timeout)
 	add_test(NAME test_a2_transfer_${_cw_a2t_case} COMMAND test_a2_transfer_transaction ${_cw_a2t_case})
 	if(_cw_a2t_case IN_LIST _cw_a2t_red)
 		set_tests_properties(test_a2_transfer_${_cw_a2t_case} PROPERTIES
@@ -12286,6 +14775,19 @@ target_include_directories(test_c1_guest_window_bind PRIVATE ${CMAKE_CURRENT_SOU
 set_target_properties(test_c1_guest_window_bind PROPERTIES C_STANDARD 99)
 add_test(NAME test_c1_guest_window_bind COMMAND test_c1_guest_window_bind)
 set_tests_properties(test_c1_guest_window_bind PROPERTIES TIMEOUT 240)
+
+# GUESTWIN: a saved open chest window must never block the guest Join (Nether,
+# far chest, block gone, full inventory, out of memory). One scenario per process: each owns
+# its fixture directory.
+add_executable(test_guestwin_restore tests/test_guestwin_restore.c)
+target_link_libraries(test_guestwin_restore cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_guestwin_restore PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_guestwin_restore PROPERTIES C_STANDARD 99)
+foreach(_mode adjacent oom far gone nether full noroom)
+	add_test(NAME test_guestwin_restore__${_mode} COMMAND test_guestwin_restore ${_mode})
+	set_tests_properties(test_guestwin_restore__${_mode} PROPERTIES TIMEOUT 240)
+endforeach()
 
 # A1a (Astra astra-A1a-a item 4): occurrence-level baseline gate -- fails on any
 # NEW use of the deprecated server_local `world` alias (per file, per receiver).
@@ -12380,6 +14882,14 @@ set_target_properties(test_block_hooks_actor_golden PROPERTIES C_STANDARD 99)
 add_test(NAME test_block_hooks_actor_golden COMMAND test_block_hooks_actor_golden)
 set_tests_properties(test_block_hooks_actor_golden PROPERTIES TIMEOUT 300)
 
+add_executable(test_cake_eat_beta_gate tests/test_cake_eat_beta_gate.c)
+target_link_libraries(test_cake_eat_beta_gate cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_cake_eat_beta_gate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_cake_eat_beta_gate PROPERTIES C_STANDARD 99)
+add_test(NAME test_cake_eat_beta_gate COMMAND test_cake_eat_beta_gate)
+set_tests_properties(test_cake_eat_beta_gate PROPERTIES TIMEOUT 300)
+
 add_executable(test_stew_bowl_return tests/test_stew_bowl_return.c)
 target_link_libraries(test_stew_bowl_return cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
 	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
@@ -12442,6 +14952,30 @@ target_link_options(test_achievement_producers PRIVATE
 	-Wl,--wrap=game_event_emit -Wl,--wrap=input_pointer_enable)
 add_test(NAME test_achievement_producers COMMAND test_achievement_producers)
 set_tests_properties(test_achievement_producers PROPERTIES TIMEOUT 120)
+add_executable(test_achievement_kill_pig_producers tests/test_achievement_kill_pig_producers.c)
+target_link_libraries(test_achievement_kill_pig_producers cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_achievement_kill_pig_producers PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_achievement_kill_pig_producers PROPERTIES C_STANDARD 99)
+target_link_options(test_achievement_kill_pig_producers PRIVATE
+	-Wl,--wrap=game_event_emit -Wl,--wrap=input_pointer_enable)
+add_test(NAME test_achievement_kill_pig_producers COMMAND test_achievement_kill_pig_producers)
+set_tests_properties(test_achievement_kill_pig_producers PROPERTIES TIMEOUT 120)
+# STATS-PARITY (maintainer 2026-11-28 "A"): walk/swim/dive/climb/fly/fall
+# distance, jump, playOneMinute and mineBlock through the production producers
+# (local player walk + host entity tick, SRPC_BLOCK_DIG harvest) into the real
+# consumer, against Beta's own rounding chains recomputed in the test.
+add_executable(test_stats_parity tests/test_stats_parity.c)
+target_link_libraries(test_stats_parity cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_stats_parity PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_stats_parity PROPERTIES C_STANDARD 99)
+target_link_options(test_stats_parity PRIVATE
+	-Wl,--wrap=game_event_emit -Wl,--wrap=input_pointer_enable)
+add_test(NAME test_stats_parity COMMAND test_stats_parity)
+set_tests_properties(test_stats_parity PROPERTIES TIMEOUT 120)
 add_executable(test_achievements_owner tests/test_achievements_owner.c)
 target_link_libraries(test_achievements_owner cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
 	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
@@ -12454,6 +14988,13 @@ target_link_libraries(test_achievements_lifecycle cavex_test_core cavex_test_wor
 target_include_directories(test_achievements_lifecycle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 set_target_properties(test_achievements_lifecycle PROPERTIES C_STANDARD 99)
 add_test(NAME test_achievements_lifecycle COMMAND test_achievements_lifecycle)
+add_executable(test_achievements_ckpt_background tests/test_achievements_ckpt_background.c)
+target_link_libraries(test_achievements_ckpt_background cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_achievements_ckpt_background PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_achievements_ckpt_background PROPERTIES C_STANDARD 99)
+target_link_options(test_achievements_ckpt_background PRIVATE -Wl,--wrap=thread_mutex_unlock)
+add_test(NAME test_achievements_ckpt_background COMMAND test_achievements_ckpt_background)
 if(Python3_Interpreter_FOUND)
 add_executable(test_achievements_r2 tests/test_achievements_r2.c)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/achievements_main_slices.h
@@ -12476,7 +15017,10 @@ target_link_options(test_achievements_r2 PRIVATE
     -Wl,--wrap=gutil_texquad_col -Wl,--wrap=gutil_texquad_rt_any
     -Wl,--wrap=gutil_font_width -Wl,--wrap=gutil_text -Wl,--wrap=gutil_button_draw
     -Wl,--wrap=gutil_prompt_glyph -Wl,--wrap=gutil_hint_row_draw -Wl,--wrap=hw_telemetry_emit_observer
-    -Wl,--wrap=achievements_shutdown)
+    -Wl,--wrap=achievements_shutdown
+    # UI card 10: the stats-save dialog is the approved light card
+    -Wl,--wrap=gutil_light_card -Wl,--wrap=gutil_title_strip -Wl,--wrap=gutil_menu_row_draw
+    -Wl,--wrap=gutil_text_rgb)
 add_test(NAME test_achievements_r2 COMMAND test_achievements_r2)
 set_tests_properties(test_achievements_r2 PROPERTIES TIMEOUT 30)
 endif()
@@ -12537,6 +15081,24 @@ target_link_options(test_achievements_screen PRIVATE
 	-Wl,--wrap=gutil_draw_item_sized -Wl,--wrap=gutil_text_rgb -Wl,--wrap=gutil_prompt_glyph
 	-Wl,--wrap=audio_menu_event)
 add_test(NAME test_achievements_screen COMMAND test_achievements_screen)
+
+# STATS-SCREEN (maintainer 2026-11-28: "add a statistics screen like Beta",
+# option B): Beta's GuiStats content in the Achievements-family look. The real
+# screen, the real Pause menus and the real statistics module run; only the
+# graphics boundary is wrapped (as test_achievements_screen). RED on baf7134b7
+# (no Statistics button, no screen). `--capture <pack> <out>` writes the
+# native PC renders.
+add_executable(test_statistics_screen tests/test_statistics_screen.c)
+target_link_libraries(test_statistics_screen cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_statistics_screen PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_statistics_screen PROPERTIES C_STANDARD 99)
+target_link_options(test_statistics_screen PRIVATE
+	-Wl,--wrap=gfx_texture -Wl,--wrap=gfx_bind_texture -Wl,--wrap=gfx_draw_quads
+	-Wl,--wrap=gfx_draw_quads_flt
+	-Wl,--wrap=gutil_draw_item_sized -Wl,--wrap=gutil_text_rgb -Wl,--wrap=gutil_prompt_glyph
+	-Wl,--wrap=audio_menu_event)
+add_test(NAME test_statistics_screen COMMAND test_statistics_screen)
 
 # LCE-02 lane B B3 (2026-09-14): the STATISTICS half of the module.
 # test_stats_counters pins every general stat id to the event that feeds it
@@ -12800,6 +15362,17 @@ add_test(NAME test_split_partner_fire COMMAND test_split_partner_fire)
 set_tests_properties(test_split_partner_fire PROPERTIES
 	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
 
+# FIRE-OVERLAY (B48 bug 2): the solo host's first-person flame flag follows the
+# server fire counter every tick (Beta Entity.onEntityUpdate:227 setEntityFlag(0)).
+add_executable(test_solo_fire_flag tests/test_solo_fire_flag.c)
+target_link_libraries(test_solo_fire_flag cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_solo_fire_flag PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_solo_fire_flag PROPERTIES C_STANDARD 99)
+add_test(NAME test_solo_fire_flag COMMAND test_solo_fire_flag)
+set_tests_properties(test_solo_fire_flag PROPERTIES
+	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+
 # split-dimensions-plan-0924/C2a: owner-swapped movement policy for the local
 # split-screen guest body -- P2 inventory rows #4 (dead/sleep/respawn-plan pose
 # barriers, Beta EntityPlayer.isMovementBlocked), #25 (knockback: shared server
@@ -12819,6 +15392,18 @@ add_test(NAME test_owner_swap_large_pose_delta_policy COMMAND test_owner_swap_po
 set_tests_properties(test_owner_swap_pose_dead_sleep_barrier
 	test_owner_swap_knockback_fall_momentum
 	test_owner_swap_large_pose_delta_policy PROPERTIES
+	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+
+# C66 VEHICLE-CART-REFUSE: every ride/mount refusal branch (host + guest cart
+# intent, boat / saddled-pig use) names its reason in one diagnostic record;
+# an accepted ride notes none. Split residency fixture with a real guest.
+add_executable(test_ride_refuse_diag tests/test_ride_refuse_diag.c)
+target_link_libraries(test_ride_refuse_diag cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_ride_refuse_diag PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ride_refuse_diag PROPERTIES C_STANDARD 99)
+add_test(NAME test_ride_refuse_diag COMMAND test_ride_refuse_diag)
+set_tests_properties(test_ride_refuse_diag PROPERTIES
 	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
 
 # residency-1005: player residency admission (ASTRA-1005 / ASTRA-1005B rulings).
@@ -12927,7 +15512,9 @@ set_tests_properties(
 # (a2t-guest-0927, Astra a2t-0927); refusal_visible now pins the over-budget
 # admission refusal's toast.
 # R2 (2026-10-08): boat/pig admission cases pass directly, without inversion.
-set(_cw_owner_swap_still_red minecart_mount_control)
+# MINECART-P2 (2026-11-11): minecart_mount_control went GREEN when the guest
+# ride intent and throttle were wired; nothing in this family is still red.
+set(_cw_owner_swap_still_red)
 foreach(_cw_owner_swap
 	window_state_barriers bed_sleep_wake_spawn boat_ride_steer pig_mount
 	minecart_mount_control walk_step_trample_sound)
@@ -13214,6 +15801,17 @@ set_target_properties(test_loading_tips PROPERTIES C_STANDARD 99)
 add_test(NAME test_loading_tips COMMAND test_loading_tips
 	${CMAKE_CURRENT_SOURCE_DIR}/assets/font/default.png)
 
+# UI card 12: world loading, spawn, travel and split join (locked left column,
+# measured vs unknown progress, tip under the bar, checkpoint draw purity,
+# storage note on the typed opener, split loading dispatch).
+add_executable(test_ui_lock_loading_states tests/test_ui_lock_loading_states.c)
+target_link_libraries(test_ui_lock_loading_states cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_ui_lock_loading_states PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_loading_states PROPERTIES C_STANDARD 99)
+target_link_options(test_ui_lock_loading_states PRIVATE "-Wl,--wrap=gutil_text_rgb" "-Wl,--wrap=gutil_text" "-Wl,--wrap=gutil_texquad_col" "-Wl,--wrap=gutil_light_card" "-Wl,--wrap=gutil_draw_item_sized" "-Wl,--wrap=gutil_prompt_glyph" "-Wl,--wrap=gfx_draw_quads_flt" "-Wl,--wrap=gfx_texture" "-Wl,--wrap=gfx_bind_texture" "-Wl,--wrap=gfx_width" "-Wl,--wrap=gfx_height" "-Wl,--wrap=gfx_set_viewport" "-Wl,--wrap=gfx_mode_gui_viewport" "-Wl,--wrap=gfx_mode_gui" "-Wl,--wrap=gfx_scissor" "-Wl,--wrap=gfx_tint" "-Wl,--wrap=gfx_entity_tint" "-Wl,--wrap=gfx_cull_func" "-Wl,--wrap=gfx_depth_range" "-Wl,--wrap=gfx_matrix_texture" "-Wl,--wrap=time_get" "-Wl,--wrap=config_read_int" "-Wl,--wrap=config_read_string" "-Wl,--wrap=config_read_flag" "-Wl,--wrap=config_read_difficulty" "-Wl,--wrap=world_loaded_chunks" "-Wl,--wrap=world_near_ring_status" "-Wl,--wrap=level_archive_create" "-Wl,--wrap=server_local_import_progress" "-Wl,--wrap=clin_world_payload_of_slot" "-Wl,--wrap=svin_rpc_send" "-Wl,--wrap=fopen" "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=loading_tips_tick" "-Wl,--wrap=loading_notice_present_next" "-Wl,--wrap=input_held" "-Wl,--wrap=input_pressed" "-Wl,--wrap=input_pointer" "-Wl,--wrap=audio_play_ui" "-Wl,--wrap=screen_set" "-Wl,--wrap=clin_update_drain" "-Wl,--wrap=clin_force_world_reset" "-Wl,--wrap=clin_send_unload_world" "-Wl,--wrap=gfx_draw_quads")
+add_test(NAME test_ui_lock_loading_states COMMAND test_ui_lock_loading_states)
+set_tests_properties(test_ui_lock_loading_states PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
 # T04: production local loading status drawing and remote drawing regression.
 add_executable(test_singleplayer_loading tests/test_singleplayer_loading.c source/game/gui/screen_load_world.c)
 target_compile_definitions(test_singleplayer_loading PRIVATE PLATFORM_PC CGLM_ALL_UNALIGNED)
@@ -13293,9 +15891,32 @@ target_include_directories(test_create_world_ui PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 set_target_properties(test_create_world_ui PROPERTIES C_STANDARD 99)
 target_link_libraries(test_create_world_ui m)
+target_link_options(test_create_world_ui PRIVATE -Wl,--wrap=level_archive_create)
 add_test(NAME test_create_world_ui
     COMMAND test_create_world_ui "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(test_create_world_ui PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+# UI card 04: the locked Load / Create / Rename screens (empty + long lists,
+# tab keys create nothing, mode cycles, rename cancel, safe delete with the
+# selection kept, draw == hit, the pointer-rule checklist). Same rig as
+# test_create_world_ui plus the REAL rename screen (the rig's double renamed).
+add_executable(test_ui_lock_world_forms
+    tests/test_ui_lock_world_forms.c
+    source/game/gui/screen_create_world.c
+    source/game/gui/screen_rename_world.c)
+target_link_libraries(test_ui_lock_world_forms cavex_frontend_input_pool)
+target_compile_definitions(test_ui_lock_world_forms PRIVATE
+    PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST
+    TEST_FRONTEND_PLAY_FLOW)
+target_include_directories(test_ui_lock_world_forms PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/support/wii_input
+    ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_ui_lock_world_forms PROPERTIES C_STANDARD 99)
+target_link_libraries(test_ui_lock_world_forms m)
+target_link_options(test_ui_lock_world_forms PRIVATE -Wl,--wrap=level_archive_write)
+add_test(NAME test_ui_lock_world_forms
+    COMMAND test_ui_lock_world_forms "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(test_ui_lock_world_forms PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 # ui-build-1026/T05a: the Create World keyboard (big name keys, seed keypad +
 # Random, text seeds, Cancel keeps the old text). Same rig + TU set as above.
@@ -13358,6 +15979,105 @@ target_link_options(test_osk_frontend PRIVATE
 target_link_libraries(test_osk_frontend ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
 set_target_properties(test_osk_frontend PROPERTIES C_STANDARD 99)
 add_test(NAME test_osk_frontend COMMAND test_osk_frontend)
+# UI card 03: one keyboard in two sizes (frontend/sign/chat share key geometry).
+add_executable(test_ui_lock_keyboard tests/test_ui_lock_keyboard.c)
+target_link_libraries(test_ui_lock_keyboard cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_ui_lock_keyboard PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_options(test_ui_lock_keyboard PRIVATE
+    -Wl,--wrap=input_text_active -Wl,--wrap=input_text_poll
+    -Wl,--wrap=input_text_mouse_pressed -Wl,--wrap=gutil_texquad
+    -Wl,--wrap=gutil_texquad_col -Wl,--wrap=gutil_text_rgb
+    -Wl,--wrap=gfx_bind_texture -Wl,--wrap=gfx_texture -Wl,--wrap=gfx_blending
+    -Wl,--wrap=gfx_alpha_test -Wl,--wrap=gfx_draw_quads
+    -Wl,--wrap=input_held -Wl,--wrap=input_pressed -Wl,--wrap=input_pointer
+    -Wl,--wrap=input_pointer_enable -Wl,--wrap=gfx_width -Wl,--wrap=gfx_height
+    -Wl,--wrap=audio_menu_event -Wl,--wrap=input_prompt_frame
+    -Wl,--wrap=gutil_hint_row_draw)
+target_link_libraries(test_ui_lock_keyboard ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+set_target_properties(test_ui_lock_keyboard PROPERTIES C_STANDARD 99)
+add_test(NAME test_ui_lock_keyboard COMMAND test_ui_lock_keyboard)
+# UI card 16: sign editor + online chat (pointer rule on Done/Cancel/Send, limits, routes, HUD clearance).
+add_executable(test_ui_lock_text_routes tests/test_ui_lock_text_routes.c)
+target_link_libraries(test_ui_lock_text_routes cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_ui_lock_text_routes PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_options(test_ui_lock_text_routes PRIVATE
+    -Wl,--wrap=input_text_active -Wl,--wrap=input_text_poll
+    -Wl,--wrap=input_text_mouse_pressed -Wl,--wrap=gutil_texquad
+    -Wl,--wrap=gutil_texquad_col -Wl,--wrap=gutil_text_rgb
+    -Wl,--wrap=gfx_bind_texture -Wl,--wrap=gfx_texture -Wl,--wrap=gfx_blending
+    -Wl,--wrap=gfx_alpha_test -Wl,--wrap=gfx_draw_quads
+    -Wl,--wrap=input_held -Wl,--wrap=input_pressed -Wl,--wrap=input_pointer
+    -Wl,--wrap=input_pointer_enable -Wl,--wrap=gfx_width -Wl,--wrap=gfx_height
+    -Wl,--wrap=audio_menu_event -Wl,--wrap=input_prompt_frame
+    -Wl,--wrap=gutil_hint_row_draw)
+target_link_libraries(test_ui_lock_text_routes ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+set_target_properties(test_ui_lock_text_routes PROPERTIES C_STANDARD 99)
+add_test(NAME test_ui_lock_text_routes COMMAND test_ui_lock_text_routes)
+# WALKER-SIGN-B: the menus_dwell walker's sign leg against the REAL sign editor
+# (full screen r20 keys through screen_sign, and the split pane's option B),
+# end to end, observed through menu_autopilot.c's own reads. RED on 4466e16e2:
+# the fixed press list ended on "Next line" ("Line 2 of 4", nothing saved).
+add_executable(test_walker_sign_real tests/test_walker_sign_real.c)
+target_link_libraries(test_walker_sign_real cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_walker_sign_real PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_options(test_walker_sign_real PRIVATE
+    -Wl,--wrap=input_text_active -Wl,--wrap=input_text_poll
+    -Wl,--wrap=input_text_mouse_pressed
+    -Wl,--wrap=input_held -Wl,--wrap=input_pressed -Wl,--wrap=input_pointer
+    -Wl,--wrap=input_pointer_enable -Wl,--wrap=gfx_width -Wl,--wrap=gfx_height
+    -Wl,--wrap=audio_menu_event -Wl,--wrap=input_prompt_frame)
+target_link_libraries(test_walker_sign_real ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+set_target_properties(test_walker_sign_real PROPERTIES C_STANDARD 99)
+add_test(NAME test_walker_sign_real COMMAND test_walker_sign_real)
+# WALKER-CREATIVE: the menus_dwell walker's inventory step in a Creative
+# world against the REAL screen_ingame + full-screen Creative picker and the
+# REAL give handler (b2_eacr: abandoned at step 60 on the picker).
+add_executable(test_walker_creative_real tests/test_walker_creative_real.c)
+target_link_libraries(test_walker_creative_real cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input)
+target_include_directories(test_walker_creative_real PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_options(test_walker_creative_real PRIVATE
+    -Wl,--wrap=input_text_active -Wl,--wrap=input_text_poll
+    -Wl,--wrap=input_text_mouse_pressed
+    -Wl,--wrap=input_held -Wl,--wrap=input_pressed -Wl,--wrap=input_pointer
+    -Wl,--wrap=input_pointer_enable -Wl,--wrap=gfx_width -Wl,--wrap=gfx_height
+    -Wl,--wrap=audio_menu_event -Wl,--wrap=input_prompt_frame)
+target_link_libraries(test_walker_creative_real ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+set_target_properties(test_walker_creative_real PROPERTIES C_STANDARD 99)
+add_test(NAME test_walker_creative_real COMMAND test_walker_creative_real)
+# DOORSUFF (playerbugs-1106): passage and in-door hand/power toggles for both actors.
+add_executable(test_door_suffocation tests/test_door_suffocation.c)
+target_link_libraries(test_door_suffocation cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_door_suffocation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_door_suffocation PROPERTIES C_STANDARD 99)
+add_test(NAME test_door_suffocation COMMAND test_door_suffocation)
+set_tests_properties(test_door_suffocation PROPERTIES TIMEOUT 180)
+# BEDDOOR (C25, players 11-10): no suffocation while sleeping; none standing in a door.
+add_executable(test_bed_door_suffocation tests/test_bed_door_suffocation.c)
+target_link_libraries(test_bed_door_suffocation cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_bed_door_suffocation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/source ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+set_target_properties(test_bed_door_suffocation PROPERTIES C_STANDARD 99)
+add_test(NAME test_bed_door_suffocation COMMAND test_bed_door_suffocation)
+set_tests_properties(test_bed_door_suffocation PROPERTIES TIMEOUT 180)
+
+# C81-A HELD-MAP-3 r2 (Sol R99 P2): map_stages instrumentation never changes
+# a duration fed to admission (telemetry on vs off under one injected clock).
+# Includes the real map_fill.c like test_map_overbudget, so map_fill's pooled
+# object is excluded.
+add_executable(test_map_stages_clock tests/test_map_stages_clock.c)
+target_sources(test_map_stages_clock PRIVATE "$<FILTER:$<TARGET_OBJECTS:cavex_test_core>,EXCLUDE,map_fill[.]c[.](obj|o)$>")
+target_link_libraries(test_map_stages_clock cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_map_stages_clock PRIVATE source third_party tests)
+target_compile_definitions(test_map_stages_clock PRIVATE ${CAVEX_TEST_ENGINE_DEFINES})
+target_compile_options(test_map_stages_clock PRIVATE -UNDEBUG)
+set_target_properties(test_map_stages_clock PROPERTIES C_STANDARD 99)
+add_test(NAME test_map_stages_clock COMMAND test_map_stages_clock)
+
 # --- Tests must keep assert() even under -DCMAKE_BUILD_TYPE=Release -----------
 # The suite is assert-driven and several tests intentionally place REQUIRED side
 # effects inside assert(). Under NDEBUG those checks become no-ops. Apply the
@@ -13376,6 +16096,14 @@ foreach(_cw_t IN LISTS _cw_targets)
 	endif()
 endforeach()
 target_compile_options(bench_lighting_budget PRIVATE -UNDEBUG)
+
+# C81-A HELD-MAP-3: map_stages collector + read-out (registered ahead of the
+# inventory check below so it is counted).
+if(Python3_EXECUTABLE)
+add_test(NAME test_map_stages_tools COMMAND ${Python3_EXECUTABLE}
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_map_stages_tools.py)
+set_tests_properties(test_map_stages_tools PROPERTIES TIMEOUT 60)
+endif()
 
 if(CAVEWII_REQUIRE_TEST_TOOLS)
 
@@ -13536,7 +16264,7 @@ if(CAVEWII_REQUIRE_TEST_TOOLS)
 	# candidates-5 chain landing at 346, and this telemetry lane's own 337 -> 338)
 	# both add one real test on top of a shared 337 ancestor; reconciled by keeping
 	# HEAD's 346 total and adding this lane's +1 on top: 346 -> 347.
-	set(_cw_expected_test_count 347) # ... FH-14 272 + FH-04/05/06 273 + FH-17 275
+	set(_cw_expected_test_count 346) # ... FH-14 272 + FH-04/05/06 273 + FH-17 275
 	# 347 -> 348 (2026-09-03, lane/perf-t1-ramp-slice, P2-b/T1-e round-2
 	# frame-drop root-cause lane): +test_chunk_mesher_slice_env (real
 	# async-mesher golden proof that chunk_mesher_build's cooperative slice --
@@ -13592,6 +16320,10 @@ if(CAVEWII_REQUIRE_TEST_TOOLS)
 	# with zero mutation while every shipped recipe still crafts.
 	# 2026-09-07 merge: 350 + 1 (inventory ownership) + 6 (craft-rpc) = 357.
 	set(_cw_expected_test_count 361) # +test_carve_pool_ledger (2026-09-08 pool/reservation ledger aliasing) # +test_carve_frame_walk_cost (2026-09-08 carve observer far-extract crawl) # ... FH-14 272 + FH-04/05/06 273 + FH-17 275 # +test_split_view_radius_transition (2026-09-11 join/leave) # +test_split_view_radius_pending_far (2026-09-11 in-flight far job at the join)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # S3MEM fragmented regrowth
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # S3MEM literal Wii return helper
+	endif()
 	# 308 -> 309 (2026-09-02, stage-server subnet + token auth, CWSTAGE4):
 	# +test_stage_auth (constant-time token compare, subnet-membership check,
 	# stage_token.txt trim -- stage_auth.h, shared verbatim with main.c's
@@ -13776,6 +16508,7 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # F8 mp-spli
 math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # shared controller sheets across texture packs
 math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # S-A1 mp-split-0912: test_split_live_toggle (server-owned live split transition)
 math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # S-A2 mp-split-0912: test_split_live_options (Options row applies the split switch live)
+math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 06: test_ui_lock_owner_options
 math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # S-A5 mp-split-0912: test_svin_pending_equiv (A8-L10 svin pending-queue equivalence across SVIN_SPLIT_SET_RESERVE)
 math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # S-A10 mp-split-0912: test_split_live_seam (R-A9 gaps 4/5: main.c's guest-maintenance block + config-flush falling edge, sliced verbatim)
 math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 13") # V6 F1 round 4 real-dispatch and credit-lifetime guards
@@ -13842,6 +16575,7 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # push-0921/
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # lava-aabb-0924/B1: test_entity_fire_billboard_golden
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # remote-mob-fire-0924/R1: test_remote_mob_fire
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # lava-aabb-0924/B3: test_split_partner_fire
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # FIRE-OVERLAY: test_solo_fire_flag
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # parity-render2-0924/U1: underwater overlay tint
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # next-gaps-0924/L1: test_player_residency_scan_char
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # fire-anim-0924/F1: test_flame_fx_two_instances
@@ -13987,7 +16721,7 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # arrow-parity-1002 mesh/texture recorder
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 108") # G8-VEHICLE-SEAMS-01 step 1: owner/client/lifecycle seam cases + test_local_guest vehicle-record/publication-retry modes
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 20") # ride-r2-1008: four R1 client cases, admission/disconnect/SP traces x2, six guest switches, destruction x2 kinds x2 worlds
-	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 17") # vehicle-smoke-1004: test_vehicle_smoke_script (host_vehicle_smoke_8m probe/driver: serializer, FIFOs, fixture, ride x3, switch x3, guest probes, misroute, death, pending/transfer, save, dormant, driver, hw_run)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 18") # vehicle-smoke-1004: test_vehicle_smoke_script (host_vehicle_smoke_8m probe/driver: serializer, FIFOs, fixture, ride x3, switch x3, guest probes, misroute, predicted mount (C70), death, pending/transfer, save, dormant, driver, hw_run)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # vehicle-smoke-1004 (G01): test_vehicle_smoke_evidence (host_vehicle_smoke_8m collector contract, synthetic tapes through the live parser)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # vehicle-smoke-1004 O02 (CONTRACT-v1.1 Q3/Q5): test_vehicle_smoke_script client_dispatch + epochs
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # vehicle-smoke-1004 O03: test_vehicle_smoke_script cart_route (guest never resends a host cart control tuple)
@@ -14000,6 +16734,7 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # vehicle-smoke-1004 O15: test_a2_transfer_landing_real_coarse (READY observed at the real send)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # residency-1005/2: test_a2_transfer_landing_residency(_timeout) (COMMIT only onto a resident landing footprint)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # vehicle-smoke-1004 O15: test_vehicle_smoke_script hull-aim (pig switch_timeout_st0)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C52 VEHICLE robot reach: test_vehicle_guest_reach (guest stand + aim vs the real 3.0 m pick)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # vehicle-smoke-1004 O25: test_vehicle_smoke_script boat-yaw (HW5b ride_boat_st1)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # vehicle-smoke-1004 G8: test_knockback_client_steer
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # I02: test_entity_rng_streams (626edc43 gate + projectile spread goldens)
@@ -14043,6 +16778,7 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # G9 R3 item 6: test_light_queue_equiv__hw_workload
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # P01 archive path-op census + full-byte equivalence
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # P04 path-cache corpus equivalence
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # T1 save-path device guard
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # P04 native path/cwd concurrency proof
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # aim-snap-1005/A01: test_attack_assist
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ir-jitter-1005/J01: test_menu_ir_jitter_golden
@@ -14097,6 +16833,7 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 	endif()
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # R23 A local publication
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # R17 S3 terrain FIFO head witness
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ZLIBPOOL refused-save retry
 	if(WIN32)
 		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # R24 R15 host starvation diagnosis
 		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # G9 tick-wide boost gate
@@ -14109,8 +16846,18 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # G9 R21 test_rpc_block_pack_equiv
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # BUG-TICK hw1030a test_rpc_pool_burst
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ci-1101/61 test_rpc_pending_output__stall_recovers
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # JOIN-BOUND-RESERVE-STALL test_rpc_pending_output__reserve_no_park
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 41") # R22 opt-in zlib decoded/codec keys and unchanged durability suites at levels 1..5
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # g9-trial-1009 test_g9_trial_kernel_equiv
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # LIGHTCEIL original-JAR frontier regression
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # WALKERFIX native route commands
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # WALKERFIX planner + distance
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # WALKERFIX offline route staging
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # WALKERFIX raw capture output safety
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # WALKERFIX saved fixture and helper resource admission
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # WALKERFIX full-save provenance and bounded search
+	endif()
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 6") # g9-savemiss-1009 test_g9_readback_memo_equiv (+ zlib 1..5)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # R24 gate 4: retained-shadow cap overflow fallback
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # G9 authoritative death snapshot + collector
@@ -14132,6 +16879,7 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # design-crit-1010 DC-GRASS G1: test_grass_render
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # design-crit-1010 DC-GRASS G2: test_mesher_nongrass_equiv
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # spruce-leaf-1030: test_leaves_graphics_level (Beta fast/fancy leaves follow render.fancy_graphics)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C41 FALLTEX: test_falling_block_render
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # design-crit-1010 DC-GRASS G3: test_grass_filter
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ui-wiring-1010 ACH-1: test_achievement_producers
 	if(Python3_Interpreter_FOUND)
@@ -14139,6 +16887,7 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ui-wiring-1010 slice T: test_title_logo
 	endif()
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # SNOW-001: test_itemreed_snow_place (reed/cake/repeater on a snow layer place in the snow cell)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # SMALLFIX: real split fishing owner publication
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ead-fx-ramp: test_anim_fx_ramp
 	if(Python3_Interpreter_FOUND)
 		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # EAD-007: test_anim_pack_colours
@@ -14163,6 +16912,7 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # R3 create path: test_spawn_create_path (GUI create yields the Beta spawn via the server half)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # REL-05-tests: test_light_halt_forced (real forced light halt at the P1 boundaries, committed save intact)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # IN-003: test_client_sky_matches_server (client light == server stored light after initial publication)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 4") # SKYRED: fluid/original-cell starvation + absent/far Sky replays
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # REL-FLK-tests: test_chunk_refresh_draw_continuity (resident-column refresh keeps drawing retained geometry)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # REL-TNT-tests: test_tnt_light_halt (powered TNT AIR light refusal halts through P1, committed save intact)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # REL-10-tests: test_main_tick_pacing (whole-tick eligibility) + test_main_tick_pacing_equiv (pacing off/on simulation bytes)
@@ -14177,6 +16927,9 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PAR-WIRE-POP: test_redstone_wire_support_drop_env (wire support-drop: air + 1 redstone item + line cut)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PAR-WIRE-REMOVAL-ORDER: test_redstone_wire_removal_order_golden (wire removal recalculates at the removed cell, BlockRedstoneWire:227)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PAR-BED-META: test_bed_meta_migrate (save v5 legacy bed metadata -> Beta, CaveWii-created worlds only, marker-guarded retry)
+	if(WIN32)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ZLIBPOOL host allocator class guard
+	endif()
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # IMP-PLAYER-DEFAULT: test_level_archive_player_health (level.dat without Player = 20 HP fresh player; Player without Health = Beta 10 HP)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PLAYER-HEALTH-NBT: test_player_nbt_beta_types (Player.Health = Beta half-hearts on disk; Beta import 20 -> full; pre-fix CaveWii 160 -> full; exact round trip)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # IMP-TE-CAPS: test_te_pool_growth (growable tile tables) + test_import_te_dense (12k-note world reload)
@@ -14192,6 +16945,7 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # hw1023c: test_entity_direct_colour_bracket (every entity gfx_draw_quads_flt inside gfx_lighting(false)/(true), source lint)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ui-build-1026/T01: test_menu_one_click_rows (one pointer click chooses a Load / Texture packs row; Play/Apply still need their own press)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ui-build-1026/T06: test_texturepacks_screen
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # HANGFIX: production startup path repair
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ui-build-1026/T07: world_copy
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ui-build-1026/T03: test_title_tutorial (title Tutorial world row: shipped-world load, honest missing dialog, walker seam)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ui-build-1026/T05: test_create_world_ui (approved Create screen: Beta field order, New seed, Details reach + fit, Beta seed chain)
@@ -14201,11 +16955,14 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ui-build-1026/T16a: test_world_copy_profile (world_copy_convert route: fixture-only activates, variants, markers)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # BOOT-CREDITS-1028: test_startup_credits (boot credit cards: timing, A, footer, marker)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ci-1101/06: atlas sampled-UV mip isolation
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI-HANDSON 3 r3: test_split_pack_switch (real reload, two live split views, heap peak)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # BG-BAKE-1028/3: test_backdrop_cache (generated backdrop cache: author untouched, identity, crash-safe publish, failures)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # BOOT-CREDITS-1028 T5: test_backdrop_settle_equiv (fast settle == legacy settle, real light)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # BG-BAKE-1028/2: test_backdrop_bake (storage-free scene bake: lifecycle, alloc failure, cancel, readiness gate, byte-identical pixels)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # hw1028b: test_stage_fetch_path (CWFETCH1 path = rest of line, "(backup)" fetchable, bounded, ".." refused)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # critique-1028: test_door_bounds_golden (BlockDoor selection/collision/render box, 16 meta x wood/iron)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # playerbugs-1106: test_door_suffocation
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C25 BEDDOOR: test_bed_door_suffocation (sleeper never suffocates; door-cell sweep)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # critique-1028: test_block_bounds_golden (audited Beta selection/collision bounds)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # critique-1028/mp-effects: test_mp_effects (0x36 note/piston dispatch, 0x3D aux effects, own 0x26/0x28, 0x10 resend)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # hw1029c/HEAP: test_dropin_heap_budget (real Beta world load stays inside the CavEX-world malloc-heap range; per-site counting allocator)
@@ -14227,6 +16984,8 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ingame-import-1030 A: test_beta_import_e2e (in-game importer pack == Pack Helper pack on a fixture jar)
 		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ci-1101: separate private original-save collector selftest
 		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # R12 save_reload_3m: test_save_reload_collector
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PICKUP-WII-ROW pickup_reload_3m: test_pickup_reload_collector
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 3") # SOAK: leak policy, collector/routes, world switches
 		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ingame-import-1030/B: test_beta_import_sound (in-game sound phase == Pack Helper bytes; missing folder = textures only; cancel)
 	endif()
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # R12 save_reload_3m: test_save_reload_script
@@ -14256,8 +17015,233 @@ math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # KANBAN 09-
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ci-1101/43 item 9: test_wolf_teleport_path (Beta getPathToEntity(16)==null && dist>12 gate)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ci-1101/44: test_shears_parity (Beta ItemShears speed/harvest/wear)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ci-1101/37: test_lqd_wait_collector (drain long-wait "lqd_w" parser, old tapes intact)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # FLYFIX: test_fly_soak_collector (cause=fly_soak dumps informational, real dumps still FAIL)
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ci-1101/64: held-map marker under inbox backpressure
 	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # ci-1101/65: map demo + unloaded height history
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # fix012-1104 T2: test_power_quit
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # fix012-1104 T8 storage policy
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # USB-DIAG failure-screen support
+	if(Python3_Interpreter_FOUND AND NOT MSVC)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # USB-DIAG actual Wii capture proxy
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UIFIX whole-frame black/title-only notice
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # RIGFIX2 Stage lifecycle + journey shutdown
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # RIGFIX3 bounded Stage connection diagnostics
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # fix012-1104 T10: test_item_use_last_stack
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # T4 chunk recovery + durability
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # T9 new player driver
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # T15 storage migration
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # T18 save_path fault/hang report gate bypass
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # T20 render clock
+	if(Python3_Interpreter_FOUND AND NOT MSVC)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ASTRAFIX native startup/frame regression
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # T20 SD trace gate
+	endif()
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # T9 collector
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 3") # REMOTE-FIXTURE local/generator/remote suites
+		if(POWERSHELL_EXECUTABLE)
+			math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # LEGACY-ARGV0 parameter validation
+			math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # TOOLFIX FETCH retries
+			math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # USBREAD+WRITE fake transport
+		endif()
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # SWEEP transition refusal + bounded save fuzz
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # MAPFILL Phase A: test_map_trace_replay (plain C test, always registered; SKIP 77 without CW_MAPFILL_TAPE)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # LOADRED: admission/live storage-starved variants
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 9") # MAPFILL S2: servicer replays (ow/nether/prewalk + r3 ow_unload/nether_unload, SKIP 77 without tapes) + admission + live update-body + r3b split two-lane test + HOLDMAP debug setting test
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # DISC: test_dungeon_disc_seed12345 (Beta dungeon music discs, seed-12345 chest pin)
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 7") # OLDSAVES 4 source formats, Beta schema, private opt-in, runner controls
+	endif()
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # MEMLEAK attribution-only policy regression
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # MEMLEAK visited index growth and owner lifetimes
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 3") # MAPFILL: saved map golden, absent coverage, snapshot lifetime
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # ZLIBPOOL
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # FLYFISH: Beta RenderFish bobber + line
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # F2: mp_fill analyser
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # SDSTALL: update_worst analyser
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # WALKERFIX: soak rebind
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ROBOTFIX: real B4 tool regressions
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # BOAT: exact model geometry and UV golden
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 7") # PORTALSCREEN
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PORTALSCREEN backend
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # PACKBG: same-name import and failed upload
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # JOURNEYFIX: real-screen apply regression
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # VISUALS-1
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # VISUALS-1b spawner
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # VISUALS-2 B0
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 4") # VISUALS-2 B4
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # TEL128: TCP link-loss collector
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PRSAVE: test_oldsaves__current-item-tag
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PRSAVE-B: test_oldsaves__current-item-shapes
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # SAVESWEEP
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # VISUALS-2 B5
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # S4: native portal quit and retained telemetry
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # S7: day/night phase transition no-op
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 3") # S2LQ storage regressions
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # COLSEG: test_mem2_pool_segments
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # NBTSCRATCH: test_nbt_scratch
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # S7: test_mp_pool_handoff
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ROBOTWADE: test_autopilot_soak_wade
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # MAPSNAP: test_mapob_snap
+	if(Python3_EXECUTABLE)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # MAPSNAP: test_mapob_snap_collector
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C27 FILEBUF: test_region_filebuf_pool
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PR-CAKE: test_cake_eat_beta_gate
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PR-ACH-MONSTER: test_achievement_kill_pig_producers
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PACKCAP: test_displaylist_pack_cap
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # SEASONAL-FANCY-OOM: test_displaylist_spill_exact
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C56 CART-DISMOUNT: test_pick_entity_occlusion
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 16") # DISMOUNT-POS: test_vehicle_dismount_pos (host/guest x3, ceiling, client x2, switch; r2: movingpig, guestfull, clientcorr x2; r3: xdim x2)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C60 BOAT-SOLID: test_boat_solid_env
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C66 VEHICLE-CART-REFUSE: test_ride_refuse_diag
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C76 PERF-STALL: test_main_frame_yield
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C77 GUEST-STALE-RIDE: test_vehicle_smoke_script__guest_stale_ride
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 9") # CKPT-ORDER: test_checkpoint_order (+ __needs_undo, + 7 __guest_* cases)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C79 VEH-TELROWS: test_hw_telemetry_c79
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # C82 PERF-PARTICLE-DIAG: test_hw_telemetry_c82, test_particle_diag
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C82 r2: test_pfx_report
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 4") # C80 CKPT-GUEST-TRAVEL: test_checkpoint_order__guest_travel{,_cut,_fail,_rev}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C80 round 2: test_checkpoint_order__guest_travel_deferred_refused
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C81-A HELD-MAP-3: test_map_stages_tools
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # C81-A r2 HELD-MAP-3: test_map_stages_clock
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 4") # C83 AUTOSAVE-TRAVEL-DUP: test_checkpoint_order__guest_travel_autosave{,_commit,_cap,_sweep}
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # COLLECTOR-WRITE-STALL: test_telemetry_writer
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 4") # C84 GUEST-TRAVEL-DST-LOSS: test_checkpoint_order__guest_travel_dst_{cut,step_cut,step_cut4,deferred_refused}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PERF-PARTICLE-FIX: test_particle_boat_lookup
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PFX-BLOCK: test_particle_block_collision
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 6") # VEH-ROBOT-B22: test_vehicle_smoke_script__cart_brake, __home_stuck, __diag_rows; r2: __dismount_grade, __dtrack_release, __diag_drain
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 4") # SPLIT-DEATH-FREEZE evidence: test_split_death_freeze__{other_dim,same_dim}_{far,near}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 3") # SDF r2: test_split_death_freeze__{same_dim_near_second,other_dim_near_second,same_dim_far_refused}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 10") # NETHER-RESPAWN: test_nether_respawn_route__{split,split_refused,solo,second_death,guest_death,leave_dead,save_quit_dead,client_deaths,client_ow_death,client_guest_race}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 7") # CKPT-DEATH: test_checkpoint_order__death_* (7 cases)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 3") # CKPT-DEATH R2: __death_host_cut4, __death_solo, __death_prepare_cut
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 3") # CKPT-DEATH-DAMAGED: __death_solo_damaged{,_cut,_cut4}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # CKPT-DEATH-DAMAGED r2: __death_solo_damaged_cut4_keep
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # CKPT-DEATH-DAMAGED r3: __death_solo_damaged_cut4_keep_oom
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 3") # NETHER-DEATH-CKPT: __death_slot1_{nether,ow,solo}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 5") # NETHER-DEATH-CKPT: __death_slot1_{prepare_cut,cut,cut4,damaged,terminal}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # NETHER-DEATH-CKPT: __death_slot1_resume{,_terminal}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # NETHER-DEATH-CKPT: __death_slot1_twice
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # NETHER-DEATH-CKPT R2: __death_slot1_{prepare,plan}_refused
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 3") # NETHER-DEATH-CKPT R2: __death_slot1_{keep,keep_oom,container}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 14") # NETHER-DEATH-PROFILE: test_split_nether_death_script__{dormant,happy,frozen,stuck2,refused,target,dig_refused,dig_no_target,travel}, test_nether_death_hook__{off,applied}, test_nether_death_host_frame__{noframe,driver,resume}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # ND-GUEST-KIT: native refill_empty/refill_kit with the actual main.c inventory adapter
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 13") # GUEST-RESPAWN-PROFILE: test_split_guest_respawn_script__{dormant,happy,stuck,stuck_silent,slow,missed,rejoin_alive,refused,rows,ended_before_leave}, test_guest_death_hook__{off,applied,respawn}
+	if(Python3_EXECUTABLE)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # NETHER-DEATH-PROFILE: test_nether_death_collector
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # GUEST-RESPAWN-PROFILE: test_guest_respawn_collector
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # MEM1-HEADROOM: test_hw_run_args_parse_ship (CW_TEST_PROFILES=0 profile gate)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # TRAVEL-STALL-DIAG: retained rows and complete save-byte on/off comparison
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # PICKUP-CHUNK: test_checkpoint_order__autosave_{pickup,cadence}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # C83-LAND: test_checkpoint_order__guest_travel_autosave_move{,_timeout}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PICKUP-CHUNK r2 (Sol R121 P1): test_checkpoint_order__autosave_move
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PICKUP-WII-ROW: test_checkpoint_order__autosave_pickup_row (pickup_reload_3m device hook on PC)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 11") # ROLLBACK-RESTORE-STUCK: test_a2_transfer_restore_{stuck_outer,transient,dst_save,stuck_core,split_host,partner_shedding,partial_outer,partial_inbox,after_terminal} + test_a2_transfer_load_failed_heading + test_checkpoint_order__guest_travel_autosave_cap_stuck
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # BIPED-CTEST: actual biped draw pose
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # COMB-TERMINAL: test_a2_transfer_restore_{death_first,rollback_first}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # RESPAWN-TERMINAL-GUARD: test_a2_transfer_restore_rollback_closed
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 6") # RESP-P2: test_a2_transfer_respawn_guard_{overworld,nether}_{control,terminal,stopped}
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 4") # TRAVEL-FIX: test_checkpoint_order__guest_travel{,_cut,_fail}_notice + _notice_fast
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # TRAVEL-FIX: test_travel_notice_equiv
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # PIG-REALBODY + PIGWIN: real bodies and ride windows
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # SKINS: test_player_skin + test_player_skin_gl
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # IMPORT-KEEP-SOUNDS + IMPORT-SAFE: test_beta_import_keep_sounds + test_beta_import_safe
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 7") # GUESTWIN: test_guestwin_restore x7 scenarios
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UPGSTRESS: test_upgrade_stress
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # RELOADBEAT: test_reload_heartbeat
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # RELOADBEAT: test_reload_heartbeat_collector
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 01: test_ui_lock_focus_footer
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 02: test_ui_lock_slot_navigation
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 03: test_ui_lock_keyboard
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 04: test_ui_lock_world_forms
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 05: test_ui_lock_join_route
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 07: test_ui_lock_skin_picker
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 09: test_ui_lock_convert_panels
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 10: test_ui_lock_pause_events
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 11: test_ui_lock_hud_hints
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 12: test_ui_lock_loading_states
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 13: test_ui_lock_craft_catalog
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 14: test_ui_lock_creative_pages
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 15: test_ui_lock_storage_views
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 16: test_ui_lock_text_routes
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # UI card 17: test_upgrade_screen
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # WALKER-SIGN-B: test_walker_sign_real
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # CREATIVE-REMOTE-STALE: test_mp_creative_stale (remote join after a local creative world = survival rules; Beta dig timing online)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 4") # ROBOT-R12KIT: test_sr_r12_kit_hook__{off,on,nonempty,otherworld} (the split_recovery robot's opt-in guest kit, server half)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # DESIGN-BUILD lane 3 pack material: test_ui_lock_pack_material, test_pack_material_switch
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # ARMOUR-PEAK: test_armour_outline_peak (armour outline fallback: bundled 16x64 strip == the items.png cells, transient peak pinned)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # CONTAINER-REOPEN: test_container_reopen_join (closed full-screen container never reopens in player 1's pane on a split join)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PARITY-TEXT: test_beta_text_parity (Beta space advance + en_US.lang item names)
+	if(TARGET test_mp_container_wire)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # DESIGN-BUILD R3.3: test_mp_container_wire (lane 1; split containers at packet level)
+	endif()
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # EA-REDO: test_ea_redo_terrain (the redo = ea_redo_terrain.py's output)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # EA-R2-INTEGRATE: test_ea_woodcut_pack (bundled Earth & Ash sheets = the woodcut generators' output)
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # SPLITMENU-PERF split_menus_perf_5m: test_split_menus_perf_script
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # SPLITMENU-PERF split_menus_perf_5m: test_split_menus_perf_collector
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PUMPKIN-HEAD-PARITY: test_pumpkin_head
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # HEAD-PITCH-INVERTED: test_head_pitch_sign + test_head_pitch_wire
+	if(Python3_Interpreter_FOUND)
+		math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # HEAD-PITCH-INVERTED: test_head_pitch_split
+	endif()
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 6") # SEASONAL-CODE: test_seasonal_date | head_hash | chest_slots | head_render | no_rule_change | chest_pack
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 6") # SEASONAL-OVERLAY-GEN: test_seasonal_layout | overlay_gen | real_packs | leaf_lights | mem_compare | decode_peak
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 3") # SEASONAL-EASTER-LOGOS: test_seasonal_easter | logo_assets | logo_frames
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # SEASONAL-EASTER-LOGOS r2: test_title_logo_anim
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # EASTER-TEXTURES: test_seasonal_grass_flowers
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # EASTER-TEXTURES r2: test_seasonal_mob_skins
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # WALKER-CREATIVE: test_walker_creative_real (menus_dwell walker vs the REAL Creative picker)
+	# INTEG-1122 batch 5: three lanes registered tests without a count line (their focused builds
+	# configure without CAVEWII_REQUIRE_TEST_TOOLS, so the gate never ran there).
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # SPLIT-SOUND: test_split_sound_listeners + test_split_ambience
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # PARITY-HANDSON: test_parity_handson (worn-pumpkin blur + menu figure look math)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # BLUR-TOPUP: test_beta_import_jar_blur (read-only jar pumpkinblur source)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # SEASONAL-BETACOMPOSE: test_beta_import_season (holiday looks composed at import)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # LODEPNG-ENCODER-SWEEP: test_png_write_oom (every PNG write via png_write.c; OOM never damages or clobbers)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # SEASONAL-BETA-E2E: test_beta_season_emit (fixture) + test_seasonal_beta_pack_e2e
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 5") # SEASONAL-PERF-FIX: test_seasonal_leaf_mask_pair + _first (r3 atlas+mask pair faults) + test_seasonal_leaf_mask_alloc (leaf light mask memory + failure path) + test_seasonal_leaf_mask_gl (PC GL pipeline parity) + test_tex_i8_plane_equiv (mask upload format)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 7") # SEAM-REPINS: test_vehicle_lifecycle_seams__accept_host_transfer_orig + __respawn_orig_0..5
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 7") # SAVE-ON-CARVE-EMPTY: test_save_carve_reserve + __region_save_without_reserve + test_save_carve_checkpoint__ x5 modes
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 5") # GUEST-RESPAWN-STUCK: test_vehicle_lifecycle_seams__respawn_ready_control/_churn_outside_core/_churn_core_slow/_leave_rejoin + __ring_unbuilt
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 7") # GUEST-RESPAWN-STUCK r2: test_vehicle_lifecycle_seams__respawn_ready_dormant_core/_converge/host_respawn_ready/respawn_focus_slot + test_respawn_mesh_readiness__oom/__demote/__provisional
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # GUEST-RESPAWN-STUCK r3: test_vehicle_lifecycle_seams__respawn_ready_far_core_near0 (g1) + __respawn_ready_far_core_prelod (g2)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # GUEST-RESPAWN-STUCK r4: test_vehicle_lifecycle_seams__respawn_cross_world_far_edges (A) + __respawn_cross_world_one_entry (B)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # GUEST-RESPAWN-FULLWAIT: test_vehicle_lifecycle_seams__respawn_ring_outside_core
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 4") # GUEST-RESPAWN-FULLWAIT r2: test_vehicle_lifecycle_seams__respawn_cross_world_far_edges_one_entry/_outer_far + __respawn_host_edit/_one_entry
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 7") # RESPAWN-TIMING: test_vehicle_lifecycle_seams__respawn_timing_guest/_host/_not_completed/_scope/_immutable_refused/_immutable_rebind/_presses
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 2") # RESPAWN-TIMING r2: test_vehicle_lifecycle_seams__respawn_timing_next_frame + test_hw_telemetry_respawn_timing
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 13") # LIGHT-QUEUE-CARVE-STOP: test_light_queue_pages__carve_explosion/chained/midtick/floor_short/hold/air_blast/loading_trim/directory/two_worlds/stack_edges/trial_cap/account_refusals/two_world_episodes
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # STATS-PARITY: test_stats_parity (walk/swim/dive/climb/fly/fall cm, jump, playOneMinute, mineBlock producers)
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # STATS-SCREEN: test_statistics_screen
+	math(EXPR _cw_expected_test_count "${_cw_expected_test_count} + 1") # STATS-HITCH: test_achievements_ckpt_background
 	if(NOT _cw_test_count EQUAL _cw_expected_test_count)
 		message(FATAL_ERROR
 			"CaveWii test inventory mismatch: ${_cw_test_count} registered, expected exactly ${_cw_expected_test_count}")
@@ -14282,7 +17266,8 @@ if(BUILD_TESTING)
 		test_chunk_mesher_enqueue_cap_env test_chunk_mesher_shutdown_env
 		test_settle_observer test_hw_telemetry
 		test_main_tick_pacing # REL-10-tests: real 100/400 ms sleep windows
-		test_chunk_gather_equiv) # CPU/wall stripe-hold ceilings require an isolated host
+		test_chunk_gather_equiv # CPU/wall stripe-hold ceilings require an isolated host
+		test_mp_creative_stale) # CREATIVE-REMOTE-STALE: asserts Packet14 status 2 timing on the wall clock
 	set(_cw_heavy_tests
 		test_redstone_torch_clock_storm_env test_sleep_spawn_stress_fixture
 		test_sleep_spawn_all_sleepers test_skylight_tick_golden
@@ -14318,17 +17303,19 @@ if(BUILD_TESTING)
 		test_wii_profile_matrix test_wii_telemetry_server test_import_owned_beta_assets test_sound_import_coverage
 		test_chat_login_evidence test_run_staged_tnt_forwarding test_hardware_proof_nudge
 		test_regrow_collector test_wii_lighting_bench_runner test_run_wii_power_cycle
-		test_run_staged_mailbox test_anchor_pool_collector test_split_dims_collector
+		test_run_staged_mailbox test_anchor_pool_collector test_split_dims_collector test_mp_pool_handoff
 		test_anchor_measurement_clock test_pool_selftest_collector test_remote_capture
-		test_put_wii_stage_file_sha_mismatch test_fetch_wii_stage_file_sha_mismatch
+		test_put_wii_stage_file_sha_mismatch test_fetch_wii_stage_file_sha_mismatch test_stage_fetch_retries test_stage_usb_tools
 		test_collect_staged_validator test_rig_stamp_short7 test_chat_chord_evidence
-		test_wii_anchor_gap test_telemetry_heartbeat_gap test_tnt_evidence
+		test_wii_anchor_gap test_telemetry_heartbeat_gap test_reload_heartbeat_collector test_tnt_evidence
 		test_profile_registration test_heartbeat_fps_window test_anim_pack_colours
 		test_gameplay_assess test_no_blanket_add test_vehicle_smoke_evidence test_title_logo
-		test_split_offer_piston_collector test_save_reload_collector test_service_observer_collector
+		test_split_offer_piston_collector test_save_reload_collector test_pickup_reload_collector test_service_observer_collector
+		test_split_menus_perf_collector
+        test_leak_judge test_mem1_attribution test_soak_collector test_world_switch_soak
 		test_residency_gate_tape test_residency_gate test_mob_motion_evidence
 		test_gc_glyph_style_c test_g9_window_max_collector test_g9_cpu_evidence
-		test_lqd_wait_collector
+		test_lqd_wait_collector test_robotfix_b4
 		test_mp_session_gate_collector test_soak_idle_play_collector test_clean_export test_release_scan test_release_allowlist
 		test_analyze_tps_walk test_analyze_settle)
 	foreach(_cw_t IN LISTS _cw_tools_tests)
@@ -14380,8 +17367,10 @@ set(_cw_defs_exempt_test_minecart_client CAVEWII_AGENT_BRIDGE)
 set(_cw_defs_exempt_test_mp_pause_parity CAVEWII_AGENT_BRIDGE) # synthetic held movement through production input
 set(_cw_defs_exempt_test_split_actions_client CAVEWII_AGENT_BRIDGE)
 set(_cw_defs_exempt_test_mp_arm_swing CAVEWII_AGENT_BRIDGE) # next-gaps-0924/m1: player-0 clicks through the production input path, as test_split_actions_client
+set(_cw_defs_exempt_test_mp_creative_stale CAVEWII_AGENT_BRIDGE) # CREATIVE-REMOTE-STALE: real screen_ingame dig through the production input path, as test_mp_arm_swing
 set(_cw_defs_exempt_test_audio_env SOUND_TRANSCODE_NO_MAIN SOUND_TRANSCODE_EXTERN_VORBIS)
 set(_cw_defs_exempt_test_tnt_primed_env FCAVEX_MAX_EXPLOSIONS_PER_TICK=2)
+set(_cw_defs_exempt_test_seasonal_gate_parent SEASONAL_GATE_PARENT) # SEASONAL-CODE r2: the gate built against the PARENT sources (pre-seasonal symbols absent at compile time, so no runtime seam can stand in); never a ctest, EXCLUDE_FROM_ALL
 get_target_property(_cw_frontend_defs cavex_frontend_input_pool COMPILE_DEFINITIONS)
 set(_cw_frontend_expected_defs PLATFORM_WII CGLM_ALL_UNALIGNED CAVEWII_CLIENT_INTERFACE_TEST
 	CAVEWII_RAND_SEED_TEST)
@@ -14404,7 +17393,7 @@ foreach(_cw_t ${_cw_all_targets})
 	get_target_property(_cw_interface_links ${_cw_t} INTERFACE_LINK_LIBRARIES)
     set(_cw_frontend_edges "${_cw_srcs};${_cw_links};${_cw_interface_links}")
     if(_cw_frontend_edges MATCHES "cavex_frontend_input_pool" )
-        if(NOT _cw_t MATCHES "^(test_frontend_(no_pointer|play_flow)|test_menus_dwell_create_flow|test_menu_one_click_rows|test_title_tutorial|test_title_splash_absent|test_texturepacks_screen|test_create_world_ui|test_create_world_osk|test_beta_import_ui)$")
+        if(NOT _cw_t MATCHES "^(test_frontend_(no_pointer|play_flow)|test_menus_dwell_create_flow|test_menu_one_click_rows|test_title_tutorial|test_title_splash_absent|test_title_logo_anim|test_texturepacks_screen|test_create_world_ui|test_create_world_osk|test_beta_import_ui|test_new_player_journey_apply|test_ui_lock_world_forms|test_ui_lock_join_route)$")
             message(FATAL_ERROR "build-graph: frontend input test pool may only serve its five registered test drivers")
         endif()
         foreach(_cw_s IN LISTS _cw_srcs)
@@ -14507,4 +17496,201 @@ foreach(_cw_t ${_cw_all_targets})
 	endif()
 endforeach()
 message(STATUS "build-graph validation passed: manifests consistent, profiles registered, test/playable boundary clean")
+endif()
+
+# C1SPLIT: one real corrupt-centre refusal per split owner and transition.
+if(BUILD_TESTING)
+foreach(_c1split_route RANGE 0 6)
+	add_test(NAME test_c1split_refusal_${_c1split_route}
+		COMMAND test_chunk_recovery --split-refusal-${_c1split_route})
+	set_tests_properties(test_c1split_refusal_${_c1split_route} PROPERTIES TIMEOUT 60)
+endforeach()
+endif()
+
+# C1RETRY: a still-blocked failure-card Retry gets exactly one real reload.
+if(BUILD_TESTING)
+foreach(_c1retry_route RANGE 0 6)
+	add_test(NAME test_c1retry_blocked_${_c1retry_route}
+		COMMAND test_chunk_recovery --split-retry-blocked-${_c1retry_route})
+	set_tests_properties(test_c1retry_blocked_${_c1retry_route} PROPERTIES TIMEOUT 60)
+endforeach()
+endif()
+
+# SP8DIAG: constructed installed-list owners, no renderer or GL context.
+if(BUILD_TESTING)
+add_executable(test_sp8_dl_diag tests/test_sp8_dl_diag.c)
+target_link_libraries(test_sp8_dl_diag cavex_test_core cavex_test_world
+	cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT}
+	ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_sp8_dl_diag PRIVATE source third_party)
+set_target_properties(test_sp8_dl_diag PROPERTIES C_STANDARD 99)
+target_compile_options(test_sp8_dl_diag PRIVATE -UNDEBUG)
+add_test(NAME test_sp8_dl_diag COMMAND test_sp8_dl_diag)
+add_test(NAME test_sp8_diag_collector
+	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sp8_diag_collector.py)
+add_test(NAME test_sp8_refusal_summary
+	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sp8_refusal_summary.py)
+endif()
+
+# B5SIDE: upstream is synthetic data on a fake card; never launch its bytes.
+if(BUILD_TESTING)
+add_test(NAME test_upstream_side_by_side
+	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_upstream_side_by_side.py)
+set_tests_properties(test_upstream_side_by_side PROPERTIES TIMEOUT 180 LABELS "cw_tools")
+endif()
+
+# SP8RETAIN: real checkpoint/autosave preflight must not duplicate root images.
+if(BUILD_TESTING)
+add_executable(test_sp8_retain_preflight tests/test_sp8_retain_preflight.c)
+target_include_directories(test_sp8_retain_preflight PRIVATE source third_party tests)
+target_link_libraries(test_sp8_retain_preflight
+	cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input
+	${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_link_options(test_sp8_retain_preflight PRIVATE
+	-Wl,--wrap=nbt_parse_retained -Wl,--wrap=nbt_parse_compressed_retained
+	-Wl,--wrap=nbt_parse_borrowed)
+target_compile_options(test_sp8_retain_preflight PRIVATE -UNDEBUG)
+set_target_properties(test_sp8_retain_preflight PROPERTIES C_STANDARD 99)
+add_test(NAME test_sp8_retain_preflight COMMAND test_sp8_retain_preflight)
+set_tests_properties(test_sp8_retain_preflight PROPERTIES TIMEOUT 180)
+endif()
+
+# SP8RETAIN2: observe shared lease lifetimes in the real save sequence.
+if(BUILD_TESTING)
+target_link_options(test_sp8_retain_preflight PRIVATE
+	-Wl,--wrap=buffer_pool_acquire -Wl,--wrap=buffer_free)
+endif()
+
+# HARNESSEND: recorded clean EOF versus B11 link death, offline TCP reader.
+if(BUILD_TESTING AND Python3_EXECUTABLE)
+add_test(NAME test_telemetry_normal_end COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_telemetry_normal_end.py)
+set_tests_properties(test_telemetry_normal_end PROPERTIES TIMEOUT 120)
+endif()
+
+# ENDRECORDS: saturated completion, dead sender and actual main cadence.
+if(BUILD_TESTING AND Python3_EXECUTABLE)
+add_test(NAME test_endrecords COMMAND ${Python3_EXECUTABLE}
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_endrecords.py
+ --bin $<TARGET_FILE:test_hw_telemetry> --cc ${CMAKE_C_COMPILER})
+set_tests_properties(test_endrecords PROPERTIES TIMEOUT 60)
+endif()
+
+# CHURNCOLLECT: verbatim real-Wii wire replay through the live collector parser.
+if(BUILD_TESTING AND Python3_EXECUTABLE)
+add_test(NAME test_churncollect COMMAND ${Python3_EXECUTABLE}
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_churncollect.py)
+set_tests_properties(test_churncollect PROPERTIES TIMEOUT 120)
+endif()
+
+# TESTDISK: automatic observer captures must not accumulate across CTest runs.
+if(BUILD_TESTING AND Python3_EXECUTABLE)
+add_test(NAME test_observer_tmp_cleanup COMMAND ${Python3_EXECUTABLE} -I
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_observer_tmp_cleanup.py)
+set_tests_properties(test_observer_tmp_cleanup PROPERTIES LABELS cw_tools TIMEOUT 60)
+endif()
+# /TESTDISK
+
+# TRACEKEEP: retain previous-boot sender evidence in its owning run.
+if(BUILD_TESTING AND Python3_EXECUTABLE)
+add_test(NAME test_file_previous_tel_trace COMMAND ${Python3_EXECUTABLE} -I
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_file_previous_tel_trace.py)
+set_tests_properties(test_file_previous_tel_trace PROPERTIES LABELS cw_tools TIMEOUT 60)
+endif()
+# /TRACEKEEP
+
+# ROBOTESCAPE-SP8: real notch and ordinary robot input/physics only.
+if(BUILD_TESTING AND Python3_EXECUTABLE)
+add_executable(test_sp8_input_gate tests/test_sp8_input_gate.c)
+target_include_directories(test_sp8_input_gate PRIVATE source third_party)
+target_link_libraries(test_sp8_input_gate cavex_test_core cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+set_target_properties(test_sp8_input_gate PROPERTIES C_STANDARD 99)
+target_compile_options(test_sp8_input_gate PRIVATE -UNDEBUG)
+add_test(NAME test_sp8_input_gate COMMAND test_sp8_input_gate)
+add_test(NAME test_robot_no_route_collector COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_robot_no_route_collector.py)
+endif()
+# /ROBOTESCAPE-SP8
+
+# HBDUP
+if(BUILD_TESTING AND Python3_EXECUTABLE)
+add_test(NAME test_hbdup_collector COMMAND ${Python3_EXECUTABLE}
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hbdup_collector.py)
+set_tests_properties(test_hbdup_collector PROPERTIES TIMEOUT 120)
+add_test(NAME test_server_time_stall_collector COMMAND ${Python3_EXECUTABLE}
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_server_time_stall_collector.py)
+set_tests_properties(test_server_time_stall_collector PROPERTIES TIMEOUT 300)
+endif()
+# /HBDUP
+
+# C15 MEMDIAG, including the FRAG2 replay (no BLQ dependency).
+if(BUILD_TESTING)
+add_executable(test_frag2_replay
+ source/cNBT/buffer.c source/cNBT/nbt_loading.c source/cNBT/nbt_parsing.c
+ source/cNBT/nbt_treeops.c source/cNBT/nbt_util.c tests/test_frag2_replay.c)
+target_compile_definitions(test_frag2_replay PRIVATE PLATFORM_PC)
+target_compile_options(test_frag2_replay PRIVATE -UNDEBUG)
+target_include_directories(test_frag2_replay PRIVATE source third_party)
+target_link_libraries(test_frag2_replay ZLIB::ZLIB m)
+target_link_options(test_frag2_replay PRIVATE
+ -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+set_target_properties(test_frag2_replay PROPERTIES C_STANDARD 99)
+add_test(NAME test_frag2_replay COMMAND test_frag2_replay)
+set_tests_properties(test_frag2_replay PROPERTIES TIMEOUT 180)
+add_executable(test_memdiag tests/test_memdiag.c)
+target_include_directories(test_memdiag PRIVATE source)
+target_compile_options(test_memdiag PRIVATE -UNDEBUG)
+add_test(NAME test_memdiag COMMAND test_memdiag)
+if(Python3_EXECUTABLE)
+add_test(NAME test_frag2_hooks COMMAND ${Python3_EXECUTABLE}
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_frag2_hooks.py --cc ${CMAKE_C_COMPILER})
+add_test(NAME test_memdiag_collector COMMAND ${Python3_EXECUTABLE}
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memdiag_collector.py)
+# TRAVEL-FIX: travel_present rows: healthy / frozen verdict, never graded.
+add_test(NAME test_travel_present_collector COMMAND ${Python3_EXECUTABLE}
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_travel_present_collector.py)
+set_tests_properties(test_travel_present_collector PROPERTIES TIMEOUT 60)
+add_test(NAME test_memdiag_wii COMMAND ${Python3_EXECUTABLE}
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memdiag_wii.py --cc ${CMAKE_C_COMPILER})
+set_tests_properties(test_frag2_hooks test_memdiag_collector test_memdiag_wii PROPERTIES TIMEOUT 60)
+endif()
+endif()
+
+# C20 MEMDIAG frame-tail and recorded B16 sender replay.
+if(BUILD_TESTING AND Python3_EXECUTABLE)
+add_test(NAME test_memdiag_frame COMMAND ${Python3_EXECUTABLE}
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memdiag_frame.py --exe $<TARGET_FILE:test_hw_telemetry>)
+set_tests_properties(test_memdiag_frame PROPERTIES TIMEOUT 180)
+endif()
+
+# MAPOB
+if(BUILD_TESTING)
+add_executable(test_map_overbudget tests/test_map_overbudget.c)
+# Test includes the real map_fill.c with a controlled provider/clock; reuse all
+# other pooled objects, without linking a second definition of map_fill.
+target_sources(test_map_overbudget PRIVATE "$<FILTER:$<TARGET_OBJECTS:cavex_test_core>,EXCLUDE,map_fill[.]c[.](obj|o)$>")
+target_link_libraries(test_map_overbudget cavex_test_world cavex_test_tickq cavex_test_input ${CMAKE_THREAD_LIBS_INIT} ZLIB::ZLIB glfw GLEW::GLEW OpenGL::GL m)
+target_include_directories(test_map_overbudget PRIVATE source third_party tests)
+target_compile_definitions(test_map_overbudget PRIVATE ${CAVEX_TEST_ENGINE_DEFINES})
+target_compile_options(test_map_overbudget PRIVATE -UNDEBUG)
+set_target_properties(test_map_overbudget PROPERTIES C_STANDARD 99)
+add_test(NAME test_map_overbudget COMMAND test_map_overbudget)
+if(Python3_EXECUTABLE)
+add_test(NAME test_map_overbudget_collector COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_map_overbudget_collector.py)
+endif()
+endif()
+# /MAPOB
+# MEM1HOLES: dlmalloc MEM1 hole walk (synthetic newlib layouts) + read-out tool.
+add_executable(test_mem1_holes tests/test_mem1_holes.c)
+target_include_directories(test_mem1_holes PRIVATE source)
+target_compile_options(test_mem1_holes PRIVATE -UNDEBUG)
+add_test(NAME test_mem1_holes COMMAND test_mem1_holes)
+if(Python3_EXECUTABLE)
+add_test(NAME test_mem1_holes_tools COMMAND ${Python3_EXECUTABLE}
+ ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mem1_holes_tools.py)
+set_tests_properties(test_mem1_holes_tools PROPERTIES TIMEOUT 60)
+endif()
+# CCACHE-FILEPATH: CMake < 3.19 has no DEFER; tag the tests here instead (see
+# _cw_tests_source_dir_env near include(CTest)). Keep this block LAST.
+if(CMAKE_VERSION VERSION_LESS 3.19)
+	_cw_tests_source_dir_env()
 endif()

@@ -28,10 +28,13 @@
 struct entity; // pointer-only (was transitive via world.h->camera.h pre-split)
 
 struct camera;
-void gutil_clouds_owned(mat4 view_matrix, float brightness, const struct camera* camera, ptime_t now);
+/* Once per unpaused client tick (Minecraft.runTick:1138-1139). The partial
+ * is shared by every viewport and held while paused. */
+void gutil_cloud_tick(void);
+void gutil_clouds_owned(mat4 view_matrix, float brightness, const struct camera* camera, float partial);
 void gutil_sky_box_owned(mat4 view_matrix, float celestial_angle, vec3 color_top,
 	vec3 color_bottom, const struct camera* camera);
-void gutil_clouds(mat4 view_matrix, float brightness);
+void gutil_clouds(mat4 view_matrix, float brightness, float partial);
 void gutil_sky_box(mat4 view_matrix, float celestial_angle, vec3 color_top,
 				   vec3 color_bottom);
 void gutil_block_selection(mat4 view_matrix, struct block_info* this);

@@ -66,17 +66,26 @@ static uint8_t getTextureIndex(struct block_info* this, enum side side) {
 static bool onItemPlace(struct server_local* s, struct server_player* actor, struct item_data* it,
 						struct block_info* where, struct block_info* on,
 						enum side on_side) {
-	if(!blocks[on->block->type] || blocks[on->block->type]->can_see_through)
-		return false;
-
+	/* Beta 1.7.3 BlockLadder.canPlaceBlockAt:66-67 accepts any normal
+	 * cube wall. onBlockPlaced:70-88 starts at meta0, trying +Z,-Z,+X,-X
+	 * in that order with INDEPENDENT (meta==0 || face==...) checks.
+	 * A snow side0 selects the first wall; a supported explicit face can
+	 * override it. Never test the clicked snow as the mounting block. */
+	static const int dx[] = {0, 0, 1, -1};
+	static const int dz[] = {1, -1, 0, 0};
+	static const enum side faces[] = {
+		SIDE_FRONT, SIDE_BACK, SIDE_LEFT, SIDE_RIGHT};
 	int metadata = 0;
-	switch(on_side) {
-		case SIDE_LEFT: metadata = 4; break;
-		case SIDE_RIGHT: metadata = 5; break;
-		case SIDE_FRONT: metadata = 2; break;
-		case SIDE_BACK: metadata = 3; break;
-		default: return false;
+	for(unsigned i = 0; i < 4; i++) {
+		struct block_data mount;
+		if((metadata == 0 || on_side == faces[i])
+		   && server_world_get_block(block_world(s), where->x + dx[i],
+			   where->y, where->z + dz[i], &mount)
+		   && block_is_normal_cube(mount.type))
+			metadata = i + 2;
 	}
+	if(!metadata)
+		return false;
 
 	server_world_set_block(block_world(s), where->x, where->y, where->z,
 						   (struct block_data) {
@@ -102,11 +111,9 @@ static bool onItemPlace(struct server_local* s, struct server_player* actor, str
 //
 //
 //
-// isBlockNormalCube's C proxy here is the SAME "solid mount face" predicate
-// this file's own onItemPlace already gates placement on two screens up
-// (!blocks[type] || can_see_through) -- reusing it means a ladder legally
-// placed against a wall can never immediately pop itself off, and a ladder
-// that survives can never be resting on something onItemPlace would refuse.
+// Use the same Beta isBlockNormalCube predicate as placement, including
+// spawners (normal cubes despite their transparent rendering), so a legally
+// mounted ladder survives later neighbour changes. BlockLadder:94-107.
 static void onNeighbourBlockChange(struct server_local* s,
 								   struct block_info* info) {
 	uint8_t meta = info->block->metadata;
@@ -115,19 +122,19 @@ static void onNeighbourBlockChange(struct server_local* s,
 
 	if(meta == 2 && server_world_get_block(block_world(s), info->x, info->y,
 										   info->z + 1, &nb)
-	   && blocks[nb.type] && !blocks[nb.type]->can_see_through)
+	   && block_is_normal_cube(nb.type))
 		has_support = true;
 	if(meta == 3 && server_world_get_block(block_world(s), info->x, info->y,
 										   info->z - 1, &nb)
-	   && blocks[nb.type] && !blocks[nb.type]->can_see_through)
+	   && block_is_normal_cube(nb.type))
 		has_support = true;
 	if(meta == 4 && server_world_get_block(block_world(s), info->x + 1, info->y,
 										   info->z, &nb)
-	   && blocks[nb.type] && !blocks[nb.type]->can_see_through)
+	   && block_is_normal_cube(nb.type))
 		has_support = true;
 	if(meta == 5 && server_world_get_block(block_world(s), info->x - 1, info->y,
 										   info->z, &nb)
-	   && blocks[nb.type] && !blocks[nb.type]->can_see_through)
+	   && block_is_normal_cube(nb.type))
 		has_support = true;
 
 	if(!has_support) {

@@ -90,14 +90,9 @@ bool map_data_scan_stripe_selected(int32_t pixel_x,
 
 bool map_data_scan_should_update(enum world_dim world_dimension,
 								 int8_t map_dimension) {
-	// CODESTYLE 1.6's house-style compound precondition assert
-	// (`assert(w && dimension >= -1 && dimension <= 0);`, server_world.c:202)
-	// applied to BOTH dimension values this function takes -- server_world.c
-	// bounds-checks its own `enum world_dim` parameter the same way rather
-	// than trusting the static type, since nothing stops a caller widening a
-	// stray int into one.
-	assert(world_dimension >= -1 && world_dimension <= 0
-		   && map_dimension >= -1 && map_dimension <= 0);
+	// RetroMCP src_original MapData.java:23-24 accepts any saved byte;
+	// ItemMap.java:40-41 compares it without restricting the map dimension.
+	assert(world_dimension >= -1 && world_dimension <= 0);
 	// [740c583: ItemMap.updateMapData] Scan only in the map's dimension.
 	// Java sign-extends the saved dimension byte for the comparison.
 	// Narrowing world_dimension here instead is lossless because the

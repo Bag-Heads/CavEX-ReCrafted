@@ -1,0 +1,24 @@
+OUTPUT C:\tmp\cavex-jobs\fix012-1104\walkerfix\rebind-20261107T083822-c9cauldw
+PHASE configure
+PASS configure
+PHASE native build
+BUILT C:\tmp\cavex-jobs\fix012-1104\walkerfix\rebind-20261107T083822-c9cauldw\native-build\test_soak_r5_walk.exe
+PASS native build
+PHASE S1/S2 exact replay
+PASS S1/S2 exact replay
+PHASE S3 live handoff
+PASS S3 live handoff
+PHASE S3 full replay
+BUILT C:\tmp\cavex-jobs\fix012-1104\walkerfix\rebind-20261107T083822-c9cauldw\s3-build\test_soak_r5_walk.exe
+PASS S3 full replay
+PASS binding/readback s1-42
+PASS binding/readback s2-42
+PASS binding/readback s3-42
+Traceback (most recent call last):
+  File "C:\FixtureUser\Desktop\Testfill\repo-analysis\CaveWii_v2\tools\rebind_soak_routes.py", line 161, in <module>
+    main()
+    ~~~~^^
+  File "C:\FixtureUser\Desktop\Testfill\repo-analysis\CaveWii_v2\tools\rebind_soak_routes.py", line 151, in main
+    os.replace(pointer, JOB/'rebind-current.json')
+    ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [WinError 5] Access is denied: 'C:\\tmp\\cavex-jobs\\fix012-1104\\walkerfix\\rebind-20261107T083822-c9cauldw\\current.json' -> 'C:\\tmp\\cavex-jobs\\fix012-1104\\walkerfix\\rebind-current.json'

@@ -114,6 +114,9 @@ static void assert_chunk_matches(const struct server_chunk* got,
 }
 
 int main(void) {
+    mem1_churn_diag_enable(true);
+    struct mem1_churn entry[MEM1_CHURN_SITES], final[MEM1_CHURN_SITES];
+    mem1_churn_snapshot(entry);
 	test_fixture_dir("test_region_multichunk_tmp", s_fixture_TMP_WORLD, sizeof s_fixture_TMP_WORLD);
 	MKDIR(TMP_WORLD);
 	MKDIR(test_fixture_join(TMP_WORLD, "/region"));
@@ -156,6 +159,10 @@ int main(void) {
 	assert(region_archive_destroy(&ra));
 	assert(region_archive_create(&ra, level, 0, 0, WORLD_DIM_OVERWORLD));
 
+	struct mem1_churn churn_before[MEM1_CHURN_SITES], churn_after[MEM1_CHURN_SITES];
+	mem1_churn_snapshot(churn_before);
+	uint32_t parse_before[2], parse_after[2];
+	nbt_mem1_parse_stats(parse_before);
 	// --- region_archive_get_chunk (the world-load hot path) -----------------
 	region_archive_io_stats_reset();
 	for(int k = 0; k < N_CHUNKS; k++) {
@@ -191,6 +198,13 @@ int main(void) {
 		assert(bytes_read > 0);
 	}
 
+	mem1_churn_snapshot(churn_after);
+	nbt_mem1_parse_stats(parse_after);
+	assert(parse_after[0] > parse_before[0] && parse_after[1] > parse_before[1]);
+	assert(churn_after[MEM1_CHURN_RECORD].allocs - churn_before[MEM1_CHURN_RECORD].allocs == N_CHUNKS);
+	assert(churn_after[MEM1_CHURN_RECORD].frees - churn_before[MEM1_CHURN_RECORD].frees == N_CHUNKS);
+	assert(churn_after[MEM1_CHURN_RECORD].requested - churn_before[MEM1_CHURN_RECORD].requested >= N_CHUNKS * 4096u);
+
 	// --- region_archive_get_block_ids_metadata (portal search / respawn) ---
 	// This path's payload still streams through region_block_reader's bounded
 	// 1KB window on purpose (MEM1-bounded reader, see region_archive.c) -- only
@@ -224,6 +238,13 @@ int main(void) {
 	for(int k = 0; k < N_CHUNKS; k++)
 		free_write_chunk(&written[k]);
 	assert(region_archive_destroy(&ra));
+    mem1_churn_snapshot(final);
+    assert(final[MEM1_CHURN_ZLIB].allocs > entry[MEM1_CHURN_ZLIB].allocs);
+    assert(final[MEM1_CHURN_ZLIB].allocs - entry[MEM1_CHURN_ZLIB].allocs ==
+        final[MEM1_CHURN_ZLIB].frees - entry[MEM1_CHURN_ZLIB].frees);
+    assert(final[MEM1_CHURN_REGION_FILE].allocs > entry[MEM1_CHURN_REGION_FILE].allocs);
+    assert(final[MEM1_CHURN_REGION_FILE].allocs - entry[MEM1_CHURN_REGION_FILE].allocs ==
+        final[MEM1_CHURN_REGION_FILE].frees - entry[MEM1_CHURN_REGION_FILE].frees);
 	string_clear(level);
 	remove(test_fixture_join(TMP_WORLD, "/region/r.0.0.mcr"));
 	printf("test_region_multichunk_read_equiv: %d chunks, coalesced-read "

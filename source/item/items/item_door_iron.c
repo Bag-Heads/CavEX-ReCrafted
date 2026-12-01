@@ -56,12 +56,16 @@ static bool onItemPlace(struct server_local* s, struct server_player* actor, str
 	// dispatch applies, and the idiom item_sign_post.c already re-applies so
 	// the function stays correct when called directly). A missing block entry
 	// (id 0) is air.
-	if(where->block && where->block->type != 0 && blocks[where->block->type]
+	// Beta BlockDoor.canPlaceBlockAt + Block.canPlaceBlockAt:471-474:
+	// snow (Material:23 ground cover) may occupy either door cell.
+	if(where->block && where->block->type != 0
+	   && where->block->type != BLOCK_SNOW && blocks[where->block->type]
 	   && !blocks[where->block->type]->place_ignore)
 		return false;
 	if(!server_world_get_block(block_world(s), where->x, where->y + 1, where->z, &blk))
 		return false;
-	if(blk.type != 0 && blocks[blk.type] && !blocks[blk.type]->place_ignore)
+	if(blk.type != 0 && blk.type != BLOCK_SNOW && blocks[blk.type]
+	   && !blocks[blk.type]->place_ignore)
 		return false;
 	if(!blocks[on->block->type]) return false;
 
@@ -152,10 +156,18 @@ static bool onItemPlace(struct server_local* s, struct server_player* actor, str
 	if(block_place_obstructed_for(s, actor, &upper_info))
 		return false;
 
-	server_world_set_block(block_world(s), where->x, where->y, where->z, blk2);
-
+	/* Beta ItemDoor:62-67 holds World.editingBlocks across BOTH writes,
+	 * then notifies lower and upper. Otherwise upper snow loses its support
+	 * after the first write, clears itself and breaks the incomplete door. */
+	struct server_world* w = block_world(s);
+	bool was_editing = w->editing_blocks;
+	w->editing_blocks = true;
+	server_world_set_block(w, where->x, where->y, where->z, blk2);
 	blk2.metadata |= 8;
-	server_world_set_block(block_world(s), where->x, where->y + 1, where->z, blk2);
+	server_world_set_block(w, where->x, where->y + 1, where->z, blk2);
+	w->editing_blocks = was_editing;
+	notifyNeighbours_from(s, where->x, where->y, where->z, BLOCK_DOOR_IRON);
+	notifyNeighbours_from(s, where->x, where->y + 1, where->z, BLOCK_DOOR_IRON);
 	return true;
 }
 

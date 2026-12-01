@@ -166,7 +166,7 @@ class RealGuiImportTests(unittest.TestCase):
         with patch("pack_helper.gui.messagebox.showerror") as notice:
             self.run_import()
         notice.assert_called_once()
-        self.assertIn("not found", notice.call_args.args[1])
+        self.assertIn("Put CavEX on the SD card first", notice.call_args.args[1])
         self.assertIn("could not finish", self.app.status.get())
         self.assertEqual(self.app.source.get(), str(self.texture))
         self.assertEqual(self.app.sd.get(), str(self.game))

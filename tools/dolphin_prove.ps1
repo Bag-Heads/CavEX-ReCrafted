@@ -49,8 +49,8 @@ $ErrorActionPreference = 'Stop'
 $DOLPHIN  = "$env:USERPROFILE\Desktop\Tools\Dolphin\stable-2603\Dolphin-x64\Dolphin.exe"
 $USERDIR  = "$env:USERPROFILE\Desktop\Tools\Dolphin\cavewii_v2-fresh-user"
 $SYNCROOT = "$USERDIR\Load\WiiSDSync"
-$BOOTDOL  = "$SYNCROOT\apps\CavEX\boot.dol"
-$SDCONFIG = "$SYNCROOT\config.json"
+$BOOTDOL  = "$SYNCROOT\apps\cavex-recrafted\boot.dol"
+$SDCONFIG = "$SYNCROOT\apps\cavex-recrafted\config.json"
 $SDRAW    = "$USERDIR\Load\WiiSD.raw"
 $GFXINI   = "$USERDIR\Config\GFX.ini"
 $VERDICT  = $VerdictFile
@@ -166,7 +166,7 @@ Copy-Item -Path $ConfigJson -Destination $SDCONFIG -Force
 Write-Host "staged config: $ConfigJson -> $SDCONFIG"
 
 Write-Host 'sweeping stale proof files from the SD sync root:'
-Remove-StaleProof $SYNCROOT
+Remove-StaleProof (Join-Path $SYNCROOT "apps/cavex-recrafted")
 
 # ---- 3. GFX.ini: real EFB->RAM readback (else screenshots come back black) -
 Set-IniSectionValues $GFXINI 'Hacks' ([ordered]@{

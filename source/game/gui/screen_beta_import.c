@@ -22,7 +22,7 @@
  * NEVER BLOCKS. Every frame the update asks the worker for a snapshot
  * (beta_import_poll, non-blocking) and the render draws it, so the main loop
  * keeps presenting frames and sending heartbeats for the whole import; the
- * worker alone touches the SD card.
+ * worker alone touches the selected device.
  *
  * Composition: the Texture Packs screen's approved canvas (640x480 centred,
  * scaled by height/480) -- heading at 32,22, the paper panel at 32,86
@@ -38,6 +38,7 @@
  *   pointer on the button or the footer    the same action, one-press rule
  *                                          of gutil_menu_activate_decide. */
 
+#include "../../util.h"
 #include "screen_beta_import.h"
 
 #include "../../graphics/gfx_settings.h"
@@ -53,7 +54,7 @@
 #include <string.h>
 
 #define BIS_PACK_NAME "Beta 1.7.3"
-#define BIS_MAX_LINES 4
+#define BIS_MAX_LINES 8 /* results: last baseline 318, inside the paper panel */
 
 /* Canvas numbers (pixels on the 640x480 canvas). The heading, panel, button
  * and footer are screen_texturepacks.c's TP_* values. */
@@ -92,6 +93,10 @@ static bool s_selector_called, s_selector_ok;
 static bool s_pointer_available;
 static float s_pointer_x, s_pointer_y, s_pointer_angle;
 static struct gutil_menu_focus s_focus;
+enum screen_beta_import_view screen_beta_import_observe(bi_progress* progress) {
+	if(progress) *progress = s_progress;
+	return s_view;
+}
 static enum gutil_menu_origin s_origin;
 /* The lines render draws, rebuilt by the update (never in render). */
 static char s_title[64];
@@ -166,7 +171,8 @@ static bool bis_footer_row(int width, int height, struct gutil_hint_row* row) {
 	struct input_player_frame prompts;
 	input_prompt_frame(0, &prompts);
 	const struct gutil_hint_item item = {
-		{bis_footer_button()}, 1, bis_button_label(), 0, true};
+		{bis_footer_button()}, 1,
+		bis_running() ? "Cancel" : "OK  Help: docs/beta_sounds_help.md", 0, true};
 	return gutil_hint_row_layout(&prompts, 0, 0, width, height, false,
 								 GUTIL_HINT_ALIGN_CENTRE, &item, 1, row);
 }
@@ -207,10 +213,10 @@ static bool bis_hit(struct screen_beta_import_rect r, float x, float y) {
 
 /* Word-wrap `text` into the remaining line slots at the status font, so a long
  * plain sentence ("No sounds found: put your .minecraft resources folder in
- * sd:/beta/resources to add them.") is shown whole instead of cut off. */
+ * <root>/beta/resources to add them.") is shown whole instead of cut off. */
 static void bis_add_wrapped(const char* text, int width_px, int font) {
 	const char* p = text;
-	while(*p && s_line_count < BIS_MAX_LINES) {
+	while(*p && s_line_count < (bis_running() ? 4 : BIS_MAX_LINES)) {
 		while(*p == ' ')
 			p++;
 		if(!*p)
@@ -275,6 +281,12 @@ static void bis_compose(int width, int height) {
 	s_line_count = 0;
 	s_bar_permille = -1;
 	const bi_progress* p = &s_progress;
+	if(!bis_running()) {
+		char summary[96];
+		snprintf(summary, sizeof(summary), "Textures found: %s | %d sounds imported",
+			p->textures_found ? "yes" : "no", p->sounds_count);
+		bis_add_wrapped(summary, text_w, font);
+	}
 	switch(s_view) {
 		case SCREEN_BETA_IMPORT_RUNNING:
 		case SCREEN_BETA_IMPORT_CANCELLING: {
@@ -302,31 +314,63 @@ static void bis_compose(int width, int height) {
 		case SCREEN_BETA_IMPORT_DONE: {
 			snprintf(s_title, sizeof(s_title), "Beta 1.7.3 imported");
 			bool sounds = p->sounds_imported && p->sounds_count > 0;
+			bool kept = p->sounds_kept > 0; /* IMPORT-KEEP-SOUNDS */
 			char line[112];
-			if(s_selector_ok && sounds)
-				snprintf(line, sizeof(line),
-						 "Beta 1.7.3 textures and %d sounds are now active.",
-						 p->sounds_count);
-			else if(s_selector_ok)
-				snprintf(line, sizeof(line),
-						 "Beta 1.7.3 textures are now active.");
+			if(s_selector_ok)
+				snprintf(line, sizeof(line), "Beta 1.7.3 %s are now active.",
+						 sounds && !kept ? "textures and sounds" : "textures");
 			else
 				snprintf(line, sizeof(line),
 						 "Textures%s imported. Pick Beta 1.7.3 in the list, "
 						 "then Apply Pack.",
 						 sounds ? " and sounds" : "");
 			bis_add_wrapped(line, text_w, font);
-			if(!sounds)
-				bis_add_wrapped("No sounds found: put your .minecraft resources "
-								"folder in sd:/beta/resources to add them.",
+			if(p->sounds_skipped_memory > 0) {
+				snprintf(line, sizeof(line),
+					"%d sounds were skipped: the Wii ran out of memory. Your jar is fine.",
+					p->sounds_skipped_memory);
+				bis_add_wrapped(line, text_w, font);
+			}
+			/* Kept (IMPORT-KEEP-SOUNDS): the old pack's sound files were carried
+			 * into the new pack. Not "active": audio applies after this screen. */
+			if(kept && sounds)
+				bis_add_wrapped("New sounds imported. Your other existing Beta "
+								"sounds were kept.", text_w, font);
+			else if(kept)
+				bis_add_wrapped("Textures imported. Your existing Beta sounds were kept.",
 								text_w, font);
+			else if(!sounds && p->sounds_skipped_memory > 0)
+				bis_add_wrapped(
+					"No sounds fit in memory. Your jar is fine. "
+					"Import again, or use the PC Pack Helper.", text_w, font);
+			else if(!sounds && p->sounds_skipped_memory == 0)
+				bis_add_wrapped(
+					storage_message(
+						"Sounds aren't inside the jar. Copy only .minecraft/resources "
+						"(about 50 MB) to sd:/apps/cavex-recrafted/beta/.minecraft/resources",
+						"Sounds aren't inside the jar. Copy only .minecraft/resources "
+						"(about 50 MB) to usb:/apps/cavex-recrafted/beta/.minecraft/resources"),
+					text_w, font);
+			/* IMPORT-SAFE: the previous pack is never deleted; say where it is. */
+			if(p->archived[0]) {
+				snprintf(line, sizeof(line),
+						 "Your previous pack was kept as texturepacks/%.31s.",
+						 p->archived);
+				bis_add_wrapped(line, text_w, font);
+			}
 			break;
 		}
 		case SCREEN_BETA_IMPORT_FAILED:
 			snprintf(s_title, sizeof(s_title), "The import didn't work");
-			bis_add_wrapped(p->msg[0] ? p->msg : "Something went wrong.",
+			bis_add_wrapped(p->msg[0] ? p->msg :
+				"The import stopped before it finished. "
+				"Check the card has free space, then try again.",
 							text_w, font);
-			bis_add_wrapped("Your texture pack was not changed.", text_w, font);
+			/* IMPORT-SAFE: when the old pack is still in its archive (install and
+			 * roll-back both failed) the message above names it instead. */
+			if(!p->archived[0])
+				bis_add_wrapped("Your texture pack was not changed.", text_w,
+								font);
 			break;
 		case SCREEN_BETA_IMPORT_CANCELLED:
 			snprintf(s_title, sizeof(s_title), "Import cancelled");
@@ -378,7 +422,7 @@ void screen_beta_import_open(void) {
 			s_view = SCREEN_BETA_IMPORT_FAILED;
 			s_progress.state = BI_FAILED;
 			snprintf(s_progress.msg, sizeof(s_progress.msg),
-					 "The import couldn't start.");
+					 "The import couldn't start. Go back and try again.");
 		}
 	}
 	screen_set(&screen_beta_import);
@@ -476,7 +520,7 @@ static void bis_update(struct screen* s, float dt) {
 static void bis_render2D(struct screen* s, int width, int height) {
 	(void)s;
 	struct bis_canvas c = bis_canvas_of(width, height);
-	if(!fep_backdrop(width, height, 90))
+	if(!fep_backdrop(width, height, FEP_BACKDROP_WASH_MENU))
 		gutil_bg();
 
 	gutil_text(bis_x(&c, BIS_HEAD_X), bis_d(&c, BIS_HEAD_Y),

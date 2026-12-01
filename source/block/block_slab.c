@@ -114,7 +114,7 @@ static size_t getDroppedItem(struct block_info* this, struct item_data* it,
 }
 
 struct block block_slab = {
-	.name = "Slab",
+	.name = "Stone Slab",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,

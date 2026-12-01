@@ -210,6 +210,8 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 	assert(e && s);
 
 	glm_vec3_copy(e->pos, e->pos_old);
+	/* EntityFireball.java:62 -> Entity.java:168-198,543-545. */
+	const bool in_water = server_local_splash_tick(s, e, &e->base_was_in_water);
 	if(e->pos[1] < -64.0F)
 		return true; // Entity.onEntityUpdate:222-224, before fireball motion
 
@@ -290,17 +292,8 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 		}
 	}
 
-	/* Beta tail: motion += acceleration, then drag. NO gravity. Water picks
-	 * the 0.8 drag (foot-cell probe, the egg's convention). */
-	float drag = FIREBALL_AIR_DRAG;
-	{
-		struct block_data foot;
-		if(server_world_get_block(block_world(s), (w_coord_t)floorf(e->pos[0]),
-								  (w_coord_t)floorf(e->pos[1]),
-								  (w_coord_t)floorf(e->pos[2]), &foot)
-		   && (foot.type == BLOCK_WATER_FLOW || foot.type == BLOCK_WATER_STILL))
-			drag = FIREBALL_WATER_DRAG;
-	}
+	/* EntityFireball.java:157-169: cached isInWater, accel, then drag. */
+	float drag = in_water ? FIREBALL_WATER_DRAG : FIREBALL_AIR_DRAG;
 	e->vel[0] = (e->vel[0] + e->data.fireball.accel[0]) * drag;
 	e->vel[1] = (e->vel[1] + e->data.fireball.accel[1]) * drag;
 	e->vel[2] = (e->vel[2] + e->data.fireball.accel[2]) * drag;
@@ -328,6 +321,10 @@ void entity_fireball(uint32_t id, struct entity* e, bool server, void* world,
 	entity_default_init(e, server, world);
 	entity_set_size(e, FIREBALL_BBOX_SIZE, FIREBALL_BBOX_SIZE, 0.0F);
 	e->id = id;
+	if(server) {
+		struct server_world* w = world;
+		entity_lifetime_rng_seed(&e->gameplay_rng, w->seed, w->dimension, id);
+	}
 	e->type = ENTITY_FIREBALL;
 	e->name = "Fireball";
 	e->tick_server = entity_server_tick;

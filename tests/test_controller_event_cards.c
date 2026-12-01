@@ -170,7 +170,8 @@ static void test_battery_pointer_join_cards(void) {
 	hold(gc, (struct input_identity) {true, INPUT_CAT_GAMECUBE}, 0, 300);
 	assert(input_inventory_join_request(&inv, gc, at(400)));
 	count = cards(0, false, 400, card, 8);
-	assert(!strcmp(card[count - 1].text, "Joining Player 2..."));
+	/* UI card 12 r3: the locked heading, inside the pre-admission notice. */
+	assert(!strcmp(card[count - 1].text, "Joining as Player 2"));
 	assert(!strcmp(card[count - 1].action_cancel, "Cancel"));
 	assert(!card[count - 1].action_confirm[0]);
 	assert(card[count - 1].picture == CONTROLLER_PICTURE_GAMECUBE);

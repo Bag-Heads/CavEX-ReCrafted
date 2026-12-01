@@ -67,6 +67,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -474,8 +475,9 @@ static void ref_remote_counter(struct ref_model* m, uint32_t id,
 
 /* EntityPlayer.addMountedMovementStat's rail rule [design 1.1 row 11]: the
  * origin is set on the first mounted move after a reset and NOT tested on that
- * same event; every later one compares the squared integer block distance
- * against 1000. */
+ * same event; every later one tests Beta's getSqDistanceTo, which returns
+ * the ROOT [ChunkCoordinates.java:64-70]: 1000 blocks, i.e. a squared
+ * integer distance >= 1000000 (PR-ACH-MONSTER). */
 static void ref_rail(struct ref_model* m, int32_t x, int32_t y, int32_t z) {
 	if(!m->ride_valid) {
 		m->ride_valid = true;
@@ -487,7 +489,7 @@ static void ref_rail(struct ref_model* m, int32_t x, int32_t y, int32_t z) {
 	int64_t dx = (int64_t)m->rx - (int64_t)x;
 	int64_t dy = (int64_t)m->ry - (int64_t)y;
 	int64_t dz = (int64_t)m->rz - (int64_t)z;
-	if(dx * dx + dy * dy + dz * dz >= 1000)
+	if(dx * dx + dy * dy + dz * dz >= 1000000) /* sqrt >= 1000 blocks */
 		ref_award(m, 11, 1u);
 }
 
@@ -575,6 +577,13 @@ static void ref_apply(struct ref_model* m, const struct game_event* ev) {
 			 * qualifying fall [design 1.1 row 15, R2 MED 5]. */
 			if(ev->u.fall.f > 5.0F)
 				ref_award(m, 15, 1u);
+			/* STATS-PARITY r2: the same landing reaches the rider's
+			 * EntityPlayer.fall (Entity.fall:528-530 -> EntityPlayer.java:
+			 * 783-785): `f >= 2.0F` -> (int)Math.round((double)f * 100D),
+			 * written here as Java's floor(x + 0.5) on the double. */
+			if(ev->u.fall.f >= 2.0F)
+				ref_general(m, 2002u,
+					(uint64_t)(int64_t)floor((double)ev->u.fall.f * 100.0 + 0.5));
 			break;
 		case GE_JUMPED: ref_general(m, 2010u, 1u); break;
 		case GE_DROPPED: ref_general(m, 2011u, 1u); break;
@@ -591,7 +600,10 @@ static void ref_apply(struct ref_model* m, const struct game_event* ev) {
 			if(ev->sub < GE_MOUNT_KIND_COUNT)
 				ref_general(m, REF_MOUNT_STAT[ev->sub],
 							(uint64_t)ev->u.ride.cm);
-			if(ev->sub == GE_MOUNT_MINECART)
+			/* STATS-PARITY r2: onARail is an Achievement, which an online
+			 * client never awards itself (EntityClientPlayerMP.addStat:
+			 * 148-155): the rail rule is the local column's only. */
+			if(ev->sub == GE_MOUNT_MINECART && m->column == STATS_COLUMN_LOCAL)
 				ref_rail(m, ev->u.ride.x, ev->u.ride.y, ev->u.ride.z);
 			break;
 		case GE_RIDE_END:
@@ -974,11 +986,11 @@ static void scenario_rail_cross_and_return(void) {
 	sc->n = 0;
 	sc_rail_spine(sc, SLOT_LOCAL);
 	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 0, 0, 0, 5)); /* origin */
-	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 32, 0, 0, 5)); /* 1024 */
-	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 5, 0, 0, 5));	 /* 25   */
-	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 0, 0, 0, 5));	 /* 0    */
-	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 40, 0, 0, 5)); /* 1600 */
-	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 33, 0, 0, 5)); /* 1089 */
+	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 1000, 0, 0, 5)); /* 1000 */
+	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 5, 0, 0, 5));	   /* 5    */
+	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 0, 0, 0, 5));	   /* 0    */
+	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 1300, 0, 0, 5)); /* 1300 */
+	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 1001, 0, 0, 5)); /* 1001 */
 	run_both(sc, "(i) rail threshold crossing then return", 0u);
 	assert(stats_counter_total(&prof(SLOT_LOCAL)->ach[11]) == 3u);
 	printf("PASS (i) rail threshold crossing then return -- onARail = 3 of 6 "
@@ -993,10 +1005,10 @@ static void scenario_rail_mixed(void) {
 	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 0, 0, 0, 3)); /* origin */
 	int expect = 0;
 	for(int i = 0; i < 40; i++) {
-		int32_t x = (i % 2) ? 4 : 31; /* 16 < 1000, 961 < 1000 ... */
-		int32_t y = (i % 2) ? 0 : 20; /* 961 + 400 = 1361 >= 1000   */
+		int32_t x = (i % 2) ? 4 : 990; /* 4 blocks: no; ...           */
+		int32_t y = (i % 2) ? 0 : 200; /* 990^2 + 200^2 >= 1000^2: yes */
 		sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, x, y, 0, 3));
-		if((int64_t)x * x + (int64_t)y * y >= 1000)
+		if((int64_t)x * x + (int64_t)y * y >= 1000000)
 			expect++;
 	}
 	run_both(sc, "(ii) mixed qualifying/non-qualifying rail ticks", 0u);
@@ -1017,21 +1029,21 @@ static void scenario_dismount_remount(void) {
 	sc_rail_spine(sc, SLOT_LOCAL);
 	/* ride 1: cross. */
 	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 0, 0, 0, 4));
-	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 32, 0, 0, 4)); /* award */
+	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 1000, 0, 0, 4)); /* award */
 	/* dismount, then ride 2 from a FAR AWAY origin: without the reset the
-	 * first tick of ride 2 would be 100^2 from the old origin and award. */
+	 * first tick of ride 2 would be 3000 blocks from the old origin. */
 	sc_add(sc, SLOT_LOCAL, ev_kind(GE_RIDE_END, GE_AUTH_CLIENT,
 								   GE_MOUNT_MINECART));
-	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 100, 0, 0, 4));
-	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 105, 0, 0, 4)); /* 25 */
+	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 3000, 0, 0, 4));
+	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 3005, 0, 0, 4)); /* 5 */
 	/* Walk off. The MOVE is now just a distance counter; the reset comes from
 	 * the non-riding tick that Beta emits whether or not the player moved --
 	 * so this pair also proves the move alone no longer resets anything. */
 	sc_add(sc, SLOT_LOCAL, ev_move(GE_MOVED, GE_AUTH_CLIENT, GE_MOVE_WALK, 7));
 	sc_add(sc, SLOT_LOCAL, ev_tick(GE_TICK_NOT_RIDING));
-	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 200, 0, 0, 4));
-	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 205, 0, 0, 4)); /* 25 */
-	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 240, 0, 0, 4)); /* aw */
+	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 6000, 0, 0, 4));
+	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 6005, 0, 0, 4)); /* 5 */
+	sc_add(sc, SLOT_LOCAL, ev_ride(GE_MOUNT_MINECART, 7005, 0, 0, 4)); /* aw */
 	run_both(sc, "(iii) dismount / remount / walk off", 0u);
 	assert(stats_counter_total(&prof(SLOT_LOCAL)->ach[11]) == 2u);
 	printf("PASS (iii) dismount/remount -- onARail = 2 of 7 ride ticks across "
@@ -1281,9 +1293,10 @@ static struct game_event gen_event(uint32_t* st, enum ach_bind_mode mode,
 											 + GE_MOUNT_MINECART
 										 : GE_TICK_NOT_RIDING));
 		case 12: {
-			int32_t x = (int32_t)rnd_below(st, 81u) - 40;
+			/* x25 keeps the draws and spans the 1000-block threshold. */
+			int32_t x = ((int32_t)rnd_below(st, 81u) - 40) * 25;
 			int32_t y = (int32_t)rnd_below(st, 21u) - 10;
-			int32_t z = (int32_t)rnd_below(st, 81u) - 40;
+			int32_t z = ((int32_t)rnd_below(st, 81u) - 40) * 25;
 			return ev_ride(GE_MOUNT_MINECART, x, y, z,
 						   (int32_t)rnd_below(st, 20u) + 1);
 		}

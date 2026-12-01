@@ -43,6 +43,10 @@ def grade(lines):
         # build pin (the selftest default would reject the real build stamp)
         c = collector.Collector(collector._selftest_args(
             out, RUN_ID, "perf_stress_5m", expected_build="", duration=0))
+        # This historical tape predates the census lifecycle. Isolate the
+        # window-budget component (as the death-fixture adaptation below does),
+        # not full-run acceptance; current production replay rejects its tail.
+        c.completion_tail_required = False
         for line in lines:
             if c.done:
                 break

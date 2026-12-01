@@ -285,10 +285,24 @@ struct cfg {
 	/* menus */
 	bool pause_never_opens;
 	bool leave_never_ends;
+	/* LEAVE-CONFIRM: the scripted game's "Leave game?" box */
+	bool leave_without_asking; /* the row leaves at once (the old game) */
+	bool confirm_never_opens;  /* the row does nothing */
+	bool confirm_focus_stuck;  /* LEFT never reaches "Leave game" */
+	bool drop_session_before_answer; /* the session dies while the box is up */
 	bool title_never;
 	bool rejoin_title_stuck;
 	int rejoin_title_start_row; /* 0: bottom Quit; 2: middle Options */
 	bool rejoin_setup_stuck;
+	/* MP-ENDPOINT-SERVERS: the session latch. gen1_latch: the leave latches
+	 * mp_end 2 "remote closed the socket, closing" (what FABLE-REJOIN saw).
+	 * end2_code != 0: the rejoin's connect never logs in and latches this
+	 * code + end2_reason; end2_live_first: a live, unended session is seen
+	 * on the connect screen for 10 s first (a real TCP connect timing out). */
+	bool gen1_latch;
+	uint32_t end2_code;
+	const char* end2_reason;
+	bool end2_live_first;
 	/* post-rejoin state */
 	int dim_delta;
 	float post_dx, post_dy;
@@ -331,6 +345,7 @@ struct rec {
 };
 
 struct world {
+	unsigned confirm_opens, confirm_answers; /* LEAVE-CONFIRM */
 	struct cfg c;
 	struct mpp_state st;
 	struct mpp_obs obs;
@@ -462,7 +477,19 @@ struct world {
 	unsigned attack_after_support_loss;
 	/* flags */
 	bool snapped_post;
+	/* MP-ENDPOINT-SERVERS session latch */
+	uint32_t mp_end;
+	bool mp_live;
+	char mp_end_reason[48];
+	uint32_t end_at_ms;
 };
+
+static void c67_latch(struct world* w, uint32_t code, const char* reason) {
+	w->mp_end = code;
+	w->mp_live = false;
+	snprintf(w->mp_end_reason, sizeof(w->mp_end_reason), "%s",
+			 reason ? reason : "");
+}
 
 static struct world W;
 
@@ -713,6 +740,10 @@ static void world_timers(struct world* w) {
 		w->at_rest = true;
 		w->rest_again_ms = 0;
 	}
+	if(w->end_at_ms && w->now_ms >= w->end_at_ms) {
+		c67_latch(w, w->c.end2_code, w->c.end2_reason);
+		w->end_at_ms = 0;
+	}
 	uint32_t delay = w->want_gen == 1 ? w->c.ready_delay_ms : w->c.ready_delay2_ms;
 	if(w->joining && w->now_ms - w->join_t0_ms >= delay) {
 		w->joining = false;
@@ -801,8 +832,9 @@ static void world_timers(struct world* w) {
 			w->x += 40.0f; /* a server correction, far past MPP_TELEPORT_BLOCKS */
 		}
 	}
-	if(w->c.drop_session_in_pause_leave
-	   && w->st.phase == MPP_PH_PAUSE_LEAVE && w->remote_session) {
+	if(((w->c.drop_session_in_pause_leave && w->st.phase == MPP_PH_LEAVE_YES)
+		|| (w->c.drop_session_before_answer
+			&& w->st.phase == MPP_PH_LEAVE_CONFIRM)) && w->remote_session) {
 		w->remote_session = false;
 		w->screen = MPP_SCREEN_TITLE;
 		w->focus = MPP_FOCUS_OTHER;
@@ -843,6 +875,9 @@ static void fill_obs(struct world* w) {
 	o->body_ticking = w->body_ticking;
 	o->screen = w->screen;
 	o->focus = w->focus;
+	o->mp_end = w->mp_end;
+	o->mp_live = w->mp_live;
+	memcpy(o->mp_end_reason, w->mp_end_reason, sizeof(o->mp_end_reason));
 	o->install_gen = w->install_gen;
 	o->timeout_admits = w->admits;
 	o->fault = w->fault;
@@ -1335,6 +1370,12 @@ static void apply_out(struct world* w) {
 			else
 				col = (col + 8) % 9;
 			w->focus_slot = grid_slot(row, col);
+		} else if(w->screen == MPP_SCREEN_LEAVE_CONFIRM) {
+			/* "Leave game" left, "Back" (where the box opens) right */
+			if((edge & MPP_ACT_GUI_LEFT) && !w->c.confirm_focus_stuck)
+				w->focus = MPP_FOCUS_CONFIRM_LEAVE;
+			else if(edge & MPP_ACT_GUI_RIGHT)
+				w->focus = MPP_FOCUS_OTHER;
 		} else if(w->screen == MPP_SCREEN_PAUSE) {
 			if(++w->pause_row >= 2)
 				w->focus = MPP_FOCUS_PAUSE_DISCONNECT;
@@ -1358,9 +1399,28 @@ static void apply_out(struct world* w) {
 			do_click(w);
 		else if(w->screen == MPP_SCREEN_PAUSE
 				&& w->focus == MPP_FOCUS_PAUSE_DISCONNECT
-				&& !w->c.leave_never_ends) {
+				&& !w->c.leave_without_asking) {
+			/* LEAVE-CONFIRM: the row opens the box, on its safe answer */
+			if(!w->c.confirm_never_opens) {
+				w->screen = MPP_SCREEN_LEAVE_CONFIRM;
+				w->focus = MPP_FOCUS_OTHER;
+				w->confirm_opens++;
+			}
+		} else if(w->screen == MPP_SCREEN_LEAVE_CONFIRM
+				  && w->focus != MPP_FOCUS_CONFIRM_LEAVE) {
+			w->screen = MPP_SCREEN_PAUSE; /* "Back": the menu again */
+			w->focus = MPP_FOCUS_PAUSE_DISCONNECT;
+		} else if(((w->screen == MPP_SCREEN_LEAVE_CONFIRM
+					&& w->focus == MPP_FOCUS_CONFIRM_LEAVE)
+				   || (w->screen == MPP_SCREEN_PAUSE
+					   && w->focus == MPP_FOCUS_PAUSE_DISCONNECT))
+				  && !w->c.leave_never_ends) {
+			if(w->screen == MPP_SCREEN_LEAVE_CONFIRM)
+				w->confirm_answers++;
 			w->remote_session = false;
 			w->body_torn_down = true;
+			if(w->c.gen1_latch)
+				c67_latch(w, 2u, "remote closed the socket, closing");
 			/* what the real glue reports for an absent body (review B17 H3):
 			 * mpp_fill_body returns early and health stays the memset 0 */
 			w->body_ticking = false;
@@ -1392,6 +1452,20 @@ static void apply_out(struct world* w) {
 			w->login_armed = false;
 			w->world_loaded = false;
 			w->body_ticking = false;
+			if(w->c.end2_code) {
+				w->joining = false; /* the connect never reaches a server */
+				if(w->c.end2_live_first) {
+					w->mp_live = true;
+					w->mp_end = 0;
+					w->mp_end_reason[0] = '\0';
+					w->end_at_ms = w->now_ms + 10000u;
+				} else
+					c67_latch(w, w->c.end2_code, w->c.end2_reason);
+			} else if(w->c.gen1_latch) {
+				w->mp_live = true; /* the new session replaces the latch */
+				c67_latch(w, 0u, "");
+				w->mp_live = true;
+			}
 		}
 	}
 	w->prev_actions = a;
@@ -1963,13 +2037,18 @@ static void case_latches(void) {
 	run_cfg(&c);
 	expect_fail(&W, "walk", "fault latch", "fault latch");
 
-	/* the same drop during MPP_PH_PAUSE_LEAVE is the NORMAL exit */
+	/* the same drop once "Leave game" is being answered is the NORMAL exit */
 	memset(&c, 0, sizeof(c));
 	c.drop_session_in_pause_leave = true;
 	run_cfg(&c);
 	assert(W.st.phase == MPP_PH_OK);
 	assert(has_mark(&W, "disconnected"));
 	assert(!has_mark(&W, "fail"));
+	/* LEAVE-CONFIRM: ...but not while the box still waits for its answer */
+	memset(&c, 0, sizeof(c));
+	c.drop_session_before_answer = true;
+	run_cfg(&c);
+	expect_fail(&W, "leave_confirm", "session lost", "drop before the answer");
 
 	printf("PASS (b1) latches: health 0 / death screen / session lost / fault "
 		   "all fail by name; a PAUSE_LEAVE drop does not\n");
@@ -2216,7 +2295,7 @@ static void case_menu_budgets(void) {
 	memset(&c, 0, sizeof(c));
 	c.leave_never_ends = true;
 	run_cfg(&c);
-	expect_fail(&W, "pause_leave", "leave row never ended the session",
+	expect_fail(&W, "leave_yes", "Leave game answer never ended the session",
 				"leave");
 
 	memset(&c, 0, sizeof(c));
@@ -2237,6 +2316,73 @@ static void case_menu_budgets(void) {
 
 	printf("PASS (b5) menu budgets: pause, the at-rest snapshot gate, leave, "
 		   "title and both rejoin screens fail by name\n");
+}
+
+/* MP-ENDPOINT-SERVERS: a rejoin that dialled a dead address fails fast, by
+ * name, with the session's own reason -- never "world never became ready"
+ * after the 120 s READY budget (FABLE-REJOIN #13/#14). */
+static void c67_expect_fast(const char* diag, const char* where) {
+	expect_fail(&W, "ready", diag, where);
+	assert(W.st.gen == 2u);
+	uint32_t waited = W.st.now_ms - W.st.rejoin_t0_ms;
+	if(waited >= 20000u) {
+		printf("  !! %s: failed only after %u ms\n", where, (unsigned)waited);
+		assert(0 && "fail-fast must not wait out the READY budget");
+	}
+	assert(body_has(last_mark(&W, "fail")->body, diag));
+}
+
+static void case_rejoin_connect_fail_fast(void) {
+	struct cfg c;
+
+	/* the B39 shape: gen-1 leave latch, then a 10 s TCP timeout to the stale
+	 * card address */
+	memset(&c, 0, sizeof(c));
+	c.gen1_latch = true;
+	c.end2_code = 4u;
+	c.end2_reason = "connect -116 to 192.168.4.33:25565";
+	c.end2_live_first = true;
+	run_cfg(&c);
+	c67_expect_fast("connect failed: connect -116 to 192.168.4.33:25565",
+					"timeout after a live attempt");
+
+	/* an instant refusal: never seen live, but a NEW latch */
+	memset(&c, 0, sizeof(c));
+	c.gen1_latch = true;
+	c.end2_code = 4u;
+	c.end2_reason = "connect -111 to 10.0.0.9:1";
+	run_cfg(&c);
+	c67_expect_fast("connect failed: connect -111 to 10.0.0.9:1",
+					"instant refusal");
+
+	/* reason text is JSON-safe in the marker */
+	memset(&c, 0, sizeof(c));
+	c.gen1_latch = true;
+	c.end2_code = 1u;
+	c.end2_reason = "Kicked \"x\\y\"";
+	c.end2_live_first = true;
+	run_cfg(&c);
+	c67_expect_fast("connect failed: Kicked ?x?y?", "quote/backslash");
+
+	/* the gen-1 leave latch alone never trips it: a good rejoin still passes */
+	memset(&c, 0, sizeof(c));
+	c.gen1_latch = true;
+	run_cfg(&c);
+	if(W.st.phase != MPP_PH_OK)
+		dump(&W, "stale latch + good rejoin");
+	assert(W.st.phase == MPP_PH_OK);
+
+	/* a new latch identical to the stale one, never seen live: no evidence
+	 * it is new, so the READY budget still decides (named, as before) */
+	memset(&c, 0, sizeof(c));
+	c.gen1_latch = true;
+	c.end2_code = 2u;
+	c.end2_reason = "remote closed the socket, closing";
+	run_cfg(&c);
+	expect_fail(&W, "ready", "world never became ready", "identical latch");
+
+	printf("PASS (C67) rejoin connect failure fails fast with mp_end_reason; "
+		   "the gen-1 leave latch never trips it\n");
 }
 
 static void case_verify_and_caps(void) {
@@ -3663,6 +3809,54 @@ static void case_clock_wrap(void) {
 
 /* ---- (g) snapshot fidelity and the at-rest gate -------------------------- */
 
+/* LEAVE-CONFIRM (maintainer ruling 2026-11-23): the leave is TWO answers.
+ * The robot presses the Leave game row once (the box opens on "Back"), moves
+ * LEFT to "Leave game", presses once, and only then may the session end. */
+static void case_leave_confirm(void) {
+	struct cfg c;
+	memset(&c, 0, sizeof(c));
+	run_cfg(&c);
+	assert(W.st.phase == MPP_PH_OK && has_mark(&W, "disconnected"));
+	assert(W.confirm_opens == 1 && W.confirm_answers == 1
+		   && "the robot did not answer the Leave game? box exactly once");
+	/* the phases, in order */
+	world_init(&W, &c);
+	run_to_phase(&W, MPP_PH_PAUSE_LEAVE);
+	assert(!mpp_done(&W.st) && W.remote_session && W.screen == MPP_SCREEN_PAUSE);
+	run_to_phase(&W, MPP_PH_LEAVE_CONFIRM);
+	assert(!mpp_done(&W.st) && W.remote_session
+		   && W.screen == MPP_SCREEN_LEAVE_CONFIRM && W.focus == MPP_FOCUS_OTHER
+		   && "the box is up on its safe answer and the session is alive");
+	run_to_phase(&W, MPP_PH_LEAVE_YES);
+	assert(!mpp_done(&W.st) && W.remote_session
+		   && W.focus == MPP_FOCUS_CONFIRM_LEAVE && W.confirm_answers == 0);
+	run_to_phase(&W, MPP_PH_TITLE);
+	assert(!W.remote_session && W.confirm_answers == 1);
+	assert(!strcmp(mpp_phase_name(MPP_PH_LEAVE_CONFIRM), "leave_confirm")
+		   && !strcmp(mpp_phase_name(MPP_PH_LEAVE_YES), "leave_yes"));
+	/* a game that leaves without asking fails the run */
+	memset(&c, 0, sizeof(c));
+	c.leave_without_asking = true;
+	run_cfg(&c);
+	expect_fail(&W, "pause_leave", "session lost", "left without asking");
+	/* the row does nothing */
+	memset(&c, 0, sizeof(c));
+	c.confirm_never_opens = true;
+	run_cfg(&c);
+	expect_fail(&W, "pause_leave", "leave row never opened the Leave game? box",
+				"no box");
+	/* the confirming answer cannot be reached */
+	memset(&c, 0, sizeof(c));
+	c.confirm_focus_stuck = true;
+	run_cfg(&c);
+	expect_fail(&W, "leave_confirm", "focus never reached the Leave game answer",
+				"stuck focus");
+	assert(W.confirm_answers == 0 && W.remote_session);
+	puts("PASS LEAVE-CONFIRM: row -> box (session alive) -> LEFT -> Leave game "
+		 "-> title; a leave without the box, a missing box and an unreachable "
+		 "answer each fail the run by name");
+}
+
 static void case_snapshot_fidelity(void) {
 	struct cfg c;
 	memset(&c, 0, sizeof(c));
@@ -3787,6 +3981,7 @@ int main(void) {
 	case_build_budgets();
 	case_inventory_budgets();
 	case_menu_budgets();
+	case_rejoin_connect_fail_fast();
 	case_verify_and_caps();
 	case_marker_overflow();
 	case_skips();
@@ -3815,6 +4010,7 @@ int main(void) {
 	case_anti_cheat();
 	case_press_hygiene();
 	case_clock_wrap();
+	case_leave_confirm();
 	case_snapshot_fidelity();
 	case_snapshot_at_rest();
 	case_settle_before_snapshot();

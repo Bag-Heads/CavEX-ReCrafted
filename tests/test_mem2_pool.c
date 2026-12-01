@@ -930,11 +930,24 @@ static void test_shrink_concurrent(void) {
 				   shrink_carve, &s_sh_heap);
 	for(unsigned k = 0; k < SH_KEEP; k++)
 		assert(mem2_pool_grow(&s_sh_pool));
+	/* Scheduler overlap alone need not exhaust the boot slabs. Hold enough
+	 * live tenants to force growth, then let the workers churn before drain. */
+	void* held[SH_KEEP * MEM2_POOL_SLAB_SLOTS + 1];
+	for(unsigned i = 0; i < sizeof held / sizeof held[0]; i++) {
+		held[i] = sh_alloc(&s_sh_pool);
+		assert(held[i]);
+		sh_fill(held[i], 9000u + i);
+	}
+	assert(mem2_pool_slabs(&s_sh_pool) > SH_KEEP);
 	pthread_t t[SH_THREADS];
 	for(unsigned i = 0; i < SH_THREADS; i++)
 		assert(pthread_create(&t[i], NULL, sh_worker, (void*)(uintptr_t)i) == 0);
 	for(unsigned i = 0; i < SH_THREADS; i++)
 		assert(pthread_join(t[i], NULL) == 0);
+	for(unsigned i = 0; i < sizeof held / sizeof held[0]; i++) {
+		assert(sh_check(held[i], 9000u + i));
+		(void)sh_free(&s_sh_pool, &s_sh_heap, held[i], true);
+	}
 	assert(s_sh_pool.used == 0);
 	sh_check_invariants(&s_sh_pool);
 	/* The heap holds exactly the chunks the pool still lists. */

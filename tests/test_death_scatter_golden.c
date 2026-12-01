@@ -449,11 +449,18 @@ static void run_first_refusal(void) {
 		check(memcmp(&s->rand_src, &world_before, sizeof(world_before)) == 0, msg);
 
 		/* (2) journaled planner: the PREPARED payload write is refused, the
-		 * whole death transaction rolls back */
-		make_world(s_world[2], k_dim[0], k_y[0]);
+		 * whole death transaction rolls back. Fixture: a fresh directory per
+		 * pass -- the servers here are never discarded, and the previous
+		 * pass's still holds its region files open (CKPT-DEATH R2, setup
+		 * only; maintainer 2026-11-14). */
+		static char s_journal_world[2][128];
+		test_fixture_dir(seeded ? "test_death_scatter_golden_j1"
+								: "test_death_scatter_golden_j0",
+						 s_journal_world[seeded], sizeof s_journal_world[seeded]);
+		make_world(s_journal_world[seeded], k_dim[0], k_y[0]);
 		s = calloc(1, sizeof(*s));
 		assert(s);
-		init_server(s, s_world[2], k_dim[0], k_y[0]);
+		init_server(s, s_journal_world[seeded], k_dim[0], k_y[0]);
 		s->player.entity_rand = (struct server_body_rand) {0};
 		if(seeded) {
 			jrand_set_seed(&s->player.entity_rand.r, 0x51EED);

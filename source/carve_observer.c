@@ -1088,7 +1088,7 @@ static bool stage_set(struct world* w, uint32_t tick, bool measuring,
 		"\"dl_live\":%" PRIu64 ",\"dl_ret\":%" PRIu64 ","
 		"\"dep\":%" PRIu64 ",\"dep_peak\":%" PRIu64 ","
 		"\"dep_gx\":%" PRIu64 ",\"dep_gx_peak\":%" PRIu64 ","
-		"\"mesh_static\":%zu,\"rpc_static\":%zu,\"light_heap\":%zu,"
+		"\"mesh_static\":%zu,\"rpc_static\":%zu,\"light_heap\":%zu,\"light_mem2\":%zu,"
 		"\"w5_col\":%" PRIu64 ",\"w6_far_slices_est\":%" PRIu64 ","
 		"\"w6_dl_n\":%" PRIu64 ",\"w6_slack\":%" PRIu64 ","
 		/* tel_drop: admission-FIFO refusals, reported HERE rather than in the
@@ -1159,8 +1159,10 @@ static bool stage_set(struct world* w, uint32_t tick, bool measuring,
 		obs.retained, obs.retained_gx, obs.gpu, obs.gpu_gx,
 		t.dl_live, t.dl_retired, t.departed, t.departed_peak, t.departed_gx, t.departed_gx_peak,
 		scratch, mesh_rpc + clin_census_static(),
-		w->lighting_updates.length * w->lighting_updates.element_size
-		+ w->lighting_flood_queue.length * w->lighting_flood_queue.element_size,
+		(w->lighting_updates.mem2 ? 0 : stack_storage_bytes(&w->lighting_updates))
+		+ (w->lighting_flood_queue.mem2 ? 0 : stack_storage_bytes(&w->lighting_flood_queue)),
+		(w->lighting_updates.mem2 ? stack_storage_bytes(&w->lighting_updates) : 0)
+		+ (w->lighting_flood_queue.mem2 ? stack_storage_bytes(&w->lighting_flood_queue) : 0),
 		t.full5, t.far6_slices, t.scaled_lists, t.scaled_slack,
 		hw_telemetry_observer_drop_count(),
 		obs.staged_skipped,

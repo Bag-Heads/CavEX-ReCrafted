@@ -50,7 +50,7 @@ static uint8_t g_width[256];
 
 static void init_widths(void) {
 	memset(g_width, 6, sizeof(g_width)); // arbitrary default ink width
-	g_width[(unsigned char) ' '] = 4;	  // matches gui_util's real space width
+	g_width[(unsigned char) ' '] = 3;	  // matches gui_util's real space width (Beta advance 4, PARITY-TEXT)
 	// 'X': width+1 == 8 == the fixed glyph cell size (GLYPH_CELL_PX), so a
 	// SINGLE 'X' line centers with pen_x0 == -4 exactly (total_width=8,
 	// -8/2=-4, no truncation ambiguity) -- the probe glyph for tests 2/4/5.
@@ -380,13 +380,13 @@ static void test_colour_codes(void) {
 		assert(c->r == 255 && c->g == 255 && c->b == 255);
 	}
 
-	// Width: R,e,d,W,h,i,t,e at 6+1 and one space at 4+1 = 61; codes add 0.
-	// pen_x0 = -61/2 = -30 (Java int division).
+	// Width: R,e,d,W,h,i,t,e at 6+1 and one space at 3+1 = 60 (Beta space
+	// advance 4, PARITY-TEXT; was 61); codes add 0. pen_x0 = -60/2 = -30.
 	float f = SIGN_TEXT_MODEL_SCALE;
 	float s = 0.016666668f * f;
 	assert(fabsf(verts[0].x - (0.5f - 30.0f * s)) < 1e-4f);
-	// 'W' starts after "Red " = 21 + 5 = 26 units.
-	assert(fabsf(verts[3 * 4].x - (0.5f + (-30.0f + 26.0f) * s)) < 1e-4f);
+	// 'W' starts after "Red " = 21 + 4 = 25 units (PARITY-TEXT; was 26).
+	assert(fabsf(verts[3 * 4].x - (0.5f + (-30.0f + 25.0f) * s)) < 1e-4f);
 }
 
 int main(void) {

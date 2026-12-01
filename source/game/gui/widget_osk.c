@@ -20,6 +20,7 @@
 #include "../../platform/input_owner.h"
 #include <assert.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../../graphics/gfx_settings.h"
@@ -98,6 +99,8 @@ void osk_reset_page(struct osk_state* o, char* buf, size_t buf_cap,
 	o->page = page;
 	o->row = 1;
 	o->col = 0;
+	o->rest = (struct osk_pointer_rest) {false, -1}; /* UI card 03 r2 */
+	o->inline_actions = OSK_INLINE_OFF;
 	/* Row 1 col 0 is a letter on the lower/upper pages but may be blank on a
 	 * sparse page; park on the first selectable cell instead of leaving the
 	 * cursor somewhere osk_activate would ignore. */
@@ -107,6 +110,20 @@ void osk_reset_page(struct osk_state* o, char* buf, size_t buf_cap,
 
 void osk_reset(struct osk_state* o, char* buf, size_t buf_cap, int beta_max) {
 	osk_reset_page(o, buf, buf_cap, beta_max, OSK_PAGE_LOWER);
+}
+
+/* UI card 03 r2: THE POINTER RULE's memory (widget_osk.h). */
+int osk_pointer_rest_step(struct osk_pointer_rest* r, bool valid, int key) {
+	assert(r);
+	bool was = r->valid;
+	int was_key = r->key;
+	r->valid = valid;
+	r->key = valid ? key : -1;
+	if(!valid)
+		return was ? OSK_REST_NONE : OSK_REST_DPAD; /* the loss frame: none */
+	/* valid now: the return frame (was == false) and a key the pointer only
+	 * just reached never type; only the same key as last frame does. */
+	return was && key >= 0 && key == was_key ? key : OSK_REST_NONE;
 }
 
 enum osk_event osk_feed_char(struct osk_state* o, char c) {
@@ -389,6 +406,152 @@ char osk_page_char(int page, int row, int col) {
 	return osk_pages[page][row][col];
 }
 
+/* ---- UI card 03: the ONE keyboard geometry (widget_osk.h) ---------------- */
+#define KB_COMPACT_SIDE_NUM 31 /* side column = w * 31 / 273 (62 of 546, Fable) */
+#define KB_COMPACT_SIDE_DEN 273
+static bool kb_compact(int size) {
+	return size == OSK_KB_COMPACT;
+}
+static int kb_key_h(int size) {
+	return size == OSK_KB_COMPACT ? OSK_KB_COMPACT_KEY_H
+		: size == OSK_KB_FULL20 ? OSK_KB20_KEY_H : OSK_KB_FULL_KEY_H;
+}
+int osk_kb_height(int size) {
+	if(size == OSK_KB_FULL20) /* tabs, 3 character rows, the utility row */
+		return OSK_KB20_UTIL_DY + OSK_KB20_UTIL_H;
+	/* full: tabs + 3 character rows + utility; compact: 3 rows + utility. */
+	int rows = kb_compact(size) ? 4 : 5;
+	return rows * kb_key_h(size) + (rows - 1) * OSK_KB_GAP;
+}
+static int kb_side_w(const struct osk_kb_frame* f) {
+	return f->w * KB_COMPACT_SIDE_NUM / KB_COMPACT_SIDE_DEN;
+}
+void osk_kb_grid_box(const struct osk_kb_frame* f, int* gx, int* gw) {
+	if(kb_compact(f->size)) {
+		*gx = f->x;
+		*gw = f->w - kb_side_w(f) - OSK_KB_GAP;
+		return;
+	}
+	if(f->size == OSK_KB_FULL20) {
+		*gw = OSK_KB20_GRID_W;
+		*gx = f->x + (f->w - *gw) / 2;
+		return;
+	}
+	*gw = f->w < OSK_KB_FULL_GRID_W ? f->w : OSK_KB_FULL_GRID_W;
+	*gx = f->x + (f->w - *gw) / 2;
+}
+/* Top of band row `band` (0..2 characters, 3 utility); full puts the tab row
+ * above the characters. */
+static int kb_band_y(const struct osk_kb_frame* f, int band) {
+	if(f->size == OSK_KB_FULL20)
+		return f->y + (band < 3 ? OSK_KB20_ROWS_DY + band * OSK_KB20_ROW_STEP
+								: OSK_KB20_UTIL_DY);
+	int pitch = kb_key_h(f->size) + OSK_KB_GAP;
+	return f->y + (kb_compact(f->size) ? band : band + 1) * pitch;
+}
+static void kb_col_edges(const struct osk_kb_frame* f, int c0, int c1,
+						 int* left, int* right) {
+	int gx, gw;
+	osk_kb_grid_box(f, &gx, &gw);
+	if(f->size == OSK_KB_FULL20) { /* fixed 50-px keys, 3 apart */
+		int pitch = OSK_KB20_KEY_W + OSK_KB20_KEY_GAP;
+		*left = gx + c0 * pitch;
+		*right = gx + c1 * pitch + OSK_KB20_KEY_W;
+		return;
+	}
+	int span = gw - (OSK_KB_COLUMNS - 1) * OSK_KB_GAP;
+	*left = gx + OSK_KB_GAP * c0 + span * c0 / OSK_KB_COLUMNS;
+	*right = gx + OSK_KB_GAP * c1 + span * (c1 + 1) / OSK_KB_COLUMNS;
+}
+bool osk_kb_span_bounds(const struct osk_kb_frame* f, int band, int c0, int c1,
+						struct gutil_button_bounds* out) {
+	if(!f || !out || band < 0 || band > 3 || c0 < 0 || c1 < c0
+	   || c1 >= OSK_KB_COLUMNS)
+		return false;
+	int l, r;
+	kb_col_edges(f, c0, c1, &l, &r);
+	*out = (struct gutil_button_bounds) {l, kb_band_y(f, band), r - l,
+		f->size == OSK_KB_FULL20 && band == 3 ? OSK_KB20_UTIL_H
+											  : kb_key_h(f->size)};
+	return true;
+}
+bool osk_kb_tab_bounds(const struct osk_kb_frame* f, int k,
+					   struct gutil_button_bounds* out) {
+	if(!f || !out || k < 0 || k >= OSK_KB_TABS_MAX)
+		return false;
+	if(kb_compact(f->size)) {
+		int side = kb_side_w(f);
+		*out = (struct gutil_button_bounds) {f->x + f->w - side,
+											 kb_band_y(f, k), side,
+											 kb_key_h(f->size)};
+		return true;
+	}
+	if(f->size == OSK_KB_FULL20) {
+		int gx, gw;
+		osk_kb_grid_box(f, &gx, &gw);
+		*out = (struct gutil_button_bounds) {gx + k * OSK_KB20_TAB_PITCH, f->y,
+			OSK_KB20_TAB_W, OSK_KB20_TAB_H};
+		return true;
+	}
+	int l, r;
+	kb_col_edges(f, 2 * k, 2 * k + 1, &l, &r);
+	*out = (struct gutil_button_bounds) {l, f->y, r - l, OSK_KB_FULL_KEY_H};
+	return true;
+}
+bool osk_kb_action_bounds(const struct osk_kb_frame* f, int side,
+						  struct gutil_button_bounds* out) {
+	if(!f || !out || f->size != OSK_KB_FULL || side < 0 || side > 1)
+		return false;
+	int l, r;
+	kb_col_edges(f, side ? 5 : 0, side ? 9 : 4, &l, &r);
+	*out = (struct gutil_button_bounds) {
+		l, f->y + osk_kb_height(OSK_KB_FULL) + OSK_KB_ACTION_GAP, r - l,
+		OSK_KB_ACTION_H};
+	return true;
+}
+/* UI card 03 r2: the in-world utility row with its inline action cells
+ * (widget_osk.h). Column spans per OSK_KB_CELL_*: with the case key (full
+ * chat) 0 | 1-3 | 4-5 | 6-7 | 8-9, without 0-2 | 3-5 | 6-7 | 8-9. */
+bool osk_kb_inline_bounds(const struct osk_kb_frame* f, bool with_case,
+						  int cell, struct gutil_button_bounds* out) {
+	static const int cc0[OSK_KB_CELL_COUNT] = {0, 1, 4, 6, 8};
+	static const int cc1[OSK_KB_CELL_COUNT] = {0, 3, 5, 7, 9};
+	static const int nc0[OSK_KB_CELL_COUNT] = {-1, 0, 3, 6, 8};
+	static const int nc1[OSK_KB_CELL_COUNT] = {-1, 2, 5, 7, 9};
+	if(!f || !out || cell < 0 || cell >= OSK_KB_CELL_COUNT)
+		return false;
+	if(f->size == OSK_KB_FULL20) {
+		/* r20: sized by the words (widget_osk.h). Space takes what is left,
+		 * and the case key's place too when there is none. */
+		if(cell == OSK_KB_CELL_CASE && !with_case)
+			return false;
+		int gx, gw, g = OSK_KB20_KEY_GAP;
+		osk_kb_grid_box(f, &gx, &gw);
+		int w[OSK_KB_CELL_COUNT] = {with_case ? OSK_KB20_CASE_W : 0, 0,
+			OSK_KB20_BACK_W, OSK_KB20_ACCEPT_W, OSK_KB20_CANCEL_W};
+		w[OSK_KB_CELL_SPACE] = gw - w[0] - w[2] - w[3] - w[4]
+			- g * (with_case ? 4 : 3);
+		int x = gx;
+		for(int k = with_case ? 0 : 1; k < cell; k++)
+			x += w[k] + g;
+		*out = (struct gutil_button_bounds) {x, f->y + OSK_KB20_UTIL_DY,
+			w[cell], OSK_KB20_UTIL_H};
+		return true;
+	}
+	bool c = with_case && f->size == OSK_KB_FULL;
+	int c0 = c ? cc0[cell] : nc0[cell], c1 = c ? cc1[cell] : nc1[cell];
+	return c0 >= 0 && osk_kb_span_bounds(f, 3, c0, c1, out);
+}
+const char* osk_kb_inline_label(int kind, int cell) {
+	switch(cell) {
+		case OSK_KB_CELL_SPACE: return "Space";
+		case OSK_KB_CELL_BACK: return "Backspace";
+		case OSK_KB_CELL_ACCEPT: return kind == OSK_INLINE_CHAT ? "Send" : "Done";
+		case OSK_KB_CELL_CANCEL: return "Cancel";
+		default: return "";
+	}
+}
+
 static const char* const sign_chars[OSK_PAGES]={
  [OSK_PAGE_LOWER]="qwertyuiopasdfghjkl;zxcvbnm,./",
  [OSK_PAGE_UPPER]="QWERTYUIOPASDFGHJKL;ZXCVBNM,./",
@@ -397,53 +560,164 @@ static const char* const sign_chars[OSK_PAGES]={
 };
 static const int sign_modes[]={OSK_PAGE_UPPER,OSK_PAGE_LOWER,OSK_PAGE_NUM,OSK_PAGE_SYMBOLS};
 static const char* const sign_mode_labels[]={"ABC","abc","123","#+="};
+static bool sign_letters(int page){return page==OSK_PAGE_LOWER||page==OSK_PAGE_UPPER;}
 static int sign_row_count(const struct osk_state* o,int row){
- if(row==0)return 4;
- if(row==4)return 2;
+ if(row==0)return o->kb20?3:4; /* r20: Letters | Numbers | Symbols */
+ if(row==4)return o->inline_actions?(o->kb20?5:4):2; /* r2: + Done/Send | Cancel inline; r20: + case (col 4) */
  int n=(int)strlen(sign_chars[o->page])-(row-1)*10;
  return n<=0?0:n<10?n:10;
 }
 void osk_sign_reset(struct osk_state* o,char* buf,size_t cap,int beta_max){
  assert(o&&buf&&cap);o->buf=buf;o->buf_cap=cap;o->beta_max=beta_max;
  o->page=OSK_PAGE_UPPER;o->row=1;o->col=0;
+ o->rest=(struct osk_pointer_rest){false,-1};o->inline_actions=OSK_INLINE_OFF; /* UI card 03 r2 */
+ o->kb20=0; /* DESIGN-BUILD 11-22 wave 2 */
+}
+/* r20: can the highlight rest here? The case key only on Letters. */
+static bool sign_selectable(const struct osk_state* o,int row,int col){
+ if(row<0||row>4||col<0||col>=sign_row_count(o,row))return false;
+ return !(o->kb20&&row==4&&col==4&&!sign_letters(o->page));
+}
+int osk_sign_row_count_for(const struct osk_state* o,int row){return o&&row>=0&&row<=4?sign_row_count(o,row):0;}
+bool osk_sign_key_enabled_for(const struct osk_state* o,int row,int col){return o&&sign_selectable(o,row,col);}
+int osk_sign20_tab(const struct osk_state* o){return o?osk_chat_tab_of_page(o->page):0;}
+static int sign20_page(const struct osk_state* o,int tab){
+ return tab==1?OSK_PAGE_NUM:tab==2?OSK_PAGE_SYMBOLS:(o->kb20&OSK_SIGN20_UPPER)?OSK_PAGE_UPPER:OSK_PAGE_LOWER;
+}
+void osk_sign20_set(struct osk_state* o,bool on){
+ assert(o);
+ if(on==(o->kb20!=0))return;
+ if(on){
+  o->kb20=OSK_SIGN20_ON|(o->page==OSK_PAGE_LOWER?0:OSK_SIGN20_UPPER);
+  if(o->row==0)o->col=osk_chat_tab_of_page(o->page);
+ } else {
+  o->kb20=0;
+  if(o->row==0)o->col=osk_sign_keyset_of_page(o->page);
+  else if(o->row==4&&o->col>=sign_row_count(o,4))o->col=0;
+ }
 }
 char osk_sign_page_char(int page,int row,int col){
  if(page<0||page>=OSK_PAGES||row<1||row>3||col<0||col>=10)return 0;
  size_t at=(size_t)(row-1)*10+col;
  return at<strlen(sign_chars[page])?sign_chars[page][at]:0;
 }
-bool osk_sign_key_bounds(int ox,int oy,int width,bool compact,int row,int col,struct gutil_button_bounds* out){
+/* UI card 03: the shared keyboard (osk_kb_*). Row 0 = key-set tabs, 1..3 =
+ * characters, 4 = the utility row (Space = columns 0..4, Backspace = 5..9;
+ * r2 inline: Space | Backspace | Done/Send | Cancel, osk_kb_inline_bounds). */
+static bool sign_bounds(int ox,int oy,int width,bool compact,bool inl,bool k20,int row,int col,struct gutil_button_bounds* out){
  if(!out||row<0||row>4)return false;
- int cols=row==0?4:row==4?2:10;if(col<0||col>=cols)return false;
- int gap=compact?2:4,rh=compact?25:28,usable=width-(cols-1)*gap;
- int x0=ox+col*gap+col*usable/cols,x1=ox+col*gap+(col+1)*usable/cols;
- *out=(struct gutil_button_bounds){x0,oy+row*(rh+gap),x1-x0,rh};return true;
+ k20=k20&&!compact; /* the r20 keyboard belongs to the FULL layout */
+ int cols=row==0?(k20?3:4):row==4?(inl?(k20?5:4):2):10;if(col<0||col>=cols)return false;
+ struct osk_kb_frame f={ox,oy,width,compact?OSK_KB_COMPACT:k20?OSK_KB_FULL20:OSK_KB_FULL};
+ /* r20: the case key (col 4) is the row's first cell, then the inline four */
+ if(row==4&&inl&&k20)return osk_kb_inline_bounds(&f,true,col==4?OSK_KB_CELL_CASE:OSK_KB_CELL_SPACE+col,out);
+ if(row==0)return osk_kb_tab_bounds(&f,col,out);
+ if(row==4&&inl)return osk_kb_inline_bounds(&f,false,OSK_KB_CELL_SPACE+col,out);
+ if(row==4)return osk_kb_span_bounds(&f,3,col?5:0,col?9:4,out);
+ return osk_kb_span_bounds(&f,row-1,col,col,out);
+}
+bool osk_sign_key_bounds(int ox,int oy,int width,bool compact,int row,int col,struct gutil_button_bounds* out){
+ return sign_bounds(ox,oy,width,compact,false,false,row,col,out);
+}
+bool osk_sign_key_bounds_for(const struct osk_state* o,int ox,int oy,int width,bool compact,int row,int col,struct gutil_button_bounds* out){
+ return o&&sign_bounds(ox,oy,width,compact,o->inline_actions!=OSK_INLINE_OFF,o->kb20!=0,row,col,out);
 }
 static void sign_step_col(struct osk_state* o,int dir){int n=sign_row_count(o,o->row);if(n)o->col=(o->col+dir+n)%n;}
+/* Compact (side column): the nearest key in the pressed direction, from the
+ * drawn rectangles (front_move's rule: vertical = nearest row, then nearest
+ * centre; horizontal = same row only). Edges stop. Geometry is translation-
+ * invariant, so a frame at the origin decides for every pane. */
+static void sign_step_geom(struct osk_state* o,int width,bool compact,int dx,int dy){
+ struct gutil_button_bounds here;
+ if(!osk_sign_key_bounds_for(o,0,0,width,compact,o->row,o->col,&here))return;
+ int best_r=-1,best_c=-1;long score=0x7FFFFFFFL;
+ for(int row=0;row<5;row++)for(int col=0;col<sign_row_count(o,row);col++){
+  struct gutil_button_bounds r;
+  if((row==o->row&&col==o->col)||!sign_selectable(o,row,col)||!osk_sign_key_bounds_for(o,0,0,width,compact,row,col,&r))continue;
+  int vx=(r.x*2+r.width)-(here.x*2+here.width),vy=r.y-here.y;
+  if((dx&&(vy||vx*dx<=0))||(dy&&vy*dy<=0))continue;
+  long cost=dy?(long)abs(vy)*2048+abs(vx):abs(vx);
+  if(cost<score){score=cost;best_r=row;best_c=col;}
+ }
+ if(best_r>=0){o->row=best_r;o->col=best_c;}
+}
+int osk_sign_keyset_of_page(int page){
+ for(int k=0;k<4;k++)if(sign_modes[k]==page)return k;
+ return 0;
+}
+bool osk_sign_keyset_step(struct osk_state* o,int dir){
+ assert(o);
+ if(!dir)return false;
+ if(o->kb20){ /* r20: Letters | Numbers | Symbols, Letters in its remembered case */
+  int t=osk_chat_tab_of_page(o->page)+(dir<0?-1:1);
+  if(t<0||t>2)return true;
+  o->page=sign20_page(o,t);
+  if(o->row==0)o->col=t;
+  else {int n=sign_row_count(o,o->row);if(!n){o->row=4;o->col=0;}else if(o->col>=n)o->col=n-1;
+   if(!sign_selectable(o,o->row,o->col))o->col=0;}
+  return true;
+ }
+ int k=osk_sign_keyset_of_page(o->page)+(dir<0?-1:1);
+ if(k<0||k>3)return true; /* consumed: one set per press, stops at the ends */
+ o->page=sign_modes[k];
+ if(o->row==0)o->col=k;
+ else {int n=sign_row_count(o,o->row);if(!n){o->row=4;o->col=0;}else if(o->col>=n)o->col=n-1;}
+ return true;
+}
+bool osk_sign_route_keyset(struct osk_state* o,int dir){
+ assert(o);
+ return o->row==0&&osk_sign_keyset_step(o,dir);
+}
 static void sign_step_row(struct osk_state* o,int dir){
  int old=sign_row_count(o,o->row),row=o->row;
  do row=(row+dir+5)%5;while(!sign_row_count(o,row));
  int n=sign_row_count(o,row);o->col=old?o->col*n/old:0;if(o->col>=n)o->col=n-1;o->row=row;
 }
 static enum osk_event sign_activate(struct osk_state* o){
+ if(o->kb20&&o->row==0){o->page=sign20_page(o,o->col);return OSK_EV_NONE;}
+ if(o->kb20&&o->row==4&&o->col==4){ /* the case key: Letters only */
+  if(sign_letters(o->page)){o->kb20^=OSK_SIGN20_UPPER;o->page=sign20_page(o,0);}
+  return OSK_EV_NONE;
+ }
  if(o->row==0){o->page=sign_modes[o->col];return OSK_EV_NONE;}
+ if(o->row==4&&o->col>=2)return o->col==2?OSK_EV_DONE:OSK_EV_CANCEL; /* r2 inline */
  if(o->row==4)return osk_feed_char(o,o->col?'\b':' ');
  char ch=osk_sign_page_char(o->page,o->row,o->col);return ch?osk_feed_char(o,ch):OSK_EV_NONE;
 }
-enum osk_event osk_sign_update_owned(struct osk_state* o,int ox,int oy,int width,bool compact,bool ptr,float px,float py,bool allow_click,bool* text_queued,const struct input_player_frame* owner,bool keyboard){
+/* One sign / compact-chat keyboard frame. `ptr` = the pointer is on screen,
+ * `owns` = it owns the highlight. ruled = THE POINTER RULE (widget_osk.h);
+ * !ruled = the caller-routed path (osk_sign_update_owned, unchanged: a press
+ * with the pointer on a key acts on that key at once). Both keep the memory. */
+static enum osk_event sign_update(struct osk_state* o,int ox,int oy,int width,bool compact,bool ptr,bool owns,float px,float py,bool allow_click,bool* text_queued,const struct input_player_frame* owner,bool keyboard,bool ruled){
  assert(o&&o->buf);enum osk_event ev=OSK_EV_NONE;char ch;bool queued=false;
  while(keyboard&&input_text_poll(&ch)){queued=true;enum osk_event e=osk_feed_char(o,ch);if(e)ev=e;}
  if(text_queued)*text_queued=queued;
- bool pointer_key=false;
- if(ptr)for(int row=0;row<5;row++)for(int col=0;col<sign_row_count(o,row);col++){
-  struct gutil_button_bounds q;osk_sign_key_bounds(ox,oy,width,compact,row,col,&q);
-  if(gutil_button_hit(&q,px,py)){o->row=row;o->col=col;pointer_key=true;row=5;break;}
+ int hover=-1;
+ if(ptr)for(int row=0;row<5&&hover<0;row++)for(int col=0;col<sign_row_count(o,row);col++){
+  struct gutil_button_bounds q;
+  if(!sign_selectable(o,row,col)||!osk_sign_key_bounds_for(o,ox,oy,width,compact,row,col,&q))continue;
+  if(gutil_button_hit(&q,px,py)){hover=row*16+col;break;}
  }
- if(!(keyboard&&input_text_active())){
-  if((owner ? owner->connected&&owner->pressed[IB_GUI_LEFT] : input_pressed(IB_GUI_LEFT)))sign_step_col(o,-1);
-  if((owner ? owner->connected&&owner->pressed[IB_GUI_RIGHT] : input_pressed(IB_GUI_RIGHT)))sign_step_col(o,1);
-  if((owner ? owner->connected&&owner->pressed[IB_GUI_UP] : input_pressed(IB_GUI_UP)))sign_step_row(o,-1);
-  if((owner ? owner->connected&&owner->pressed[IB_GUI_DOWN] : input_pressed(IB_GUI_DOWN)))sign_step_row(o,1);
+ if(owns&&hover>=0){o->row=hover/16;o->col=hover%16;}
+ int rest=osk_pointer_rest_step(&o->rest,ptr,hover);
+ bool typing=keyboard&&input_text_active(),nav=false;
+ if(!typing){
+  bool l=(owner ? owner->connected&&owner->pressed[IB_GUI_LEFT] : input_pressed(IB_GUI_LEFT));
+  bool r=(owner ? owner->connected&&owner->pressed[IB_GUI_RIGHT] : input_pressed(IB_GUI_RIGHT));
+  bool u=(owner ? owner->connected&&owner->pressed[IB_GUI_UP] : input_pressed(IB_GUI_UP));
+  bool d=(owner ? owner->connected&&owner->pressed[IB_GUI_DOWN] : input_pressed(IB_GUI_DOWN));
+  nav=l||r||u||d;
+  if(compact||o->kb20){ /* r20 full: the same nearest-key rule, edges stop */
+   if(l)sign_step_geom(o,width,compact,-1,0);
+   if(r)sign_step_geom(o,width,compact,1,0);
+   if(u)sign_step_geom(o,width,compact,0,-1);
+   if(d)sign_step_geom(o,width,compact,0,1);
+  } else {
+   if(l)sign_step_col(o,-1);
+   if(r)sign_step_col(o,1);
+   if(u)sign_step_row(o,-1);
+   if(d)sign_step_row(o,1);
+  }
  }
  /* PC key characters are already delivered by the text queue. Mouse clicks
   * still activate visible keys, but the keyboard's bound Space must not. */
@@ -451,27 +725,73 @@ enum osk_event osk_sign_update_owned(struct osk_state* o,int ox,int oy,int width
   * priority over A so a combined controller report performs one deletion. */
  if(allow_click&&!queued&&(owner ? owner->connected&&owner->pressed[IB_GUI_CLICK_ALT] : input_pressed(IB_GUI_CLICK_ALT)))
   return osk_feed_char(o,'\b');
- if(allow_click&&!queued&&(owner ? owner->connected&&owner->pressed[IB_GUI_CLICK] : input_pressed(IB_GUI_CLICK))&&(!ptr||pointer_key)&&(!(keyboard&&input_text_active())||ptr)){
-  enum osk_event e=sign_activate(o);if(e)ev=e;
+ bool a=allow_click&&!queued&&(owner ? owner->connected&&owner->pressed[IB_GUI_CLICK] : input_pressed(IB_GUI_CLICK));
+ if(!ruled){
+  if(a&&(!ptr||hover>=0)&&(!typing||ptr)){enum osk_event e=sign_activate(o);if(e)ev=e;}
+  return ev;
  }
+ /* THE POINTER RULE: the rested key, else (pointer off screen a full frame)
+  * the D-pad focus; never on a frame that also moved (R-B). */
+ if(a&&!nav&&rest>=0){o->row=rest/16;o->col=rest%16;enum osk_event e=sign_activate(o);if(e)ev=e;}
+ else if(a&&!nav&&rest==OSK_REST_DPAD&&!typing){enum osk_event e=sign_activate(o);if(e)ev=e;}
  return ev;
+}
+enum osk_event osk_sign_update_owned(struct osk_state* o,int ox,int oy,int width,bool compact,bool ptr,float px,float py,bool allow_click,bool* text_queued,const struct input_player_frame* owner,bool keyboard){
+ return sign_update(o,ox,oy,width,compact,ptr,ptr,px,py,allow_click,text_queued,owner,keyboard,false);
+}
+enum osk_event osk_sign_update_ruled(struct osk_state* o,int ox,int oy,int width,bool compact,bool ptr_valid,bool ptr_owner,float px,float py,bool allow_click,bool* text_queued,const struct input_player_frame* owner,bool keyboard){
+ return sign_update(o,ox,oy,width,compact,ptr_valid,ptr_owner&&ptr_valid,px,py,allow_click,text_queued,owner,keyboard,true);
 }
 enum osk_event osk_sign_update(struct osk_state* o,int x,int y,int width,bool compact,bool ptr,float px,float py,bool click,bool* queued) {
  return osk_sign_update_owned(o,x,y,width,compact,ptr,px,py,click,queued,NULL,true);
 }
+/* A sign key. The label is FITTED (UI card 16 r3, kept for option B's split
+ * keys): the largest of 14 / 12 / 10 / 8 px whose text and 1-px shadow stay
+ * 2 px inside the key on each side with the active pack font -- "Backspace"
+ * does not fit the split keyboard's 83-px cell at 14 px. A label that fits at
+ * 14 px (every key of the full keyboard, every character key) is drawn
+ * exactly as before. */
+#define SIGN_LABEL_PAD 2
+static int sign_label_size(const struct gutil_button_bounds* q,const char* label){
+ int size=14;
+ while(size>8&&gutil_font_width(label,size)+size/8>q->width-2*SIGN_LABEL_PAD)size-=2;
+ return size;
+}
 static void sign_button(const struct gutil_button_bounds* q,const char* label,bool hot){
- int half=q->width/2;gfx_bind_texture(&texture_gui_widgets);
+ int half=q->width/2,size=sign_label_size(q,label);gfx_bind_texture(&texture_gui_widgets);
  gutil_texquad(q->x,q->y,0,hot?86:66,100,20,half,q->height);
  gutil_texquad(q->x+half,q->y,100,hot?86:66,100,20,q->width-half,q->height);
- gutil_text_rgb(q->x+(q->width-gutil_font_width(label,14))/2,q->y+(q->height-14)/2,label,14,true,hot?255:224,hot?255:224,224);
+ gutil_text_rgb(q->x+(q->width-gutil_font_width(label,size))/2,q->y+(q->height-size)/2,label,size,true,hot?255:224,hot?255:224,224);
+}
+/* UI card 03 r2 (Sol R-UI03a P2-3): ONE highlight. Only the focused key gets
+ * the selected treatment; the active key set is marked by a plain underline
+ * on its tab (the chat keyboard's mark), never by the focus texture. */
+static void sign_active_mark(const struct gutil_button_bounds* q){
+ gfx_texture(false);
+ gutil_texquad_col(q->x+8,q->y+q->height-5,0,0,0,0,q->width-16,2,0xFF,0xFF,0xFF,255);
+ gfx_texture(true);
+}
+const char* osk_sign_key_label_for(const struct osk_state* o,int row,int col,char one[2]){
+ if(!o||!one||row<0||row>4||col<0||col>=sign_row_count(o,row))return "";
+ if(row==0){
+  static const char* const tabs20[]={"Letters","Numbers","Symbols"};
+  return o->kb20?tabs20[col]:sign_mode_labels[col];
+ }
+ if(row==4){
+  if(col==4)return (o->kb20&OSK_SIGN20_UPPER)?"abc":"ABC";
+  return o->inline_actions?osk_kb_inline_label(o->inline_actions,OSK_KB_CELL_SPACE+col):col?"Backspace":"Space";
+ }
+ one[0]=osk_sign_page_char(o->page,row,col);one[1]=0;return one;
 }
 void osk_sign_render(const struct osk_state* o,int ox,int oy,int width,bool compact){
  for(int row=0;row<5;row++)for(int col=0;col<sign_row_count(o,row);col++){
   struct gutil_button_bounds q;char one[2]={0};const char* label;
-  osk_sign_key_bounds(ox,oy,width,compact,row,col,&q);
-  if(row==0)label=sign_mode_labels[col];else if(row==4)label=col?"Backspace":"Space";
+  osk_sign_key_bounds_for(o,ox,oy,width,compact,row,col,&q);
+  if(row==0)label=sign_mode_labels[col];
+  else if(row==4)label=o->inline_actions?osk_kb_inline_label(o->inline_actions,OSK_KB_CELL_SPACE+col):col?"Backspace":"Space";
   else {one[0]=osk_sign_page_char(o->page,row,col);label=one;}
-  sign_button(&q,label,(row==0&&sign_modes[col]==o->page)||(o->row==row&&o->col==col));
+  sign_button(&q,label,o->row==row&&o->col==col);
+  if(row==0&&sign_modes[col]==o->page)sign_active_mark(&q);
  }
 }
 
@@ -483,25 +803,13 @@ void osk_sign_render(const struct osk_state* o,int ox,int oy,int width,bool comp
  * through osk_feed_char -- "a chat presentation/navigation profile sharing
  * existing character lookup/mutation, not a second text editor". */
 
-/* SPEC rect table. The tab row: "Letters (56,204,172,32), Numbers
- * (234,204,172,32), Symbols (412,204,172,32); gaps 6 pixels." */
+/* DESIGN-BUILD 11-22 (r20 "keyboard"): the chat keyboard is the r20 FULL
+ * keyboard (OSK_KB_FULL20) in the frame (ox + 56, 150, 528): boxed tabs
+ * 104x26 at y150, characters 50x34 from (56,182) every 53 / 37 px, utility
+ * y297..332 sized by its words: ABC 62 | Space 153 | Backspace 132 | Send 78
+ * | Cancel 90. Was UI card 03's column keyboard at y204 (28-px rows). */
 #define CHAT_KB_LEFT 56
-#define CHAT_TAB_Y 204
-#define CHAT_TAB_W 172
-#define CHAT_TAB_H 32
-#define CHAT_TAB_PITCH 178 /* 172 + the 6-px gap */
-/* "Three character rows, ten columns. Row tops: 244,288,332. Height 40,
- * vertical gap 4. Horizontal gap 4. Available cell width sum=492." */
-#define CHAT_ROW_Y 244
-#define CHAT_ROW_PITCH 44 /* 40 + the 4-px vertical gap */
-#define CHAT_KEY_H 40
-#define CHAT_COL_GAP 4
-#define CHAT_CELL_SPAN 492
-/* "Utility row: case (56,380,84,40), Space (144,380,220,40), Backspace
- * (368,380,216,40)." */
-#define CHAT_UTIL_Y 380
-static const int chat_util_x[OSK_CHAT_UTILS] = {56, 144, 368};
-static const int chat_util_w[OSK_CHAT_UTILS] = {84, 220, 216};
+#define CHAT_TAB_Y 150 /* DESIGN-BUILD 11-22: the r20 keyboard, (56,150,528) */
 static const char* const chat_tab_labels[OSK_CHAT_TABS]
 	= {"Letters", "Numbers", "Symbols"};
 /* Tab order is Letters, Numbers, Symbols; Letters resolves through the
@@ -539,21 +847,33 @@ const char* osk_chat_case_label(bool upper) {
 	return upper ? "abc" : "ABC";
 }
 
-int osk_chat_row_count(int page, int row) {
+/* `inl`: UI card 03 r2 inline Send | Cancel (OSK_INLINE_CHAT) -- the utility
+ * row gains two cells after Backspace; nothing else changes. */
+static int chat_rows(int page, int row, bool inl) {
 	if(page < 0 || page >= OSK_PAGES)
 		return 0;
 	if(row == OSK_CHAT_ROW_TABS)
 		return OSK_CHAT_TABS;
 	if(row == OSK_CHAT_ROW_UTILITY)
-		return OSK_CHAT_UTILS;
+		return inl ? OSK_CHAT_UTIL_CANCEL + 1 : OSK_CHAT_UTILS;
 	if(row < OSK_CHAT_GRID_ROW_FIRST || row > OSK_CHAT_GRID_ROW_LAST)
 		return 0;
 	int n = (int)strlen(sign_chars[page]) - (row - 1) * 10;
 	return n <= 0 ? 0 : n < 10 ? n : 10;
 }
+static bool chat_inline(const struct osk_state* o) {
+	return o && o->inline_actions == OSK_INLINE_CHAT;
+}
 
-bool osk_chat_selectable(int page, int row, int col) {
-	int n = osk_chat_row_count(page, row);
+int osk_chat_row_count(int page, int row) {
+	return chat_rows(page, row, false);
+}
+int osk_chat_row_count_for(const struct osk_state* o, int row) {
+	return o ? chat_rows(o->page, row, chat_inline(o)) : 0;
+}
+
+static bool chat_sel(int page, int row, int col, bool inl) {
+	int n = chat_rows(page, row, inl);
 	if(col < 0 || col >= n)
 		return false;
 	/* "Empty cells have no button and cannot receive focus" and the case key
@@ -562,49 +882,77 @@ bool osk_chat_selectable(int page, int row, int col) {
 		return osk_chat_case_enabled(page);
 	return true;
 }
+bool osk_chat_selectable(int page, int row, int col) {
+	return chat_sel(page, row, col, false);
+}
+bool osk_chat_selectable_for(const struct osk_state* o, int row, int col) {
+	return o && chat_sel(o->page, row, col, chat_inline(o));
+}
 
-bool osk_chat_key_bounds(int ox, int row, int col,
-						 struct gutil_button_bounds* out) {
+static bool chat_bounds(int ox, int row, int col, bool inl,
+						struct gutil_button_bounds* out) {
 	if(!out || row < 0 || row >= OSK_CHAT_ROWS || col < 0)
 		return false;
-	if(row == OSK_CHAT_ROW_TABS) {
-		if(col >= OSK_CHAT_TABS)
-			return false;
-		*out = (struct gutil_button_bounds) {
-			ox + CHAT_KB_LEFT + col * CHAT_TAB_PITCH, CHAT_TAB_Y, CHAT_TAB_W,
-			CHAT_TAB_H};
-		return true;
-	}
+	struct osk_kb_frame f = {ox + CHAT_KB_LEFT, CHAT_TAB_Y,
+							 OSK_KB_FULL_GRID_W, OSK_KB_FULL20};
+	if(row == OSK_CHAT_ROW_TABS)
+		return col < OSK_CHAT_TABS && osk_kb_tab_bounds(&f, col, out);
+	if(row == OSK_CHAT_ROW_UTILITY && inl)
+		/* OSK_CHAT_UTIL_* == OSK_KB_CELL_* (case, Space, Backspace, Send,
+		 * Cancel): the shared inline row with its case key. */
+		return col <= OSK_CHAT_UTIL_CANCEL
+			&& osk_kb_inline_bounds(&f, true, col, out);
 	if(row == OSK_CHAT_ROW_UTILITY) {
-		if(col >= OSK_CHAT_UTILS)
+		/* No inline Send | Cancel: ABC 62 | Space | Backspace 132, Space
+		 * taking the two cells' room (r20 sizes; the shipping composer is
+		 * always inline). */
+		struct gutil_button_bounds cs, sp, cancel;
+		if(col >= OSK_CHAT_UTILS
+		   || !osk_kb_inline_bounds(&f, true, OSK_KB_CELL_CASE, &cs)
+		   || !osk_kb_inline_bounds(&f, true, OSK_KB_CELL_SPACE, &sp)
+		   || !osk_kb_inline_bounds(&f, true, OSK_KB_CELL_CANCEL, &cancel))
 			return false;
-		*out = (struct gutil_button_bounds) {ox + chat_util_x[col], CHAT_UTIL_Y,
-											 chat_util_w[col], CHAT_KEY_H};
+		int right = cancel.x + cancel.width;
+		*out = cs;
+		if(col == OSK_CHAT_UTIL_SPACE) {
+			out->x = sp.x;
+			out->width = right - OSK_KB20_BACK_W - OSK_KB20_KEY_GAP - sp.x;
+		} else if(col == OSK_CHAT_UTIL_BACK) {
+			out->x = right - OSK_KB20_BACK_W;
+			out->width = OSK_KB20_BACK_W;
+		}
 		return true;
 	}
 	if(col >= OSK_COLS)
 		return false;
-	/* "use left=56+4*c+floor(492*c/10), right=56+4*c+floor(492*(c+1)/10)" --
-	 * widths 49,49,49,49,50,49,49,49,49,50. */
-	int left = CHAT_KB_LEFT + CHAT_COL_GAP * col + CHAT_CELL_SPAN * col / 10;
-	int right
-		= CHAT_KB_LEFT + CHAT_COL_GAP * col + CHAT_CELL_SPAN * (col + 1) / 10;
-	*out = (struct gutil_button_bounds) {
-		ox + left, CHAT_ROW_Y + (row - OSK_CHAT_GRID_ROW_FIRST) * CHAT_ROW_PITCH,
-		right - left, CHAT_KEY_H};
-	return true;
+	return osk_kb_span_bounds(&f, row - OSK_CHAT_GRID_ROW_FIRST, col, col,
+							  out);
+}
+/* chat_bounds hands a utility column straight to osk_kb_inline_bounds. */
+typedef char osk_chat_util_is_kb_cell[((int)OSK_CHAT_UTIL_CASE == (int)OSK_KB_CELL_CASE
+	&& (int)OSK_CHAT_UTIL_SPACE == (int)OSK_KB_CELL_SPACE
+	&& (int)OSK_CHAT_UTIL_BACK == (int)OSK_KB_CELL_BACK
+	&& (int)OSK_CHAT_UTIL_SEND == (int)OSK_KB_CELL_ACCEPT
+	&& (int)OSK_CHAT_UTIL_CANCEL == (int)OSK_KB_CELL_CANCEL) ? 1 : -1];
+bool osk_chat_key_bounds(int ox, int row, int col,
+						 struct gutil_button_bounds* out) {
+	return chat_bounds(ox, row, col, false, out);
+}
+bool osk_chat_key_bounds_for(const struct osk_state* o, int ox, int row,
+							 int col, struct gutil_button_bounds* out) {
+	return o && chat_bounds(ox, row, col, chat_inline(o), out);
 }
 
 /* Horizontal wrap, skipping cells that cannot take focus (the existing
  * behaviour, extended by the disabled case key). */
 static void chat_step_col(struct osk_state* o, int dir) {
-	int n = osk_chat_row_count(o->page, o->row);
+	int n = osk_chat_row_count_for(o, o->row);
 	if(n <= 0)
 		return;
 	int c = o->col;
 	for(int k = 0; k < n; k++) {
 		c = (c + dir + n) % n;
-		if(osk_chat_selectable(o->page, o->row, c)) {
+		if(osk_chat_selectable_for(o, o->row, c)) {
 			o->col = c;
 			return;
 		}
@@ -614,22 +962,22 @@ static void chat_step_col(struct osk_state* o, int dir) {
 /* Proportional vertical-neighbour selection (sign_step_row's rule), snapping
  * to the nearest selectable column and skipping fully blank rows. */
 static void chat_step_row(struct osk_state* o, int dir) {
-	int old = osk_chat_row_count(o->page, o->row);
+	int old = osk_chat_row_count_for(o, o->row);
 	int r = o->row;
 	for(int tries = 0; tries < OSK_CHAT_ROWS; tries++) {
 		r = (r + dir + OSK_CHAT_ROWS) % OSK_CHAT_ROWS;
-		int n = osk_chat_row_count(o->page, r);
+		int n = osk_chat_row_count_for(o, r);
 		if(n <= 0)
 			continue;
 		int c = old > 0 ? o->col * n / old : 0;
 		if(c >= n)
 			c = n - 1;
 		for(int off = 0; off < n; off++) {
-			if(c - off >= 0 && osk_chat_selectable(o->page, r, c - off)) {
+			if(c - off >= 0 && osk_chat_selectable_for(o, r, c - off)) {
 				o->row = r, o->col = c - off;
 				return;
 			}
-			if(c + off < n && osk_chat_selectable(o->page, r, c + off)) {
+			if(c + off < n && osk_chat_selectable_for(o, r, c + off)) {
 				o->row = r, o->col = c + off;
 				return;
 			}
@@ -642,19 +990,19 @@ static void chat_step_row(struct osk_state* o, int dir) {
 static void chat_clamp_focus(struct osk_state* o) {
 	if(o->row < 0 || o->row >= OSK_CHAT_ROWS)
 		o->row = OSK_CHAT_GRID_ROW_FIRST;
-	if(osk_chat_selectable(o->page, o->row, o->col))
+	if(osk_chat_selectable_for(o, o->row, o->col))
 		return;
 	for(int row = o->row; row < OSK_CHAT_ROWS; row++) {
-		int n = osk_chat_row_count(o->page, row);
+		int n = osk_chat_row_count_for(o, row);
 		if(n <= 0)
 			continue;
 		int c = o->col < n ? o->col : n - 1;
 		for(int off = 0; off < n; off++) {
-			if(c - off >= 0 && osk_chat_selectable(o->page, row, c - off)) {
+			if(c - off >= 0 && osk_chat_selectable_for(o, row, c - off)) {
 				o->row = row, o->col = c - off;
 				return;
 			}
-			if(c + off < n && osk_chat_selectable(o->page, row, c + off)) {
+			if(c + off < n && osk_chat_selectable_for(o, row, c + off)) {
 				o->row = row, o->col = c + off;
 				return;
 			}
@@ -687,6 +1035,11 @@ static enum osk_event chat_activate(struct osk_state* o,
 				return OSK_EV_NONE;
 			case OSK_CHAT_UTIL_SPACE: ch = ' '; break;
 			case OSK_CHAT_UTIL_BACK: return osk_feed_char(o, '\b');
+			/* UI card 03 r2 inline cells (OSK_INLINE_CHAT only). */
+			case OSK_CHAT_UTIL_SEND:
+				return chat_inline(o) ? OSK_EV_DONE : OSK_EV_NONE;
+			case OSK_CHAT_UTIL_CANCEL:
+				return chat_inline(o) ? OSK_EV_CANCEL : OSK_EV_NONE;
 			default: return OSK_EV_NONE;
 		}
 	} else {
@@ -851,11 +1204,35 @@ static int chat_repeat_step(struct gutil_menu_repeat* r, int dir, float dt,
 	return dir;
 }
 
+/* One chat keyboard frame. `ptr` = the pointer is on screen, `owns` = it owns
+ * the highlight; ruled = THE POINTER RULE (widget_osk.h), !ruled = the
+ * caller-routed path (osk_chat_update_owned, unchanged). */
+static void chat_update(struct osk_state* o, struct osk_chat_view* view,
+						float dt, bool ptr, bool owns, float px, float py,
+						bool allow_click,
+						const struct input_player_frame* owner, bool keyboard,
+						struct osk_chat_result* out, bool ruled);
 void osk_chat_update_owned(struct osk_state* o, struct osk_chat_view* view,
 						   float dt, bool ptr, float px, float py,
 						   bool allow_click,
 						   const struct input_player_frame* owner,
 						   bool keyboard, struct osk_chat_result* out) {
+	chat_update(o, view, dt, ptr, ptr, px, py, allow_click, owner, keyboard,
+				out, false);
+}
+void osk_chat_update_ruled(struct osk_state* o, struct osk_chat_view* view,
+						   float dt, bool ptr_valid, bool ptr_owner, float px,
+						   float py, bool allow_click,
+						   const struct input_player_frame* owner,
+						   bool keyboard, struct osk_chat_result* out) {
+	chat_update(o, view, dt, ptr_valid, ptr_owner && ptr_valid, px, py,
+				allow_click, owner, keyboard, out, true);
+}
+static void chat_update(struct osk_state* o, struct osk_chat_view* view,
+						float dt, bool ptr, bool owns, float px, float py,
+						bool allow_click,
+						const struct input_player_frame* owner, bool keyboard,
+						struct osk_chat_result* out, bool ruled) {
 	assert(o && o->buf && view && out);
 	*out = (struct osk_chat_result) {0};
 	out->event = OSK_EV_NONE;
@@ -888,24 +1265,28 @@ void osk_chat_update_owned(struct osk_state* o, struct osk_chat_view* view,
 		if(e == OSK_EV_DONE || e == OSK_EV_CANCEL)
 			break;
 	}
-	/* Pointer hover overrides the cursor (the existing precedence rule). */
-	bool pointer_key = false;
+	/* Pointer hover overrides the cursor (the existing precedence rule) --
+	 * while the pointer owns the highlight. */
+	int hover = -1;
 	if(ptr) {
-		for(int row = 0; row < OSK_CHAT_ROWS && !pointer_key; row++) {
-			for(int col = 0; col < osk_chat_row_count(o->page, row); col++) {
+		for(int row = 0; row < OSK_CHAT_ROWS && hover < 0; row++) {
+			for(int col = 0; col < osk_chat_row_count_for(o, row); col++) {
 				struct gutil_button_bounds q;
-				if(!osk_chat_selectable(o->page, row, col)
-				   || !osk_chat_key_bounds(view->ox, row, col, &q))
+				if(!osk_chat_selectable_for(o, row, col)
+				   || !osk_chat_key_bounds_for(o, view->ox, row, col, &q))
 					continue;
 				if(gutil_button_hit(&q, px, py)) {
-					o->row = row, o->col = col;
-					pointer_key = true;
+					hover = row * 16 + col;
 					break;
 				}
 			}
 		}
 	}
-	bool from_repeat = false;
+	bool pointer_key = hover >= 0;
+	if(owns && pointer_key)
+		o->row = hover / 16, o->col = hover % 16;
+	int rest = osk_pointer_rest_step(&o->rest, ptr, hover);
+	bool from_repeat = false, nav = false;
 	if(!(keyboard && input_text_active())) {
 		/* One active direction at a time, chosen deterministically: a fresh
 		 * press always wins (so pressing Up while Left is held goes up), then
@@ -941,6 +1322,7 @@ void osk_chat_update_owned(struct osk_state* o, struct osk_chat_view* view,
 			= chat_repeat_step(&view->repeat, dir, dt, fresh, &out->repeat_seen_s);
 		if(step) {
 			from_repeat = !fresh;
+			nav = true;
 			switch(step) {
 				case 1: chat_step_col(o, -1); break;
 				case 2: chat_step_col(o, 1); break;
@@ -971,8 +1353,17 @@ void osk_chat_update_owned(struct osk_state* o, struct osk_chat_view* view,
 		out->press_col = OSK_CHAT_UTIL_BACK;
 	} else if(allow_click && !out->text_queued
 			  && chat_edge(view, owner, OSK_CHAT_ARM_CLICK)
-			  && (!ptr || pointer_key)
-			  && (!(keyboard && input_text_active()) || ptr)) {
+			  && (ruled
+				  /* THE POINTER RULE: the rested key, else (pointer off screen
+				   * a full frame, no PC typing) the D-pad focus; never on a
+				   * frame that also moved (R-B). */
+				  ? !nav && (rest >= 0
+							 || (rest == OSK_REST_DPAD
+								 && !(keyboard && input_text_active())))
+				  : (!ptr || pointer_key)
+					  && (!(keyboard && input_text_active()) || ptr))) {
+		if(ruled && rest >= 0)
+			o->row = rest / 16, o->col = rest % 16;
 		out->press_row = o->row;
 		out->press_col = o->col;
 		out->activated = true;

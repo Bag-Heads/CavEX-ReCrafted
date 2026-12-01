@@ -46,9 +46,12 @@
 
 #include "network/client_world_payload.h"
 #include "network/server_transfer.h"
+#include "network/portal_teleporter.h"
+#include "worldgen/java_random.h"
 #include "world.h"
 #include "platform/hw_telemetry.h"
 #include "platform/mem2.h"
+#include "game/difficulty.h"
 
 #include <inttypes.h>
 
@@ -1035,51 +1038,57 @@ static void run_telemetry_contract(const char* which) {
 	}
 	check(rule_ok, "contiguity: allocatable(B) is EXACTLY the largest request "
 				   "the __lwp_heap_allocate dsize admits into a B-byte block");
-	/* the one request that matters: a column slab (lead + 32 x stride) */
+	/* the one request that matters: one column physical segment (lead + 8 x stride) */
 	/* 256 = MEM2_GUARD (mem2.c, private): the slab lead and per-slot guard */
 	const size_t guard = 256u;
-	const size_t slab = guard + 32u * (MEM2_POOL_COLUMN_OBJECT + guard);
-	check(slab == 2638080u
-		  && mem2_lwp_allocatable_from_block(slab + pg + ovh, pg, ovh) >= slab
-		  && mem2_lwp_allocatable_from_block(slab + pg + ovh - 1, pg, ovh) < slab,
-		  "contiguity: a 2,638,080 B slab needs a 2,638,120 B free block");
+	const size_t segment = guard + 8u * (MEM2_POOL_COLUMN_OBJECT + guard);
+	check(segment == 659712u
+		  && mem2_lwp_allocatable_from_block(segment + pg + ovh, pg, ovh) >= segment
+		  && mem2_lwp_allocatable_from_block(segment + pg + ovh - 1, pg, ovh) < segment,
+		  "contiguity: a 659,712 B segment needs a 659,752 B free block");
 	size_t v = 1;
 	check(!mem2_carve_largest_allocatable_bytes(&v) && v == 0,
 		  "contiguity: PC has no carve -- the reading is explicitly INVALID");
 	char line[384];
-	struct hw_column_pool_grow ev = {.seq = 7, .requested_bytes = 2638080u,
+	struct hw_column_pool_grow ev = {.seq = 7, .requested_bytes = 659712u,
 		.free_bytes_before = 9834496u, .largest_allocatable_bytes_before = 4194272u,
 		.slabs_before = 6, .slabs_after = 7, .before_valid = true,
-		.success = true};
+		.segments_after = 25, .success = true};
 	size_t n = hw_telemetry_format_column_pool_grow(line, sizeof line, &ev);
 	printf("GROW %s[%s]: %s (%zu B)\n", TEST_NAME, which, line, n);
 	check(n == strlen(line) && !strcmp(line,
-		  "{\"event\":\"column_pool_grow\",\"seq\":7,\"requested_bytes\":2638080,"
+		  "{\"event\":\"column_pool_grow\",\"seq\":7,\"requested_bytes\":659712,"
 		  "\"before_valid\":true,\"free_bytes_before\":9834496,"
 		  "\"largest_allocatable_bytes_before\":4194272,\"slabs_before\":6,"
-		  "\"slabs_after\":7,\"success\":true}"),
-		  "grow event: exact wire bytes of a successful seventh slab");
+		  "\"slabs_after\":7,\"segments_after\":25,\"success\":true,"
+		  "\"max_physical_request_bytes\":659712,\"total_reservation_bytes\":16492800}"),
+		  "grow event: exact wire bytes of the first segment of a seventh slab");
 	ev = (struct hw_column_pool_grow) {.seq = UINT32_MAX,
 		.requested_bytes = UINT32_MAX, .free_bytes_before = 123,
 		.largest_allocatable_bytes_before = 456, .slabs_before = UINT32_MAX,
-		.slabs_after = UINT32_MAX, .before_valid = false, .success = false};
+		.slabs_after = UINT32_MAX, .segments_after = UINT32_MAX,
+		.before_valid = false, .success = false};
 	n = hw_telemetry_format_column_pool_grow(line, sizeof line, &ev);
 	printf("GROW %s[%s]: widest %zu B\n", TEST_NAME, which, n);
-	check(n < sizeof line && strstr(line, "\"before_valid\":false,"
-		  "\"free_bytes_before\":0,\"largest_allocatable_bytes_before\":0,")
-		  && strstr(line, "\"success\":false}"),
+	check(n < sizeof line && n == strlen(line) && !strcmp(line,
+		  "{\"event\":\"column_pool_grow\",\"seq\":4294967295,\"requested_bytes\":4294967295,"
+		  "\"before_valid\":false,\"free_bytes_before\":0,"
+		  "\"largest_allocatable_bytes_before\":0,\"slabs_before\":4294967295,"
+		  "\"slabs_after\":4294967295,\"segments_after\":4294967295,"
+		  "\"success\":false,\"max_physical_request_bytes\":4294967295,"
+		  "\"total_reservation_bytes\":18446744065119617025}"),
 		  "grow event: an untrusted walk publishes before_valid false and "
 		  "zeros, never stale bytes");
 	/* colcap-1006 (ASTRA-CC-R3 item 4): the hand-back event's wire shape,
 	 * pinned byte-for-byte (tests/test_anchor_pool_collector.py grades this
 	 * exact line through the collector). */
 	struct hw_column_pool_shrink sev = {.seq = 9, .slab = 7,
-		.released_bytes = 2638080u, .slabs_before = 8, .slabs_after = 7};
+		.released_bytes = 2638848u, .slabs_before = 8, .slabs_after = 7};
 	n = hw_telemetry_format_column_pool_shrink(line, sizeof line, &sev);
 	printf("SHRINK %s[%s]: %s (%zu B)\n", TEST_NAME, which, line, n);
 	check(n == strlen(line) && !strcmp(line,
 		  "{\"event\":\"column_pool_shrink\",\"seq\":9,\"slab\":7,"
-		  "\"released_bytes\":2638080,\"slabs_before\":8,\"slabs_after\":7}"),
+		  "\"released_bytes\":2638848,\"slabs_before\":8,\"slabs_after\":7}"),
 		  "shrink event: exact wire bytes of an eighth slab handed back");
 	sev = (struct hw_column_pool_shrink) {.seq = UINT32_MAX, .slab = UINT32_MAX,
 		.released_bytes = UINT32_MAX, .slabs_before = UINT32_MAX,
@@ -1342,15 +1351,41 @@ static void run_saturated_transfers(const char* which) {
  *               keeps the area resident and nothing there is ever evicted
  *               (the no-eviction reference).
  * Compared byte for byte: the guest's landed pose, and the exact
- * coordinates + id + metadata of every OBSIDIAN and PORTAL cell in a 33x33 x
- * full-height box around the landing -- the frame the Teleporter wrote
- * (site, orientation, height). Other cells are NOT compared: the "near" leg
- * keeps the area loaded and simulated for hundreds of extra ticks (random
- * ticks, fluids, leaf decay), which legitimately changes unrelated blocks;
- * measured: a whole-box digest differs while the frame and pose match. The
- * Teleporter's private RNG is not reachable from here; its observable
- * consequences (orientation draw, site choice, frame cells) are compared. One process per leg (fixtures are process-global); the "near"
- * leg reads the "pin" leg's digest file and compares. */
+ * coordinates + id + metadata of every OBSIDIAN and PORTAL cell of THE FRAME
+ * the Teleporter wrote (site, orientation, height): the bounding box of the
+ * portal cells, +-1 along the portal's plane and from one below the lowest
+ * portal cell to three above it (Beta's 4x5 frame, 14 obsidian + 6 portal).
+ * Other cells are NOT compared: the "near" leg keeps the area loaded and
+ * simulated for hundreds of extra ticks (random ticks, fluids, leaf decay),
+ * which legitimately changes unrelated blocks.
+ * PARITY-NEAR (C68): the digest used to take every obsidian cell in a 33x33 x
+ * full-height box, so obsidian that is not part of the frame (a natural
+ * lava/water contact that exists or not depending on how many ticks the area
+ * was simulated -- a number paced by wall-clock budgets) flipped it under
+ * machine load. Diagnosis and repro knobs (all off by default):
+ *   COLCAP_PARITY_EXTRA_TICKS=N    N extra two_tick() after the host took up
+ *                                  position in the near leg;
+ *   COLCAP_PARITY_GEN_BUDGET_MS=N  server_world gen_budget_ms (stretches the
+ *                                  tick count the same way load does);
+ *   COLCAP_PARITY_LEGACY=1         the OLD comparison: whole-box digest and
+ *                                  the unpinned clock+tick Teleporter seed;
+ *   COLCAP_PARITY_MUTATE=1|2       near leg only, mutation check: 1 moves the
+ *                                  landed pose one block, 2 replaces one
+ *                                  frame obsidian cell -- the test MUST fail;
+ *   COLCAP_PARITY_DUMP=1           always print the hashed cells;
+ *   COLCAP_PARITY_KEEP_FILE=1      the near leg keeps the pin file (sweeps).
+ * On a mismatch every hashed cell of both legs is printed (the pin file
+ * carries the pin leg's list).
+ * Teleporter RNG: Beta's Teleporter owns `new Random()` (unseeded, RetroMCP
+ * Teleporter.java:6) and draws the orientation with nextInt(4) (:88), so
+ * Beta gives no reproducible orientation. CaveWii seeds it from the clock
+ * seed + the destination world's tick (server_transfer.c), and that tick
+ * count is load-dependent in this harness; the two legs could then draw
+ * different orientations for a reason that has nothing to do with the pin.
+ * The parity cases therefore hand the Teleporter one fixed seed through a
+ * link-time wrap of portal_teleporter_begin_w (test binary only; the product
+ * seed is untouched). One process per leg (fixtures are process-global); the
+ * "near" leg reads the "pin" leg's digest file and compares. */
 static uint64_t parity_fnv(uint64_t h, uint32_t v) {
 	for(int k = 0; k < 4; k++) {
 		h ^= (v >> (8 * k)) & 0xffu;
@@ -1359,8 +1394,266 @@ static uint64_t parity_fnv(uint64_t h, uint32_t v) {
 	return h;
 }
 static uint64_t parity_pose(uint64_t h, const struct server_player* p);
+
+#define PARITY_CELLS_MAX 4096u
+#define PARITY_TP_SEED INT64_C(0x1737C68)
+struct parity_cell {
+	int dx, y, dz;
+	unsigned id, meta;
+};
+static struct parity_cell s_parity_cells[PARITY_CELLS_MAX];
+static struct parity_cell s_parity_pin_cells[PARITY_CELLS_MAX];
+static unsigned s_parity_ncells, s_parity_cells_lost;
+static bool s_parity_pin_seed;
+static unsigned s_parity_seed_hits;
+
+static int parity_env(const char* name) {
+	const char* e = getenv(name);
+	return e ? atoi(e) : 0;
+}
+static bool parity_legacy(void) {
+	return parity_env("COLCAP_PARITY_LEGACY") != 0;
+}
+
+/* -Wl,--wrap=portal_teleporter_begin_w (CMakeLists, this test only): the
+ * parity cases replace the tick-dependent Teleporter seed by a fixed one. */
+struct portal_teleporter_job*
+__real_portal_teleporter_begin_w(struct server_local* s, struct server_world* w,
+								 const struct portal_teleporter_pose* start,
+								 const struct java_random* rng);
+struct portal_teleporter_job*
+__wrap_portal_teleporter_begin_w(struct server_local* s, struct server_world* w,
+								 const struct portal_teleporter_pose* start,
+								 const struct java_random* rng);
+struct portal_teleporter_job*
+__wrap_portal_teleporter_begin_w(struct server_local* s, struct server_world* w,
+								 const struct portal_teleporter_pose* start,
+								 const struct java_random* rng) {
+	struct java_random pinned;
+	if(s_parity_pin_seed && rng) {
+		jrand_set_seed(&pinned, PARITY_TP_SEED);
+		rng = &pinned;
+		s_parity_seed_hits++;
+	}
+	return __real_portal_teleporter_begin_w(s, w, start, rng);
+}
+
+static void parity_setup(void) {
+	s_parity_pin_seed = !parity_legacy();
+	s_parity_seed_hits = 0;
+}
+
+static void parity_knobs(struct server_local* s) {
+	const int ms = parity_env("COLCAP_PARITY_GEN_BUDGET_MS");
+	if(ms > 0)
+		for(size_t i = 0; i < sizeof s->worlds / sizeof s->worlds[0]; i++)
+			s->worlds[i].gen_budget_ms = ms;
+}
+
+static void parity_extra_ticks(struct server_local* s, bool near) {
+	const int n = near ? parity_env("COLCAP_PARITY_EXTRA_TICKS") : 0;
+	for(int i = 0; i < n; i++)
+		two_tick(s);
+	if(n > 0)
+		printf("  [parity: %d extra ticks after the host placement]\n", n);
+}
+
+/* Hash the obsidian/portal cells around the landed body: coordinates
+ * relative to the landing, id, metadata. `wide` = every such cell of the
+ * 33x33 x full-height box (the old digest); otherwise only the frame box
+ * derived from the portal cells (see the comment above). `record` keeps the
+ * hashed cells for the mismatch print. Adds the box's portal cells to
+ * *portal_cells. False when a cell of the box is not readable. */
+static bool parity_scan(struct server_world* w, const struct server_player* g,
+						bool wide, bool record, uint64_t* digest,
+						unsigned* portal_cells) {
+	const w_coord_t lx = (w_coord_t)floor(g->x), lz = (w_coord_t)floor(g->z);
+	w_coord_t x0 = lx - 16, x1 = lx + 16, z0 = lz - 16, z1 = lz + 16;
+	w_coord_t y0 = 0, y1 = WORLD_HEIGHT - 1;
+	w_coord_t lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
+	unsigned n = 0;
+	for(w_coord_t x = x0; x <= x1; x++)
+		for(w_coord_t z = z0; z <= z1; z++)
+			for(w_coord_t y = y0; y <= y1; y++) {
+				struct block_data b = {0};
+				if(!server_world_get_block(w, x, y, z, &b))
+					return false;
+				if(b.type != BLOCK_PORTAL)
+					continue;
+				const w_coord_t c[3] = {x, y, z};
+				for(int k = 0; k < 3; k++) {
+					if(!n || c[k] < lo[k])
+						lo[k] = c[k];
+					if(!n || c[k] > hi[k])
+						hi[k] = c[k];
+				}
+				n++;
+			}
+	*portal_cells += n;
+	if(!wide && n) {
+		const bool along_x = hi[0] - lo[0] >= hi[2] - lo[2];
+		const w_coord_t f[6] = {lo[0] - (along_x ? 1 : 0),
+			hi[0] + (along_x ? 1 : 0), lo[2] - (along_x ? 0 : 1),
+			hi[2] + (along_x ? 0 : 1), lo[1] - 1, lo[1] + 3};
+		x0 = f[0] > x0 ? f[0] : x0;
+		x1 = f[1] < x1 ? f[1] : x1;
+		z0 = f[2] > z0 ? f[2] : z0;
+		z1 = f[3] < z1 ? f[3] : z1;
+		y0 = f[4] > y0 ? f[4] : y0;
+		y1 = f[5] < y1 ? f[5] : y1;
+	}
+	if(record)
+		s_parity_ncells = s_parity_cells_lost = 0;
+	for(w_coord_t x = x0; x <= x1; x++)
+		for(w_coord_t z = z0; z <= z1; z++)
+			for(w_coord_t y = y0; y <= y1; y++) {
+				struct block_data b = {0};
+				if(!server_world_get_block(w, x, y, z, &b))
+					return false;
+				if(b.type != BLOCK_PORTAL && b.type != BLOCK_OBSIDIAN)
+					continue;
+				*digest = parity_fnv(*digest, (uint32_t)(x - lx));
+				*digest = parity_fnv(*digest, (uint32_t)y);
+				*digest = parity_fnv(*digest, (uint32_t)(z - lz));
+				*digest = parity_fnv(*digest,
+					(uint32_t)b.type << 8 | b.metadata);
+				if(!record)
+					continue;
+				if(s_parity_ncells < PARITY_CELLS_MAX)
+					s_parity_cells[s_parity_ncells++] = (struct parity_cell) {
+						(int)(x - lx), (int)y, (int)(z - lz), b.type,
+						b.metadata};
+				else
+					s_parity_cells_lost++;
+			}
+	return true;
+}
+
+/* COLCAP_PARITY_MUTATE (near leg, mutation check of the comparison itself). */
+static void parity_mutate(struct server_world* w, struct server_player* g) {
+	const int m = parity_env("COLCAP_PARITY_MUTATE");
+	if(m == 1) {
+		g->x += 1.0;
+		printf("  [parity MUTATION 1: landed pose moved +1 x]\n");
+	} else if(m == 2) {
+		const w_coord_t lx = (w_coord_t)floor(g->x), lz = (w_coord_t)floor(g->z);
+		for(w_coord_t x = lx - 16; x <= lx + 16; x++)
+			for(w_coord_t z = lz - 16; z <= lz + 16; z++)
+				for(w_coord_t y = 1; y < WORLD_HEIGHT; y++) {
+					struct block_data b = {0};
+					if(!server_world_get_block(w, x, y, z, &b)
+					   || b.type != BLOCK_PORTAL)
+						continue;
+					/* the lowest portal cell of the first column: the cell
+					 * below it is bottom-frame obsidian */
+					w->editing_blocks = true;
+					bool rc = server_world_set_block(w, x, y - 1, z,
+						(struct block_data) {.type = BLOCK_STONE});
+					w->editing_blocks = false;
+					clin_update_drain();
+					printf("  [parity MUTATION 2: frame cell %d %d %d -> "
+						   "stone (%d)]\n", (int)x, (int)y - 1, (int)z, (int)rc);
+					return;
+				}
+	}
+}
+
+static void parity_print_cells(const char* leg, const struct parity_cell* c,
+							   unsigned n) {
+	printf("  PARITY-CELLS %s: %u hashed cells (dx y dz id meta, relative "
+		   "to the landing)\n", leg, n);
+	for(unsigned i = 0; i < n; i++)
+		printf("    %s %d %d %d %u %u\n", leg, c[i].dx, c[i].y, c[i].dz,
+			   c[i].id, c[i].meta);
+}
+
+/* Pin leg: write the digest, the portal-cell count and the hashed cell list.
+ * Near leg: compare; on a mismatch print every hashed cell of both legs. */
+static void parity_record_or_compare(const char* which, const char* path,
+									 bool near, uint64_t digest,
+									 unsigned cells) {
+	if(parity_env("COLCAP_PARITY_DUMP"))
+		parity_print_cells(near ? "near" : "pin", s_parity_cells,
+						   s_parity_ncells);
+	if(!near) {
+		FILE* f = fopen(path, "w");
+		check(f != NULL, "parity: pin-leg digest recorded");
+		if(f) {
+			fprintf(f, "%016llx %u\n", (unsigned long long)digest, cells);
+			for(unsigned i = 0; i < s_parity_ncells; i++)
+				fprintf(f, "cell %d %d %d %u %u\n", s_parity_cells[i].dx,
+						s_parity_cells[i].y, s_parity_cells[i].dz,
+						s_parity_cells[i].id, s_parity_cells[i].meta);
+			fclose(f);
+		}
+		return;
+	}
+	unsigned long long want = 0;
+	unsigned want_cells = 0, npin = 0;
+	FILE* f = fopen(path, "r");
+	bool have = f && fscanf(f, "%llx %u", &want, &want_cells) == 2;
+	while(have && npin < PARITY_CELLS_MAX
+		  && fscanf(f, " cell %d %d %d %u %u", &s_parity_pin_cells[npin].dx,
+					&s_parity_pin_cells[npin].y, &s_parity_pin_cells[npin].dz,
+					&s_parity_pin_cells[npin].id,
+					&s_parity_pin_cells[npin].meta) == 5)
+		npin++;
+	if(f)
+		fclose(f);
+	const bool same = have && want == digest && want_cells == cells;
+	if(have && !same) {
+		parity_print_cells("pin", s_parity_pin_cells, npin);
+		parity_print_cells("near", s_parity_cells, s_parity_ncells);
+		if(s_parity_cells_lost)
+			printf("  PARITY-CELLS near: %u more cells not listed\n",
+				   s_parity_cells_lost);
+	}
+	char label[240];
+	snprintf(label, sizeof label, "%s: pinned leg == no-eviction leg (pose + "
+			 "%s digest %016llx vs %016llx, portal cells %u vs %u)", which,
+			 parity_legacy() ? "whole-box" : "frame", want,
+			 (unsigned long long)digest, want_cells, cells);
+	check(same, label);
+	if(!parity_env("COLCAP_PARITY_KEEP_FILE"))
+		remove(path);
+}
+
+/* Shared tail of the parity cases: mutate (knob), scan, print. */
+static void parity_finish(struct server_local* s, const char* which, bool near,
+						  bool ok, struct server_player* g,
+						  uint64_t* digest_out, unsigned* cells_out,
+						  bool* ok_out) {
+	struct server_world* w = server_local_world_of(s, g);
+	const bool legacy = parity_legacy();
+	if(near && ok && w)
+		parity_mutate(w, g);
+	const uint64_t pose = parity_pose(1469598103934665603ull, g);
+	uint64_t frame_d = pose, wide_d = pose;
+	unsigned cells = 0, other = 0;
+	ok = ok && w;
+	/* the inactive digest first: the recorded cell list is the active one */
+	ok = ok && parity_scan(w, g, !legacy, false, legacy ? &frame_d : &wide_d,
+						   &other);
+	ok = ok && parity_scan(w, g, legacy, true, legacy ? &wide_d : &frame_d,
+						   &cells);
+	*digest_out = legacy ? wide_d : frame_d;
+	*cells_out = cells;
+	*ok_out = ok;
+	printf("PARITY %s[%s]: landed %.3f %.3f %.3f portal cells %u digest "
+		   "%016llx (frame %016llx whole-box %016llx, %s; dst tick %u, "
+		   "Teleporter seed %s)\n", TEST_NAME, which, g->x, g->y, g->z, cells,
+		   (unsigned long long)*digest_out, (unsigned long long)frame_d,
+		   (unsigned long long)wide_d, legacy ? "LEGACY whole-box compared"
+		   : "frame compared", w ? (unsigned)w->current_tick : 0u,
+		   legacy ? "clock+tick" : "pinned");
+	if(!legacy)
+		check(s_parity_seed_hits > 0,
+			  "parity: the fixed Teleporter seed reached the Teleporter");
+}
 static void run_teleporter_parity(const char* which, bool near, bool existing) {
+	parity_setup();
 	struct server_local* s = colcap_guest_fixture();
+	parity_knobs(s);
 	struct server_player* h = &s->player;
 	struct server_player* g = s->guest_actor;
 	body_preload(s, h, chunk_center(2), chunk_center(2));
@@ -1426,34 +1719,14 @@ static void run_teleporter_parity(const char* which, bool near, bool existing) {
 		body_preload(s, h, dx, dz);
 		body_place(s, h, dx, dz);
 		(void)two_until_held(s, COLCAP_TRANSFER_BUDGET, COLCAP_MOVE_HOLD);
+		parity_extra_ticks(s, near);
 	}
 	ok = ok && colcap_transfer(s, g, WORLD_DIM_OVERWORLD,
 							   "parity: guest -> Overworld");
 	g = s->guest_actor;
-	struct server_world* ow = server_local_world_of(s, g);
-	uint64_t digest = 1469598103934665603ull;
+	uint64_t digest = 0;
 	unsigned portal_cells = 0;
-	const w_coord_t lx = (w_coord_t)floor(g->x), lz = (w_coord_t)floor(g->z);
-	digest = parity_pose(digest, g); /* exact pos/rot/vel bytes */
-	for(w_coord_t x = lx - 16; ok && ow && x <= lx + 16; x++)
-		for(w_coord_t z = lz - 16; z <= lz + 16; z++)
-			for(w_coord_t y = 0; y < WORLD_HEIGHT; y++) {
-				struct block_data b = {0};
-				if(!server_world_get_block(ow, x, y, z, &b)) {
-					ok = false;
-					break;
-				}
-				portal_cells += b.type == BLOCK_PORTAL;
-				if(b.type != BLOCK_PORTAL && b.type != BLOCK_OBSIDIAN)
-					continue;
-				digest = parity_fnv(digest, (uint32_t)(x - lx));
-				digest = parity_fnv(digest, (uint32_t)y);
-				digest = parity_fnv(digest, (uint32_t)(z - lz));
-				digest = parity_fnv(digest, (uint32_t)b.type << 8 | b.metadata);
-			}
-	printf("PARITY %s[%s]: landed %.3f %.3f %.3f portal cells %u digest "
-		   "%016llx\n", TEST_NAME, which, g->x, g->y, g->z, portal_cells,
-		   (unsigned long long)digest);
+	parity_finish(s, which, near, ok, g, &digest, &portal_cells, &ok);
 	check(ok && portal_cells > 0, "parity: the return trip committed onto a "
 								  "built portal in a fully readable area");
 	if(existing) {
@@ -1470,27 +1743,7 @@ static void run_teleporter_parity(const char* which, bool near, bool existing) {
 	char path[128];
 	snprintf(path, sizeof path, "%s_teleporter_parity%s%s.txt", TEST_NAME,
 			 existing ? "_existing" : "", file_tag ? file_tag : "");
-	if(!near) {
-		FILE* f = fopen(path, "w");
-		check(f != NULL, "parity: pin-leg digest recorded");
-		if(f) {
-			fprintf(f, "%016llx %u\n", (unsigned long long)digest, portal_cells);
-			fclose(f);
-		}
-	} else {
-		unsigned long long want = 0;
-		unsigned want_cells = 0;
-		FILE* f = fopen(path, "r");
-		bool have = f && fscanf(f, "%llx %u", &want, &want_cells) == 2;
-		if(f)
-			fclose(f);
-		char label[200];
-		snprintf(label, sizeof label, "parity: pinned leg == no-eviction leg "
-				 "(digest %016llx vs %016llx, portal cells %u vs %u)",
-				 want, (unsigned long long)digest, want_cells, portal_cells);
-		check(have && want == digest && want_cells == portal_cells, label);
-		remove(path);
-	}
+	parity_record_or_compare("parity", path, near, digest, portal_cells);
 	colcap_teardown(s);
 }
 
@@ -1565,64 +1818,24 @@ static uint64_t parity_pose(uint64_t h, const struct server_player* p) {
 	return h;
 }
 
-/* Frame cells (obsidian/portal: coordinates relative to the landing, id,
- * metadata) in a 33x33 x full-height box of `w` around the body. */
-static bool parity_frame(struct server_world* w, const struct server_player* g,
-						 uint64_t* digest, unsigned* portal_cells) {
-	const w_coord_t lx = (w_coord_t)floor(g->x), lz = (w_coord_t)floor(g->z);
-	for(w_coord_t x = lx - 16; x <= lx + 16; x++)
-		for(w_coord_t z = lz - 16; z <= lz + 16; z++)
-			for(w_coord_t y = 0; y < WORLD_HEIGHT; y++) {
-				struct block_data b = {0};
-				if(!server_world_get_block(w, x, y, z, &b))
-					return false;
-				if(b.type != BLOCK_PORTAL && b.type != BLOCK_OBSIDIAN)
-					continue;
-				*portal_cells += b.type == BLOCK_PORTAL;
-				*digest = parity_fnv(*digest, (uint32_t)(x - lx));
-				*digest = parity_fnv(*digest, (uint32_t)y);
-				*digest = parity_fnv(*digest, (uint32_t)(z - lz));
-				*digest = parity_fnv(*digest,
-					(uint32_t)b.type << 8 | b.metadata);
-			}
-	return true;
-}
-
-static void parity_record_or_compare(const char* which, const char* tag,
-									 bool near, uint64_t digest,
-									 unsigned cells) {
-	char path[96];
-	snprintf(path, sizeof path, "%s_teleporter_parity_%s.txt", TEST_NAME, tag);
-	if(!near) {
-		FILE* f = fopen(path, "w");
-		check(f != NULL, "parity: pin-leg digest recorded");
-		if(f) {
-			fprintf(f, "%016llx %u\n", (unsigned long long)digest, cells);
-			fclose(f);
-		}
-		return;
-	}
-	unsigned long long want = 0;
-	unsigned want_cells = 0;
-	FILE* f = fopen(path, "r");
-	bool have = f && fscanf(f, "%llx %u", &want, &want_cells) == 2;
-	if(f)
-		fclose(f);
-	char label[220];
-	snprintf(label, sizeof label, "%s: pinned leg == no-eviction leg (pose + "
-			 "frame digest %016llx vs %016llx, portal cells %u vs %u)", which,
-			 want, (unsigned long long)digest, want_cells, cells);
-	check(have && want == digest && want_cells == cells, label);
-	remove(path);
-}
-
 /* Sol review 2 (B): an EXISTING portal in a STREAMED SECONDARY world (the
  * Nether, slot 1), outside the pose box, with the partner far away in that
  * same world -- the a2w evictor must keep the winner chunks (Beta
  * chunkLoadOverride parity). "pin": the host stands 16 chunks from the
  * portal; "near": the host stands on it (nothing there is ever evicted). */
 static void run_teleporter_parity_secondary(const char* which, bool near) {
+	/* This measures portal selection/eviction, not combat. At Normal a
+	 * naturally spawned ghast can blow out the fixture pane during the 40
+	 * setup ticks, correctly making FIND choose the host's portal instead.
+	 * RetroMCP Beta EntityGhast.updatePlayerActionState:32-33 removes ghasts
+	 * at difficulty 0 (getCanSpawnHere:152 also refuses them); EntityFireball
+	 * onUpdate:127 makes the flaming blast. Keep the exact landing/frame
+	 * comparison and column-cap proof below unchanged. */
+	server_local_request_difficulty(DIFFICULTY_PEACEFUL);
+	parity_setup();
 	struct server_local* s = colcap_guest_fixture();
+	parity_knobs(s);
+	assert(server_local_difficulty(s) == DIFFICULTY_PEACEFUL);
 	struct server_player* h = &s->player;
 	struct server_player* g = s->guest_actor;
 	body_preload(s, h, chunk_center(2), chunk_center(2));
@@ -1650,17 +1863,18 @@ static void run_teleporter_parity_secondary(const char* which, bool near) {
 		  "parity2: existing Nether portal written in the streamed slot");
 	for(int i = 0; i < 40; i++)
 		two_tick(s);
+	parity_extra_ticks(s, near);
 	ok = ok && colcap_transfer(s, g, WORLD_DIM_NETHER, "parity2: guest -> Nether");
 	g = s->guest_actor;
-	uint64_t digest = parity_pose(1469598103934665603ull, g);
+	uint64_t digest = 0;
 	unsigned cells = 0;
-	ok = ok && parity_frame(server_local_world_of(s, g), g, &digest, &cells);
-	printf("PARITY %s[%s]: landed %.3f %.3f %.3f (frame x %d..%d) portal cells "
-		   "%u digest %016llx\n", TEST_NAME, which, g->x, g->y, g->z, (int)ex0,
-		   (int)ex0 + 3, cells, (unsigned long long)digest);
+	char path[96];
+	snprintf(path, sizeof path, "%s_teleporter_parity_secondary.txt", TEST_NAME);
+	parity_finish(s, which, near, ok, g, &digest, &cells, &ok);
+	printf("  [parity2: existing frame x %d..%d]\n", (int)ex0, (int)ex0 + 3);
 	check(ok && g->x > ex0 && g->x < ex0 + 3 && cells > 0,
 		  "parity2: the guest landed on the EXISTING Nether portal");
-	parity_record_or_compare(which, "secondary", near, digest, cells);
+	parity_record_or_compare(which, path, near, digest, cells);
 	uint32_t exc = 0, peak = 0;
 	server_transfer_cap_excursions(&exc, &peak);
 	check(exc == 0, "parity2: no allocation-time excursion over the ceiling");
@@ -1756,15 +1970,17 @@ static void run_prepare_bounded(const char* which) {
  * and the Wii column allocator emulation. The harness has no mesher: this
  * proves column demand and resumed simulation; Wii proves warmed GX/MEM2.
  * Run compact tick legs here; the device retains its 90/180-second schedule. */
-static unsigned regrow_slabs(void) {
+static unsigned regrow_slabs(unsigned* segments) {
 	struct mem2_pool_stat st;
 	uint8_t occ[16];
 	mem2_pool_selftest_stats(&st, occ, 16);
+	*segments = st.segments;
 	return st.slabs;
 }
 static void run_regrow(const char* which, bool restream) {
 	struct server_local* s = colcap_fixture(256);
 	unsigned peak[3] = {0}, slabs_max[3] = {0}, slabs_min[3] = {99, 99, 99};
+	unsigned segments_min[3] = {99, 99, 99};
 	unsigned phase = 0;
 	for(unsigned t = 1; t <= 1200; t++) {
 		if(t == 401) {
@@ -1785,17 +2001,34 @@ static void run_regrow(const char* which, bool restream) {
 			s->player.z += 0.1;
 		tick(s);
 		client_acks_marker(s);
-		unsigned occ = occupied(s), sl = regrow_slabs();
+		unsigned segments;
+		unsigned occ = occupied(s), sl = regrow_slabs(&segments);
+		if(t % 100 == 0) {
+			struct mem2_pool_stat st;
+			uint8_t per_slab[16];
+			unsigned n = mem2_pool_selftest_stats(&st, per_slab, 16);
+			printf("REGROW census t=%u phase=%u occupied=%u slabs=%u segments=%u "
+				   "used=%u free=%u shrinks=%u bytes=%llu per_slab=[",
+				   t, phase, occ, st.slabs, st.segments, st.used,
+				   st.segments * 8u - st.used, st.shrinks,
+				   (unsigned long long)st.bytes);
+			for(unsigned i = 0; i < n; i++)
+				printf("%s%u", i ? "," : "", per_slab[i]);
+			printf("]\n");
+		}
 		if(occ > peak[phase]) peak[phase] = occ;
 		if(sl > slabs_max[phase]) slabs_max[phase] = sl;
 		if(sl < slabs_min[phase]) slabs_min[phase] = sl;
+		if(segments < segments_min[phase]) segments_min[phase] = segments;
 	}
 	printf("REGROW %s[%s]: peak columns [%u,%u,%u], slabs min [%u,%u,%u] "
 		   "max [%u,%u,%u]\n", TEST_NAME, which, peak[0], peak[1], peak[2],
 		   slabs_min[0], slabs_min[1], slabs_min[2],
 		   slabs_max[0], slabs_max[1], slabs_max[2]);
 	check(mem2_column_pool_emulated(), "real column pool emulation active");
-	check(slabs_min[1] <= 6, "reunited: pool drains to <= 6 slabs");
+	/* Same original memory limit: 6 full slabs = 24 carved segments =
+	 * 15,833,088 B. Partial/interior phantom slabs do not reserve memory. */
+	check(segments_min[1] <= 24, "reunited: pool drains to <= 24 carved segments");
 	check(slabs_max[0] > slabs_min[1], "reunited: previously grown slabs returned");
 	check(peak[2] > 6 * 32, "reseparated: real demand exceeds six slabs");
 	check(slabs_max[2] >= 7, "reseparated: warmed regrowth to >= 7 slabs");

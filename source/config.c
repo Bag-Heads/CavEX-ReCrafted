@@ -7,7 +7,7 @@
 #include "config.h"
 #include "game/difficulty.h" // next-gaps-0924 W1F: difficulty key
 #ifdef PLATFORM_WII
-// path_from_sd_root only; conditional so platform-define-less test targets
+// path_from_root only; conditional so platform-define-less test targets
 // (test_config_fallback) don't inherit util.h's platform/time.h dependency.
 #include "util.h"
 #endif
@@ -109,7 +109,7 @@ struct config_g9_tick_boost config_read_g9_tick_boost(struct config* c) {
 	JSON_Object* object = json_object(c->root);
 	return (struct config_g9_tick_boost){
 		.enabled = config_g9_bounded_int(object,
-			"experimental.g9_tick_boost_int", 0, 0, 1) == 1,
+			"experimental.g9_tick_boost_int", 1, 0, 1) == 1,
 		.cap_ms = config_g9_bounded_int(object,
 			"experimental.g9_tick_boost_cap_ms_int", 60, 5, 200)};
 }
@@ -343,6 +343,16 @@ const char* config_read_string(struct config* c, const char* key,
 	assert(c && key);
 	// TODO: only give out copy
 	const char* res = json_object_dotget_string(json_object(c->root), key);
+#ifdef PLATFORM_WII
+    if(res && strncmp(key, "paths.", 6) == 0) {
+        char checked[256];
+        if(!res[0] || !path_from_root(res, checked, sizeof(checked))) {
+            fprintf(stderr, "[config] unresolved external/invalid %s='%s'; using %s inside %s\n",
+                key, res, fallback ? fallback : "<none>", storage_home());
+            return fallback;
+        }
+    }
+#endif
 	return res ? res : fallback;
 }
 
@@ -354,10 +364,55 @@ const char* config_read_path(struct config* c, const char* key,
 	// the result immediately (scan/fopen); make it caller-supplied if a
 	// second concurrent reader ever appears.
 	static char buf[256];
-	res = path_from_sd_root(res, buf, sizeof(buf));
+	res = path_from_root(res, buf, sizeof(buf));
+	if(!res) {
+		fprintf(stderr, "[config] rejected path for %s on %s (%s/)\n", key,
+				storage_device_name(), storage_root());
+		/* A rejected player value must never access another device. */
+		res = path_from_root(fallback, buf, sizeof(buf));
+		/* Audio's legacy fallback can itself be an oversized texture-pack
+		 * value. Resolve that pack's normal default before string consumers. */
+		if(!res && strcmp(key, "paths.audiopack") == 0)
+			res = config_read_path(c, "paths.texturepack", "assets");
+	}
 #endif
 	return res;
 }
+
+#ifdef PLATFORM_WII
+bool config_repair_storage_paths(struct config* c, const char* filename,
+	unsigned* repaired, FILE* log) {
+	const char* keys[] = {"paths.worlds", "paths.texturepack", "paths.audiopack"};
+	*repaired = 0;
+	JSON_Object* o = json_object(c->root);
+	for(unsigned i = 0; i < 3; i++) {
+		if(!json_object_dotget_value(o, keys[i])) continue;
+		const char* raw = json_object_dotget_string(o, keys[i]);
+		const char* fallback = i == 0 ? "saves" : i == 1 ? "assets"
+			: json_object_dotget_string(o, "paths.texturepack");
+		if(!fallback) fallback = "assets";
+		char checked[256]; struct stat st;
+		const char* resolved = raw && *raw
+			? path_from_root(raw, checked, sizeof(checked)) : NULL;
+		/* Canonical defaults remain safe even on incomplete/read-only cards.
+		 * Rewriting the same missing default each boot would repeat the notice.
+		 * SNDSTICK (maintainer 2026-11-18): an in-home audio choice is the
+		 * player's and is never rewritten just because its folder is missing
+		 * now; audio_effective_pack plays built-in sounds for the session and
+		 * logs it. A rejected (foreign/traversal/oversized) value is repaired,
+		 * and so is one naming something that exists but is not a folder (a
+		 * file was never a pack). */
+		bool there = resolved && stat(resolved, &st) == 0;
+		if(raw && (!strcmp(raw, fallback) || (resolved
+		   && (there ? S_ISDIR(st.st_mode) : i == 2)))) continue;
+		if(log) fprintf(log, "[config] repair %s='%s' -> '%s' inside %s\n",
+			keys[i], raw ? raw : "<non-string>", fallback, storage_home());
+		if(!config_set_string(c, keys[i], fallback)) return false;
+		(*repaired)++;
+	}
+	return !*repaired || config_save(c, filename);
+}
+#endif
 
 bool config_read_int_array(struct config* c, const char* key, int* dest,
 						   size_t* length) {
@@ -443,7 +498,31 @@ void config_mark_ephemeral(struct config* c, const char* key) {
 			  "injection block -- grow it (config.h)");
 	if(c->ephemeral_key_count >= CONFIG_MAX_EPHEMERAL_KEYS)
 		return;
+	c->ephemeral_restore[c->ephemeral_key_count] = false;
+	c->ephemeral_originals[c->ephemeral_key_count] = NULL;
 	c->ephemeral_keys[c->ephemeral_key_count++] = key;
+}
+
+bool config_hold_ephemeral(struct config* c, const char* key) {
+	assert(c && c->root && key);
+	for(size_t i = 0; i < c->ephemeral_key_count; i++) {
+		if(strcmp(c->ephemeral_keys[i], key) == 0)
+			return c->ephemeral_restore[i];
+	}
+	if(c->ephemeral_key_count >= CONFIG_MAX_EPHEMERAL_KEYS)
+		return false;
+	JSON_Value* cur = json_object_dotget_value(json_object(c->root), key);
+	JSON_Value* copy = NULL;
+	if(cur) {
+		copy = json_value_deep_copy(cur);
+		if(!copy)
+			return false;
+	}
+	config_mark_ephemeral(c, key);
+	size_t slot = c->ephemeral_key_count - 1;
+	c->ephemeral_restore[slot] = true;
+	c->ephemeral_originals[slot] = copy;
+	return true;
 }
 
 bool config_save(struct config* c, const char* filename) {
@@ -470,8 +549,24 @@ bool config_save(struct config* c, const char* filename) {
 		return false;
 
 	JSON_Object* scratch_obj = json_object(scratch);
-	for(size_t i = 0; i < c->ephemeral_key_count; i++)
-		json_object_dotremove(scratch_obj, c->ephemeral_keys[i]);
+	for(size_t i = 0; i < c->ephemeral_key_count; i++) {
+		// MP-ENDPOINT-SERVERS: a held key goes back to the value it had
+		// before the run (dotset replaces in place, so key order and bytes
+		// match what was loaded); everything else is stripped as before.
+		if(c->ephemeral_restore[i] && c->ephemeral_originals[i]) {
+			JSON_Value* orig = json_value_deep_copy(c->ephemeral_originals[i]);
+			if(!orig
+			   || json_object_dotset_value(scratch_obj, c->ephemeral_keys[i],
+										   orig)
+				   != JSONSuccess) {
+				if(orig)
+					json_value_free(orig);
+				json_value_free(scratch);
+				return false;
+			}
+		} else
+			json_object_dotremove(scratch_obj, c->ephemeral_keys[i]);
+	}
 
 	bool ok = config_save_tree(scratch, filename);
 	json_value_free(scratch);
@@ -580,5 +675,21 @@ bool config_read_server_list(struct config* c, struct config_mp_server* out,
 
 void config_destroy(struct config* c) {
 	assert(c && c->root);
+	for(size_t i = 0; i < c->ephemeral_key_count; i++) {
+		if(c->ephemeral_restore[i] && c->ephemeral_originals[i])
+			json_value_free(c->ephemeral_originals[i]);
+	}
 	json_value_free(c->root);
+}
+
+bool config_inject_ephemeral_mp_server(struct config* c, const char* address) {
+	if(!c || !c->root || !address || !address[0])
+		return false;
+	struct config_mp_server ep;
+	snprintf(ep.name, sizeof(ep.name), "Default");
+	snprintf(ep.address, sizeof(ep.address), "%s", address);
+	return config_hold_ephemeral(c, "mp.server")
+		&& config_hold_ephemeral(c, "mp.servers")
+		&& config_set_string(c, "mp.server", address)
+		&& config_write_server_list(c, &ep, 1);
 }

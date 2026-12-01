@@ -3,6 +3,7 @@
  * No duplicate melee state machine or wall-clock animation in this fixture.
  */
 #include <assert.h>
+#include "support/test_source_path.h" /* CCACHE-FILEPATH: fixtures via CW_SOURCE_DIR */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -321,16 +322,7 @@ static void simulation_trace(int id) {
  * Executable proof: tests/oracle/integ1011_lineage/pr02.py; zero residuals. */
 static void check_simulation_baseline(void) {
 	char path[1024];
-	assert(strlen(__FILE__) < sizeof path);
-	memcpy(path, __FILE__, strlen(__FILE__) + 1);
-	char* separator = strrchr(path, '/');
-	char* windows_separator = strrchr(path, '\\');
-	if(windows_separator && (!separator || windows_separator > separator))
-		separator = windows_separator;
-	assert(separator);
-	const char* suffix = "/support/mob_windup_sim_baseline.txt";
-	assert((size_t)(separator - path) + strlen(suffix) < sizeof path);
-	memcpy(separator, suffix, strlen(suffix) + 1);
+	TEST_SOURCE_PATH(path, "tests/support/mob_windup_sim_baseline.txt");
 	FILE* base = fopen(path, "r");
 	assert(base);
 	trace_output = tmpfile();

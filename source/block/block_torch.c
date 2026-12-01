@@ -83,21 +83,34 @@ static bool floor_support(uint8_t type) {
 static bool onItemPlace(struct server_local* s, struct server_player* actor, struct item_data* it,
 						struct block_info* where, struct block_info* on,
 						enum side on_side) {
-	// Beta BlockTorch.canPlaceBlockOnSide: wall mounts need a normal cube;
-	// the floor also accepts a fence. SIDE_BOTTOM stays rejected.
-	if(on_side == SIDE_BOTTOM
-	   || !(on_side == SIDE_TOP ? floor_support(on->block->type)
-							 : block_is_normal_cube(on->block->type)))
-		return false;
-
+	/* Beta 1.7.3 BlockTorch.canPlaceBlockAt:31-33 accepts ANY valid
+	 * mount. onBlockAdded:68-79 chooses -X,+X,-Z,+Z, then floor (fence
+	 * allowed only below, :27-28). onBlockPlaced:35-57 then overrides
+	 * that orientation only when the requested face has support. Thus
+	 * ItemBlock's snow side0 retains the wall-first orientation. Both
+	 * redstone torches inherit this (BlockRedstoneTorch:7,45-48).
+	 * Resolve at the destination: the clicked snow is not the mount. */
+	static const int dx[] = {-1, 1, 0, 0, 0};
+	static const int dy[] = {0, 0, 0, 0, -1};
+	static const int dz[] = {0, 0, -1, 1, 0};
+	static const enum side faces[] = {
+		SIDE_RIGHT, SIDE_LEFT, SIDE_BACK, SIDE_FRONT, SIDE_TOP};
+	bool support[5];
 	int metadata = 0;
-	switch(on_side) {
-		case SIDE_LEFT: metadata = 2; break;
-		case SIDE_RIGHT: metadata = 1; break;
-		case SIDE_FRONT: metadata = 4; break;
-		case SIDE_BACK: metadata = 3; break;
-		default: metadata = 5; break;
+	for(unsigned i = 0; i < 5; i++) {
+		struct block_data mount;
+		support[i] = server_world_get_block(block_world(s),
+			where->x + dx[i], where->y + dy[i], where->z + dz[i], &mount)
+			&& (i == 4 ? floor_support(mount.type)
+					   : block_is_normal_cube(mount.type));
+		if(!metadata && support[i])
+			metadata = i + 1;
 	}
+	if(!metadata)
+		return false;
+	for(unsigned i = 0; i < 5; i++)
+		if(on_side == faces[i] && support[i])
+			metadata = i + 1;
 
 	server_world_set_block(block_world(s), where->x, where->y, where->z,
 						   (struct block_data) {

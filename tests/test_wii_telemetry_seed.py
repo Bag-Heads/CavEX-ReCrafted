@@ -25,6 +25,9 @@ def check_walk(out: Path, run_id: str, moving: bool) -> dict:
                                "world_loaded": True, "far_view_distance": 6,
                                "fring": 1, "x": 8.0 + (i * 0.5 if moving else 0),
                                "y": 70.0, "z": 8.0, "fps": 60})
+        collector.process({"event": "mem2_census", "run_id": run_id,
+                           "profile": "far_walk_6m", "build_id": "abc_06.27",
+                           "up_ms": 300000, "mem2_refusals": 0})
         collector.process({"event": "profile_done", "run_id": run_id,
                            "profile": "far_walk_6m", "status": "ok"})
         expected = "PASS" if moving else "FAIL"

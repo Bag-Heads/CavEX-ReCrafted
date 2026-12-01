@@ -661,11 +661,27 @@ static void unlink_named(nbt_node* rec, const char* name) {
 	}
 }
 
+static void unlink_cavewii(nbt_node* rec) {
+	struct list_head *p, *next;
+	list_for_each_safe(p, next, &rec->payload.tag_compound->entry) {
+		nbt_node* n = list_entry(p, struct nbt_list, entry)->data;
+		if(n && n->name && !strncmp(n->name, "CaveWii", 7))
+			list_del(p);
+	}
+}
+
 /* Beta's own tags win over the CaveWii fallbacks, and a vanilla slime record
- * (no CaveWii markers) takes its size from Beta's "Size". */
+ * (no CaveWii markers) takes its size from Beta's "Size".
+ * DUPCLASS r3 (integ7 gate): only rows CaveWii can write back are loaded
+ * (FABLE-DUPCLASS-1111 step 1, entity_archive.c entity_row_admit). So the
+ * sheep is what CaveWii writes for a live mob -- its CaveWiiType +
+ * CaveWiiRuntimeId pair with a nonzero runtime id -- and the vanilla slime
+ * carries no CaveWii* key at all, the shape Beta writes (EntitySlime.java:
+ * 48-58 writes "Size"; Beta never writes a CaveWii* key). The two shapes the
+ * test used before are asserted opaque at the end. */
 static void test_beta_tags_win(void) {
 	struct archived_entity ents[2];
-	ents[0] = base(ARCHIVED_ENTITY_MONSTER, 0);
+	ents[0] = base(ARCHIVED_ENTITY_MONSTER, 5);
 	ents[0].data.monster.monster_id = MONSTER_SHEEP;
 	ents[0].data.monster.fuse = -1;
 	ents[0].data.monster.air = 300;
@@ -682,14 +698,30 @@ static void test_beta_tags_win(void) {
 	wrap_list(&node, list);
 	/* Disagreeing CaveWii copy: Beta's Color (14) must win. */
 	child(record_at(&node, 0), "CaveWiiFleeceColor")->payload.tag_byte = 2;
-	/* Vanilla-shaped slime: no CaveWii type/id markers at all. */
-	unlink_named(record_at(&node, 1), "CaveWiiType");
-	unlink_named(record_at(&node, 1), "CaveWiiMonsterId");
+	/* Vanilla-shaped slime: no CaveWii* key at all. */
+	unlink_cavewii(record_at(&node, 1));
 	struct chunk_entities back = {0};
 	assert(chunk_entities_parse(&node, 0, 0, &back));
 	assert(back.count == 2);
 	assert(back.entities[0].data.monster.fleece_color == 14);
 	assert(back.entities[1].data.monster.monster_id == MONSTER_SLIME_MEDIUM);
+	chunk_entities_free(&back);
+	chunk_entities_build_free(arena);
+
+	/* The pre-DUPCLASS shapes are records CaveWii cannot write back, so they
+	 * are kept verbatim and not loaded (signed-difference list item 10): a
+	 * runtime-id-0 sheep whose CaveWiiFleeceColor disagrees (not byte-
+	 * provable, R29 #2 rule), and a slime with a lone CaveWii* key but no
+	 * CaveWiiType/CaveWiiRuntimeId pair (R25b #2). */
+	ents[0].source_id = 0;
+	list = chunk_entities_build(&ce, &arena);
+	assert(list);
+	wrap_list(&node, list);
+	child(record_at(&node, 0), "CaveWiiFleeceColor")->payload.tag_byte = 2;
+	unlink_named(record_at(&node, 1), "CaveWiiType");
+	unlink_named(record_at(&node, 1), "CaveWiiMonsterId");
+	assert(chunk_entities_parse(&node, 0, 0, &back));
+	assert(back.count == 0);
 	chunk_entities_free(&back);
 	chunk_entities_build_free(arena);
 }

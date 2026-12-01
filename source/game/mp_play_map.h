@@ -144,11 +144,15 @@ static inline enum input_button mpp_map_load_route_button(
 	}
 }
 
-/* The Join screen opens on its tab with the intended saved row already
- * selected. DOWN enters that row. From the row, RIGHT reaches Join without
- * changing the selection; keep RIGHT held after focus reaches Join so the
- * core's 120 ms abstract press cannot create a fresh DOWN edge on the action
- * strip before its neutral gap. */
+/* UI card 05: the Join list opens ON the intended saved row (the remembered
+ * server is the highlight) and A on that row joins it, so the driver's focus
+ * observer (screen_mps_focus_is_join) normally answers yes at once and this
+ * route is never stepped. If it is stepped it is FAIL-SAFE on that layout,
+ * not a route to a Join button (there is none): DOWN highlights the next
+ * row -- the observer never answers yes on a frame that moved the highlight
+ * -- and RIGHT, kept held, leaves the list for the bottom row, where no
+ * server can be joined. (After a pointer-loss frame the highlight is on Back
+ * and only a fresh UP returns to the server; this route has no UP.) */
 static inline enum input_button mpp_map_mps_route_step(bool* advanced) {
 	bool keep_right = advanced && *advanced;
 	if(advanced)

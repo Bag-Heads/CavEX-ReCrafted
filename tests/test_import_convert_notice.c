@@ -283,16 +283,26 @@ static void check_two_line_unchanged(void) {
 	const char *yes, *no;
 	int safe;
 
-	/* The delete-world dialog exactly as sworld_delete_selected arms it. */
-	screen_confirm_setup("Are you sure you want to delete this world?",
-						 "'x' will be lost forever! (A long time!)", "Delete",
-						 "Cancel", SCREEN_CONFIRM_ANSWER_NO, dummy_cb);
+	/* The delete-world dialog exactly as sworld_delete_selected arms it --
+	 * since UI card 01 the TYPED opener (bA-astra-confirm-delete.png): title,
+	 * the raw world name, the permanence line, Delete world / Back, safe NO. */
+	struct screen_confirm_spec spec = {
+		.title = "Delete world?",
+		.subject = "x",
+		.consequence = "You can't get this world back.",
+		.yes_label = "Delete world",
+		.no_label = "Back",
+		.safe_answer = SCREEN_CONFIRM_ANSWER_NO,
+		.cb = dummy_cb,
+	};
+	screen_confirm_setup_subject(&spec);
 	int n = screen_confirm_test_lines(t, y, &yes, &no, &safe);
-	assert(n == 2 && t[2] == NULL);
-	assert(y[0] == 70 * sc && y[1] == 90 * sc);
-	assert(!strcmp(t[0], "Are you sure you want to delete this world?"));
-	assert(!strcmp(t[1], "'x' will be lost forever! (A long time!)"));
-	assert(!strcmp(yes, "Delete") && !strcmp(no, "Cancel"));
+	assert(n == 3);
+	assert(!strcmp(t[0], "Delete world?"));
+	assert(!strcmp(t[1], "x"));
+	assert(!strcmp(t[2], "You can't get this world back."));
+	assert(y[0] < y[1] && y[1] < y[2]);
+	assert(!strcmp(yes, "Delete world") && !strcmp(no, "Back"));
 	assert(safe == SCREEN_CONFIRM_ANSWER_NO);
 
 	/* The quit-unsavable shape: also exactly two Beta lines. */
@@ -305,8 +315,9 @@ static void check_two_line_unchanged(void) {
 	assert(!strcmp(t[0], "Couldn't save part of the world"));
 	assert(!strcmp(t[1], "Chunk 3, -2"));
 	assert(!strcmp(yes, "Quit anyway") && !strcmp(no, "Try again"));
-	puts("PASS N2 confirm dialogs: 2 Beta lines at y=70/90 units, no third "
-		 "line (three-line notice removed)");
+	puts("PASS N2 confirm dialogs: delete = typed card (title / name / "
+		 "permanence, Delete world / Back, safe NO); legacy openers keep 2 "
+		 "Beta lines at y=70/90 units, no third line");
 }
 
 /* ---- helpers for the backup screen --------------------------------------- */
@@ -357,11 +368,18 @@ static void expect_text(const char* title, const char* line0,
 static void serve_convert(enum svin_convert_outcome outcome,
 						  bool may_have_changed, bool cancel_while_running) {
 	uint64_t ticket = 0;
-	const char* path = NULL;
+	const struct svin_convert_request* req = NULL;
 	bool cancelled = true;
-	assert(svin_convert_take(&ticket, &path, &cancelled));
+	assert(svin_convert_take_typed(&ticket, &req, &cancelled));
 	assert(ticket && ticket == gstate.players[0].convert.ticket);
-	assert(!cancelled && strstr(path, DIR_BETA) && !strstr(path, "backup")
+	/* UI09 r3 (CONVERT-BACKUP-GONE): a Back up & convert request carries
+	 * the published backup in its own typed fields; the world path is the
+	 * world the worker converts. */
+	const char* world = req->path;
+	if(req->has_backup)
+		assert(strstr(req->backup_path, "backup")
+			   && "the backup this flow published");
+	assert(!cancelled && strstr(world, DIR_BETA) && !strstr(world, "backup")
 		   && "convert-only runs on the ORIGINAL world path");
 	if(cancel_while_running)
 		assert(svin_convert_cancel(ticket));
@@ -477,18 +495,16 @@ static void check_beta_row_ask(void) {
 	/* The fixture's LevelName is the template's; the screen names it. */
 	const char* name = NULL;
 	screen_sworld_test_row(beta, &name, NULL, NULL, NULL, NULL);
-	char want[3][192];
-	snprintf(want[0], 192, "\"%s\" needs conversion for CavEX.", name);
-	snprintf(want[1], 192, "A backup keeps the original for PC.");
-	snprintf(want[2], 192, "Saves a copy as \"%s (backup)\".", name);
-	assert(!strcmp(title, "Back up this world?"));
-	assert(n == 3);
-	for(int k = 0; k < 3; k++)
-		assert(!strcmp(lines[k], want[k]));
+	/* UI card 09 (bB-astra-convert.png): the world's name is on its own
+	 * row (screen_convert_backup_test_rows); the lines guess no folder. */
+	(void)name;
+	assert(!strcmp(title, "Back up before converting?"));
+	assert(n == 2);
+	assert(!strcmp(lines[0], "This world needs converting before you can play."));
+	assert(!strcmp(lines[1], "A backup keeps a copy you can still open on PC."));
 	assert(count == 3 && !strcmp(labels[0], "Back up & convert")
-		   && !strcmp(labels[1], "Convert without backup")
-		   && !strcmp(labels[2], "Cancel"));
-	assert(sel == 2 && "Cancel is highlighted on open");
+		   && !strcmp(labels[1], "Convert only") && !strcmp(labels[2], "Back"));
+	assert(sel == 2 && "Back is highlighted on open");
 	assert(drain_loads().loads == 0 && "nothing loads before an answer");
 	assert(stray_entries() == 0 && "asking reserves nothing on disk");
 
@@ -513,9 +529,9 @@ static void check_beta_row_ask(void) {
 	assert(stray_entries() == 0);
 	settle(SVIN_CONVERT_SUCCEEDED, true, false, CB_DONE);
 	play_once();
-	puts("PASS N3 Beta row: backup ask (approved text, Cancel highlighted, "
-		 "nothing on disk); Cancel -> list, same row, level.dat unchanged, no "
-		 "backup folder; Convert without backup -> convert, Done, one load");
+	puts("PASS N3 Beta row: backup ask (card 09 text, Back highlighted, "
+		 "nothing on disk); Back -> list, same row, level.dat unchanged, no "
+		 "backup folder; Convert only -> convert, Done, one load");
 }
 
 /* ---- N4 ---------------------------------------------------------------- */
@@ -584,10 +600,11 @@ static void check_backup_then_load(void) {
 		const char* labels[3];
 		int count, sel;
 		assert(screen_convert_backup_test_text(&t, lines, labels, &count, &sel)
-			   == 2);
-		assert(!strcmp(t, "Backing up world") && count == 0);
-		assert(!strncmp(lines[0], "Saving a copy as \"", 18));
-		assert(!strcmp(lines[1], "Don't turn off the Wii or remove the SD card."));
+			   == 1);
+		/* wave 2 (lane 3): step 1 has the one Cancel */
+		assert(!strcmp(t, "Converting world") && count == 1
+			   && !strcmp(labels[0], "Cancel"));
+		assert(!strcmp(lines[0], "Don't turn off the Wii or remove the SD card."));
 	}
 	int last = -1, frames = 0;
 	bool saw_survey = false, saw_copy = false;
@@ -619,24 +636,20 @@ static void check_backup_then_load(void) {
 	{
 		struct result_text r = result_text();
 		assert(!strcmp(r.title, "Converting world") && r.count == 0);
-		assert(!strcmp(r.lines[0], "Backup saved as \"" DIR_BETA " (backup)\"."));
-		assert(!strcmp(r.lines[1], "Don't turn off the Wii or remove the SD card."));
+		assert(!strcmp(r.lines[0], "Don't turn off the Wii or remove the SD card."));
+		assert(!strcmp(r.lines[1], "Backup saved as \"" DIR_BETA " (backup)\"."));
 	}
 	settle(SVIN_CONVERT_SUCCEEDED, true, false, CB_DONE);
 	{
-		const char* name = NULL;
-		screen_sworld_test_row(row_of(DIR_BETA), &name, NULL, NULL, NULL, NULL);
-		char want0[192];
-		snprintf(want0, sizeof want0, "\"%s\" is ready to play in CavEX.", name);
 		struct result_text r = result_text();
-		assert(!strcmp(r.title, "World converted") && r.n == 3);
-		assert(!strcmp(r.lines[0], want0));
+		assert(!strcmp(r.title, "World converted") && r.n == 2);
+		assert(!strcmp(r.lines[0], "The backup is the folder"));
 		assert(!strcmp(r.lines[1],
-					   "Your original is kept as \"" DIR_BETA " (backup)\"."));
-		assert(!strcmp(r.lines[2], "Copy that folder to play it on PC."));
+					   "\"" DIR_BETA " (backup)\" on the SD card."));
+		/* wave 2 (lane 3): "World converted" has the picture's two lines */
 		assert(r.count == 2 && !strcmp(r.labels[0], "Play world")
-			   && !strcmp(r.labels[1], "Back to worlds") && r.sel == 0
-			   && "Done: Play world focused, Back to worlds");
+			   && !strcmp(r.labels[1], "Back") && r.sel == 0
+			   && "Done: Play world focused, Back");
 		assert(!strcmp(screen_convert_backup_test_footer_back(), "Back"));
 	}
 	play_once();
@@ -681,7 +694,7 @@ static void check_backup_failures(void) {
 	open_ask();
 	run_to_error();
 	expect_text("Couldn't back up world", "The SD card is full.",
-				"Convert without backup", 2, 1);
+				"Convert only", 2, 1);
 	{
 		const char* t;
 		char lines[3][192];
@@ -690,8 +703,8 @@ static void check_backup_failures(void) {
 		assert(screen_convert_backup_test_text(&t, lines, labels, &count, &sel)
 			   == 3);
 		assert(strstr(lines[1], "was not changed."));
-		assert(!strcmp(lines[2], "Free some space, or convert without a backup."));
-		assert(!strcmp(labels[1], "Cancel"));
+		assert(!strcmp(lines[2], "Free some space, or choose Convert only."));
+		assert(!strcmp(labels[1], "Back"));
 	}
 	/* Cancel: back to the list, nothing loaded. */
 	assert(screen_convert_backup_test_press(1));
@@ -704,7 +717,7 @@ static void check_backup_failures(void) {
 	run_to_error();
 	expect_text("Couldn't back up world",
 				"The SD card's free space couldn't be read.",
-				"Convert without backup", 2, 1);
+				"Convert only", 2, 1);
 	/* Only the player's explicit Convert without backup converts, and only
 	 * Play world loads. Done names no backup: none was made. */
 	assert(screen_convert_backup_test_press(0));
@@ -712,9 +725,9 @@ static void check_backup_failures(void) {
 	settle(SVIN_CONVERT_SUCCEEDED, true, false, CB_DONE);
 	{
 		struct result_text r = result_text();
-		assert(r.n == 2 && !strcmp(r.lines[1],
+		assert(r.n == 1 && !strcmp(r.lines[0],
 								   "No backup of the original was made."));
-		assert(!text_has(&r, "(backup)") && !text_has(&r, "kept as"));
+		assert(!text_has(&r, "(backup)") && !text_has(&r, "the folder"));
 	}
 	play_once();
 
@@ -773,7 +786,7 @@ static void check_cleanup_is_stepped(void) {
 		   && "destroy found no temp tree left: it does no copy work");
 	expect_text("Couldn't back up world",
 				"The backup couldn't be written to the SD card.",
-				"Convert without backup", 2, 1);
+				"Convert only", 2, 1);
 	assert(stray_entries() == 0 && "cleanup removed temp and reservation");
 	assert(screen_convert_backup_cleanup_done() && "stepped cleanup proven too");
 	assert(screen_convert_backup_test_press(1)); /* Cancel */
@@ -830,7 +843,7 @@ static void check_fast_cleanup_is_proven(void) {
 	assert(stray_entries() == 0 && "no (backup), marker or journal left");
 	expect_text("Couldn't back up world",
 				"The backup couldn't be written to the SD card.",
-				"Convert without backup", 2, 1);
+				"Convert only", 2, 1);
 	assert(screen_convert_backup_test_press(1)); /* Cancel */
 	assert(drain_loads().loads == 0);
 	size_t n_after = read_file(DIR_BETA, after, sizeof after);
@@ -887,7 +900,7 @@ static void check_failed_cleanup_releases(void) {
 		}
 		assert(world_copy_test_open_handles() == 0);
 		expect_text("Couldn't back up world",
-					"The unfinished backup couldn't be removed.", "Cancel", 1, 0);
+					"The unfinished backup couldn't be removed.", "Back", 1, 0);
 		struct stat retained;
 		assert(stat(retained_path, &retained) == 0 && retained.st_size == 26);
 		assert(stat(marker, &marked) == 0 && S_ISREG(marked.st_mode));
@@ -935,14 +948,15 @@ static void check_done_back_and_vanished_backup(void) {
 	{
 		struct result_text r = result_text();
 		assert(!strcmp(r.title, "World converted"));
-		assert(r.n == 2 && !strcmp(r.lines[1],
-								   "No backup of the original was made."));
-		assert(!text_has(&r, "kept as"));
+		/* UI card 09: published but gone is said as such, never named. */
+		assert(r.n == 1 && !strcmp(r.lines[0],
+								   "The backup folder is no longer on the SD card."));
+		assert(!text_has(&r, "(backup)") && !text_has(&r, "the folder\""));
 	}
 	back_to_list(1);
 	assert(stray_entries() == 0);
 	screen_convert_backup_test_set_volume(0, 0, 0);
-	puts("PASS N9 Done -> Back to worlds keeps the row, loads nothing; a "
+	puts("PASS N9 Done -> Back keeps the row, loads nothing; a "
 		 "backup gone before the result is never named");
 }
 
@@ -954,7 +968,7 @@ static void expect_error(const char* title, const char* line0,
 	assert(r.n == 3 && !strcmp(r.lines[0], line0));
 	assert(strstr(r.lines[1], line1));
 	assert(!strcmp(r.lines[2], "No backup of the original was made."));
-	assert(r.count == 1 && !strcmp(r.labels[0], "Back to worlds")
+	assert(r.count == 1 && !strcmp(r.labels[0], "Back")
 		   && r.sel == 0 && "an error offers Back only");
 	assert(!text_has(&r, "World converted") && !text_has(&r, "ready to play"));
 	assert(!strcmp(screen_convert_backup_test_footer_back(), "Back"));
@@ -969,10 +983,10 @@ static void check_other_receipts(void) {
 		struct result_text r = result_text();
 		assert(!strcmp(r.title, "Finishes when you play"));
 		assert(!text_has(&r, "World converted") && !text_has(&r, "ready to play"));
-		assert(!strcmp(r.lines[1],
+		assert(!strcmp(r.lines[0],
 					   "The last step is saved when you play the world."));
 		assert(r.count == 2 && !strcmp(r.labels[0], "Play world")
-			   && !strcmp(r.labels[1], "Back to worlds"));
+			   && !strcmp(r.labels[1], "Back"));
 	}
 	play_once();
 

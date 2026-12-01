@@ -34,7 +34,7 @@
     Server-side allow-list (tools/wii_stage_server/source/stage_auth.h's
     valid_sd_path()): sd:/apps/, sd:/texturepacks/, sd:/assets/, and the
     exact root paths in stage_manifest_paths.h -- anything else (including
-    sd:/apps/CavEX/stage_token.txt itself) is refused server-side with
+    sd:/apps/cavex-recrafted/stage_token.txt itself) is refused server-side with
     "bad_target". See docs/stage_server_auth_2026-09-02.md for the full
     CWHELLO1/CWAUTH1/CWSTAGE4 handshake and auth soft-launch behaviour.
 
@@ -324,7 +324,7 @@ function Send-StagePutFile {
 # Same rules as cw_saves_common.ps1's Get-CwStagePathProblem.
 function Get-StagePathProblem {
     param([string]$Path)
-    if(-not $Path.StartsWith("sd:/")) { return "path must start with sd:/" }
+    if($Path -cnotmatch "^(sd|usb):/") { return "path must start with sd:/ or usb:/" }
     foreach($ch in $Path.ToCharArray()) {
         if([int]$ch -lt 0x20 -or [int]$ch -gt 0x7e) { return ("byte 0x{0:x2} is not printable ASCII" -f [int]$ch) }
     }

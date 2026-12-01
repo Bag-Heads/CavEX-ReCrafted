@@ -98,6 +98,14 @@ static inline uint32_t block_leaves_face_tint(uint8_t meta, bool foliage_known,
  * current graphics level. */
 uint8_t block_leaves_raw_oak_texture(struct block_info* this, enum side side);
 
+/* SEASONAL leaf lights (0.1.2 approved addition, cosmetic only; docs
+ * "Seasonal looks"): while the atlas carries December leaf lights
+ * (tex_atlas_leaf_lights) the RAW oak cells hold the light texels, and the
+ * tinted draw leaves exactly those texels untinted through the atlas light
+ * mask (gfx_tint_mask): each light pixel shows untinted while every leaf
+ * pixel keeps the biome colour, with ONE quad per face. Nothing here or in
+ * the mesher depends on the season. */
+
 #ifdef CAVEWII_TESTING
 /* Test/perf instrumentation: total server_world_get_block calls made by the
  * leaf updateTick region fill since process start (the Wii cost driver --

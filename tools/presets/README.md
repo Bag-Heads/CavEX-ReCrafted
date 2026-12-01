@@ -61,7 +61,7 @@ Edition pointer feels.
 
 1. Open the preset file and the card's config side by side. The card's config
    is `sd:/config.json` — the one in the **SD card root**, not the copy in
-   `sd:/apps/CavEX/`, which the game never reads.
+   `sd:/apps/cavex-recrafted/`, which the game never reads.
 2. Copy the whole `"input"` block **and** the whole `"controls"` block over
    the ones already in `config.json`. Leave everything else (`paths`, `lod`,
    `audio`, …) exactly as it is.

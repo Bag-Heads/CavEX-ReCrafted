@@ -743,7 +743,7 @@ static void test_preserve_empty_orphan_owner(void) {
 	nbt_node generated = {.type = TAG_LIST, .payload.tag_list = &empty};
 	struct chunk_tile_entities current = {0};
 	nbt_node* out = tile_entities_preserve(&original, &generated, &current,
-										   false, 11, -3);
+										   false, 11, -3, NULL);
 	assert(out && "an empty-inventory orphan never blocks the save");
 	assert(tile_entity_at(out->payload.tag_list, 0) != NULL);
 	nbt_free(out);
@@ -754,15 +754,73 @@ static void test_preserve_empty_orphan_owner(void) {
 	orig = tile_entities_build(&orig_te, 11, -3, &arena);
 	assert(orig && arena);
 	original.payload.tag_list = orig;
-	assert(!tile_entities_preserve(&original, &generated, &current, false, 11, -3)
+	assert(!tile_entities_preserve(&original, &generated, &current, false, 11, -3, NULL)
 		   && "an orphan still holding items keeps the lossless refusal");
 	tile_entities_build_free(arena);
 	printf("  preserve: empty orphan Furnace retained, item-holding one refused\n");
 }
 
+/* C33 BOOMCHEST: an imported item-holding Chest/Furnace/Trap record whose
+ * row left the snapshot is dropped only when the saved chunk's own Blocks
+ * show its host is gone (destroyed: contents already handed out, as Beta's
+ * onBlockRemoval + removeBlockTileEntity). Still on its host block, or with
+ * no Blocks given, it keeps refusing. A Sign record is never dropped here. */
+static void test_preserve_destroyed_container(void) {
+	static uint8_t ids[16 * 16 * 128];
+	struct te_chest c = {.x = 4 + 16 * 2, .y = 65, .z = 4 - 16};
+	c.items[0] = (struct item_data) {.id = 264, .count = 13};
+	struct te_furnace f = {.x = 5 + 16 * 2, .y = 65, .z = 4 - 16};
+	f.items[0] = (struct item_data) {.id = 4, .count = 3};
+	struct te_dispenser d = {.x = 6 + 16 * 2, .y = 65, .z = 4 - 16};
+	d.items[0] = (struct item_data) {.id = 262, .count = 9};
+	struct te_sign sg = {.x = 7 + 16 * 2, .y = 65, .z = 4 - 16};
+	struct chunk_tile_entities orig_te = {.chests = &c, .n_chest = 1,
+		.furnaces = &f, .n_furnace = 1, .dispensers = &d, .n_dispenser = 1,
+		.signs = &sg, .n_sign = 1};
+	void* arena = NULL;
+	struct nbt_list* orig = tile_entities_build(&orig_te, 2, -1, &arena);
+	assert(orig && arena);
+	nbt_node original = {.type = TAG_LIST, .payload.tag_list = orig};
+	nbt_node compound_type = {.type = TAG_COMPOUND};
+	struct nbt_list empty = {.data = &compound_type};
+	INIT_LIST_HEAD(&empty.entry);
+	nbt_node generated = {.type = TAG_LIST, .payload.tag_list = &empty};
+	struct chunk_tile_entities current = {0};
+#define AT(x, z, y) ids[((x) << 11) | ((z) << 7) | (y)]
+	/* Hosts still standing (chest, lit furnace, dispenser): refuse. */
+	AT(4, 4, 65) = 54; AT(5, 4, 65) = 62; AT(6, 4, 65) = 23;
+	assert(!tile_entities_preserve(&original, &generated, &current, false, 2, -1, ids)
+		   && "an owner row missing while its host block stands still refuses");
+	/* Without Blocks the old strict refusal holds. */
+	memset(ids, 0, sizeof(ids));
+	assert(!tile_entities_preserve(&original, &generated, &current, false, 2, -1, NULL));
+	/* Destroyed (air / stone): the three container records go, the Sign stays. */
+	AT(5, 4, 65) = 1;
+	nbt_node* out = tile_entities_preserve(&original, &generated, &current, false, 2, -1, ids);
+	assert(out && "a destroyed imported container no longer blocks the save");
+	assert(tile_entity_at(out->payload.tag_list, 0) != NULL
+		   && tile_entity_at(out->payload.tag_list, 1) == NULL);
+	nbt_node* left = tile_entity_at(out->payload.tag_list, 0);
+	nbt_node* id = NULL;
+	struct list_head* q;
+	list_for_each(q, &left->payload.tag_compound->entry) {
+		nbt_node* k = list_entry(q, struct nbt_list, entry)->data;
+		if(k->name && !strcmp(k->name, "id")) id = k;
+	}
+	assert(id && id->type == TAG_STRING && !strcmp(id->payload.tag_string, "Sign"));
+	nbt_free(out);
+	/* Only one host gone: the chest record goes, the standing furnace refuses. */
+	AT(5, 4, 65) = 61; AT(6, 4, 65) = 23;
+	assert(!tile_entities_preserve(&original, &generated, &current, false, 2, -1, ids));
+#undef AT
+	tile_entities_build_free(arena);
+	printf("  preserve: destroyed imported Chest/Furnace/Trap dropped, standing host refuses\n");
+}
+
 int main(void) {
 	test_four_line_sign_beta_golden();
 	test_preserve_empty_orphan_owner();
+	test_preserve_destroyed_container();
 	test_dense_chunk_no_per_kind_cap();
 	test_spawner_ownership_and_rejection();
 	// Input: 2 chests (sparse items, incl. slot 0 and the last slot) + 1 sign.

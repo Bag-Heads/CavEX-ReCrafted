@@ -324,6 +324,73 @@ void tex_atlas_reg_grass(dict_atlas_src_t atlas, enum tex_atlas_entry name,
 void* tex_atlas_compute(dict_atlas_src_t atlas, uint8_t* atlas_dst,
 						uint8_t* image, size_t width, size_t height);
 void* tex_atlas_block(const char* filename, size_t* width, size_t* height);
+/* SEASONAL leaf lights: true while the block atlas carries the December
+ * leaf lights -- the baked leaf cells hold the lights untinted, and the RAW
+ * oak cells hold the same light texels, which the tinted draw leaves
+ * untinted through the atlas light mask (tex_atlas_light_mask_sink / _take;
+ * gfx_tint_mask). One quad per leaf face in every season: nothing in the
+ * meshes depends on this. The mask is a yes/no per texel, exact only under
+ * the nearest single-level sampler, so a filtered atlas gets no lights.
+ * Under an in-world reload hold (tex_atlas_leaf_lights_hold) the value is the
+ * reload policy's latch, kept from before the reload, not a description of
+ * the new cut's pixels. False outside December and for a pack without light
+ * layers: then nothing changes. */
+bool tex_atlas_leaf_lights(void);
+/* The light mask of the block atlas tex_atlas_block cut last, or NULL when
+ * that atlas has no raw-oak leaf lights: width x height bytes, ONE per atlas
+ * pixel, 255 at each light texel of a RAW oak cell (and its border texels),
+ * 0 elsewhere. The caller owns it (free). One take per cut. */
+uint8_t* tex_atlas_light_mask_take(size_t* width, size_t* height);
+/* Where the light mask goes when a cut makes one (NULL = none: the module
+ * keeps it for tex_atlas_light_mask_take). The sink is called DURING the cut,
+ * before any oak leaf cell is lit, with the complete mask; it owns the plane
+ * (free) whatever it returns. False = the mask cannot be used (upload
+ * refused): the cut then carries no oak lights at all and needs no mask. */
+typedef bool (*tex_atlas_light_mask_sink_fn)(uint8_t* mask, size_t width,
+											 size_t height);
+void tex_atlas_light_mask_sink(tex_atlas_light_mask_sink_fn fn);
+/* The largest light mask this platform makes, in bytes (0 = no limit, the
+ * default). A cut whose mask would be larger makes none and carries no oak or
+ * birch lights (logged), decided before any allocation. texture.c sets the
+ * Wii's limit at start-up (TEX_LEAF_LIGHT_MASK_WII_LIMIT). */
+void tex_atlas_light_mask_limit(size_t bytes);
+#define TEX_LEAF_LIGHT_MASK_WII_LIMIT ((size_t)65536) /* a 256x256 atlas */
+/* EASTER-TEXTURES: true while the block atlas carries the grass-top flowers
+ * (layer TEX_ATLAS_LIGHT_GRASS): the baked TEXAT_GRASS_TOP_ITEM cell holds
+ * them untinted and the raw TEXAT_GRASS_TOP cell has holes there, so every
+ * grass top needs the baked cell drawn UNDER it (untinted list, same face).
+ * False outside Easter and for a pack without the layer. */
+bool tex_atlas_grass_lights(void);
+/* Lead 2026-11-24 (no holes anywhere): a cell that carries cut-out light
+ * holes while the lights / flowers are on (raw oak fancy/fast, raw grass
+ * top) -> its composited baked cell (TEXAT_LEAVES_OAK / _FAST,
+ * TEXAT_GRASS_TOP_ITEM); every other cell, and every cell while both flags
+ * are off, unchanged. For the paths that draw ONE quad from a block cell
+ * (break/hit particles, the falling block). */
+uint8_t tex_atlas_unholed(uint8_t cell);
+/* The December leaf lights, per Beta leaf tile 52, 53, 132, 133 (layer 0..3):
+ * a compact list of light texels (content coordinates < tile_side <= 64).
+ * texture.c decodes each layer on its own, extracts its lights and hands the
+ * list over while reading terrain.png; the atlas module OWNS it from then on
+ * (malloc'd; freed by the next tex_atlas_block right after cutting the atlas,
+ * or by _drop). */
+/* EASTER-TEXTURES: layer 4 is the grass top (Beta tile 0). */
+#define TEX_ATLAS_LEAF_LAYERS 5
+#define TEX_ATLAS_LIGHT_GRASS 4
+#define TEX_ATLAS_LEAF_MAX_SIDE 64
+#define TEX_ATLAS_LEAF_MAX_LIGHTS 256 /* per layer; more = not a lights layer */
+struct tex_atlas_leaf_light {
+	uint8_t x, y, r, g, b;
+};
+void tex_atlas_leaf_lights_give(unsigned layer,
+								struct tex_atlas_leaf_light* lights,
+								size_t count, size_t tile_side);
+void tex_atlas_leaf_layers_drop(void);
+/* Round 3 (B1): true while a texture pack is re-loaded INSIDE a world (the
+ * in-game Apply and the split pane switch, screen_texturepacks.c): the
+ * leaf-light state the loaded chunk meshes were built for is kept, so no
+ * mesh ever samples a hole it has no under-quad for. */
+void tex_atlas_leaf_lights_hold(bool on);
 void* tex_atlas_particles(const char* filename, size_t* width, size_t* height);
 
 // Live-water atlas slot (pixel origin + tile size), captured by tex_atlas_compute

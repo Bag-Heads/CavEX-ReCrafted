@@ -205,11 +205,15 @@ void fluid_block_lava_mix_effect(struct server_local* s, int x, int y, int z,
 							fizz_pitch);
 	/* One render-thread RPC at intensity 2 emits the eight large-smoke particles;
 	   their client-side jitter remains outside the simulation RNG. */
-	clin_rpc_send(&(struct client_rpc) {
+	struct client_rpc fx = {
 		.type = CRPC_SMOKE_PUFF,
+		.payload.smoke_puff.effect = CLIENT_PARTICLE_LAVA_FIZZ,
 		.payload.smoke_puff.pos = {x + 0.5F, y + 0.5F, z + 0.5F},
 		.payload.smoke_puff.intensity = 2.0F,
-	});
+	};
+	struct server_world* world=block_world(s);
+	clin_rpc_stamp(&fx,world->world_index,world->generation);
+	clin_rpc_send(&fx);
 }
 
 static void fw_lava_mix(void* ctx, int x, int y, int z) {

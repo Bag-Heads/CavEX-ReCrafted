@@ -42,6 +42,10 @@ struct active_lightning_bolt {
 	int32_t bolt_living_time;
 	/* CFR Entity.java:96: one Random for this bolt's entire lifetime. */
 	struct java_random gameplay_rng;
+	/* EntityLightningBolt.java:37 inherits Entity.java:168-198,543-545.
+	 * Position stays fixed; accumulated flow still belongs to Entity.motion. */
+	bool was_in_water;
+	double motion[3];
 	/* A1c: the world instance the bolt struck in (slot + generation, the
 	 * A1a identity). server_weather_tick_lightning_bolts_w ticks only the
 	 * bolts owned by `w` and drops a bolt whose world is no longer live. */

@@ -21,6 +21,8 @@
 */
 
 #include <assert.h>
+#include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 
@@ -192,8 +194,23 @@ static void test_lava_contact(void) {
 	assert(burn == 30); // 600/20 hits of 1 -- more than enough to kill a 20-pt mob
 }
 
+/* C40 r2 (Sol R35): an imported FallDistance up to the archive's limit
+ * (2147483520, the largest float below 2^31) reaches this helper. Beta:
+ * int i = (int)Math.ceil(f - 3F) (EntityLiving.java:436); Java's (int)
+ * saturates and maps NaN to 0. */
+static void test_fall_damage_large(void) {
+	assert(mob_fall_damage(65539.0f) == 65536);
+	assert(mob_fall_damage(220377.0f) == 220374);
+	assert(mob_fall_damage(2147483520.0f) == 2147483520);
+	assert(mob_fall_damage(3.0e9f) == INT_MAX);
+	assert(mob_fall_damage(INFINITY) == INT_MAX);
+	assert(mob_fall_damage(NAN) == 0);
+	assert(mob_fall_damage(-5.0f) == 0);
+}
+
 int main(void) {
 	test_constants();
+	test_fall_damage_large();
 	test_fall_damage();
 	test_iframe_arbitration();
 	test_drown_cadence();

@@ -68,6 +68,22 @@ def main():
         if p.startswith("docs/"):
             check(p in PUBLIC_DOCS or p.startswith("docs/site/"), "private doc exported: " + p)
         check(not any(fnmatch.fnmatchcase(p, g) for g in NEVER), "never-export path exported: " + p)
+    # SEASONAL-CREDITS: the committed NOTICE is the exported one, its pin is
+    # its exact SHA-256 (never skipped), and it carries the seasonal credits.
+    import hashlib
+    notice = subprocess.run(["git", "-C", str(ROOT), "show", "HEAD:NOTICE"], capture_output=True).stdout
+    check(allow.get("pins", {}).get("NOTICE") == hashlib.sha256(notice).hexdigest(),
+          "pins.NOTICE is not the SHA-256 of HEAD:NOTICE")
+    check("NOTICE" in files, "NOTICE missing from export")
+    check(all(b < 128 for b in notice), "HEAD:NOTICE is not plain ASCII (lead ruling 2026-11-24)")
+    for needle in ("Seasonal art: CavEX ReCrafted contributors.",
+                   "No files or pixels were copied from these reference packs.",
+                   "INSPIRATION ONLY: WhyJan's Christmas Texture Pack"):
+        check(needle in notice.decode("utf-8"), "HEAD:NOTICE lacks seasonal credit: " + needle)
+    credits = subprocess.run(["git", "-C", str(ROOT), "show", "HEAD:assets/gui/startup-credits/credits.txt"],
+                             capture_output=True).stdout
+    check(b" Seasonal art\n" in credits, "HEAD credits.txt has no seasonal card")
+    check("assets/gui/startup-credits/credits.txt" in files, "credits.txt missing from export")
     for top in ("source/", "tests/", "tools/", "assets/", "packs/", "third_party/", "LICENSES/"):
         check(any(p.startswith(top) for p in files), "nothing exported under " + top)
     print("%d files exported from HEAD with the real allowlist" % len(files))

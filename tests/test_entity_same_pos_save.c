@@ -214,6 +214,132 @@ static const struct archived_entity* by_source_id(const struct chunk_entities* e
 	return NULL;
 }
 
+static uint8_t* saved_extent(size_t* n) {
+	FILE* f = fopen(REGION_PATH, "rb");
+	uint8_t raw[4];
+	assert(f && fread(raw, 4, 1, f) == 1);
+	uint32_t claim = get_be32(raw);
+	*n = (claim & 255) * 4096;
+	uint8_t* bytes = malloc(*n);
+	assert(bytes && fseek(f, (long)(claim >> 8) * 4096, SEEK_SET) == 0);
+	assert(fread(bytes, *n, 1, f) == 1 && fclose(f) == 0);
+	return bytes;
+}
+static void exact_quarantine(unsigned which, const uint8_t* bytes, size_t n) {
+	char path[256];
+	snprintf(path, sizeof path, "%s/quarantine/DIM0/c.0.0.%u.bin", TMP_WORLD, which);
+	FILE* f = fopen(path, "rb");
+	assert(f);
+	for(size_t i = 0; i < n; i++) assert(fgetc(f) == bytes[i]);
+	assert(fgetc(f) == EOF && fclose(f) == 0);
+	strcat(path, ".meta");
+	f = fopen(path, "rb");
+	assert(f && fclose(f) == 0);
+}
+
+/* T4: coincident paintings with real IDs preserve normally; missing IDs
+ * force DUP_OWNER. The maintainer-approved fallback must save the full list. */
+static void painting_recovery(string_t world, struct server_chunk* sc) {
+	remove(REGION_PATH);
+	remove(test_fixture_join(TMP_WORLD, "/region/r.0.0.mcr.idx"));
+	struct archived_entity rows[24] = {0};
+	for(size_t i = 0; i < 24; i++) {
+		rows[i].kind = ARCHIVED_ENTITY_PAINTING;
+		rows[i].source_id = (uint32_t)i + 100;
+		rows[i].pos[0] = rows[i].pos[2] = 3.5f;
+		rows[i].pos[1] = 64;
+		rows[i].air = 300;
+		strcpy(rows[i].data.painting.art_name, "Kebab");
+		rows[i].data.painting.tile_x = rows[i].data.painting.tile_z = 3;
+		rows[i].data.painting.tile_y = 64;
+	}
+	struct chunk_entities snap = {.entities = rows, .count = 24};
+	/* R1: helper-level COUNT_MISMATCH refusal, NOT a production fallback
+	 * witness. Production builds exactly one row per snapshot entity. The
+	 * deliberately inconsistent 24/25 input must refuse in BOTH preserve
+	 * modes and in fresh validation; no missing row may become authority. */
+	void* arena = NULL;
+	struct nbt_list* built = chunk_entities_build(&snap, &arena);
+	assert(built);
+	nbt_node generated = {.type = TAG_LIST, .payload.tag_list = built};
+	struct chunk_entities inconsistent = snap;
+	inconsistent.count++;
+	nbt_node* old = nbt_clone(&generated);
+	assert(old);
+	assert(!chunk_entities_preserve(old, &generated, &inconsistent, false, 0, 0));
+	assert(chunk_entities_preserve_last_fail() == CEP_COUNT_MISMATCH);
+	assert(!chunk_entities_fresh_valid(&generated, &inconsistent, 0, 0));
+	assert(!chunk_entities_preserve(old, &generated, &inconsistent, true, 0, 0));
+	assert(chunk_entities_preserve_last_fail() == CEP_COUNT_MISMATCH);
+	assert(chunk_entities_fresh_valid(&generated, &snap, 0, 0));
+	puts("COUNT_MISMATCH: both preserve modes and fresh validation refuse "
+		 "incomplete list; no fallback claim");
+	rows[0].source_id++;
+	assert(!chunk_entities_fresh_valid(&generated, &snap, 0, 0));
+	rows[0].source_id--;
+	nbt_free(old);
+	chunk_entities_build_free(arena);
+
+	struct chunk_tile_entities te = {.legacy_flat_complete = true};
+	struct region_archive ra;
+	assert(open_region(&ra, world));
+	assert(region_archive_set_chunk(&ra, 0, 0, sc, &te, &snap)
+		&& "complete painting snapshot must remain savable");
+	assert(region_archive_destroy(&ra));
+	inject_foreign_record();
+	assert(open_region(&ra, world));
+	sc->ids[0] = 11;
+	region_archive_test_recovery_fault(5); /* scope allocator refuses, no replacement */
+	assert(!region_archive_set_chunk(&ra, 0, 0, sc, &te, &snap));
+	assert(region_save_failure_stage() == RSF_PRESERVE_SCOPE);
+	assert(raw_records() == 25);
+	assert(region_archive_set_chunk(&ra, 0, 0, sc, &te, &snap)
+		&& "complete painting snapshot must remain savable");
+	assert(region_archive_destroy(&ra));
+	assert(raw_records() == 25);
+	/* Missing IDs invoke positional ownership; duplicate IDs use the same
+	 * ambiguous-owner refusal. A complete snapshot is still available. */
+	for(size_t i = 0; i < 24; i++) rows[i].source_id = UINT32_MAX;
+	size_t old_n;
+	uint8_t* old_bytes = saved_extent(&old_n);
+	assert(open_region(&ra, world));
+	assert(region_archive_set_chunk(&ra, 0, 0, sc, &te, &snap)
+		&& "complete painting snapshot must remain savable");
+	assert(region_archive_destroy(&ra));
+	exact_quarantine(0, old_bytes, old_n); free(old_bytes);
+	inject_foreign_record();
+	old_bytes = saved_extent(&old_n);
+	assert(open_region(&ra, world));
+	sc->ids[0] = 12;
+	assert(region_archive_set_chunk(&ra, 0, 0, sc, &te, &snap)
+		&& "DUP_OWNER must quarantine and save a complete fresh painting snapshot");
+	assert(region_archive_destroy(&ra));
+	assert(raw_records() == 24);
+	exact_quarantine(1, old_bytes, old_n); free(old_bytes);
+	assert(open_region(&ra, world));
+	assert(region_archive_set_chunk(&ra, 0, 0, sc, &te, &snap)
+		&& "complete painting snapshot must remain savable");
+	struct server_chunk loaded = {0};
+	struct chunk_entities back = {0};
+	assert(region_archive_get_chunk(&ra, 0, 0, &loaded, NULL, &back));
+	assert(back.count == 24 && loaded.ids[0] == 12);
+	chunk_entities_free(&back);
+	server_chunk_arrays_free(&loaded);
+	assert(region_archive_destroy(&ra));
+	inject_foreign_record();
+	for(size_t i = 0; i < 24; i++) rows[i].source_id = 777;
+	old_bytes = saved_extent(&old_n);
+	assert(open_region(&ra, world));
+	sc->ids[0] = 13;
+	assert(region_archive_set_chunk(&ra, 0, 0, sc, &te, &snap));
+	assert(region_archive_destroy(&ra));
+	exact_quarantine(2, old_bytes, old_n); free(old_bytes);
+	assert(open_region(&ra, world));
+	assert(region_archive_set_chunk(&ra, 0, 0, sc, &te, &snap));
+	assert(region_archive_destroy(&ra));
+	assert(raw_records() == 24);
+}
+
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	test_fixture_dir("test_entity_same_pos_save_tmp", s_fixture_TMP_WORLD,
@@ -409,6 +535,7 @@ int main(void) {
 	server_chunk_arrays_free(&loaded);
 	assert(region_archive_destroy(&ra));
 
+	painting_recovery(world, &sc);
 	free_input_chunk(&sc);
 	remove(REGION_PATH);
 	string_clear(world);

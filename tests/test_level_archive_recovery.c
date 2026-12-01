@@ -461,6 +461,11 @@ int main(void) {
 			   == sizeof(nether_payload) - 1);
 		assert(fclose(nf) == 0);
 
+		/* AppleDouble forks are metadata, even with a .mcr suffix. */
+		string_t apple;
+		string_init_printf(apple, "%s/._r.0.0.mcr", string_get_cstr(region_dir));
+		FILE* af = fopen(string_get_cstr(apple), "wb"); assert(af);
+		assert(fwrite("AppleDouble", 1, 11, af) == 11); fclose(af);
 		// Expected mirrors level_archive_disk_size's OWN rule exactly: sum
 		// whichever of level.dat/level.dat_old/level.dat_new exist as
 		// regular files. By this point in the test (many level_archive_save
@@ -488,6 +493,8 @@ int main(void) {
 		assert(measured == expected);
 		level_archive_destroy(&la);
 
+		remove(string_get_cstr(apple));
+		string_clear(apple);
 		remove(string_get_cstr(region_file));
 		remove(string_get_cstr(nether_file));
 		string_clear(region_file);

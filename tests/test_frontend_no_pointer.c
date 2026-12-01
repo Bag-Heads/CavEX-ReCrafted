@@ -317,8 +317,154 @@ static void fe_servers(size_t count) {
 /* ---- screen driving ----------------------------------------------------- */
 
 #define FE_DT (1.0F / 60.0F)
-/* screen_creative_picker.c's own grid geometry: 9 columns of 18 GUI units. */
-#define PICKER_CELL_PX (18 * GFX_GUI_SCALE)
+/* UI card 14: screen_creative_picker.c's full-screen grid (r11-creative-wii-
+ * hb2.png): 9 x 5 cells of 40 px at 140,106, on the live hotbar's columns. */
+#define PICKER_CELL_PX 40
+#define PICKER_GRID_X 140
+#define PICKER_GRID_Y 106
+
+/* ---- UI card 14: the picker's edge in this rig ------------------------------
+ * The picker now shows the catalogue in groups over the live HUD hotbar and
+ * carries the Inventory tab (the real window 0). This rig has no inventory
+ * window, no HUD and no container core, so: the rig catalogue is ONE group
+ * (Blocks), the Inventory tab is not offered (no window -> never stepped),
+ * and the container / HUD calls below are the minimum the picker links. */
+#include "game/gui/container_compact.h"
+#include "game/gui/hud_survival_row.h"
+#include "item/inventory.h"
+#include "item/window_container.h"
+#include "platform/input_glyph.h"
+#include "platform/input_owner.h"
+enum creative_group creative_picker_group(const struct item_data* it) {
+	(void)it;
+	return CREATIVE_GROUP_BLOCKS;
+}
+const char* creative_picker_group_name(enum creative_group group) {
+	return group == CREATIVE_GROUP_BLOCKS ? "Blocks" : "Other";
+}
+struct item_data creative_picker_group_icon(enum creative_group group) {
+	return (struct item_data) {.id = (uint16_t)(1 + group), .count = 1};
+}
+size_t creative_picker_group_count(enum creative_group group) {
+	return group == CREATIVE_GROUP_BLOCKS ? FE_PICKER_ITEMS : 0;
+}
+size_t creative_picker_group_page(enum creative_group group, size_t first,
+	struct item_data* out, uint16_t* index, size_t cap) {
+	size_t n = 0;
+	for(; group == CREATIVE_GROUP_BLOCKS && n < cap && first + n < FE_PICKER_ITEMS; n++) {
+		creative_picker_entry(first + n, &out[n]);
+		if(index)
+			index[n] = (uint16_t)(first + n);
+	}
+	return n;
+}
+struct inventory* windowc_get_latest(struct window_container* wc) {
+	(void)wc;
+	assert(!"this rig has no inventory window");
+	return NULL;
+}
+bool inventory_get_slot(struct inventory* inv, size_t slot, struct item_data* item) {
+	(void)inv; (void)slot; (void)item;
+	return false;
+}
+bool inventory_get_picked_item(struct inventory* inv, struct item_data* item) {
+	(void)inv; (void)item;
+	return false;
+}
+bool container_menu_step(struct container_menu* menu, const struct container_slot* slots,
+	size_t count, int x, int y, struct window_container* wc, uint8_t window,
+	const struct container_input* input, float dt, container_send_fn send, void* user) {
+	(void)menu; (void)slots; (void)count; (void)x; (void)y; (void)wc; (void)window;
+	(void)input; (void)dt; (void)send; (void)user;
+	assert(!"this rig has no inventory window");
+	return false;
+}
+int container_menu_live_index(const struct container_menu* menu, size_t index) {
+	return menu && menu->live_count && index >= menu->live_first
+		&& index < menu->live_first + menu->live_count ? (int)(index - menu->live_first) : -1;
+}
+/* container_menu.c's own anchors (640 x 480: x 140 + 40 k, y 385, 40 px). */
+struct gutil_button_bounds container_live_hotbar_cell(int width, int height, int k) {
+	const int s = GFX_GUI_SCALE;
+	return (struct gutil_button_bounds) {(width - 182 * s) / 2 + s + 20 * s * k,
+		screen_ingame_hotbar_top(height, s) + s, 20 * s, 20 * s};
+}
+void container_live_hotbar_slots(struct container_slot out[9], int width, int height,
+	size_t hotbar_base) {
+	for(int k = 0; k < 9; k++) {
+		struct gutil_button_bounds c = container_live_hotbar_cell(width, height, k);
+		out[k] = (struct container_slot) {c.x, c.y, hotbar_base + (size_t)k, (uint8_t)c.width};
+	}
+}
+/* container_menu_read_player_owned without the page-hold gesture. */
+void container_menu_read_player_owned(struct container_input* input, unsigned player,
+	const struct input_player_frame* frame, int x, int y, int width, int height) {
+	(void)player;
+	*input = (struct container_input) {0};
+	if(!frame || !frame->connected) {
+		input->suspended = true;
+		return;
+	}
+	*input = (struct container_input) {
+		.up = frame->down[IB_GUI_UP], .down = frame->down[IB_GUI_DOWN],
+		.left = frame->down[IB_GUI_LEFT], .right = frame->down[IB_GUI_RIGHT],
+		.close = frame->pressed[IB_INVENTORY],
+		.pick = frame->pressed[IB_GUI_CLICK],
+		.split = frame->pressed[IB_GUI_SPLIT] || frame->pressed[IB_GUI_CLICK_ALT],
+		.drop = frame->pressed[IB_GUI_DROP],
+		.page = frame->pressed[IB_GUI_PAGE],
+		.previous = frame->pressed[IB_GUI_PREVIOUS],
+		.quick_move = frame->pressed[IB_GUI_QUICK_MOVE],
+	};
+	input->pointer_valid = input_owner_pointer(frame, x, y, width, height,
+		&input->pointer_x, &input->pointer_y, &input->pointer_angle);
+}
+void container_compact_player_glyphs(struct container_glyphs* glyphs,
+	const struct input_player_frame* frame) {
+	const enum input_button actions[CONTAINER_PROMPT_COUNT] = {IB_GUI_QUICK_MOVE, IB_GUI_CLICK,
+		IB_GUI_SPLIT, IB_GUI_DROP, IB_INVENTORY, IB_GUI_PREVIOUS, IB_GUI_PAGE,
+		IB_GUI_PAGE_SWAP, IB_GUI_UP, IB_GUI_DOWN, IB_GUI_LEFT, IB_GUI_RIGHT};
+	for(int k = 0; k < CONTAINER_PROMPT_COUNT; k++)
+		glyphs->symbols[k] = frame ? frame->glyphs[actions[k]] : -1;
+}
+void container_compact_owner_glyphs(unsigned player, struct container_glyphs* glyphs) {
+	struct input_player_frame frame;
+	input_prompt_frame(player, &frame);
+	container_compact_player_glyphs(glyphs, &frame);
+}
+void container_compact_glyph_frame(const struct container_glyphs* glyphs,
+	struct input_player_frame* prompts) {
+	const enum input_button actions[CONTAINER_PROMPT_COUNT] = {IB_GUI_QUICK_MOVE, IB_GUI_CLICK,
+		IB_GUI_SPLIT, IB_GUI_DROP, IB_INVENTORY, IB_GUI_PREVIOUS, IB_GUI_PAGE,
+		IB_GUI_PAGE_SWAP, IB_GUI_UP, IB_GUI_DOWN, IB_GUI_LEFT, IB_GUI_RIGHT};
+	*prompts = (struct input_player_frame) {0};
+	for(int b = 0; b < IB_COUNT; b++)
+		prompts->glyphs[b] = -1;
+	for(int k = 0; k < CONTAINER_PROMPT_COUNT; k++)
+		prompts->glyphs[actions[k]] = glyphs->symbols[k];
+}
+void container_inventory_portrait(struct window_container* wc, int x, int y, int w, int h,
+	const struct portrait_look* look) {
+	(void)wc; (void)x; (void)y; (void)w; (void)h; (void)look;
+}
+/* DESIGN-BUILD 11-22 (lane 1 handoff): the creative picker calls these two
+ * from container_compact.c / container_menu.c (the armour placeholder glyph;
+ * the split Inventory box's name strip); link doubles for this rig. */
+void container_armour_ghost(int x, int y, int extent, int piece) {
+	(void)x; (void)y; (void)extent; (void)piece;
+}
+void container_menu_label(const struct container_menu* menu, struct window_container* wc,
+	size_t slot, char* label, size_t capacity) {
+	(void)menu; (void)wc; (void)slot;
+	if(capacity) label[0] = 0;
+}
+void hud_menu_draw_hotbar(const struct client_session* owner, int width, int height,
+	const struct hud_menu_hotbar* bar) {
+	(void)owner; (void)width; (void)height; (void)bar;
+}
+void audio_menu_event(enum menu_sound_event event, ptime_t now) {
+	(void)event; (void)now;
+}
 
 static struct screen* fe_current;
 
@@ -470,11 +616,18 @@ bool tex_preview_load(struct tex_gfx* tex, const char* pack_root) {
  * category the list is editing, how many rows that category shows, which pack
  * Apply would commit, and whether Apply is live at all. */
 void screen_texpacks_test_seed_audio(size_t extra, bool with_music);
+const char* screen_texpacks_test_row_label(size_t i);
+const char* screen_texpacks_test_import_hint(bool* fits);
 int screen_texpacks_test_category(void);
 size_t screen_texpacks_test_row_count(void);
 size_t screen_texpacks_test_pending(void);
 bool screen_texpacks_test_apply_enabled(void);
 int screen_texpacks_test_highlight(void);
+/* DESIGN-BUILD 11-22 (r20 packs): the jar probe override (-1 real, 0 no jar,
+ * 1 jar) and a tab's rectangle ([0] Textures, [1] Sounds). */
+extern int screen_texpacks_test_import_override;
+void screen_texpacks_test_tab_rect(int tab, int width, int height, int* x,
+								   int* y, int* w, int* h);
 /* screen_texturepacks.c's `enum texpacks_category` and `enum texpacks_button`,
  * mirrored: the ids the two hooks above report. The strip is three controls --
  * the category selector, Apply and Done -- and that ORDER is the ruled
@@ -482,9 +635,10 @@ int screen_texpacks_test_highlight(void);
 #define FE_TP_CAT_TEXTURES 0
 #define FE_TP_CAT_SOUNDS 1
 #define FE_TP_BTN_CATEGORY 0
-#define FE_TP_BTN_APPLY 1
+#define FE_TP_BTN_IMPORT 1 /* r20: "Import Beta 1.7.3..." (was Apply's slot) */
 #define FE_TP_BTN_DONE 2
-#define FE_TP_NO_PENDING 32 /* MAX_PACKS: "nothing chosen yet" */
+#define FE_TP_ROW(i) (3 + (int)(i)) /* the highlight on pack row i */
+#define FE_TP_NO_PENDING 128 /* MAX_PACKS: "nothing chosen yet" */
 int screen_mps_test_scroll(void);
 size_t screen_mps_test_selection(void);
 size_t screen_mps_test_server_count(void);
@@ -497,7 +651,6 @@ void screen_mps_test_set_ping_cursor(size_t cursor);
 bool screen_mps_test_refresh_enabled(void);
 int screen_mps_test_focus(void);
 size_t screen_mps_test_page(void);
-bool screen_mps_test_options_open(void);
 bool screen_mps_test_target_rect(int target, struct gutil_button_bounds* bounds);
 bool screen_mps_test_focus_enabled(void);
 int screen_sworld_test_focus(void);
@@ -541,6 +694,9 @@ int screen_sworld_test_row(size_t idx, const char** name,
  * is what fires" without calling render2D (which this rig refuses). */
 int screen_title_test_highlight(void);
 int screen_confirm_test_highlight(void);
+/* UI card 01: answer k's button exactly as the live dialog draws and
+ * hit-tests it (the typed delete card or the legacy GuiYesNo). */
+struct gutil_button_bounds screen_confirm_test_button(int k);
 int screen_picker_test_highlight(void);
 int screen_sworld_test_highlight(void);
 int screen_sworld_test_row_target(size_t row);
@@ -573,17 +729,17 @@ enum {
 
 /* The approved rows' OBSERVED geometry, in 640x480 PIXELS (the package
  * composes in pixels, like the pack screen's FE_TP_* pins): every row is
- * (x 160, y 166 + 48 * i, w 320, h 44) since ui-build-1026 T03 (five rows,
- * Astra's approved title), so rows sit at y 166 / 214 / 262 / 310 / 358 with
- * a 4 px gap between them, and the hit test is lower-inclusive,
+ * (x 160, y 176 + 48 * i, w 320, h 40) since TITLE-Q (maintainer pick r24b
+ * option Q: Beta's 40 px button and 8 px gap), so rows sit at
+ * y 176 / 224 / 272 / 320 / 368 with an 8 px gap between them, and the hit test is lower-inclusive,
  * upper-exclusive (gutil_button_hit). A small test-local helper, not a
  * framework: the cases below ask for a row's rect or its centre and nothing
  * else. */
 #define FE_TITLE_ROW_X 160
-#define FE_TITLE_ROW_Y0 166
+#define FE_TITLE_ROW_Y0 176
 #define FE_TITLE_ROW_PITCH 48
 #define FE_TITLE_ROW_W 320
-#define FE_TITLE_ROW_H 44
+#define FE_TITLE_ROW_H 40
 
 struct fe_rect {
 	int x, y, w, h;
@@ -770,89 +926,87 @@ static void case_page_role_discrimination(enum fe_family fam, bool remapped) {
 /* A list long enough that the viewport cannot hold it: 10 rows of 36 units
  * in a 480-pixel screen leaves the slotlist scrollable in both directions. */
 #define FE_LONG_LIST 10
-/* The approved Load page (four 48 px rows): defined with the rest of the
- * FE_LW_* pins further down; repeated here (identically) because this case
- * sits above them. The compiler rejects a mismatch. */
-#define FE_LW_ROWS_VISIBLE 4
-#define FE_LW_ROW_PITCH 48
+/* The locked Load list (UI card 04): three 56 px rows, 64 apart. */
+#define FE_LW_ROWS_VISIBLE 3
+#define FE_LW_ROW_PITCH 48 /* DESIGN-GAPS-2: r20-fable-tabs.png (was 64, bA) */
 
+static void fe_lw_lower_any(const struct fe_roles* r);
+
+/* UI card 04: on the locked Load tab the canonical page roles are the TAB
+ * keys -- "+" opens Create, "-" opens Join -- and the list never pages (the
+ * window follows the selection instead). Nothing is created or loaded. */
 static void case_page_roles_select_world(enum fe_family fam) {
 	struct fe_roles r = fe_roles_for(fam);
+	struct screen join = {0};
+	struct screen* previous = screen_multiplayer_setup;
+	screen_multiplayer_setup = &join;
 
-	/* FIRST PAGE: already at the top, previous-page cannot move it. */
 	fe_saves(FE_LONG_LIST);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
+	fe_lw_lower_any(&r);
 	assert(screen_sworld_test_scroll() == 0);
-	size_t selected = screen_sworld_test_gui_selection();
-	fe_tap(r.previous);
-	assert(screen_sworld_test_scroll() == 0
-		   && "the previous-page role moved a list already at its first page");
-	assert(screen_sworld_test_gui_selection() == selected
-		   && "paging lost the selected row");
-
-	/* The page role moves it, and exactly once per physical press. APPROVED
-	 * LOAD PAGING (LOAD-NATIVE-REVIEW item 1): a page step is one FULL page
-	 * of four 48 px rows (192), and the selection is REVEALED on the shown
-	 * page -- it moves onto that page's first row instead of staying hidden
-	 * on the page that scrolled away (Beta's GuiSlot kept it off-screen; the
-	 * screen-local paging keeps the focused row visible). So the claim is
-	 * "the selection is on the shown page", not "unchanged". */
+	unsigned rpcs = fe_rpcs;
 	fe_tap(r.page);
-	int after_one = screen_sworld_test_scroll();
-	assert(after_one == FE_LW_ROWS_VISIBLE * FE_LW_ROW_PITCH
-		   && "the page role did not page the world list by one full page");
-	assert(screen_sworld_test_gui_selection() == (size_t)FE_LW_ROWS_VISIBLE
-		   && "paging did not reveal the selection on the shown page");
-	fe_tap(r.page);
-	assert(screen_sworld_test_scroll() == after_one * 2
-		   && "the second page step did not move by the same amount");
-
-	/* ... and the previous role steps back by exactly the same amount. */
-	fe_tap(r.previous);
-	assert(screen_sworld_test_scroll() == after_one);
-
-	/* LAST PAGE: paging past the end clamps and stays there, with the
-	 * selection on it. */
-	for(int k = 0; k < 40; k++)
-		fe_tap(r.page);
-	int bottom = screen_sworld_test_scroll();
-	fe_tap(r.page);
-	assert(screen_sworld_test_scroll() == bottom
-		   && "the page role ran off the end of the list");
-	assert(bottom == (int)((FE_LONG_LIST - 1) / FE_LW_ROWS_VISIBLE)
-				   * FE_LW_ROWS_VISIBLE * FE_LW_ROW_PITCH);
-	assert(screen_sworld_test_gui_selection() * FE_LW_ROW_PITCH >= (size_t)bottom
-		   && "the selection was left on a page that scrolled away");
-	(void)selected;
-
-	/* SINGLE PAGE: one row fits, so neither role moves anything. */
-	fe_saves(1);
+	assert(fe_screen_last == &screen_create_world
+		   && play_session_tab() == PLAY_TAB_CREATE
+		   && "+ on the Load tab did not open the Create tab");
+	fe_saves(FE_LONG_LIST);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
-	int single = screen_sworld_test_scroll();
-	fe_tap(r.page);
-	assert(screen_sworld_test_scroll() == single);
+	fe_lw_lower_any(&r);
 	fe_tap(r.previous);
-	assert(screen_sworld_test_scroll() == single
-		   && "a single-page list scrolled");
+	assert(fe_screen_last == &join && play_session_tab() == PLAY_TAB_JOIN
+		   && "- on the Load tab did not open the Join tab");
+	assert(fe_rpcs == rpcs && "a tab key loaded a world");
 
-	/* EMPTY LIST: neither role moves anything, and nothing is activated. */
+	/* EMPTY LIST: the tab keys still switch tabs, nothing else happens. */
 	fe_saves(0);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
+	fe_lw_lower_any(&r);
 	fe_tap(r.page);
-	fe_tap(r.previous);
-	assert(fe_screen_sets == 0 && "paging an empty world list did something");
+	assert(fe_screen_sets == 1 && fe_screen_last == &screen_create_world);
+	screen_multiplayer_setup = previous;
 }
 
 static void case_page_roles_texture_packs(enum fe_family fam) {
 	struct fe_roles r = fe_roles_for(fam);
 
-	/* SINGLE PAGE first: the bundled default pack is always row 0, and on a
-	 * host with no texturepacks/ directory it is the whole list. */
+	/* TITLE SIDE (r20, P20 packs): -/+ are the TAB keys. With two tabs either
+	 * one opens the other; nothing scrolls, nothing is applied, and coming
+	 * back finds the same selected pack. */
 	fe_attach(fam);
 	screen_texturepacks_set_return(&screen_title);
+	screen_texturepacks_set_ingame(false);
+	fe_open(&screen_texturepacks);
+	assert(screen_texpacks_test_pack_count() >= 1);
+	screen_texpacks_test_seed(FE_LONG_LIST);
+	assert(screen_texpacks_test_pack_count() == FE_LONG_LIST + 1);
+	size_t tab_selected = screen_texpacks_test_selection();
+	int tab_scroll = screen_texpacks_test_scroll();
+	fe_tap(r.page);
+	assert(screen_texpacks_test_category() == FE_TP_CAT_SOUNDS
+		   && "+ did not open the Sounds tab");
+	fe_tap(r.page);
+	assert(screen_texpacks_test_category() == FE_TP_CAT_TEXTURES
+		   && "+ on the Sounds tab did not open Textures");
+	fe_tap(r.previous);
+	assert(screen_texpacks_test_category() == FE_TP_CAT_SOUNDS
+		   && "- did not open the Sounds tab");
+	fe_tap(r.previous);
+	assert(screen_texpacks_test_category() == FE_TP_CAT_TEXTURES);
+	assert(screen_texpacks_test_selection() == tab_selected
+		   && screen_texpacks_test_scroll() == tab_scroll
+		   && "a tab round trip moved the selected pack or the list");
+	assert(fe_screen_sets == 0 && "a tab key left Texture Packs");
+
+	/* IN A WORLD there is one tab (Sounds are changed from the title), and
+	 * the roles keep their page job for a long list. SINGLE PAGE first: the
+	 * bundled default pack is always row 0, and on a host with no
+	 * texturepacks/ directory it is the whole list. */
+	fe_attach(fam);
+	screen_texturepacks_set_ingame(true);
 	fe_open(&screen_texturepacks);
 	assert(screen_texpacks_test_pack_count() >= 1);
 	int single = screen_texpacks_test_scroll();
@@ -860,6 +1014,8 @@ static void case_page_roles_texture_packs(enum fe_family fam) {
 	fe_tap(r.previous);
 	assert(screen_texpacks_test_scroll() == single
 		   && "a single-page pack list scrolled");
+	assert(screen_texpacks_test_category() == FE_TP_CAT_TEXTURES
+		   && "a page role opened the Sounds tab while a world is loaded");
 
 	/* Then a list long enough to page. */
 	screen_texpacks_test_seed(FE_LONG_LIST);
@@ -882,11 +1038,8 @@ static void case_page_roles_texture_packs(enum fe_family fam) {
 	fe_tap(r.previous);
 	assert(screen_texpacks_test_scroll() < bottom);
 
-	/* The DISABLED "Open texture pack folder" button (id 5 -- there is no OS
-	 * folder-open operation on Wii) has no directional route and must gain
-	 * none: with no pointer, the whole D-pad plus both page roles move the
-	 * selection and the viewport and nothing else -- no navigation, and no
-	 * pack applied. */
+	/* With no pointer, the D-pad and both page roles move the selection and
+	 * the viewport and nothing else -- no navigation, and no pack applied. */
 	const char* active_before = config_read_string(&gstate.config_user,
 												   "paths.texturepack", "");
 	char active_copy[128];
@@ -900,6 +1053,7 @@ static void case_page_roles_texture_packs(enum fe_family fam) {
 									  "paths.texturepack", ""),
 				   active_copy)
 		   && "a directional input applied a texture pack");
+	screen_texturepacks_set_ingame(false);
 }
 
 static void fe_mps_content(const struct fe_roles* r);
@@ -907,36 +1061,38 @@ static void fe_mps_content(const struct fe_roles* r);
 static void case_page_roles_multiplayer(enum fe_family fam) {
 	struct fe_roles r = fe_roles_for(fam);
 
+	/* UI card 05: the saved-server list SCROLLS inside its fixed box with the
+	 * D-pad; the page roles (-/+, L/R) change the Load / Create / Join tab and
+	 * never the list. */
 	fe_servers(FE_LONG_LIST);
 	fe_attach(fam);
 	fe_mps_content(&r);
 	assert(screen_mps_test_scroll() == 0);
-	size_t selected = screen_mps_test_selection();
+	for(int k = 0; k < 5; k++)
+		fe_tap(r.down);
+	assert(screen_mps_test_selection() == 5 && screen_mps_test_scroll() > 0
+		   && "the D-pad did not scroll the server list");
+	int scrolled = screen_mps_test_scroll();
+	fe_tap(r.page);
+	assert(fe_screen_last == &screen_select_world
+		   && screen_mps_test_scroll() == scrolled
+		   && screen_mps_test_selection() == 5
+		   && "the page role did not open the next tab, or it moved the list");
+	fe_attach(fam);
+	fe_mps_content(&r);
+	assert(screen_mps_test_selection() == 5
+		   && "changing tab lost the selected server");
 	fe_tap(r.previous);
-	assert(screen_mps_test_scroll() == 0
-		   && "the previous-page role moved a list already at its first page");
-	fe_tap(r.page);
-	int after_one = screen_mps_test_scroll();
-	assert(after_one > 0 && "the page role did not page the server list");
-	assert(screen_mps_test_selection() == selected
-		   && "paging lost the selected server");
-	for(int k = 0; k < 40; k++)
-		fe_tap(r.page);
-	int bottom = screen_mps_test_scroll();
-	fe_tap(r.page);
-	assert(screen_mps_test_scroll() == bottom
-		   && "the page role ran off the end of the server list");
+	assert(fe_screen_last == &screen_create_world
+		   && "the previous-page role did not open the previous tab");
 
-	/* Empty content has no page movement. */
+	/* Empty content: the same two tabs, nothing else. */
 	fe_servers(0);
 	fe_attach(fam);
 	fe_mps_content(&r);
-	int empty = screen_mps_test_scroll();
 	fe_tap(r.page);
-	fe_tap(r.previous);
-	assert(screen_mps_test_scroll() == empty
-		   && screen_mps_test_view() == FE_MPS_MAIN
-		   && "paging an empty server list did something");
+	assert(fe_screen_last == &screen_select_world
+		   && screen_mps_test_view() == FE_MPS_MAIN);
 }
 
 /* ======================================================================== */
@@ -955,33 +1111,33 @@ static void case_page_roles_multiplayer(enum fe_family fam) {
 static void case_hotbar_alias_collision(enum fe_family fam) {
 	struct fe_roles r = fe_roles_for(fam);
 
+	/* UI card 04: on the Load tab the page role is the TAB key; one press
+	 * switches the tab exactly once, and a hotbar code that is not the page
+	 * code neither switches the tab nor moves the list. */
 	fe_saves(FE_LONG_LIST);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
-
-	/* One page step, measured on the canonical role alone. */
 	fe_tap(r.page);
-	int step = screen_sworld_test_scroll();
-	assert(step > 0);
+	assert(fe_screen_sets == 1 && fe_screen_last == &screen_create_world
+		   && "one press of the page button did not switch the tab once");
 
-	/* The same physical button pressed once more must move by exactly one
-	 * more step -- never two, whichever roles that code happens to carry. */
-	fe_tap(r.page);
-	assert(screen_sworld_test_scroll() == step * 2
-		   && "one press of the page button paged more than once");
-
-	if(r.scroll_right >= 0 && r.scroll_right != r.page) {
-		/* A hotbar code that is NOT the page code must not page at all. */
+	if(r.scroll_right >= 0 && r.scroll_right != r.page
+	   && r.scroll_right != r.close) {
+		fe_attach(fam);
+		fe_open(&screen_select_world);
 		int before = screen_sworld_test_scroll();
 		fe_tap(r.scroll_right);
-		assert(screen_sworld_test_scroll() == before
-			   && "the hotbar role still scrolls a menu list");
+		assert(screen_sworld_test_scroll() == before && fe_screen_sets == 0
+			   && "the hotbar role still acts on a menu list");
 	}
-	if(r.scroll_left >= 0 && r.scroll_left != r.previous) {
+	if(r.scroll_left >= 0 && r.scroll_left != r.previous
+	   && r.scroll_left != r.close) {
+		fe_attach(fam);
+		fe_open(&screen_select_world);
 		int before = screen_sworld_test_scroll();
 		fe_tap(r.scroll_left);
-		assert(screen_sworld_test_scroll() == before
-			   && "the hotbar role still scrolls a menu list");
+		assert(screen_sworld_test_scroll() == before && fe_screen_sets == 0
+			   && "the hotbar role still acts on a menu list");
 	}
 
 	/* And a hotbar code that IS a directional or Close code must not steal
@@ -1010,29 +1166,71 @@ static void fe_strip(const struct fe_roles* r, int down, int right) {
 	fe_tap(r->click);
 }
 
-/* Enter retained Join content through the actual header, never a focus setter. */
+/* UI card 05: the Join list opens ON the selected server (on Add when the list
+ * is empty) -- r4-join-*.png. THE POINTER RULE: with the pointer on screen, A
+ * acts only on what the pointer rests on, so the live-pointer leg (a Remote
+ * parked on blank space) proves once that A does nothing there and then
+ * LOWERS the Remote: D-pad + A is the pointer-off route. */
 static void fe_mps_content(const struct fe_roles* r) {
 	fe_open(&screen_multiplayer_setup_impl);
-	assert(screen_mps_test_focus() == 12);
-	fe_tap(r->down);
+	assert(screen_mps_test_focus() == (screen_mps_test_server_count()
+			   ? MPS_FOCUS_LIST_ORD : MPS_BUTTON_ADD_ORD));
+	if(fe_ir_armed) {
+		unsigned sounds = fe_ui_sounds;
+		fe_step();
+		fe_tap(r->click);
+		assert(fe_screen_last == NULL && fe_ui_sounds == sounds
+			   && screen_mps_test_view() == FE_MPS_MAIN
+			   && "A acted with the pointer resting on blank space");
+		fe_pointer_off();
+		fe_step();
+		/* UI card 05 r3 (Astra R-UI05b): the frame the pointer is lost ends
+		 * the highlight on Back; the selected server is kept, and one fresh
+		 * UP returns to it (to the Add row on an empty list). */
+		assert(screen_mps_test_focus() == MPS_BUTTON_BACK_ORD
+			   && "lowering the Remote on the Join list did not end on Back");
+		fe_step();
+		fe_tap(r->up);
+		assert(screen_mps_test_focus() == (screen_mps_test_server_count()
+				   ? MPS_FOCUS_LIST_ORD : MPS_BUTTON_ADD_ORD)
+			   && "UP from Back did not return to the remembered server");
+	}
 }
 
-/* Walk the visible action ring and its local options modal. */
+/* Walk to a control by its id: 1 Direct connect, 2 the Add row, 9 "Edit
+ * server...", 6 Back. UI card 05 r2: there is no Server options card. 3
+ * (Edit) IS "Edit server..." (9), whose A opens the Edit server form; 4
+ * (Remove) opens that form and walks to its "Remove server" button (form
+ * target 5), so the caller's A opens the typed confirmation. */
 static void fe_mps_focus_action(const struct fe_roles* r, int target) {
-	if(screen_mps_test_options_open() && target != 3 && target != 4 && target != 5)
-		fe_tap(r->close);
-	if(!screen_mps_test_options_open()) {
-		if(screen_mps_test_focus() == 12) fe_tap(r->down);
-		if(screen_mps_test_focus() == MPS_FOCUS_LIST_ORD) fe_tap(r->right);
-		int outer = target >= 3 && target <= 5 ? 9 : target;
+	int outer = target == 3 || target == 4 ? 9 : target;
+	if(outer == MPS_BUTTON_ADD_ORD) {
+		/* The Add row is the last LIST row: DOWN from the servers. */
+		if(screen_mps_test_focus() >= 0 && screen_mps_test_focus() != 2)
+			fe_tap(r->up);
+		for(int n = 0; screen_mps_test_focus() != 2 && n < 20; n++)
+			fe_tap(r->down);
+	} else {
+		if(screen_mps_test_focus() >= 10) { fe_tap(r->down); fe_tap(r->down); }
+		if(screen_mps_test_focus() == 7) fe_tap(r->down);
 		for(int n = 0; screen_mps_test_focus() != outer && n < 8; n++)
 			fe_tap(r->right);
-		assert(screen_mps_test_focus() == outer);
-		if(outer == 9 && target != 9) fe_tap(r->click);
 	}
-	for(int n = 0; screen_mps_test_focus() != target && n < 4; n++)
-		fe_tap(r->right);
-	assert(screen_mps_test_focus() == target);
+	assert(screen_mps_test_focus() == outer);
+	if(target == 4) {
+		fe_tap(r->click);
+		fe_step();
+		assert(screen_mps_test_view() == FE_MPS_EDIT_SERVER
+			   && "Edit server... did not open the Edit server form");
+		for(int n = 0; screen_mps_test_parent_focus() != 2 && n < 4; n++) {
+			fe_tap(r->down);
+			fe_step();
+		}
+		fe_tap(r->left);
+		fe_step();
+		assert(screen_mps_test_parent_focus() == 5
+			   && "the Edit server form's Remove server was not reached");
+	}
 }
 static void fe_mps_action(const struct fe_roles* r, int target) {
 	fe_mps_focus_action(r, target);
@@ -1040,72 +1238,65 @@ static void fe_mps_action(const struct fe_roles* r, int target) {
 	if(screen_mps_test_view() != FE_MPS_MAIN) fe_step();
 }
 
-/* THE APPROVED LOAD TAB (design-wiring/load-red; GATE3-PLAY-PLAN.md, the
- * Load composition ratified by root): Select World IS the Load tab of the
- * retained Play session. In 640x480 canvas pixels (height/480 scaled, centred
- * like the pack screen and the title):
- *   title "Play game"      88,14   26 px
- *   tabs Load/Create/Join  88+156*i, 50   152x46
- *   panel                  88,94   464x214
- *   rows (four visible)    100, 110+48*i  440x46
- *   Prev / Next            100,310 44x44 / 208,310 44x44
- *   Play                   100,366 276x44
- *   World options          392,366 148x44
- * There is NO legacy action strip (Cancel / Create / Rename / Delete): Create
- * is the Create tab, Rename and Delete live in the local "World options" modal
- * (Rename / Delete / Back, opening on Back), and the footer Back returns to
- * the title. A row press SELECTS and focuses Play; only Play launches.
+/* THE LOCKED LOAD TAB (UI card 04, bA-astra-load*.png): Select World IS the
+ * Load tab of the retained Play session. In 640x480 canvas pixels:
+ *   tabs Load/Create/Join  54,60 76x30 / 136,60 96x30 / 238,60 72x30
+ *   light card             42,88 556x330 (DESIGN-GAPS-2: r20-fable-tabs.png),
+ *                          title strip "Saved worlds" + the world count
+ *   rows (three visible)   56, 140+48*i  528x44, one line (the window
+ *                          follows the selection)
+ *   actions                y 364, 40 high. With rows: Play 56 / World
+ *                          options... 234 / Back 412, 170 wide. Without:
+ *                          Create a world (empty list) or Retry (failed
+ *                          enumeration) 56 / Back 324, 260 wide
+ * A on the selected ROW plays it (one press); -/+ are the TAB keys (no list
+ * paging); Rename and Delete live in the local "World options" card (Rename /
+ * Delete / Back, opening on Back).
  *
- * Focus ring (one gutil_menu_activate_decide path, same ids for pointer and
- * pad): header tabs <-> DOWN -> the selected row (or Play when there are no
- * rows) ; DOWN from the last row -> Prev ; RIGHT/LEFT on the page row -> Next
- * / Prev ; DOWN from the page row -> Play ; RIGHT/LEFT on the action row ->
- * World options / Play ; UP from the first row -> the Load tab ; LEFT/RIGHT on
- * the header -> Load / Create / Join, and activating a non-active tab switches
- * screens with the session preserved. */
+ * Focus ring: tabs <-> DOWN -> the selected row (or the left action with no
+ * rows); DOWN from the last row and RIGHT from a row -> Play (maintainer
+ * call 2, 2026-11-23; it was World options...); LEFT/RIGHT on the action
+ * row step Play / World options / Back and stop at the ends; UP from the action
+ * row -> the selected row; DOWN from the action row wraps to the Load tab;
+ * UP from the first row -> the Load tab; LEFT/RIGHT on the header walk
+ * Load / Create / Join, and activating a non-active tab switches screens with
+ * the session preserved.
+ *
+ * THE POINTER RULE (UI card 04, BRIEF-UI-WAVE2 checklist): with the pointer ON
+ * SCREEN, A acts only on what it has rested on for a full frame; parked over
+ * blank space (this suite's LIVE leg parks it at 5,5) A does NOTHING. Every
+ * Load case below therefore proves that once in the live leg (fe_lw_lower)
+ * and then lowers the Remote (pointer off for a full frame: D-pad + A). */
 enum {
 	FE_LW_TAB_LOAD = 0,
 	FE_LW_TAB_CREATE,
 	FE_LW_TAB_JOIN,
-	FE_LW_PREV,
-	FE_LW_NEXT,
-	FE_LW_PLAY,
+	FE_LW_PREV, /* retired: never drawn, focused or hit */
+	FE_LW_NEXT, /* retired */
+	FE_LW_PLAY, /* the left action without rows: Create a world / Retry */
 	FE_LW_OPTIONS,
+	FE_LW_BACK,
 	FE_LW_BUTTON_COUNT,
 };
 /* screen_select_world.c world_row_state: resolved/readable. */
 #define FE_LW_ROW_OK 1
 #define FE_LW_ROW(i) (FE_LW_BUTTON_COUNT + (int)(i))
-/* The modal's three rows, in their visual order; it opens on Back. */
+/* The card's three rows, in their visual order; it opens on Back. */
 enum { FE_LW_OPT_RENAME = 0, FE_LW_OPT_DELETE, FE_LW_OPT_BACK };
-#define FE_LW_TITLE_X 88
-#define FE_LW_TITLE_Y 14
-#define FE_LW_TITLE_FONT 26
-#define FE_LW_TAB_X0 88
-#define FE_LW_TAB_PITCH 156
-#define FE_LW_TAB_Y 50
-#define FE_LW_TAB_W 152
-#define FE_LW_TAB_H 46
-#define FE_LW_PANEL_X 88
-#define FE_LW_PANEL_Y 94
-#define FE_LW_PANEL_W 464
-#define FE_LW_PANEL_H 214
-#define FE_LW_ROW_X 100
-#define FE_LW_ROW_Y0 110
-#define FE_LW_ROW_PITCH 48
-#define FE_LW_ROW_W 440
-#define FE_LW_ROW_H 46
-#define FE_LW_ROWS_VISIBLE 4
-#define FE_LW_PREV_X 100
-#define FE_LW_NEXT_X 208
-#define FE_LW_PAGE_Y 310
-#define FE_LW_PAGE_S 44
-#define FE_LW_PLAY_X 100
-#define FE_LW_ACTION_Y 366
-#define FE_LW_PLAY_W 276
-#define FE_LW_OPTIONS_X 392
-#define FE_LW_OPTIONS_W 148
-#define FE_LW_ACTION_H 44
+#define FE_LW_ROW_X 56
+/* DESIGN-GAPS-2: the r20 Load picture (r20-fable-tabs.png). Rows 44 px on a
+ * 48 px pitch from y 140 (were 56 / 64 / 138, the bA picture); the action row
+ * at y 364 (was 366): THREE buttons of 170 with rows -- Play 56, World
+ * options... 234, Back 412 -- and two of 260 without (56, 324; were 256 at
+ * 56 / 328). */
+#define FE_LW_ROW_Y0 140
+#define FE_LW_ROW_W 528
+#define FE_LW_ROW_H 44
+#define FE_LW_ACTION_Y 364
+#define FE_LW_ACTION_H 40
+#define FE_LW_LEFT_X 56
+/* the list the model's rectangles are for: fe_lw_open sets it */
+static int fe_lw_model_rows = 3;
 
 /* The rect of each Load control, in 640x480 pixels (rows: the i-th VISIBLE
  * row). Test-local; the screen's own rect function is the thing under test. */
@@ -1116,23 +1307,23 @@ static struct fe_rect fe_load_rect(int target) {
 									 + FE_LW_ROW_PITCH * (target - FE_LW_BUTTON_COUNT),
 								 FE_LW_ROW_W, FE_LW_ROW_H};
 	switch(target) {
-		case FE_LW_TAB_LOAD:
-		case FE_LW_TAB_CREATE:
-		case FE_LW_TAB_JOIN:
-			return (struct fe_rect) {FE_LW_TAB_X0 + FE_LW_TAB_PITCH * target,
-									 FE_LW_TAB_Y, FE_LW_TAB_W, FE_LW_TAB_H};
-		case FE_LW_PREV:
-			return (struct fe_rect) {FE_LW_PREV_X, FE_LW_PAGE_Y, FE_LW_PAGE_S,
-									 FE_LW_PAGE_S};
-		case FE_LW_NEXT:
-			return (struct fe_rect) {FE_LW_NEXT_X, FE_LW_PAGE_Y, FE_LW_PAGE_S,
-									 FE_LW_PAGE_S};
-		case FE_LW_PLAY:
-			return (struct fe_rect) {FE_LW_PLAY_X, FE_LW_ACTION_Y, FE_LW_PLAY_W,
+		/* SPLITINV-MATCH round 3 (Astra: hit = drawn): the open tab's face
+		 * includes its 6 join rows inside the box (rows 54..93).
+		 * DESIGN-GAPS-2: the strip stands on the r20 box (42,88): from x 52,
+		 * rows 54..87 (was 54,56 on the bA box) */
+		case FE_LW_TAB_LOAD: return (struct fe_rect) {52, 54, 82, 40};
+		/* closed word tabs: the drawn FACE, 8 rows under the open tab's top
+		 * (the pictures' _draw_tabs; was 6) */
+		case FE_LW_TAB_CREATE: return (struct fe_rect) {136, 62, 102, 26};
+		case FE_LW_TAB_JOIN: return (struct fe_rect) {240, 62, 74, 26};
+		default: {
+			bool three = fe_lw_model_rows > 0;
+			int w = three ? 170 : 260;
+			int slot = target == FE_LW_PLAY ? 0 : target == FE_LW_OPTIONS ? 1
+				: three ? 2 : 1;
+			return (struct fe_rect) {FE_LW_LEFT_X + slot * (w + 8), FE_LW_ACTION_Y, w,
 									 FE_LW_ACTION_H};
-		default:
-			return (struct fe_rect) {FE_LW_OPTIONS_X, FE_LW_ACTION_Y,
-									 FE_LW_OPTIONS_W, FE_LW_ACTION_H};
+		}
 	}
 }
 static float fe_load_cx(int target) {
@@ -1144,11 +1335,59 @@ static float fe_load_cy(int target) {
 	return (float)(b.y + b.h / 2);
 }
 
-/* RIGHT enters Play without changing the selected row, then World options. */
+/* LIVE leg (pointer parked over blank space at 5,5): A acts on NOTHING -- no
+ * directional fallback while the pointer is on screen (checklist 3); then
+ * the Remote is lowered for a full frame so the D-pad + A route below runs
+ * (checklist 5). A no-op in the pointer-free leg. */
+static void fe_lw_lower(const struct fe_roles* r) {
+	if(!fe_ir_armed)
+		return;
+	unsigned rpcs = fe_rpcs;
+	fe_step();
+	fe_step();
+	fe_tap(r->click);
+	assert(fe_screen_sets == 0 && fe_rpcs == rpcs
+		   && "A with the pointer parked on blank space acted (pointer rule)");
+	fe_pointer_off();
+	fe_step(); /* the loss frame */
+	fe_step(); /* off for a full frame: D-pad + A from here */
+}
+static void fe_lw_lower_any(const struct fe_roles* r) { fe_lw_lower(r); }
+/* Open the Load tab on `rows` worlds, settled, pointer handled. */
+static void fe_lw_open(const struct fe_roles* r, enum fe_family fam, int rows) {
+	fe_lw_model_rows = rows;
+	fe_saves((size_t)rows);
+	fe_attach(fam);
+	fe_open(&screen_select_world);
+	for(int f = 0; f < 8; f++)
+		fe_step();
+	fe_lw_lower(r);
+}
+
+/* Maintainer call 2 (2026-11-23): RIGHT from the selected row lands on Play
+ * (the first enabled action); World options... is one more RIGHT. On a row
+ * that cannot be played (still being read, unreadable) Play is disabled and
+ * the first RIGHT is World options... already. */
+static void fe_lw_right_to_options(const struct fe_roles* r) {
+	fe_tap(r->right);
+	if(screen_sworld_test_focus() == FE_LW_PLAY)
+		fe_tap(r->right);
+	assert(screen_sworld_test_focus() == FE_LW_OPTIONS
+		   && "RIGHT from a row does not reach World options through Play");
+}
+/* RIGHT from the selected row reaches World options..., A opens the card. */
 static void fe_load_options(const struct fe_roles* r, int rows) {
 	(void)rows;
+	/* UI card 04: the D-pad route needs the Remote lowered for a full frame
+	 * (the pointer rule); a caller that wants the pointer re-arms it. */
+	if(fe_ir_armed) {
+		fe_pointer_off();
+		fe_step();
+		fe_step();
+	}
 	size_t selected = screen_sworld_test_list_selection();
-	fe_tap(r->right); fe_tap(r->right); fe_tap(r->click);
+	fe_lw_right_to_options(r);
+	fe_tap(r->click);
 	assert(screen_sworld_test_list_selection() == selected);
 	assert(fe_screen_sets == 0
 		&& "World options opened a SCREEN instead of the local modal");
@@ -1172,44 +1411,43 @@ static void case_reach_select_world(enum fe_family fam) {
 	const int rows = 3;
 	play_session_enter_fresh(); /* independent fixture: no retained selection */
 
-	/* Every action must be reachable by direction + activate on the approved
-	 * Load tab: Play launches the selected world, World options opens the
-	 * modal whose Rename / Delete reach their screens, the Create and Join
-	 * tabs switch screens, and the Load tab (already active) does nothing. */
-	fe_saves(rows);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
-	for(int f = 0; f < 8; f++)
-		fe_step();
+	/* Every action must be reachable by direction + activate on the locked
+	 * Load tab: A on the selected row plays it, World options opens the card
+	 * whose Rename / Delete reach their screens, the Create and Join tabs
+	 * switch screens, and the Load tab (already active) does nothing. */
+	fe_lw_open(&r, fam, rows);
 	assert(screen_sworld_test_focus() == FE_LW_ROW(0)
 		   && "the Load tab does not open focused on the selected row");
-	fe_strip(&r, rows, 0);
+	fe_tap(r.down);
+	fe_tap(r.click);
 	assert(fe_screen_last == &screen_load_world
-		   && "Play is not reachable by direction + activate");
+		   && "A on the selected row did not play it");
 
-	fe_saves(rows);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
-	for(int f = 0; f < 8; f++)
-		fe_step();
+	/* DESIGN-GAPS-2: the Play button plays the SELECTED world, as A on its
+	 * row does (row 1 here: DOWN, RIGHT to World options, LEFT to Play, A) */
+	fe_lw_open(&r, fam, rows);
+	fe_tap(r.down);
+	fe_tap(r.right); /* call 2: RIGHT from a row lands on Play */
+	assert(screen_sworld_test_focus() == FE_LW_PLAY
+		   && screen_sworld_test_list_selection() == 1
+		   && "the Play button is not reachable from the selected row");
+	fe_tap(r.click);
+	assert(fe_screen_last == &screen_load_world
+		   && "A on the Play button did not play the selected world");
+
+	fe_lw_open(&r, fam, rows);
 	fe_load_rename(&r, rows);
 	assert(fe_screen_last == &screen_rename_world
 		   && "Rename is not reachable through World options");
 
-	fe_saves(rows);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
-	for(int f = 0; f < 8; f++)
-		fe_step();
+	fe_lw_open(&r, fam, rows);
 	fe_load_delete(&r, rows);
 	assert(fe_screen_last == &screen_confirm
 		   && "Delete is not reachable through World options");
 
 	/* The header: UP from the first row lands on the Load tab; RIGHT walks
 	 * Create then Join; activating a non-active tab switches screens. */
-	fe_saves(rows);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
+	fe_lw_open(&r, fam, rows);
 	fe_tap(r.up);
 	assert(screen_sworld_test_focus() == FE_LW_TAB_LOAD
 		   && "UP from the first row does not reach the Load tab");
@@ -1222,9 +1460,7 @@ static void case_reach_select_world(enum fe_family fam) {
 		   && play_session_tab() == PLAY_TAB_CREATE
 		   && "the Create tab is not reachable by direction + activate");
 
-	fe_saves(rows);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
+	fe_lw_open(&r, fam, rows);
 	fe_tap(r.up);
 	fe_tap(r.right);
 	fe_tap(r.right);
@@ -1234,85 +1470,79 @@ static void case_reach_select_world(enum fe_family fam) {
 		   && play_session_tab() == PLAY_TAB_JOIN
 		   && "the Join tab is not reachable by direction + activate");
 
-	/* ONE PAGE (<= 4 rows, approved): there are NO page controls -- DOWN from
-	 * the last row is Play, RIGHT is World options, LEFT is Play again, and
-	 * UP from the action row returns to the SELECTED row. */
-	fe_saves(rows);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
+	/* The action row (maintainer call 2, 2026-11-23): DOWN from the last row
+	 * lands on PLAY, the leftmost button (it was World options); RIGHT walks
+	 * Play -> World options -> Back and stops; LEFT walks back and stops on
+	 * Play; UP returns to the SELECTED row and DOWN from the action row wraps
+	 * to the Load tab. */
+	fe_lw_open(&r, fam, rows);
 	for(int k = 0; k < rows; k++)
 		fe_tap(r.down);
 	assert(screen_sworld_test_focus() == FE_LW_PLAY
-		   && "DOWN from the last row of a one-page list does not reach Play");
+		   && "DOWN from the last row does not land on Play");
 	fe_tap(r.right);
 	assert(screen_sworld_test_focus() == FE_LW_OPTIONS);
+	fe_tap(r.right);
+	assert(screen_sworld_test_focus() == FE_LW_BACK);
+	fe_tap(r.right);
+	assert(screen_sworld_test_focus() == FE_LW_BACK);
+	fe_tap(r.left);
+	assert(screen_sworld_test_focus() == FE_LW_OPTIONS);
+	fe_tap(r.left);
+	assert(screen_sworld_test_focus() == FE_LW_PLAY
+		   && "LEFT of World options is not the Play button");
 	fe_tap(r.left);
 	assert(screen_sworld_test_focus() == FE_LW_PLAY);
+	fe_tap(r.right);
+	assert(screen_sworld_test_focus() == FE_LW_OPTIONS);
 	fe_tap(r.up);
 	assert(screen_sworld_test_focus() == FE_LW_ROW(rows - 1)
 		   && "UP from the action row does not return to the selected row");
+	fe_tap(r.right);
+	fe_tap(r.down);
+	assert(screen_sworld_test_focus() == FE_LW_TAB_LOAD
+		   && "DOWN from the action row does not wrap to the Load tab");
 
-	/* MORE THAN ONE PAGE (6 rows): DOWN walks the rows ACROSS the page break
-	 * (the selection is revealed on page 2 as it passes row 4), and DOWN
-	 * from the LAST row of the list lands on the enabled page control -- on
-	 * the last page that is Prev (Next is boundary-disabled and RIGHT cannot
-	 * reach it). DOWN is Play, RIGHT is World options, LEFT is Play, UP
-	 * returns to the page control; Prev then pages back and hands the ring
-	 * to Next, the arrow that is enabled on the first page. */
-	fe_saves(FE_LW_ROWS_VISIBLE + 2);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
+	/* A LONG LIST (6 rows, three shown): DOWN walks the rows and the window
+	 * follows by one row; nothing pages. */
+	fe_lw_open(&r, fam, FE_LW_ROWS_VISIBLE + 3);
 	for(int k = 0; k < FE_LW_ROWS_VISIBLE; k++)
 		fe_tap(r.down);
 	assert(screen_sworld_test_focus() == FE_LW_ROW(FE_LW_ROWS_VISIBLE)
-		   && screen_sworld_test_scroll() == FE_LW_ROWS_VISIBLE * FE_LW_ROW_PITCH
-		   && "DOWN across the page break did not reveal the next page");
-	fe_tap(r.down);
-	fe_tap(r.down);
-	assert(screen_sworld_test_focus() == FE_LW_PREV
-		   && "DOWN from the last row does not reach the enabled page control");
-	fe_tap(r.right);
-	assert(screen_sworld_test_focus() == FE_LW_PREV
-		   && "RIGHT reached the boundary-disabled Next on the last page");
-	fe_tap(r.down);
-	assert(screen_sworld_test_focus() == FE_LW_PLAY);
-	fe_tap(r.right);
-	assert(screen_sworld_test_focus() == FE_LW_OPTIONS);
-	fe_tap(r.left);
-	assert(screen_sworld_test_focus() == FE_LW_PLAY);
-	fe_tap(r.up);
-	assert(screen_sworld_test_focus() == FE_LW_PREV
-		   && "UP from the action row does not return to the page control");
-	fe_tap(r.click);
-	assert(screen_sworld_test_scroll() == 0
-		   && screen_sworld_test_focus() == FE_LW_NEXT
-		   && "Prev did not page back, or left the ring on the disabled arrow");
+		   && screen_sworld_test_scroll() == FE_LW_ROW_PITCH
+		   && "DOWN past the window did not move it by one row");
+	for(int k = 0; k < FE_LW_ROWS_VISIBLE; k++)
+		fe_tap(r.up);
+	assert(screen_sworld_test_focus() == FE_LW_ROW(0)
+		   && screen_sworld_test_scroll() == 0);
 
-	/* Footer Back (the Close role) returns to the title from anywhere. */
-	fe_saves(rows);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
+	/* Back (button and Close role) returns to the title from anywhere. */
+	fe_lw_open(&r, fam, rows);
 	fe_tap(r.close);
 	assert(fe_screen_last == &screen_title);
+	fe_lw_open(&r, fam, rows);
+	fe_tap(r.right); /* Play (call 2) */
+	fe_tap(r.right); /* World options */
+	fe_tap(r.right);
+	assert(screen_sworld_test_focus() == FE_LW_BACK);
+	fe_tap(r.click);
+	assert(fe_screen_last == &screen_title && "the Back button did not leave");
 
-	/* NO ROWS (an EXISTING, empty saves directory): the default focus is the
-	 * Load tab header; the panel shows the approved "Create a world" action
-	 * in the Play slot (100,242 440x44) and NO Play / World options; DOWN from
-	 * the header lands on that action, RIGHT does not reach a (non-existent)
-	 * options, and activating it opens the Create tab -- never a launch.
-	 * (Adjusted from the RED's "Play disabled, nothing opens": root ratified
-	 * the empty-state Create action, load-green.) */
+	/* NO ROWS (an EXISTING, empty saves directory): bA-astra-load-empty.png --
+	 * the default focus is "Create a world" in the left action slot, there
+	 * is no World options; one A opens the Create tab -- never a launch. */
 	fe_saves(0);
 	assert(fe_mkdir(FE_SAVES_DIR) == 0 || errno == EEXIST);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
-	assert(screen_sworld_test_focus() == FE_LW_TAB_LOAD
-		   && "an empty Load tab does not open on its header");
-	fe_tap(r.down);
-	assert(screen_sworld_test_focus() == FE_LW_PLAY);
-	fe_tap(r.right);
+	fe_lw_lower(&r);
 	assert(screen_sworld_test_focus() == FE_LW_PLAY
-		   && "RIGHT reached World options on an empty list");
+		   && "an empty Load tab does not open on Create a world");
+	fe_tap(r.right);
+	assert(screen_sworld_test_focus() == FE_LW_BACK);
+	fe_tap(r.left);
+	assert(screen_sworld_test_focus() == FE_LW_PLAY
+		   && "LEFT did not return to Create a world on an empty list");
 	fe_tap(r.click);
 	assert(fe_screen_last == &screen_create_world
 		   && play_session_tab() == PLAY_TAB_CREATE
@@ -1321,11 +1551,7 @@ static void case_reach_select_world(enum fe_family fam) {
 
 	/* Delete stays CANCEL-SAFE: it goes through the confirm screen, and
 	 * Close there changes nothing. */
-	fe_saves(rows);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
-	for(int f = 0; f < 8; f++)
-		fe_step();
+	fe_lw_open(&r, fam, rows);
 	fe_load_delete(&r, rows);
 	assert(fe_screen_last == &screen_confirm);
 	fe_current = &screen_confirm;
@@ -1337,59 +1563,49 @@ static void case_reach_select_world(enum fe_family fam) {
 		   && "Cancel on the delete confirmation deleted the world anyway");
 }
 
-/* ROW PRESS SELECTS, PLAY LAUNCHES (Load contract): a press on a row -- pad
- * or pointer -- selects it and moves focus to the explicit Play button; it
- * NEVER launches. The selected world's full directory is remembered in the
- * session at that moment. */
+/* A ON THE SELECTED ROW PLAYS IT (UI card 04, "one press"): the D-pad moves
+ * the selection (remembered in the session at that moment) and one A plays
+ * that world. With the pointer: a pointer moving onto a row selects it (one
+ * highlight); A once it has RESTED there plays it; A on the frame it arrives
+ * does nothing. */
 static void case_load_row_press_requires_play(enum fe_family fam) {
 	struct fe_roles r = fe_roles_for(fam);
 	const int rows = 3;
 
 	play_session_enter_fresh(); /* independent fixture: no retained selection */
-	fe_saves(rows);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
-	for(int f = 0; f < 8; f++)
-		fe_step();
+	fe_lw_open(&r, fam, rows);
 	fe_tap(r.down); /* row 1 */
-	fe_tap(r.click);
-	assert(fe_screen_sets == 0 && fe_screen_last != &screen_load_world
-		   && "a row press LAUNCHED the world");
-	assert(screen_sworld_test_list_selection() == 1
-		   && screen_sworld_test_focus() == FE_LW_PLAY
-		   && "a row press did not select the row and focus Play");
+	assert(fe_screen_sets == 0 && screen_sworld_test_list_selection() == 1
+		   && screen_sworld_test_focus() == FE_LW_ROW(1));
 	const char *name, *directory, *path;
 	int64_t la, bs;
 	assert(screen_sworld_test_row(1, &name, &directory, &path, &la, &bs) == FE_LW_ROW_OK);
 	assert(play_session_world_dir() && !strcmp(play_session_world_dir(), directory)
 		   && "selecting a row did not remember its directory in the session");
-	fe_tap(r.click); /* Play */
-	assert(fe_screen_last == &screen_load_world
-		   && "Play did not launch the selected world");
+	unsigned rpcs = fe_rpcs;
+	fe_tap(r.click);
+	assert(fe_screen_last == &screen_load_world && fe_rpcs == rpcs + 1
+		   && !strcmp(play_session_world_dir(), directory)
+		   && "A on the selected row did not play THAT world");
 
 	if(fam == FE_REMOTE) {
-		/* The pointer route: a press on row 2 is a focus-only (it is not the
-		 * highlighted target), the second selects it and focuses Play, and
-		 * the Play button then launches. */
+		play_session_enter_fresh();
 		fe_saves(rows);
 		fe_attach(fam);
 		fe_open(&screen_select_world);
 		for(int f = 0; f < 8; f++)
 			fe_step();
 		fe_pointer(fe_load_cx(FE_LW_ROW(2)), fe_load_cy(FE_LW_ROW(2)));
-		fe_step();
-		fe_step();
-		fe_tap(r.click);
-		fe_tap(r.click);
-		assert(fe_screen_sets == 0 && screen_sworld_test_list_selection() == 2
-			   && screen_sworld_test_focus() == FE_LW_PLAY
-			   && "a pointer press on a row did not select it and focus Play");
-		fe_pointer(fe_load_cx(FE_LW_PLAY), fe_load_cy(FE_LW_PLAY));
-		fe_step();
-		fe_step();
-		fe_tap(r.click);
-		assert(fe_screen_last == &screen_load_world
-			   && "the pointer's Play press did not launch");
+		rpcs = fe_rpcs;
+		fe_tap(r.click); /* the arrival frame: selects, never plays */
+		assert(fe_screen_sets == 0 && fe_rpcs == rpcs
+			   && "the pointer's arrival on a row played it");
+		fe_tap(r.click); /* rested: plays row 2 */
+		const char* dir2;
+		assert(screen_sworld_test_row(2, NULL, &dir2, NULL, NULL, NULL) == FE_LW_ROW_OK);
+		assert(fe_screen_last == &screen_load_world && fe_rpcs == rpcs + 1
+			   && !strcmp(play_session_world_dir(), dir2)
+			   && "A with the pointer rested on a row did not play THAT row");
 		fe_pointer_off();
 	}
 }
@@ -1402,20 +1618,16 @@ static void case_load_row_press_requires_play(enum fe_family fam) {
 static void case_load_retains_selected_world(enum fe_family fam) {
 	struct fe_roles r = fe_roles_for(fam);
 
-	fe_saves(3);
 	play_session_enter_fresh();
-	fe_attach(fam);
-	fe_open(&screen_select_world);
-	for(int f = 0; f < 8; f++)
-		fe_step();
-	fe_tap(r.down);
-	fe_tap(r.click); /* select row 1, focus Play */
+	fe_lw_open(&r, fam, 3);
+	fe_tap(r.down); /* select row 1 */
 	const char *name, *directory, *path;
 	int64_t la, bs;
 	assert(screen_sworld_test_row(1, &name, &directory, &path, &la, &bs) == FE_LW_ROW_OK);
 	char remembered[256];
 	snprintf(remembered, sizeof(remembered), "%s", directory);
-	/* DOWN from the action row reaches the header without changing the row. */
+	/* RIGHT then DOWN reach the header without changing the row. */
+	fe_tap(r.right);
 	fe_tap(r.down);
 	assert(screen_sworld_test_focus() == FE_LW_TAB_LOAD);
 	assert(screen_sworld_test_list_selection() == 1);
@@ -1464,11 +1676,8 @@ static void case_load_retains_selected_world(enum fe_family fam) {
 		   && "a deleted remembered world did not fall back to row 0");
 
 	/* A FRESH title entry forgets the selection. */
-	fe_saves(3);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
+	fe_lw_open(&r, fam, 3);
 	fe_tap(r.down);
-	fe_tap(r.click);
 	fe_attach(fam);
 	fe_open(&screen_title);
 	if(fe_live_pointer) {
@@ -1484,16 +1693,16 @@ static void case_load_retains_selected_world(enum fe_family fam) {
 		   && "a fresh Play entry kept the old selection");
 }
 
-/* WORLD OPTIONS is a LOCAL MODAL: it opens on Back, its rows are Rename /
- * Delete / Back, the opening press is consumed by the modal (no press leaks
- * to the list or the actions), Back closes it with nothing changed, and a
- * pointer over the list behind it cannot select or launch. */
-/* Approved two-column World options card: Rename/Delete above Back. */
+/* WORLD OPTIONS is a LOCAL CARD (UI card 04: Rename / Delete world / Back,
+ * 256x40 at x 192, y 208 / 256 / 304): it opens on Back, the opening press is
+ * consumed, Back closes it with nothing changed, and a pointer over the list
+ * behind it cannot select or launch. */
 static float fe_modal_row_cx(int row) {
-	return row == FE_LW_OPT_RENAME ? 208.0F : 432.0F;
+	(void)row;
+	return 320.0F;
 }
 static float fe_modal_row_cy(int row) {
-	return row == FE_LW_OPT_BACK ? 330.0F : 274.0F;
+	return 228.0F + 48.0F * (float)row;
 }
 
 static void case_load_world_options_modal(enum fe_family fam) {
@@ -1501,13 +1710,7 @@ static void case_load_world_options_modal(enum fe_family fam) {
 	const int rows = 3;
 
 	play_session_enter_fresh(); /* independent fixture: no retained selection */
-	fe_saves(rows);
-	fe_attach(fam);
-	fe_open(&screen_select_world);
-	for(int f = 0; f < 8; f++)
-		fe_step();
-	/* Review item 2: the route to World options walks the rows, so capture
-	 * the selection the modal opens ON and assert it never moves. */
+	fe_lw_open(&r, fam, rows);
 	fe_load_options(&r, rows);
 	size_t selected = screen_sworld_test_list_selection();
 	assert(screen_sworld_test_highlight() == FE_LW_OPT_BACK
@@ -1527,8 +1730,7 @@ static void case_load_world_options_modal(enum fe_family fam) {
 	assert(fe_screen_sets == 0 && screen_sworld_test_focus() == FE_LW_OPTIONS
 		   && screen_sworld_test_list_selection() == selected
 		   && "Close did not close the modal in place");
-	/* Nothing leaked: the selection did not move, no screen opened, and a
-	 * DOWN + A while the modal is up does not reach the list or Play. */
+	/* Nothing leaked: DOWN presses inside the card do not reach the list. */
 	fe_tap(r.click); /* reopen */
 	fe_tap(r.down);
 	fe_tap(r.down);
@@ -1536,9 +1738,9 @@ static void case_load_world_options_modal(enum fe_family fam) {
 		   && "a press inside the modal reached the list behind it");
 	fe_tap(r.close);
 
-	/* CANONICAL RULE INSIDE THE MODAL (load-fix1): UP + A on ONE frame from
-	 * the initial Back moves the ring to Delete and opens NOTHING (R-B); the
-	 * next lone press then opens the confirmation. */
+	/* R-B INSIDE THE CARD: UP + A on ONE frame from the initial Back moves
+	 * the ring to Delete and opens NOTHING; the next lone press then opens
+	 * the confirmation (on Back). */
 	fe_tap(r.click); /* reopen, on Back */
 	fe_screen_last = NULL;
 	fe_tap2(r.up, r.click);
@@ -1558,9 +1760,9 @@ static void case_load_world_options_modal(enum fe_family fam) {
 		fe_step();
 	assert(screen_sworld_test_row_count() == (size_t)rows
 		   && "the cancelled confirmation deleted a world");
+	fe_lw_lower(&r);
 
-	/* HELD press: one hold across the modal's focus-only cannot supply the
-	 * second press (ruling 2 item 2). */
+	/* HELD press: one hold cannot supply a second press. */
 	fe_load_options(&r, rows);
 	selected = screen_sworld_test_list_selection();
 	fe_screen_last = NULL;
@@ -1569,41 +1771,62 @@ static void case_load_world_options_modal(enum fe_family fam) {
 		fe_hold(r.click); /* the SAME press, never released, on Back */
 		fe_current->update(fe_current, FE_DT);
 	}
-	/* The first frame of the hold is Back (closes the modal); no later frame
-	 * of that hold may open anything or move the selection. */
 	assert(fe_screen_sets == 0 && screen_sworld_test_list_selection() == selected
 		   && "a held press inside the modal activated more than once");
 	fe_idle();
 
 	if(fam == FE_REMOTE) {
-		/* The pointer rests on Delete while the ring is on Back. Back wins,
-		 * closing the modal without opening the destructive confirmation. */
-		fe_attach(fam);
-		fe_open(&screen_select_world);
-		for(int f = 0; f < 8; f++)
-			fe_step();
+		/* THE POINTER RULE (checklist 1): the pointer RESTS on Delete while
+		 * the D-pad puts the ring back on Back. A answers only what the
+		 * pointer rested on -- Delete, which opens the confirmation, on its
+		 * safe Back -- never the D-pad's Back. */
+		fe_lw_open(&r, fam, rows);
 		fe_load_options(&r, rows);
 		fe_pointer(fe_modal_row_cx(FE_LW_OPT_DELETE), fe_modal_row_cy(FE_LW_OPT_DELETE));
 		fe_step();
 		fe_step();
-		fe_tap(r.down); /* pad returns to Back; stationary sprite stays on Delete */
+		assert(screen_sworld_test_highlight() == FE_LW_OPT_DELETE);
+		fe_tap(r.down); /* the pad's ring goes to Back */
+		assert(screen_sworld_test_highlight() == FE_LW_OPT_BACK);
 		fe_screen_last = NULL;
 		fe_screen_sets = 0;
 		fe_tap(r.click);
-		assert(fe_screen_sets == 0
-			   && screen_sworld_test_highlight() != FE_LW_OPT_DELETE
-			   && "a resting pointer on Delete overrode the modal Back ring");
+		assert(fe_screen_last == &screen_confirm
+			   && screen_confirm_test_highlight() == 1
+			   && "A did not answer the rested pointer's Delete (or the "
+				  "confirmation did not open on Back)");
+		fe_current = &screen_confirm;
 		fe_pointer_off();
+		fe_step();
+		fe_step();
+		fe_tap(r.close);
+		fe_current = &screen_select_world;
 
-		/* The pointer over a row BEHIND the modal: consumed by the modal --
-		 * neither a selection nor a launch, and the modal stays up. */
-		fe_attach(fam);
-		fe_open(&screen_select_world);
-		for(int f = 0; f < 8; f++)
-			fe_step();
+		/* Checklist 4: lost for one frame (with a D-pad press) the ring ends
+		 * that frame on Back; reacquired over Delete with A -> nothing. */
+		fe_lw_open(&r, fam, rows);
+		fe_load_options(&r, rows);
+		fe_pointer(fe_modal_row_cx(FE_LW_OPT_DELETE), fe_modal_row_cy(FE_LW_OPT_DELETE));
+		fe_step();
+		fe_step();
+		fe_pointer_off();
+		fe_tap(r.up);
+		assert(screen_sworld_test_highlight() == FE_LW_OPT_BACK
+			   && "the loss frame did not end on the safe Back");
+		fe_pointer(fe_modal_row_cx(FE_LW_OPT_DELETE), fe_modal_row_cy(FE_LW_OPT_DELETE));
+		fe_screen_sets = 0;
+		fe_tap(r.click);
+		assert(fe_screen_sets == 0
+			   && "a reacquired pointer answered Delete on its return frame");
+		fe_pointer_off();
+		fe_tap(r.close);
+
+		/* The pointer over a row BEHIND the card: consumed -- neither a
+		 * selection nor a launch, and the card stays up on Back. */
+		fe_lw_open(&r, fam, rows);
 		fe_load_options(&r, rows);
 		selected = screen_sworld_test_list_selection();
-		fe_pointer(fe_load_cx(FE_LW_ROW(1)), fe_load_cy(FE_LW_ROW(1)));
+		fe_pointer(fe_load_cx(FE_LW_ROW(1)) - 200.0F, fe_load_cy(FE_LW_ROW(1)));
 		fe_step();
 		fe_step();
 		fe_screen_sets = 0;
@@ -1612,91 +1835,74 @@ static void case_load_world_options_modal(enum fe_family fam) {
 		assert(screen_sworld_test_list_selection() == selected
 			   && fe_screen_sets == 0
 			   && screen_sworld_test_highlight() == FE_LW_OPT_BACK
-			   && "a pointer press behind the World options modal selected, "
-				  "launched, or moved the modal's ring");
+			   && "a pointer press behind the World options card selected, "
+				  "launched, or moved the card's ring");
 		fe_pointer_off();
 	}
 }
 
 /* GEOMETRY BY POINTER (Remote only, both tables): each Load control's rect
- * is probed at its centre and at its inclusive top-left / exclusive
- * bottom-right edges, and the highlight must be that target inside and the
- * opening focus outside. The title's 88,14 / 26 px text has no hit box and is
- * pinned by capture, not here. */
+ * is probed at its first / last / centre pixel, and the highlight must be
+ * that target inside (a ROW is selected by the pointer moving onto it) and
+ * the opening focus outside. A press over a row hidden below the window
+ * selects nothing. */
 static void case_load_geometry_pointer(void) {
 	struct fe_roles r = fe_roles_for(FE_REMOTE);
 	assert(gfx_width() == 640 && gfx_height() == 480);
-	play_session_enter_fresh(); /* review item 1: no retained row leaks in */
+	play_session_enter_fresh();
 
-	/* ROW HIT CLIP (load-fix1): the rows are clipped to the drawn list band
-	 * 110..300, not the paper panel. After one Next (a 48 px scroll step on
-	 * this screen's slotlist) the first row is drawn at 62..108 -- entirely
-	 * above the band -- so a press at its old centre (y 100) is INVISIBLE
-	 * and must select nothing; a press at y 112 lands on the first row that
-	 * is visible. The lower edge: y 299 is inside the band, y 300 is not. */
+	/* Below the third row (inside the card, above the actions): no row. */
 	{
 		fe_saves(FE_LW_ROWS_VISIBLE + 4);
 		fe_attach(FE_REMOTE);
 		fe_open(&screen_select_world);
 		for(int f = 0; f < 8; f++)
 			fe_step();
-		fe_tap(r.page); /* Next: the canonical page role scrolls one step */
-		int scroll = screen_sworld_test_scroll();
-		assert(scroll > 0 && "the page role did not scroll the Load list");
-		size_t before = screen_sworld_test_list_selection();
-		fe_pointer(320.0F, 100.0F); /* row 0's old centre, now clipped out */
-		fe_step();
-		fe_step();
-		fe_screen_sets = 0;
-		fe_tap(r.click);
-		fe_tap(r.click);
-		assert(screen_sworld_test_list_selection() == before && fe_screen_sets == 0
-			   && "a press ABOVE the list band selected a clipped-out row");
-		fe_pointer(320.0F, 299.0F); /* the band's last inside pixel */
-		fe_step();
-		fe_step();
-		fe_tap(r.click);
-		fe_tap(r.click);
-		size_t low = screen_sworld_test_list_selection();
-		assert(low != before && fe_screen_sets == 0
-			   && "a press on the band's last visible pixel selected nothing");
-		play_session_enter_fresh(); /* the row just selected is retained */
-		fe_attach(FE_REMOTE);
-		fe_open(&screen_select_world);
-		for(int f = 0; f < 8; f++)
-			fe_step();
-		fe_pointer(320.0F, 300.0F); /* one past the band */
+		fe_pointer(320.0F, 340.0F);
 		fe_step();
 		fe_step();
 		fe_screen_sets = 0;
 		fe_tap(r.click);
 		fe_tap(r.click);
 		assert(screen_sworld_test_list_selection() == 0 && fe_screen_sets == 0
-			   && "a press BELOW the list band selected a clipped-out row");
+			   && "a press below the list window selected a hidden row");
 		fe_pointer_off();
 	}
 	static const int targets[] = {
-		FE_LW_TAB_LOAD, FE_LW_TAB_CREATE, FE_LW_TAB_JOIN, FE_LW_PREV,
-		FE_LW_NEXT,     FE_LW_PLAY,       FE_LW_OPTIONS,  FE_LW_ROW(0),
-		FE_LW_ROW(1),   FE_LW_ROW(2),     FE_LW_ROW(3),
+		FE_LW_TAB_LOAD, FE_LW_TAB_CREATE, FE_LW_TAB_JOIN, FE_LW_OPTIONS,
+		FE_LW_BACK,     FE_LW_ROW(0),     FE_LW_ROW(1),   FE_LW_ROW(2),
+		FE_LW_PLAY, /* DESIGN-GAPS-2: the drawn Play button (hit = drawn) */
 	};
 	for(size_t k = 0; k < sizeof(targets) / sizeof(targets[0]); k++) {
 		int t = targets[k];
 		struct fe_rect b = fe_load_rect(t);
-		/* PIXEL CENTRES, not integer edges. The real IR path normalizes the
-		 * pointer to 0..1 floats (input.c: y / 480 -> 254/480 = 0.52916664f)
-		 * and input_owner.h multiplies back (253.99998f), so an integer edge
-		 * probe can land one ulp OUTSIDE the inclusive edge it means to hit --
-		 * rows at 110 / 158 / 206 round-trip exactly, 254 does not. A pixel's
-		 * centre (+0.5) never sits on a boundary, so the probe tests the pixel
-		 * the player actually points at. The rect contract itself (lower
-		 * inclusive / upper exclusive) is pinned at helper level by
-		 * fep_rect_hit and is not weakened here. */
-		const float inside[][2] = {
-			{(float)b.x + 0.5F, (float)b.y + 0.5F},               /* first pixel */
-			{(float)(b.x + b.w - 1) + 0.5F, (float)(b.y + b.h - 1) + 0.5F}, /* last */
+		float inside[][2] = {
+			{(float)b.x + 0.5F, (float)b.y + 0.5F},
+			{(float)(b.x + b.w - 1) + 0.5F, (float)(b.y + b.h - 1) + 0.5F},
 			{(float)(b.x + b.w / 2) + 0.5F, (float)(b.y + b.h / 2) + 0.5F},
 		};
+		bool is_tab = t == FE_LW_TAB_LOAD || t == FE_LW_TAB_CREATE || t == FE_LW_TAB_JOIN;
+		if(is_tab) {
+			/* round 3: a tab's top-left corner is notched (ground); its
+			 * first painted pixel of row 0 is the 5th. The two notch pixels
+			 * highlight nothing. */
+			inside[0][0] = (float)(b.x + 4) + 0.5F;
+			const float notch[2][2] = {{(float)(b.x + 3) + 0.5F, (float)b.y + 0.5F},
+				{(float)(b.x + b.w - 6) + 0.5F, (float)b.y + 0.5F}};
+			for(size_t p = 0; p < 2; p++) {
+				play_session_enter_fresh();
+				fe_saves(FE_LW_ROWS_VISIBLE + 2);
+				fe_attach(FE_REMOTE);
+				fe_open(&screen_select_world);
+				for(int f = 0; f < 8; f++)
+					fe_step();
+				fe_pointer(notch[p][0], notch[p][1]);
+				fe_step();
+				fe_step();
+				assert(screen_sworld_test_focus() == FE_LW_ROW(0)
+					   && "a pointer on a tab's notched corner highlighted the tab");
+			}
+		}
 		const float outside[][2] = {
 			{(float)(b.x - 1) + 0.5F, (float)(b.y + b.h / 2) + 0.5F},
 			{(float)(b.x + b.w) + 0.5F, (float)(b.y + b.h / 2) + 0.5F},
@@ -1704,48 +1910,27 @@ static void case_load_geometry_pointer(void) {
 			{(float)(b.x + b.w / 2) + 0.5F, (float)(b.y + b.h) + 0.5F},
 		};
 		for(size_t p = 0; p < 3; p++) {
-			play_session_enter_fresh(); /* a row selected below is retained */
-			fe_saves(FE_LW_ROWS_VISIBLE + 2); /* enough rows to page */
+			play_session_enter_fresh();
+			fe_saves(FE_LW_ROWS_VISIBLE + 2);
 			fe_attach(FE_REMOTE);
 			fe_open(&screen_select_world);
 			for(int f = 0; f < 8; f++)
 				fe_step();
-			/* Prev is a BOUNDARY-DISABLED arrow on the first page (approved),
-			 * and a disabled control is never followed onto: probe it from
-			 * the second page, where it is the enabled one. */
-			if(t == FE_LW_PREV)
-				fe_tap(r.page);
+			fe_pointer(5.0F, 5.0F);
+			fe_step();
 			fe_pointer(inside[p][0], inside[p][1]);
 			fe_step();
 			fe_step();
-			/* Rows are not followed by hover (Beta's GuiSlot selects on the
-			 * click); every other control is. */
-			if(t < FE_LW_BUTTON_COUNT)
-				assert(screen_sworld_test_focus() == t
-					   && "a pointer inside a Load control did not focus it");
-			else {
-				fe_tap(r.click);
-				fe_tap(r.click);
-				if(screen_sworld_test_list_selection()
-					   != (size_t)(t - FE_LW_BUTTON_COUNT)
-				   || fe_screen_sets != 0)
-					fprintf(stderr,
-							"[geometry] row target %d point %zu (%.0f,%.0f): "
-							"selection %zu focus %d sets %d\n",
-							t - FE_LW_BUTTON_COUNT, p, inside[p][0], inside[p][1],
-							screen_sworld_test_list_selection(),
-							screen_sworld_test_focus(), fe_screen_sets);
+			assert(screen_sworld_test_focus() == t
+				   && fe_screen_sets == 0
+				   && "a pointer inside a Load control did not highlight it");
+			if(t >= FE_LW_BUTTON_COUNT)
 				assert(screen_sworld_test_list_selection()
 						   == (size_t)(t - FE_LW_BUTTON_COUNT)
-					   && fe_screen_sets == 0
-					   && "a pointer press inside a row did not select it");
-			}
+					   && "a pointer on a row did not select it");
 		}
 		for(size_t p = 0; p < 4; p++) {
 			float x = outside[p][0], y = outside[p][1];
-			/* A point one pixel outside THIS rect may sit inside a neighbour
-			 * (the 2 px between rows is not; Prev/Next and Play/options are
-			 * separated). Only points inside NO control are asserted. */
 			bool in_other = false;
 			for(size_t o = 0; o < sizeof(targets) / sizeof(targets[0]); o++) {
 				struct fe_rect ob = fe_load_rect(targets[o]);
@@ -1782,6 +1967,7 @@ static void case_load_missing_dir_and_file_retry(enum fe_family fam) {
 	fe_saves(0); /* removes FE_SAVES_DIR entirely */
 	fe_attach(fam);
 	fe_open(&screen_select_world);
+	fe_lw_lower(&r);
 	assert(screen_sworld_test_row_count() == 0);
 	struct stat st;
 	assert(stat(FE_SAVES_DIR, &st) == 0 && S_ISDIR(st.st_mode)
@@ -1789,8 +1975,6 @@ static void case_load_missing_dir_and_file_retry(enum fe_family fam) {
 	if(screen_sworld_test_hint(hint, sizeof(hint), &hy, &hh, &lb, &st_))
 		assert(!strstr(hint, "Retry")
 			   && "a newly created empty saves directory was presented as an error");
-	assert(screen_sworld_test_focus() == FE_LW_TAB_LOAD);
-	fe_tap(r.down);
 	assert(screen_sworld_test_focus() == FE_LW_PLAY);
 	fe_tap(r.click);
 	assert(fe_screen_last == &screen_create_world
@@ -1801,27 +1985,23 @@ static void case_load_missing_dir_and_file_retry(enum fe_family fam) {
 	assert(blocked && fclose(blocked) == 0);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
+	fe_lw_lower(&r);
 	assert(screen_sworld_test_row_count() == 0);
-	/* The failed enumeration is DISCLOSED in the screen's own status text (the
-	 * existing exported hint line) and names the Retry action. */
+	/* The failed enumeration is DISCLOSED in the screen's own status text and
+	 * names the Retry action, which opens focused. */
 	assert(screen_sworld_test_hint(hint, sizeof(hint), &hy, &hh, &lb, &st_)
 		   && strstr(hint, "Retry")
 		   && "a file blocking the saves directory was presented as an empty list");
-	assert(screen_sworld_test_focus() == FE_LW_TAB_LOAD);
-	/* DOWN from the header lands on Retry (in Play's place). Retry with the
-	 * path still blocked keeps the error and opens nothing. */
-	fe_tap(r.down);
 	assert(screen_sworld_test_focus() == FE_LW_PLAY);
+	/* Retry with the path still blocked keeps the error and opens nothing. */
 	fe_tap(r.click);
 	assert(fe_screen_sets == 0 && screen_sworld_test_row_count() == 0);
 	assert(screen_sworld_test_hint(hint, sizeof(hint), &hy, &hh, &lb, &st_)
 		   && strstr(hint, "Retry"));
 	/* Create the directory with two worlds; Retry -- WITHOUT re-opening the
-	 * screen -- lists them. A disabled Play could never do that. */
+	 * screen -- lists them. */
 	assert(remove(FE_SAVES_DIR) == 0);
 	fe_saves(2);
-	if(fe_live_pointer)
-		fe_tap(r.left);
 	fe_tap(r.click);
 	for(int f = 0; f < 8; f++)
 		fe_step();
@@ -1846,39 +2026,52 @@ static void case_join_geometry(enum fe_family fam) {
 	struct fe_roles r=fe_roles_for(fam);
 	fe_servers(9); fe_attach(fam); fe_mps_content(&r);
 	struct gutil_button_bounds b;
-	for(int i=0;i<4;i++) {
+	/* UI card 05 (r4-join-*.png): three rows in the fixed box. */
+	for(int i=0;i<3;i++) {
 		assert(screen_mps_test_target_rect(15+i,&b));
-		assert(b.x==100 && b.y==110+48*i && b.width==440 && b.height==46);
+		assert(b.x==56 && b.y==186+48*i && b.width==528 && b.height==42);
 	}
-	assert(!screen_mps_test_target_rect(19,&b));
-	const int ids[]={2,1,0,9};
-	const int xs[]={264,396,100,392}, ys[]={310,310,366,366}, ws[]={128,144,276,148};
+	assert(!screen_mps_test_target_rect(18,&b));
+	const int ids[]={7,1,9,6};
+	/* maintainer call 5 (2026-11-23): the Join list's button row is Load's row, y 364 (was 366) */
+	const int xs[]={56,56,248,426}, ys[]={138,364,364,364}, ws[]={528,184,170,158};
 	for(int i=0;i<4;i++) {
 		assert(screen_mps_test_target_rect(ids[i],&b));
-		assert(b.x==xs[i] && b.y==ys[i] && b.width==ws[i] && b.height==44);
+		assert(b.x==xs[i] && b.y==ys[i] && b.width==ws[i] && b.height==40);
 	}
-	fe_tap(r.page);
-	assert(screen_mps_test_page()==1 && screen_mps_test_selection()==0);
-	assert(screen_mps_focus_target()==SCREEN_MPS_FOCUS_NEXT);
+	/* No Join button, no Previous / Next page. */
+	assert(!screen_mps_test_target_rect(0,&b) && !screen_mps_test_target_rect(13,&b)
+		&& !screen_mps_test_target_rect(14,&b));
+	for(int i=0;i<3;i++) fe_tap(r.down);
+	assert(screen_mps_test_page()==1 && screen_mps_test_selection()==3);
+	assert(screen_mps_focus_target()==SCREEN_MPS_FOCUS_LIST);
 	assert(!screen_mps_test_target_rect(15,&b));
-	assert(screen_mps_test_target_rect(19,&b) && b.y==110);
-	fe_tap(r.up); /* reveal retained row */
+	assert(screen_mps_test_target_rect(18,&b) && b.y==186+96);
+	for(int i=0;i<3;i++) fe_tap(r.up);
 	assert(screen_mps_test_page()==0 && screen_mps_test_selection()==0);
-	fe_mps_action(&r,9);
-	assert(screen_mps_test_options_open() && screen_mps_test_focus()==6);
-	assert(screen_mps_focus_target()==SCREEN_MPS_FOCUS_BACK);
-	for(int i=0;i<4;i++) assert(!screen_mps_test_target_rect(15+i,&b));
-	fe_tap2(r.right,r.click); /* Back -> Edit, navigation consumes activation. */
-	assert(screen_mps_test_options_open() && screen_mps_test_view()==FE_MPS_MAIN);
-	assert(screen_mps_test_focus()==MPS_BUTTON_EDIT_ORD && !fe_screen_sets);
-	fe_tap(r.page); /* the local modal consumes page input */
-	assert(screen_mps_test_page()==0 && screen_mps_test_selection()==0);
-	fe_hold(r.close); fe_current->update(fe_current,FE_DT);
-	assert(!screen_mps_test_options_open() && screen_mps_test_focus()==9);
-	for(int i=0;i<12;i++) {fe_hold(r.close);fe_current->update(fe_current,FE_DT);}
-	assert(!fe_screen_sets && screen_mps_test_focus()==9);
-	fe_idle();
+	/* UI card 05 r2: "Edit server..." opens the Edit server FORM (there is no
+	 * Server options card); Edit / Remove have no rectangle here. r3
+	 * (maintainer): Refresh is back as a HINT, below the card's bottom row. */
+	assert(!screen_mps_test_target_rect(3,&b) && !screen_mps_test_target_rect(4,&b));
+	assert(screen_mps_test_target_rect(5,&b) && b.y>=366+40
+		&& "Refresh is not a hint-row cell under the card's buttons");
+	fe_mps_focus_action(&r,9);
 	assert(screen_mps_focus_target()==SCREEN_MPS_FOCUS_OPTIONS);
+	fe_tap2(r.left,r.click); /* navigation consumes the activation */
+	assert(screen_mps_test_view()==FE_MPS_MAIN && !fe_screen_sets);
+	fe_mps_action(&r,9);
+	assert(screen_mps_test_view()==FE_MPS_EDIT_SERVER && !fe_screen_sets
+		&& screen_mps_test_selection()==0);
+	fe_tap(r.page); /* the form consumes the tab roles */
+	fe_step();
+	assert(screen_mps_test_view()==FE_MPS_EDIT_SERVER && !fe_screen_sets);
+	/* A held Close leaves the form once and does not leak into the list. */
+	fe_hold(r.close); fe_current->update(fe_current,FE_DT);
+	assert(screen_mps_test_view()==FE_MPS_MAIN
+		&& screen_mps_test_focus()==MPS_FOCUS_LIST_ORD);
+	for(int i=0;i<12;i++) {fe_hold(r.close);fe_current->update(fe_current,FE_DT);}
+	assert(!fe_screen_sets && screen_mps_test_focus()==MPS_FOCUS_LIST_ORD);
+	fe_idle();
 	fe_tap(r.close);
 	assert(fe_screen_last==&screen_title);
 }
@@ -1914,32 +2107,34 @@ static void case_reach_multiplayer(enum fe_family fam) {
 					  "direction + activate");
 	}
 
-	/* Empty content starts on Add and the ring skips disabled Join/Options. */
+	/* Empty content starts on Add; the bottom row skips the disabled "Edit
+	 * server..." and wraps. */
 	fe_servers(0); fe_attach(fam); fe_mps_content(&r);
 	assert(screen_mps_test_focus() == MPS_BUTTON_ADD_ORD);
-	const int stops[] = {1,6,2};
+	const int stops[] = {1,6,1};
 	for(size_t i=0;i<3;i++) {
 		fe_tap(r.right);
 		assert(screen_mps_test_focus() == stops[i]);
 		assert(screen_mps_test_focus_enabled());
 	}
-	/* Explicit Join without a name parks in the name editor with its row. */
+	/* UI card 05: A on the selected server joins it; without a name it parks
+	 * in the name screen with its row. */
 	fe_servers(rows); fe_attach(fam); fe_mps_content(&r);
-	fe_mps_action(&r, MPS_BUTTON_JOIN_ORD);
+	fe_tap(r.click);
 	char pending[CONFIG_MP_SERVER_ADDRESS_CAP];
 	assert(screen_mps_test_view() == FE_MPS_EDIT_NAME
 		&& screen_mps_test_pending_join(pending,sizeof(pending))
 		&& !strcmp(pending,"10.0.0.1:25565"));
-	/* The header's name field opens without any pending connection. */
+	/* The Player name row opens without any pending connection. */
 	fe_servers(rows); fe_attach(fam); fe_mps_content(&r);
-	fe_tap(r.up); fe_tap(r.up); fe_tap(r.click);
+	fe_tap(r.up); fe_tap(r.click);
 	assert(screen_mps_test_view() == FE_MPS_EDIT_NAME
 		&& !screen_mps_test_pending_join(pending,sizeof(pending)));
-	/* A row press selects and focuses Join; only a second explicit press joins. */
+	/* DOWN chooses the next server; ONE press joins that one. */
 	fe_servers(rows); fe_attach(fam); fe_mps_content(&r);
-	fe_tap(r.down); fe_tap(r.click);
+	fe_tap(r.down);
 	assert(screen_mps_test_view() == FE_MPS_MAIN
-		&& screen_mps_test_focus() == MPS_BUTTON_JOIN_ORD
+		&& screen_mps_test_focus() == MPS_FOCUS_LIST_ORD
 		&& !screen_mps_test_pending_join(pending,sizeof(pending)));
 	fe_tap(r.click);
 	assert(screen_mps_test_view() == FE_MPS_EDIT_NAME
@@ -1977,6 +2172,7 @@ static void case_strip_from_selected_row_sworld(enum fe_family fam) {
 	play_session_enter_fresh();
 	fe_attach(fam);
 	fe_open(&screen_select_world);
+	fe_lw_lower(&r);
 	assert(screen_sworld_test_row_count() == FE_BIG_LIST);
 	for(int k = 0; k < FE_BIG_ROW; k++)
 		fe_tap(r.down);
@@ -1988,12 +2184,12 @@ static void case_strip_from_selected_row_sworld(enum fe_family fam) {
 		   == FE_LW_ROW_OK);
 	snprintf(row_name, sizeof(row_name), "%s", name);
 	snprintf(row_path, sizeof(row_path), "%s", path);
-	fe_tap(r.right);
-	assert(screen_sworld_test_focus() == FE_LW_PLAY);
-	assert(screen_sworld_test_list_selection() == FE_BIG_ROW);
-	assert(screen_sworld_test_highlight() == FE_LW_PLAY);
-	fe_tap(r.right);
+	/* UI card 04 + call 2: RIGHT from the row is Play, then World options...,
+	 * on the SAME row. */
+	fe_lw_right_to_options(&r);
 	assert(screen_sworld_test_focus() == FE_LW_OPTIONS);
+	assert(screen_sworld_test_list_selection() == FE_BIG_ROW);
+	assert(screen_sworld_test_highlight() == FE_LW_OPTIONS);
 	fe_tap(r.click);
 	assert(screen_sworld_test_highlight() == FE_LW_OPT_BACK && fe_screen_sets == 0);
 	fe_tap(r.up);
@@ -2016,12 +2212,12 @@ static void case_strip_from_selected_row_sworld(enum fe_family fam) {
 	/* A real reset retains the identity; Rename must target that same row. */
 	fe_attach(fam);
 	fe_open(&screen_select_world);
+	fe_lw_lower(&r);
 	for(int k = 0; k < FE_BIG_LIST && screen_sworld_test_row(FE_BIG_ROW,
 		NULL,NULL,NULL,NULL,NULL) == 0; k++) fe_step();
 	assert(screen_sworld_test_row(FE_BIG_ROW,NULL,NULL,NULL,NULL,NULL) == FE_LW_ROW_OK);
 	assert(screen_sworld_test_gui_selection() == FE_BIG_ROW);
-	fe_tap(r.right);
-	fe_tap(r.right);
+	fe_lw_right_to_options(&r); /* through Play (call 2) */
 	fe_tap(r.click);
 	fe_tap(r.up);
 	fe_tap(r.up);
@@ -2029,27 +2225,30 @@ static void case_strip_from_selected_row_sworld(enum fe_family fam) {
 	assert(fe_screen_last == &screen_rename_world && fe_rename_setups == 1
 		   && !strcmp(fe_rename_path, row_path) && !strcmp(fe_rename_name, row_name));
 
-	/* On a paged list UP crosses the enabled pager, then returns to the row. */
+	/* UP from the action row returns to the row; LEFT/RIGHT swap actions. */
 	fe_attach(fam);
 	fe_open(&screen_select_world);
+	fe_lw_lower(&r);
 	fe_tap(r.right);
-	fe_tap(r.up);
-	assert(screen_sworld_test_focus() == FE_LW_NEXT);
 	fe_tap(r.up);
 	assert(screen_sworld_test_focus() == FE_LW_ROW(FE_BIG_ROW)
 		   && screen_sworld_test_list_selection() == FE_BIG_ROW);
+	fe_tap(r.right); /* Play (call 2) */
+	fe_tap(r.right); /* World options */
 	fe_tap(r.right);
-	fe_tap(r.left);
-	assert(screen_sworld_test_focus() == FE_LW_PLAY
+	assert(screen_sworld_test_focus() == FE_LW_BACK
 		   && screen_sworld_test_gui_selection() == FE_BIG_ROW);
+	fe_tap(r.left);
+	assert(screen_sworld_test_focus() == FE_LW_OPTIONS);
 
 	/* Same-frame navigation consumes activation, but preserves the move. */
 	play_session_enter_fresh();
 	fe_attach(fam);
 	fe_open(&screen_select_world);
 	for(int k = 0; k < 8; k++) fe_step();
-	fe_tap2(r.right, r.click);
-	assert(fe_screen_last == NULL && screen_sworld_test_focus() == FE_LW_PLAY);
+	fe_lw_lower(&r);
+	fe_tap2(r.down, r.click);
+	assert(fe_screen_last == NULL && screen_sworld_test_focus() == FE_LW_ROW(1));
 	fe_tap(r.click);
 	assert(fe_screen_last == &screen_load_world);
 
@@ -2057,14 +2256,18 @@ static void case_strip_from_selected_row_sworld(enum fe_family fam) {
 	fe_saves(3);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
+	fe_lw_lower(&r);
 	for(int k = 0; k < 3; k++) fe_tap(r.down);
-	assert(screen_sworld_test_focus() == FE_LW_PLAY
+	assert(screen_sworld_test_focus() == FE_LW_PLAY /* call 2: was World options */
 		   && screen_sworld_test_gui_selection() == 2);
-	/* With no rows the Create header is still reachable without a pointer. */
+	/* With no rows the Create header is still reachable without a pointer:
+	 * UP from Create a world to the header, RIGHT to Create. */
 	fe_saves(0);
 	assert(fe_mkdir(FE_SAVES_DIR) == 0 || errno == EEXIST);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
+	fe_lw_lower(&r);
+	fe_tap(r.up);
 	fe_tap(r.right);
 	assert(screen_sworld_test_focus() == FE_LW_TAB_CREATE);
 	fe_tap(r.click);
@@ -2103,18 +2306,18 @@ static void case_strip_from_selected_row_mps(enum fe_family fam) {
 		assert(screen_mps_test_focus() == MPS_FOCUS_LIST_ORD
 			   && "the ring left the server list on the way down");
 
-		/* RIGHT: into the strip, selection unmoved, on the first enabled
-		 * button (Join, in the strip's own enum order). */
+		/* RIGHT: into the bottom row, selection unmoved, on its first button
+		 * (UI card 05: Direct connect; there is no Join button). */
 		fe_tap(r.right);
 		assert(screen_mps_test_selection() == row
 			   && screen_mps_test_list_selection() == row
 			   && "RIGHT into the action strip moved the selected server");
-		assert(screen_mps_test_focus() == MPS_BUTTON_JOIN_ORD
+		assert(screen_mps_test_focus() == MPS_BUTTON_DIRECT_ORD
 			   && "RIGHT did not land on the strip's first enabled button");
 
-		/* EDIT in Server options acts on the selected row. */
+		/* "Edit server..." acts on the selected row. */
 		fe_mps_focus_action(&r, MPS_BUTTON_EDIT_ORD);
-		assert(screen_mps_test_focus() == MPS_BUTTON_EDIT_ORD);
+		assert(screen_mps_test_focus() == 9);
 		fe_tap(r.click);
 		size_t index = (size_t)-1;
 		bool is_new = true;
@@ -2132,9 +2335,9 @@ static void case_strip_from_selected_row_mps(enum fe_family fam) {
 		assert(screen_mps_test_view() == FE_MPS_MAIN
 			   && "the server editor did not close");
 
-		/* DELETE in Server options acts on the same row. */
+		/* Remove server (the Edit server form) acts on the same row. */
 		fe_mps_focus_action(&r, MPS_BUTTON_DELETE_ORD);
-		assert(screen_mps_test_focus() == MPS_BUTTON_DELETE_ORD);
+		assert(screen_mps_test_view() == FE_MPS_EDIT_SERVER);
 		assert(screen_mps_test_selection() == row);
 		fe_tap(r.click);
 		assert(fe_screen_last == &screen_confirm
@@ -2172,25 +2375,29 @@ static void case_strip_from_selected_row_mps(enum fe_family fam) {
 		fe_tap2(r.right, r.click);
 		assert(screen_mps_test_view() == FE_MPS_MAIN && fe_screen_last == NULL
 			   && "RIGHT + activate in one frame activated something");
-		assert(screen_mps_test_focus() == MPS_BUTTON_JOIN_ORD
+		assert(screen_mps_test_focus() == MPS_BUTTON_DIRECT_ORD
 			   && "the RIGHT half of a navigate+activate frame was swallowed");
 	}
 
-	/* DOWN off the last row enters Join; UP at row 0 reaches the header. */
+	/* DOWN off the last row reaches the Add row with the selection kept; UP at
+	 * row 0 reaches the Player name row, then the Join tab. */
 	fe_servers(3);
 	fe_attach(fam);
 	fe_mps_content(&r);
 	for(int k = 0; k < 3; k++)
 		fe_tap(r.down);
-	assert(screen_mps_test_focus() == MPS_BUTTON_JOIN_ORD
+	assert(screen_mps_test_focus() == MPS_BUTTON_ADD_ORD
 		   && screen_mps_test_selection() == 2
-		   && "DOWN off the last row stopped entering the action strip");
+		   && "DOWN off the last row stopped reaching the Add row");
 	fe_servers(3);
 	fe_attach(fam);
 	fe_mps_content(&r);
 	fe_tap(r.up);
+	assert(screen_mps_test_focus() == 7
+		   && "UP at row 0 stopped reaching the Player name row");
+	fe_tap(r.up);
 	assert(screen_mps_test_focus() == 12
-		   && "UP at row 0 stopped reaching the Join header");
+		   && "UP from the Player name row stopped reaching the Join tab");
 
 	/* An EMPTY list: RIGHT skips the row-gated buttons, exactly like DOWN. */
 	fe_servers(0);
@@ -2213,33 +2420,33 @@ static void case_strip_from_selected_row_mps(enum fe_family fam) {
 static void case_strip_entry_reveals_the_row(enum fe_family fam) {
 	struct fe_roles r = fe_roles_for(fam);
 
+	/* UI card 04: the Load list has no page roles (they are the tab keys);
+	 * the window FOLLOWS the selection, so the selected row is always shown,
+	 * and RIGHT into World options keeps it shown. */
 	fe_saves_big();
 	play_session_enter_fresh();
 	fe_attach(fam);
 	fe_open(&screen_select_world);
+	fe_lw_lower(&r);
 	for(int k = 0; k < FE_BIG_ROW; k++) fe_tap(r.down);
-	assert(screen_sworld_test_gui_selection() == FE_BIG_ROW);
-	assert(screen_sworld_test_scroll() == (FE_BIG_ROW / 4) * 192);
-	/* Full-page navigation changes selection to the shown page, so no action
-	 * can secretly target an off-screen world. Verify both directions. */
-	fe_tap(r.previous);
-	size_t selected = FE_BIG_ROW - 4;
-	assert(screen_sworld_test_gui_selection() == selected
-		   && screen_sworld_test_list_selection() == selected);
-	assert(screen_sworld_test_scroll() == (int)(selected / 4) * 192);
-	fe_tap(r.page);
-	selected = FE_BIG_ROW;
+	size_t selected = FE_BIG_ROW;
 	assert(screen_sworld_test_gui_selection() == selected);
+	assert(screen_sworld_test_scroll()
+		   == (int)(selected - (FE_LW_ROWS_VISIBLE - 1)) * FE_LW_ROW_PITCH
+		   && "the window does not show the selected row");
 	fe_tap(r.right);
-	assert(screen_sworld_test_focus() == FE_LW_PLAY
+	assert(screen_sworld_test_focus() == FE_LW_PLAY /* call 2: was World options */
 		   && screen_sworld_test_list_selection() == selected
-		   && screen_sworld_test_scroll() == (int)(selected / 4) * 192);
+		   && screen_sworld_test_scroll()
+			   == (int)(selected - (FE_LW_ROWS_VISIBLE - 1)) * FE_LW_ROW_PITCH);
 	const char *name, *directory, *path;
 	assert(screen_sworld_test_row(selected, &name, &directory, &path, NULL, NULL)
 		   == FE_LW_ROW_OK);
 	char row_path[512];
 	snprintf(row_path, sizeof(row_path), "%s", path);
-	fe_tap(r.right);
+	fe_tap(r.right); /* call 2: Play -> World options... */
+	assert(screen_sworld_test_focus() == FE_LW_OPTIONS
+		   && screen_sworld_test_list_selection() == selected);
 	fe_tap(r.click);
 	fe_tap(r.up);
 	fe_tap(r.click);
@@ -2262,138 +2469,149 @@ static void case_strip_entry_reveals_the_row(enum fe_family fam) {
 	for(size_t k = 0; k + 1 < rows; k++)
 		fe_tap(r.down);
 	assert(screen_mps_test_selection() == rows - 1);
-	guard = 0;
-	while(screen_mps_test_scroll() > 0 && guard++ < 4000)
-		fe_tap(r.previous);
-	assert(screen_mps_test_scroll() == 0);
-	assert(screen_mps_test_selection() == rows - 1);
-	assert(screen_mps_test_page() != (rows-1)/4);
-	fe_tap(r.up); /* paging control -> retained row, revealed */
+	/* UI card 05: the list scrolls only WITH the selection (no page roles),
+	 * so the selected server cannot be scrolled out of the box; entering the
+	 * bottom row keeps it selected and on screen, and UP returns to it. */
+	(void)guard;
+	struct gutil_button_bounds shown;
 	fe_tap(r.right);
 	assert(screen_mps_test_selection() == rows - 1
 		   && screen_mps_test_list_selection() == rows - 1
-		   && "revealing the row moved the selection");
-	assert(screen_mps_test_focus() == MPS_BUTTON_JOIN_ORD);
-	assert(screen_mps_test_page() == (rows-1)/4
-		&& "action entry did not reveal the retained server");
+		   && "entering the bottom row moved the selection");
+	assert(screen_mps_test_focus() == MPS_BUTTON_DIRECT_ORD);
+	assert(screen_mps_test_target_rect(15 + (int)rows - 1, &shown)
+		&& "action entry did not leave the selected server on screen");
+	fe_tap(r.up);
+	assert(screen_mps_test_focus() == MPS_FOCUS_LIST_ORD
+		   && screen_mps_test_selection() == rows - 1);
 }
 
-/* REVIEW A16-10: Texture Packs' strip was pointer-only while run_family's
- * banner claimed every enabled action on all three list screens is reachable
- * by direction + activate. It now has the same RIGHT entry -- and this case is
- * what backs the banner for this screen.
- *
- * The strip is two buttons: "Open texture pack folder" (a NAMED parity gap,
- * permanently disabled -- there is no OS folder-open on a Wii) and Done. So
- * the observable claims are: RIGHT lands on Done and not on the disabled one,
- * the selected pack does not move, LEFT clamps instead of falling back into
- * the list, and an activate from there leaves the screen WITHOUT applying the
- * selected pack (which is what a fall-through to the row would have done). */
+/* REVIEW A16-10, re-stated for the r20 screen (DESIGN-BUILD 11-22, P20
+ * packs): every enabled action is reachable by direction + activate. The
+ * pack rows are a column; DOWN past the last row goes to the button row
+ * under the list ("Import Beta 1.7.3..." when a jar is there, then "Back");
+ * LEFT/RIGHT walk the buttons and clamp; UP returns to the SELECTED row,
+ * which did not move. An activate on a button never uses the selected pack
+ * (which is what a fall-through to the row would have done). */
 static void case_reach_texture_packs(enum fe_family fam) {
 	struct fe_roles r = fe_roles_for(fam);
 	char active_before[128];
 
 	fe_attach(fam);
 	screen_texturepacks_set_return(&screen_title);
+	screen_texturepacks_set_ingame(false);
+	screen_texpacks_test_import_override = 0; /* no jar: Import is disabled */
 	fe_open(&screen_texturepacks);
-	screen_texpacks_test_seed(FE_LONG_LIST);
-	assert(screen_texpacks_test_pack_count() == FE_LONG_LIST + 1);
+	screen_texpacks_test_seed(2);
+	assert(screen_texpacks_test_pack_count() == 3);
 	snprintf(active_before, sizeof(active_before), "%s",
 			 config_read_string(&gstate.config_user, "paths.texturepack", ""));
 
-	/* Select a pack that is NOT the active one, so "the strip did not apply
+	/* Select a pack that is NOT the active one, so "the button did not use
 	 * the selected row" is a statement with something behind it. */
 	fe_tap(r.down);
-	size_t selected = screen_texpacks_test_selection();
-	assert(selected == 1);
-
+	assert(screen_texpacks_test_selection() == 1);
+	/* The rows are a column: LEFT / RIGHT go nowhere. */
 	fe_tap(r.right);
-	assert(screen_texpacks_test_selection() == selected
-		   && "RIGHT into the strip moved the selected pack");
-	assert(screen_texpacks_test_highlight() == FE_TP_BTN_CATEGORY
-		   && "RIGHT from a row does not enter the strip on the category "
-			  "selector");
-	/* LEFT at the leftmost ENABLED button clamps -- it must not fall into the
-	 * list. With nothing pending Apply is disabled, so the walk from the
-	 * category selector skips it and lands on Done. */
 	fe_tap(r.left);
-	assert(screen_texpacks_test_highlight() == FE_TP_BTN_CATEGORY);
-	assert(screen_texpacks_test_selection() == selected);
-	assert(!screen_texpacks_test_apply_enabled()
-		   && "Apply is live with nothing selected");
-	fe_tap(r.right);
+	assert(screen_texpacks_test_highlight() == FE_TP_ROW(1)
+		   && "LEFT/RIGHT moved the highlight off the pack row");
+	fe_tap(r.down);
+	assert(screen_texpacks_test_selection() == 2);
+	/* DOWN past the last row: the button row. Without a jar Import is
+	 * disabled, so the walk lands on Back. */
+	fe_tap(r.down);
 	assert(screen_texpacks_test_highlight() == FE_TP_BTN_DONE
-		   && "a disabled Apply was not skipped by the strip walk");
+		   && "DOWN past the last pack did not reach Back (Import is disabled "
+			  "without a jar and must be skipped)");
+	assert(screen_texpacks_test_selection() == 2
+		   && "entering the button row moved the selected pack");
+	fe_tap(r.left);
+	assert(screen_texpacks_test_highlight() == FE_TP_BTN_DONE
+		   && "LEFT landed on the disabled Import");
+	fe_tap(r.down);
+	assert(screen_texpacks_test_highlight() == FE_TP_BTN_DONE);
 	fe_tap(r.click);
 	assert(fe_screen_last == &screen_title
-		   && "Done is not reachable by direction + activate on Texture Packs");
+		   && "Back is not reachable by direction + activate on Texture Packs");
 	assert(!strcmp(config_read_string(&gstate.config_user,
 									  "paths.texturepack", ""),
 				   active_before)
-		   && "the strip activate applied the selected pack instead of Done");
+		   && "the button activate used the selected pack instead of Back");
 
-	/* UP/DOWN still belong to the LIST: they take the ring back out of the
-	 * strip, and an activate then reaches the selected PACK (it applies it)
-	 * instead of leaving the screen -- which is the discriminator, since a
-	 * ring left on Done would have gone to the title.
-	 *
-	 * Row 0 is the ACTIVE pack (screen_texpacks_reset pre-selects whichever is
-	 * live), so what this applies is what is already applied: the case is
-	 * about WHERE the ring was, and it must leave nothing behind. The deferred
-	 * apply is then DRAINED here rather than left armed for the next case --
-	 * screen_texpacks_reset does not clear apply_pending_frames, so an armed
-	 * one would fire inside whatever case opened this screen next. */
+	/* With a jar: Import is the first stop, Back the second, clamped at both
+	 * ends; the tab is never a D-pad stop. */
 	fe_attach(fam);
+	screen_texpacks_test_import_override = 1;
 	fe_open(&screen_texturepacks);
-	screen_texpacks_test_seed(FE_LONG_LIST);
+	screen_texpacks_test_seed(2);
 	assert(screen_texpacks_test_selection() == 0);
+	for(int k = 0; k < 3; k++)
+		fe_tap(r.down);
+	assert(screen_texpacks_test_highlight() == FE_TP_BTN_IMPORT
+		   && "DOWN past the last pack did not reach Import");
+	fe_tap(r.left);
+	assert(screen_texpacks_test_highlight() == FE_TP_BTN_IMPORT
+		   && "LEFT at Import left the button row");
 	fe_tap(r.right);
+	assert(screen_texpacks_test_highlight() == FE_TP_BTN_DONE);
+	fe_tap(r.right);
+	assert(screen_texpacks_test_highlight() == FE_TP_BTN_DONE
+		   && "RIGHT at Back left the button row");
+	fe_tap(r.left);
+	assert(screen_texpacks_test_highlight() == FE_TP_BTN_IMPORT);
+
+	/* UP returns to the SELECTED row, which did not move; an activate then
+	 * reaches the PACK (it uses it) instead of a button -- the discriminator,
+	 * since a highlight left on Back would have gone to the title. The
+	 * deferred switch is DRAINED here rather than left armed for the next
+	 * case; it fails (no host has the seeded folder), so the pack in force
+	 * is untouched. */
 	fe_tap(r.up);
+	assert(screen_texpacks_test_highlight() == FE_TP_ROW(2)
+		   && screen_texpacks_test_selection() == 2
+		   && "UP out of the button row did not return to the selected pack");
 	fe_tap(r.click);
 	assert(fe_screen_last == NULL
-		   && "UP out of the strip did not return the ring to the pack list");
-	/* The row press RETAINS the choice as PENDING and applies nothing: the
-	 * active pack is untouched, and no deferred apply is left armed for the
-	 * next case (which is what the four steps below would have run). */
-	assert(screen_texpacks_test_pending() == 0
-		   && "a row press did not record the pending selection");
+		   && "A on the pack row left the screen");
+	assert(screen_texpacks_test_pending() == 2
+		   && "A on a pack row did not choose it");
 	for(int f = 0; f < 4; f++)
 		fe_step();
 	assert(!strcmp(config_read_string(&gstate.config_user,
 									  "paths.texturepack", ""),
-				   active_before)
-		   && "a row press applied the pack instead of only selecting it");
+				   active_before));
+	screen_texpacks_test_import_override = -1;
 }
 
-/* Astra gate 1 item 7, on all three controller families: a press on a pack ROW
- * SELECTS it and does nothing else; the pack is applied only by an EXPLICIT
- * Apply on the action strip. The strip the ruling sizes is three controls --
- * the category selector (Textures/Sounds), Apply, Done -- so from a list row
- * RIGHT enters the strip on the CATEGORY button, a second RIGHT reaches Apply
- * and a third reaches Done. A pack pick focuses Apply; LEFT then reaches
- * Category without arming the apply.
+/* r20 (maintainer pick 2026-11-20; supersedes Astra gate 1 item 7's "a row
+ * press only selects"), on all three controller families: A on a pack ROW
+ * USES that pack at once, through the same deferred transaction the Apply
+ * button used to arm. There is no Apply button. A on the pack already in use
+ * arms nothing. -/+ switch the tab; each tab keeps its own chosen row.
  *
  * WHAT IS OBSERVABLE HEADLESS, and why the assertions are shaped this way:
  * this target is built with PLATFORM_WII, so texturepacks_apply stats
- * "sd:/texturepacks/<pack>" and no host has one -- an apply here always FAILS,
- * and paths.texturepack therefore cannot witness "did it apply". What can:
- * screen_texpacks_update FREEZES the screen while an apply is armed
- * (apply_pending_frames > 0 returns before any navigation), so a DOWN on the
- * frame after an activation is swallowed exactly when that activation armed an
- * apply. That freeze is the probe used below, in both directions -- it must be
- * absent after a ROW press and present after an APPLY press. No new symbol is
- * introduced for this stage. */
-static void case_pack_row_selects_apply_applies(enum fe_family fam) {
+ * "sd:/apps/cavex-recrafted/texturepacks/<pack>" and no host has one --
+ * a switch here always FAILS, and paths.texturepack therefore cannot witness
+ * "did it switch". What can: screen_texpacks_update FREEZES the screen while
+ * a switch is armed (apply_pending_frames > 0 returns before any
+ * navigation), so a DOWN on the frame after an activation is swallowed
+ * exactly when that activation armed one. That freeze is the probe used
+ * below, in both directions. */
+static void case_pack_row_uses_pack(enum fe_family fam) {
 	struct fe_roles r = fe_roles_for(fam);
-	/* The pack in force when the case begins: every "nothing was applied"
-	 * assertion below is against THIS, across all three sub-sequences. */
+	/* The pack in force when the case begins: every "nothing was switched"
+	 * assertion below is against THIS, across all the sub-sequences. */
 	char active_before[128];
 	snprintf(active_before, sizeof(active_before), "%s",
 			 config_read_string(&gstate.config_user, "paths.texturepack", ""));
+	screen_texpacks_test_import_override = 0;
 
-	/* --- a press on a ROW selects it, and arms nothing ---------------------- */
+	/* --- A on a ROW uses it: the switch is armed -------------------------- */
 	fe_attach(fam);
 	screen_texturepacks_set_return(&screen_title);
+	screen_texturepacks_set_ingame(false);
 	fe_open(&screen_texturepacks);
 	screen_texpacks_test_seed(FE_LONG_LIST);
 	assert(screen_texpacks_test_pack_count() == FE_LONG_LIST + 1);
@@ -2401,97 +2619,99 @@ static void case_pack_row_selects_apply_applies(enum fe_family fam) {
 
 	fe_tap(r.down);
 	assert(screen_texpacks_test_selection() == 1);
-	fe_tap(r.click); /* activate the selected row */
+	fe_tap(r.click); /* A on the selected row */
 	assert(fe_screen_last == NULL
 		   && "a press on a pack row left the screen");
 	assert(screen_texpacks_test_selection() == 1
-		   && "a press on a pack row moved the selection off it");
-	/* THE CLAIM: nothing was armed, so the very next press still navigates. */
-	fe_tap(r.down);
-	assert(screen_texpacks_test_selection() == 2
-		   && "a press on a pack row applied it instead of only selecting it");
-
-	/* --- the strip: category, Apply, Done ---------------------------------- */
-	fe_attach(fam);
-	fe_open(&screen_texturepacks);
-	screen_texpacks_test_seed(FE_LONG_LIST);
-	fe_tap(r.down);
-	assert(screen_texpacks_test_selection() == 1);
-	fe_tap(r.click); /* the pending TEXTURE choice */
-	assert(screen_texpacks_test_pending() == 1);
-	assert(screen_texpacks_test_apply_enabled()
-		   && "Apply stayed disabled with a pending choice that differs from "
-			  "the current pack");
-
-	fe_tap(r.left); /* from Apply to the CATEGORY selector */
-	assert(screen_texpacks_test_highlight() == FE_TP_BTN_CATEGORY);
-	fe_tap(r.click);
-	assert(fe_screen_last == NULL
-		   && "the first strip button is not the category selector -- the "
-			  "press left the screen, so RIGHT landed on Done");
-	assert(screen_texpacks_test_category() == FE_TP_CAT_SOUNDS
-		   && "the category selector did not switch to Sounds");
-	/* The Sounds list is a DIFFERENT list (only packs that ship audio), so the
-	 * texture row index means nothing here -- which is why the assertion about
-	 * the remembered texture row is made after toggling BACK (review
-	 * correction, RED-ACCEPTED.md). Switching category applies nothing. */
-	assert(!strcmp(config_read_string(&gstate.config_user,
-									  "paths.texturepack", ""),
-				   active_before)
-		   && "switching category applied the pending pack");
-	fe_tap(r.click);
-	assert(screen_texpacks_test_category() == FE_TP_CAT_TEXTURES);
-	assert(screen_texpacks_test_pending() == 1
-		   && "the Textures category forgot its pending row across a toggle");
-	assert(screen_texpacks_test_selection() == 1
-		   && "the ring did not return to the remembered pending row");
-
-	fe_tap(r.right); /* Apply */
-	assert(screen_texpacks_test_highlight() == FE_TP_BTN_APPLY
-		   && "the second strip control is not Apply");
-	fe_tap(r.click);
-	assert(fe_screen_last == NULL && "Apply left the screen");
-	/* Apply DID arm the deferred apply: the screen is frozen behind the
+		   && screen_texpacks_test_pending() == 1
+		   && "a press on a pack row did not choose that row");
+	assert(screen_texpacks_test_highlight() == FE_TP_ROW(1)
+		   && "the highlight left the pack row (there is no Apply button)");
+	/* THE CLAIM: the switch is armed -- the screen is frozen behind the
 	 * loading strip, so this DOWN is swallowed. */
 	fe_tap(r.down);
 	assert(screen_texpacks_test_selection() == 1
-		   && "Apply did not arm the deferred apply (the screen kept "
+		   && "A on a pack row did not arm the pack switch (the screen kept "
 			  "navigating)");
-	/* Drain it rather than leave it armed for the next case (the deferred
-	 * apply fires on whichever screen owns the frame -- see
-	 * case_reach_texture_packs' note). The apply itself FAILS here: the seeded
-	 * rows name no directory any host has (see this case's header), so what is
-	 * proven is the arming, not a load. */
+	/* Drain it. The switch itself FAILS here: the seeded rows name no
+	 * directory any host has (see this case's header), so what is proven is
+	 * the arming, and that the pack in force survives a failed switch. */
 	for(int f = 0; f < 4; f++)
 		fe_step();
+	assert(!strcmp(config_read_string(&gstate.config_user,
+									  "paths.texturepack", ""),
+				   active_before)
+		   && "a failed pack switch changed the pack in force");
+	fe_tap(r.down);
+	assert(screen_texpacks_test_selection() == 2
+		   && "the screen stayed frozen after the switch ended");
 
-	/* --- Done is the THIRD control, and discards the pending choice -------- */
+	/* --- A on the pack IN USE arms nothing -------------------------------- */
 	fe_attach(fam);
 	fe_open(&screen_texturepacks);
 	screen_texpacks_test_seed(FE_LONG_LIST);
-	assert(screen_texpacks_test_pending() == FE_TP_NO_PENDING
-		   && "entering the screen kept a pending selection from last time");
+	assert(screen_texpacks_test_selection() == 0);
+	fe_tap(r.click);
+	assert(fe_screen_last == NULL);
 	fe_tap(r.down);
-	fe_tap(r.click); /* pending again, with focus on Apply */
-	assert(screen_texpacks_test_highlight() == FE_TP_BTN_APPLY);
-	fe_tap(r.left); /* Category, the first strip control */
-	assert(screen_texpacks_test_highlight() == FE_TP_BTN_CATEGORY);
-	fe_tap(r.right);
-	assert(screen_texpacks_test_highlight() == FE_TP_BTN_APPLY);
-	fe_tap(r.right);
+	assert(screen_texpacks_test_selection() == 1
+		   && "A on the pack already in use armed a reload");
+
+	/* --- the tabs: -/+; each keeps its own chosen row ---------------------- */
+	fe_attach(fam);
+	fe_open(&screen_texturepacks);
+	screen_texpacks_test_seed(FE_LONG_LIST);
+	fe_tap(r.down);
+	fe_tap(r.click); /* the TEXTURE choice (tried, fails, stays remembered) */
+	for(int f = 0; f < 4; f++)
+		fe_step();
+	assert(screen_texpacks_test_pending() == 1);
+	fe_tap(r.page);
+	assert(fe_screen_last == NULL && "a tab key left the screen");
+	assert(screen_texpacks_test_category() == FE_TP_CAT_SOUNDS
+		   && "+ did not switch to Sounds");
+	/* SNDSTICK: the Sounds list names the fallback plainly -- the bundled
+	 * entry is "Built-in sounds" here, not the texture pack's art name -- and
+	 * the Textures list keeps its own name. */
+	assert(!strcmp(screen_texpacks_test_row_label(0), "Built-in sounds")
+		   && "the Sounds list does not name the built-in fallback plainly");
+	{
+		bool fits = false;
+		const char* hint = screen_texpacks_test_import_hint(&fits);
+		assert(!strstr(hint, "whole") && strstr(hint, "resources")
+			   && "the Import hint still asks for the whole .minecraft folder");
+		assert(fits && "the Import hint does not fit the status line");
+	}
+	/* The Sounds list is a DIFFERENT list (only packs that ship audio), so
+	 * the texture row index means nothing here. Switching tabs applies
+	 * nothing. */
+	assert(!strcmp(config_read_string(&gstate.config_user,
+									  "paths.texturepack", ""),
+				   active_before)
+		   && "switching tabs applied a pack");
+	fe_tap(r.page);
+	assert(screen_texpacks_test_category() == FE_TP_CAT_TEXTURES);
+	assert(strcmp(screen_texpacks_test_row_label(0), "Built-in sounds"));
+	assert(screen_texpacks_test_pending() == 1
+		   && "the Textures tab forgot its chosen row across a tab switch");
+	assert(screen_texpacks_test_selection() == 1
+		   && "the highlight did not return to the remembered row");
+
+	/* --- Back: by direction, and the next entry starts clean --------------- */
+	for(int k = 0; k < FE_LONG_LIST + 2; k++)
+		fe_tap(r.down);
 	assert(screen_texpacks_test_highlight() == FE_TP_BTN_DONE
-		   && "Done is not the third strip control");
+		   && "DOWN past the last pack did not reach Back");
 	fe_tap(r.click);
 	assert(fe_screen_last == &screen_title);
 	assert(!strcmp(config_read_string(&gstate.config_user,
 									  "paths.texturepack", ""),
-				   active_before)
-		   && "Done applied the pending selection instead of discarding it");
-	/* Re-entering starts clean: Done discarded it (gate 1 item 7). */
+				   active_before));
 	fe_attach(fam);
 	fe_open(&screen_texturepacks);
 	assert(screen_texpacks_test_pending() == FE_TP_NO_PENDING
-		   && "Done did not discard the unapplied selection");
+		   && "entering the screen kept a chosen row from last time");
+	screen_texpacks_test_import_override = -1;
 }
 
 /* A pending row further down the list must still be VISIBLE when the player
@@ -2501,24 +2721,22 @@ static void case_pack_row_selects_apply_applies(enum fe_family fam) {
  * the ring was off-screen (screen review 2). Nothing may be applied on the way.
  *
  * Visibility uses widget_slotlist's own row placement, with THIS screen's
- * viewport -- which gate 2 moves to the approved composition
- * (front-end-refined/studio.js:77-85, proofs/earth--packs--default.png): in
- * 640x480 at GUI scale 2 the pack list runs top 94 to bottom 312, its rows are
- * drawn at 102 / 172 / 242 (slotlist's own 4-unit inset below the top, then a
- * 70 px pitch) and each row's action art is 60 px tall inside that pitch. The
- * three other list screens keep their 32-unit / 36-unit geometry untouched.
- * The real bottom edge is still read back from the screen rather than assumed.
+ * viewport -- the r20 composition (DESIGN-BUILD 11-22, P20 packs): in 640x480
+ * at GUI scale 2 the pack list runs top 132 to bottom 284, its rows are drawn
+ * at 140 / 188 / 236 (slotlist's own 4-unit inset below the top, then a 48 px
+ * pitch) and each row is 44 px tall inside that pitch. The three other list
+ * screens keep their geometry untouched. The real bottom edge is still read
+ * back from the screen rather than assumed.
  *
- * These are PIXELS, not GUI units: the approved package composes in 640x480
- * directly, and the whole point of the pin is that the numbers match the
- * proof. case_nav_hint asserts the surface really is 640x480 at scale 2. */
-#define FE_TP_LIST_TOP_PX 94
-#define FE_TP_LIST_BOTTOM_PX 312
-#define FE_TP_ROW_PITCH_PX 70
-#define FE_TP_ROW_ACTION_PX 60
-#define FE_TP_FOOTER_TOP_PX 428 /* 10-31: the shared hint row strip top (480-24-28), was 432 */
+ * These are PIXELS, not GUI units: the picture composes in 640x480 directly.
+ * case_nav_hint asserts the surface really is 640x480 at scale 2. */
+#define FE_TP_LIST_TOP_PX 132
+#define FE_TP_LIST_BOTTOM_PX 284
+#define FE_TP_ROW_PITCH_PX 48
+#define FE_TP_ROW_ACTION_PX 44
+#define FE_TP_BUTTONS_TOP_PX 364 /* r20: "Import Beta 1.7.3..." / "Back" */
 /* The drawn top of row `i`: the viewport top plus slotlist's 4-unit inset
- * (94 + 8 = 102), then the pitch -- 102, 172, 242 for the first three. */
+ * (132 + 8 = 140), then the pitch -- 140, 188, 236 for the first three. */
 #define FE_TP_ROW_TOP_PX(i) \
 	(FE_TP_LIST_TOP_PX + 4 * GFX_GUI_SCALE + (int)(i) * FE_TP_ROW_PITCH_PX)
 
@@ -2543,33 +2761,36 @@ static void case_pack_pending_row_stays_visible(enum fe_family fam) {
 	screen_texpacks_test_seed(24);			  /* a list that really pages */
 	screen_texpacks_test_seed_audio(1, true); /* one eligible sound pack */
 
-	/* Walk to a row well below the first page and select it. */
+	/* Walk to a row well below the first page and choose it. The switch is
+	 * tried and fails here (no host has the folder); the row stays the
+	 * remembered choice. */
 	for(int k = 0; k < 20; k++)
 		fe_tap(r.down);
 	size_t deep = screen_texpacks_test_selection();
 	assert(deep == 20 && "the list did not walk to row 20");
 	fe_tap(r.click);
+	for(int f = 0; f < 4; f++)
+		fe_step();
 	assert(screen_texpacks_test_pending() == 20);
 	assert(fe_tp_row_visible(screen_texpacks_test_scroll(), deep)
-		   && "the row the player just selected is off-screen");
+		   && "the row the player just chose is off-screen");
 
 	/* Into the short Sounds list (clamps the scroll) and straight back. */
-	fe_tap(r.left); /* Apply -> Category */
-	fe_tap(r.click);
+	fe_tap(r.page);
 	assert(screen_texpacks_test_category() == FE_TP_CAT_SOUNDS);
-	fe_tap(r.click);
+	fe_tap(r.page);
 	assert(screen_texpacks_test_category() == FE_TP_CAT_TEXTURES);
 
 	assert(screen_texpacks_test_pending() == 20
-		   && "the Textures category forgot its pending row");
+		   && "the Textures tab forgot its chosen row");
 	assert(screen_texpacks_test_selection() == deep
-		   && "the ring did not return to the remembered row");
+		   && "the highlight did not return to the remembered row");
 	assert(fe_tp_row_visible(screen_texpacks_test_scroll(), deep)
-		   && "the remembered pending row came back off-screen");
+		   && "the remembered row came back off-screen");
 	assert(!strcmp(config_read_string(&gstate.config_user, "paths.texturepack",
 									  ""),
 				   active_before)
-		   && "the category round trip applied the pending pack");
+		   && "the tab round trip applied a pack");
 	assert(fe_screen_last == NULL);
 }
 
@@ -2586,12 +2807,14 @@ bool screen_texpacks_test_preview_loaded(size_t slot);
 
 /* The root the screen MUST ask for, for pack `idx`: that row's own installed
  * value -- row 0 is the bundled default, the seeded rows are "texturepacks/
- * packNN". Never the active pack's config key. */
+ * packNN", anchored under T15's app home. Keep the full expected paths literal
+ * so resolving a preview at the device root fails. Never the active pack's
+ * config key. */
 static void fe_tp_expect_root(size_t idx, char* out, size_t cap) {
 	if(idx == 0)
-		snprintf(out, cap, "sd:/assets");
+		snprintf(out, cap, "sd:/apps/cavex-recrafted/assets");
 	else
-		snprintf(out, cap, "sd:/texturepacks/pack%02zu", idx - 1);
+		snprintf(out, cap, "sd:/apps/cavex-recrafted/texturepacks/pack%02zu", idx - 1);
 }
 
 static bool fe_tp_root_logged(const char* root) {
@@ -2675,8 +2898,7 @@ static void case_pack_row_previews(enum fe_family fam) {
 
 	/* CATEGORY CHANGE: the whole cache is dropped (the other list is other
 	 * packs), fenced, and slots come back free. */
-	fe_tap(r.right);
-	fe_tap(r.click);
+	fe_tap(r.page);
 	assert(screen_texpacks_test_category() == FE_TP_CAT_SOUNDS);
 	assert(fe_tp_fence_pre == fe_tp_fence_post
 		   && "the category change freed preview images outside the fence");
@@ -2719,88 +2941,85 @@ static void case_pack_sound_category(enum fe_family fam) {
 	fe_attach(fam);
 	screen_texturepacks_set_return(&screen_title);
 	screen_texturepacks_set_ingame(false);
+	screen_texpacks_test_import_override = 0;
 	fe_open(&screen_texturepacks);
 	screen_texpacks_test_seed(4);		   /* texture-only rows */
 	screen_texpacks_test_seed_audio(2, true); /* two eligible sound packs */
 	size_t all_rows = screen_texpacks_test_row_count();
 	assert(all_rows == 1 + 4 + 2 && "the Textures list dropped installed packs");
 
-	/* A pending TEXTURE choice, then into Sounds. */
+	/* A TEXTURE choice (tried, fails headless, stays remembered), then into
+	 * Sounds with the tab key. */
 	fe_tap(r.down);
 	fe_tap(r.click);
+	for(int f = 0; f < 4; f++)
+		fe_step();
 	assert(screen_texpacks_test_pending() == 1);
-	fe_tap(r.left); /* Apply -> Category */
-	fe_tap(r.click);
+	fe_tap(r.page);
 	assert(screen_texpacks_test_category() == FE_TP_CAT_SOUNDS);
 	/* Only the bundled default plus the two audio-carrying packs: a
-	 * texture-only pack is not an audio choice, so offering it would be an
-	 * apply that could only fail. */
+	 * texture-only pack is not an audio choice, so offering it would be a
+	 * switch that could only fail. */
 	assert(screen_texpacks_test_row_count() == 3
 		   && "the Sounds list is not restricted to packs that ship audio");
 	assert(screen_texpacks_test_pending() == FE_TP_NO_PENDING
-		   && "the Sounds category inherited the Textures pending choice");
+		   && "the Sounds tab inherited the Textures choice");
 
-	/* Its own pending row, kept across a toggle in both directions. */
-	fe_tap(r.up); /* back into the list */
+	/* Its own chosen row, kept across a tab switch in both directions. */
 	fe_tap(r.down);
 	fe_tap(r.click);
+	for(int f = 0; f < 4; f++)
+		fe_step();
 	size_t sound_pending = screen_texpacks_test_pending();
 	assert(sound_pending != FE_TP_NO_PENDING);
-	fe_tap(r.left); /* Apply -> Category */
-	fe_tap(r.click); /* -> Textures */
+	fe_tap(r.previous); /* -> Textures */
+	assert(screen_texpacks_test_category() == FE_TP_CAT_TEXTURES);
 	assert(screen_texpacks_test_pending() == 1);
-	fe_tap(r.click); /* -> Sounds */
+	fe_tap(r.previous); /* -> Sounds */
 	assert(screen_texpacks_test_pending() == sound_pending
-		   && "the Sounds category forgot its own pending row");
+		   && "the Sounds tab forgot its own chosen row");
 
-	/* IN-GAME: the selector is a DISABLED target, so the directional walk
-	 * skips it exactly as it skips a disabled Apply -- RIGHT from the list
-	 * cannot land on it at all, and Sounds is therefore unreachable while a
-	 * world is loaded. Asserted on the traversal, not by pressing: with
-	 * nothing pending the ring here rests on Done, and activating Done is a
-	 * legitimate leave, so a press would prove nothing about the selector. */
+	/* IN A WORLD: the Sounds tab is a DISABLED target and -/+ do not open it,
+	 * so Sounds is unreachable while a world is loaded. The button row there
+	 * is one "Back": DOWN past the last pack lands on it, LEFT/RIGHT stay. */
 	fe_attach(fam);
 	screen_texturepacks_set_ingame(true);
 	fe_open(&screen_texturepacks);
 	screen_texpacks_test_seed(4);
 	assert(screen_texpacks_test_category() == FE_TP_CAT_TEXTURES);
-	fe_tap(r.right);
+	fe_tap(r.page);
+	fe_tap(r.previous);
+	assert(screen_texpacks_test_category() == FE_TP_CAT_TEXTURES
+		   && "a tab key opened Sounds while a world is loaded");
+	for(int k = 0; k < 5; k++)
+		fe_tap(r.down);
 	assert(screen_texpacks_test_highlight() != FE_TP_BTN_CATEGORY
-		   && "the Sounds selector is focusable while a world is loaded");
+		   && "the Sounds tab is focusable while a world is loaded");
 	assert(screen_texpacks_test_highlight() == FE_TP_BTN_DONE);
 	fe_tap(r.left);
 	assert(screen_texpacks_test_highlight() == FE_TP_BTN_DONE
-		   && "LEFT fell onto the disabled category selector");
+		   && "LEFT fell onto a control that is not there in a world");
 	assert(screen_texpacks_test_category() == FE_TP_CAT_TEXTURES);
 	assert(screen_texpacks_test_pending() == FE_TP_NO_PENDING);
 	assert(fe_screen_last == NULL);
 	screen_texturepacks_set_ingame(false);
+	screen_texpacks_test_import_override = -1;
 }
 
-/* GATE 2, the approved pack ROW is a full-width card, and the pointer must
- * reach ALL of it. studio.js:77-85 draws each row at x 48, width 544 -- so
- * 48..592 in 640x480 -- while widget_slotlist's shared hit test is Beta's
- * GuiSlot band, width/2 +/- 110 units = x 100..540 at scale 2. The approved
- * card therefore has 52 px of dead art down its left edge and 52 px down its
- * right: a player aiming at the pack tile (which is drawn at the row's LEFT
- * edge) or at the "Current" badge (its RIGHT edge) presses on the row and
- * nothing happens. This case presses at x 60 and x 570 -- both inside the
- * approved card, both outside the old band -- at the drawn MIDDLE of rows 1
- * and 2 (172+30 = 202, 242+30 = 272), which is also what pins the 94 top and
- * the 70 pitch that no seam exports.
+/* The r20 pack ROW is a full-width well, and the pointer must reach ALL of
+ * it: {56, 140 + 48k, 528, 44} in 640x480 -- so x 56..584 -- while
+ * widget_slotlist's shared hit test is Beta's GuiSlot band, width/2 +/- 110
+ * units = x 100..540 at scale 2. This case presses at x 60 and x 570 -- both
+ * inside the row, both outside the old band -- at the drawn MIDDLE of rows 1
+ * and 2 (188+22 = 210, 236+22 = 258), which is also what pins the 132 top and
+ * the 48 pitch.
  *
- * REMOTE ONLY, like every other pointer case in this suite: input_owner_latch
- * refuses an IR pointer to the Classic and the GameCube has none, so this is
- * the one family on which a pointer press exists to be measured. The three
- * families' DIRECTIONAL coverage of this screen is unchanged and still runs in
- * run_family.
+ * REMOTE ONLY, like every other pointer case in this suite.
  *
- * WHAT A PRESS DOES: the hovered row is not the highlighted one, so
- * gutil_menu_activate_decide returns FOCUS_ONLY (gui_util.c:320-333) and the
- * screen moves gui_selection to it. Selecting is ALL it may do -- the gate 1
- * item 7 transaction is untouched here: nothing is applied and nothing is
- * armed, asserted the same way case_pack_row_selects_apply_applies asserts it
- * (the next press still navigates, and paths.texturepack never moves). */
+ * WHAT A PRESS DOES (r20): ONE click on the row the pointer rests on chooses
+ * it AND uses it -- the same deferred switch a D-pad A arms. The switch
+ * fails headless (no host has the seeded folder), so the pack in force never
+ * moves; each one is drained before the next press. */
 static void case_pack_row_pointer_reach(void) {
 	struct fe_roles r = fe_roles_for(FE_REMOTE);
 	char active_before[128];
@@ -2817,51 +3036,55 @@ static void case_pack_row_pointer_reach(void) {
 	assert(screen_texpacks_test_scroll() == 0
 		   && "the row-index arithmetic below assumes an unscrolled viewport");
 
-	/* Near the LEFT edge of the approved card: x 60 is 12 px inside it and 40
-	 * px outside the old 100..540 band. Row 1's drawn middle. */
+	/* Near the LEFT edge of the row: x 60 is 4 px inside it and 40 px outside
+	 * the old 100..540 band. Row 1's drawn middle. */
 	fe_pointer(60.0F, (float)(FE_TP_ROW_TOP_PX(1) + FE_TP_ROW_ACTION_PX / 2));
 	fe_step();
 	fe_tap(r.click);
 	assert(fe_screen_last == NULL && "a press on a pack row left the screen");
 	assert(screen_texpacks_test_selection() == 1
-		   && "a press at the LEFT of the approved pack card (x 60, row 1) did "
-			  "not select that row -- the hit test is still Beta's 100..540 "
-			  "band, not the 48..592 card studio.js:79 draws");
+		   && "a press at the LEFT of the r20 pack row (x 60, row 1) did not "
+			  "choose that row -- the hit test is not the 56..584 row");
+	assert(screen_texpacks_test_pending() == 1
+		   && "ONE click on a pack row did not use it");
+	for(int f = 0; f < 4; f++)
+		fe_step();
 
-	/* Near the RIGHT edge -- x 570, 22 px inside the card and 30 px outside the
-	 * old band -- on the NEXT row down, so "it selected SOME row" cannot pass
-	 * for "it selected the right one". */
+	/* Near the RIGHT edge -- x 570, 14 px inside the row and 30 px outside the
+	 * old band -- on the NEXT row down, so "it chose SOME row" cannot pass
+	 * for "it chose the right one". */
 	fe_pointer(570.0F, (float)(FE_TP_ROW_TOP_PX(2) + FE_TP_ROW_ACTION_PX / 2));
 	fe_step();
 	fe_tap(r.click);
 	assert(fe_screen_last == NULL);
 	assert(screen_texpacks_test_selection() == 2
-		   && "a press at the RIGHT of the approved pack card (x 570, row 2) "
-			  "selected the wrong row -- the card is 48..592 wide and its rows "
-			  "sit at 102 / 172 / 242 on a 70 px pitch");
+		   && "a press at the RIGHT of the r20 pack row (x 570, row 2) chose "
+			  "the wrong row -- the rows sit at 140 / 188 / 236 on a 48 px "
+			  "pitch");
+	assert(screen_texpacks_test_pending() == 2);
+	for(int f = 0; f < 4; f++)
+		fe_step();
 
-	/* A press BELOW the viewport's approved bottom edge is still outside the
-	 * list: 312 is the last pixel of the band the rows may occupy, and the 322
-	 * status line underneath it belongs to the status + Apply band. */
+	/* A press BELOW the viewport's bottom edge is outside the list: 284 is
+	 * the end of the band the rows may occupy; the status line is under it. */
 	fe_pointer(320.0F, (float)(FE_TP_LIST_BOTTOM_PX + 10));
 	fe_step();
 	fe_tap(r.click);
 	assert(screen_texpacks_test_selection() == 2
-		   && "a press on the status line under the list selected a pack row");
+		   && screen_texpacks_test_pending() == 2
+		   && "a press on the status line under the list chose a pack row");
 
-	/* The transaction is untouched: the pointer only SELECTED. Nothing was
-	 * armed, so the very next press still navigates, and the live pack never
-	 * moved (the same two probes the directional case uses). */
+	/* Nothing is left armed, and the pack in force never moved (every switch
+	 * above failed: no such folder on a host). */
 	fe_pointer_off();
 	fe_step();
 	fe_tap(r.down);
 	assert(screen_texpacks_test_selection() == 3
-		   && "a pointer press on a pack row applied it instead of only "
-			  "selecting it");
+		   && "the screen stayed frozen after the pointer presses");
 	assert(!strcmp(config_read_string(&gstate.config_user, "paths.texturepack",
 									  ""),
 				   active_before)
-		   && "a pointer press on a pack row applied the pack");
+		   && "a failed pack switch changed the pack in force");
 	fe_pointer_off();
 }
 
@@ -3117,6 +3340,7 @@ static void case_nav_hint(enum fe_family fam) {
 	fe_attach(fam);
 	fe_open(&screen_select_world);
 	for(int k = 0; k < 8; k++) fe_step();
+	fe_lw_lower(&r);
 	assert(screen_sworld_row_count() == 3);
 	unsigned icons_before = fe_load_icon_draws;
 	assert(!screen_sworld_test_hint(text, sizeof(text), NULL, NULL, NULL, NULL));
@@ -3124,7 +3348,7 @@ static void case_nav_hint(enum fe_family fam) {
 	assert(!fe_hint_drawn(drawn, sizeof(drawn), &dr));
 	assert(fe_load_icon_draws == icons_before + 3);
 	fe_tap(r.right);
-	assert(screen_sworld_test_focus() == FE_LW_PLAY);
+	assert(screen_sworld_test_focus() == FE_LW_PLAY); /* call 2: was World options */
 	assert(!screen_sworld_test_hint(text, sizeof(text), NULL, NULL, NULL, NULL));
 	fe_render(&screen_select_world);
 	assert(!fe_hint_drawn(drawn, sizeof(drawn), &dr));
@@ -3146,10 +3370,10 @@ static void case_nav_hint(enum fe_family fam) {
 	assert(fe_mkdir(FE_SAVES_DIR) == 0 || errno == EEXIST);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
+	fe_lw_lower(&r);
 	assert(screen_sworld_row_count() == 0);
 	assert(!screen_sworld_test_hint(text, sizeof(text), NULL, NULL, NULL, NULL));
-	fe_tap(r.down);
-	assert(screen_sworld_test_focus() == FE_LW_PLAY);
+	assert(screen_sworld_test_focus() == FE_LW_PLAY); /* Create a world */
 	fe_render(&screen_select_world);
 	assert(!fe_hint_drawn(drawn, sizeof(drawn), &dr));
 	fe_saves(3);
@@ -3181,26 +3405,15 @@ static void case_nav_hint(enum fe_family fam) {
 		if(!attempt) fe_rmdir("config.json");
 	}
 
-	/* --- Texture Packs, gate 2: the band between the list and the footer is
-	 * not EMPTY space that a hint could have, it is the approved composition's
-	 * own two elements. front-end-refined/studio.js:77-85 (and
-	 * proofs/earth--packs--default.png) place, in 640x480 at GUI scale 2: the
-	 * list viewport at top 94 / bottom 312, the status line at y 322 ("Changes
-	 * the look of blocks and items." / "Applying texture pack..." / the error
-	 * wording), the primary Apply at 168,378 304x44 -- so 378..422 -- and the
-	 * glyph footer row (Done/Back) at top 432. The band is therefore 120 px
-	 * tall and FULLY spoken for: status at its top, Apply through its bottom,
-	 * with the footer closing it. That is why no navigation hint is drawn here
-	 * -- not "there is no room" (the pre-gate-2 6 px reason), but "this band is
-	 * the status + Apply column of the approved design". Ruling 6 named three
-	 * screens and still has not been asked about this one; the deviation goes
-	 * to Astra with THESE numbers behind it.
-	 *
-	 * Pinned from the two edges the screen exports (list bottom, footer row
-	 * top). The viewport TOP (94) and the 70 px row pitch have no exported
-	 * seam, so they are pinned BEHAVIOURALLY instead, by
-	 * case_pack_row_pointer_reach's presses at the rows' drawn middles -- no
-	 * test-only seam is invented for them here. --- */
+	/* --- Texture Packs, r20 (DESIGN-BUILD 11-22, P20 packs): the band
+	 * between the list and the buttons is the box's own status line(s), not
+	 * EMPTY space a navigation hint could have: in 640x480 at GUI scale 2 the
+	 * list viewport is top 132 / bottom 284 (rows at 140 / 188 / 236), the
+	 * status line sits 14 px under the rows and the buttons ("Import Beta
+	 * 1.7.3..." / "Back") at top 364. The hint row is the locked row under
+	 * the box. Pinned from the two edges the screen exports (list bottom,
+	 * button row top); the viewport TOP and the 48 px pitch are pinned
+	 * behaviourally by case_pack_row_pointer_reach's presses. --- */
 	assert(gfx_width() == 640 && gfx_height() == 480 && GFX_GUI_SCALE == 2
 		   && "the approved pack composition is pinned in 640x480 pixels at "
 			  "GUI scale 2");
@@ -3208,18 +3421,17 @@ static void case_nav_hint(enum fe_family fam) {
 	screen_texturepacks_set_return(&screen_title);
 	fe_open(&screen_texturepacks);
 	assert(screen_texpacks_test_list_bottom() == FE_TP_LIST_BOTTOM_PX
-		   && "the pack list viewport does not end at the approved 312");
-	assert(screen_texpacks_test_strip_top() == FE_TP_FOOTER_TOP_PX
-		   && "the pack footer row is not the hint row strip (428)");
+		   && "the pack list viewport does not end at the r20 284");
+	assert(screen_texpacks_test_strip_top() == FE_TP_BUTTONS_TOP_PX
+		   && "the pack button row is not at the r20 364");
 	int gap = screen_texpacks_test_strip_top()
 		- screen_texpacks_test_list_bottom();
-	assert(gap == FE_TP_FOOTER_TOP_PX - FE_TP_LIST_BOTTOM_PX && gap == 116
-		   && "the status + Apply band between the pack list and the footer is "
-			  "not 116 px (list 312 .. strip 428)");
+	assert(gap == FE_TP_BUTTONS_TOP_PX - FE_TP_LIST_BOTTOM_PX && gap == 80
+		   && "the status band between the pack list and the buttons is not "
+			  "80 px (list 284 .. buttons 364)");
 	fe_render(&screen_texturepacks);
 	assert(!fe_hint_drawn(drawn, sizeof(drawn), &dr)
-		   && "Texture Packs DREW a navigation hint INTO the status + Apply "
-			  "band -- ruling 6 has not been asked about this screen yet");
+		   && "Texture Packs DREW a navigation hint INTO the status band");
 }
 
 /* Recovery retains the Play session and exposes every line through paging. */
@@ -3236,13 +3448,20 @@ static void case_connect_recovery_layout(enum fe_family fam) {
 		int n=snprintf(reason+used,sizeof(reason)-used,"Reason line %02d\n",i);
 		assert(n>0 && (size_t)n<sizeof(reason)-used);
 	}
+#ifdef MPC_DISCONNECT_LOCAL
+	/* UI05-ERRWORDS r2: a paging test of our own long line (a server kick
+	 * is bounded to Beta's 100 characters). */
+	screen_multiplayer_connect_show_disconnected(reason,MPC_DISCONNECT_LOCAL);
+#else
 	screen_multiplayer_connect_show_disconnected(reason);
+#endif
 	fe_current=&screen_multiplayer_connect_impl; fe_idle();
 	fe_screen_sets=0; fe_screen_last=NULL;
 	assert(screen_mpc_test_state()==FE_MPC_ERROR);
 	/* critique-1028: a mid-play kick reads "Disconnected", not a join failure. */
 	assert(!strcmp(screen_mpc_test_error_title(),"Disconnected"));
-	assert(screen_mpc_test_reason_pages()==3 && screen_mpc_test_reason_page()==0);
+	/* UI card 05: three reason lines a page (bA-fable-connect-error.png). */
+	assert(screen_mpc_test_reason_pages()==4 && screen_mpc_test_reason_page()==0);
 	for(size_t i=0;i<12;i++) {
 		char line[64], want[64]; snprintf(want,sizeof(want),"Reason line %02zu",i);
 		assert(screen_mpc_test_reason_line(i,line,sizeof(line)) && !strcmp(line,want));
@@ -3250,8 +3469,10 @@ static void case_connect_recovery_layout(enum fe_family fam) {
 	struct gutil_button_bounds b;
 	for(int i=0;i<2;i++) {
 		assert(screen_mpc_test_target_rect(i,&b));
-		assert(b.x==104+228*i && b.y==368 && b.width==204 && b.height==44);
+		assert(b.x==104+220*i && b.y==292 && b.width==212 && b.height==40);
 	}
+	/* The reason is paged with -/+ only: no Previous / Next buttons. */
+	assert(!screen_mpc_test_target_rect(2,&b) && !screen_mpc_test_target_rect(3,&b));
 	fe_render(&screen_multiplayer_connect_impl);
 	fe_tap2(r.page,r.click);
 	assert(screen_mpc_test_reason_page()==1 && !fe_screen_sets);
@@ -3260,10 +3481,19 @@ static void case_connect_recovery_layout(enum fe_family fam) {
 	for(int i=0;i<10;i++){fe_hold(r.page);fe_current->update(fe_current,FE_DT);}
 	assert(screen_mpc_test_reason_page()==2 && !fe_screen_sets);
 	fe_idle(); fe_tap(r.page);
-	assert(screen_mpc_test_reason_page()==2);
+	assert(screen_mpc_test_reason_page()==3);
+	fe_tap(r.page);
+	assert(screen_mpc_test_reason_page()==3);
+	fe_tap(r.previous); assert(screen_mpc_test_reason_page()==2);
 	fe_tap(r.previous); assert(screen_mpc_test_reason_page()==1);
 	fe_tap(r.previous); assert(screen_mpc_test_reason_page()==0);
 	fe_tap(r.previous); assert(screen_mpc_test_reason_page()==0);
+	if(fe_ir_armed) {
+		/* THE POINTER RULE: parked on blank space, A does nothing. */
+		fe_tap(r.right); fe_tap(r.click);
+		assert(!fe_screen_sets && screen_mpc_test_state()==FE_MPC_ERROR);
+		fe_pointer_off(); fe_step(); fe_step();
+	}
 	fe_tap(r.right); fe_tap(r.click);
 	assert(fe_screen_last==&screen_multiplayer_setup_impl);
 	assert(play_session_tab()==PLAY_TAB_JOIN);
@@ -3282,36 +3512,42 @@ static void case_reach_connect_retry(enum fe_family fam) {
 	fe_open(&screen_multiplayer_connect_impl);
 	assert(screen_mpc_test_state() == FE_MPC_ERROR);
 
-	/* A16-9: this used to assert `state == ERROR && screen_sets unchanged &&
-	 * last == NULL` around the press -- every one of which is true whether
-	 * Retry fired or the press did NOTHING, because Retry calls mpc_reset
-	 * DIRECTLY instead of screen_set. The observable difference is the
-	 * enabled-control click sound gutil's activate path plays, so that is what
-	 * this measures now.
+	/* A16-9: Retry calls mpc_reset DIRECTLY instead of screen_set, so the
+	 * observable difference between "Retry fired" and "the press did nothing"
+	 * is the click sound of an activation.
 	 *
-	 * A16-5: the two-button ERROR page starts ORIGIN_DEFAULT (only the
-	 * one-control CONNECTING page keeps the DIRECTIONAL start), so with a
-	 * pointer live and resting on nothing, rule (2) REFUSES the first press --
-	 * the exact A9-2 shape this round removes, on the page a player lands on
-	 * after being dropped from a server. With no pointer at all, rule (3)
-	 * still activates the displayed selection, which is untouched. */
+	 * UI card 05, THE POINTER RULE: with a pointer live and resting on nothing
+	 * A does nothing at all -- also after a D-pad move (no directional
+	 * fallback while the pointer is on screen). With the pointer off screen
+	 * the highlighted button activates. */
 	unsigned before = fe_screen_sets;
 	unsigned sounds = fe_ui_sounds;
-	fe_tap(r.click);
 	if(fe_ir_armed) {
+		fe_tap(r.click);
+		fe_tap(r.down);
+		fe_tap(r.up);
+		fe_tap(r.click);
 		assert(fe_ui_sounds == sounds
 			   && "a press with the sprite over empty space fired the error "
 				  "page's Retry");
-	} else {
-		assert(fe_ui_sounds == sounds + 1
-			   && "with no pointer, the error page's displayed selection did "
-				  "not activate");
+		/* Lowering the Remote ends on Back, the answer that starts nothing;
+		 * the D-pad walks back to Try again. */
+		fe_pointer_off();
+		fe_step();
+		assert(screen_mpc_test_focus() == 1
+			   && "the frame the pointer was lost did not end on Back");
+		fe_step();
+		fe_tap(r.up);
 	}
+	fe_tap(r.click);
+	assert(fe_ui_sounds == sounds + 1
+		   && "with no pointer, the error page's displayed selection did "
+			  "not activate");
 	assert(screen_mpc_test_state() == FE_MPC_ERROR && fe_screen_sets == before
 		   && fe_screen_last == NULL);
 
-	/* ONE direction press, then activate: Retry, on every family and with or
-	 * without a pointer. */
+	/* ONE direction press, then activate: Retry, on every family. */
+	fe_tap(r.down);
 	fe_tap(r.up);
 	sounds = fe_ui_sounds;
 	fe_tap(r.click);
@@ -3319,8 +3555,9 @@ static void case_reach_connect_retry(enum fe_family fam) {
 		   && fe_screen_sets == before && fe_screen_last == NULL
 		   && "the error page's Retry is not reachable by direction + activate");
 
-	/* And the second row still leaves to the title. */
+	/* And the second button still leaves to the title. */
 	fe_attach(fam);
+	fe_pointer_off();
 	fe_open(&screen_multiplayer_connect_impl);
 	fe_tap(r.down);
 	fe_tap(r.click);
@@ -3518,8 +3755,18 @@ static void case_confirm_destructive_reconciles_focus(void) {
 		if(rows[k].reappear) {
 			fe_pointer_off();
 			fe_step();
+			/* UI01 r2 (R-UI01a P1-1): the loss returns the highlight to the
+			 * safe answer. */
+			assert(screen_confirm_test_highlight() == SCREEN_CONFIRM_ANSWER_NO);
 			fe_pointer(x, button_y);
 			fe_step();
+			if(!rows[k].sprite_yes) {
+				/* Sprite and highlight now both name Cancel: no mismatch is
+				 * left, and A answers Cancel. */
+				fe_tap(r.click);
+				assert(fe_confirm_answered && !fe_confirm_answer);
+				continue;
+			}
 			assert(screen_confirm_test_highlight() != sprite
 				   && "a reacquired stationary sprite took focus by itself");
 		}
@@ -3573,6 +3820,59 @@ static void case_pointer_arbitration_confirm(void) {
 	fe_tap(r.click);
 	assert(fe_confirm_answered && fe_confirm_answer
 		   && "a live pointer resting on nothing swallowed the D-pad's answer");
+	/* (a') UI01 r3, maintainer ruling 2026-11-19 (pinned for DELETE WORLD
+	 * only; (a) above is the legacy opener and keeps b274e235a): with the
+	 * pointer ON screen a destructive answer fires only with the sprite on
+	 * it, so the same D-pad step + A over nothing does NOT delete the world;
+	 * with the pointer OFF screen the D-pad + A still deletes it. Real
+	 * Select World -> Delete wiring, real sworld_delete_confirmed. */
+	{
+		struct stat st;
+		fe_saves(3);
+		fe_attach(FE_REMOTE);
+		fe_open(&screen_select_world);
+		for(int f = 0; f < 8; f++)
+			fe_step();
+		fe_load_delete(&r, 3);
+		assert(fe_screen_last == &screen_confirm);
+		fe_current = &screen_confirm;
+		fe_pointer(2.0F, 2.0F);
+		fe_step();
+		fe_step();
+		fe_tap(r.left);
+		fe_step();
+		fe_step();
+		fe_step();
+		assert(screen_confirm_test_highlight() == SCREEN_CONFIRM_ANSWER_YES);
+		fe_screen_last = NULL;
+		fe_tap(r.click);
+		assert(fe_screen_last == NULL
+			   && stat(FE_SAVES_DIR "/world00", &st) == 0
+			   && stat(FE_SAVES_DIR "/world01", &st) == 0
+			   && stat(FE_SAVES_DIR "/world02", &st) == 0
+			   && "delete world fired with the live sprite off the button");
+		fe_pointer_off(); /* the loss returns the highlight to Back */
+		fe_step();
+		assert(screen_confirm_test_highlight() == SCREEN_CONFIRM_ANSWER_NO);
+		fe_tap(r.left); /* D-pad, pointer off screen: Delete */
+		fe_step();
+		fe_tap(r.click);
+		/* The answer returns to the list at once; the erase itself is the
+		 * list's background job, so let the list run it. */
+		assert(fe_screen_last == &screen_select_world
+			   && screen_confirm_test_highlight() == SCREEN_CONFIRM_ANSWER_YES
+			   && "with the pointer off screen the D-pad could not answer");
+		fe_current = &screen_select_world;
+		int left = 3;
+		for(int f = 0; f < 600 && left == 3; f++) {
+			fe_step();
+			left = (stat(FE_SAVES_DIR "/world00", &st) == 0)
+				+ (stat(FE_SAVES_DIR "/world01", &st) == 0)
+				+ (stat(FE_SAVES_DIR "/world02", &st) == 0);
+		}
+		assert(left == 2
+			   && "with the pointer off screen the D-pad could not delete");
+	}
 
 	/* (b) The stationary pointer rests on Delete while the directional ring
 	 * selects Cancel. Astra D2-destructive ruling B: in a destructive
@@ -3651,13 +3951,11 @@ static void case_confirm_reacquire(void) {
 		fe_pointer_drop_reacquire(drop_frames[d], no_x, button_y);
 		fe_step(); /* and hold perfectly still over Cancel */
 		fe_step();
-		fe_tap(r.click);
-		assert(!fe_confirm_answered
-			   && "the confirmation ANSWERED on a press whose sprite and "
-				  "highlight named different buttons, after an IR drop and "
-				  "reacquire");
+		/* UI01 r2 (R-UI01a P1-1): the drop itself returned the highlight
+		 * to Cancel, so sprite and highlight agree on Cancel and the first
+		 * A cancels (before r2 it was consumed and the second one did). */
 		assert(screen_confirm_test_highlight() == 1
-			   && "the consumed press did not move the highlight onto Cancel");
+			   && "the IR drop did not return the highlight to Cancel");
 		fe_tap(r.click);
 		assert(fe_confirm_answered && !fe_confirm_answer
 			   && "the confirmation answered YES with the pointer resting on "
@@ -3673,17 +3971,20 @@ static void case_confirm_reacquire(void) {
 		fe_load_delete(&r, 3); /* World options -> Delete (Load contract) */
 		assert(fe_screen_last == &screen_confirm);
 		fe_current = &screen_confirm;
-		fe_pointer(yes_x, button_y);
+		/* UI card 01: the world delete is the typed card -- aim at ITS
+		 * drawn buttons (the same bounds the dialog hit-tests). */
+		struct gutil_button_bounds wy = screen_confirm_test_button(0);
+		struct gutil_button_bounds wn = screen_confirm_test_button(1);
+		fe_pointer((float)wy.x + 20.0F, (float)wy.y + 10.0F);
 		fe_step();
 		fe_step();
-		fe_pointer_drop_reacquire(drop_frames[d], no_x, button_y);
+		fe_pointer_drop_reacquire(drop_frames[d], (float)wn.x + 20.0F,
+								  (float)wn.y + 10.0F);
 		fe_step();
 		fe_screen_last = NULL;
-		fe_tap(r.click); /* consumed: the highlight moves to Cancel */
-		assert(fe_screen_last == NULL
-			   && "the delete confirmation LEFT on a press whose sprite and "
-				  "highlight named different buttons");
-		fe_tap(r.click); /* and this one cancels */
+		/* r2 (P1-1): the drop put the highlight on Cancel; A cancels. */
+		assert(screen_confirm_test_highlight() == 1);
+		fe_tap(r.click);
 		struct stat st;
 		assert(stat(FE_SAVES_DIR "/world00", &st) == 0
 			   && "a world was DELETED with the pointer resting on Cancel, "
@@ -3696,19 +3997,22 @@ static void case_confirm_reacquire(void) {
 		fe_servers(3);
 		fe_attach(FE_REMOTE);
 		fe_mps_content(&r);
-		fe_mps_action(&r, 4); /* Join, Direct, Add, Edit, Delete */
+		fe_mps_action(&r, 4); /* Server options -> Remove server */
 		assert(fe_screen_last == &screen_confirm);
 		fe_current = &screen_confirm;
-		fe_pointer(yes_x, button_y);
+		/* UI card 05: the typed card (card 01), its own two buttons. */
+		wy = screen_confirm_test_button(0);
+		wn = screen_confirm_test_button(1);
+		fe_pointer((float)wy.x + 20.0F, (float)wy.y + 10.0F);
 		fe_step();
 		fe_step();
-		fe_pointer_drop_reacquire(drop_frames[d], no_x, button_y);
+		fe_pointer_drop_reacquire(drop_frames[d], (float)wn.x + 20.0F,
+								  (float)wn.y + 10.0F);
 		fe_step();
 		fe_screen_last = NULL;
-		fe_tap(r.click); /* consumed */
-		assert(fe_screen_last == NULL
-			   && "the delete confirmation LEFT on a consumed press");
-		fe_tap(r.click); /* cancels */
+		/* r2 (P1-1): the drop put the highlight on Cancel; A cancels. */
+		assert(screen_confirm_test_highlight() == 1);
+		fe_tap(r.click);
 		fe_current = &screen_multiplayer_setup_impl;
 		assert(screen_mps_test_server_count() == 3
 			   && "a saved server was REMOVED with the pointer resting on "
@@ -3799,8 +4103,9 @@ static void case_title_validity_flicker(void) {
  * including when the pointer owns focus but rests on empty space. */
 static void case_picker_reacquire(void) {
 	struct fe_roles r = fe_roles_for(FE_REMOTE);
-	int gx = (640 - 9 * PICKER_CELL_PX) / 2, gy = 40 * GFX_GUI_SCALE;
+	int gx = PICKER_GRID_X, gy = PICKER_GRID_Y;
 	static const int drop_frames[] = {1, 5};
+	gstate.config_creative = true; /* UI card 14: the picker checks local creative access */
 
 	for(unsigned d = 0; d < 2; d++) {
 		fe_attach(FE_REMOTE);
@@ -3822,6 +4127,9 @@ static void case_picker_reacquire(void) {
 		assert(screen_picker_test_highlight() == 3
 			   && "the consumed press did not move the highlight onto the "
 				  "cell the pointer came back to");
+		/* UI card 14 (settled-pointer rule): the pointer rests a full frame
+		 * with A up before the next press may act. */
+		fe_step();
 		fe_tap(r.click);
 		assert(fe_rpcs == 1 && fe_rpc_item == 4
 			   && "the creative picker granted the cell the pointer LEFT, not "
@@ -3846,6 +4154,7 @@ static void case_picker_reacquire(void) {
 	assert(fe_rpcs == 0 && fe_screen_sets == 0
 		   && "a click on empty space fired the control the pointer LEFT");
 	fe_pointer_off();
+	gstate.config_creative = false;
 }
 
 /* Constant sub-threshold IR jitter is NOT movement: it must never take focus
@@ -3961,15 +4270,17 @@ static void case_held_activate_across_focus_only(void) {
  * the second press, and the highlight never moved -- proven by dropping the
  * pointer and pressing, which then does exactly what the ring's row does
  * (select it: pending becomes row 0's pack, nothing applied, nothing left). */
-#define FE_TP_CATEGORY_X_PX 468 /* TP_PANEL_X + TP_PANEL_W - TP_CAT_W */
-#define FE_TP_CATEGORY_Y_PX 18  /* TP_CAT_Y */
-#define FE_TP_CATEGORY_W_PX 140 /* TP_CAT_W */
-#define FE_TP_CATEGORY_H_PX 32  /* TP_CAT_H */
+/* r20: the disabled control is the closed Sounds TAB (in a world), read
+ * from the screen's own tab layout after it is opened. */
 static float fe_tp_category_cx(void) {
-	return (float)(FE_TP_CATEGORY_X_PX + FE_TP_CATEGORY_W_PX / 2);
+	int x, y, w, h;
+	screen_texpacks_test_tab_rect(1, gfx_width(), gfx_height(), &x, &y, &w, &h);
+	return (float)x + (float)w / 2.0F;
 }
 static float fe_tp_category_cy(void) {
-	return (float)(FE_TP_CATEGORY_Y_PX + FE_TP_CATEGORY_H_PX / 2);
+	int x, y, w, h;
+	screen_texpacks_test_tab_rect(1, gfx_width(), gfx_height(), &x, &y, &w, &h);
+	return (float)y + (float)h / 2.0F;
 }
 
 static void case_pointer_over_disabled_control(void) {
@@ -4047,10 +4358,11 @@ static void case_pointer_enters_over_button(void) {
 static void case_pointer_arbitration_picker(void) {
 	struct fe_roles r = fe_roles_for(FE_REMOTE);
 	fe_attach(FE_REMOTE);
+	gstate.config_creative = true; /* UI card 14: the picker checks local creative access */
 	fe_open(&screen_creative_picker);
 
 	/* Park the pointer over the very first grid cell. */
-	int gx = (640 - 9 * PICKER_CELL_PX) / 2, gy = 40 * GFX_GUI_SCALE;
+	int gx = PICKER_GRID_X, gy = PICKER_GRID_Y;
 	fe_pointer((float)(gx + 4), (float)(gy + 4));
 	fe_step();
 	fe_step();
@@ -4096,6 +4408,7 @@ static void case_pointer_arbitration_picker(void) {
 		   && "a deliberate pointer move did not take the picker cursor back");
 
 	fe_pointer_off();
+	gstate.config_creative = false;
 }
 
 /* Modal isolation + neutral re-arm. */
@@ -4108,6 +4421,7 @@ static void case_modal_and_rearm(enum fe_family fam) {
 	fe_open(&screen_select_world);
 	for(int f = 0; f < 8; f++)
 		fe_step();
+	fe_lw_lower(&r); /* UI card 04: the pointer rule (live leg) */
 	fe_tap(r.down); /* row 0 -> row 1 */
 	assert(screen_sworld_test_gui_selection() == 1);
 	/* The list screen's highlight is the SAME pure predicate its render and
@@ -4118,8 +4432,7 @@ static void case_modal_and_rearm(enum fe_family fam) {
 
 	/* Reach Delete and open the confirmation with the activate button still
 	 * HELD: the confirm screen must not act on that same hold. */
-	fe_tap(r.right); /* Play, selection unchanged */
-	fe_tap(r.right); /* World options */
+	fe_lw_right_to_options(&r); /* World options through Play (call 2), selection unchanged */
 	fe_tap(r.click); /* local modal opens on Back */
 	fe_tap(r.up); /* Delete */
 	fe_hold(r.click);
@@ -4178,59 +4491,42 @@ static void case_modal_and_rearm(enum fe_family fam) {
 /* M-2 -- focus may never be stranded on a control that just went disabled   */
 /* ======================================================================== */
 
-/* MPS_BUTTON_REFRESH is enabled only while the ping sweep has finished
- * (screen_multiplayer_setup.c:1124-1132), and activating it RESTARTS the
- * sweep, which disables it again in the same frame. gutil_button_draw ignores
- * `hover` for a disabled button (gui_util.c:689, ty = enabled ? … : 46), so
- * focus left sitting there is invisible AND a second activate is refused --
- * a dead press with no feedback. After any activation the focus must land
- * back on something enabled. */
+/* UI card 05 r2 (lead: no Server options card, the lock shows none): the
+ * Refresh BUTTON this case was written for is GONE, so no focus can be
+ * stranded on it. r3 (maintainer): Refresh is back as a hint-row action that
+ * never takes the highlight. What it pins now: Edit / Remove have no
+ * rectangle on the Join list, Refresh's is in the hint row, no D-pad walk
+ * rests on any of the three, and the ping sweep also restarts by itself
+ * every time the tab opens. */
 static void case_focus_never_stranded(enum fe_family fam) {
 	struct fe_roles r = fe_roles_for(fam);
+	struct gutil_button_bounds b;
 
 	fe_servers(3);
 	fe_attach(fam);
 	fe_mps_content(&r);
-	/* Let the rig's (unreachable) ping sweep resolve so Refresh is enabled. */
-	screen_mps_test_set_ping_cursor(3);
-	assert(screen_mps_test_refresh_enabled()
-		   && "the Refresh precondition this case needs did not hold");
-
-	fe_mps_focus_action(&r, MPS_BUTTON_REFRESH_ORD);
-	assert(screen_mps_test_focus() == MPS_BUTTON_REFRESH_ORD
-		   && "the walk did not reach Refresh");
-	fe_tap(r.click); /* restarts the sweep -> Refresh becomes disabled */
+	screen_mps_test_set_ping_cursor(3); /* the sweep has finished */
+	assert(screen_mps_test_refresh_enabled());
+	for(int id = MPS_BUTTON_EDIT_ORD; id < MPS_BUTTON_REFRESH_ORD; id++)
+		assert(!screen_mps_test_target_rect(id, &b)
+			   && "a Server options control still has a rectangle");
+	assert(screen_mps_test_target_rect(MPS_BUTTON_REFRESH_ORD, &b)
+		   && b.y >= 366 + 40 && "Refresh is not a hint-row cell");
+	/* Every control the D-pad can reach is enabled and is none of the three. */
+	const int walk[] = {r.right, r.right, r.right, r.up, r.up, r.up, r.up, r.up,
+		r.down, r.down, r.down, r.down, r.down, r.down, r.left, r.left};
+	for(size_t k = 0; k < sizeof(walk) / sizeof(walk[0]); k++) {
+		fe_tap(walk[k]);
+		int focus = screen_mps_test_focus();
+		assert(screen_mps_test_focus_enabled()
+			   && focus != MPS_BUTTON_EDIT_ORD && focus != MPS_BUTTON_DELETE_ORD
+			   && focus != MPS_BUTTON_REFRESH_ORD
+			   && "the ring rested on a disabled or removed control");
+	}
+	/* Re-opening the tab restarts the sweep (what Refresh did). */
+	fe_open(&screen_multiplayer_setup_impl);
 	assert(!screen_mps_test_refresh_enabled()
-		   && "activating Refresh did not restart the sweep");
-	fe_step();
-	int focus = screen_mps_test_focus();
-	assert(focus != MPS_BUTTON_REFRESH_ORD
-		   && "focus is stranded on Refresh, which just became disabled");
-	/* Astra ruling 2 item 6 REPLACES round 2's "the next A must do something"
-	 * (which sent focus to Back, so a second tap on Refresh left the screen --
-	 * A3 NEW-2). The destination must be an ENABLED control that is
-	 * non-destructive AND does not leave the screen, join, or open another
-	 * modal; if there is none, there must be NO actionable selection until the
-	 * player navigates. On this strip every enabled button either leaves
-	 * (Join, Back), opens an editor (Direct Connect, Add, Edit) or destroys
-	 * (Delete), so "no actionable selection" is the correct, deterministic
-	 * answer -- and the next activate is then a deliberate no-op, not a
-	 * surprise. */
-	assert(focus == MPS_FOCUS_NONE_ORD
-		   && "the refresh fallback did not land on 'no actionable selection' "
-			  "although every enabled destination is unsafe");
-	assert(!screen_mps_test_focus_enabled()
-		   && "'no actionable selection' reported an enabled focus");
-	fe_screen_last = NULL;
-	fe_tap(r.click);
-	assert(fe_screen_last == NULL && screen_mps_test_view() == FE_MPS_MAIN
-		   && "an activate with no actionable selection did something");
-	/* ... and one directional press recovers, deterministically. */
-	fe_tap(r.up);
-	assert(screen_mps_test_focus_enabled() && screen_mps_test_options_open()
-		   && "navigation did not recover enabled modal focus");
-	fe_tap(r.close);
-	assert(!screen_mps_test_options_open() && screen_mps_test_focus() == 9);
+		   && "opening the Join tab did not restart the ping sweep");
 }
 
 /* ======================================================================== */
@@ -4277,9 +4573,16 @@ static void case_a6_1_empty_space_after_drop(void) {
 		fe_step();
 		fe_step();
 		fe_tap(r.click);
-		assert(!fe_confirm_answered
+		/* UI01 r2/r3 (R-UI01a P1-1): with no drop the press over empty
+		 * space does nothing, as on b274e235a (a POINTER-armed Delete is
+		 * not answered by a press off the sprite); a drop first returns the
+		 * highlight to Cancel, so the press then answers Cancel. Either way
+		 * Delete is never answered. */
+		assert(!(fe_confirm_answered && fe_confirm_answer)
 			   && "a press over EMPTY SPACE answered the confirmation with "
 				  "what the POINTER had armed");
+		assert(drop_frames[d] > 0 ? fe_confirm_answered
+				   : !fe_confirm_answered);
 
 		/* (ii) DELETE A WORLD, through the real wiring and the real
 		 * sworld_delete_confirmed callback. */
@@ -4291,13 +4594,22 @@ static void case_a6_1_empty_space_after_drop(void) {
 		fe_load_delete(&r, 3); /* World options -> Delete (Load contract) */
 		assert(fe_screen_last == &screen_confirm);
 		fe_current = &screen_confirm;
-		fe_pointer(yes_x, button_y);
+		/* UI card 01: the typed card's own buttons; the empty spot is the
+		 * gap BETWEEN them, over no control at all. */
+		struct gutil_button_bounds wy = screen_confirm_test_button(0);
+		struct gutil_button_bounds wn = screen_confirm_test_button(1);
+		const float w_empty_x = (float)(wy.x + wy.width + wn.x) / 2.0F;
+		const float w_button_y = (float)wy.y + 10.0F;
+		assert(wy.x + wy.width < wn.x);
+		fe_pointer((float)wy.x + 20.0F, w_button_y);
 		fe_step();
 		fe_step();
+		assert(screen_confirm_test_highlight() == SCREEN_CONFIRM_ANSWER_YES
+			   && "the aim missed the typed card's Delete button");
 		if(drop_frames[d] > 0)
-			fe_pointer_drop_reacquire(drop_frames[d], empty_x, button_y);
+			fe_pointer_drop_reacquire(drop_frames[d], w_empty_x, w_button_y);
 		else
-			fe_pointer(empty_x, button_y);
+			fe_pointer(w_empty_x, w_button_y);
 		fe_step();
 		fe_tap(r.click);
 		/* The four DOWNs walked the list to row 2 before entering the strip,
@@ -4314,16 +4626,24 @@ static void case_a6_1_empty_space_after_drop(void) {
 		fe_servers(3);
 		fe_attach(FE_REMOTE);
 		fe_mps_content(&r);
-		fe_mps_action(&r, 4); /* Join, Direct, Add, Edit, Delete */
+		fe_mps_action(&r, 4); /* Server options -> Remove server */
 		assert(fe_screen_last == &screen_confirm);
 		fe_current = &screen_confirm;
-		fe_pointer(yes_x, button_y);
+		/* UI card 05: the typed card (card 01); the empty spot is the gap
+		 * between its two buttons. */
+		struct gutil_button_bounds sy = screen_confirm_test_button(0);
+		struct gutil_button_bounds sn = screen_confirm_test_button(1);
+		const float s_empty_x = (float)(sy.x + sy.width + sn.x) / 2.0F;
+		const float s_button_y = (float)sy.y + 10.0F;
+		fe_pointer((float)sy.x + 20.0F, s_button_y);
 		fe_step();
 		fe_step();
+		assert(screen_confirm_test_highlight() == SCREEN_CONFIRM_ANSWER_YES
+			   && "the aim missed the typed card's Remove server button");
 		if(drop_frames[d] > 0)
-			fe_pointer_drop_reacquire(drop_frames[d], empty_x, button_y);
+			fe_pointer_drop_reacquire(drop_frames[d], s_empty_x, s_button_y);
 		else
-			fe_pointer(empty_x, button_y);
+			fe_pointer(s_empty_x, s_button_y);
 		fe_step();
 		fe_tap(r.click);
 		fe_current = &screen_multiplayer_setup_impl;
@@ -4481,8 +4801,9 @@ static void case_consumed_press_reaches_nothing_else(enum fe_family fam) {
 	assert(!fe_confirm_answered
 		   && "a consumed press also reached the confirmation Close branch");
 
-	/* The server editor's Back ring wins over a stationary sprite on a text
-	 * field; it leaves the sub-editor without moving the caret. */
+	/* UI card 05, THE POINTER RULE: the sprite rests on the name field and
+	 * the D-pad walks the ring to Back -- A acts on the FIELD the pointer
+	 * rests on, never on the D-pad's Back (which would discard the form). */
 	if(fam == FE_REMOTE) {
 		fe_servers(1);
 		fe_attach(fam);
@@ -4494,11 +4815,17 @@ static void case_consumed_press_reaches_nothing_else(enum fe_family fam) {
 		fe_step();
 		fe_tap(r.up); /* field A -> Back; pointer stays on the field */
 		assert(screen_mps_test_parent_focus()==2);
+		fe_step();
 		fe_tap(r.click);
-		assert(!screen_mps_test_editor_open()
-			   && screen_mps_view() == SCREEN_MPS_VIEW_MAIN
-			   && "a stationary pointer on a field overrode the Back ring");
+		assert(screen_mps_test_editor_open()
+			   && screen_mps_view() == SCREEN_MPS_VIEW_ADD
+			   && screen_mps_test_edit_field() == 0
+			   && "A acted on the D-pad's Back while the pointer rested on a "
+				  "field");
 		fe_pointer_off();
+		fe_step(); fe_tap(r.home);
+		assert(!screen_mps_test_editor_open() && screen_mps_view()==SCREEN_MPS_VIEW_ADD);
+		fe_step(); fe_tap(r.home);
 		assert(screen_mps_view() == SCREEN_MPS_VIEW_MAIN
 			   && screen_mps_test_server_count() == 1);
 	}
@@ -4520,23 +4847,22 @@ static void case_consumed_press_reaches_nothing_else(enum fe_family fam) {
 		fe_step();
 		fe_pointer_off();
 		fe_step();
-		fe_pointer(320,174); /* field A: reacquired without movement */
-		fe_step();
-		fe_step();
-		assert(screen_mps_test_parent_focus()==2
-			   && "an unmoved reacquired sprite took the entry selection");
+		/* UI card 05, THE POINTER RULE: the frame the sprite comes back over
+		 * the address field carries A -- consumed, nothing opens. One settled
+		 * frame later a fresh press opens THAT field. */
 		fe_ui_sounds = 0;
+		fe_pointer(320,244); /* field B: reacquired, A on the same frame */
 		fe_tap(r.click);
 		assert(fe_ui_sounds == 0 && !screen_mps_test_editor_open()
 			   && screen_mps_view() == SCREEN_MPS_VIEW_ADD
-			   && "a consumed press moved the caret, or left the editor");
-		assert(screen_mps_test_parent_focus()==3
-			   && "the consumed press did not move the ring under the sprite");
+			   && "a consumed press opened a field, or left the editor");
+		fe_step();
 		fe_step();
 		fe_tap(r.click);
 		assert(fe_ui_sounds == 1 && screen_mps_test_editor_open()
 			   && screen_mps_view() == SCREEN_MPS_VIEW_ADD
-			   && "the second press did not focus the field");
+			   && screen_mps_test_edit_field() == 1
+			   && "the settled press did not open the field under the sprite");
 		fe_pointer_off();
 		fe_step(); fe_tap(r.home);
 		assert(!screen_mps_test_editor_open() && screen_mps_view()==SCREEN_MPS_VIEW_ADD);
@@ -4754,14 +5080,22 @@ static void case_a9_1_destructive_needs_intent(void) {
 	fe_pointer_off(); /* the Remote is lowered: IR invalid */
 	fe_step();
 	fe_step();
+	/* UI01 r2 (R-UI01a P1-1): lowering the Remote returns the highlight to
+	 * the safe answer, so A now answers Cancel -- never the Delete the
+	 * pointer had armed. */
+	assert(screen_confirm_test_highlight() == SCREEN_CONFIRM_ANSWER_NO);
 	fe_tap(r.click);
-	assert(!fe_confirm_answered
+	assert(!(fe_confirm_answered && fe_confirm_answer)
 		   && "lowering the Remote and pressing A answered the DESTRUCTIVE "
 			  "button the pointer had armed");
-	/* The same screen, the same highlight: a D-pad user who MOVED there still
-	 * deletes with one press. */
-	fe_tap(r.left); /* Delete -> Cancel */
-	fe_tap(r.left); /* Cancel -> Delete, this time on purpose */
+	assert(fe_confirm_answered && !fe_confirm_answer);
+	/* A D-pad user who MOVES to Delete still deletes with one press. */
+	fe_confirm_answered = false;
+	screen_confirm_setup("Are you sure?", "forever", "Delete", "Cancel",
+						 SCREEN_CONFIRM_ANSWER_NO, fe_confirm_cb);
+	fe_open(&screen_confirm);
+	fe_step();
+	fe_tap(r.left); /* Cancel -> Delete, on purpose */
 	assert(screen_confirm_test_highlight() == SCREEN_CONFIRM_ANSWER_YES);
 	fe_tap(r.click);
 	assert(fe_confirm_answered && fe_confirm_answer
@@ -4776,9 +5110,15 @@ static void case_a9_1_destructive_needs_intent(void) {
 	fe_load_delete(&r, 3); /* World options -> Delete (Load contract) */
 	assert(fe_screen_last == &screen_confirm);
 	fe_current = &screen_confirm;
-	fe_pointer(yes_x, button_y);
+	{
+		/* UI card 01: aim at the typed card's own Delete button. */
+		struct gutil_button_bounds wy = screen_confirm_test_button(0);
+		fe_pointer((float)wy.x + 20.0F, (float)wy.y + 10.0F);
+	}
 	fe_step();
 	fe_step();
+	assert(screen_confirm_test_highlight() == SCREEN_CONFIRM_ANSWER_YES
+		   && "the aim missed the typed card's Delete button");
 	fe_pointer_off();
 	fe_step();
 	fe_tap(r.click);
@@ -4791,12 +5131,18 @@ static void case_a9_1_destructive_needs_intent(void) {
 	fe_servers(3);
 	fe_attach(FE_REMOTE);
 	fe_mps_content(&r);
-	fe_mps_action(&r, 4); /* Join, Direct, Add, Edit, Delete */
+	fe_mps_action(&r, 4); /* Server options -> Remove server */
 	assert(fe_screen_last == &screen_confirm);
 	fe_current = &screen_confirm;
-	fe_pointer(yes_x, button_y);
+	{
+		/* UI card 05: aim at the typed card's own Remove server button. */
+		struct gutil_button_bounds sy = screen_confirm_test_button(0);
+		fe_pointer((float)sy.x + 20.0F, (float)sy.y + 10.0F);
+	}
 	fe_step();
 	fe_step();
+	assert(screen_confirm_test_highlight() == SCREEN_CONFIRM_ANSWER_YES
+		   && "the aim missed the typed card's Remove server button");
 	fe_pointer_off();
 	fe_step();
 	fe_tap(r.click);
@@ -4829,7 +5175,6 @@ static void case_a9_2_background_click_changes_nothing(void) {
 		else if(views[k] == SCREEN_MPS_VIEW_DIRECT)
 			fe_mps_action(&r, 1); /* Direct Connect */
 		else {
-			fe_tap(r.up);
 			fe_tap(r.up);
 			fe_tap(r.click); /* the player-name editor */
 		}
@@ -4884,6 +5229,21 @@ static void case_connecting_cancel_is_ruled(enum fe_family fam) {
 	fe_open(&screen_multiplayer_connect_impl);
 	screen_mpc_test_set_state(FE_MPC_CONNECTING);
 	fe_screen_last = NULL;
+	if(fe_ir_armed) {
+		/* UI card 05, THE POINTER RULE: parked on blank space, A does not
+		 * cancel the connection. (The rig has no transport: an idle
+		 * CONNECTING frame falls to the error page, so the page is set again
+		 * for the frame of the pointer-off press.) */
+		fe_tap(r.click);
+		assert(fe_screen_last == NULL
+			   && screen_mpc_test_state() == FE_MPC_CONNECTING
+			   && "A cancelled with the pointer resting on blank space");
+		fe_pointer_off();
+		fe_step();
+		fe_step();
+		screen_mpc_test_set_state(FE_MPC_CONNECTING);
+		fe_screen_last = NULL;
+	}
 	fe_tap(r.click);
 	assert(fe_screen_last == &screen_title
 		   && "the connecting page's Cancel is not reachable by direction + "
@@ -4911,11 +5271,13 @@ static void fe_mps_read_edit(char* name, size_t name_cap, char* address,
 }
 
 static void fe_mps_open_name_field(const struct fe_roles* r) {
-	/* Edit opens on safe Back. The real parent ring reaches Address, then Name. */
-	fe_tap(r->up);
-	fe_step();
-	fe_tap(r->up);
-	fe_step();
+	/* UI card 05: the form opens on its name field. r2: a pointer that was
+	 * lowered on the form left the highlight on Back (the loss frame's safe
+	 * answer on every form), so walk UP to the name field from there. */
+	for(int n = 0; screen_mps_test_parent_focus() != 3 && n < 3; n++) {
+		fe_tap(r->up);
+		fe_step();
+	}
 	assert(screen_mps_test_parent_focus() == 3);
 	fe_tap(r->click);
 	fe_step();
@@ -4952,18 +5314,39 @@ static void case_mps_parent_field_done_cancel(enum fe_family fam) {
 	fe_mps_content(&r);
 	fe_mps_action(&r, 3);
 	assert(screen_mps_view() == SCREEN_MPS_VIEW_EDIT
-		   && screen_mps_test_parent_focus() == 2);
+		   && screen_mps_test_parent_focus() == 3);
 	fe_mps_read_edit(before_name, sizeof(before_name), before_addr, sizeof(before_addr));
 
-	/* Pointer-origin blank stays inert; the following directional route owns. */
+	/* UI card 05, THE POINTER RULE: with the pointer back on blank space A
+	 * opens nothing (the form's highlight is the name field); the D-pad + A
+	 * route below is the pointer-off one. */
 	if(fam == FE_REMOTE && fe_live_pointer) {
+		fe_pointer(FE_LIVE_X, FE_LIVE_Y);
+		fe_step();
+		fe_step();
 		fe_tap(r.click);
+		fe_step();
 		assert(screen_mps_view() == SCREEN_MPS_VIEW_EDIT
-			   && screen_mps_test_parent_focus() == 2
+			   && screen_mps_test_parent_focus() == 3
 			   && !screen_mps_test_editor_open());
+		fe_pointer_off();
+		fe_step();
+		fe_step();
 	}
 	fe_mps_open_name_field(&r);
 	size_t caret = screen_mps_test_editor_caret();
+	/* UI card 03 r2 (the maintainer's pointer rule, Sol R-UI03a P1-1): with a
+	 * live pointer ON screen (parked on blank) A types nothing in the keyboard;
+	 * its D-pad + A works once the pointer is off screen for a full frame. */
+	bool live = fe_ir_armed;
+	if(live) {
+		fe_tap(r.click);
+		fe_step();
+		assert(screen_mps_test_editor_caret() == caret
+			   && "A typed the D-pad key with the pointer on screen");
+		fe_pointer_off();
+		fe_step();
+	}
 	fe_tap(r.click); /* the selected real Letters key inserts 'q' */
 	fe_step();
 	assert(screen_mps_test_editor_caret() == caret + 1);
@@ -4973,9 +5356,13 @@ static void case_mps_parent_field_done_cancel(enum fe_family fam) {
 		   && draft_name[strlen(before_name)] == 'q'
 		   && !strcmp(draft_addr, before_addr));
 
-	/* Geometry-derived navigation reaches Cancel below the key grid, then Done. */
-	fe_osk_move_down_to(&r, OSK_FRONT_CANCEL);
+	/* Geometry-derived navigation reaches Done below the key grid (UI card 03:
+	 * Done | Back, Done on the left as locked), Back beside it, and Done again. */
+	fe_osk_move_down_to(&r, OSK_FRONT_DONE);
 	fe_tap(r.right);
+	fe_step();
+	assert(screen_mps_test_editor_target() == OSK_FRONT_CANCEL);
+	fe_tap(r.left);
 	fe_step();
 	assert(screen_mps_test_editor_target() == OSK_FRONT_DONE);
 	fe_hold(r.click);
@@ -4988,6 +5375,7 @@ static void case_mps_parent_field_done_cancel(enum fe_family fam) {
 	fe_step();
 	fe_mps_read_edit(draft_name, sizeof(draft_name), draft_addr, sizeof(draft_addr));
 	assert(draft_name[strlen(draft_name) - 1] == 'q');
+	if(live) fe_pointer(FE_LIVE_X, FE_LIVE_Y); /* r2: back on the parent */
 
 	/* Name -> Address -> Back -> Save; persistence happens only here. */
 	fe_tap(r.down); fe_step();
@@ -5005,11 +5393,18 @@ static void case_mps_parent_field_done_cancel(enum fe_family fam) {
 	fe_mps_read_edit(before_name, sizeof(before_name), before_addr, sizeof(before_addr));
 	assert(before_name[strlen(before_name) - 1] == 'q');
 	fe_mps_open_name_field(&r);
+	if(live) { /* r2: the keyboard's D-pad + A, pointer off screen */
+		fe_pointer_off();
+		fe_step();
+	}
 	fe_tap(r.click);
 	fe_step();
 	fe_mps_read_edit(draft_name, sizeof(draft_name), draft_addr, sizeof(draft_addr));
 	assert(strlen(draft_name) == strlen(before_name) + 1);
-	fe_osk_move_down_to(&r, OSK_FRONT_CANCEL);
+	fe_osk_move_down_to(&r, OSK_FRONT_DONE); /* UI card 03: Back is right of Done */
+	fe_tap(r.right);
+	fe_step();
+	assert(screen_mps_test_editor_target() == OSK_FRONT_CANCEL);
 	fe_hold(r.click);
 	fe_current->update(fe_current, FE_DT);
 	assert(!screen_mps_test_editor_open() && screen_mps_view() == SCREEN_MPS_VIEW_EDIT);
@@ -5043,46 +5438,40 @@ static void case_mps_parent_field_done_cancel(enum fe_family fam) {
  * the address into the Name field. */
 static void case_d3_editor_field_focus_moves_the_caret(void) {
 	struct fe_roles r = fe_roles_for(FE_REMOTE);
-	const float addr_x=320, addr_y=258;
+	const float addr_x=320, addr_y=244;
 
 	fe_servers(1);
 	fe_attach(FE_REMOTE);
 	fe_mps_content(&r);
-	fe_mps_action(&r, 3); /* DOWN off the single row into the strip, then Edit */
+	fe_mps_action(&r, 3); /* Server options -> Edit server */
 	assert(screen_mps_test_view() == FE_MPS_EDIT_SERVER);
-	/* Let the pointer choose Name, then reacquire over Address without
-	 * movement ownership. This remains a genuine focus-only press. */
+	/* The form opens on Name. UI card 05, THE POINTER RULE: the frame the
+	 * sprite comes back over Address carries A -- nothing happens, and the
+	 * keyboard still belongs to Name. */
 	fe_pointer(320,174); fe_step(); fe_step();
 	fe_pointer_off(); fe_step();
-	fe_pointer(addr_x,addr_y); fe_step();
 	assert(!screen_mps_test_editor_open());
 	assert(screen_mps_test_edit_field() == 0
 		   && !screen_mps_test_osk_writes_address());
 
-
 	fe_ui_sounds = 0;
-	fe_tap(r.click); /* the FOCUS-ONLY press */
-	assert(screen_mps_test_edit_field() == 1
-		   && "the focus-only press did not move the caret to Address");
-	assert(screen_mps_test_osk_writes_address()
-		   && "the caret moved but typing still landed in the OTHER field");
-	/* The pinned cost is UNCHANGED: the focus-only is still silent and still
-	 * opens nothing -- the ruling moved the caret, it did not add a sound or
-	 * promote the press to an activate. */
-	assert(!screen_mps_test_editor_open());
-	assert(fe_ui_sounds == 0
-		   && "the focus-only press started making a sound");
+	fe_pointer(addr_x,addr_y);
+	fe_tap(r.click); /* the arrival frame */
+	assert(!screen_mps_test_editor_open() && fe_ui_sounds == 0
+		   && "A opened a field on the frame the pointer reached it");
 	assert(screen_mps_test_view() == FE_MPS_EDIT_SERVER
-		   && "the focus-only press left the editor");
+		   && "the consumed press left the editor");
 
-	/* The SECOND press is the activate: it reaches the field action (the
-	 * click sound) and leaves the caret where the first press put it. */
+	/* One settled frame, then the press: it opens the ADDRESS field -- the
+	 * field under the sprite -- and typing lands there, never in Name. */
+	fe_step();
 	fe_step();
 	fe_tap(r.click);
 	assert(fe_ui_sounds == 1 && screen_mps_test_editor_open()
-		&& "the second press did not open the field keyboard");
+		&& "the settled press did not open the field keyboard");
 	assert(screen_mps_test_edit_field() == 1
-		   && screen_mps_test_osk_writes_address());
+		   && screen_mps_test_osk_writes_address()
+		   && "the keyboard opened on a different field than the one pressed");
 
 	/* Leave without saving. */
 	fe_pointer_off();
@@ -5095,9 +5484,11 @@ static void case_d3_editor_field_focus_moves_the_caret(void) {
 
 static void case_subeditor_save_is_ruled(void) {
 	struct fe_roles r = fe_roles_for(FE_REMOTE);
-	const float save_x=428, button_y=368;
+	/* UI card 05 (bAB2-fable-add.png): Save / Connect is the LEFT button. */
+	const float save_x=186, back_x=454, button_y=384;
 
-	/* ADD SERVER: a click on Save is a focus-only first. */
+	/* ADD SERVER: with empty fields Save is disabled; a rested press on it
+	 * reaches nothing. */
 	fe_servers(1);
 	fe_attach(FE_REMOTE);
 	fe_mps_content(&r);
@@ -5107,13 +5498,11 @@ static void case_subeditor_save_is_ruled(void) {
 	fe_step();
 	fe_step();
 	/* The DISCRIMINATOR is the click sound: this screen plays it exactly when
-	 * a press reaches the Save action [740c583 GuiScreen.mouseClicked]. Empty
-	 * fields make the save itself refuse, so the VIEW alone would pass for the
-	 * wrong reason. */
+	 * a press reaches an action [740c583 GuiScreen.mouseClicked]. */
 	fe_ui_sounds = 0;
 	fe_tap(r.click);
 	assert(fe_ui_sounds == 0 && screen_mps_view() == SCREEN_MPS_VIEW_ADD
-		   && "the first click on a sub-editor Save reached the action");
+		   && "a click on the disabled Save reached the action");
 	fe_step();
 	fe_tap(r.click);
 	assert(fe_ui_sounds == 0 && screen_mps_test_server_count()==1
@@ -5126,36 +5515,56 @@ static void case_subeditor_save_is_ruled(void) {
 		   && screen_mps_test_server_count() == 1
 		   && "Close on a sub-editor saved, or did not leave");
 
-	/* A valid pointer resting on Commit cannot override a Back ring press. */
+	/* THE POINTER RULE: the sprite rests on Save (enabled: Edit prefills both
+	 * fields) and the D-pad walks to the next button -- A saves (the rested
+	 * button) and never fires the D-pad's one; on its ARRIVAL frame it does
+	 * nothing. UI card 05 r2: on the Edit server form the button right of
+	 * Save is "Remove server" (form target 5), so this is the case that
+	 * matters most -- the D-pad's Remove must not fire. */
 	fe_servers(1); fe_attach(FE_REMOTE); fe_mps_content(&r);
 	fe_mps_action(&r,3);
-	fe_pointer(save_x,button_y); fe_step(); fe_step();
-	fe_tap(r.right); /* Commit -> Back, sprite remains on Commit */
+	fe_pointer(back_x,button_y); fe_step(); fe_step();
 	assert(screen_mps_test_parent_focus()==2);
+	fe_ui_sounds = 0;
+	fe_pointer(save_x,button_y);
+	fe_tap(r.click); /* arrival frame */
+	assert(fe_ui_sounds == 0 && screen_mps_view()==SCREEN_MPS_VIEW_EDIT
+		&& "Save fired on the frame the pointer reached it");
+	fe_step(); fe_step();
+	fe_tap(r.right); /* Save -> Remove server on the ring; the sprite stays on Save */
+	assert(screen_mps_test_parent_focus()==5);
+	fe_step();
+	fe_screen_last = NULL;
 	fe_tap(r.click);
-	assert(screen_mps_view()==SCREEN_MPS_VIEW_MAIN
-		&& screen_mps_test_server_count()==1);
+	assert(fe_ui_sounds == 1 && screen_mps_view()==SCREEN_MPS_VIEW_MAIN
+		&& screen_mps_test_server_count()==1 && fe_screen_last == NULL
+		&& "the rested Save did not save, or the D-pad's Remove server fired");
+	fe_pointer_off();
 
-	/* The player-name parent starts on safe Back; empty Save stays disabled. */
+	/* The player-name screen is the keyboard itself: with an empty name its
+	 * Done key is disabled, and a rested press on it reaches nothing. */
 	fe_attach(FE_REMOTE);
 	fe_mps_content(&r);
 	fe_tap(r.up);
-	fe_tap(r.up);
-	fe_tap(r.click); /* the name editor */
-	assert(screen_mps_view() == SCREEN_MPS_VIEW_NAME);
-	fe_pointer(save_x, button_y);
+	fe_tap(r.click); /* the name screen */
+	fe_step();
+	assert(screen_mps_view() == SCREEN_MPS_VIEW_NAME
+		   && screen_mps_test_editor_open());
+	fe_pointer(150.0F, 360.0F); /* card 03's Done key: left, y340-380 */
 	fe_step();
 	fe_step();
 	fe_ui_sounds = 0;
 	fe_tap(r.click);
+	fe_step();
 	assert(fe_ui_sounds == 0 && screen_mps_view() == SCREEN_MPS_VIEW_NAME
-		   && "the first click on the name editor's Save reached the action");
+		   && "a click on the name screen's disabled Done reached the action");
 	fe_pointer_off();
 	fe_tap(r.close);
+	fe_step();
 	assert(screen_mps_view() == SCREEN_MPS_VIEW_MAIN
-		   && "Close did not leave the name editor");
+		   && "Close did not leave the name screen");
 
-	/* DIRECT CONNECT, same shape. */
+	/* DIRECT CONNECT, same shape as Add: Connect is disabled while empty. */
 	fe_attach(FE_REMOTE);
 	fe_mps_content(&r);
 	fe_mps_action(&r, 1); /* Direct Connect */
@@ -5168,7 +5577,7 @@ static void case_subeditor_save_is_ruled(void) {
 	fe_tap(r.click);
 	assert(fe_ui_sounds == 0 && screen_mps_view() == SCREEN_MPS_VIEW_DIRECT
 		   && fe_screen_sets == 0
-		   && "the first click on Direct Connect reached the action");
+		   && "a click on the disabled Connect reached the action");
 	fe_pointer_off();
 	fe_tap(r.close);
 	assert(screen_mps_view() == SCREEN_MPS_VIEW_MAIN
@@ -5193,8 +5602,13 @@ static int fe_sworld_expected_focus(void) {
 		case FE_LW_TAB_JOIN: return SCREEN_SWORLD_FOCUS_TAB_JOIN;
 		case FE_LW_PREV: return SCREEN_SWORLD_FOCUS_PREV;
 		case FE_LW_NEXT: return SCREEN_SWORLD_FOCUS_NEXT;
-		case FE_LW_PLAY: return SCREEN_SWORLD_FOCUS_PLAY;
+		/* UI card 04: the left action without rows is Create a world (or
+		 * Retry), the drawn Back reports CANCEL. */
+		case FE_LW_PLAY: /* with rows it is the Play button (r20, call 2) */
+			return screen_sworld_row_count() > 0 ? SCREEN_SWORLD_FOCUS_PLAY
+												 : SCREEN_SWORLD_FOCUS_CREATE;
 		case FE_LW_OPTIONS: return SCREEN_SWORLD_FOCUS_OPTIONS;
+		case FE_LW_BACK: return SCREEN_SWORLD_FOCUS_CANCEL;
 		default: return SCREEN_SWORLD_FOCUS_NONE;
 	}
 }
@@ -5254,6 +5668,7 @@ static void case_walker_observers(enum fe_family fam) {
 		fe_open(&screen_select_world);
 		for(int f = 0; f < 8; f++)
 			fe_step();
+		fe_lw_lower(&r);
 		int before = screen_sworld_row_count();
 		fe_load_delete(&r, 3); /* World options -> Delete (Load contract) */
 		assert(fe_screen_last == &screen_confirm);
@@ -5277,11 +5692,13 @@ static void case_walker_observers(enum fe_family fam) {
 			   && "backing out of the delete confirm changed the row count");
 	}
 
-	/* Load: every header, row, pager and action observer names live focus. */
+	/* Load: every header, row and action observer names live focus (UI card
+	 * 04: no pager; Back reports CANCEL). */
 	fe_saves(6);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
 	for(int k = 0; k < 8; k++) fe_step();
+	fe_lw_lower(&r);
 	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_LIST);
 	fe_tap(r.up);
 	for(int k = 0; k < 3; k++) {
@@ -5289,16 +5706,17 @@ static void case_walker_observers(enum fe_family fam) {
 		fe_tap(r.right);
 	}
 	fe_tap(r.down);
-	fe_tap(r.page); /* page 2, row 4; Prev enabled */
+	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_LIST);
+	fe_tap(r.right); /* call 2: the row's RIGHT lands on Play, and the observer says so */
+	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_PLAY
+		   && screen_sworld_focus_target() == fe_sworld_expected_focus());
 	fe_tap(r.right);
-	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_PLAY);
-	fe_tap(r.up);
-	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_PREV);
-	fe_tap(r.click); /* page 1, Next enabled */
-	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_NEXT);
-	fe_tap(r.down);
-	assert(screen_sworld_focus_target() == fe_sworld_expected_focus());
+	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_OPTIONS
+		   && screen_sworld_focus_target() == fe_sworld_expected_focus());
 	fe_tap(r.right);
+	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_CANCEL
+		   && screen_sworld_focus_target() == fe_sworld_expected_focus());
+	fe_tap(r.left);
 	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_OPTIONS);
 	fe_tap(r.click);
 	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_MODAL_BACK);
@@ -5311,8 +5729,6 @@ static void case_walker_observers(enum fe_family fam) {
 	fe_saves(0);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
-	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_TAB_LOAD);
-	fe_tap(r.down);
 	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_CREATE);
 	/* Retry is an error action; a missing folder is now created successfully. */
 	fe_saves(0);
@@ -5320,8 +5736,6 @@ static void case_walker_observers(enum fe_family fam) {
 	assert(blocked_focus && fclose(blocked_focus) == 0);
 	fe_attach(fam);
 	fe_open(&screen_select_world);
-	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_TAB_LOAD);
-	fe_tap(r.down);
 	assert(screen_sworld_focus_target() == SCREEN_SWORLD_FOCUS_RETRY);
 	assert(remove(FE_SAVES_DIR) == 0);
 
@@ -5332,12 +5746,12 @@ static void case_walker_observers(enum fe_family fam) {
 	assert(screen_mps_view() == SCREEN_MPS_VIEW_MAIN);
 	assert(screen_mps_focus_target() == SCREEN_MPS_FOCUS_LIST
 		   && "the server list does not report itself as the focus");
-	fe_tap(r.up); /* Join header */
-	assert(screen_mps_focus_target() == fe_mps_expected_focus()
-		   && screen_mps_focus_target() == SCREEN_MPS_FOCUS_TAB_JOIN);
-	fe_tap(r.up); /* the player-name field */
+	fe_tap(r.up); /* the Player name row */
 	assert(screen_mps_focus_target() == fe_mps_expected_focus()
 		   && screen_mps_focus_target() == SCREEN_MPS_FOCUS_NAME);
+	fe_tap(r.up); /* the Join tab */
+	assert(screen_mps_focus_target() == fe_mps_expected_focus()
+		   && screen_mps_focus_target() == SCREEN_MPS_FOCUS_TAB_JOIN);
 	fe_tap(r.down);
 	fe_tap(r.down); /* back onto the list */
 	for(int k = 0; k < 3; k++)
@@ -5369,7 +5783,6 @@ static void case_walker_observers(enum fe_family fam) {
 	assert(screen_mps_view() == SCREEN_MPS_VIEW_DIRECT);
 	fe_attach(fam);
 	fe_mps_content(&r);
-	fe_tap(r.up);
 	fe_tap(r.up);
 	fe_tap(r.click); /* the name editor */
 	assert(screen_mps_view() == SCREEN_MPS_VIEW_NAME);
@@ -5421,7 +5834,7 @@ static void run_family(enum fe_family fam, bool remapped) {
 	case_d1_confirm_safe_answer_is_directional(fam);
 	case_nav_hint(fam);
 	case_reach_texture_packs(fam);
-	case_pack_row_selects_apply_applies(fam);
+	case_pack_row_uses_pack(fam);
 	case_pack_sound_category(fam);
 	case_pack_pending_row_stays_visible(fam);
 	case_pack_row_previews(fam);
@@ -5582,18 +5995,21 @@ static void case_focus_seam(void) {
 	}
 	fe_pointer_off();
 
-	/* Join's default header and selectable rows are never connection actions. */
+	/* UI card 05: the Join list opens ON the selected server and A joins it,
+	 * so the observer answers for the highlighted ROW -- and never without a
+	 * chosen player name (the press would park in the name screen). */
 	fe_servers(3); fe_attach(FE_REMOTE);
 	fe_open(&screen_multiplayer_setup_impl);
-	assert(!screen_mps_focus_is_join());
+	assert(screen_mps_test_focus() == MPS_FOCUS_LIST_ORD);
+	assert(!screen_mps_focus_is_join()); /* missing player name */
 	fe_pointer(2,40); fe_step(); fe_step();
 	fe_tap(r.click);
 	assert(!fe_screen_sets && !screen_mps_focus_is_join());
+	/* r3: lowering the Remote ends on Back; UP returns to the server. */
 	fe_pointer_off(); fe_step(); fe_tap(r.down);
+	assert(screen_mps_test_focus() == MPS_BUTTON_BACK_ORD);
+	fe_tap(r.up); fe_tap(r.down);
 	assert(!screen_mps_focus_is_join());
-	fe_tap(r.click); /* selected row -> explicit Join */
-	assert(screen_mps_test_focus() == MPS_BUTTON_JOIN_ORD);
-	assert(!screen_mps_focus_is_join()); /* missing player name */
 	char pending[CONFIG_MP_SERVER_ADDRESS_CAP];
 	fe_tap(r.click);
 	assert(screen_mps_test_view() == FE_MPS_EDIT_NAME
@@ -5601,74 +6017,99 @@ static void case_focus_seam(void) {
 
 	assert(config_set_string(&gstate.config_user,"mp.username","Tester"));
 	screen_multiplayer_connect=&screen_multiplayer_connect_impl;
-	/* Rejoin driver's continuous abstract press: on the real two-row screen,
-	 * DOWN enters retained row zero, then changing the held request to RIGHT
-	 * reaches Join without ever selecting row one. Keeping RIGHT asserted for
-	 * another frame must be inert until the driver's neutral gap. */
+	/* The rejoin driver (mp_play): the list opens on the retained row and the
+	 * observer says yes at once, so its ONE fresh press joins that endpoint
+	 * with no direction press at all. */
 	fe_servers(2); fe_attach(FE_REMOTE);
 	fe_open(&screen_multiplayer_setup_impl);
-	assert(screen_mps_test_selection() == 0 && screen_mps_test_focus() == 12);
-	fe_hold(r.down); fe_current->update(fe_current, FE_DT);
 	assert(screen_mps_test_selection() == 0
-		&& screen_mps_test_focus() == MPS_FOCUS_LIST_ORD);
-	fe_hold(r.right); fe_current->update(fe_current, FE_DT);
-	assert(screen_mps_test_selection() == 0
-		&& screen_mps_test_focus() == MPS_BUTTON_JOIN_ORD
-		&& "DOWN->RIGHT rejoin route changed the retained endpoint");
-	fe_hold(r.right); fe_current->update(fe_current, FE_DT);
-	assert(screen_mps_test_selection() == 0
-		&& screen_mps_test_focus() == MPS_BUTTON_JOIN_ORD);
-	fe_idle();
+		&& screen_mps_test_focus() == MPS_FOCUS_LIST_ORD
+		&& screen_mps_focus_is_join());
 	fe_tap(r.click);
 	assert(fe_screen_last == &screen_multiplayer_connect_impl
-		&& screen_mps_test_selection() == 0);
+		&& screen_mps_test_selection() == 0
+		&& !strcmp(config_read_string(&gstate.config_user,"mp.server",""),
+				   "10.0.0.1:25565"));
+	/* The driver's older DOWN-then-RIGHT walk (mp_play_map.h) is FAIL-SAFE on
+	 * this layout: DOWN highlights the next server, but the observer never
+	 * says yes on a frame that moved the highlight, and RIGHT then leaves the
+	 * list -- no other server is ever authorised. */
+	fe_servers(2); fe_attach(FE_REMOTE);
+	fe_open(&screen_multiplayer_setup_impl);
+	fe_hold(r.down); fe_current->update(fe_current, FE_DT);
+	assert(!screen_mps_focus_is_join()
+		&& "the observer authorised a join on the frame the highlight moved");
+	fe_hold(r.right); fe_current->update(fe_current, FE_DT);
+	assert(screen_mps_test_focus() == MPS_BUTTON_DIRECT_ORD
+		&& !screen_mps_focus_is_join());
+	fe_hold(r.right); fe_current->update(fe_current, FE_DT);
+	assert(screen_mps_test_focus() == MPS_BUTTON_DIRECT_ORD
+		&& !screen_mps_focus_is_join());
+	fe_idle();
+	fe_step();
+	assert(!screen_mps_focus_is_join() && !fe_screen_sets);
 
+	/* DOWN, a neutral frame, then the press: the NEXT server joins. */
 	fe_servers(3); fe_attach(FE_REMOTE); fe_mps_content(&r);
-	assert(!screen_mps_focus_is_join());
+	assert(screen_mps_focus_is_join());
 	fe_tap(r.down);
 	assert(!screen_mps_focus_is_join());
-	fe_tap(r.click);
+	fe_step();
 	assert(screen_mps_focus_is_join());
 	fe_tap(r.click);
-	assert(fe_screen_last == &screen_multiplayer_connect_impl);
+	assert(fe_screen_last == &screen_multiplayer_connect_impl
+		&& !strcmp(config_read_string(&gstate.config_user,"mp.server",""),
+				   "10.0.0.2:25565"));
 	/* Availability, other actions, empty list and editors cannot claim Join. */
 	fe_servers(3); fe_attach(FE_REMOTE); fe_mps_content(&r);
-	fe_mps_focus_action(&r,0);
 	screen_multiplayer_connect=NULL;
 	assert(!screen_mps_focus_is_join());
 	screen_multiplayer_connect=&screen_multiplayer_connect_impl;
-	fe_mps_focus_action(&r,1); assert(!screen_mps_focus_is_join());
+	assert(screen_mps_focus_is_join());
+	fe_mps_focus_action(&r,1); fe_step(); assert(!screen_mps_focus_is_join());
 	fe_mps_action(&r,2); assert(!screen_mps_focus_is_join());
 	fe_servers(0); fe_attach(FE_REMOTE); fe_mps_content(&r);
 	assert(!screen_mps_focus_is_join());
 
-	/* Directional intent remains valid over empty space; held A is not an edge. */
+	/* THE POINTER RULE: with the pointer on screen over empty space the
+	 * highlighted row is NOT joinable (no directional fallback). r3 (Astra
+	 * R-UI05b): lowering the Remote ends the highlight on Back, so it is not
+	 * joinable then either -- only after a fresh UP back onto the remembered
+	 * server. Held A is not an edge. */
 	fe_servers(3); fe_attach(FE_REMOTE); fe_mps_content(&r);
-	fe_mps_focus_action(&r,0);
 	fe_pointer(2,40); fe_step(); fe_step();
-	assert(screen_mps_focus_is_join());
+	assert(!screen_mps_focus_is_join());
+	fe_screen_sets=0; fe_tap(r.click); assert(!fe_screen_sets);
 	fe_pointer_off(); fe_step();
+	assert(screen_mps_test_focus() == MPS_BUTTON_BACK_ORD
+		&& !screen_mps_focus_is_join()
+		&& "a lowered Remote left a server row armed for A");
+	fe_step(); fe_tap(r.up); fe_step();
 	assert(screen_mps_focus_is_join());
 	fe_hold(r.click); assert(screen_mps_focus_is_join());
 	fe_hold(r.click); assert(!screen_mps_focus_is_join());
 	fe_idle(); fe_tap(r.click);
 	assert(fe_screen_last == &screen_multiplayer_connect_impl);
 
-	/* Pointer-owned Join stays inert over empty space, including IR flicker. */
+	/* The pointer resting ON the highlighted row is a join; IR flicker over
+	 * empty space never is. */
 	fe_servers(3); fe_attach(FE_REMOTE); fe_mps_content(&r);
 	fe_pointer(2,40); fe_step();
-	fe_pointer(238,388); fe_step(); fe_step();
+	fe_pointer(320,206); fe_step(); fe_step(); /* row 0, the highlighted one */
 	assert(screen_mps_focus_is_join());
 	fe_pointer(2,40); fe_step(); fe_step();
 	assert(!screen_mps_focus_is_join());
 	fe_flicker(20,true,2,40);
 	assert(!screen_mps_focus_is_join());
 	fe_screen_sets=0; fe_tap(r.click); assert(!fe_screen_sets);
-	/* A different row under the stationary pointer consumes the first press. */
-	fe_pointer(320,178); fe_step(); fe_step();
+	/* A different row under the resting pointer: the first press only selects
+	 * it; the observer says yes for it afterwards. */
+	fe_pointer(320,254); fe_step(); fe_step();
 	assert(!screen_mps_focus_is_join());
 	fe_tap(r.click);
 	assert(screen_mps_test_selection()==1 && !fe_screen_sets);
+	fe_step();
+	assert(screen_mps_focus_is_join());
 	fe_pointer(2,40); fe_step(); fe_step();
 	assert(!screen_mps_focus_is_join());
 	fe_tap(r.click); assert(!fe_screen_sets);
@@ -5871,12 +6312,12 @@ static void case_title_play_fresh_entry(enum fe_family fam) {
 		   fe_family_name[fam]);
 }
 
-/* THE FIVE ROWS' HIT BOUNDS (ui-build-1026 T03: (160, 166 + 48 * i, 320, 44)
- * in 640x480). gutil_button_hit is lower-inclusive / upper-exclusive, so each
- * row is probed at its four INSIDE edges (x 160 and 479, y top and top + 45 --
- * the 44th pixel, which is what pins the 44 px height) plus its centre, and
- * at one pixel PAST each edge (x 159 and 480, y top - 1 and top + 44) plus the
- * far side of the 4 px gap below it. Inside: the pointer owns focus on its
+/* THE FIVE ROWS' HIT BOUNDS (TITLE-Q: (160, 176 + 48 * i, 320, 40) in
+ * 640x480). gutil_button_hit is lower-inclusive / upper-exclusive, so each
+ * row is probed at its four INSIDE edges (x 160 and 479, y top and top + 39 --
+ * the 40th pixel, which is what pins the 40 px height) plus its centre, and
+ * at one pixel PAST each edge (x 159 and 480, y top - 1 and top + 40) plus the
+ * far side of the 8 px gap below it. Inside: the pointer owns focus on its
  * first valid frame, the highlight is that row, and one press does that row's
  * action -- which is also the four-row reachability proof by pointer:
  * Play game -> Select World, Texture packs -> Texture Packs, Options ->
@@ -5901,13 +6342,13 @@ static void case_title_row_geometry(void) {
 
 	for(int row = 0; row < FE_TB_COUNT; row++) {
 		struct fe_rect b = fe_title_row(row);
-		assert(b.x == 160 && b.y == 166 + 48 * row && b.w == 320 && b.h == 44);
+		assert(b.x == 160 && b.y == 176 + 48 * row && b.w == 320 && b.h == 40);
 		const float cx = (float)(b.x + b.w / 2), cy = (float)(b.y + b.h / 2);
 		const float inside[][2] = {
 			{(float)b.x, cy},             /* left edge, inclusive */
 			{(float)(b.x + b.w - 1), cy}, /* last column inside */
 			{cx, (float)b.y},             /* top edge, inclusive */
-			{cx, (float)(b.y + b.h - 1)}, /* the 44th pixel row */
+			{cx, (float)(b.y + b.h - 1)}, /* the 40th pixel row */
 			{cx, cy},
 		};
 		const float outside[][2] = {
@@ -5915,7 +6356,7 @@ static void case_title_row_geometry(void) {
 			{(float)(b.x + b.w), cy}, /* the exclusive right edge */
 			{cx, (float)(b.y - 1)},   /* one above: the gap, or above row 0 */
 			{cx, (float)(b.y + b.h)}, /* the exclusive bottom edge */
-			{cx, (float)(b.y + b.h + 3)}, /* the far side of the 4 px gap */
+			{cx, (float)(b.y + b.h + 7)}, /* the far side of the 8 px gap */
 		};
 
 		for(size_t k = 0; k < sizeof(inside) / sizeof(inside[0]); k++) {

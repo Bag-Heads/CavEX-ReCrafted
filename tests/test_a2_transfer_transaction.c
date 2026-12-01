@@ -91,6 +91,7 @@
  * All cases are RED by construction until SERVER_TRANSFER_API exists
  * (server_transfer.h); registered WILL_FAIL per case. */
 #include "support/owner_swap_harness.h"
+#include "support/test_source_path.h" /* CCACHE-FILEPATH: fixtures via CW_SOURCE_DIR */
 
 #include "entity/entity.h"
 #include "entity/monsters_object.h"
@@ -98,11 +99,21 @@
 #include "network/portal_teleporter.h"
 #include "network/client_admission.h"
 #include "network/region_archive.h"
+#include "network/ckpt_undo.h"
 #include "cNBT/nbt.h"
 #include "network/client_world_payload.h"
 #include "game/client_world_context.h"
+#include "game/gui/screen_load_world.h" /* lworld_failed_heading */
 
+#include <dirent.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zlib.h>
+#include "platform/hw_telemetry.h"
+#include "game/hw_run.h"
+#include "game/split_portal_quit_core.h"
 
 #ifndef SERVER_TRANSFER_API
 int main(int argc, char** argv) {
@@ -482,9 +493,16 @@ static void case_death_respawn(void) {
 	}
 	check(items_in_nether > 0 && items_in_ow == 0,
 		  "the death-world drops stay in the Nether (never relocated to slot 0)");
-	for(unsigned i = 0; i < MAX_STEPS && s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE; i++)
+	/* NETHER-DEATH-CKPT: this fixture has a durable level, so a Nether death
+	 * in slot 1 is now the journaled death transaction: the press prepares
+	 * and drops; its deferred step (the next update's tick top, under
+	 * death_world_evict, no world switch phase) checkpoints and rehomes the
+	 * fresh body. Settled = no switch, no deferred death step, no journal. */
+	for(unsigned i = 0; i < MAX_STEPS && (s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE
+										  || s->death_world_evict); i++)
 		tick(s);
-	check(s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE && !server_transfer_active(s),
+	check(s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE && !server_transfer_active(s)
+			  && !s->death_world_evict && !s->death_drop_active,
 		  "the respawn transaction settled");
 	check(world_of(s, &s->player) == &s->worlds[0]
 			  && s->player.dimension == WORLD_DIM_OVERWORLD && s->player.health > 0,
@@ -1944,6 +1962,253 @@ static struct lr_trace lr_drive(struct server_local* s, uint32_t id,
 	tr.prepared_unviewed = lr_ready.unviewed;
 	return tr;
 }
+/* B4 N0: real admitted P2, natural portal dwell, ordinary queued quit.
+ * The accepted A2 request precedes HOLD by one update. Unload must reply
+ * without destroying that transaction; client READY/COMMIT remain real. */
+static unsigned s4_begins, s4_refusals;
+static uint32_t s4_begin_tick, s4_begin_ms;
+extern uint32_t g_srv_sim_ticks;
+static char s4_server_rows[16][900];
+static unsigned s4_server_count;
+static bool s4_server_sink(const char* line, void* user) {
+	(void)user;
+	if(!strstr(line, "\"event\":\"split_portal_quit_server\"")
+	   && !strstr(line, "\"event\":\"split_portal_quit_server_diag\"")) return true;
+	assert(strlen(line) < 900 && s4_server_count < 16);
+	strcpy(s4_server_rows[s4_server_count++], line);
+	puts(line);
+	return true;
+}
+static void s4_capture_rows(void) {
+	/* Native telemetry writes the actual observer packets to stdout. */
+	FILE* tape = tmpfile();
+	assert(tape);
+	fflush(stdout);
+	int saved = dup(fileno(stdout));
+	assert(saved >= 0 && dup2(fileno(tape), fileno(stdout)) >= 0);
+	bool pumped = hw_telemetry_portal_quit_pump();
+	fflush(stdout);
+	assert(dup2(saved, fileno(stdout)) >= 0);
+	close(saved);
+	assert(pumped);
+	rewind(tape);
+	char line[1024];
+	while(fgets(line, sizeof line, tape)) {
+		line[strcspn(line, "\r\n")] = 0;
+		assert(s4_server_sink(line, NULL));
+	}
+	fclose(tape);
+}
+static unsigned s4_field(const char* line, const char* key) {
+	char needle[80];
+	snprintf(needle, sizeof needle, "\"%s\":", key);
+	const char* at = strstr(line, needle);
+	assert(at && "S4 diagnostic must include the complete unload predicate");
+	return (unsigned)strtoul(at + strlen(needle), NULL, 10);
+}
+static const char* s4_row(const char* marker, unsigned* next) {
+	char needle[80];
+	snprintf(needle, sizeof needle, "\"marker\":\"%s\"", marker);
+	for(; *next < s4_server_count; (*next)++) {
+		const char* row = s4_server_rows[*next];
+		if(strstr(row, needle)) { (*next)++; return row; }
+	}
+	assert(false && "S4 must retain begun/barrier/COMMIT/CLOSE/INPUT_READY/Retry in order");
+	return NULL;
+}
+static void s4_check_predicate(const char* row) {
+	const char* fields[] = {"world_switch_phase", "death_world_evict", "has_pos",
+		"finished_loading", "input_ack_pending", "actor_inert", "transfer_open",
+		"a2w_host_presentation", "input_ready_epoch", "unload_rejected"};
+	for(unsigned i = 0; i < sizeof fields / sizeof fields[0]; i++)
+		(void)s4_field(row, fields[i]);
+	unsigned rejected = s4_field(row, "world_switch_phase") != SERVER_WORLD_SWITCH_IDLE
+		|| s4_field(row, "death_world_evict")
+		|| (s4_field(row, "has_pos") && !s4_field(row, "finished_loading"))
+		|| s4_field(row, "input_ack_pending")
+		|| s4_field(row, "actor_inert") || s4_field(row, "transfer_open");
+	assert(s4_field(row, "unload_rejected") == rejected);
+	(void)s4_field(row, "a2w_host_presentation");
+}
+static void s4_observer(const struct client_rpc* call, void* user) {
+	lr_observer(call, user);
+	if(call->type == CRPC_BEGIN_WORLD_SWITCH) {
+		s4_begins++;
+		s4_begin_tick = __atomic_load_n(&g_srv_sim_ticks, __ATOMIC_RELAXED);
+		s4_begin_ms = hw_telemetry_portal_quit_up_ms();
+	}
+	if(call->type == CRPC_RETURN_INGAME) s4_refusals++;
+}
+static void s4_read_b4_n0(void) {
+	char path[1024];
+	TEST_SOURCE_PATH(path, "tests/fixtures/robotfix_b4/b4_s4_n0/telemetry.ndjson.gz");
+	gzFile tape = gzopen(path, "rb");
+	assert(tape);
+	char line[16384];
+	bool threshold=false, confirm=false, unload=false;
+	while(gzgets(tape, line, sizeof line)) {
+		if(strstr(line,"\"marker\":\"dwell_trigger\"")) {
+			assert(strstr(line,"\"observed_remaining\":0")); threshold=true;
+		}
+		if(strstr(line,"\"marker\":\"confirm_sent\"")) {
+			assert(threshold && strstr(line,"\"tick\":439")); confirm=true;
+		}
+		if(strstr(line,"\"marker\":\"unload_seen\"")) {
+			assert(confirm && strstr(line,"\"switch\":\"not_begun\"")
+				&& strstr(line,"\"switch_begin_up_ms\":0")); unload=true;
+		}
+	}
+	assert(gzclose(tape)==Z_OK && threshold && confirm && unload);
+}
+static float s4_previous_sample;
+static bool s4_threshold_inside_drain;
+static void s4_rpc_sample(struct server_local* s, const struct server_rpc* call) {
+	if(call->type != SRPC_HOTBAR_SLOT) return;
+	float progress;
+	assert(!hw_telemetry_portal_quit_snapshot(&progress));
+	assert(progress == s4_previous_sample);
+	if(s->player.time_in_portal == 1.0f) {
+		assert(progress < 1.0f); /* current dwell is NOT published mid-drain */
+		s4_threshold_inside_drain = true;
+	}
+}
+static void case_s4_portal_quit(int target, unsigned delay_updates) {
+	s4_read_b4_n0();
+	/* Explicit N=0 is the existing strict-race regression, not a new default.
+	 * Optional argv[2:3] reproduce other dwell targets and measure delayed
+	 * confirmation from the completed dwell snapshot using real updates.
+	 * RetroMCP EntityPlayerSP.onLivingUpdate adds 0.0125F until >=1.0F;
+	 * use the real server's completed dwell snapshot, not a seeded latch. */
+	struct hw_run_config cfg;
+	char err[128];
+	char target_arg[16];
+	snprintf(target_arg, sizeof target_arg, "%d", target);
+	char* args[] = {"cavex", "--cw-tel-host", "pull",
+		"--cw-profile", "split_portal_quit_4m",
+		"--cw-portal-remaining-ticks", target_arg};
+	assert(hw_run_parse_args(&cfg, 5, args, err, sizeof err));
+	assert(cfg.portal_remaining_ticks == 2);
+	assert(hw_run_parse_args(&cfg, 7, args, err, sizeof err));
+	struct spq_core race;
+	spq_core_init(&race, cfg.portal_remaining_ticks);
+	struct server_local* s = two_world_fixture();
+	assert(clin_world_payloads_enabled() && s->guest_actor && s->guest_gameplay);
+	body_stand_at(s->guest_actor, s->player.x + 8.0, s->player.z);
+	assert(hw_telemetry_init(&(struct hw_telemetry_config){.enabled=true,
+		.run_id="s4_native", .profile="split_portal_quit_4m", .host="pull",
+		.port=39017, .pull=true}));
+	clin_test_set_consume_observer(s4_observer, NULL);
+	s->paused = false;
+	s->portal_demo_defer = 1;
+	server_local_test_rpc_done_hook = s4_rpc_sample;
+	for(unsigned i=0; !race.requested; i++) {
+		assert(i < 200);
+		assert(!hw_telemetry_portal_quit_snapshot(&s4_previous_sample));
+		assert(svin_rpc_send(&(struct server_rpc){.type=SRPC_HOTBAR_SLOT,
+			.payload.hotbar_slot.slot=0}));
+		tick(s); client_acks_marker(s);
+		float completed;
+		assert(!hw_telemetry_portal_quit_snapshot(&completed));
+		assert(completed == s->player.time_in_portal);
+		(void)spq_core_step(&race, (struct spq_observation){
+			.remaining = spq_remaining_ticks(completed),
+			.tick = __atomic_load_n(&g_srv_sim_ticks, __ATOMIC_RELAXED),
+			.up_ms = hw_telemetry_portal_quit_up_ms()});
+	}
+	server_local_test_rpc_done_hook = NULL;
+	printf("S4_TRIGGER target=%d observed_remaining=%d travel_requested=%d tick=%u\n",
+		cfg.portal_remaining_ticks, spq_remaining_ticks(s->player.time_in_portal),
+		s->player.portal_travel_requested,
+		__atomic_load_n(&g_srv_sim_ticks, __ATOMIC_RELAXED));
+	for(unsigned offset = 0; offset <= delay_updates; offset++) {
+		float progress;
+		bool switching = hw_telemetry_portal_quit_snapshot(&progress);
+		printf("S4_WINDOW offset_updates=%u tick=%u up_ms=%u remaining=%d "
+			"travel_requested=%d switch_started=%d transfer_open=%d\n",
+			offset, __atomic_load_n(&g_srv_sim_ticks, __ATOMIC_RELAXED),
+			hw_telemetry_portal_quit_up_ms(), spq_remaining_ticks(progress),
+			s->player.portal_travel_requested, switching, s->transfer[0].open);
+		if(offset == delay_updates) break;
+		thread_msleep(2); /* distinguish real instants, never rewrite clocks */
+		tick(s); client_acks_marker(s);
+	}
+	bool switch_before_confirm = hw_telemetry_portal_quit_snapshot(NULL);
+	fflush(stdout);
+	uint32_t confirm_tick = __atomic_load_n(&g_srv_sim_ticks, __ATOMIC_RELAXED);
+	uint32_t confirm_ms = hw_telemetry_portal_quit_up_ms();
+	gstate.players[0].pause.open = gstate.players[0].pause.host = true;
+	gstate.players[0].pause.exit_pending = true;
+	assert(svin_rpc_send(&(struct server_rpc){.type=SRPC_UNLOAD_WORLD}));
+	thread_msleep(2); /* real later scheduler instant, no rewritten clocks */
+	tick(s);
+	printf("S4_QUIT target=%d delay_updates=%u confirm=%u/%u refusal=%u "
+		"switch_before_confirm=%d\n", target, delay_updates, confirm_tick,
+		confirm_ms, s4_refusals, switch_before_confirm);
+	assert(!switch_before_confirm && "S4: strict gate requires confirm before server switch");
+	assert(s4_refusals == 1 && "S4: queued quit must refuse the accepted pre-HOLD transfer");
+	assert(s4_threshold_inside_drain);
+	assert(s->player.has_pos && s->guest_actor && s->transfer[0].open);
+	assert(gstate.players[0].pause.exit_failed && !gstate.players[0].pause.exit_pending);
+	uint32_t id = s->transfer[0].id;
+	struct lr_trace tr = lr_drive(s, id, ACTOR_SLOT_HOST);
+	assert(tr.final == SERVER_TRANSFER_COMMITTED && tr.saw_ready && tr.core_before_commit);
+	assert(s4_begins == 1 && s4_begin_tick > confirm_tick && s4_begin_ms > confirm_ms);
+	printf("S4_REAL_SPLIT confirm=%u/%u BEGIN=%u/%u refusal=%u COMMIT=%u guest_dim=%d\n",
+		confirm_tick, confirm_ms, s4_begin_tick, s4_begin_ms, s4_refusals,
+		id, s->guest_actor->dimension);
+	assert(s->guest_actor->dimension == WORLD_DIM_OVERWORLD);
+	assert(gstate.players[0].pause.exit_failed); /* survives actual stamped RESET */
+	run_ticks(s, 200);
+	clin_update_drain();
+	assert(!s->input_ack_pending && !s->a2w_host_presentation);
+	/* Real later Save/Retry: retain the entire transcript before pumping. */
+	assert(svin_rpc_send(&(struct server_rpc){.type=SRPC_UNLOAD_WORLD}));
+	tick(s);
+	assert(!s->player.has_pos && !s->guest_actor);
+	s4_capture_rows();
+	unsigned next = 0;
+	const char* seen = s4_row("unload_seen", &next);
+	assert(strstr(seen, "\"switch\":\"begun\""));
+	(void)s4_row("unload_dropped_at_barrier", &next);
+	const char* committed = s4_row("host_transfer_commit", &next);
+	const char* closed = s4_row("host_transfer_close", &next);
+	const char* accepted = s4_row("input_ready_accept", &next);
+	const char* released = s4_row("input_ready_release", &next);
+	const char* retry = s4_row("unload_seen", &next);
+	assert(strstr(retry, "\"switch\":\"not_begun\""));
+	const char* diagnostic[] = {committed, closed, accepted, released};
+	for(unsigned i = 0; i < 4; i++) {
+		s4_check_predicate(diagnostic[i]);
+		assert(s4_field(diagnostic[i], "request_id") == id);
+		assert(s4_field(diagnostic[i], "up_ms") >= s4_field(i ? diagnostic[i-1] : seen, "up_ms"));
+		assert(s4_field(diagnostic[i], "seq") > s4_field(i ? diagnostic[i-1] : seen, "seq"));
+	}
+	assert(s4_field(committed, "transfer_open") == 1);
+	assert(s4_field(closed, "transfer_open") == 0);
+	assert(s4_field(accepted, "input_ready_epoch") != 0);
+	assert(s4_field(accepted, "input_ready_epoch") == s4_field(accepted, "input_ack_pending"));
+	assert(s4_field(released, "input_ready_epoch") == s4_field(accepted, "input_ready_epoch"));
+	assert(s4_field(released, "input_ack_pending") == 0);
+	assert(s4_field(released, "a2w_host_presentation") == 0);
+	assert(s4_field(released, "unload_rejected") == 0);
+	assert(s4_field(retry, "up_ms") >= s4_field(released, "up_ms"));
+	assert(s4_server_count >= 7); /* old four-slot transcript loses the Retry */
+	/* A session teardown must NOT retain either player's stale failure. */
+	gstate.players[1].pause = (struct local_pause){.open=true, .exit_failed=true};
+	clin_process(&(struct client_rpc){.type=CRPC_WORLD_RESET});
+	assert(!gstate.players[0].pause.open && !gstate.players[0].pause.exit_failed);
+	assert(!gstate.players[1].pause.open && !gstate.players[1].pause.exit_failed);
+	/* Retry already discarded the routed world. Reopen the saved fixture before
+	 * the shared teardown, which requires a created world to discard. */
+	string_t reload;
+	string_init_set_str(reload, split_path);
+	assert(server_local_load_world_impl(s, reload));
+	string_clear(reload);
+	s->player.finished_loading = true;
+	teardown(s);
+	hw_telemetry_shutdown();
+}
+
 static void case_landing_real(void) {
 	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
 	struct server_local* s = two_world_fixture();
@@ -2743,6 +3008,9 @@ static void case_a2w_walk(void) {
 		ne_evicted = s->a2w_evicted[1];
 		ne_unloads = aw_unloads[1];
 	}
+	/* Exercise inbox/save backpressure inside a fresh batch window. The
+	 * explicit 40-tick seam checks below own publication timing. */
+	s->save_batch_ticks = 0;
 	uint32_t journal_before[24], journal_after[24];
 	struct client_rpc filler = {.type = CRPC_TRANSFER_HOLD,
 		.payload.transfer_hold = {.actor_slot = 2}};
@@ -3360,6 +3628,898 @@ static void case_departed_owner_restore(bool host_remains) {
 	teardown(s);
 }
 
+/* ===== ROLLBACK-RESTORE-STUCK (Sol R118 P1) ================================
+ * A held rollback's RESTORING had no bound: a source column that never loads
+ * (or a destination trim that never saves) kept the actor frozen, the host's
+ * respawn refused and the partner's queued travel starved, forever. Each case
+ * reaches RESTORING through the production fault path (a live actor), then
+ * drives server_transfer_step itself (no near pass can re-send the probed
+ * column behind its back), with the PC-only restore failure seam:
+ *   restore_stuck_outer  persistent SOURCE_LOAD on an outer source column:
+ *                        Tier A closes the rollback with radius 1 right after
+ *                        SERVER_TRANSFER_RESTORE_DEGRADE_TICKS stalls
+ *   restore_transient    50 failures then OK: full radius, no tier
+ *   restore_dst_save     persistent DST_SAVE: Tier B terminal once at
+ *                        DEGRADE + TERMINAL stalls; the card is untouched
+ *   restore_stuck_core   persistent SOURCE_LOAD in the 3x3 core: no Tier A;
+ *                        Tier B waits for an armed autosave sweep, then fires
+ *   restore_split_host   the HOST is the stuck actor: the guest is never
+ *                        frozen; its queued travel runs once Tier A closes */
+static unsigned rs_load_failed;
+static char rs_reason[64];
+static void rs_consumed(const struct client_rpc* rpc, void* user) {
+	if(rpc->type == CRPC_LOAD_FAILED) {
+		rs_load_failed++;
+		snprintf(rs_reason, sizeof(rs_reason), "%.*s",
+				 (int)sizeof(rpc->payload.load_failed_reason) - 1,
+				 rpc->payload.load_failed_reason);
+	}
+	consumed(rpc, user);
+}
+static int rs_name_cmp(const void* a, const void* b) {
+	return strcmp((const char*)a, (const char*)b);
+}
+/* FNV-1a over every path and byte under `dir`: the whole card. */
+static uint64_t rs_card_hash(const char* dir, uint64_t h) {
+	enum { NAME = 160, MAX = 512 };
+	DIR* d = opendir(dir);
+	if(!d)
+		return h;
+	char (*names)[NAME] = malloc(sizeof(char[NAME]) * MAX);
+	size_t n = 0;
+	struct dirent* e;
+	while(names && (e = readdir(d)) && n < MAX)
+		if(strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+			snprintf(names[n++], NAME, "%s", e->d_name);
+	closedir(d);
+	if(!names)
+		return h;
+	qsort(names, n, NAME, rs_name_cmp);
+	for(size_t i = 0; i < n; i++) {
+		char path[1024];
+		snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+		for(const char* c = names[i]; *c; c++)
+			h = (h ^ (uint8_t)*c) * UINT64_C(1099511628211);
+		struct stat st;
+		if(stat(path, &st) != 0)
+			continue;
+		if(S_ISDIR(st.st_mode)) {
+			h = rs_card_hash(path, h);
+			continue;
+		}
+		FILE* f = fopen(path, "rb");
+		int ch;
+		while(f && (ch = fgetc(f)) != EOF)
+			h = (h ^ (uint8_t)ch) * UINT64_C(1099511628211);
+		if(f)
+			fclose(f);
+	}
+	free(names);
+	return h;
+}
+static uint64_t rs_card(void) {
+	return rs_card_hash(split_path, UINT64_C(14695981039346656037));
+}
+static unsigned rs_region_ops;
+static void rs_trace(int op, const char* path, uint64_t a, uint64_t b) {
+	(void)op; (void)path; (void)a; (void)b;
+	__atomic_fetch_add(&rs_region_ops, 1, __ATOMIC_SEQ_CST);
+}
+static void rs_step(struct server_local* s) {
+	server_transfer_step(s);
+	clin_update_drain();
+}
+/* The production rollback reaches RESTORING for a LIVE actor, then the
+ * staged destination columns are reclaimed (unless `keep_dst`). */
+static struct server_transfer_txn* rs_reach_restoring(struct server_local* s,
+	struct server_player* actor, uint32_t* id, bool keep_dst) {
+	const uint8_t slot = actor == &s->player ? ACTOR_SLOT_HOST : ACTOR_SLOT_GUEST;
+	server_transfer_test_fault(SERVER_TRANSFER_FAULT_TELEPORTER);
+	check(server_transfer_request(s, actor, WORLD_DIM_NETHER, id)
+			  == SERVER_TRANSFER_OK, "stuck restore: real request accepted");
+	s->paused = false;
+	for(unsigned i = 0; i < MAX_STEPS
+		&& s->transfer[slot].state != SERVER_TRANSFER_RESTORING; i++) {
+		tick(s);
+		client_acks_marker(s);
+	}
+	server_transfer_test_fault(SERVER_TRANSFER_FAULT_NONE);
+	struct server_transfer_txn* t = &s->transfer[slot];
+	bool ok = t->open && t->state == SERVER_TRANSFER_RESTORING && t->hold_sent;
+	check(ok, "stuck restore: production fault reaches held rollback restoration");
+	if(!ok)
+		return NULL;
+	if(!keep_dst) {
+		struct server_world* dst = &s->worlds[t->dst_slot];
+		for(unsigned i = 0; i < MAX_STEPS && dict_server_chunks_size(dst->chunks); i++)
+			rs_step(s);
+		check(!dict_server_chunks_size(dst->chunks) && t->open
+				  && t->state == SERVER_TRANSFER_RESTORING,
+			  "stuck restore: destination reclaim completes, still RESTORING");
+	}
+	return t;
+}
+/* Every resident ring column counts as published except (dx, dz), which is
+ * left exactly as a column the restore must load and send again. */
+static void rs_unsend(struct server_local* s, struct server_transfer_txn* t,
+					  int dx0, int dz0) {
+	struct server_world* src = &s->worlds[t->src_slot];
+	const int r = t->restore_radius;
+	w_coord_t cx = t->source_cx + dx0, cz = t->source_cz + dz0;
+	(void)split_populate(s, cx, cz);
+	check(server_world_light_drain(src), "stuck restore: source light settled");
+	for(int dz = -r; dz <= r; dz++)
+		for(int dx = -r; dx <= r; dx++) {
+			struct server_chunk* q = dict_server_chunks_get(src->chunks,
+				S_CHUNK_ID(t->source_cx + dx, t->source_cz + dz));
+			if(q)
+				q->sent = true;
+		}
+	struct server_chunk* sc = dict_server_chunks_get(src->chunks, S_CHUNK_ID(cx, cz));
+	check(sc != NULL, "stuck restore: the probed source column is resident");
+	if(sc) {
+		sc->sent = false;
+		sc->a2w_pub_stage = 0;
+		sc->a2w_sign_cursor = 0;
+		sc->a2w_entity_after_id = 0;
+	}
+}
+/* Steps while the transaction is RESTORING and no terminal fired. */
+static unsigned rs_run(struct server_local* s, uint32_t id, unsigned max) {
+	unsigned n = 0;
+	for(; n < max && server_transfer_state_of(s, id) == SERVER_TRANSFER_RESTORING
+		&& !s->load_failure_terminal; n++)
+		rs_step(s);
+	return n;
+}
+static void rs_end_hold(struct server_local* s, struct server_transfer_txn* t) {
+	for(unsigned i = 0; i < 64 && (t->hold_end_pending || t->landing_cancel_pending); i++)
+		rs_step(s);
+}
+
+static void case_restore_stuck_outer(void) {
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(rs_consumed, NULL);
+	struct server_player* g = s->guest_actor;
+	const uint64_t inv0 = inventory_hash(g);
+	uint32_t id = 0;
+	struct server_transfer_txn* t = rs_reach_restoring(s, g, &id, false);
+	if(!t) {
+		teardown(s);
+		return;
+	}
+	const unsigned radius = t->restore_radius;
+	check(radius > 1, "stuck restore: the restored ring is wider than the 3x3 core");
+	rs_unsend(s, t, -(int)radius, -(int)radius);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, UINT_MAX);
+	unsigned n = rs_run(s, id, SERVER_TRANSFER_RESTORE_DEGRADE_TICKS - 1);
+	printf("stuck outer: radius %u, %u steps, state %d, stall %u cause 0x%02x\n",
+		   radius, n, (int)server_transfer_state_of(s, id),
+		   (unsigned)t->restore_stall_ticks, (unsigned)t->restore_stall_cause);
+	check(n == SERVER_TRANSFER_RESTORE_DEGRADE_TICKS - 1
+			  && server_transfer_state_of(s, id) == SERVER_TRANSFER_RESTORING
+			  && t->restore_stall_ticks == SERVER_TRANSFER_RESTORE_DEGRADE_TICKS - 1
+			  && t->restore_stall_cause == SERVER_TRANSFER_STALL_SRC_LOAD,
+		  "stuck outer: one step before the bound it still restores, every step a counted stall");
+	check(server_transfer_actor_frozen(s, g), "stuck outer: the actor is held while restoring");
+	unsigned more = rs_run(s, id, 50);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, 0);
+	printf("stuck outer: closed after %u more steps, state %d, radius %u\n", more,
+		   (int)server_transfer_state_of(s, id), (unsigned)t->restore_radius);
+	check(server_transfer_state_of(s, id) == SERVER_TRANSFER_ROLLED_BACK
+			  && !server_transfer_active(s) && more <= 2,
+		  "Tier A: the rollback finishes right at the bound (ROLLED_BACK)");
+	check(t->restore_radius == 1, "Tier A: the restored-source END carries radius 1 (the core)");
+	check(!s->load_failure_terminal && rs_load_failed == 0, "Tier A: no terminal, play continues");
+	rs_end_hold(s, t);
+	check(!server_transfer_actor_frozen(s, g), "Tier A: the actor is released (not frozen)");
+	check(inventory_hash(g) == inv0 && server_local_world_of(s, g) == &s->worlds[0],
+		  "Tier A: the actor stays in its source world with its items unchanged");
+	check(!server_transfer_active(s),
+		  "Tier A: no open transfer refuses the host's respawn any more");
+	teardown(s);
+}
+
+static void case_restore_transient(void) {
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(rs_consumed, NULL);
+	uint32_t id = 0;
+	struct server_transfer_txn* t = rs_reach_restoring(s, s->guest_actor, &id, false);
+	if(!t) {
+		teardown(s);
+		return;
+	}
+	const unsigned radius = t->restore_radius;
+	rs_unsend(s, t, -(int)radius, -(int)radius);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, 50);
+	unsigned n = rs_run(s, id, SERVER_TRANSFER_RESTORE_DEGRADE_TICKS - 1);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, 0);
+	printf("transient: closed after %u steps, state %d, radius %u -> %u\n", n,
+		   (int)server_transfer_state_of(s, id), radius, (unsigned)t->restore_radius);
+	check(server_transfer_state_of(s, id) == SERVER_TRANSFER_ROLLED_BACK
+			  && n < SERVER_TRANSFER_RESTORE_DEGRADE_TICKS - 1,
+		  "transient: the restore recovers inside the bound");
+	check(t->restore_radius == radius, "transient: the full ring is restored (no Tier A)");
+	check(!s->load_failure_terminal && rs_load_failed == 0, "transient: no terminal");
+	teardown(s);
+}
+
+static void case_restore_dst_save(void) {
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(rs_consumed, NULL);
+	uint32_t id = 0;
+	struct server_transfer_txn* t = rs_reach_restoring(s, s->guest_actor, &id, true);
+	if(!t) {
+		teardown(s);
+		return;
+	}
+	struct server_world* dst = &s->worlds[t->dst_slot];
+	/* The teleporter fault can stop PREPARE before it staged a column; stage
+	 * one destination column the way PREPARE does (a resident backing). */
+	if(!dict_server_chunks_size(dst->chunks)) {
+		struct server_chunk* staged = NULL;
+		(void)server_world_load_chunk(dst, 0, 0, &staged);
+	}
+	printf("dst save: %zu staged destination columns\n",
+		   (size_t)dict_server_chunks_size(dst->chunks));
+	check(dict_server_chunks_size(dst->chunks) > 0,
+		  "dst save: staged destination columns remain to trim");
+	const unsigned radius = t->restore_radius;
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_DST_SAVE, UINT_MAX);
+	const uint64_t card0 = rs_card();
+	const unsigned bound = SERVER_TRANSFER_RESTORE_DEGRADE_TICKS
+		+ SERVER_TRANSFER_RESTORE_TERMINAL_TICKS;
+	unsigned n = rs_run(s, id, bound - 1);
+	printf("dst save: %u steps, state %d, stall %u cause 0x%02x, terminal %d\n", n,
+		   (int)server_transfer_state_of(s, id), (unsigned)t->restore_stall_ticks,
+		   (unsigned)t->restore_stall_cause, (int)s->load_failure_terminal);
+	check(n == bound - 1 && !s->load_failure_terminal
+			  && t->restore_stall_cause == SERVER_TRANSFER_STALL_DST_SAVE
+			  && t->restore_radius == radius,
+		  "dst save: no tier before the terminal bound (a write stall is never degraded)");
+	/* R138 P1: the terminal falls on an autosave-due REAL update with dirty
+	 * source chunks; nothing may reach the card in that update or after. */
+	s->autosave_ticks = 600;
+	s->autosave_timer = 599;
+	{
+		unsigned dirty = 0;
+		struct server_world* src = &s->worlds[t->src_slot];
+		dict_server_chunks_it_t it;
+		for(dict_server_chunks_it(it, src->chunks);
+			!dict_server_chunks_end_p(it) && dirty < 12; dict_server_chunks_next(it)) {
+			dict_server_chunks_ref(it)->value.modified = true;
+			dirty++;
+		}
+	}
+	rs_region_ops = 0;
+	region_archive_test_trace(rs_trace);
+	tick(s);
+	n++;
+	printf("dst save: terminal %d after %u steps, %u LOAD_FAILED \"%s\"\n",
+		   (int)s->load_failure_terminal, n, rs_load_failed, rs_reason);
+	check(s->load_failure_terminal && n == bound,
+		  "Tier B: the session stops behind the terminal barrier at the bound");
+	check(rs_load_failed == 1
+			  && !strcmp(rs_reason, SERVER_TRANSFER_RESTORE_TERMINAL_REASON)
+			  && gstate.world_load_failed,
+		  "Tier B: one CRPC_LOAD_FAILED with the save-card reason reaches the client");
+	printf("dst save: card heading \"%s\"\n", lworld_failed_heading());
+	check(!strcmp(lworld_failed_heading(), "Could not continue the world"),
+		  "Tier B: the mid-play card is headed \"Could not continue the world\"");
+	const uint64_t card1 = rs_card();
+	for(unsigned i = 0; i < 200; i++)
+		tick(s);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_DST_SAVE, 0);
+	for(unsigned i = 0; i < 20; i++)
+		tick(s);
+	region_archive_test_trace(NULL);
+	printf("dst save: %u region-file operations from the terminal update on\n",
+		   rs_region_ops);
+	check(rs_region_ops == 0,
+		  "Tier B: zero region writes from the terminal (autosave-due) update on");
+	check(rs_load_failed == 1, "Tier B: the terminal is published once");
+	check(card0 == card1 && card1 == rs_card(),
+		  "Tier B: the card keeps its last whole state (byte-identical, nothing saved after)");
+	teardown(s);
+}
+
+static void case_restore_stuck_core(void) {
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(rs_consumed, NULL);
+	uint32_t id = 0;
+	struct server_transfer_txn* t = rs_reach_restoring(s, s->guest_actor, &id, false);
+	if(!t) {
+		teardown(s);
+		return;
+	}
+	const unsigned radius = t->restore_radius;
+	rs_unsend(s, t, 0, 0);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, UINT_MAX);
+	const unsigned bound = SERVER_TRANSFER_RESTORE_DEGRADE_TICKS
+		+ SERVER_TRANSFER_RESTORE_TERMINAL_TICKS;
+	unsigned n = rs_run(s, id, bound - 1);
+	printf("stuck core: %u steps, stall %u cause 0x%02x, radius %u\n", n,
+		   (unsigned)t->restore_stall_ticks, (unsigned)t->restore_stall_cause,
+		   (unsigned)t->restore_radius);
+	check(n == bound - 1 && !s->load_failure_terminal
+			  && t->restore_stall_cause
+				 == (SERVER_TRANSFER_STALL_SRC_LOAD | SERVER_TRANSFER_STALL_CORE)
+			  && t->restore_radius == radius,
+		  "stuck core: no Tier A when the actor's own core is missing");
+	/* A read-side stall lets an armed autosave sweep finish first. */
+	s->autosave_sweep = true;
+	n += rs_run(s, id, 8);
+	check(!s->load_failure_terminal && rs_load_failed == 0,
+		  "Tier B (read side): it waits while an autosave sweep is armed");
+	s->autosave_sweep = false;
+	n += rs_run(s, id, 4);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, 0);
+	printf("stuck core: terminal %d after %u steps, %u LOAD_FAILED\n",
+		   (int)s->load_failure_terminal, n, rs_load_failed);
+	check(s->load_failure_terminal && rs_load_failed == 1
+			  && !strcmp(rs_reason, SERVER_TRANSFER_RESTORE_TERMINAL_REASON),
+		  "Tier B (read side): the terminal follows as soon as the sweep is done");
+	teardown(s);
+}
+
+/* R138 P1: a partner in the destination sheds columns more often than every
+ * 1200 ticks (here: one staged destination column every 100 steps). Those
+ * trims are not source progress: Tier A still fires at the bound. */
+static void case_restore_partner_shedding(void) {
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(rs_consumed, NULL);
+	uint32_t id = 0;
+	struct server_transfer_txn* t = rs_reach_restoring(s, s->guest_actor, &id, false);
+	if(!t) {
+		teardown(s);
+		return;
+	}
+	struct server_world* dst = &s->worlds[t->dst_slot];
+	const unsigned radius = t->restore_radius;
+	rs_unsend(s, t, -(int)radius, -(int)radius);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, UINT_MAX);
+	unsigned n = 0, staged = 0;
+	while(n < SERVER_TRANSFER_RESTORE_DEGRADE_TICKS + 100
+		  && server_transfer_state_of(s, id) == SERVER_TRANSFER_RESTORING) {
+		if(n % 100 == 50) {
+			struct server_chunk* sc = NULL;
+			if(server_world_load_chunk(dst, 2000 + (w_coord_t)staged, 2000, &sc) && sc)
+				staged++;
+		}
+		n += rs_run(s, id, 1);
+	}
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, 0);
+	printf("shedding: %u destination columns shed, state %d after %u steps, radius %u\n",
+		   staged, (int)server_transfer_state_of(s, id), n, (unsigned)t->restore_radius);
+	check(staged >= 10, "shedding: the destination shed a column every 100 steps");
+	check(server_transfer_state_of(s, id) == SERVER_TRANSFER_ROLLED_BACK
+			  && t->restore_radius == 1
+			  && n <= SERVER_TRANSFER_RESTORE_DEGRADE_TICKS + 2,
+		  "shedding: destination trims are not progress; Tier A fires at the bound");
+	teardown(s);
+}
+
+/* R138 P2: an outer column whose CHUNK the client accepted (sign sidecar
+ * still owed) stalls until Tier A. The rollback must release that partial
+ * publication so the ordinary near pass can stream the column again. */
+static void case_restore_partial_outer(void) {
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(rs_consumed, NULL);
+	uint32_t id = 0;
+	struct server_transfer_txn* t = rs_reach_restoring(s, s->guest_actor, &id, false);
+	if(!t) {
+		teardown(s);
+		return;
+	}
+	struct server_world* src = &s->worlds[t->src_slot];
+	const int r = t->restore_radius;
+	const w_coord_t cx = t->source_cx - r, cz = t->source_cz - r;
+	rs_unsend(s, t, -r, -r);
+	struct te_store signs = server_world_tile_store(src);
+	int row = te_store_claim_free(&signs, TE_KIND_SIGN, cx * CHUNK_SIZE, 70,
+								  cz * CHUNK_SIZE);
+	check(row >= 0, "partial: a sign sidecar is staged in the outer column");
+	if(row >= 0) {
+		memset(s->sign_texts[row], ' ', SIGN_SIZE);
+		s->sign_texts[row][0] = 'P';
+	}
+	struct client_rpc filler = {.type = CRPC_TRANSFER_HOLD,
+		.payload.transfer_hold = {.actor_slot = 2}};
+	bool filled = true;
+	for(unsigned i = 0; i < 15; i++)
+		filled &= clin_try_rpc_send(&filler);
+	check(filled, "partial: one inbox token left for the CHUNK");
+	server_transfer_step(s);
+	struct server_chunk* sc = dict_server_chunks_get(src->chunks, S_CHUNK_ID(cx, cz));
+	check(sc && sc->a2w_pub_stage == 1 && !sc->sent,
+		  "partial: CHUNK accepted, its sign sidecar still owed");
+	clin_update_drain();
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, UINT_MAX);
+	unsigned n = rs_run(s, id, SERVER_TRANSFER_RESTORE_DEGRADE_TICKS + 4);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, 0);
+	sc = dict_server_chunks_get(src->chunks, S_CHUNK_ID(cx, cz));
+	printf("partial: state %d after %u steps, radius %u, column stage %d sent %d\n",
+		   (int)server_transfer_state_of(s, id), n, (unsigned)t->restore_radius,
+		   sc ? (int)sc->a2w_pub_stage : -1, sc ? (int)sc->sent : -1);
+	check(server_transfer_state_of(s, id) == SERVER_TRANSFER_ROLLED_BACK
+			  && t->restore_radius == 1,
+		  "partial: Tier A closes the rollback");
+	check(sc && sc->a2w_pub_stage == 0 && !sc->sent,
+		  "partial: Tier A released the partial publication (UNLOAD, cursor cleared)");
+	check(server_transfer_source_stream_allowed(src, cx, cz),
+		  "partial: the ordinary near pass may stream the column again");
+	rs_end_hold(s, t);
+	for(unsigned i = 0; i < 400 && !(sc && sc->sent); i++) {
+		tick(s);
+		client_acks_marker(s);
+		sc = dict_server_chunks_get(src->chunks, S_CHUNK_ID(cx, cz));
+	}
+	printf("partial: after ordinary streaming stage %d sent %d\n",
+		   sc ? (int)sc->a2w_pub_stage : -1, sc ? (int)sc->sent : -1);
+	check(sc && sc->sent, "partial: the ordinary near pass streams the column again");
+	teardown(s);
+}
+
+/* R139 P1: the same partial outer column (CHUNK accepted, sign owed), but the
+ * client inbox is full and NEVER drains: the sign send stalls (SRC_SEND) and
+ * Tier A's UNLOAD is refused on every step. Tier B must still end it at the
+ * terminal bound. */
+static void case_restore_partial_inbox(void) {
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(rs_consumed, NULL);
+	uint32_t id = 0;
+	struct server_transfer_txn* t = rs_reach_restoring(s, s->guest_actor, &id, false);
+	if(!t) {
+		teardown(s);
+		return;
+	}
+	struct server_world* src = &s->worlds[t->src_slot];
+	const int r = t->restore_radius;
+	const w_coord_t cx = t->source_cx - r, cz = t->source_cz - r;
+	rs_unsend(s, t, -r, -r);
+	struct te_store signs = server_world_tile_store(src);
+	int row = te_store_claim_free(&signs, TE_KIND_SIGN, cx * CHUNK_SIZE, 70,
+								  cz * CHUNK_SIZE);
+	check(row >= 0, "partial inbox: a sign sidecar is staged in the outer column");
+	if(row >= 0) {
+		memset(s->sign_texts[row], ' ', SIGN_SIZE);
+		s->sign_texts[row][0] = 'Q';
+	}
+	struct client_rpc filler = {.type = CRPC_TRANSFER_HOLD,
+		.payload.transfer_hold = {.actor_slot = 2}};
+	bool filled = true;
+	for(unsigned i = 0; i < 15; i++)
+		filled &= clin_try_rpc_send(&filler);
+	check(filled, "partial inbox: one inbox token left for the CHUNK");
+	server_transfer_step(s); /* CHUNK accepted; the inbox is now full */
+	struct server_chunk* sc = dict_server_chunks_get(src->chunks, S_CHUNK_ID(cx, cz));
+	check(sc && sc->a2w_pub_stage == 1 && !sc->sent,
+		  "partial inbox: CHUNK accepted, its sign sidecar still owed");
+	check(!clin_try_rpc_send(&filler), "partial inbox: the client inbox is full");
+	const unsigned bound = SERVER_TRANSFER_RESTORE_DEGRADE_TICKS
+		+ SERVER_TRANSFER_RESTORE_TERMINAL_TICKS;
+	unsigned n = 0;
+	/* never drained: server_transfer_step alone */
+	for(; n < bound + 50 && !s->load_failure_terminal
+		  && server_transfer_state_of(s, id) == SERVER_TRANSFER_RESTORING; n++)
+		server_transfer_step(s);
+	printf("partial inbox: %u steps, state %d, stall %u cause 0x%02x, radius %u, "
+		   "terminal %d\n", n, (int)server_transfer_state_of(s, id),
+		   (unsigned)t->restore_stall_ticks, (unsigned)t->restore_stall_cause,
+		   (unsigned)t->restore_radius, (int)s->load_failure_terminal);
+	check(t->restore_stall_cause == SERVER_TRANSFER_STALL_SRC_SEND
+			  && t->restore_radius == (unsigned)r,
+		  "partial inbox: an outer SRC_SEND stall whose UNLOAD never fits (no Tier A)");
+	check(s->load_failure_terminal && t->restore_stall_ticks == bound && n <= bound,
+		  "partial inbox: Tier B still ends the session at the terminal bound");
+	/* The card waits in the server's pending ring (kept across the
+	 * publication stop) until the client reads again. */
+	clin_update_drain();
+	(void)clin_rpc_flush_pending();
+	clin_update_drain();
+	check(rs_load_failed == 1, "partial inbox: one CRPC_LOAD_FAILED once the client reads");
+	teardown(s);
+}
+
+/* B32 combined case: another terminal (NETHER-DEATH-CKPT style: the flag and
+ * a sticky light stop, its own card already published) is already set while
+ * a restore is stuck and an autosave is due. Tier B's early return and its
+ * terminal must change nothing: the session stays stopped, no second card,
+ * no tier, nothing reaches the card. */
+static void case_restore_after_terminal(void) {
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(rs_consumed, NULL);
+	uint32_t id = 0;
+	struct server_transfer_txn* t = rs_reach_restoring(s, s->guest_actor, &id, false);
+	if(!t) {
+		teardown(s);
+		return;
+	}
+	const int r = t->restore_radius;
+	rs_unsend(s, t, -r, -r);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, UINT_MAX);
+	(void)rs_run(s, id, 100);
+	const unsigned stall0 = t->restore_stall_ticks;
+	/* the other branch's terminal, as its barrier leaves the session */
+	s->load_failure_terminal = true;
+	s->light_stop_published = true;
+	server_world_stop_simulation(&s->worlds[0], SERVER_LIGHT_FAULT_CHECKPOINT_JOURNAL);
+	s->autosave_ticks = 600;
+	s->autosave_timer = 599;
+	unsigned dirty = 0;
+	dict_server_chunks_it_t it;
+	for(dict_server_chunks_it(it, s->worlds[0].chunks);
+		!dict_server_chunks_end_p(it) && dirty < 12; dict_server_chunks_next(it)) {
+		dict_server_chunks_ref(it)->value.modified = true;
+		dirty++;
+	}
+	const uint64_t card0 = rs_card();
+	rs_region_ops = 0;
+	region_archive_test_trace(rs_trace);
+	for(unsigned i = 0; i < SERVER_TRANSFER_RESTORE_DEGRADE_TICKS
+			+ SERVER_TRANSFER_RESTORE_TERMINAL_TICKS + 100; i++)
+		tick(s);
+	region_archive_test_trace(NULL);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, 0);
+	printf("after terminal: state %d stall %u -> %u, %u region ops, %u LOAD_FAILED, "
+		   "terminal %d stopped %d\n", (int)server_transfer_state_of(s, id), stall0,
+		   (unsigned)t->restore_stall_ticks, rs_region_ops, rs_load_failed,
+		   (int)s->load_failure_terminal, (int)server_local_light_stopped(s));
+	check(s->load_failure_terminal && server_local_light_stopped(s),
+		  "after terminal: the session stays stopped");
+	check(server_transfer_state_of(s, id) == SERVER_TRANSFER_RESTORING
+			  && t->restore_stall_ticks == stall0 && rs_load_failed == 0,
+		  "after terminal: no restore step, no tier, no second card");
+	check(rs_region_ops == 0 && card0 == rs_card(),
+		  "after terminal: nothing reaches the card (autosave due, chunks dirty)");
+	teardown(s);
+}
+
+/* COMB-TERMINAL: both first-fault orders in the same two-world session.
+ * Respawn admission serializes against any open transfer. For death-first,
+ * retain a real RESTORING image, finish that rollback normally, then replay
+ * its stale step after the real death terminal. No terminal flags are faked.
+ * Ordinary updates must stay stopped; the explicit transfer steps exercise
+ * Tier B's own idempotence even behind that outer update barrier.
+ * RESPAWN-TERMINAL-GUARD (R144 P2b), `closed`: rollback-first, but the
+ * transfer no longer holds the M4 respawn check after Tier B (a stand-in for
+ * a future Tier B that closes it; today's Tier B keeps it open). The stopped
+ * RPC drain already drops a real SRPC_RESPAWN, so the respawn entry point is
+ * called directly: its own terminal check must refuse with no side effect. */
+static void case_restore_death_terminal(bool death_first, bool closed) {
+	struct server_local* s = two_world_fixture();
+	host_travels(s);
+	for(unsigned i = 0; i < 10; i++) {
+		tick(s);
+		client_acks_marker(s);
+	}
+	struct server_world* nether = world_of(s, &s->player);
+	check(nether == &s->worlds[1] && nether->dimension == WORLD_DIM_NETHER
+			  && s->player.finished_loading,
+		  "combined: loaded Nether host, Overworld guest");
+	s->player.inventory.items[INVENTORY_SLOT_MAIN] = mark_item;
+	s->player.has_bed_spawn = false;
+	check(server_local_test_checkpoint_live_world(s, "unload"),
+		  "combined: initial inventory and level.dat saved");
+	uint32_t id = 0;
+	struct server_transfer_txn* t = rs_reach_restoring(s, s->guest_actor, &id, true);
+	if(!t || failures) {
+		teardown(s);
+		return;
+	}
+	rs_unsend(s, t, 0, 0); /* core stall cannot degrade through Tier A */
+	check(t->job == NULL, "combined: RESTORING image owns no teleporter job");
+	if(failures) {
+		teardown(s);
+		return;
+	}
+	struct server_transfer_txn restoring = *t;
+	if(death_first) {
+		check(rs_run(s, id, MAX_STEPS) < MAX_STEPS
+				  && server_transfer_state_of(s, id) == SERVER_TRANSFER_ROLLED_BACK,
+			  "combined: real rollback closes before death admission");
+		rs_end_hold(s, t);
+		check(!server_transfer_active(s), "combined: no transfer blocks respawn");
+		check(server_local_set_player_health(s, 0) && s->player.health <= 0,
+			  "combined: host dies in the slot-1 Nether");
+		struct server_rpc respawn = {.type = SRPC_RESPAWN};
+		host_send(s, &respawn);
+		check(s->death_drop_active && s->death_world_evict,
+			  "combined: real journaled death transaction starts");
+	}
+	/* Observe just the terminals, after setup's WORLD_RESET traffic. */
+	rs_load_failed = 0;
+	rs_reason[0] = 0;
+	gstate.world_loaded = true;
+	clin_test_set_consume_observer(rs_consumed, NULL);
+	const unsigned bound = SERVER_TRANSFER_RESTORE_DEGRADE_TICKS
+		+ SERVER_TRANSFER_RESTORE_TERMINAL_TICKS;
+	if(death_first) {
+		for(unsigned i = 0; i < 400 && !s->load_failure_terminal; i++) {
+			server_local_test_ckpt_fault(3);
+			tick(s);
+		}
+		server_local_test_ckpt_fault(0);
+		check(s->load_failure_terminal && !s->death_world_evict
+				  && nether->light_fault_reason == SERVER_LIGHT_FAULT_DEATH_TRANSACTION
+				  && !s->worlds[0].light_fault_accounted,
+			  "combined: death retries reach the real NDC terminal first");
+		/* Replay the captured transaction and its unsent core column. */
+		*t = restoring;
+		struct server_chunk* sc = dict_server_chunks_get(s->worlds[t->src_slot].chunks,
+			S_CHUNK_ID(t->source_cx, t->source_cz));
+		check(sc != NULL, "combined: rollback source core remains resident");
+		if(sc) sc->sent = false;
+	}
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, UINT_MAX);
+	if(!death_first)
+		check(rs_run(s, id, bound + 1) == bound && s->load_failure_terminal,
+			  "combined: rollback reaches real Tier B first");
+	printf("combined first card: count=%u reason=\"%s\" heading=\"%s\"\n",
+		rs_load_failed, rs_reason, lworld_failed_heading());
+	check(rs_load_failed == 1
+			  && !strcmp(rs_reason, death_first
+				  ? "Could not continue the world (death save)"
+				  : SERVER_TRANSFER_RESTORE_TERMINAL_REASON)
+			  && !strcmp(lworld_failed_heading(), "Could not continue the world"),
+		  "combined: exactly one first-terminal card with the continue-world heading");
+	struct server_world_light_stats stop0, stop1;
+	server_world_light_stats(&stop0);
+	const uint64_t card0 = rs_card();
+	uint32_t level0 = 0, level1 = 0;
+	bool missing = false;
+	check(ckpt_undo_file_crc(string_get_cstr(s->level.file_name), &level0, &missing)
+			  && !missing, "combined: level.dat baseline exists");
+	const uint64_t time0 = s->world_time;
+	const uint32_t tick0 = s->worlds[0].current_tick, tick1 = nether->current_tick;
+	s->autosave_ticks = 1;
+	s->autosave_timer = 0;
+	/* Dirty both worlds so an escaped autosave has actual work to write. */
+	for(unsigned slot = 0; slot < 2; slot++) {
+		dict_server_chunks_it_t it;
+		for(dict_server_chunks_it(it, s->worlds[slot].chunks);
+			!dict_server_chunks_end_p(it); dict_server_chunks_next(it))
+			dict_server_chunks_ref(it)->value.modified = true;
+	}
+	rs_region_ops = 0;
+	region_archive_test_trace(rs_trace);
+	if(death_first) {
+		for(unsigned i = 0; i < bound + 2; i++) rs_step(s);
+		check(t->state == SERVER_TRANSFER_RESTORING && t->restore_stall_ticks >= bound
+				  && (t->restore_stall_cause & SERVER_TRANSFER_STALL_CORE),
+			  "combined: stale rollback reaches Tier B after NDC terminal");
+	} else {
+		check(server_local_set_player_health(s, 0) && s->player.health <= 0,
+			  "combined: late Nether host death delivered after Tier B");
+		struct server_rpc respawn = {.type = SRPC_RESPAWN};
+		host_send(s, &respawn);
+		if(closed) {
+			const bool open0 = s->transfer[0].open, open1 = s->transfer[1].open;
+			s->transfer[0].open = s->transfer[1].open = false;
+			check(!server_transfer_active(s)
+					  && s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE
+					  && s->player.has_pos && s->player.finished_loading
+					  && world_of(s, &s->player) == nether && s->level.data
+					  && !string_empty_p(s->level_name),
+				  "closed: only the terminal stands between the press and a "
+				  "journaled Nether death");
+			const bool owned = server_local_respawn_request(s);
+			printf("closed: respawn_request=%d preparing=%d evict=%d active=%d "
+				   "journal=%d attempts=%u slot=%u\n", (int)owned,
+				   (int)s->death_slot_preparing, (int)s->death_world_evict,
+				   (int)s->death_drop_active, (int)(s->death_drop_journal != NULL),
+				   (unsigned)s->death_slot_attempts, (unsigned)s->death_drop_slot);
+			check(!owned, "closed: respawn after the terminal is refused (RETRY path)");
+			check(!s->death_slot_preparing && !s->death_world_evict
+					  && !s->death_drop_active && !s->death_drop_journal
+					  && s->death_slot_attempts == 0 && s->death_drop_slot == 0
+					  && s->player.health <= 0,
+				  "closed: the refusal sets no death flag and keeps the host dead");
+			s->transfer[0].open = open0;
+			s->transfer[1].open = open1;
+		}
+	}
+	for(unsigned i = 0; i < 30; i++) {
+		s->autosave_timer = 0;
+		tick(s);
+	}
+	region_archive_test_trace(NULL);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, 0);
+	server_world_light_stats(&stop1);
+	check(rs_load_failed == 1, "combined: no second CRPC_LOAD_FAILED card");
+	check(stop1.faults == stop0.faults,
+		  "combined: rollback stop does not run again after the first terminal");
+	check(s->load_failure_terminal && server_local_light_stopped(s)
+			  && s->worlds[0].simulation_stopped && nether->simulation_stopped
+			  && s->world_time == time0 && s->worlds[0].current_tick == tick0
+			  && nether->current_tick == tick1,
+		  "combined: both worlds stay stopped over 30 autosave-due ticks");
+	check(rs_region_ops == 0 && rs_card() == card0
+			  && ckpt_undo_file_crc(string_get_cstr(s->level.file_name), &level1, &missing)
+			  && !missing && level1 == level0,
+		  "combined: zero region operations, level.dat and whole card unchanged");
+	if(!death_first) {
+		char path[256];
+		struct stat st;
+		snprintf(path, sizeof(path), "%s/death_drops.dat", split_path);
+		check(!s->death_drop_active && !s->death_drop_journal
+				  && !s->death_slot_preparing && !s->death_world_evict
+				  && s->death_slot_attempts == 0 && stat(path, &st) != 0,
+			  "combined: late death starts no transaction or death journal");
+		snprintf(path, sizeof(path), "%s/%s", split_path, CKPT_UNDO_NAME);
+		check(stat(path, &st) != 0, "combined: late death creates no checkpoint journal");
+	}
+	printf("combined %s: LOAD_FAILED=%u region_ops=%u stops=%u->%u level_crc=%08x->%08x "
+		"restore_stall=%u cause=0x%02x\n",
+		death_first ? "death-first" : "rollback-first", rs_load_failed, rs_region_ops,
+		stop0.faults, stop1.faults, level0, level1,
+		(unsigned)t->restore_stall_ticks, (unsigned)t->restore_stall_cause);
+	teardown(s);
+}
+
+/* RESP-P2 (R153 review): the RESPAWN-TERMINAL-GUARD conditions one at a time,
+ * for both respawn entries. `nether` false: the host dies in the routed
+ * Overworld (server_local_respawn_request's own path). `nether` true: the
+ * host dies in the durable slot-1 Nether (the request hands over to
+ * server_local_respawn_nether_slot, which repeats the guard). mode 0 is the
+ * control (neither condition: the respawn is owned), 1 sets ONLY
+ * load_failure_terminal (no simulation stopped), 2 stops ONLY one simulation
+ * (stopped at the Overworld; the stop may cover the session's other world too;
+ * load_failure_terminal stays clear). No tick runs between
+ * the condition and the press, so nothing else can turn one into the other.
+ * A refusal must leave no death flag, no journal and an unchanged card. */
+static void case_respawn_guard(bool nether, int mode) {
+	struct server_local* s = two_world_fixture();
+	if(nether) {
+		host_travels(s);
+		for(unsigned i = 0; i < 10; i++) {
+			tick(s);
+			client_acks_marker(s);
+		}
+	}
+	struct server_world* died_in = world_of(s, &s->player);
+	check(died_in == &s->worlds[nether ? 1 : 0]
+			  && died_in->dimension == (nether ? WORLD_DIM_NETHER : WORLD_DIM_OVERWORLD)
+			  && s->player.finished_loading && s->player.has_pos,
+		  "guard: host loaded in the death world");
+	s->player.inventory.items[INVENTORY_SLOT_MAIN] = mark_item;
+	s->player.has_bed_spawn = false;
+	check(server_local_test_checkpoint_live_world(s, "unload"),
+		  "guard: inventory and level.dat saved");
+	check(server_local_set_player_health(s, 0) && s->player.health <= 0,
+		  "guard: host dies");
+	check(!server_transfer_active(s)
+			  && s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE
+			  && s->player.has_pos && s->player.finished_loading
+			  && world_of(s, &s->player) == died_in && s->level.data
+			  && !string_empty_p(s->level_name)
+			  && !s->load_failure_terminal && !server_local_light_stopped(s),
+		  "guard: nothing else stands between the press and a respawn");
+	if(failures) {
+		teardown(s);
+		return;
+	}
+	if(mode == 1)
+		s->load_failure_terminal = true;
+	else if(mode == 2)
+		server_world_stop_simulation(&s->worlds[0], SERVER_LIGHT_FAULT_CHECKPOINT_JOURNAL);
+	check(s->load_failure_terminal == (mode == 1)
+			  && server_local_light_stopped(s) == (mode == 2)
+			  && s->worlds[0].simulation_stopped == (mode == 2)
+			  && (mode == 2 || !s->worlds[1].simulation_stopped),
+		  mode == 0 ? "guard: control, neither condition set"
+		  : mode == 1 ? "guard: ONLY load_failure_terminal set, no simulation stopped"
+		  : "guard: ONLY a simulation stopped, load_failure_terminal clear");
+	const uint64_t card0 = rs_card();
+	const uint64_t inv0 = inventory_hash(&s->player);
+	const size_t entities0 = dict_entity_size(s->entities);
+	rs_region_ops = 0;
+	region_archive_test_trace(rs_trace);
+	const bool owned = server_local_respawn_request(s);
+	region_archive_test_trace(NULL);
+	printf("guard %s mode=%d: respawn_request=%d terminal=%d stopped=%d preparing=%d "
+		   "evict=%d active=%d journal=%d attempts=%u slot=%u phase=%d health=%d "
+		   "region_ops=%u card_same=%d\n", nether ? "nether" : "overworld", mode,
+		   (int)owned, (int)s->load_failure_terminal, (int)server_local_light_stopped(s),
+		   (int)s->death_slot_preparing, (int)s->death_world_evict,
+		   (int)s->death_drop_active, (int)(s->death_drop_journal != NULL),
+		   (unsigned)s->death_slot_attempts, (unsigned)s->death_drop_slot,
+		   (int)s->world_switch_phase, (int)s->player.health, rs_region_ops,
+		   (int)(rs_card() == card0));
+	if(mode == 0) {
+		check(owned, "guard control: the respawn request is owned (respawn proceeds)");
+		if(nether)
+			check(s->death_drop_slot == 1 && s->death_world_evict,
+				  "guard control: the slot-1 Nether death transaction started");
+		else
+			check(s->player.health > 0
+					  || s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE
+					  || s->death_world_evict,
+				  "guard control: the Overworld respawn started");
+	} else {
+		check(!owned, mode == 1
+			? "guard: respawn refused with ONLY load_failure_terminal (RETRY path)"
+			: "guard: respawn refused with ONLY a stopped simulation (RETRY path)");
+		check(!s->death_slot_preparing && !s->death_world_evict
+				  && !s->death_drop_active && !s->death_drop_journal
+				  && s->death_slot_attempts == 0 && s->death_drop_slot == 0
+				  && s->world_switch_phase == SERVER_WORLD_SWITCH_IDLE
+				  && s->player.health <= 0 && world_of(s, &s->player) == died_in,
+			  "guard: the refusal sets no death flag and keeps the host dead in place");
+		check(inventory_hash(&s->player) == inv0
+				  && dict_entity_size(s->entities) == entities0,
+			  "guard: the refusal drops nothing (inventory and entities unchanged)");
+		check(rs_region_ops == 0 && rs_card() == card0,
+			  "guard: the refusal reaches no region file and leaves the card unchanged");
+	}
+	teardown(s);
+}
+
+/* The failure card's heading follows the client's state when CRPC_LOAD_FAILED
+ * arrives: in a world -> "Could not continue the world"; still loading -> the
+ * load failure's "Could not open world". The reason line is unchanged. */
+static void case_load_failed_heading(void) {
+	struct client_rpc failed = {.type = CRPC_LOAD_FAILED};
+	snprintf(failed.payload.load_failed_reason,
+			 sizeof(failed.payload.load_failed_reason), "reason line");
+	gstate.world_loaded = false;
+	gstate.world_load_failed = false;
+	clin_process(&failed);
+	printf("at load: \"%s\" / \"%s\"\n", lworld_failed_heading(),
+		   gstate.world_load_failed_reason);
+	check(gstate.world_load_failed
+			  && !strcmp(lworld_failed_heading(), "Could not open world")
+			  && !strcmp(gstate.world_load_failed_reason, "reason line"),
+		  "heading: a failure before the world opened says \"Could not open world\"");
+	gstate.world_loaded = true;
+	gstate.world_load_failed = false;
+	clin_process(&failed);
+	printf("in world: \"%s\" / \"%s\"\n", lworld_failed_heading(),
+		   gstate.world_load_failed_reason);
+	check(gstate.world_load_failed
+			  && !strcmp(lworld_failed_heading(), "Could not continue the world")
+			  && !strcmp(gstate.world_load_failed_reason, "reason line"),
+		  "heading: a failure in a loaded world says \"Could not continue the world\"");
+}
+
+static void case_restore_split_host(void) {
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(rs_consumed, NULL);
+	struct server_player* g = s->guest_actor;
+	uint32_t id = 0;
+	struct server_transfer_txn* t = rs_reach_restoring(s, &s->player, &id, false);
+	if(!t) {
+		teardown(s);
+		return;
+	}
+	const unsigned radius = t->restore_radius;
+	rs_unsend(s, t, (int)radius, (int)radius);
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, UINT_MAX);
+	(void)rs_run(s, id, 100);
+	uint32_t gid = 0;
+	enum server_transfer_rc grc
+		= server_transfer_request(s, g, WORLD_DIM_NETHER, &gid);
+	check(grc == SERVER_TRANSFER_OK, "split: the guest's travel is accepted (queued)");
+	unsigned n = rs_run(s, id, SERVER_TRANSFER_RESTORE_DEGRADE_TICKS);
+	printf("split: host restore %u steps, state %d, guest travel state %d, guest frozen %d\n",
+		   n, (int)server_transfer_state_of(s, id), (int)server_transfer_state_of(s, gid),
+		   (int)server_transfer_actor_frozen(s, g));
+	check(!server_transfer_actor_frozen(s, g)
+			  && server_local_world_of(s, g) == &s->worlds[0],
+		  "split: the guest in the source world keeps playing (never frozen)");
+	server_transfer_test_fail_restore(SERVER_TRANSFER_RESTORE_FAIL_SOURCE_LOAD, 0);
+	check(server_transfer_state_of(s, id) == SERVER_TRANSFER_ROLLED_BACK
+			  && t->restore_radius == 1 && !s->load_failure_terminal,
+		  "split: Tier A releases the stuck host");
+	rs_end_hold(s, t);
+	check(!server_transfer_actor_frozen(s, &s->player), "split: the host is released");
+	enum server_transfer_state gst = drive(s, gid);
+	printf("split: guest travel decided %d\n", (int)gst);
+	check(gst == SERVER_TRANSFER_COMMITTED,
+		  "split: the partner's queued travel runs once the host's restore closes");
+	teardown(s);
+}
+
 /* The Teleporter is a cooperative Beta scan. A physical-column refusal is
  * scheduling WAIT, so neither its cursor nor its private Random may advance. */
 static void case_cap_teleporter_wait(void) {
@@ -3602,7 +4762,7 @@ static void harness_init_world_payloads(void) {
 
 int main(int argc, char** argv) {
 	const char* which = argc > 1 ? argv[1] : "host_to_nether";
-	if(!strcmp(which, "portal_transfer") || !strcmp(which, "cap_lifecycle")
+	if(!strcmp(which, "s4_portal_quit") || !strcmp(which, "portal_transfer") || !strcmp(which, "cap_lifecycle")
 	   || !strcmp(which, "landing_real") || !strcmp(which, "guest_landing_real")
 	   || !strcmp(which, "landing_real_coarse")
 	   || !strcmp(which, "a2w_walk") || !strcmp(which, "owner_loading_hazards")
@@ -3614,6 +4774,7 @@ int main(int argc, char** argv) {
 	   || !strcmp(which, "cap_population_retry_equiv")
 	   || !strcmp(which, "departed_restore_host")
 	   || !strcmp(which, "departed_restore_empty")
+	   || !strncmp(which, "restore_", 8)
 	   || !strcmp(which, "cap_request_on0")
 	   || !strcmp(which, "cap_request_on3")
 	   || !strcmp(which, "cap_request_on5")
@@ -3624,7 +4785,10 @@ int main(int argc, char** argv) {
 		harness_init_world_payloads();
 	else
 		harness_init();
-	if(!strcmp(which, "host_to_nether"))
+	if(!strcmp(which, "s4_portal_quit"))
+		case_s4_portal_quit(argc > 2 ? atoi(argv[2]) : 0,
+			argc > 3 ? (unsigned)atoi(argv[3]) : 0);
+	else if(!strcmp(which, "host_to_nether"))
 		case_host_to_nether();
 	else if(!strcmp(which, "rollback"))
 		case_rollback();
@@ -3708,6 +4872,44 @@ int main(int argc, char** argv) {
 		case_departed_owner_restore(true);
 	else if(!strcmp(which, "departed_restore_empty"))
 		case_departed_owner_restore(false);
+	else if(!strcmp(which, "restore_stuck_outer"))
+		case_restore_stuck_outer();
+	else if(!strcmp(which, "restore_transient"))
+		case_restore_transient();
+	else if(!strcmp(which, "restore_dst_save"))
+		case_restore_dst_save();
+	else if(!strcmp(which, "restore_stuck_core"))
+		case_restore_stuck_core();
+	else if(!strcmp(which, "restore_split_host"))
+		case_restore_split_host();
+	else if(!strcmp(which, "load_failed_heading"))
+		case_load_failed_heading();
+	else if(!strcmp(which, "restore_partner_shedding"))
+		case_restore_partner_shedding();
+	else if(!strcmp(which, "restore_partial_outer"))
+		case_restore_partial_outer();
+	else if(!strcmp(which, "restore_partial_inbox"))
+		case_restore_partial_inbox();
+	else if(!strcmp(which, "restore_after_terminal"))
+		case_restore_after_terminal();
+	else if(!strcmp(which, "restore_death_first"))
+		case_restore_death_terminal(true, false);
+	else if(!strcmp(which, "restore_rollback_first"))
+		case_restore_death_terminal(false, false);
+	else if(!strcmp(which, "restore_rollback_closed"))
+		case_restore_death_terminal(false, true);
+	else if(!strcmp(which, "respawn_guard_overworld_control"))
+		case_respawn_guard(false, 0);
+	else if(!strcmp(which, "respawn_guard_overworld_terminal"))
+		case_respawn_guard(false, 1);
+	else if(!strcmp(which, "respawn_guard_overworld_stopped"))
+		case_respawn_guard(false, 2);
+	else if(!strcmp(which, "respawn_guard_nether_control"))
+		case_respawn_guard(true, 0);
+	else if(!strcmp(which, "respawn_guard_nether_terminal"))
+		case_respawn_guard(true, 1);
+	else if(!strcmp(which, "respawn_guard_nether_stopped"))
+		case_respawn_guard(true, 2);
 	else if(!strcmp(which, "cap_request_on0"))
 		case_capacity_radius_policy(true, 0);
 	else if(!strcmp(which, "cap_request_on3"))

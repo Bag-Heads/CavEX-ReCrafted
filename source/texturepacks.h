@@ -39,7 +39,7 @@ size_t texturepacks_list(const char* dir, string_t* out, size_t max);
 
 /* Do these two config values name the SAME pack? The config may hold either
  * the relative form the screen writes ("texturepacks/<name>") or the absolute
- * field-mitigation form ("sd:/texturepacks/<name>"). Compares the COMPLETE
+ * field-mitigation form ("<root>/texturepacks/<name>"). Compares the COMPLETE
  * roots -- there is no length limit and no buffer (REVIEW-LIBRARY-1). The
  * screen and the transactions share this one function, so "is this already my
  * selection?" cannot be answered differently in the two places. */

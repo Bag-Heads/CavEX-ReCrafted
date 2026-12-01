@@ -1,3 +1,51 @@
+/* PRE-RED-3 FAST re-pin (2026-11-23; maintainer ruling 2026-10-11):
+ * 770a9f10e passes the old pins; FIRE-OVERLAY f185223ce (accepted release
+ * blocker fix) fails them at client offset 504 / 324, tick 1. The candidate
+ * adds ONLY one CRPC_LOCAL_PLAYER_FIRE (ordinal 65) client row per seed, the
+ * first publication of the solo host's flag (off), at records 14 / 9.
+ * Removing that row and renumbering the client sequence reproduces every old
+ * client byte; the row repeats the previous row's reset / full count / plane
+ * hashes. Both server tapes are byte-identical, the render tapes untouched.
+ * Three complete captures at 4466e16e2 agree 3/3. Old pins (decoded SHA256):
+ * 12345_client: 35a71f21e0dd760d623d067705914f3e8def9ed7bf256ee7edcd0b178c7adc64
+ * 42_client: a7c89fb416406562389a48aad17a838df653c58bde976b6a8f1dd12580a94a15
+ * Evidence: manifest.json prered3_fire_flag_repin and
+ * C:/tmp/cavex-jobs/fix012-1104/merge/PRE-RED-3-RESULT.md.
+ * Frozen CaveWii regression streams, not Beta oracle expectations.
+ */
+/* SKYRED3 FAST re-pin (2026-11-08; maintainer ruling 2026-10-11):
+ * HEAD 8cfd45791 reproduces all old pins; complete candidate walks repeat 8/8.
+ * Local absent/far SET_BLOCK drops match Beta ChunkProviderClient/EmptyChunk.
+ * First client light differences are drains at sequence 107/59, bytes 3840/2116.
+ * Only 21 seed12345 render dirty generations change (first tick 861:171->169);
+ * all mesh/list/other header bytes, both server streams and seed42 render agree.
+ * Candidate gates with HEAD world reproduce every candidate tape; old/new pins,
+ * exact dropped inputs and causal evidence: manifest.json skyred3_repin,
+ * C:/tmp/cavex-jobs/fix012-1104/idxcheck/skyred/RESULT-SKYRED3.md.
+ * Frozen CaveWii regression traces, not independent Beta oracle expectations.
+ */
+/* fast re-pin 2026-10-11 ruling, PARITY C1: P=51c475c05 reproduces
+ * these old decoded SHA256 pins; both seeds/all four streams repeat 8/8:
+ * 12345_client: d7a1d31d3ce90ba5e828e2987ca4ec137074e100e1b26910ae001aca54176215
+ * 12345_server: 000923ce94d4bdf2e375d89758d4b1148f884ddc4e30d538aa67eac8164dfa7d
+ * 42_client: 996bbdd784492484846ff585e8b071f16c1bee0a948a7312d7fe20fe7795403b
+ * 42_server: cb216682666aafb335d4a4bb27b154e0ebc14d2c1438698c56c3140f5ac90d34
+ * Entity.java:168-190 water-entry draws change Entity.rand, then AI/despawn
+ * and spawn attempts; seed42 random-tick stores first differ at tick970.
+ * Seed12345 server stream remains byte-identical. Evidence:
+ * parity1/RESULT-C1.md, RESULT-C1R2.md, RESULT-FASTPIN.md.
+ * Frozen CaveWii regression streams, not complete Beta oracle expectations.
+ */
+/* fix012-1104 SPAWNER re-pin (2026-11-07): clean HEAD 7062ee218 passes
+ * both old tapes 3/3 (TRIAGE-1107-head-runs.log). Candidate adds ONLY 14/12
+ * CRPC_SPAWNER (ordinal76) client rows for seeds12345/42. Removing those rows
+ * and renumbering client sequence reproduces every old client byte; both
+ * server tapes remain byte-identical. First differences: client record25 at
+ * byte864 and record141 at byte5040. No particle fields are serialized here.
+ * Evidence: manifest.json fix012_1104_spawner_repin and
+ * C:/tmp/cavex-jobs/fix012-1104/s4/fixreds-trace-compare.json.
+ * Frozen CaveWii regression streams, not Beta oracle expectations.
+ */
 /* ci-1101/47 FAST re-pin (2026-11-02): HEAD dee9d3edf with ONLY accepted
  * natural-spawn exclusion 211def8d8 reverted reproduces both old state tapes
  * and both old render tapes. 211def8d8 changes spawn acceptance/shared RNG:

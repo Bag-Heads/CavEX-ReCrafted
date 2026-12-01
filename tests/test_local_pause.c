@@ -25,7 +25,7 @@ static void test_host(void) {
  struct client_session s={0};struct game_state before=gstate;
  assert(local_pause_open(&s.pause,true));assert(press(&s,IB_HOME)==LOCAL_PAUSE_BACK&&!s.pause.open);
  assert(local_pause_open(&s.pause,true));assert(press(&s,IB_GUI_CLICK_ALT)==LOCAL_PAUSE_BACK&&!s.pause.open);
- assert(local_pause_open(&s.pause,true));press(&s,IB_GUI_DOWN);press(&s,IB_GUI_RIGHT);press(&s,IB_GUI_CLICK);
+ assert(local_pause_open(&s.pause,true));press(&s,IB_GUI_DOWN);press(&s,IB_GUI_DOWN);press(&s,IB_GUI_RIGHT);press(&s,IB_GUI_CLICK);
  assert(s.pause.page==LOCAL_PAUSE_HOST_CONFIRM&&s.pause.selected==0);
  struct input_player_frame both={.connected=true};both.pressed[IB_GUI_CLICK]=both.pressed[IB_HOME]=true;
  assert(local_pause_update(&s.pause,&s,&both,0,0,640,240)==LOCAL_PAUSE_NONE);
@@ -52,7 +52,7 @@ static void test_close_is_back(void) {
  assert(press(&s,IB_INVENTORY)==LOCAL_PAUSE_BACK&&!s.pause.open);
  /* On the host confirmation page it steps BACK to the menu, exactly like HOME,
   * and never confirms the exit. */
- assert(local_pause_open(&s.pause,true));press(&s,IB_GUI_DOWN);press(&s,IB_GUI_RIGHT);press(&s,IB_GUI_CLICK);
+ assert(local_pause_open(&s.pause,true));press(&s,IB_GUI_DOWN);press(&s,IB_GUI_DOWN);press(&s,IB_GUI_RIGHT);press(&s,IB_GUI_CLICK);
  assert(s.pause.page==LOCAL_PAUSE_HOST_CONFIRM);
  assert(press(&s,IB_INVENTORY)==LOCAL_PAUSE_NONE);
  assert(s.pause.open&&s.pause.page==LOCAL_PAUSE_MENU&&s.pause.selected==3&&!s.pause.exit_pending);
@@ -77,7 +77,7 @@ static void test_guest(void) {
  s.container.view=1;s.menu_host.mode=LOCAL_MENU_CONTAINER;
  struct container_compact retained=s.container;
  assert(input_player_bind(1,(struct input_device){INPUT_DEVICE_KEYBOARD,0}));
- assert(local_pause_open(&s.pause,false));press(&s,IB_GUI_DOWN);press(&s,IB_GUI_RIGHT);press(&s,IB_GUI_CLICK);
+ assert(local_pause_open(&s.pause,false));press(&s,IB_GUI_DOWN);press(&s,IB_GUI_DOWN);press(&s,IB_GUI_RIGHT);press(&s,IB_GUI_CLICK);
  assert(s.pause.open&&s.pause.exit_pending&&s.local_phase==CLIENT_GUEST_LEAVING&&s.local_pending);
  struct client_rpc reply={.type=CRPC_LOCAL_GUEST,.payload.local_guest={.ticket=7,.generation=10,.result=LOCAL_GUEST_LEFT}};
  client_session_local_status(&s,&reply);assert(s.local_bound&&s.pause.open);
@@ -98,8 +98,8 @@ static void test_guest(void) {
 }
 static void test_pointer(void) {
  struct client_session s={0};assert(local_pause_open(&s.pause,true));
- struct menu_composition c;local_pause_compose(&c,0,0,640,240,80,4);
- assert(c.action_count==4&&c.notice_in_header);
+ struct menu_composition c;local_pause_compose(&c,0,0,640,240,80,LOCAL_PAUSE_MENU_ROWS);
+ assert(c.action_count==5&&c.notice_in_header);
  for(size_t k=0;k<c.action_count;k++)assert(menu_rect_contains(&c.view,&c.actions[k]));
  struct input_player_frame f={.connected=true,.pointer_valid=true,.pointer_x=c.actions[3].x+16,.pointer_y=240+c.actions[3].y+8};
  local_pause_update(&s.pause,&s,&f,0,240,640,240);f.pointer_x+=8;
@@ -112,9 +112,35 @@ static void test_pointer(void) {
   * activation confirms the newly focused row. */
  f.pressed[IB_GUI_DOWN]=true;local_pause_update(&s.pause,&s,&f,0,240,640,240);
  assert(s.pause.selected==1&&!s.pause.exit_pending);
+ /* UI card 10 r2 (R-UI10a P1-1, card 01's rule): "Save and quit" is the
+  * destructive answer. While the pointer is on screen and NOT resting on it,
+  * Select does nothing even though the D-pad chose it; with the pointer off
+  * screen the D-pad + Select confirm. */
  f.pressed[IB_GUI_DOWN]=false;local_pause_update(&s.pause,&s,&f,0,240,640,240);
+ assert(!s.pause.exit_pending&&s.pause.page==LOCAL_PAUSE_HOST_CONFIRM&&s.pause.selected==1);
+ /* UI card 10 r3 (Sol R-UI10b P2-4): the frame the pointer is LOST never
+  * confirms -- Select (still down) and the D-pad are ignored on it and the
+  * highlight goes back to "Back". Select must then be released, the D-pad
+  * must choose "Save and quit" again, and only a fresh Select confirms. */
+ f.pointer_valid=false;f.down[IB_GUI_CLICK]=true;f.pressed[IB_GUI_DOWN]=true;
+ local_pause_update(&s.pause,&s,&f,0,240,640,240);
+ assert(!s.pause.exit_pending&&s.pause.page==LOCAL_PAUSE_HOST_CONFIRM&&s.pause.selected==0);
+ f.pressed[IB_GUI_DOWN]=false;local_pause_update(&s.pause,&s,&f,0,240,640,240);
+ assert(!s.pause.exit_pending&&s.pause.page==LOCAL_PAUSE_HOST_CONFIRM
+  &&"a Select not released since the loss answered");
+ f.pressed[IB_GUI_CLICK]=f.down[IB_GUI_CLICK]=false;f.pressed[IB_GUI_DOWN]=true;
+ local_pause_update(&s.pause,&s,&f,0,240,640,240);
+ assert(s.pause.selected==1&&!s.pause.exit_pending);
+ /* the D-pad and Select in ONE frame still never confirm */
+ f.pressed[IB_GUI_CLICK]=f.down[IB_GUI_CLICK]=true;
+ local_pause_update(&s.pause,&s,&f,0,240,640,240);
+ assert(!s.pause.exit_pending&&s.pause.page==LOCAL_PAUSE_HOST_CONFIRM&&s.pause.selected==1);
+ f.pressed[IB_GUI_CLICK]=f.down[IB_GUI_CLICK]=false;
+ local_pause_update(&s.pause,&s,&f,0,240,640,240);assert(s.pause.selected==1);
+ f.pressed[IB_GUI_DOWN]=false;f.pressed[IB_GUI_CLICK]=f.down[IB_GUI_CLICK]=true;
+ local_pause_update(&s.pause,&s,&f,0,240,640,240);
  assert(s.pause.exit_pending);
- puts("PASS local Pause pointer: lower viewport coordinates, retained pointer yields to D-pad");
+ puts("PASS local Pause pointer: lower viewport coordinates, retained pointer yields to D-pad; the loss frame restores Back; Save and quit needs a rested pointer, or none and a fresh Select");
 }
 /* card 3 (2026-09-16): Save and quit is a request. The PRODUCTION client RPC
  * handlers settle the split host's owner-local Pause: RETURN_INGAME -> failed
@@ -126,7 +152,7 @@ static void test_host_exit_rpc_settle(void) {
  memset(&gstate,0,sizeof gstate);world_create(&gstate.world);dict_entity_init(gstate.entities);particle_init();
  struct client_session* h=&gstate.players[0];
  h->current_screen=&screen_ingame;gstate.world_loaded=true;
- assert(local_pause_open(&h->pause,true));press(h,IB_GUI_DOWN);press(h,IB_GUI_RIGHT);press(h,IB_GUI_CLICK);
+ assert(local_pause_open(&h->pause,true));press(h,IB_GUI_DOWN);press(h,IB_GUI_DOWN);press(h,IB_GUI_RIGHT);press(h,IB_GUI_CLICK);
  assert(h->pause.page==LOCAL_PAUSE_HOST_CONFIRM);press(h,IB_GUI_DOWN);
  assert(press(h,IB_GUI_CLICK)==LOCAL_PAUSE_HOST_EXIT&&h->pause.exit_pending);
  /* duplicate input while pending changes nothing */
@@ -158,7 +184,7 @@ static void test_host_exit_rpc_settle(void) {
  * the host ended on the loading screen with no world (probe-dimension-reset.log). */
 static void arm_host_exit(struct client_session* h) {
  h->current_screen=&screen_ingame;gstate.world_loaded=true;
- assert(local_pause_open(&h->pause,true));press(h,IB_GUI_DOWN);press(h,IB_GUI_RIGHT);press(h,IB_GUI_CLICK);press(h,IB_GUI_DOWN);
+ assert(local_pause_open(&h->pause,true));press(h,IB_GUI_DOWN);press(h,IB_GUI_DOWN);press(h,IB_GUI_RIGHT);press(h,IB_GUI_CLICK);press(h,IB_GUI_DOWN);
  assert(press(h,IB_GUI_CLICK)==LOCAL_PAUSE_HOST_EXIT&&h->pause.exit_pending);
 }
 static void dimension_reset(void) {
@@ -196,7 +222,7 @@ static void test_pending_exit_survives_dimension_reset(void) {
  assert(!h->pause.open&&h->current_screen==&screen_title);
  /* (C) a host pause WITHOUT a pending exit is still cleared by the same reset */
  h->current_screen=&screen_ingame;gstate.world_loaded=true;
- assert(local_pause_open(&h->pause,true));press(h,IB_GUI_DOWN);press(h,IB_GUI_RIGHT);press(h,IB_GUI_CLICK);
+ assert(local_pause_open(&h->pause,true));press(h,IB_GUI_DOWN);press(h,IB_GUI_DOWN);press(h,IB_GUI_RIGHT);press(h,IB_GUI_CLICK);
  assert(h->pause.open&&h->pause.page==LOCAL_PAUSE_HOST_CONFIRM&&!h->pause.exit_pending);
  dimension_reset();
  assert(!h->pause.open&&!h->pause.exit_pending&&h->current_screen!=&screen_title);
@@ -209,9 +235,10 @@ static void test_host_options_route(void) {
  struct input_player_frame both={.connected=true,.category=INPUT_CAT_GAMECUBE};
  both.pressed[IB_GUI_DOWN]=true;both.pressed[IB_GUI_CLICK]=true;
  local_pause_update(&host.pause,&host,&both,0,240,640,240);
- assert(host.pause.page==LOCAL_PAUSE_MENU&&host.pause.selected==2
+ /* STATS-SCREEN: Down from "Back to game" is Achievements (cell 1) */
+ assert(host.pause.page==LOCAL_PAUSE_MENU&&host.pause.selected==1
   &&"outer navigation and activation on one frame must not activate");
- struct menu_composition c;local_pause_compose(&c,0,0,640,240,0,4);
+ struct menu_composition c;local_pause_compose(&c,0,0,640,240,0,LOCAL_PAUSE_MENU_ROWS);
  struct input_player_frame pointer={.connected=true,.category=INPUT_CAT_GAMECUBE,
   .pointer_valid=true,.pointer_x=c.actions[1].x+16,.pointer_y=240+c.actions[1].y+8};
  local_pause_update(&host.pause,&host,&pointer,0,240,640,240);
@@ -223,21 +250,50 @@ static void test_host_options_route(void) {
  pointer.pressed[IB_GUI_LEFT]=false;pointer.pressed[IB_GUI_DOWN]=true;
  local_pause_update(&host.pause,&host,&pointer,0,240,640,240);
  assert(host.pause.selected==2);
+ /* UI card 10 r3 (Sol R-UI10b P1-1, pointer checklist 1 and 3): with the
+  * pointer on screen Select never runs the D-pad's row -- not under a
+  * pointer resting on another row (tests/test_ui_lock_pause_events.c, C),
+  * and not from blank space. This re-pins "the directional Options cell
+  * must beat a resting pointer". Pointer off screen: D-pad + Select. */
+ pointer.pressed[IB_GUI_DOWN]=false;pointer.pointer_x=5;pointer.pointer_y=245;
+ local_pause_update(&host.pause,&host,&pointer,0,240,640,240);
+ pointer.pressed[IB_GUI_CLICK]=pointer.down[IB_GUI_CLICK]=true;
+ local_pause_update(&host.pause,&host,&pointer,0,240,640,240);
+ assert(host.pause.page==LOCAL_PAUSE_MENU&&host.pause.selected==2
+  &&"Select over blank space ran the D-pad's row");
+ pointer.pressed[IB_GUI_CLICK]=pointer.down[IB_GUI_CLICK]=false;pointer.pointer_valid=false;
+ local_pause_update(&host.pause,&host,&pointer,0,240,640,240);
+ assert(host.pause.selected==0&&"the loss frame did not return to Back to game");
+ pointer.pressed[IB_GUI_DOWN]=true;
+ local_pause_update(&host.pause,&host,&pointer,0,240,640,240);
+ local_pause_update(&host.pause,&host,&pointer,0,240,640,240);
+ assert(host.pause.selected==2);
  pointer.pressed[IB_GUI_DOWN]=false;pointer.pressed[IB_GUI_CLICK]=true;
  local_pause_update(&host.pause,&host,&pointer,0,240,640,240);
- assert(host.pause.page==LOCAL_PAUSE_OPTIONS&&host.pause.selected==0
-  &&"the directional Options cell must beat a resting pointer");
+ /* UI card 06 + card 10: pointer off, the D-pad's Options cell opens on a
+  * fresh Select -- and since card 06 it opens the player's OWN options page
+  * (My options first); the host's Split-screen page is reached from its
+  * Game options (test_ui_lock_owner_options H). */
+ assert(host.pause.page==LOCAL_PAUSE_OWNER_OPTIONS
+  &&screen_owner_options_page(0)==OWNER_OPTIONS_MINE
+  &&"pointer off: the D-pad's Options cell did not open");
  assert(guest.local_phase==CLIENT_GUEST_ATTACHED&&guest.local_bound);
  press(&host,IB_HOME);
- assert(host.pause.page==LOCAL_PAUSE_MENU&&host.pause.selected==2);
+ assert(host.pause.open&&host.pause.page==LOCAL_PAUSE_MENU&&host.pause.selected==2);
  press(&host,IB_GUI_RIGHT);assert(host.pause.selected==3);
  assert(press(&host,IB_INVENTORY)==LOCAL_PAUSE_BACK&&!host.pause.open);
  assert(local_pause_open(&guest.pause,false));
- press(&guest,IB_GUI_DOWN);press(&guest,IB_GUI_CLICK);
- assert(guest.pause.selected==2&&guest.pause.page==LOCAL_PAUSE_MENU
+ /* UI card 06: the guest's Options cell is a real cell now. It opens the
+  * guest's own page and never touches the session; Close returns to the cell. */
+ press(&guest,IB_GUI_DOWN);press(&guest,IB_GUI_DOWN);press(&guest,IB_GUI_CLICK);
+ assert(guest.pause.page==LOCAL_PAUSE_OWNER_OPTIONS
+  &&screen_owner_options_page(1)==OWNER_OPTIONS_MINE
+  &&guest.local_phase==CLIENT_GUEST_ATTACHED&&!guest.pause.exit_pending);
+ assert(press(&guest,IB_INVENTORY)==LOCAL_PAUSE_NONE&&guest.pause.open
+  &&guest.pause.page==LOCAL_PAUSE_MENU&&guest.pause.selected==2
   &&guest.local_phase==CLIENT_GUEST_ATTACHED&&!guest.pause.exit_pending);
  local_pause_reset(&guest.pause);
- puts("PASS local Pause grid Options: host-only cell 2/back/focus, guest disabled Options inert, exit cell 3");
+ puts("PASS local Pause grid Options: cell 2 opens each player's own options (host and guest), back/focus, exit cell 3");
 }
 /* Astra D2-destructive ruling B (tmp/jobs/next-gaps-0924/astra-D2-destructive.raw):
  * "Confirm save and quit" ends the session, so the host confirmation page is a
@@ -249,10 +305,16 @@ static void test_host_options_route(void) {
 static void test_host_confirm_reconciles_focus(void) {
  static const struct {int sprite,ring;bool reappear;} rows[]={
   {0,1,false},{0,1,true},{1,0,false},{1,0,true}};
- struct menu_composition c;local_pause_compose(&c,0,0,640,240,0,2);
+ /* UI card 10: the confirmation is card 01's card fitted into pane rows
+  * 24..128 (hearts and hotbar stay visible): row 0 = "Back", the safe answer,
+  * on the RIGHT button; row 1 = "Save and quit" on the left. */
+ struct menu_confirm_layout cl;local_pause_confirm_layout(0,0,640,240,&cl);
+ struct menu_composition c={0};c.actions[0]=cl.buttons[1];c.actions[1]=cl.buttons[0];
+ assert(cl.panel.y==24&&cl.panel.y+cl.panel.h==128&&cl.buttons[0].x<cl.buttons[1].x);
+ assert(cl.buttons[0].y+cl.buttons[0].h<=cl.panel.y+cl.panel.h&&cl.buttons[0].w%4==0);
  for(size_t k=0;k<sizeof rows/sizeof rows[0];k++) {
   struct client_session s={0};assert(local_pause_open(&s.pause,true));
-  press(&s,IB_GUI_DOWN);press(&s,IB_GUI_RIGHT);press(&s,IB_GUI_CLICK);
+  press(&s,IB_GUI_DOWN);press(&s,IB_GUI_DOWN);press(&s,IB_GUI_RIGHT);press(&s,IB_GUI_CLICK);
   assert(s.pause.page==LOCAL_PAUSE_HOST_CONFIRM&&s.pause.selected==0);
   int x=rows[k].sprite,y=rows[k].ring;
   struct input_player_frame f={.connected=true,.category=INPUT_CAT_GAMECUBE,.pointer_valid=true,
@@ -265,19 +327,23 @@ static void test_host_confirm_reconciles_focus(void) {
   if(rows[k].reappear) {
    f.pointer_valid=false;local_pause_update(&s.pause,&s,&f,0,240,640,240);
    f.pointer_valid=true;local_pause_update(&s.pause,&s,&f,0,240,640,240);
+   /* UI card 10 r3 (Sol R-UI10b P1-2): the frame the pointer is lost puts
+    * the ring back on "Back" (row 0), whatever the D-pad had chosen. */
+   y=0;
    assert(s.pause.selected==y&&s.pause.pointer_target==x);
   }
-  f.pressed[IB_GUI_CLICK]=true;
-  assert(local_pause_update(&s.pause,&s,&f,0,240,640,240)==LOCAL_PAUSE_NONE);
-  f.pressed[IB_GUI_CLICK]=false;
-  assert(s.pause.page==LOCAL_PAUSE_HOST_CONFIRM&&s.pause.selected==x&&!s.pause.exit_pending
-   &&"a destructive confirm acted on a sprite/ring mismatch (ruling B)");
-  f.down[IB_GUI_CLICK]=true;
-  assert(local_pause_update(&s.pause,&s,&f,0,240,640,240)==LOCAL_PAUSE_NONE);
-  assert(local_pause_update(&s.pause,&s,&f,0,240,640,240)==LOCAL_PAUSE_NONE);
-  assert(s.pause.page==LOCAL_PAUSE_HOST_CONFIRM&&!s.pause.exit_pending&&"holding A confirmed");
-  f.down[IB_GUI_CLICK]=false;f.released[IB_GUI_CLICK]=true;
-  local_pause_update(&s.pause,&s,&f,0,240,640,240);f.released[IB_GUI_CLICK]=false;
+  if(x!=y) {
+   f.pressed[IB_GUI_CLICK]=f.down[IB_GUI_CLICK]=true;
+   assert(local_pause_update(&s.pause,&s,&f,0,240,640,240)==LOCAL_PAUSE_NONE);
+   f.pressed[IB_GUI_CLICK]=false;
+   assert(s.pause.page==LOCAL_PAUSE_HOST_CONFIRM&&s.pause.selected==x&&!s.pause.exit_pending
+    &&"a destructive confirm acted on a sprite/ring mismatch (ruling B)");
+   assert(local_pause_update(&s.pause,&s,&f,0,240,640,240)==LOCAL_PAUSE_NONE);
+   assert(local_pause_update(&s.pause,&s,&f,0,240,640,240)==LOCAL_PAUSE_NONE);
+   assert(s.pause.page==LOCAL_PAUSE_HOST_CONFIRM&&!s.pause.exit_pending&&"holding A confirmed");
+   f.down[IB_GUI_CLICK]=false;f.released[IB_GUI_CLICK]=true;
+   local_pause_update(&s.pause,&s,&f,0,240,640,240);f.released[IB_GUI_CLICK]=false;
+  }
   f.pressed[IB_GUI_CLICK]=true;
   enum local_pause_result r=local_pause_update(&s.pause,&s,&f,0,240,640,240);
   if(x==1)assert(r==LOCAL_PAUSE_HOST_EXIT&&s.pause.exit_pending);

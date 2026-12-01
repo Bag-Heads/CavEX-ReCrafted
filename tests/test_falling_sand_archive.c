@@ -82,7 +82,9 @@ static void test_kind_from_beta_id_string(void) {
 // no real spawn path can otherwise construct.
 static void test_bad_tile_rejected(void) {
 	struct archived_entity in = make_record(BLOCK_SAND, 77);
-	in.data.falling_sand.block_id = BLOCK_STONE; // never a valid faller
+	/* C35 r2: a torch (50) has its own BlockTorch.canPlaceBlockAt, so it is
+	 * not admitted; a default-placement block such as stone now is. */
+	in.data.falling_sand.block_id = 50;
 	void* arena = NULL;
 	struct nbt_list* list = chunk_entities_build(
 		&(struct chunk_entities) {.entities = &in, .count = 1}, &arena);
@@ -92,7 +94,7 @@ static void test_bad_tile_rejected(void) {
 	};
 	struct chunk_entities parsed = {0};
 	assert(chunk_entities_parse(&list_node, 0, 0, &parsed));
-	assert(parsed.count == 0 && "a non-sand/gravel Tile must be rejected");
+	assert(parsed.count == 0 && "a non-default-placement Tile must be rejected");
 	chunk_entities_free(&parsed);
 	chunk_entities_build_free(arena);
 }

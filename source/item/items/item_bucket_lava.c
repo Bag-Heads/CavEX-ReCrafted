@@ -60,7 +60,7 @@ static bool onUseOnBlock(struct server_local* s, struct server_player* actor, st
 }
 
 struct item item_bucket_lava = {
-	.name = "Lava Bucket",
+	.name = "Lava bucket",
 	.has_damage = false,  // Disable damage (it won't be used up anymore)
 	.max_damage = 0,      // Set max_damage to 0, so it doesn't get used up
 	.max_stack = 1,

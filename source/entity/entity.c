@@ -18,12 +18,15 @@
 */
 
 #include "entity.h"
+#include "../game/client_spawner.h"
 #include <stdio.h> // fprintf/stderr for the entities_client_tick malloc-failure fallback
 #include <string.h> /* memset: the water-flow proxy (G8-BLAST-VELOCITY v3) */
 #include "../game/camera.h" // direct include (was transitive via world.h pre-split)
 #include "../block/redstone_piston_server.h"
 #include "../network/piston_moving_transport.h"
 #include "../network/server_world.h"
+#include "../network/client_world_payload.h" // BOAT-SOLID: a client body's own entity list
+#include "../game/game_state.h" // BOAT-SOLID r3: the local player bodies
 #include "../network/server_local.h"
 #include "../network/server_local_state.h" // full server state (split from server_local.h)
 #include "entity_painting.h" // painting_compute_geometry -- see
@@ -38,6 +41,8 @@
 #include "../platform/watchdog.h" // GP-wedge draw breadcrumb
 #include "../graphics/render_entity_fire.h"
 #include "../world.h"
+#include "../particle.h"
+#include "../particle_diag.h" /* C82: CW_PARTICLE_DIAG (default 0) */
 
 static bool entity_piston_moving_lookup(void* ctx, w_coord_t x, w_coord_t y,
 									w_coord_t z,
@@ -80,6 +85,13 @@ void entity_lifetime_rng_seed(struct java_random* r, int64_t world_seed,
 
 void entity_default_init(struct entity* e, bool server, void* world) {
 	e->on_server = server;
+	e->visual_flags = 0;
+	e->base_was_in_water = true; /* Entity.java:169: suppress first-update splash */
+	/* SAVE-C: Beta constructor fire 0 / air 300 (Entity.java:44-48) until a
+	 * loaded record supplies its own (server_local restore). */
+	e->archived_common = false;
+	e->archived_fire = 0;
+	e->archived_air = 300;
 	/* Factories assign their lifetime ID after this common initializer. */
 	memset(&e->gameplay_rng, 0, sizeof(e->gameplay_rng));
 	entity_bind_world(e, world);
@@ -1045,6 +1057,666 @@ static inline float entity_aabb_hi(const struct AABB* b, int axis) {
 // The 5mm embed/flush slack below; see entity_clip_axis.
 #define ENTITY_EMBED_SLACK 0.005F
 
+/* BOAT-SOLID: Beta's entity half of World.getCollidingBoundingBoxes
+ * [mcb173-retromcp World.java:973-986]: for every OTHER entity near the query
+ * it adds that entity's own getBoundingBox() when non-null and strictly
+ * intersecting. In Beta 1.7.3 only EntityBoat returns one (EntityBoat.java:
+ * 40-42; Entity.java:517-519 and EntityMinecart.java:49-51 return null), so a
+ * boat is solid to everything that moves: a player stands on it and is stopped
+ * by its side.
+ *
+ * Scope, stated: this is the CLIENT's locally simulated body (the host and
+ * split-screen guest local player, and online prediction), read from the
+ * entity list of the body's OWN world (r2: the guest walks outside a view
+ * scope, so world_view_entities() is the host's list there; with the two
+ * players in different dimensions that gave the guest the host's boats).
+ * Server mobs already get boat boxes (entity_monster.c mob_env_entity_boxes).
+ * The mover half for a server boat is entity_vehicle_solid_begin below. NOT
+ * covered: server float movers (items, TNT, falling sand) against boats,
+ * client particles, and a moving minecart against other entities.
+ *
+ * Cost: one walk of the body's world entity list per call (a type compare per
+ * entity; a box build and test per boat). */
+typedef bool (*entity_boat_box_fn)(const struct AABB* boat, void* ctx);
+
+/* The entity list stored with the terrain this client body lives in. NULL: the
+ * body's world is no client payload (a test body on a private world). */
+static struct dict_entity_s* entity_client_world_entities(const struct entity* e) {
+	struct clin_world_payload p;
+	for(unsigned slot = 0; clin_world_payload_of_slot(slot, &p); slot++)
+		if(p.terrain == (struct world*)e->world)
+			return p.entities;
+	return NULL;
+}
+
+#if CW_PARTICLE_DIAG
+/* C82 PERF-PARTICLE-DIAG (telemetry only; compiled only with
+ * CW_PARTICLE_DIAG): set by particle.c around its own particle_update on
+ * perf_stress_5m, NULL otherwise. Main thread only; the
+ * server thread's movers return above the hook test (on_server). */
+static struct entity_scan_diag* s_scan_diag;
+
+void entity_scan_diag_set(struct entity_scan_diag* d) {
+	s_scan_diag = d;
+}
+
+/* The walk body of entity_boat_boxes_visit below, counted (not timed):
+ * entities visited into *n, live boats met. Same result. */
+static bool entity_boat_walk_counted(struct entity* e, struct AABB* query,
+									 entity_boat_box_fn fn, void* ctx,
+									 struct entity_scan_diag* d, uint32_t* n) {
+	struct dict_entity_s* entities = entity_client_world_entities(e);
+	if(!entities)
+		return false;
+	dict_entity_it_t it;
+	dict_entity_it(it, entities);
+	while(!dict_entity_end_p(it)) {
+		struct entity* o = dict_entity_ref(it)->value;
+		dict_entity_next(it);
+		(*n)++;
+		if(!o || o == e || o->type != ENTITY_BOAT || o->delay_destroy == 0)
+			continue;
+		d->boats++;
+		struct AABB b;
+		entity_make_world_bbox(o, &b);
+		if(aabb_intersection_strict(query, &b) && fn(&b, ctx))
+			return true;
+	}
+	return false;
+}
+
+/* The same walk as entity_boat_boxes_visit below, counted and timed: calls,
+ * entities visited, live boats met, wall ns (the injected clock), longest
+ * list. Same result. */
+static __attribute__((noinline)) bool
+entity_boat_boxes_visit_counted(struct entity* e, struct AABB* query,
+											entity_boat_box_fn fn, void* ctx,
+											struct entity_scan_diag* d) {
+	uint64_t t0 = d->now_ns();
+	uint32_t n = 0;
+	d->calls++;
+	bool hit = entity_boat_walk_counted(e, query, fn, ctx, d, &n);
+	d->visits += n;
+	if(n > d->max_list)
+		d->max_list = n;
+	d->ns += d->now_ns() - t0;
+	return hit;
+}
+#endif
+
+/* PERF-PARTICLE-FIX (T1, entity.h): the particle mover's boat snapshot.
+ * mover != NULL only between begin/end. The list is walked LAZILY, once, at
+ * the mover's first boat query of the bracket (r2: an update with no
+ * colliding particle move walks nothing; the list cannot change inside
+ * particle_update, so building at the first query equals building at
+ * begin). The boats are exactly the entries the full walk below would not
+ * skip, in dict order, so a query over them meets the same boxes in the same
+ * order: the clip (nearest face, first-wins on ties) and any-box results are
+ * identical. walk: more than ENTITY_PARTICLE_BOATS_MAX boats, the rest of the
+ * bracket takes the exact full walk. */
+static struct {
+	const struct entity* mover;
+	const void* terrain; /* the mover's world at begin */
+	bool built, walk;
+	size_t count;
+	struct entity* boats[ENTITY_PARTICLE_BOATS_MAX];
+} s_particle_boats;
+
+#ifdef CAVEWII_PARTICLE_TEST
+static bool s_particle_boats_force_walk;
+static struct entity_particle_boats_test_stats s_particle_boats_stats;
+
+void entity_particle_boats_test_force_walk(bool on) {
+	s_particle_boats_force_walk = on;
+}
+
+void entity_particle_boats_test_take(
+	struct entity_particle_boats_test_stats* out) {
+	*out = s_particle_boats_stats;
+	memset(&s_particle_boats_stats, 0, sizeof s_particle_boats_stats);
+}
+#define PARTICLE_BOATS_COUNT(field) (s_particle_boats_stats.field++)
+#else
+#define PARTICLE_BOATS_COUNT(field) ((void)0)
+#endif
+
+void entity_particle_boats_begin(struct entity* e) {
+	assert(e);
+	s_particle_boats.mover = NULL;
+	s_particle_boats.built = false;
+	s_particle_boats.walk = false;
+	s_particle_boats.count = 0;
+	/* The walk answers false for any other mover before touching the list. */
+	if(e->on_server || e->type != ENTITY_LOCAL_PLAYER)
+		return;
+#ifdef CAVEWII_PARTICLE_TEST
+	if(s_particle_boats_force_walk)
+		return;
+#endif
+	s_particle_boats.terrain = e->world;
+	s_particle_boats.mover = e;
+	PARTICLE_BOATS_COUNT(armed);
+}
+
+void entity_particle_boats_end(void) {
+	s_particle_boats.mover = NULL;
+	s_particle_boats.built = false;
+	s_particle_boats.walk = false;
+	s_particle_boats.count = 0;
+}
+
+/* The one walk of the list (the mover's first query). Returns the entries
+ * visited (the C82 count). */
+static uint32_t entity_particle_boats_build(struct entity* e) {
+	uint32_t n = 0;
+	s_particle_boats.built = true;
+	struct dict_entity_s* entities = entity_client_world_entities(e);
+	if(entities) {
+		dict_entity_it_t it;
+		dict_entity_it(it, entities);
+		while(!dict_entity_end_p(it)) {
+			struct entity* o = dict_entity_ref(it)->value;
+			dict_entity_next(it);
+			n++;
+			if(!o || o == e || o->type != ENTITY_BOAT
+			   || o->delay_destroy == 0)
+				continue;
+			if(s_particle_boats.count == ENTITY_PARTICLE_BOATS_MAX) {
+				s_particle_boats.walk = true;
+				s_particle_boats.count = 0;
+				PARTICLE_BOATS_COUNT(overflows);
+				return n;
+			}
+			s_particle_boats.boats[s_particle_boats.count++] = o;
+		}
+	}
+	PARTICLE_BOATS_COUNT(builds);
+	return n;
+}
+
+#if CW_PARTICLE_DIAG
+/* C82 counting of the snapshot path, one timed interval per query (the
+ * calibration's one clock pair per scan call): the lazy list walk (first
+ * query only: its entries count as visits and as a list length), then the
+ * snapshot boats up to the first accepted box (or the full walk after an
+ * overflow). Same result. */
+static __attribute__((noinline)) bool
+entity_particle_boats_visit_counted(struct entity* e, struct AABB* query,
+									entity_boat_box_fn fn, void* ctx,
+									struct entity_scan_diag* d) {
+	uint64_t t0 = d->now_ns();
+	bool hit = false;
+	uint32_t n = 0;
+	d->calls++;
+	if(!s_particle_boats.built) {
+		uint32_t w = entity_particle_boats_build(e);
+		d->visits += w;
+		if(w > d->max_list)
+			d->max_list = w;
+	}
+	if(s_particle_boats.walk) {
+		PARTICLE_BOATS_COUNT(walk_queries);
+		hit = entity_boat_walk_counted(e, query, fn, ctx, d, &n);
+	} else {
+		PARTICLE_BOATS_COUNT(snap_queries);
+		for(size_t i = 0; i < s_particle_boats.count; i++) {
+			n++;
+			d->boats++;
+			struct AABB b;
+			entity_make_world_bbox(s_particle_boats.boats[i], &b);
+			if(aabb_intersection_strict(query, &b) && fn(&b, ctx)) {
+				hit = true;
+				break;
+			}
+		}
+	}
+	d->visits += n;
+	if(n > d->max_list)
+		d->max_list = n;
+	d->ns += d->now_ns() - t0;
+	return hit;
+}
+#endif
+
+static bool entity_boat_boxes_visit(struct entity* e, struct AABB* query,
+									entity_boat_box_fn fn, void* ctx) {
+	if(e->on_server || e->type != ENTITY_LOCAL_PLAYER)
+		return false;
+	if(e == s_particle_boats.mover && e->world == s_particle_boats.terrain) {
+#if CW_PARTICLE_DIAG
+		if(__builtin_expect(s_scan_diag != NULL, 0))
+			return entity_particle_boats_visit_counted(e, query, fn, ctx,
+													   s_scan_diag);
+#endif
+		if(!s_particle_boats.built)
+			(void)entity_particle_boats_build(e);
+		if(!s_particle_boats.walk) {
+			PARTICLE_BOATS_COUNT(snap_queries);
+			for(size_t i = 0; i < s_particle_boats.count; i++) {
+				struct AABB b;
+				entity_make_world_bbox(s_particle_boats.boats[i], &b);
+				if(aabb_intersection_strict(query, &b) && fn(&b, ctx))
+					return true;
+			}
+			return false;
+		}
+	}
+	PARTICLE_BOATS_COUNT(walk_queries);
+#if CW_PARTICLE_DIAG
+	if(__builtin_expect(s_scan_diag != NULL, 0))
+		return entity_boat_boxes_visit_counted(e, query, fn, ctx, s_scan_diag);
+#endif
+	struct dict_entity_s* entities = entity_client_world_entities(e);
+	if(!entities)
+		return false;
+	dict_entity_it_t it;
+	dict_entity_it(it, entities);
+	while(!dict_entity_end_p(it)) {
+		struct entity* o = dict_entity_ref(it)->value;
+		dict_entity_next(it);
+		if(!o || o == e || o->type != ENTITY_BOAT || o->delay_destroy == 0)
+			continue;
+		struct AABB b;
+		entity_make_world_bbox(o, &b);
+		if(aabb_intersection_strict(query, &b) && fn(&b, ctx))
+			return true;
+	}
+	return false;
+}
+
+struct entity_boat_clip {
+	const struct AABB* old;
+	struct AABB* core;
+	int axis;
+	float d;
+	float clipped;
+	bool* limited;
+	float* face;
+};
+
+/* The same per-box rules as the block loop in entity_clip_axis. */
+static bool entity_boat_clip_box(const struct AABB* bx, void* ctx) {
+	struct entity_boat_clip* c = ctx;
+	const int a1 = (c->axis + 1) % 3, a2 = (c->axis + 2) % 3;
+	struct AABB box = *bx;
+	if(!(entity_aabb_hi(c->old, a1) > entity_aabb_lo(bx, a1)
+		 && entity_aabb_lo(c->old, a1) < entity_aabb_hi(bx, a1))
+	   || !(entity_aabb_hi(c->old, a2) > entity_aabb_lo(bx, a2)
+			&& entity_aabb_lo(c->old, a2) < entity_aabb_hi(bx, a2)))
+		return false; // fixed axes: strict overlap or no clip
+	if(aabb_intersection_strict(c->core, &box))
+		return false; // genuinely embedded: escape freely
+	const float old_lo = entity_aabb_lo(c->old, c->axis);
+	const float old_hi = entity_aabb_hi(c->old, c->axis);
+	if(c->d > 0.0F
+	   && old_hi <= entity_aabb_lo(bx, c->axis) + ENTITY_EMBED_SLACK) {
+		float gap = entity_aabb_lo(bx, c->axis) - old_hi;
+		if(gap < 0.0F)
+			gap = 0.0F;
+		if(gap < c->clipped) {
+			c->clipped = gap;
+			*c->limited = true;
+			*c->face = entity_aabb_lo(bx, c->axis);
+		}
+	} else if(c->d < 0.0F
+			  && old_lo >= entity_aabb_hi(bx, c->axis) - ENTITY_EMBED_SLACK) {
+		float gap = entity_aabb_hi(bx, c->axis) - old_lo;
+		if(gap > 0.0F)
+			gap = 0.0F;
+		if(gap > c->clipped) {
+			c->clipped = gap;
+			*c->limited = true;
+			*c->face = entity_aabb_hi(bx, c->axis);
+		}
+	}
+	return false; // keep walking: the nearest face wins
+}
+
+static bool entity_boat_any_box(const struct AABB* bx, void* ctx) {
+	(void)bx;
+	(void)ctx;
+	return true;
+}
+
+/* BOAT-SOLID r2, the mover half for a server boat. Beta's
+ * World.getCollidingBoundingBoxes also asks the MOVER for
+ * getCollisionBox(other) [World.java:982-985], and EntityBoat returns the
+ * other entity's boundingBox for every entity [EntityBoat.java:36-38]: a
+ * moving boat is stopped by every other entity's box. Without it a buoyant
+ * boat rises into the body standing on it, the body is then inside the boat
+ * box, takes no clip (the embedded rule) and falls through.
+ *
+ * boat_tick_server brackets its moveEntity with begin/end; only that entity's
+ * clips read the scope, and only on the server thread (a client mover never
+ * reads it: on_server is tested first). Candidates: every other live entity
+ * of the boat's world with a real box, and the present player bodies of that
+ * world. The boat's own rider is left out: in Beta its box always overlaps
+ * the boat's, which never clips.
+ *
+ * Cost (r3): per axis clip of a moving boat (3 per boat tick) one section
+ * query of the chunks the swept box touches (+2 blocks) -- a box build and a
+ * strict test per entity listed there -- plus at most two player bodies. */
+static struct {
+	struct server_local* s;
+	const struct entity* mover;
+	const struct server_player* rider;
+} s_vehicle_solid;
+
+void entity_vehicle_solid_begin(struct server_local* s,
+								const struct entity* mover,
+								const struct server_player* rider) {
+	assert(s && mover && mover->on_server);
+	s_vehicle_solid.s = s;
+	s_vehicle_solid.mover = mover;
+	s_vehicle_solid.rider = rider;
+}
+
+void entity_vehicle_solid_end(void) {
+	s_vehicle_solid.s = NULL;
+	s_vehicle_solid.mover = NULL;
+	s_vehicle_solid.rider = NULL;
+}
+
+/* r3: the box another entity presents to a moving boat -- its Beta
+ * boundingBox. A painting's is the thin frame [EntityPainting.java:123
+ * func_412_b], not the generic width x height box. False: no box. */
+static bool entity_vehicle_obstacle_box(const struct entity* o,
+										struct AABB* out) {
+	if(o->type == ENTITY_PAINTING)
+		return entity_painting_hit_box(o, out);
+	if(!(o->width > 0.0F) || !(o->height > 0.0F))
+		return false;
+	entity_make_world_bbox(o, out);
+	return true;
+}
+
+/* r3, the same mover half on the CLIENT: a locally predicted boat
+ * (boat_tick_client -> boat_advance, and the ridden-boat prediction) is
+ * stopped by the other entities of its OWN world's list and by the local
+ * player bodies living in that world, its rider excepted. Without it the
+ * predicted boat rose into the body between the server's corrections.
+ * Cost: one walk of that world's entity list per axis clip of a predicted
+ * boat (3 per boat tick). */
+static void entity_vehicle_solid_clip_client(struct entity* e,
+											 struct AABB* swept,
+											 struct entity_boat_clip* clip) {
+	if(e->on_server || e->type != ENTITY_BOAT)
+		return;
+	const bool ridden = e->data.boat.occupied;
+	const uint32_t rider_id = e->data.boat.occupant_id;
+	struct dict_entity_s* entities = entity_client_world_entities(e);
+	if(entities) {
+		dict_entity_it_t it;
+		dict_entity_it(it, entities);
+		while(!dict_entity_end_p(it)) {
+			struct entity* o = dict_entity_ref(it)->value;
+			dict_entity_next(it);
+			/* local bodies are taken once, below */
+			if(!o || o == e || o->delay_destroy == 0
+			   || o->type == ENTITY_LOCAL_PLAYER)
+				continue;
+			struct AABB b;
+			if(entity_vehicle_obstacle_box(o, &b)
+			   && aabb_intersection_strict(swept, &b))
+				(void)entity_boat_clip_box(&b, clip);
+		}
+	}
+	for(int i = 0; i < 2; i++) {
+		/* A CLIENT struct entity (the local player body): its `world` is
+		 * the client terrain it lives in, never a server_local alias. */
+		const struct entity* body = gstate.players[i].local_player;
+		if(!body || body->world != e->world
+		   || (ridden && body->id == rider_id))
+			continue;
+		/* The walk's own body box: 0.6 x 1.8, feet 1.62 under the eye. */
+		const float feet = body->pos[1] - 1.62F;
+		struct AABB b = {.x1 = body->pos[0] - 0.3F, .y1 = feet,
+			.z1 = body->pos[2] - 0.3F, .x2 = body->pos[0] + 0.3F,
+			.y2 = feet + 1.8F, .z2 = body->pos[2] + 0.3F};
+		if(aabb_intersection_strict(swept, &b))
+			(void)entity_boat_clip_box(&b, clip);
+	}
+}
+
+static void entity_vehicle_solid_clip(struct entity* e, struct AABB* swept,
+									  struct entity_boat_clip* clip) {
+	if(!e->on_server) {
+		entity_vehicle_solid_clip_client(e, swept, clip);
+		return;
+	}
+	if(s_vehicle_solid.mover != e)
+		return;
+	struct server_local* s = s_vehicle_solid.s;
+	struct server_world* w = server_local_entity_world(s, e);
+	if(!w)
+		return;
+	/* r3: Beta's own candidate walk [World.getEntitiesWithinAABBExcludingEntity:
+	 * the chunks floor((min-2)/16)..floor((max+2)/16), every section list],
+	 * for the swept box grown by 0.25 [World.java:973], instead of the whole
+	 * entity dict. An allocation failure answers no candidates, never a
+	 * truncated list (the push loop's rule). Player bodies are taken
+	 * directly below, so player refs are skipped here. */
+	const double grow = 0.25 + 2.0;
+	const int32_t cx0 = (int32_t)floor(((double)swept->x1 - grow) / 16.0);
+	const int32_t cx1 = (int32_t)floor(((double)swept->x2 + grow) / 16.0);
+	const int32_t cz0 = (int32_t)floor(((double)swept->z1 - grow) / 16.0);
+	const int32_t cz1 = (int32_t)floor(((double)swept->z2 + grow) / 16.0);
+	int32_t cy0 = (int32_t)floor(((double)swept->y1 - grow) / 16.0);
+	int32_t cy1 = (int32_t)floor(((double)swept->y2 + grow) / 16.0);
+	const int32_t cy_max = WORLD_HEIGHT / CHUNK_SIZE - 1;
+	if(cy0 < 0)
+		cy0 = 0;
+	if(cy1 > cy_max)
+		cy1 = cy_max;
+	size_t count = 0;
+	const struct server_entity_query_ref* refs = NULL;
+	if(server_local_entity_query_local_w(s, w, cx0, cz0, cx1, cz1, cy0, cy1))
+		refs = server_local_entity_query_snapshot(s, &count);
+	for(size_t i = 0; refs && i < count; i++) {
+		struct entity* o = refs[i].player ? NULL : refs[i].entity;
+		if(!o || o == e || o->delay_destroy == 0)
+			continue;
+		struct AABB b;
+		if(entity_vehicle_obstacle_box(o, &b)
+		   && aabb_intersection_strict(swept, &b))
+			(void)entity_boat_clip_box(&b, clip);
+	}
+	struct server_player* bodies[2] = {&s->player, s->guest_actor};
+	for(int i = 0; i < 2; i++) {
+		struct server_player* p = bodies[i];
+		if(!p || p == s_vehicle_solid.rider || !entity_push_player_living(p)
+		   || server_local_world_of(s, p) != w)
+			continue;
+		struct entity_push_body body;
+		entity_push_body_of_player(p, &body);
+		struct AABB b = {.x1 = (float)body.min_x, .y1 = (float)body.min_y,
+			.z1 = (float)body.min_z, .x2 = (float)body.max_x,
+			.y2 = (float)body.max_y, .z2 = (float)body.max_z};
+		if(aabb_intersection_strict(swept, &b))
+			(void)entity_boat_clip_box(&b, clip);
+	}
+}
+
+/* PFX-BLOCK (T1, entity.h entity_particle_blocks_begin): the block boxes of
+ * one particle move, gathered ONCE over the union swept box (Beta's
+ * getCollidingBoundingBoxes(boundingBox.addCoord(dx, dy, dz)), Entity.java:
+ * 300) instead of once per axis. The gather walks its cell range in the axis
+ * clip's own order (x, then z, then y) with the same per-cell fetch and the
+ * same box list per cell. An axis clip whose own cell range lies inside the
+ * gathered range visits only the gathered boxes whose cell is inside its
+ * range: the same boxes, in the same relative order, through the same per-box
+ * rules (entity_boat_clip_box == the block loop's rules), so the nearest face
+ * and the first-wins tie are identical. An axis whose range is not covered,
+ * a gather past the caps, or a non-finite box takes the old per-cell walk. */
+#define ENTITY_PARTICLE_BLOCK_CELLS_MAX 256
+#define ENTITY_PARTICLE_BLOCK_BOXES_MAX 192
+
+struct entity_particle_block_box {
+	struct AABB box; /* translated to the cell, as the walk does */
+	w_coord_t x, y, z;
+};
+
+static struct {
+	const struct entity* mover;
+	const void* terrain; /* the mover's world at begin */
+	bool gathered, walk;
+	w_coord_t x0, x1, y0, y1, z0, z1; /* the union range, [lo, hi) */
+	size_t count;
+	struct entity_particle_block_box boxes[ENTITY_PARTICLE_BLOCK_BOXES_MAX];
+} s_particle_blocks;
+
+#ifdef CAVEWII_PARTICLE_TEST
+static bool s_particle_blocks_force_walk;
+static struct entity_particle_blocks_test_stats s_particle_blocks_stats;
+
+void entity_particle_blocks_test_force_walk(bool on) {
+	s_particle_blocks_force_walk = on;
+}
+
+void entity_particle_blocks_test_take(
+	struct entity_particle_blocks_test_stats* out) {
+	*out = s_particle_blocks_stats;
+	memset(&s_particle_blocks_stats, 0, sizeof s_particle_blocks_stats);
+}
+#define PARTICLE_BLOCKS_COUNT(field, n) (s_particle_blocks_stats.field += (n))
+#else
+#define PARTICLE_BLOCKS_COUNT(field, n) ((void)0)
+#endif
+
+void entity_particle_blocks_begin(struct entity* e, const vec3 pos,
+								  const vec3 vel, const struct AABB* bbox) {
+	assert(e && pos && vel && bbox);
+	s_particle_blocks.mover = NULL;
+	s_particle_blocks.gathered = false;
+	s_particle_blocks.walk = false;
+	s_particle_blocks.count = 0;
+	if(e->on_server)
+		return;
+#ifdef CAVEWII_PARTICLE_TEST
+	if(s_particle_blocks_force_walk)
+		return;
+#endif
+	/* The union swept box: entity_try_move's box_old, extended by every
+	 * component of the move. Each axis clip's swept box lies inside it up to
+	 * float rounding; entity_clip_axis checks the cell ranges exactly. */
+	struct AABB u = *bbox;
+	aabb_translate(&u, pos[0], pos[1], pos[2]);
+	if(vel[0] > 0.0F) u.x2 += vel[0]; else if(vel[0] < 0.0F) u.x1 += vel[0];
+	if(vel[1] > 0.0F) u.y2 += vel[1]; else if(vel[1] < 0.0F) u.y1 += vel[1];
+	if(vel[2] > 0.0F) u.z2 += vel[2]; else if(vel[2] < 0.0F) u.z1 += vel[2];
+	/* Cell bounds stay far inside int range, or the old walk decides. */
+	const float lim = 3.0e7F;
+	if(!(fabsf(u.x1) < lim && fabsf(u.x2) < lim && fabsf(u.y1) < lim
+		 && fabsf(u.y2) < lim && fabsf(u.z1) < lim && fabsf(u.z2) < lim)) {
+		PARTICLE_BLOCKS_COUNT(not_armed, 1);
+		return;
+	}
+	/* entity_clip_axis's own cell bounds, over the union box. */
+	const w_coord_t x0 = floorf(u.x1);
+	const w_coord_t y0 = max((w_coord_t)(floorf(u.y1) - 1), 0);
+	const w_coord_t z0 = floorf(u.z1);
+	const w_coord_t x1 = ceilf(u.x2) + 1;
+	const w_coord_t y1 = min((w_coord_t)(ceilf(u.y2) + 1), WORLD_HEIGHT);
+	const w_coord_t z1 = ceilf(u.z2) + 1;
+	const int64_t cells = (int64_t)(x1 - x0) * (int64_t)(z1 - z0)
+		* (int64_t)(y1 > y0 ? y1 - y0 : 0);
+	if(cells > ENTITY_PARTICLE_BLOCK_CELLS_MAX) {
+		PARTICLE_BLOCKS_COUNT(not_armed, 1);
+		return;
+	}
+	s_particle_blocks.x0 = x0;
+	s_particle_blocks.x1 = x1;
+	s_particle_blocks.y0 = y0;
+	s_particle_blocks.y1 = y1;
+	s_particle_blocks.z0 = z0;
+	s_particle_blocks.z1 = z1;
+	s_particle_blocks.terrain = e->world;
+	s_particle_blocks.mover = e;
+	PARTICLE_BLOCKS_COUNT(armed, 1);
+}
+
+void entity_particle_blocks_end(void) {
+	s_particle_blocks.mover = NULL;
+	s_particle_blocks.gathered = false;
+	s_particle_blocks.walk = false;
+	s_particle_blocks.count = 0;
+}
+
+/* The one gather (the move's first nonzero axis clip): the per-cell fetch and
+ * box list of entity_clip_axis's walk, over the union range. */
+static void entity_particle_blocks_gather(struct entity* e) {
+	s_particle_blocks.gathered = true;
+	s_particle_blocks.count = 0;
+	for(w_coord_t x = s_particle_blocks.x0; x < s_particle_blocks.x1; x++) {
+		for(w_coord_t z = s_particle_blocks.z0; z < s_particle_blocks.z1; z++) {
+			for(w_coord_t y = s_particle_blocks.y0; y < s_particle_blocks.y1;
+				y++) {
+				struct block_data blk;
+				if(!entity_get_block(e, x, y, z, &blk) || !blocks[blk.type])
+					continue;
+				struct block_info bi
+					= (struct block_info) {.block = &blk,
+										   .neighbours = NULL,
+										   .x = x,
+										   .y = y,
+										   .z = z,
+										   .get_piston_moving
+										   = entity_piston_moving_lookup,
+										   .get_piston_moving_ctx = e};
+				struct block* b = blocks[blk.type];
+				size_t count = b->getBoundingBox(&bi, true, NULL);
+				if(!count)
+					continue;
+				if(count > ENTITY_PARTICLE_BLOCK_BOXES_MAX
+							   - s_particle_blocks.count) {
+					s_particle_blocks.walk = true;
+					s_particle_blocks.count = 0;
+					PARTICLE_BLOCKS_COUNT(overflows, 1);
+					return;
+				}
+				struct AABB boxes[count];
+				b->getBoundingBox(&bi, true, boxes);
+				for(size_t k = 0; k < count; k++) {
+					struct entity_particle_block_box* c
+						= &s_particle_blocks.boxes[s_particle_blocks.count++];
+					c->box = boxes[k];
+					aabb_translate(&c->box, x, y, z);
+					c->x = x;
+					c->y = y;
+					c->z = z;
+				}
+			}
+		}
+	}
+	PARTICLE_BLOCKS_COUNT(gathers, 1);
+	PARTICLE_BLOCKS_COUNT(boxes, (uint32_t)s_particle_blocks.count);
+}
+
+/* True when this axis clip may read the gathered boxes: the armed mover in
+ * its world, a successful gather, and the clip's cell range inside it. */
+static bool entity_particle_blocks_cover(struct entity* e, w_coord_t min_x,
+										 w_coord_t max_x, w_coord_t min_y,
+										 w_coord_t max_y, w_coord_t min_z,
+										 w_coord_t max_z) {
+	if(e->on_server || e != s_particle_blocks.mover
+	   || e->world != s_particle_blocks.terrain)
+		return false;
+	if(min_x < s_particle_blocks.x0 || max_x > s_particle_blocks.x1
+	   || min_y < s_particle_blocks.y0 || max_y > s_particle_blocks.y1
+	   || min_z < s_particle_blocks.z0 || max_z > s_particle_blocks.z1) {
+		PARTICLE_BLOCKS_COUNT(uncovered_axes, 1);
+		return false;
+	}
+	if(!s_particle_blocks.gathered)
+		entity_particle_blocks_gather(e);
+	if(s_particle_blocks.walk) {
+		PARTICLE_BLOCKS_COUNT(walk_axes, 1);
+		return false;
+	}
+	PARTICLE_BLOCKS_COUNT(cached_axes, 1);
+	return true;
+}
+
 /* Beta Entity.moveEntity single-axis clip [740c583: Entity.java:300-328 +
  * AxisAlignedBB.calculateX/Y/ZOffset, AxisAlignedBB.java:104-195]: every
  * collision box inside the SWEPT volume (old box extended by `d` on `axis`
@@ -1112,6 +1784,23 @@ static float entity_clip_axis(struct entity* e, const struct AABB* old,
 	w_coord_t max_y = min((w_coord_t)(ceilf(swept.y2) + 1), WORLD_HEIGHT);
 	w_coord_t max_z = ceilf(swept.z2) + 1;
 
+	if(entity_particle_blocks_cover(e, min_x, max_x, min_y, max_y, min_z,
+									max_z)) {
+		/* PFX-BLOCK: the gathered boxes of this axis's own cell range, in
+		 * the walk's order, through the same per-box rules. */
+		struct entity_boat_clip block_clip = {.old = old, .core = &core,
+			.axis = axis, .d = d, .clipped = clipped, .limited = limited,
+			.face = face};
+		for(size_t i = 0; i < s_particle_blocks.count; i++) {
+			const struct entity_particle_block_box* c
+				= &s_particle_blocks.boxes[i];
+			if(c->x < min_x || c->x >= max_x || c->z < min_z
+			   || c->z >= max_z || c->y < min_y || c->y >= max_y)
+				continue;
+			(void)entity_boat_clip_box(&c->box, &block_clip);
+		}
+		clipped = block_clip.clipped;
+	} else
 	for(w_coord_t x = min_x; x < max_x; x++) {
 		for(w_coord_t z = min_z; z < max_z; z++) {
 			for(w_coord_t y = min_y; y < max_y; y++) {
@@ -1172,6 +1861,14 @@ static float entity_clip_axis(struct entity* e, const struct AABB* old,
 		}
 	}
 
+	/* BOAT-SOLID: the entity half, after the block half as in Beta. */
+	struct entity_boat_clip boat_clip = {.old = old, .core = &core,
+		.axis = axis, .d = d, .clipped = clipped, .limited = limited,
+		.face = face};
+	(void)entity_boat_boxes_visit(e, &swept, entity_boat_clip_box, &boat_clip);
+	entity_vehicle_solid_clip(e, &swept, &boat_clip);
+	clipped = boat_clip.clipped;
+
 	return clipped;
 }
 
@@ -1204,7 +1901,11 @@ static bool entity_ledge_has_ground(struct entity* e, struct AABB* bbox, float d
 									float dz) {
 	struct AABB probe = *bbox;
 	aabb_translate(&probe, e->pos[0] + dx, e->pos[1] - 1.0F, e->pos[2] + dz);
-	return entity_intersection(e, &probe, entity_block_aabb_test_strict);
+	/* BOAT-SOLID: the sneak edge probe is the same Beta box query
+	 * (Entity.java moveEntity -> getCollidingBoundingBoxes), so a boat under
+	 * the probe is ground. */
+	return entity_intersection(e, &probe, entity_block_aabb_test_strict)
+		|| entity_boat_boxes_visit(e, &probe, entity_boat_any_box, NULL);
 }
 
 void entity_sneak_ledge_clamp(struct entity* e, struct AABB* bbox) {
@@ -1340,6 +2041,52 @@ uint32_t entity_gen_id(dict_entity_t dict) {
 	return id + 1;
 }
 
+/* Client-only presentation, called once per real entity tick. The read-only
+ * material scan reuses Entity.handleWaterMovement's exact box without ever
+ * applying its flow impulse or drawing from an entity's gameplay RNG. */
+static void entity_client_visual_tick(struct entity* e, bool after_move) {
+	if(e->on_server || !e->world || e->width<=0) return;
+	if(e->type==ENTITY_BOAT || e->type==ENTITY_MINECART
+		|| e->type==ENTITY_PRIMED_TNT || e->type==ENTITY_FALLING_SAND) return;
+	bool fireball=e->type==ENTITY_FIREBALL || (e->type==ENTITY_ARROW && e->data.arrow.fireball);
+	float width=e->width,height=e->height;
+	/* The shared arrow display represents several Beta subclasses. These
+	 * are visual probe dimensions only; gameplay collision is unchanged. */
+	if(fireball) width=height=1.0F;
+	else if(e->type==ENTITY_ARROW && e->data.arrow.item_id!=0 && e->data.arrow.item_id!=ITEM_ARROW)
+		width=height=.25F;
+	if(after_move && e->type!=ENTITY_ARROW && !fireball) return;
+	double half=(double)(width/2.0F), min_y=(double)e->pos[1]-e->y_offset+e->y_size;
+	double shrink=e->type==ENTITY_ITEM?0.0:(double)-.4F;
+	double eps=e->type==ENTITY_ITEM?0.0:.001;
+	double impulse[3]; bool has=false;
+	bool wet=entity_water_accel_core(e,e->pos[0]-half+eps,min_y-shrink+eps,
+		e->pos[2]-half+eps,e->pos[0]+half-eps,min_y+height+shrink-eps,
+		e->pos[2]+half-eps,impulse,&has);
+	bool super_tick=e->type!=ENTITY_BOAT && e->type!=ENTITY_MINECART
+		&& e->type!=ENTITY_PRIMED_TNT && e->type!=ENTITY_FALLING_SAND;
+	if(!after_move && super_tick && (e->visual_flags & 1) && wet && !(e->visual_flags & 2))
+		particle_generate_beta_water_entry(e->pos,(float)min_y,width,e->vel);
+	if(!after_move) { e->visual_flags=wet?3:1; return; }
+	/* EntityArrow:221 / EntityFireball:160: four identical origins, not
+	 * four different points along the motion vector. */
+	if(wet && ((e->type==ENTITY_ARROW && !e->data.arrow.in_ground
+		&& (fireball || !e->data.arrow.item_id || e->data.arrow.item_id==ITEM_ARROW)) || fireball)) {
+		vec3 at;
+		for(int k=0;k<3;k++) at[k]=e->pos[k]-e->vel[k]*.25F;
+		for(int i=0;i<4;i++) particle_generate_beta_bubble(at,e->vel);
+	}
+	/* ARROW-BUBBLE: the impact tick has emitted its Beta bubbles; from the
+	 * next tick the local copy is inGround (EntityArrow.java:144-163). */
+	if(e->type==ENTITY_ARROW && e->data.arrow.client_stick_pending) {
+		e->data.arrow.in_ground=true;
+		e->data.arrow.client_stick_pending=false;
+	}
+	/* EntityFireball:172: one smoke at posY+.5, confirmed in Beta. */
+	if(fireball)
+		particle_generate_beta_smoke((vec3){e->pos[0],e->pos[1]+.5F,e->pos[2]},(vec3){0},1.0F);
+}
+
 void entities_client_tick(dict_entity_t dict) {
     dict_entity_it_t it;
     dict_entity_it(it, dict);
@@ -1376,7 +2123,11 @@ void entities_client_tick(dict_entity_t dict) {
         struct entity *e = dict_entity_ref(it)->value;
 
         if (e->tick_client) {
-            bool remove = (e->delay_destroy == 0) || e->tick_client(e);
+            bool remove = e->delay_destroy == 0;
+            if(!remove) {
+                entity_client_visual_tick(e,false); remove=e->tick_client(e);
+                if(!remove) entity_client_visual_tick(e,true);
+            }
 
             if (remove) {
                 assert(erase_count < max_erase);
@@ -1454,6 +2205,13 @@ void entities_client_render(dict_entity_t dict, struct camera* c,
 				entity_thrown_render(e, c, tick_delta);
 				if(e->on_fire)
 					render_entity_fire_draw(e, c, tick_delta);
+			} else if(e->type == ENTITY_ARROW
+					  && e->data.arrow.item_id == ITEM_FISHING_ROD) {
+				/* The fishing hook: Beta RenderFish (bobber sprite + rod
+				 * line), not the flight-oriented rod icon the generic arrow
+				 * path would draw. [740c583 RenderManager: EntityFish ->
+				 * RenderFish] */
+				entity_fish_bobber_render(e, c, tick_delta);
 			} else {
 				e->render(e, c->view, tick_delta);
 				if(e->on_fire && e->type != ENTITY_LOCAL_PLAYER)
@@ -1462,6 +2220,7 @@ void entities_client_render(dict_entity_t dict, struct camera* c,
 		}
 		dict_entity_next(it);
 	}
+	client_spawner_render(world_view_current(), c, tick_delta);
 }
 
 bool entity_aabb_intersect_ray(const vec3 origin,

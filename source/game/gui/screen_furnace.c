@@ -66,13 +66,25 @@ static void furnace_compose(struct menu_composition* c, int width, int height,
 							int off_x, int off_y) {
 	menu_composition_begin(c, MENU_SCREEN_FURNACE, 0, 0, width, height);
  if(gstate.players[0].container.active) {
-  bool full=height>=480;int bx=(width-640)/2+(full?134:32),by=(height-(full?480:240))/2+(full?30:8); /* B3: 44 -> 30 */
-  int bw=full?372:576;
-  menu_composition_window(c,bx,by,bw,full?332:188);
-  menu_composition_header(c,bx+12,by+8,bw-24,24);
-  for(size_t k=0;k<gstate.players[0].container.count;k++)
-   menu_composition_action(c,gstate.players[0].container.slots[k].x,gstate.players[0].container.slots[k].y,36,36);
-  menu_composition_header_notice(c,gutil_connection_notice_width(0,gstate.players[1].local_player!=NULL,true),gutil_font_width("Furnace",16));
+  /* UI card 15: what container_compact draws -- the light box(es) from
+   * container_compact_boxes, the title row as the header, every box slot at
+   * its own size. The 9 live hotbar cells are the HUD's, not the window's. */
+  const struct container_compact* v=&gstate.players[0].container;
+  struct gutil_button_bounds box[2];int n=container_compact_boxes(v,box);
+  if(n>0) {
+   int right=box[n-1].x+box[n-1].width;
+   menu_composition_window(c,box[0].x,box[0].y,right-box[0].x,box[0].height);
+   if(n==1)menu_composition_header(c,box[0].x+16,box[0].y+8,box[0].width-32,24);
+   else menu_composition_header(c,box[1].x+9,box[1].y+3,box[1].width-18,16); /* r20: title rows box+5..box+18 */
+  }
+  for(size_t k=0;k<v->count;k++) {
+   /* the HUD's live cells are not the window's; an r20 split pane's
+    * hotbar row is inside the Inventory box and is */
+   if(container_menu_live_index(&v->menu,k)>=0&&!container_compact_split20(v))continue;
+   int e=container_slot_extent(&v->menu,&v->slots[k]);
+   menu_composition_action(c,v->slots[k].x,v->slots[k].y,e,e);
+  }
+  menu_composition_header_notice(c,gutil_connection_notice_width(0,gstate.players[1].local_player!=NULL,true),gutil_font_width(n==1?"Furnace":"Inventory",n==1?16:14));
  menu_composition_seal(c);return;
  }
 

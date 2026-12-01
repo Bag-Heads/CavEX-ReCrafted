@@ -1,6 +1,69 @@
-# Changes: CavEX: Re-Crafted Edition vs CavEX / fCavEX
+# Changes: CavEX: ReCrafted vs CavEX / fCavEX
 
 Base: xtreme8000/CavEX, then yyy257/fCavEX, ByteBit, jilleb/fCavEX (fork point 7023e0e). Beta 1.7.3 parity first; additions never change the world's rules. Full history: `git log 7023e0e..HEAD`.
+
+## 0.1.2 (2026-12-01)
+
+Changes since 0.1.1.
+
+### What's new
+- **Statistics screen, like Beta.** Press Home, then pick Statistics, next to Achievements. Each split-screen player sees their own numbers.
+- **Custom player skins.** They only change how you look on your own screen.
+- **Split-screen Nether is on by default.** Two players can travel through a portal together.
+- **New menus and screens** for the title, world list, crafting, chests, packs, connecting and errors.
+- **Change texture packs in split-screen**, from your own pane.
+- **Settings for each player:** look speed, invert look, attack assist and button hints.
+- **Holiday looks** for Halloween, Christmas, Holy Week and Easter. They come on by date and only change how things look.
+- **New Earth & Ash art**, and more Isabella art for Easter and Holy Week.
+- **Wii Menu channel (optional).** Start the game straight from the Wii Menu.
+- **More like Beta:** full-size held maps, music discs in dungeon chests, the pumpkin view, live lava, water and fire, the portal swirl, the spinning spawner mob and Beta boats.
+- **Player 2 can ride minecarts** in split-screen.
+- **Split-screen sound** now plays sounds near either player.
+- **Importer** reads your Beta jar and sounds, and keeps the sounds you already have when you import again.
+- **GameCube controller** fixes: C-stick, stick drift and triggers.
+
+### Fixes
+**Saves and worlds**
+- Statistics no longer pause the game at every autosave. They save every 5 minutes, and when you quit or change world.
+- Fixed a save loop on a broken chunk. A broken chunk is set aside and rebuilt, like in Beta.
+- Fewer save failures when memory runs low.
+- Fixed item dupes from Nether deaths and portal trips.
+- Dying in the Nether in split-screen no longer freezes both players.
+- Power and Reset now save before shutting down.
+- Deleting a big world no longer freezes the game.
+- Picked-up items no longer come back after a reload.
+- Fixed wrong light at the edge of unloaded chunks.
+
+**Starting and upgrading**
+- The game runs from USB as well as SD.
+- Old settings no longer freeze the game on a black screen.
+- Upgrading from 0.1.1 or 0.1.0 copies your saves safely, with live progress. A power cut during the copy loses nothing.
+
+**Split-screen**
+- Player 2 joins quickly, and never waits forever.
+- Respawning waits until the view is ready.
+- Home closes the open menu, like Esc in Beta. Press it again for the Game menu.
+- Fixed duplicated or lost items for Player 2.
+
+**Play and controls**
+- Fixed the Monster Hunter, When Pigs Fly and On A Rail achievements.
+- Fixed sleeping, falling sand, arrows, doors, riding and getting off.
+- If a controller disconnects, you get a reconnect screen.
+- The D-pad and the pointer now work together in lists.
+- Connect errors use plain words.
+- The fire overlay goes away in water.
+
+**Online (Beta 1.7.3 servers)**
+- Smoother boats and carts. Pistons and note blocks no longer disconnect you.
+- After Creative, survival servers show hearts and use normal digging time.
+- "Leave game" asks first.
+
+**Memory**
+- Fewer slowdowns and out-of-memory problems in long sessions.
+
+Known issues: see `KNOWN_ISSUES.md`.
+
+## Since the fork (0.1.0 and before)
 
 Parity work (toward Beta 1.7.3)
 - Redstone, pistons, repeaters, fluids, mob spawning, recipes and world generation checked against Beta with golden and oracle tests.
@@ -14,7 +77,7 @@ Additions
 - Optional far-land (LOD) rendering beyond Beta's view distance.
 - Watchdog and telemetry, halt-stop handling, performance work for the Broadway CPU (measured on real Wii).
 - Creative mode (maintainer-sanctioned), tutorial world, texture-pack screen, new title screen and boot credits, Earth & Ash default art (CC0), optional Isabella II pack.
-- Homebrew Channel name "CavEX: Re-Crafted Edition" by BagHeads.
+- Homebrew Channel name "CavEX: ReCrafted" by BagHeads.
 
 ---
 

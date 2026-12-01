@@ -22,9 +22,26 @@
 
 #include "../carve_observer.h"
 #include "mem2_pool.h"
+#include "mem2_memdiag.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+/* First physical carve refusal, before any fallback or subsequent free.
+ * tag: 1 = general allocation, 5 = pool slab, 6 = MP backing (diag op).
+ * requester is an ELF return address, not a guessed tenant based on size.
+ * requested_bytes includes guards/metadata supplied to the physical heap.
+ * Immutable, boot-wide; snapshot is allocation-free and lock-free. */
+struct mem2_first_failure {
+	uint32_t tag, requester, thread, requested_bytes;
+	uint32_t free_bytes, largest_bytes;
+	bool valid;
+};
+bool mem2_first_failure_snapshot(struct mem2_first_failure* out);
+/* C15 main-thread pump; inactive calls do not lock, walk or format. */
+void mem2_memdiag_poll(bool active);
+void mem1_churn_diag_enable(bool active);
+uint32_t mem2_pool_column_events_pending(void);
 
 /*
 	A dedicated allocator carved from the Wii's MEM2 (the slower 64 MB pool,
@@ -186,18 +203,18 @@ void mem2_init(void);
    measured spill class at 42/256 (R2/R3: 37/67 column-array spills with
    4-6 MB free and a 37 KB largest hole). 288 slots = 9 slabs = two anchors'
    MAX_CHUNKS (144) each; MEM2_POOL_COLUMN_BOOT_SLABS are carved EAGERLY at
-   mem2_init (a virgin heap: the only time 2.6 MB contiguous is guaranteed),
-   the rest on demand. Single player needs ~121-144 columns = 4-5 slabs. */
+   mem2_init (a virgin heap),
+   the rest on demand, ONE 8-slot segment at a time. Each logical slab holds
+   up to four independent segments (659,712 B each including the lead), so
+   regrowth need not find one contiguous 2.6 MB hole. Single player needs ~121-144 columns = 4-5 slabs. */
 #define MEM2_POOL_COLUMN_OBJECT 82176u
 #define MEM2_POOL_COLUMN_SLOTS 288u
 /* 4 since stg25 (2026-09-11): 5 slabs left the shared heap at 1.6 MB in the
    42/256 window with ZERO spills -- the reserve gate reads the shared heap,
    and the fifth slab's slots sat idle there. The pool still grows on demand. */
 #define MEM2_POOL_COLUMN_BOOT_SLABS 4u
-/* colcap-1006 (ASTRA-CC-R3 item 4): a wholly empty column slab above the
- * boot slabs goes back to the carve only while the pool keeps at least this
- * many free slots afterwards (half a slab of hysteresis, so a pool hovering
- * at a slab boundary does not carve and return 2.6 MB per column). */
+/* COLSEG: any fully free column segment above the boot slabs returns
+ * only while the remaining carved slots keep this much free headroom. */
 #define MEM2_POOL_COLUMN_SHRINK_HEADROOM 16u
 /* The same bounds expressed as slab counts -- the form the demand carve caps
  * on. Both slot counts are whole multiples of MEM2_POOL_SLAB_SLOTS by
@@ -239,9 +256,10 @@ struct mem2_pool_stat {
 	 * different finding, so it is counted separately. */
 	uint32_t slots, used, peak, overflow;
 	uint32_t slabs, slabs_max, carve_fail;
+	uint32_t segments; /* physical carved reservations; columns may be partial slabs */
 	uint64_t bytes;
-	/* colcap-1006 R3 item 4: slabs handed back to the carve (column pool
-	 * only) and hand-backs the heap refused (the slab is then kept). */
+	/* Physical segments handed back (column pool only); refused hand-backs
+	 * leave the segment and bitmap unchanged. */
 	uint32_t shrinks, shrink_fail;
 };
 void mem2_pool_column_stats(struct mem2_pool_stat* out);
@@ -250,6 +268,14 @@ void mem2_pool_column_stats(struct mem2_pool_stat* out);
  * first) from ONE lock acquisition, so sum(per_slab) == out->used exactly.
  * Writes min(slabs, cap) entries; returns that count. Telemetry only: reads
  * the bitmap, never allocates or moves anything. Zero on PC (no pool). */
+/* Main's heartbeat-only snapshot, taken under its existing free-byte
+ * census lock. Existing graded column occupancy keeps its own sampling point. */
+struct mem2_pool_diag_stats {
+	struct mem2_pool_stat column, far_stat, view_stat;
+	uint32_t event_seq, events_lost, events_pending;
+	uint8_t occupancy[MEM2_POOL_MAX_SLABS];
+};
+int mem2_stat_carve_free_kb_diag(struct mem2_pool_diag_stats* out);
 unsigned mem2_pool_column_occupancy(struct mem2_pool_stat* out,
 									uint8_t* per_slab, unsigned cap,
 									uint32_t* event_seq, uint32_t* events_lost);
@@ -277,15 +303,16 @@ void mem2_pool_column_events_flush(void);
  *                  Called by mp_session_prepare_remote, i.e. after the local
  *                  server thread is joined and the local world retired.
  *                  Inert while the pool self-test is armed. Returns the
- *                  number of slabs handed back; each one queues an ordinary
- *                  column_pool_shrink event.
+ *                  number of slabs fully detached; each returned segment queues
+ *                  a column_pool_shrink event with remote_handoff=true, so
+ *                  the collector distinguishes this from in-play shrink.
  *   restore_boot   REQUEST the boot slabs back; no carve happens here (review
  *                  fix: at session teardown the remote client world -- voxels
  *                  and display lists awaiting GPU retirement -- is still
- *                  resident, so a 2.6 MB carve then would land in, and pin, a
+ *                  resident, so a four-segment reservation then would pin a
  *                  fragmented heap). The re-carve runs at the FIRST column
  *                  take afterwards, before that take is served: up to
- *                  MEM2_POOL_COLUMN_BOOT_SLABS, one attempt, the first
+ *                  MEM2_POOL_COLUMN_BOOT_SLABS * 4 segments, one restore pass; the first
  *                  refusal stops it and the ordinary demand growth takes
  *                  over. Each attempt queues a column_pool_grow event.
  *                  Called by mp_session_release_remote; inert while the pool
@@ -300,8 +327,8 @@ unsigned mem2_pool_column_release_idle(void);
 void mem2_pool_column_restore_boot(void);
 bool mem2_pool_column_restore_pending(void);
 #ifndef PLATFORM_WII
-/* PC emulation test seam: the next `count` slab carves fail (a heap too
- * fragmented to spare 2.6 MB contiguous). */
+/* PC emulation test seam: the next `count` physical segment carves fail
+ * (a heap unable to spare a 659,712 B extent). */
 void mem2_test_column_carve_refuse(unsigned count);
 #endif
 
@@ -615,6 +642,38 @@ size_t mem2_stat_alloc_calls(void);
 size_t mem2_stat_free_calls(void);
 size_t mem2_stat_realloc_calls(void);
 size_t mem2_stat_alloc_bytes(void);
+
+/* Live requested general-heap bytes in streaming owners. Wii counts only
+ * pointers physically in MEM1; PC counts all pointers in these owners.
+ * No registry, allocation headers, heap traversal or saturation. Pair notes
+ * at ownership acquisition/release, including failed construction paths. */
+enum mem1_owner { MEM1_CHUNK, MEM1_REGION, MEM1_PUBLICATION, MEM1_ENTITY_INDEX, MEM1_OWNERS };
+void mem1_owner_acquire(enum mem1_owner owner, const void* ptr, size_t bytes);
+void mem1_owner_release(enum mem1_owner owner, const void* ptr, size_t bytes);
+void mem1_owner_snapshot(uint32_t bytes[MEM1_OWNERS]);
+/* MEM1FIX: owner BYTES only, no churn count -- for a pool's backing slab, whose items are
+ * counted in mem1_churn one by one (chunk.c shell slabs). */
+void mem1_owner_hold(enum mem1_owner owner, const void* ptr, size_t bytes);
+void mem1_owner_unhold(enum mem1_owner owner, const void* ptr, size_t bytes);
+/* FRAG: first four sites match mem1_owner. Extra sites are successful decode
+ * records, region IO envelopes, and malloc fallback mesher scratch. Counters
+ * are boot-wide uint32 modulo totals; snapshot fields are independently atomic,
+ * not a transactional heap census. Subtract samples modulo 2^32. No registry.
+ * ZLIB covers region block-reader hooks (other local codecs are strict MEM2).
+ * MEM2_LIBC acquires at the memalign fallback; its frees also include ordinary
+ * libc pointers passed to mem2_free, so the pair is NOT an outstanding count.
+ * REGION_FILE counts region FILE handles, with requested=0 (not heap bytes). */
+enum mem1_churn_site {
+	MEM1_CHURN_RECORD = MEM1_OWNERS, MEM1_CHURN_IO, MEM1_CHURN_MESH,
+	MEM1_CHURN_ZLIB, MEM1_CHURN_MEM2_LIBC, MEM1_CHURN_REGION_FILE,
+	MEM1_CHURN_SITES
+};
+struct mem1_churn { uint32_t allocs, frees, requested; };
+void mem1_churn_acquire(unsigned site, const void* ptr, size_t bytes);
+void mem1_churn_release(unsigned site, const void* ptr);
+void mem1_churn_diag_acquire(unsigned site, const void* ptr, size_t bytes);
+void mem1_churn_diag_release(unsigned site, const void* ptr);
+void mem1_churn_snapshot(struct mem1_churn out[MEM1_CHURN_SITES]);
 // Wii MEM2-carve health: count of allocs that spilled from the carve to the MEM1
 // fallback (carve fragmented/full), and of true NULL allocs (even the fallback failed ->
 // the partial-mesh-truncation freeze path). 0 on PC. THE numbers that say whether the
@@ -779,6 +838,56 @@ void mem2_free_sized(void* ptr, size_t size);
 // PC. Surfaced on the F3 far row ("cnry") and in the watchdog hang report.
 uint32_t mem2_canary_hits(void);
 void mem2_canary_first(void** ptr, size_t* size, size_t* guard_off);
+
+/* C44 MEM2OWNER: tenant-carrying allocation. Size, order, alignment, pool and
+ * fallback are exactly the untagged call's; the tenant (enum carve_tenant or
+ * enum mem2_tenant_extra, mem2_memdiag.h) only names the block -- and a refused
+ * request -- in the carve_extents owner report. Real Wii build only (GEKKO,
+ * set by devkitPPC's MACHDEP): every PC build, including the PC tests that
+ * define PLATFORM_WII, gets the plain calls, so every --wrap=mem2_alloc* test
+ * seam is unchanged. Tags are
+ * kept in a fixed table in mem2.c (no header bytes). mem2_tag below stays the
+ * carve observer's tag and is unchanged. */
+#if defined(PLATFORM_WII) && defined(GEKKO)
+#define MEM2_OWNER_TAGS 1
+void* mem2_alloc_as(size_t size, bool fallback, enum mem2_pool_id pool,
+					unsigned tenant);
+void* mem2_realloc_as(void* ptr, size_t old_size, size_t new_size, unsigned tenant);
+#endif
+static inline void* mem2_alloc_tagged(size_t size, unsigned tenant) {
+#ifdef MEM2_OWNER_TAGS
+	return mem2_alloc_as(size, true, MEM2_POOL_NONE, tenant);
+#else
+	(void)tenant;
+	return mem2_alloc(size);
+#endif
+}
+static inline void* mem2_alloc_strict_tagged(size_t size, unsigned tenant) {
+#ifdef MEM2_OWNER_TAGS
+	return mem2_alloc_as(size, false, MEM2_POOL_NONE, tenant);
+#else
+	(void)tenant;
+	return mem2_alloc_strict(size);
+#endif
+}
+static inline void* mem2_alloc_pooled_tagged(size_t size, enum mem2_pool_id pool,
+											 unsigned tenant) {
+#ifdef MEM2_OWNER_TAGS
+	return mem2_alloc_as(size, true, pool, tenant);
+#else
+	(void)tenant;
+	return mem2_alloc_pooled(size, pool);
+#endif
+}
+static inline void* mem2_realloc_tagged(void* ptr, size_t old_size, size_t new_size,
+										unsigned tenant) {
+#ifdef MEM2_OWNER_TAGS
+	return mem2_realloc_as(ptr, old_size, new_size, tenant);
+#else
+	(void)tenant;
+	return mem2_realloc(ptr, old_size, new_size);
+#endif
+}
 
 /* Tag AFTER the original allocator call: preserves existing --wrap=mem2_alloc
  * fault injection and every allocation size/order. NULL tags attribute failures. */

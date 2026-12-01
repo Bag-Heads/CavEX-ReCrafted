@@ -325,6 +325,11 @@ int main(void) {
 			   && "all cumulative-control and scheduler state must start clean on "
 				  "plain malloc-backed carts");
 		assert(!poisoned.data.minecart.occupied);
+		assert(poisoned.network_increments == 0
+			   && poisoned.network_pos[0] == 0.0f && poisoned.network_orient[0] == 0.0f
+			   && "the client tick reads network_increments (remote approach); "
+				  "the cart spawn never teleports, so the constructor must zero it "
+				  "or recycled heap sends a single-player cart into the approach");
 	}
 
 	assert(place_cart_on(X, RY, Z));
@@ -1080,13 +1085,16 @@ int main(void) {
 		for(int i = 0; i < 12; i++)
 			set(X + 1, YF, Z + i, BLOCK_STONE, 0);
 
-		/* Feed a walk as a sequence of PLAYER_POS updates. */
+		/* Feed a walk as a sequence of PLAYER_POS updates. DISMOUNT-POS: the
+		 * samples echo the body's current correction token, as the real
+		 * client does once it applies the dismount correction (a stale-token
+		 * sample is retired by design and would move nothing). */
 		s.player.on_ground = true;
 		s.player.sneaking = false;
 		s.player.x = X + 1.5;
 		s.player.z = Z + 0.5;
 		s.player.y = YF + 1 + PLAYER_EYE_HEIGHT;
-#define WALK_ONCE()                                                            	do {                                                                       		for(int i = 1; i <= 14; i++) {                                         			struct server_rpc mv = {                                           				.type = SRPC_PLAYER_POS,                                        				.payload.player_pos.x = (float)(X + 1.5),                       				.payload.player_pos.y = (float)(YF + 1 + PLAYER_EYE_HEIGHT),    				.payload.player_pos.z = (float)(Z + 0.5 + i * 0.5),             				.payload.player_pos.on_ground = true,                           			};                                                                  			server_local_test_process_rpc(&s, &mv);                             		}                                                                       	} while(0)
+#define WALK_ONCE()                                                            	do {                                                                       		for(int i = 1; i <= 14; i++) {                                         			struct server_rpc mv = {                                           				.type = SRPC_PLAYER_POS,                                        				.payload.player_pos.x = (float)(X + 1.5),                       				.payload.player_pos.y = (float)(YF + 1 + PLAYER_EYE_HEIGHT),    				.payload.player_pos.z = (float)(Z + 0.5 + i * 0.5),             				.payload.player_pos.on_ground = true, .payload.player_pos.correction_seq = s.player.correction_seq,                           			};                                                                  			server_local_test_process_rpc(&s, &mv);                             		}                                                                       	} while(0)
 
 		/* POSITIVE CONTROL FIRST. Without this the "no footsteps" assertion
 		 * below passes vacuously whenever the harness fails to generate any
@@ -1213,6 +1221,8 @@ int main(void) {
 		memset(&proxy, 0xBE, sizeof(proxy));
 		entity_minecart(fresh_id, &proxy, false, &s.world);
 		assert(proxy.onLeftClick && "a client cart must have a click handler");
+		assert(proxy.network_increments == 0
+			   && "a client cart must not inherit a remote approach from heap");
 
 		assert(proxy.onLeftClick(&proxy));
 		assert(fresh->data.minecart.damage_taken == 0

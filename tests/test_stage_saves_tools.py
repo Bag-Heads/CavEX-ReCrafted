@@ -53,7 +53,7 @@ EXIT_UNKNOWN_OBSERVATION = 9
 EXIT_ORPHAN_GUARD = 10
 
 ROOT_ABS = {
-    "saves": "sd:/saves",
+    "recrafted": "sd:/apps/cavex-recrafted/saves",
     "saves_app": "sd:/apps/CavEX/saves",
     "archive": "sd:/cw_saves_archive",
 }
@@ -131,14 +131,14 @@ class Card:
 
     def __init__(self, saves=None, saves_app=None):
         self.roots = {
-            "saves": list(saves or []),
+            "recrafted": list(saves or []),
             "saves_app": list(saves_app or []),
         }
         self.archive: dict[str, list[dict]] = {}
         self.archive_root_bytes: dict[str, int] = {}
 
     def listing(self, root_token: str):
-        if root_token in ("saves", "saves_app"):
+        if root_token in ("recrafted", "saves_app"):
             return self.roots[root_token]
         if root_token == "archive":
             return [entry(b, nbytes=self.archive_root_bytes.get(b, 0))
@@ -285,9 +285,9 @@ class FakeStage(threading.Thread):
         self._send_json(conn, reply)
 
     def _fetch(self, conn, parts):
-        if len(parts) != 2 or parts[1] not in ("sd:/config.json", "sd:/config_wii.json"):
+        if len(parts) != 2 or parts[1] not in ("sd:/apps/cavex-recrafted/config.json", "sd:/apps/cavex-recrafted/config_wii.json"):
             return self._fail(conn, "bad_target")
-        if self.config_missing and parts[1] == "sd:/config.json":
+        if self.config_missing and parts[1] == "sd:/apps/cavex-recrafted/config.json":
             # Real Stage fetch_file reports fopen failure without errno.
             return self._fail(conn, "open_failed")
         if self.config_fetch_fails:
@@ -295,8 +295,8 @@ class FakeStage(threading.Thread):
             # config has no paths key", and the tool must not fold them.
             return self._fail(conn, "read_failed")
         # paths_worlds=None models a config with NO paths key at all, which
-        # the GAME reads as its default "saves" (config_read_string(...,
-        # "paths.worlds", "saves"), screen_select_world.c:187).
+        # the GAME reads as its default "recrafted" (config_read_string(...,
+        # "paths.worlds", "recrafted"), screen_select_world.c:187).
         cfg = {} if self.paths_worlds is None else {"paths": {"worlds": self.paths_worlds}}
         body = json.dumps(cfg).encode("utf-8")
         self._send_json(conn, {"status": "PASS", "reason": "fetch",
@@ -361,7 +361,7 @@ class FakeStage(threading.Thread):
                 and self._pages_served == self.tear_after_page + 1):
             # Another session creates a world between two pages. The client
             # must reject the WHOLE inventory rather than execute on it.
-            self.card.roots["saves"].append(entry("zzz torn world"))
+            self.card.roots["recrafted"].append(entry("zzz torn world"))
 
     def _saves_move(self, conn, parts):
         if len(parts) != 5:
@@ -509,7 +509,7 @@ def run_ps(powershell: str, repo: Path, script: str, args: list[str],
             binding = mdir / "root_binding.json"
             if not binding.exists() and (mdir.exists() or "-Execute" in args):
                 root = (args[args.index("-Root") + 1]
-                        if "-Root" in args else "saves")
+                        if "-Root" in args else "recrafted")
                 keeps = []
                 if "-Keep" in args:
                     i = args.index("-Keep") + 1
@@ -528,14 +528,14 @@ def run_ps(powershell: str, repo: Path, script: str, args: list[str],
     if (script == "restore_wii_saves.ps1" and "-FromArchiveBatch" in args
             and not (env or {}).get("CW_TEST_NO_FIXTURE_BINDING")):
         if "-Root" not in args:
-            args += ["-Root", "saves"]
+            args += ["-Root", "recrafted"]
         if "-ManifestDir" in args:
             mdir = Path(args[args.index("-ManifestDir") + 1])
             binding = mdir / "root_binding.json"
             if not binding.exists():
                 mdir.mkdir(parents=True, exist_ok=True)
                 binding.write_text(json.dumps({
-                    "v": 1, "root": "saves", "root_abs": ROOT_ABS["saves"],
+                    "v": 1, "root": "recrafted", "root_abs": ROOT_ABS["recrafted"],
                     "bound_utc": "2026-09-21T12:00:00.0000000Z",
                     "keep_hex": [hex_of("Keeper")],
                 }), encoding="utf-8")
@@ -567,7 +567,7 @@ def _c20_guard_case(ps, repo, tmp, case):
     mdir.mkdir()
     identity = "2026-09-21T12:00:00+00:00"
     (mdir / "root_binding.json").write_text(json.dumps({
-        "v": 1, "root": "saves", "root_abs": "sd:/saves",
+        "v": 1, "root": "recrafted", "root_abs": "sd:/apps/cavex-recrafted/saves",
         "bound_utc": identity, "keep_hex": [hex_of("Keeper")]}), encoding="utf-8")
     card = Card(saves=[entry("Keeper"), entry("Target")])
     card.archive[batch] = [entry("Archived")]
@@ -578,9 +578,9 @@ def _c20_guard_case(ps, repo, tmp, case):
         recorded = "Gone"
     manifest_identity = "2026-09-20T12:00:00+00:00" if case == "different_card" else identity
     records = [
-        {"v": 1, "op": "batch_begin", "batch": batch, "root": "saves",
-         "root_abs": "sd:/saves", "card_identity": manifest_identity},
-        {"v": 1, "op": "intent", "seq": 1, "dir": "archive", "root": "saves",
+        {"v": 1, "op": "batch_begin", "batch": batch, "root": "recrafted",
+         "root_abs": "sd:/apps/cavex-recrafted/saves", "card_identity": manifest_identity},
+        {"v": 1, "op": "intent", "seq": 1, "dir": "archive", "root": "recrafted",
          "batch": batch, "name_hex": hex_of(recorded)},
         {"v": 1, "op": "result", "seq": 1, "status": "PASS", "reason": "moved"},
     ]
@@ -646,7 +646,7 @@ def test_guard_halts_on_unreadable_batch(ps, repo, tmp):
     mdir = tmp / "c22_unreadable"
     mdir.mkdir()
     (mdir / ("manifest_" + batch + ".jsonl")).write_text(json.dumps({
-        "v": 1, "op": "batch_begin", "batch": batch, "root": "saves",
+        "v": 1, "op": "batch_begin", "batch": batch, "root": "recrafted",
         "card_identity": "2026-09-21T12:00:00.0000000Z"}) + "\n", encoding="utf-8")
     card = Card(saves=[entry("Keeper"), entry("Target")])
     card.archive[batch] = []
@@ -688,7 +688,7 @@ def test_guard_halts_on_list_error(ps, repo, tmp):
     mdir = tmp / "c24_list_error"
     mdir.mkdir()
     (mdir / ("manifest_" + batch + ".jsonl")).write_text(json.dumps({
-        "v": 1, "op": "batch_begin", "batch": batch, "root": "saves",
+        "v": 1, "op": "batch_begin", "batch": batch, "root": "recrafted",
         "card_identity": "2026-09-21T12:00:00.0000000Z"}) + "\n", encoding="utf-8")
     card = Card(saves=[entry("Keeper"), entry("Target")])
     card.archive[batch] = [entry("Archived")]
@@ -714,7 +714,7 @@ def test_guard_legacy_manifest_recovery(ps, repo, tmp):
     mdir.mkdir()
     manifest = mdir / ("manifest_" + batch + ".jsonl")
     manifest.write_text(json.dumps({"v": 1, "op": "batch_begin", "batch": batch,
-                                    "root": "saves"}) + "\n", encoding="utf-8")
+                                    "root": "recrafted"}) + "\n", encoding="utf-8")
     card = Card(saves=[entry("Keeper"), entry("Target")])
     card.archive[batch] = []
     srv = FakeStage(card)
@@ -739,9 +739,9 @@ def test_guard_defers_open_intent_to_reconcile(ps, repo, tmp):
     mdir = tmp / "c22_open"
     mdir.mkdir()
     (mdir / ("manifest_" + batch + ".jsonl")).write_text("".join(json.dumps(r) + "\n" for r in [
-        {"v": 1, "op": "batch_begin", "batch": batch, "root": "saves", "card_identity": "2026-09-21T12:00:00.0000000Z"},
-        {"v": 1, "op": "intent", "seq": 1, "dir": "archive", "root": "saves",
-         "batch": batch, "name_hex": hex_of("Target"), "from": "sd:/saves/Target",
+        {"v": 1, "op": "batch_begin", "batch": batch, "root": "recrafted", "card_identity": "2026-09-21T12:00:00.0000000Z"},
+        {"v": 1, "op": "intent", "seq": 1, "dir": "archive", "root": "recrafted",
+         "batch": batch, "name_hex": hex_of("Target"), "from": "sd:/apps/cavex-recrafted/saves/Target",
          "to": "sd:/cw_saves_archive/" + batch + "/Target"}]) , encoding="utf-8")
     card = Card(saves=[entry("Keeper"), entry("Target")])
     card.archive[batch] = [entry("Target")]
@@ -802,7 +802,7 @@ def test_c32_protocol_and_recovery_fail_closed(ps, repo, tmp):
     mdir = tmp / "c32_recovery"
     mdir.mkdir()
     (mdir / "root_binding.json").write_text(json.dumps({
-        "v": 1, "root": "saves", "root_abs": "sd:/saves",
+        "v": 1, "root": "recrafted", "root_abs": "sd:/apps/cavex-recrafted/saves",
         "bound_utc": "2026-09-21T12:00:00.0000000Z",
         "keep_hex": [hex_of("Keeper")]}), encoding="utf-8")
     recovery_env = {"CW_TEST_NO_FIXTURE_BINDING": "1"}
@@ -824,7 +824,7 @@ def test_c32_protocol_and_recovery_fail_closed(ps, repo, tmp):
     old_batch = "20260921-009998"
     (missing_binding_dir / ("manifest_" + old_batch + ".jsonl")).write_text(
         json.dumps({"v": 1, "op": "batch_begin", "batch": old_batch,
-                    "root": "saves", "card_identity": "unbound:saves"}) + "\n",
+                    "root": "recrafted", "card_identity": "unbound:saves"}) + "\n",
         encoding="utf-8")
     old_card = Card(saves=[entry("Keeper"), entry("Target")])
     old_card.archive[old_batch] = []
@@ -845,7 +845,7 @@ def test_c32_protocol_and_recovery_fail_closed(ps, repo, tmp):
     srv.start()
     try:
         p = run_ps(ps, repo, "restore_wii_saves.ps1", [
-            "-WiiHost", "127.0.0.1", "-Port", str(srv.port), "-Root", "saves",
+            "-WiiHost", "127.0.0.1", "-Port", str(srv.port), "-Root", "recrafted",
             "-FromArchiveBatch", batch, "-ManifestDir", str(mdir),
             "-LockPath", str(tmp / "lock_missing_keeper")], env=recovery_env)
     finally:
@@ -858,7 +858,7 @@ def test_c32_protocol_and_recovery_fail_closed(ps, repo, tmp):
     srv.start()
     try:
         p = run_ps(ps, repo, "restore_wii_saves.ps1", [
-            "-WiiHost", "127.0.0.1", "-Port", str(srv.port), "-Root", "saves",
+            "-WiiHost", "127.0.0.1", "-Port", str(srv.port), "-Root", "recrafted",
             "-FromArchiveBatch", batch, "-ManifestDir", str(mdir),
             "-LockPath", str(tmp / "lock_nonempty")], env=recovery_env)
     finally:
@@ -871,7 +871,7 @@ def test_c32_protocol_and_recovery_fail_closed(ps, repo, tmp):
     srv.start()
     try:
         p = run_ps(ps, repo, "restore_wii_saves.ps1", [
-            "-WiiHost", "127.0.0.1", "-Port", str(srv.port), "-Root", "saves",
+            "-WiiHost", "127.0.0.1", "-Port", str(srv.port), "-Root", "recrafted",
             "-FromArchiveBatch", batch, "-ManifestDir", str(mdir),
             "-LockPath", str(tmp / "lock_empty")], env=recovery_env)
     finally:
@@ -883,7 +883,7 @@ def test_c32_protocol_and_recovery_fail_closed(ps, repo, tmp):
     srv.start()
     try:
         p = run_ps(ps, repo, "restore_wii_saves.ps1", [
-            "-WiiHost", "127.0.0.1", "-Port", str(srv.port), "-Root", "saves",
+            "-WiiHost", "127.0.0.1", "-Port", str(srv.port), "-Root", "recrafted",
             "-FromArchiveBatch", batch, "-ManifestDir", str(mdir),
             "-LockPath", str(tmp / "lock_partial")], env=recovery_env)
     finally:
@@ -900,7 +900,8 @@ def main() -> int:
     ps = args.powershell
 
     subprocess.run(
-        [ps, "-NoProfile", "-File", str(repo / "tests/test_stage_line_reader.ps1")],
+        [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(repo / "tests/test_stage_line_reader.ps1")],
         check=True, timeout=30,
     )
 
@@ -985,8 +986,8 @@ def main() -> int:
         missing18 = mdir18 / "manifest_20260921-000180.jsonl"
         missing18.write_text("".join(json.dumps(r) + "\n" for r in [
             {"v": 1, "op": "intent", "seq": 1, "dir": "archive",
-             "root": "saves", "batch": "20260921-000180",
-             "name_hex": hex_of("Missing"), "from": "sd:/saves/Missing",
+             "root": "recrafted", "batch": "20260921-000180",
+             "name_hex": hex_of("Missing"), "from": "sd:/apps/cavex-recrafted/saves/Missing",
              "to": "sd:/cw_saves_archive/20260921-000180/Missing"},
             {"v": 1, "op": "result", "seq": 1, "status": "PASS",
              "reason": "moved"}]), encoding="utf-8")
@@ -1026,7 +1027,7 @@ def main() -> int:
             env={"CW_SAVES_INJECT_LOST_REPLY": hex_of("W1") + "|1"})
         srv.stop()
         expect(p.returncode != EXIT_OK and srv.moves == 1 and
-               "W1" in [e["name"] for e in card18.roots["saves"]] and
+               "W1" in [e["name"] for e in card18.roots["recrafted"]] and
                not any(r["op"] == "result" and r.get("seq") == 2
                        for r in read_jsonl(mdir18 / "manifest_20260921-000182.jsonl")),
                "injected restore reply loss leaves no restore result", p)
@@ -1165,9 +1166,11 @@ def main() -> int:
             "-ManifestDir", str(tmp / "man6"), "-Batch", "20260921-000006",
             "-Name", "A", "-Keep", "B"] + lock_args("arc6"))
         srv.stop()
-        expect(p.returncode == EXIT_ROOT_AMBIGUOUS,
-               f"two plausible roots must exit {EXIT_ROOT_AMBIGUOUS}, got {p.returncode}", p)
-        expect("ROOT BINDING STOP" in p.stdout, "the binding refusal must be named", p)
+        expect(p.returncode == EXIT_OK, "the explicit ReCrafted root remains unambiguous beside upstream", p)
+        expect("binding 'recrafted'" in p.stdout and srv.moves == 0,
+               "dry-run binds only ReCrafted and moves neither tree", p)
+        expect([e["name"] for e in ambiguous.roots["saves_app"]] == ["D", "E", "F"],
+               "legacy/upstream worlds stay unchanged", p)
 
         # ---- 7. archive: soft-launch server refuses MOVE ----------------
         srv = fresh(card=default_card(), token_provisioned=False,
@@ -1259,7 +1262,7 @@ def main() -> int:
             + lock_args("res9"))
         expect(p.returncode == EXIT_OK, f"restore failed: rc={p.returncode}", p)
         expect(srv.moves == 1, f"restore issued {srv.moves} moves (want 1)", p)
-        names = [e["name"] for e in card.roots["saves"]]
+        names = [e["name"] for e in card.roots["recrafted"]]
         expect("New World 2" in names,
                f"the world is back in the manifest's root: {names}", p)
         srv.stop()
@@ -1364,7 +1367,7 @@ def main() -> int:
                "restore must RECONCILE the archive intent by listing both ends", p)
         expect("nothing to undo" not in p.stdout,
                "restore must never say 'nothing to undo' for a displaced world", p)
-        names = [e["name"] for e in card.roots["saves"]]
+        names = [e["name"] for e in card.roots["recrafted"]]
         expect("New World 2" in names, "the world came back: " + str(names), p)
         srv.stop()
 
@@ -1439,17 +1442,17 @@ def main() -> int:
         # ---- 15. H3 + H6: a partial restore resumes and reports honestly
         card = Card(saves=[entry("Keeper", mtime=1757000000)])
         card.archive["20260921-000015"] = [entry("W1"), entry("W2"), entry("W3")]
-        card.roots["saves"].append(entry("W2"))  # re-created by a later +new
+        card.roots["recrafted"].append(entry("W2"))  # re-created by a later +new
         mdir = tmp / "man15"
         mdir.mkdir(parents=True)
         mpath = mdir / "manifest_20260921-000015.jsonl"
         lines = [{"v": 1, "op": "batch_begin", "batch": "20260921-000015",
-                  "root": "saves", "root_abs": "sd:/saves",
+                  "root": "recrafted", "root_abs": "sd:/apps/cavex-recrafted/saves",
                   "card_identity": "2026-09-21T12:00:00.0000000Z"}]
         for i, w in enumerate(("W1", "W2", "W3"), start=1):
             lines.append({"v": 1, "op": "intent", "seq": i, "dir": "archive",
-                          "root": "saves", "batch": "20260921-000015",
-                          "name_hex": hex_of(w), "from": "sd:/saves/" + w,
+                          "root": "recrafted", "batch": "20260921-000015",
+                          "name_hex": hex_of(w), "from": "sd:/apps/cavex-recrafted/saves/" + w,
                           "to": "sd:/cw_saves_archive/20260921-000015/" + w})
             lines.append({"v": 1, "op": "result", "seq": i, "status": "PASS",
                           "reason": "moved"})
@@ -1468,7 +1471,7 @@ def main() -> int:
                "a partial undo must NOT report success", p)
         expect("still displaced" in p.stdout.lower(),
                "the tool must name what is still in the archive", p)
-        names = [e["name"] for e in card.roots["saves"]]
+        names = [e["name"] for e in card.roots["recrafted"]]
         expect("W1" in names and "W3" in names,
                "the unblocked worlds were restored anyway: " + str(names), p)
         left = [e["name"] for e in card.archive["20260921-000015"]]
@@ -1485,7 +1488,7 @@ def main() -> int:
                "the plan must say how many archived worlds are still displaced", p)
 
         # Unblock W2 and finish; then a further re-run is a clean no-op.
-        card.roots["saves"] = [e for e in card.roots["saves"]
+        card.roots["recrafted"] = [e for e in card.roots["recrafted"]
                                if e["name"] != "W2"]
         srv = fresh(card=card)
         p = run_ps(ps, repo, "restore_wii_saves.ps1", [
@@ -1680,7 +1683,7 @@ def main() -> int:
                 (mdir2 / ("manifest_20260921-00001%d.jsonl" % i)).write_text(
                     json.dumps({"v": 1, "op": "batch_begin",
                                 "batch": "20260921-00001%d" % i,
-                                "root": "saves", "root_abs": "sd:/saves",
+                                "root": "recrafted", "root_abs": "sd:/apps/cavex-recrafted/saves",
                                 "card_identity": "2026-09-21T12:00:00.0000000Z"}) + "\n",
                     encoding="utf-8")
             srv = fresh(card=card2, move_behavior=behaviour)
@@ -1839,11 +1842,11 @@ def main() -> int:
         mpath = mdir / "manifest_20260921-000022.jsonl"
         mpath.write_text("".join(json.dumps(x) + "\n" for x in [
             {"v": 1, "op": "batch_begin", "batch": "20260921-000022",
-             "root": "saves", "root_abs": "sd:/saves",
+             "root": "recrafted", "root_abs": "sd:/apps/cavex-recrafted/saves",
              "card_identity": "2026-09-21T12:00:00.0000000Z"},
-            {"v": 1, "op": "intent", "seq": 1, "dir": "archive", "root": "saves",
+            {"v": 1, "op": "intent", "seq": 1, "dir": "archive", "root": "recrafted",
              "batch": "20260921-000022", "name_hex": hex_of("W1"),
-             "from": "sd:/saves/W1",
+             "from": "sd:/apps/cavex-recrafted/saves/W1",
              "to": "sd:/cw_saves_archive/20260921-000022/W1"},
             {"v": 1, "op": "result", "seq": 1, "status": "PASS", "reason": "moved"},
         ]), encoding="utf-8")
@@ -1856,7 +1859,7 @@ def main() -> int:
         expect(p.returncode == EXIT_OK,
                "a corrupt row unrelated to the restored world must not block the "
                "recovery tool, got " + str(p.returncode), p)
-        names = [e["name"] for e in card.roots["saves"]]
+        names = [e["name"] for e in card.roots["recrafted"]]
         expect("W1" in names, "the world came back: " + str(names), p)
 
         # ...and it is still refused as a MOVE target.
@@ -1972,7 +1975,7 @@ def main() -> int:
                    "carried block, attempt %d: nothing may move" % attempt, p)
             expect("BLOCKED" in p.stdout,
                    "carried block, attempt %d: the block must be PRINTED" % attempt, p)
-            names = [e["name"] for e in card.roots["saves"]]
+            names = [e["name"] for e in card.roots["recrafted"]]
             expect(target in names,
                    "carried block, attempt %d: %s is still on the card: %s"
                    % (attempt, target, names), p)
@@ -2054,7 +2057,7 @@ def main() -> int:
 
         def blk(world, seq, utc):
             return {"v": 1, "op": "block", "reason": "not_moved",
-                    "name_hex": hex_of(world), "from": "sd:/saves/" + world,
+                    "name_hex": hex_of(world), "from": "sd:/apps/cavex-recrafted/saves/" + world,
                     "name_display": world, "seq": seq,
                     "utc": "2026-09-21T%s.0000000Z" % utc}
 
@@ -2394,7 +2397,7 @@ def main() -> int:
         mdir2.mkdir(parents=True)
         (mdir2 / "manifest_20260921-000305.jsonl").write_text(
             json.dumps({"v": 1, "op": "block", "reason": "not_moved",
-                        "name_hex": hex_of("Ghost"), "from": "sd:/saves/Phantom",
+                        "name_hex": hex_of("Ghost"), "from": "sd:/apps/cavex-recrafted/saves/Phantom",
                         "name_display": "Phantom", "seq": 1,
                         "utc": "2026-09-21T10:00:00.0000000Z"}) + "\n",
             encoding="utf-8")
@@ -2422,9 +2425,9 @@ def main() -> int:
 
         # ---- 31. T7: an ABSENT paths.worlds is the GAME's default, not
         # ambiguity. config_read_string(&gstate.config_user, "paths.worlds",
-        # "saves") -- source/game/gui/screen_select_world.c:187 -- so a card
+        # "recrafted") -- source/game/gui/screen_select_world.c:187 -- so a card
         # whose config.json simply has no paths key is a card the game reads
-        # as "saves". The tool used to exit 8 on it, with a message
+        # as "recrafted". The tool used to exit 8 on it, with a message
         # ("absent or unreadable") that pointed the operator at a fetch
         # failure that had not happened.
         card = Card(saves=[entry("Keeper A"), entry("Keeper B"),
@@ -2581,7 +2584,7 @@ def main() -> int:
                    behaviour + ": the next leg must move NOTHING", p)
             expect("BLOCKED" in p.stdout,
                    behaviour + ": and must SAY the campaign is halted: " + p.stdout, p)
-            names = [e["name"] for e in card.roots["saves"]]
+            names = [e["name"] for e in card.roots["recrafted"]]
             expect("Next" in names,
                    behaviour + ": the next world is still on the card: " + str(names), p)
 
@@ -2647,7 +2650,7 @@ def main() -> int:
                     "-ConnectTimeoutSeconds", "10", "-Manifest", str(mp),
                     "-Execute"] + lock_args("c151e"))
                 srv.stop()
-                names = [e["name"] for e in card.roots["saves"]]
+                names = [e["name"] for e in card.roots["recrafted"]]
                 expect("Target" in names,
                        "the displaced world must come back: " + str(names), p)
 
@@ -2759,7 +2762,7 @@ def main() -> int:
         srv.stop()
         expect(p.returncode == EXIT_OK,
                "and must move it back, got " + str(p.returncode), p)
-        names = [e["name"] for e in card.roots["saves"]]
+        names = [e["name"] for e in card.roots["recrafted"]]
         expect("W1" in names, "the world came back with no manifest: " + str(names), p)
 
         # ---- 36. C15-5: a leg that leaves a halt open must not report
@@ -2779,11 +2782,11 @@ def main() -> int:
             batch = "20260921-00036%d" % i
             (mdir / ("manifest_%s.jsonl" % batch)).write_text(
                 "".join(json.dumps(r) + "\n" for r in [
-                    {"v": 1, "op": "batch_begin", "batch": batch, "root": "saves",
-                     "root_abs": "sd:/saves", "card_identity": "2026-09-21T12:00:00.0000000Z"},
+                    {"v": 1, "op": "batch_begin", "batch": batch, "root": "recrafted",
+                     "root_abs": "sd:/apps/cavex-recrafted/saves", "card_identity": "2026-09-21T12:00:00.0000000Z"},
                     {"v": 1, "op": "intent", "seq": 1, "dir": "archive",
-                     "root": "saves", "batch": batch, "name_hex": hex_of(w),
-                     "from": "sd:/saves/" + w,
+                     "root": "recrafted", "batch": batch, "name_hex": hex_of(w),
+                     "from": "sd:/apps/cavex-recrafted/saves/" + w,
                      "to": "sd:/cw_saves_archive/%s/%s" % (batch, w),
                      "utc": "2026-09-21T1%d:00:00.0000000Z" % i}]),
                 encoding="utf-8")
@@ -2883,7 +2886,7 @@ def main() -> int:
                "a PRE-DATED clear naming a block that did not exist yet must "
                "not disarm it when it arrives, got " + str(p.returncode), p)
         expect(srv.moves == 0, "and nothing may move", p)
-        names = [e["name"] for e in card.roots["saves"]]
+        names = [e["name"] for e in card.roots["recrafted"]]
         expect("W3" in names, "W3 is still on the card: " + str(names), p)
 
         # The tool's OWN clear still works, from the same coordinate,

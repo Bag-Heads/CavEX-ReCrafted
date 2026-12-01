@@ -119,6 +119,25 @@ static bool notice_live(const struct input_inventory* inventory,
 	return false;
 }
 
+void input_inventory_stick_hint(struct input_inventory* inventory,
+	struct input_device device, bool deflected, ptime_t now,
+	const struct input_owner* owners, size_t owner_count) {
+	int index = device_index(device);
+	if(!inventory || index < 0) return;
+	struct input_device_status* status = &inventory->devices[index];
+	if(status->armed || !identity_usable(status->observed)) {
+		notice_retire(inventory, device, CONTROLLER_EVENT_STICK_NOT_CENTRED, now);
+		status->stick_hint_reported = false;
+	} else if(deflected && !status->stick_hint_reported
+			  && time_reached(now, status->deadline)) {
+		unsigned player = 0;
+		bool assigned = owner_lookup(owners, owner_count, device, &player);
+		notice_publish(inventory, device, CONTROLLER_EVENT_STICK_NOT_CENTRED,
+			status->observed, status->observed, assigned, player, now);
+		status->stick_hint_reported = true;
+	}
+}
+
 static enum controller_event classify(const struct input_device_status* status,
 									  struct input_identity identity,
 									  bool assigned, bool identity_changed) {
@@ -159,6 +178,7 @@ void input_inventory_poll(struct input_inventory* inventory,
 		status->initialized = true;
 		status->armed = false;
 		status->identity_reported = false;
+		status->stick_hint_reported = false;
 	}
 	if(fresh && valid)
 		status->identity_reported = true;
@@ -395,8 +415,15 @@ void input_inventory_pointer(struct input_inventory* inventory,
 	status->last_event = CONTROLLER_EVENT_POINTER_LOST;
 }
 
+/* r20 join-split: "the next settle(false) is Player 2's own Cancel"
+ * (input_inventory.h). One latch; the inventory itself is reached only
+ * through input.c, which this lane does not own. */
+static bool s_join_cancel_intent;
+void input_inventory_join_cancel_intent(void) { s_join_cancel_intent = true; }
+
 bool input_inventory_join_request(struct input_inventory* inventory,
 								  struct input_device device, ptime_t now) {
+	s_join_cancel_intent = false; /* a new join starts clean */
 	if(!inventory || inventory->join.state != INPUT_JOIN_OFFERED
 	   || !input_device_equal(inventory->join.device, device))
 		return false;
@@ -409,12 +436,22 @@ bool input_inventory_join_request(struct input_inventory* inventory,
 
 void input_inventory_join_settle(struct input_inventory* inventory,
 								 bool admitted, ptime_t now) {
+	bool cancelled = s_join_cancel_intent;
+	s_join_cancel_intent = false; /* consumed by this settle, whatever it is */
 	if(!inventory || inventory->join.state != INPUT_JOIN_JOINING)
 		return;
+	if(cancelled && !admitted) {
+		input_inventory_join_cancel(inventory, now);
+		return;
+	}
 	struct input_device device = inventory->join.device;
 	if(admitted) {
 		/* The real admission path publishes CONNECTED through the identity
-		 * poll once the owner is bound; nothing to announce here. */
+		 * poll once the owner is bound; nothing to announce here. The
+		 * "Joining as Player 2 [Cancel]" notice is done the moment the join
+		 * is: retire it, as failure and Cancel do (B48-SMALLBUGS 1; it used to
+		 * stay INPUT_NOTICE_MS over the split, still offering Cancel). */
+		notice_retire(inventory, device, CONTROLLER_EVENT_JOIN_OFFERED, now);
 		inventory->join.state = INPUT_JOIN_IDLE;
 		inventory->join.device = (struct input_device) {0};
 		return;
@@ -540,8 +577,14 @@ static void controller_card_fill(const struct input_connection_notice* notice,
 					 "Pointer out of view - Use stick");
 			break;
 		case CONTROLLER_EVENT_JOIN_OFFERED:
-			snprintf(out->text, sizeof(out->text), "Joining Player 2...");
+			/* UI card 12 r3 (lead F2, DESIGN-LOCK bK-loading-split.png): the
+			 * pre-admission join notice carries the locked heading. P1's view
+			 * stays whole until admission; the split opens there as before. */
+			snprintf(out->text, sizeof(out->text), "Joining as Player 2");
 			snprintf(out->action_cancel, sizeof(out->action_cancel), "Cancel");
+			break;
+		case CONTROLLER_EVENT_STICK_NOT_CENTRED:
+			snprintf(out->text, sizeof(out->text), "Stick not centred");
 			break;
 		case CONTROLLER_EVENT_JOIN_FAILED:
 			snprintf(out->text, sizeof(out->text), "Could not join");

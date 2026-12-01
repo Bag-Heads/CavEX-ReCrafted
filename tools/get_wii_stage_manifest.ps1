@@ -6,11 +6,24 @@ param(
     [int]$ConnectTimeoutSeconds = 60,
     # Stage-server auth (CWSTAGE4, 2026-09) -- see docs/stage_server_auth_2026-09-02.md.
     # Resolution order: this param, $env:CW_STAGE_TOKEN, tools\.stage_token, empty.
-    [string]$StageToken = ""
+    [string]$StageToken = "",
+    [ValidateSet("sd", "usb")]
+    [string]$Device = "sd",
+    [string]$Argv0 = "",
+    # Optional verified FETCH of the selected game's trace/report entries.
+    [string]$ReportsDirectory = ""
 )
 
 $ErrorActionPreference = "Stop"
+$Device = $Device.ToLowerInvariant()
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+if($Argv0 -and $Argv0 -cnotmatch '\A(boot\.dol|(sd|usb):/apps/(cavex-recrafted|CavEX)/boot\.dol)\z') { throw 'Invalid Argv0' }
+if($Argv0 -cmatch '^(sd|usb):/') {
+    $argvDevice = $Matches[1]
+    if($PSBoundParameters.ContainsKey('Device') -and $Device -ne $argvDevice) { throw 'Conflicting Device and Argv0 devices' }
+    $Device = $argvDevice
+}
+
 
 function Connect-TcpWithTimeout {
     param(
@@ -151,7 +164,8 @@ try {
 
     Invoke-StageAuth -Stream $stream -Token (Get-ResolvedStageToken -Explicit $StageToken)
 
-    Send-AsciiLine -Stream $stream -Line "CWMANIFEST1"
+    $manifestCommand = if($Device -eq 'usb') { 'CWMANIFEST1 usb' } else { 'CWMANIFEST1' }
+    Send-AsciiLine -Stream $stream -Line $manifestCommand
     $manifestLine = Read-AsciiLine -Stream $stream
     $manifest = Assert-PassJson -Line $manifestLine -Operation "manifest"
     if(-not ($manifest.PSObject.Properties.Name -contains "files")) {
@@ -169,6 +183,15 @@ try {
         }
     }
 
+    # A server that ignores the selector cannot certify the selected game copy.
+    $selectedHome = "${Device}:/apps/cavex-recrafted/"
+    $otherDevice = if($Device -eq 'usb') { 'sd' } else { 'usb' }
+    $otherHome = "${otherDevice}:/apps/cavex-recrafted/"
+    if(@($manifest.files | Where-Object { $_.path.StartsWith($otherHome, [StringComparison]::OrdinalIgnoreCase) }).Count -or
+       -not @($manifest.files | Where-Object { $_.path.StartsWith($selectedHome, [StringComparison]::Ordinal) }).Count) {
+        throw "stage manifest did not select the requested $Device game device"
+    }
+
     $outDir = Split-Path -Parent $OutFile
     if(-not [string]::IsNullOrWhiteSpace($outDir)) {
         New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -179,4 +202,18 @@ try {
     Write-Host "[MANIFEST] $OutFile files=$(@($manifest.files).Count) existing=$existing missing=$missing protocol=$($hello.protocol)"
 } finally {
     $client.Close()
+}
+
+# Release the manifest connection before FETCH: Stage serves one client at a time.
+if($ReportsDirectory) {
+    $reportHome = "${Device}:/apps/cavex-recrafted/"
+    foreach($entry in @($manifest.files)) {
+        if($entry.exists -and $entry.path.StartsWith($reportHome, [System.StringComparison]::Ordinal) -and
+           $entry.path.Substring($reportHome.Length) -cmatch '^(diagnostics/)?(cw_(boot|tel)_trace|hang_report(_[2-8])?|fault_report|fbguard_report)\.txt$') {
+            $name = $entry.path.Substring($reportHome.Length).Replace('/', '_')
+            & (Join-Path $PSScriptRoot 'fetch_wii_stage_file.ps1') -WiiHost $WiiHost -Port $Port `
+                -RemotePath $entry.path -OutFile (Join-Path $ReportsDirectory $name) `
+                -ConnectTimeoutSeconds $ConnectTimeoutSeconds -StageToken $StageToken
+        }
+    }
 }

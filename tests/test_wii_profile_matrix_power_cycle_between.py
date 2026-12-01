@@ -68,6 +68,8 @@ def write_minimal_launchable_dol(path: Path) -> None:
     put_be32(dol, 0xDC, 0x2000)
     put_be32(dol, 0xE0, 0x80004020)
     put_be32(dol, 0x124, 0x5F617267)
+    marker = b"CaveWii (impl. B1.7.3) abc1234_01.02\0"
+    dol[0x140:0x140+len(marker)] = marker
     path.write_bytes(bytes(dol))
 
 

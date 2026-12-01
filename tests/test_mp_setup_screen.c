@@ -25,6 +25,8 @@
 #include "game/gui/screen.h"
 #include "parson/parson.h"
 
+#include <stdlib.h>
+
 static struct config make_config(const char* json_text) {
 	struct config c;
 	c.root = json_parse_string(json_text);
@@ -32,6 +34,172 @@ static struct config make_config(const char* json_text) {
 	c.ephemeral_key_count = 0;
 	return c;
 }
+
+/* ---- MP-ENDPOINT-SERVERS: --cw-mp-endpoint vs a stale card list -------- */
+
+static char* c67_slurp(const char* path, size_t* len) {
+	FILE* f = fopen(path, "rb");
+	assert(f);
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	char* buf = malloc((size_t)n + 1);
+	assert(buf && fread(buf, 1, (size_t)n, f) == (size_t)n);
+	fclose(f);
+	buf[n] = '\0';
+	*len = (size_t)n;
+	return buf;
+}
+
+static void c67_cleanup(const char* path) {
+	char bak[256];
+	snprintf(bak, sizeof(bak), "%s.cw-backup", path);
+	remove(path);
+	remove(bak);
+}
+
+/* What a run does to gstate.config_user at boot (main.c's hw_run block). The
+ * RED build (-DC67_RED_BASE) reproduces the pre-fix block: an ephemeral
+ * mp.server only, the card's mp.servers left in place. */
+static void c67_inject(struct config* c, const char* endpoint,
+					   const char* nonce) {
+#ifdef C67_RED_BASE
+	assert(config_set_string(c, "mp.server", endpoint));
+	config_mark_ephemeral(c, "mp.server");
+	assert(config_set_string(c, "mp.username", nonce));
+	config_mark_ephemeral(c, "mp.username");
+#else
+	assert(config_inject_ephemeral_mp_server(c, endpoint));
+	assert(config_hold_ephemeral(c, "mp.username"));
+	assert(config_set_string(c, "mp.username", nonce));
+	config_mark_ephemeral(c, "mp.username");
+#endif
+}
+
+/* The rejoin's Title > Multiplayer > Join: the screen loads the list, the
+ * selection lands on row 0, and mps_activate writes mp.server/mp.username
+ * from it and saves. Returns the address the connect screen will dial. */
+static void c67_join(struct config* c, const char* path, char* dialled,
+					 size_t cap) {
+	struct config_mp_server list[CONFIG_MP_SERVER_LIST_MAX];
+	size_t n = 0;
+	assert(config_read_server_list(c, list, CONFIG_MP_SERVER_LIST_MAX, &n));
+	assert(n >= 1);
+	const char* user = config_read_string(c, "mp.username", "");
+	char name[64];
+	snprintf(name, sizeof(name), "%s", user);
+	assert(config_set_string(c, "mp.server", list[0].address));
+	assert(config_set_string(c, "mp.username", name));
+	assert(config_save(c, path));
+	snprintf(dialled, cap, "%s", config_read_string(c, "mp.server", ""));
+}
+
+static const char* const k_c67_card
+	= "{\"mp\":{\"server\":\"192.168.4.33:25565\",\"username\":\"Keeper\","
+	  "\"servers\":[{\"name\":\"Default\",\"address\":\"192.168.4.33:25565\"},"
+	  "{\"name\":\"Home\",\"address\":\"10.0.0.2:25565\"}]},"
+	  "\"video\":{\"fov\":70}}";
+
+static void c67_write_card(const char* path) {
+	struct config w = make_config(k_c67_card);
+	c67_cleanup(path);
+	assert(config_save(&w, path)); /* the card's bytes, in config_save's form */
+	config_destroy(&w);
+}
+
+static void test_c67_endpoint_rejoin_dials_endpoint_and_card_unchanged(void) {
+	const char* path = "c67_card_config.json";
+	c67_write_card(path);
+	size_t card_len = 0;
+	char* card = c67_slurp(path, &card_len);
+
+	struct config c;
+	assert(config_create(&c, path));
+	c67_inject(&c, "192.168.4.27:25566", "nonce42");
+
+	/* gen 1 (the boot connect screen) reads mp.server */
+	assert(strcmp(config_read_string(&c, "mp.server", ""), "192.168.4.27:25566")
+		   == 0);
+	/* the rejoin's Join, twice (a second leave/rejoin must not drift) */
+	char dialled[160];
+	for(int k = 0; k < 2; k++) {
+		c67_join(&c, path, dialled, sizeof(dialled));
+		if(strcmp(dialled, "192.168.4.27:25566") != 0) {
+			printf("  !! rejoin %d dialled %s, not the run endpoint\n", k + 1,
+				   dialled);
+			assert(0 && "rejoin must dial the --cw-mp-endpoint");
+		}
+	}
+	size_t after_len = 0;
+	char* after = c67_slurp(path, &after_len);
+	if(after_len != card_len || memcmp(after, card, card_len) != 0) {
+		printf("  !! config.json changed by the run:\n--- before\n%s\n--- after\n%s\n",
+			   card, after);
+		assert(0 && "config.json bytes must be unchanged after the run");
+	}
+	free(after);
+	free(card);
+	config_destroy(&c);
+	c67_cleanup(path);
+	puts("  C67: endpoint + stale card list -> rejoin dials the endpoint; "
+		 "config.json bytes unchanged after two Join saves");
+}
+
+static void test_c67_no_endpoint_unchanged_behaviour(void) {
+	const char* path = "c67_card_config2.json";
+	c67_write_card(path);
+	struct config c;
+	assert(config_create(&c, path));
+	assert(c.ephemeral_key_count == 0);
+	char dialled[160];
+	c67_join(&c, path, dialled, sizeof(dialled));
+	/* a normal player's Join dials and persists the selected row, as before */
+	assert(strcmp(dialled, "192.168.4.33:25565") == 0);
+	config_destroy(&c);
+	struct config r;
+	assert(config_create(&r, path));
+	assert(strcmp(config_read_string(&r, "mp.server", ""), "192.168.4.33:25565")
+		   == 0);
+	assert(strcmp(config_read_string(&r, "mp.username", ""), "Keeper") == 0);
+	struct config_mp_server list[4];
+	size_t n = 0;
+	assert(config_read_server_list(&r, list, 4, &n) && n == 2);
+	assert(strcmp(list[1].address, "10.0.0.2:25565") == 0);
+	config_destroy(&r);
+	c67_cleanup(path);
+	puts("  C67: no endpoint -> Join dials and persists the card's own row "
+		 "(unchanged)");
+}
+
+#ifndef C67_RED_BASE
+static void test_c67_hold_absent_key_stays_absent(void) {
+	const char* path = "c67_card_config3.json";
+	struct config w = make_config("{\"video\":{\"fov\":70},\"mp\":{\"username\":\"U\"}}");
+	c67_cleanup(path);
+	assert(config_save(&w, path));
+	config_destroy(&w);
+	size_t card_len = 0;
+	char* card = c67_slurp(path, &card_len);
+	struct config c;
+	assert(config_create(&c, path));
+	assert(config_inject_ephemeral_mp_server(&c, "h:1"));
+	assert(config_inject_ephemeral_mp_server(&c, "h:1")); /* idempotent */
+	char dialled[160];
+	c67_join(&c, path, dialled, sizeof(dialled));
+	assert(strcmp(dialled, "h:1") == 0);
+	size_t after_len = 0;
+	char* after = c67_slurp(path, &after_len);
+	assert(after_len == card_len && memcmp(after, card, card_len) == 0);
+	free(after);
+	free(card);
+	/* a key already marked WITHOUT a hold cannot be held afterwards */
+	config_mark_ephemeral(&c, "autoload");
+	assert(!config_hold_ephemeral(&c, "autoload"));
+	config_destroy(&c);
+	c67_cleanup(path);
+	puts("  C67: held keys that were absent stay absent; hold after mark refused");
+}
+#endif
 
 /* ---- config.c: config_read_server_list / config_write_server_list ------ */
 
@@ -509,6 +677,11 @@ static void test_ping_bars_thresholds(void) {
 }
 
 int main(void) {
+	test_c67_endpoint_rejoin_dials_endpoint_and_card_unchanged();
+	test_c67_no_endpoint_unchanged_behaviour();
+#ifndef C67_RED_BASE
+	test_c67_hold_absent_key_stays_absent();
+#endif
 	test_migration_from_legacy_scalar();
 	test_no_migration_when_nothing_to_migrate();
 	test_existing_array_wins_over_legacy_scalar();

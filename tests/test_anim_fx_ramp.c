@@ -114,7 +114,7 @@ static void check_filmstrips(void) {
 	static float intensity[32 * 256];
 	static uint8_t portal[32 * 1024];
 	portal_fx_generate_intensity(intensity);
-	portal_fx_generate(portal);
+	assert(portal_fx_generate(portal));
 	for(int f = 0; f < 32; f++) {
 		for(int i = 0; i < 256; i++) {
 			uint8_t beta[4];

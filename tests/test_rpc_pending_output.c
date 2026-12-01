@@ -1286,6 +1286,337 @@ static void case_oom_recovery(void) {
 	(void)drain_all(&expect, &in_order);
 }
 
+/* ---------------- JOIN-BOUND-RESERVE-STALL ---------------- */
+/* A refused local guest batch holds a reservation (JOIN-BOUND). The
+ * reservation must never make ORDINARY output wait: before the fix an
+ * ordinary send at 251/256 behind a 6-entry reservation took the exhaustion
+ * path and parked the server thread on the token pool (up to
+ * RPC_EXHAUSTION_TIMEOUT_MS per token wait) although five ring entries were
+ * free. The reservation is backed by spare ring entries instead, so:
+ *   - ordinary output keeps the whole 256-entry ring, with no wait;
+ *   - the held batch is still admitted on its next attempt, with the ring and
+ *     the inbox full and nothing drained;
+ *   - at true exhaustion an ordinary send waits for ONE token, as before,
+ *     also when a batch entry sits at the ring head; only while another
+ *     batch is WAITING for spare room does it deliver one entry more
+ *     (two tokens), so that batch is never starved;
+ *   - one output order, nothing dropped.
+ * No check below depends on wall-clock time: waits are counted
+ * (clin_rpc_wait_take, the exhaustion counter), and the one consumer thread
+ * acts only after it has SEEN the sender parked in the token wait. */
+static struct client_rpc gslot(unsigned seq) {
+	struct client_rpc c;
+	memset(&c, 0, sizeof c);
+	c.type = CRPC_INVENTORY_SLOT;
+	c.payload.inventory_slot.slot = (uint8_t)seq;
+	return c;
+}
+/* Drain everything, recording (kind, seq, tag) in arrival order. */
+struct rs_seen {
+	uint8_t guest;
+	unsigned seq;
+	uint64_t gen;
+};
+static unsigned rs_drain(struct rs_seen* out, unsigned max) {
+	unsigned n = 0;
+	for(;;) {
+		struct client_rpc c;
+		uint64_t gen;
+		while(clin_test_inbox_pop(&c, &gen)) {
+			if(n < max) {
+				out[n].guest = c.type == CRPC_INVENTORY_SLOT;
+				out[n].seq = out[n].guest ? c.payload.inventory_slot.slot
+										  : seq_of(&c);
+				out[n].gen = gen;
+			}
+			n++;
+			clin_test_rpc_release(&c);
+		}
+		uint32_t pending = 0;
+		clin_rpc_pending_stats(&pending, NULL, NULL, NULL);
+		if(pending == 0)
+			break;
+		(void)clin_rpc_flush_pending();
+	}
+	return n;
+}
+static bool rs_match(const struct rs_seen* got, unsigned n,
+					 const struct rs_seen* want, unsigned want_n) {
+	if(n != want_n)
+		return false;
+	for(unsigned i = 0; i < n; i++)
+		if(got[i].guest != want[i].guest || got[i].seq != want[i].seq
+		   || got[i].gen != want[i].gen)
+			return false;
+	return true;
+}
+/* The client side of an exhausted send: frees exactly ONE token for every
+ * token wait the sender BEGINS (clin_test_rpc_token_waits_begun, an atomic
+ * counter; the baseline is taken by the sender's thread before this thread
+ * exists), so the interleaving is the intended one whatever the scheduler
+ * does and the number of tokens freed equals the number of waits. Ends when
+ * the sender says the send returned (atomic flag): no path waits for ever. */
+static uint32_t rs_feed_done;
+struct rs_feed {
+	uint32_t seen;
+};
+static void* rs_feed_tokens(void* arg) {
+	struct rs_feed* f = arg;
+	for(;;) {
+		const uint32_t begun = clin_test_rpc_token_waits_begun();
+		if(begun != f->seen) {
+			f->seen++;
+			struct client_rpc c;
+			uint64_t gen;
+			bool popped = clin_test_inbox_pop(&c, &gen);
+			assert(popped);
+			(void)popped;
+			clin_test_rpc_release(&c);
+			continue;
+		}
+		if(__atomic_load_n(&rs_feed_done, __ATOMIC_ACQUIRE))
+			return NULL;
+		thread_msleep(1);
+	}
+}
+/* An ordinary send at exhaustion; the consumer frees one token per wait. */
+static void rs_send_fed(unsigned seq) {
+	struct rs_feed feed = {clin_test_rpc_token_waits_begun()};
+	struct thread consumer;
+	__atomic_store_n(&rs_feed_done, 0u, __ATOMIC_RELEASE);
+	bool ok = thread_create(&consumer, rs_feed_tokens, &feed, 64);
+	assert(ok);
+	(void)ok;
+	struct client_rpc c = hud(seq);
+	clin_rpc_send(&c);
+	__atomic_store_n(&rs_feed_done, 1u, __ATOMIC_RELEASE);
+	thread_join(&consumer);
+}
+static void rs_pop(unsigned n) {
+	for(unsigned i = 0; i < n; i++) {
+		struct client_rpc r;
+		uint64_t gen;
+		bool popped = clin_test_inbox_pop(&r, &gen);
+		assert(popped);
+		(void)popped;
+		clin_test_rpc_release(&r);
+	}
+}
+static void case_reserve_no_park(void) {
+	const unsigned CAP = CLIN_RPC_PENDING_CAPACITY;
+	const uint64_t GEN = 7;
+	uint32_t d0, x0, pending, exhausted;
+	uint32_t sum_us, max_us, waits;
+	struct client_rpc b[CLIN_RPC_LOCAL_BATCH_MAX];
+	static struct rs_seen seen[16 + CLIN_RPC_PENDING_CAPACITY + 64];
+	reset_stats_view(&d0, &x0);
+	clin_rpc_wait_take(&sum_us, &max_us, &waits); /* clear the window */
+	/* 16 direct + 251 deferred: the near-full queue of the Astra finding */
+	unsigned next = 0;
+	for(; next < 16 + CAP - 5; next++) {
+		struct client_rpc c = hud(next);
+		clin_rpc_send(&c);
+	}
+	for(unsigned i = 0; i < 6; i++)
+		b[i] = gslot(i);
+	bool admitted = clin_rpc_send_local_batch(b, 6, GEN);
+	clin_rpc_pending_stats(&pending, NULL, NULL, &exhausted);
+	check(!admitted && clin_rpc_batch_reserved() == 6 && pending == CAP - 5
+			  && exhausted - x0 == 0,
+		  "a 6-message batch does not fit 251/256: refused whole, its room "
+		  "reserved, no wait");
+	/* THE STALL: one ordinary send behind the held reservation. Nothing
+	 * drains. The dead-consumer deadline is shortened so a parked sender
+	 * returns (and fails this case) instead of holding the test for 120 s. */
+	clin_test_set_rpc_exhaustion_timeout_ms(400);
+	const ptime_t t0 = time_get();
+	struct client_rpc c = hud(next++);
+	clin_rpc_send(&c);
+	const float ms = time_diff_s(t0, time_get()) * 1000.0f;
+	clin_test_set_rpc_exhaustion_timeout_ms(0);
+	clin_rpc_wait_take(&sum_us, &max_us, &waits);
+	clin_rpc_pending_stats(&pending, NULL, NULL, &exhausted);
+	printf("  ordinary send at 251/%u behind a 6-entry reservation: %.1f ms "
+		   "(informative), %u token waits (longest %u us), exhaustion count "
+		   "%u, pending %u, publication stopped %d\n", CAP, ms, waits, max_us,
+		   exhausted - x0, pending, clin_server_publication_stopped());
+	const bool no_park = waits == 0 && exhausted - x0 == 0
+		&& pending == CAP - 4 && !clin_server_publication_stopped();
+	check(no_park, "an ordinary send never waits behind a held reservation: "
+				   "appended at once, the server thread does not park");
+	if(!no_park) { /* the parked sender stopped the session: clean up only */
+		clin_rpc_batch_release();
+		clin_rpc_pending_discard();
+		clin_server_publication_stop(false);
+		(void)rs_drain(seen, 0);
+		return;
+	}
+	/* ordinary output keeps the WHOLE ring, as before JOIN-BOUND */
+	for(unsigned i = 0; i < 4; i++) {
+		c = hud(next++);
+		clin_rpc_send(&c);
+	}
+	clin_rpc_wait_take(&sum_us, &max_us, &waits);
+	clin_rpc_pending_stats(&pending, NULL, NULL, &exhausted);
+	check(pending == CAP && waits == 0 && exhausted - x0 == 0
+			  && clin_rpc_batch_reserved() == 6,
+		  "16 direct + CAPACITY deferred still fill the window without a "
+		  "wait; the reservation is still held");
+	/* the reservation is honoured with the ring AND the inbox full, nothing
+	 * drained: the held batch is admitted on its next attempt */
+	admitted = clin_rpc_send_local_batch(b, 6, GEN);
+	clin_rpc_wait_take(&sum_us, &max_us, &waits);
+	clin_rpc_pending_stats(&pending, NULL, NULL, &exhausted);
+	check(admitted && clin_rpc_batch_reserved() == 0 && pending == CAP + 6
+			  && waits == 0 && exhausted - x0 == 0,
+		  "the held batch is admitted on its next attempt however full the "
+		  "ring is (no starvation, no wait)");
+	/* a second batch while the first one's entries are still queued: the
+	 * spare room cannot take 6 + 7, so it is refused whole and reserved */
+	for(unsigned i = 0; i < 7; i++)
+		b[i] = gslot(100 + i);
+	admitted = clin_rpc_send_local_batch(b, 7, GEN);
+	const bool refused2 = !admitted && clin_rpc_batch_reserved() == 7;
+	admitted = clin_rpc_send_local_batch(b, 7, GEN);
+	clin_rpc_pending_stats(&pending, NULL, NULL, NULL);
+	check(refused2 && !admitted && clin_rpc_batch_reserved() == 7
+			  && pending == CAP + 6,
+		  "a second batch behind the first one's undelivered entries is "
+		  "refused whole (reserved), never half-sent");
+	clin_rpc_batch_release();
+	/* true exhaustion (the ordinary ring is full): ONE token wait, as before */
+	rs_send_fed(next++);
+	clin_rpc_wait_take(&sum_us, &max_us, &waits);
+	clin_rpc_pending_stats(&pending, NULL, NULL, &exhausted);
+	check(waits == 1 && exhausted - x0 == 1 && pending == CAP + 6,
+		  "with the ordinary ring full the send waits for exactly one token "
+		  "(unchanged exhaustion)");
+	/* order: hud 1..271 (0 was taken by the consumer), the 6 batch entries
+	 * at their place, then the last hud; tags kept */
+	const unsigned got = rs_drain(seen, sizeof seen / sizeof seen[0]);
+	bool order = got == next - 1 + 6;
+	unsigned at = 0;
+	for(unsigned s = 1; order && s < 16 + CAP; s++, at++)
+		order = !seen[at].guest && seen[at].seq == s && seen[at].gen == 0;
+	for(unsigned s = 0; order && s < 6; s++, at++)
+		order = seen[at].guest && seen[at].seq == s && seen[at].gen == GEN;
+	if(order)
+		order = !seen[at].guest && seen[at].seq == 16 + CAP
+			&& seen[at].gen == 0 && at + 1 == got;
+	check(order, "nothing dropped; one output order: the batch sits exactly "
+				 "where it was admitted, tags kept");
+
+	/* Batch entries at the ring HEAD (small ring by the test admission
+	 * limit; the ring head has wrapped past its storage by now). An
+	 * exhausted ordinary send still waits for ONE token only: it delivers
+	 * the batch entry at the head and takes over the spare entry that
+	 * vacated. The spare room therefore stays in use, and a new batch is
+	 * admitted as soon as the client has drained it. */
+	clin_test_set_pending_capacity(4);
+	reset_stats_view(&d0, &x0);
+	for(next = 0; next < 16 + 4; next++) {
+		c = hud(next);
+		clin_rpc_send(&c);
+	}
+	for(unsigned i = 0; i < 6; i++)
+		b[i] = gslot(i);
+	admitted = clin_rpc_send_local_batch(b, 6, GEN);  /* refused, reserved */
+	bool second = clin_rpc_send_local_batch(b, 6, GEN); /* spare room */
+	check(!admitted && second, "small ring: refused once, then admitted "
+							   "from the spare room");
+	rs_pop(4); /* the client takes hud 0..3 */
+	(void)clin_rpc_flush_pending(); /* hud 16..19 delivered: ring = 6 batch */
+	for(unsigned i = 0; i < 4; i++) { /* 4 ordinary behind them: full again */
+		c = hud(next++);
+		clin_rpc_send(&c);
+	}
+	clin_rpc_wait_take(&sum_us, &max_us, &waits);
+	clin_rpc_pending_stats(&pending, NULL, NULL, &exhausted);
+	check(pending == 10 && waits == 0 && exhausted - x0 == 0,
+		  "6 batch entries at the head + 4 ordinary: the ordinary ring is "
+		  "full again, still no wait");
+	rs_send_fed(next++); /* hud 24; the consumer takes hud 4 */
+	clin_rpc_wait_take(&sum_us, &max_us, &waits);
+	clin_rpc_pending_stats(&pending, NULL, NULL, &exhausted);
+	check(waits == 1 && exhausted - x0 == 1 && pending == 10,
+		  "no batch waiting: a batch entry at the head costs the exhausted "
+		  "send no extra wait (ONE token, head delivered, envelope appended)");
+	for(unsigned i = 0; i < 7; i++)
+		b[i] = gslot(100 + i);
+	admitted = clin_rpc_send_local_batch(b, 7, GEN);
+	second = clin_rpc_send_local_batch(b, 7, GEN);
+	check(!admitted && !second && clin_rpc_batch_reserved() == 7,
+		  "while the spare room is in use and nothing drains, the next batch "
+		  "stays refused whole (reserved)");
+	/* NO STARVATION under continued exhaustion: the client frees tokens only
+	 * inside the server's exhausted sends (never between them). With a
+	 * batch WAITING, the exhausted send that delivers a batch entry
+	 * delivers one entry more (two tokens), so the spare room in use falls
+	 * and the waiting batch is admitted on its next attempt -- with the
+	 * inbox still full and the ordinary ring still at its limit. */
+	rs_send_fed(next++); /* hud 25; the consumer takes hud 5 and hud 6 */
+	clin_rpc_wait_take(&sum_us, &max_us, &waits);
+	clin_rpc_pending_stats(&pending, NULL, NULL, &exhausted);
+	check(waits == 2 && exhausted - x0 == 2 && pending == 9,
+		  "a batch is waiting: the exhausted send delivers one extra entry "
+		  "(two tokens, never more) to free spare room");
+	second = clin_rpc_send_local_batch(b, 7, GEN);
+	clin_rpc_wait_take(&sum_us, &max_us, &waits);
+	clin_rpc_pending_stats(&pending, NULL, NULL, NULL);
+	check(second && clin_rpc_batch_reserved() == 0 && pending == 9 + 7
+			  && waits == 0,
+		  "the waiting batch is admitted although tokens only ever appeared "
+		  "inside exhausted sends (no starvation); its own attempt never waits");
+	static const struct rs_seen want2[] = {
+		{0, 7, 0}, {0, 8, 0}, {0, 9, 0}, {0, 10, 0},
+		{0, 11, 0}, {0, 12, 0}, {0, 13, 0}, {0, 14, 0}, {0, 15, 0},
+		{0, 16, 0}, {0, 17, 0}, {0, 18, 0}, {0, 19, 0},
+		{1, 0, 7}, {1, 1, 7}, {1, 2, 7}, {1, 3, 7}, {1, 4, 7}, {1, 5, 7},
+		{0, 20, 0}, {0, 21, 0}, {0, 22, 0}, {0, 23, 0}, {0, 24, 0},
+		{0, 25, 0},
+		{1, 100, 7}, {1, 101, 7}, {1, 102, 7}, {1, 103, 7}, {1, 104, 7},
+		{1, 105, 7}, {1, 106, 7}};
+	const unsigned got2 = rs_drain(seen, sizeof seen / sizeof seen[0]);
+	check(next == 26
+			  && rs_match(seen, got2, want2, sizeof want2 / sizeof want2[0]),
+		  "small ring: nothing dropped, one output order across both batches "
+		  "and the exhaustion");
+
+	/* A publication stop with batch entries queued: the discard drops them
+	 * with the rest (counted) and the spare accounting starts clean -- the
+	 * next refused batch gets the whole spare room again. */
+	for(next = 0; next < 16 + 4; next++) {
+		c = hud(next);
+		clin_rpc_send(&c);
+	}
+	for(unsigned i = 0; i < 12; i++)
+		b[i] = gslot(i);
+	admitted = clin_rpc_send_local_batch(b, 12, GEN);
+	second = clin_rpc_send_local_batch(b, 12, GEN);
+	const uint32_t drop0 = clin_server_publication_dropped();
+	clin_server_publication_stop(true);
+	clin_rpc_pending_discard();
+	clin_rpc_pending_stats(&pending, NULL, NULL, NULL);
+	const bool dropped = !admitted && second && pending == 0
+		&& clin_server_publication_dropped() - drop0 == 4 + 12;
+	clin_server_publication_stop(false);
+	(void)rs_drain(seen, 0); /* the 16 inbox envelopes */
+	for(next = 0; next < 16 + 4; next++) {
+		c = hud(next);
+		clin_rpc_send(&c);
+	}
+	admitted = clin_rpc_send_local_batch(b, 12, GEN);
+	second = clin_rpc_send_local_batch(b, 12, GEN);
+	clin_rpc_pending_stats(&pending, NULL, NULL, NULL);
+	check(dropped && !admitted && second && pending == 4 + 12,
+		  "a stop discards queued batch entries with the rest (counted) and "
+		  "leaves the whole spare room free");
+	const unsigned got3 = rs_drain(seen, sizeof seen / sizeof seen[0]);
+	check(got3 == 16 + 4 + 12, "after the discard: everything sent again is "
+							   "delivered");
+	clin_test_set_pending_capacity(0);
+}
+
 int main(int argc, char** argv) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	bool ok = clin_init();
@@ -1323,6 +1654,7 @@ int main(int argc, char** argv) {
 	CASE("burst", case_burst)
 	CASE("pack_barrier", case_pack_barrier)
 	CASE("pack_exhaustion", case_pack_exhaustion)
+	CASE("reserve_no_park", case_reserve_no_park)
 	assert(ran > 0 && "unknown case");
 	if(s_fail) {
 		printf("test_rpc_pending_output: %d FAIL\n", s_fail);

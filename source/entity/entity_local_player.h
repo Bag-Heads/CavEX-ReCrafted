@@ -52,12 +52,24 @@ void entity_local_player_flight_input(unsigned slot,
 /* Synchronizes lifecycle first: clears stale flight and, on creative exit,
  * removes a formerly flying local body's residual upward velocity. */
 bool entity_local_player_flying(unsigned slot);
+/* True while the host's debug.fly_soak_minutes hold is running. The hold owns
+ * heading and every movement input; autopilot_tick yields while it is set
+ * (FLYFIX: the far_walk_6m walker's yaw drift flew the Wii body in circles). */
+bool entity_local_player_fly_soak_active(void);
 
 /* THE Beta blockExists gate. True when at least one section of the column
  * (x >> 4, z >> 4) is present in `w` -- i.e. when Beta's chunkExists would be
  * true and the local player's body is allowed to tick. `w` must not be NULL
  * (the implementation asserts it). */
 bool local_player_column_present(struct world* w, w_coord_t x, w_coord_t z);
+
+/* STATS-PARITY r3: Entity.updateFallState [Entity.java:505-514] for a
+ * CLIENT-side vehicle copy's own moveEntity (`dy` = that move's resolved Y);
+ * on landing the vehicle's fall reaches its rider [Entity.fall:528-530 ->
+ * EntityPlayer.fall:783-785] as that local player's fallOneCm. A no-op on
+ * server copies. Main thread only. */
+struct entity;
+void entity_local_player_vehicle_moved(struct entity* vehicle, double dy);
 
 /* D1 (ASTRA-DEFECTS-RULING items 2-6; F3-1 controller adaptation): the HOST
  * ride action (the F3-1 JUMP cart dismount) is a one-frame input edge, but its
@@ -83,5 +95,21 @@ void entity_local_player_ride_action_frame(void);
  * on). A real controller edge is published by input_poll and is therefore
  * always taken by the begin capture. */
 void entity_local_player_ride_action_frame_end(void);
+
+/* C61 GUEST-JUMP-LATCH (Wii-controller playability, F3-1 as for the host):
+ * the split guest's JUMP cart dismount is the same one-frame edge, read by
+ * the guest's 20 Hz owned walk. main.c calls this ONCE PER FRAME right after
+ * entity_local_player_ride_action_frame(), with the exact frame the guest's
+ * ticks of this frame read (owned input, or the scripted vehicle-smoke frame)
+ * and whether guest gameplay is active. An eligible edge while the guest
+ * rides a cart is latched into gstate.players[1].ride and consumed ONCE by the
+ * next guest tick at the JUMP site; an ineligible frame (no body, controller
+ * gone, menu/pause via capture_input, transfer hold, gameplay inactive)
+ * clears it (R58: the global pause too, as for the host).
+ * Held jump/swim (frame.down) is untouched. No end-of-frame
+ * capture is needed: the guest frame never changes during a frame's ticks. */
+struct input_player_frame;
+void entity_local_player_guest_ride_action_frame(
+	const struct input_player_frame* frame, bool gameplay_active);
 
 #endif

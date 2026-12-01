@@ -140,9 +140,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "d9708c09e2f4c48877ff7691cbf65407a429d2514c54534994a635aec79513c5",
+    "sha256": "ec69bc7b8fb9288d9d4dd97a89eea6f9572f0cafd3dac670f8f58c41509ad533",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": [
       "sheep.woolHeadUV",
       "sheep.woolBodyUV",
@@ -303,9 +303,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "d852dceac1636b6ffa4eb2f9d041b5daf22613baaec5dc8ef916d72a3c65fbe2",
+    "sha256": "8db58c8b0212d1a157b8ab77a12fb498b89b233a37b876c750bdfbb0b1afb928",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": []
   },
   {
@@ -315,9 +315,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "8ac179ca019d45163edb8b4628e1051b1f75587c461068477816cfbac76e03c6",
+    "sha256": "6dc35a5057f12dadf607b79fb8a050243c2a496ba5fd10347448644d594dc6d9",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": []
   },
   {
@@ -327,9 +327,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "cdda7eff87564ca517991fbddc3faab186900f0c147fd98de05007a5c9eeb017",
+    "sha256": "c464e5218079fd649e927c669d06de5856a88b04f795256f629a30c62c62ae43",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": []
   },
   {
@@ -339,9 +339,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "68c1cc07d6a8d13506482d80c4c2353d7e4319b721dfd864fac9ec1efa3e0b7c",
+    "sha256": "ebf4cc2be4cecc71dbbb492887acef5cfe43f7848f2e02389bb146539dc7a197",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": []
   },
   {
@@ -351,9 +351,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "56f94f196ffe96328c043232fa6b5973adfc166e7647bf1aa433823d2be4ab45",
+    "sha256": "774ec0d650a4a3d51400e5228ed63a28a340d2e70b2952f9541ea30e0ed73063",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": []
   },
   {
@@ -363,9 +363,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "538f0fd5a2492fcd7d379965ee750de677bcedb9f46ff28418297256ade96363",
+    "sha256": "61e29f67031fec53537f12aac6b0c4023c9b6a35797e63436e3418fdf935408c",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": []
   },
   {
@@ -375,9 +375,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "7453bd9a928784af69227aa06a9d2da87bcac362c15ee63e53dba56de021ad8d",
+    "sha256": "c477a0229f67880242a629dbbe1fc25931d171ea976bf239f1d5610334f853ba",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": []
   },
   {
@@ -387,9 +387,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "d17a62ba6cb364375250a0bf8e772b0310412e3650445f1c1bfbf3253e606d50",
+    "sha256": "74f983bde904b647396dc7a8942b8773b15044ef12523007351629756d03263c",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": []
   },
   {
@@ -399,9 +399,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "649b9a0d5022f1a095733b9f18065dc1df9102d3111390cd593aec33a723e633",
+    "sha256": "21e5a8707e1072db04d1f3ecd3f84d0113f18b4c9784d5ab5b55688a31369d8e",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": []
   },
   {
@@ -411,9 +411,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "44f9245a8156fe8c8fe0c7e510fd24448d363932399338e346ef58a2677c3885",
+    "sha256": "598285c072945452188149e85e976df0213c24e280c08a9cf2a05bb4ee3a1fd6",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": []
   },
   {
@@ -423,9 +423,9 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "e38c8f9e83d6a496188d47d0cc64d8914ec1d1be14ff11e981398dd43e4d7f46",
+    "sha256": "c77a792a13cfe44466961d76fdfa19932b237ca5e62516759119c129794385f4",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": [
       "cart.bottomSideUV",
       "cart.rightSideUV",
@@ -465,9 +465,9 @@
       16
     ],
     "mode": "RGBA",
-    "sha256": "1d45349a0cbfa954fa6c6eacc0d3f426a1f8fb43361d010da260d5bd3f5cbf7f",
+    "sha256": "3d43279214753f7fe0a9b7cfd7379f9efc589a8bdcbdbe86f7a24c45d05a305d",
     "license": "CC0-1.0",
-    "method": "original scripted pixel art",
+    "method": "Original native pixel artwork: woodcut storybook redraw from model-face rectangles and one palette (woodcut_models.py, fable, 2026-11-22) (bundled default since 2026-10-11)",
     "uv_sets": []
   },
   {
@@ -621,9 +621,9 @@
       256
     ],
     "mode": "RGBA",
-    "sha256": "585bfb50ecdb121cd3bc11a4eca55c5b1bb956c323acd913f1225d7f82474b71",
+    "sha256": "2beeb780f127898ed1a69f0276896780ba1514af5cb21dae3564ea58bf38b973",
     "license": "CC0-1.0",
-    "method": "Original native pixel artwork: full_terrain.py; includes the 38 round-2 tile redraws approved 2026-10-10 (bundled default since 2026-10-10)"
+    "method": "Original native pixel artwork: full_terrain.py + woodcut_terrain.py; \"woodcut storybook\" redraw of 145 of 155 cells from explicit pixel grids, approved 2026-11-22 (the ten breaking overlays are unchanged; bundled default since 2026-10-10); EA-REDO r2 grain on 67 cells (parts 1-3, 5, 6) applied by ea_redo_terrain.py on the woodcut, maintainer 2026-11-25"
   },
   {
     "path": "gui/items.png",
@@ -632,9 +632,20 @@
       256
     ],
     "mode": "RGBA",
-    "sha256": "5601e8db0689e1cdb09b38e5657addfe1f6f48b13388fa75fee214bfa2781fe1",
+    "sha256": "75177c8c68c866638131f2c0270f19a8fd4a13b87802ff4736f5935481ac54a4",
     "license": "CC0-1.0",
-    "method": "Original native pixel artwork: full_items.py; includes the 38 round-2 tile redraws approved 2026-10-10 (bundled default since 2026-10-10)"
+    "method": "Original native pixel artwork: full_items.py + woodcut_items.py; \"woodcut storybook\" redraw of all 106 item cells from explicit pixel grids, approved 2026-11-22, plus the four armour-slot outlines at column 15 rows 0-3 (bundled default since 2026-10-10)"
+  },
+  {
+    "path": "gui/armour-outlines.png",
+    "size": [
+      16,
+      64
+    ],
+    "mode": "RGBA",
+    "sha256": "16a73783c4bd6a3d01c3a5ad4e0bee6357aa7061b04ea1e593f3cf7e4db56065",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork: full_items.py + woodcut_items.py; the four \"woodcut storybook\" armour-slot outlines of gui/items.png (column 15 rows 0-3) again as one 16x64 sheet, cut from that sheet by full_items.armour_outline_strip(), ARMOUR-PEAK (bundled default since 2026-11-23)"
   },
   {
     "path": "particles.png",
@@ -709,9 +720,31 @@
       32
     ],
     "mode": "RGBA",
-    "sha256": "b11189c2ee4735bb9d1b66f426decc74c45566363bbfd48b1928c3a5c77f0429",
+    "sha256": "4ebc1fa5157023c780196eee6d195ec89fbb0b41fa5f06e2451b2a59dc6be92a",
     "license": "CC0-1.0",
-    "method": "Original native pixel artwork: full_items.py; flying-arrow sheet drawn 2026-10-11 on the maintainer request, RenderArrow UV layout (bundled default since 2026-10-11)"
+    "method": "Original native pixel artwork: full_items.py (bundled default since 2026-10-11)"
+  },
+  {
+    "path": "item/boat.png",
+    "size": [
+      64,
+      32
+    ],
+    "mode": "RGBA",
+    "sha256": "c223d1e79570665fbf9dddec4c8314d8f14d95783b6081a369786811410af076",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork: woodcut storybook boat from hand-typed model-face grids and one palette (woodcut_models.py, fable, EA-BOAT, 2026-11-22) (bundled default since 2026-11-22)"
+  },
+  {
+    "path": "misc/pumpkinblur.png",
+    "size": [
+      256,
+      256
+    ],
+    "mode": "RGBA",
+    "sha256": "3c3edc951eb65714e7f113c24389f2a2d2e44171ee54d110edae123038c94d78",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork: woodcut storybook carved-pumpkin view from one explicit 64x64 letter grid, 4x4 texels a letter (woodcut_models.py, fable, EA-PUMPKINBLUR, 2026-11-23) (bundled default since 2026-11-23)"
   },
   {
     "path": "font/default.png",
@@ -731,8 +764,833 @@
       256
     ],
     "mode": "RGBA",
-    "sha256": "967db36afba79b57b455b6b0a4730ef75a5a840d81aa1639168ebce6eacb8d9e",
+    "sha256": "fd68fb6df3808142a0c0f95e394626a1a4b77216ea9488ce02da936cd32fd1ea",
     "license": "CC0-1.0",
     "method": "Original native pixel artwork: full_effects.py (ice, layout) + Beta 1.7.3 fire/lava/water/flow/portal motion baked by tools/gen_anim_fx in Earth & Ash colours (artwork/fx_ramps.py) (bundled default since 2026-10-11)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/81.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "58f659e0fb8127badf943600e9c81d06d31850bbfbc05cdcbfff6b25a816c021",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): wreath on the wooden door, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/82.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "b9d09a5caa53bc0cb77f2525abbed34f48d4fa6a7aff20157654cc829cbf9aa0",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): holly on the iron door, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/84.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "e92993c5a32ef512a50734ab6ad78de772e9d5bbaad84bb9835cc00b99b3c667",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): ribbon on the trapdoor, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/134.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "1b9c4471ec8abd7afaa1eb09ce543ed65b121aaee2d6d158da33bee4be207608",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/135.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "67369cd5d27266821dceb90aff0614f75ee009938a464d1d56daaa532e05ac75",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/149.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "edd73e647dc456059f90c3147e1b2ddd3edd9626f034ba4e301f64e2110fa9e2",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/150.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "5263626f32d9cba7e264096d92b3b332a9fc2a5d1c92e008d6986c8cdcf7fdde",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/151.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "36fa2d0ed734953111f5dcce9daeaa9142ca9352c5f1a93383c3117656df54f9",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/152.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "b806c46432f93c44139fd86f07b6eb1c5c13e6b347b6daca407bd0d63e54ac7f",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): festive bed, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/8.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "f849c0fde3d2be93db28c7d495fb07dc3fa1c7a3f0fde5fea6dcee7ff481cbb6",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): ribbon on the TNT, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/9.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "80bd29820e2e432234ee1ce2e7436d2a69dce555ae61721c3734237d25222500",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): ribbon on the TNT, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/121.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "a78986a3ec14d0f0d5cebe15325867afa4c57ddce615f75539796be4faa62acb",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): holly on the cake, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/122.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "0ff360261b5a406dc1b5dbc5213636139c5b542d3f1ecda4661dd143e0fbd98a",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): holly on the cake, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/49.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "688e15e92bfbb0e5dd35334606653d0db914f6272647ed9f0a82d0d4eb63d8bb",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): frost on glass, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/35.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "bc57bdbd738ae7974a12470f07202330c2b2ce02519c79dc6a1d8f55116253a5",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): garland on the bookshelf, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/12.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "4c2a2eb066801b8a425835e9a0b70dca5e5a52d5f30776607b0059f3079c754e",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): poinsettia rose, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/70.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "fa3051b5b03772f96da73a56f15a8b774449f18b9bb60c46d2abf997925c9d34",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): lights on the cactus, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/25.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "6727e7798ad094c99e886d73ffbbba9d22e702960964f1aa6b7c40ffcc0df0d5",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/26.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "d1ff97547fab46ba0b2cf40a628f3d88a3b9e6bfccb1f925044bed4ff02b9492",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/27.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "97f4970b3f71984d6d1286d3575102391af8236f116b4e1a05d7088cd292b818",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/41.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "1ee55dbc7ce428acc02b59ec0d44dd49c170db2bc649d2cdb2ddccdd7206a8f3",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/42.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "88bc2ebaa47f992b4df1248fb4b7e45858054bc8904307692d2aee12f92e2886",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/57.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "55bce62fccca7b93cb07be0d97a6efbe8aaeb054e0eb6808d62dda21ed629d3e",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/58.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "ab48f203c69e8e01e6184f0fa2f771dd41ba777884a38b5b46f88cad794915c5",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): XMAS-1 wrapped chest, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain/63.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "4bbe0ffa02093e2ad368675facd655247be3bce3509147cf9018ad06c56ffb77",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): FEST-A decorated spruce sapling, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/items/41.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "372d7bd038c9d274b25f1527b47ab4ffc0edc2ce717912915c35455e8b1352e9",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): gingerbread bread icon, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/items/151.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "e1acecdc1e00e482686c6e008405932ceff6f2b3cfcd442778fc45be433a39ae",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): present storage-minecart icon, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/halloween/moon.png",
+    "size": [
+      32,
+      32
+    ],
+    "mode": "RGBA",
+    "sha256": "2369c7fb0c575c23f6e334e66f498cffd04855d4ba3d2bc495119fdd4344ba2c",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): FEST-B harvest moon, drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/art/kz.png",
+    "size": [
+      256,
+      256
+    ],
+    "mode": "RGBA",
+    "sha256": "5934cf15345936a8499f773030308f460106e8bf7e9d360f23336f1288d9d3f1",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): Santa hats on the bundled CC0 paintings (art/kz.png), drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/title-logo.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "2c37f4fce06dae6c0a026be5205f50e33d416c11e14bf3b5760f011df9ec48f9",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ART/SEASONAL-ALLOUT, maintainer picks 2026-11-24 (XMAS-1 chest, FEST-A/B/C) + ALLOUT 14 items (TNT kept)): FEST-C snowy title logo (snow on the approved RECRAFTED logo, gui/title-logo.png), drawn from this pack's own Earth & Ash tiles plus hand-typed masks; regenerated on the woodcut storybook tiles of 67e2aad27 with merge/seasonal-art/work (make_art.py, allout.py; only REPO repointed). December-only seasonal tile (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain-lights/52.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "f730f2ceeea08d80754bed4426ec11c3490b1d316004d97dddd809be88702bff",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT item 1, fairy lights; maintainer picks 2026-11-24): the light pixels of the approved pre-coloured leaf tile, on a transparent layer (9 lights), drawn untinted over leaf tile 52 in December (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/terrain-lights/132.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "f1083f41a93630dd396c7cfc29492ca1621f78e0d19531dac50c47bddd583770",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, SEASONAL-ALLOUT item 1, fairy lights; maintainer picks 2026-11-24): the light pixels of the approved pre-coloured leaf tile, on a transparent layer (9 lights), drawn untinted over leaf tile 132 in December (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/logo/christmas-1.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "375dcfceaf6e914e482e74afc99ced402ad3af5ccd1962360677808b528fc4e3",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): FEST-C snowy logo (part A) + v3 christmas-anim glint groups (Fable); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v3/christmas-anim-a.png on part A's seasonal/christmas/title-logo.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/logo/christmas-2.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "96c374e24fd49740c4e9f07420919f74b29afbaf4deffe726e504ac757c059a1",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): FEST-C snowy logo (part A) + v3 christmas-anim glint groups (Fable); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v3/christmas-anim-b.png on part A's seasonal/christmas/title-logo.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/christmas/logo/christmas-3.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "40d7281c343b69ed9e3e0472cb2643f2e4516b846da47bac9a89b985270b5aa8",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): FEST-C snowy logo (part A) + v3 christmas-anim glint groups (Fable); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v3/christmas-anim-c.png on part A's seasonal/christmas/title-logo.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/halloween/title-logo.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "4359a7caa196e2807137f3097db9aaa368b5a7504e6b53cac69927ebb5044848",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Halloween option 1 jack-o'-lantern + candle-flicker glow frames a-d (Fable; maintainer 'I like the flicker'); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/halloween-logo/option-1.png, halloween-logo/option-1-glow-d.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/halloween/logo/halloween-1.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "11c9dcc9d5047b0f0dbb3aeb4a9d4cf103444e76f45efa24ae8a5d81606e8d0d",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Halloween option 1 jack-o'-lantern + candle-flicker glow frames a-d (Fable; maintainer 'I like the flicker'); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/halloween-logo/option-1.png, halloween-logo/option-1-glow-d.png, halloween-logo/option-1-glow-a.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/halloween/logo/halloween-2.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "709ef1ca5414a72ec3e251679c6e5bd76903c683ffa561940955d9acc6a898c5",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Halloween option 1 jack-o'-lantern + candle-flicker glow frames a-d (Fable; maintainer 'I like the flicker'); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/halloween-logo/option-1.png, halloween-logo/option-1-glow-d.png, halloween-logo/option-1-glow-b.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/halloween/logo/halloween-3.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "25a38f57b43b5b1acdb49866de3032cfef557c8bba8e946d79ca39d1d3b1ca6c",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Halloween option 1 jack-o'-lantern + candle-flicker glow frames a-d (Fable; maintainer 'I like the flicker'); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/halloween-logo/option-1.png, halloween-logo/option-1-glow-d.png, halloween-logo/option-1-glow-c.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/holyweek/logo/palm-sunday.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "e90de59deb248e9dfaad44bf9661458f93acfb877c915517cfd5a5c394c34426",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Holy Week per-day logos (Fable v2; Palm Sunday v5a red banner + ripple; Holy Saturday vigil candle; lead decision + maintainer rulings 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v5/palm-sunday-a.png, holyweek-logo/v5/palm-sunday-a-anim-a.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/holyweek/logo/palm-sunday-1.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "6eccfb1bd9948d82d8069a196c64437a89cdaf253ce63a773197cdd5e646b9e9",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Holy Week per-day logos (Fable v2; Palm Sunday v5a red banner + ripple; Holy Saturday vigil candle; lead decision + maintainer rulings 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v5/palm-sunday-a.png, holyweek-logo/v5/palm-sunday-a-anim-a.png, holyweek-logo/v5/palm-sunday-a-anim-b.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/holyweek/logo/palm-sunday-2.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "074eb752e745b0e7a4e80e7ef18c05fc74275cc69b434d36b0f8036c9dce2525",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Holy Week per-day logos (Fable v2; Palm Sunday v5a red banner + ripple; Holy Saturday vigil candle; lead decision + maintainer rulings 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v5/palm-sunday-a.png, holyweek-logo/v5/palm-sunday-a-anim-a.png, holyweek-logo/v5/palm-sunday-a-anim-c.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/holyweek/logo/mon-wed.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "032274c2761adde6d655960c5de2f20f371bfd49a7e4e472526aa45aa9f88b3f",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Holy Week per-day logos (Fable v2; Palm Sunday v5a red banner + ripple; Holy Saturday vigil candle; lead decision + maintainer rulings 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v2/mon-wed.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/holyweek/logo/holy-thursday.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "c8d693adc4d91babaa4c4b06cfea4f0d51d44806184d5487fd359955a8ccf403",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Holy Week per-day logos (Fable v2; Palm Sunday v5a red banner + ripple; Holy Saturday vigil candle; lead decision + maintainer rulings 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v2/holy-thursday.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/holyweek/logo/good-friday.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "1d6c2ccd745d240842f730149f5d64d10cb0d44aa741a8200793829717802496",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Holy Week per-day logos (Fable v2; Palm Sunday v5a red banner + ripple; Holy Saturday vigil candle; lead decision + maintainer rulings 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v2/good-friday-a.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/holyweek/logo/holy-saturday.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "a25cd8aa9c71dbf421d6dd357bf6487a966450776861513f1570b251e9d8691e",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Holy Week per-day logos (Fable v2; Palm Sunday v5a red banner + ripple; Holy Saturday vigil candle; lead decision + maintainer rulings 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v2/holy-saturday-a.png, holyweek-logo/v3/holy-saturday-anim-d.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/holyweek/logo/holy-saturday-1.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "2f5ce94f3eee462eea14f24402bc7bbe2d55abe84b6dd7b082cdde9b0bdfea18",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Holy Week per-day logos (Fable v2; Palm Sunday v5a red banner + ripple; Holy Saturday vigil candle; lead decision + maintainer rulings 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v2/holy-saturday-a.png, holyweek-logo/v3/holy-saturday-anim-d.png, holyweek-logo/v3/holy-saturday-anim-a.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/holyweek/logo/holy-saturday-2.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "d2bee64ec2724ef5ea4b3c0460929924bacfff57a4b4e2695596079234b6b9e1",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Holy Week per-day logos (Fable v2; Palm Sunday v5a red banner + ripple; Holy Saturday vigil candle; lead decision + maintainer rulings 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v2/holy-saturday-a.png, holyweek-logo/v3/holy-saturday-anim-d.png, holyweek-logo/v3/holy-saturday-anim-b.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/holyweek/logo/holy-saturday-3.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "86ab3aecb9c24e5555af9582d8bf3ad03a0525ca3dc90942a2af09b63a21339e",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Holy Week per-day logos (Fable v2; Palm Sunday v5a red banner + ripple; Holy Saturday vigil candle; lead decision + maintainer rulings 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v2/holy-saturday-a.png, holyweek-logo/v3/holy-saturday-anim-d.png, holyweek-logo/v3/holy-saturday-anim-c.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/easter/title-logo.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "79451f3f6382daa910406e2b22484a168aee51f725e8d959bf2cb97dfdaf4165",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Easter morning option 1, v2 cross with 1 px dark-gold edge + sunrise glow (Fable; maintainer pick 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v2/easter-sunday.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/easter/logo/easter-sunday-1.png",
+    "size": [
+      320,
+      148
+    ],
+    "mode": "RGBA",
+    "sha256": "99908b25b451a328a232f3d74f3ed140f095c06a8788176cc69b1713694645cf",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork, title logo frame (SEASONAL-EASTER-LOGOS): Easter morning option 1, v2 cross with 1 px dark-gold edge + sunrise glow (Fable; maintainer pick 2026-11-24); precomposited by tools/seasonal/make_logo_frames.py from the approved raws merge/seasonal-art/raw/shared/holyweek-logo/v2/easter-sunday.png, holyweek-logo/v3/easter-sunday-anim-d.png (layer RGB over the base on the layer's solid pixels; alpha byte-identical to gui/title-logo.png). Every colour and shape typed by hand on our own RECRAFTED logo; no Mojang, mod, OptiCraft or 4J art. Seasonal title logo (docs/seasonal_looks.md)"
+  },
+  {
+    "path": "seasonal/easter/art/kz.png",
+    "size": [
+      256,
+      256
+    ],
+    "mode": "RGBA",
+    "sha256": "1c2ec47851ed83a9f2abe292cfbf53b8c563ffe08eea6685d88335ff72133b6a",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): paintings: bunny and empty tomb in the first two 16x16 pictures, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/art/kz.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/items/12.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "d3b4754cdee67aef5ad17c530a6bd4574e934b81e55a98e87bb25b9787023f20",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): egg -> painted egg, pattern A, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/items/12.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/items/41.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "17c50ba89fb0f30249e158ce9d26d9bcd713c778bb7d73d1530278d027ebdd4b",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): bread -> hot cross bun, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/items/41.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/mob/chicken.png",
+    "size": [
+      64,
+      32
+    ],
+    "mode": "RGBA",
+    "sha256": "0b02cf5b910b3eff9990d1b9755f30732f05921084fc2ee452f376792e9c5f75",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): chick (Beta 64x32 UV layout, alpha footprint unchanged), drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/mob/chicken.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/mob/sheep.png",
+    "size": [
+      64,
+      32
+    ],
+    "mode": "RGBA",
+    "sha256": "3295957f73a98c99bad6a50c67bad3327ec2eca5afd466b186d8838f67d3067d",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): lamb body (Beta 64x32 UV layout, alpha footprint unchanged), drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/mob/sheep.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/mob/sheep_fur.png",
+    "size": [
+      64,
+      32
+    ],
+    "mode": "RGBA",
+    "sha256": "c7e0dc8c6bc88e2a51bcf1bfcb61afabe4c34c4c5dfb8bf2ac70c62acbc16030",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): lamb wool with bow, ribbon and bell (still multiplied by the fleece colour), drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/mob/sheep_fur.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/sun.png",
+    "size": [
+      32,
+      32
+    ],
+    "mode": "RGBA",
+    "sha256": "072238458ac05931dd4d0f86a3422a8c0b5ee3645891fd94fa4fbdf1345c4ecc",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): sunrise sun (whole terrain/sun.png), drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/sun.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain-lights/0.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "f34c9d82aaeeb85d5287389eb897de55e07d13c25ff5a0479e579c2b239a09e0",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): grass-top flower dots, lights-only layer drawn untinted over the tinted grass top, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain-lights/0.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain-lights/52.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "42e54e9aa847f8c47833327d364be15a32e8c7b8c6e195dcd29c9abbcb3d485a",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): oak blossom, lights-only layer drawn untinted over the tinted leaf, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain-lights/52.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain/12.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "2348591c0e09b7b3ac08d820d7bb3dc9abb49d776a32555fead1c7efa31bb1f4",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): rose -> Easter lily (still gives red dye), drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/12.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain/13.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "dc90af821354fe79a5672ba24b5ce265965a559d544e0df147249592362a6c53",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): dandelion -> daffodil, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/13.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain/25.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "7f1da44613b7057d77ada11d90e721b65467f0d73177e29d6c25b6753e2129c6",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): chest top/bottom -> woven basket with eggs, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/25.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain/26.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "cb2c0044dedea1d8e3395f1f48ab23f1d400a6d2d45245402eb1b28780c7dcee",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): chest side -> basket weave, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/26.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain/27.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "9b8309c2d221009a14ab2f0678dc6b6849c05f9997f5d96131b9cc929b762a47",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): single chest front -> weave + pink bow, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/27.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain/41.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "71fa2718769b91dcee15074b335743fae514c3632120dcc76d3dbd0e78f91f1c",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): double chest front left -> weave, bow across the seam, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/41.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain/42.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "0e111147e755ac1d93bca7747a7e5eec179752ba03830b76b37d7d6d0c2c97f2",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): double chest front right -> weave, bow across the seam, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/42.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain/57.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "4e8884dc56696b17b622b6347b157f751488e09041c0de2a3c5657b261941299",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): double chest back left -> weave, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/57.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain/58.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "452d45a30895c5ddaa51cd629c986089e6639683a3c1816ab8d12c8bb96dcf27",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): double chest back right -> weave, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/58.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain/80.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "f302316cd302775c631f9fa4670787b7723a3f38ab9daae646217de520ae5f3c",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): torch -> Paschal candle (same light), drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/80.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/easter/terrain/81.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "8944ab22d713571444c6df70f764a17cc3215385ae6a0214ec416c80b835e082",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): wooden door top -> palm cross, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Easter Sunday .. Octave Sunday (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/81.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/holyweek/items/41.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "17c50ba89fb0f30249e158ce9d26d9bcd713c778bb7d73d1530278d027ebdd4b",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): bread -> hot cross bun, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Holy Week (Palm Sunday .. Holy Saturday) only (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/items/41.png (approved raw, byte-identical copy)"
+  },
+  {
+    "path": "seasonal/holyweek/terrain/81.png",
+    "size": [
+      16,
+      16
+    ],
+    "mode": "RGBA",
+    "sha256": "8944ab22d713571444c6df70f764a17cc3215385ae6a0214ec416c80b835e082",
+    "license": "CC0-1.0",
+    "method": "Original native pixel artwork (Fable, card EASTER-TEXTURES, maintainer approval 2026-11-24 'all 16 Easter items' + window A): wooden door top -> palm cross, drawn from this pack's own Earth & Ash woodcut tiles (terrain.png md5 e76a1be1) plus hand-typed masks by merge/seasonal-art/work/easter_final.py. No Mojang, mod, OptiCraft or 4J pixels. Seasonal tile, Holy Week (Palm Sunday .. Holy Saturday) only (docs/seasonal_looks.md)",
+    "source": "merge/seasonal-art/raw/easter-final/ea/terrain/81.png (approved raw, byte-identical copy)"
   }
 ]

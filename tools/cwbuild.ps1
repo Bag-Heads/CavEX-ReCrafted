@@ -198,6 +198,9 @@ switch ($Verb) {
     'wii-release' {
         # The ONLY sanctioned release-.dol path: md5-changed + sole-build-ID +
         # sidecar KERNEL_HEAP gates.
+        # R1 (PLAN-012-INTEGRITY): refuse a commit with no integ-gate full-ctest
+        # pass file, or a work tree with tracked changes (tools/integ-gate.sh).
+        Invoke-MsysBash "bash tools/integ-gate.sh --check HEAD"
         Invoke-MsysBash "bash .agents/skills/build-wii/scripts/build-verify.sh LIBOGC_LIB='$script:LibogcLibMsys'"
     }
 }

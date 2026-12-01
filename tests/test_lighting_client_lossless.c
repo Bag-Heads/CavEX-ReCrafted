@@ -259,14 +259,18 @@ static void test_low_memory_is_lossless(void) {
 	struct world w;
 	build_unlit(&w);
 	uint32_t oom0 = lighting_client_oom_parks(), drops0 = stack_oom_drops();
-	// Every client queue grow fails from now on: the edit queue (16 entries
-	// preallocated) overflows after 16 edits, the 128-entry flood frontier
-	// cannot grow, and a freed frontier cannot take a seed. Only the O(1)
-	// column repair can make progress.
+	// Every client queue grow fails from now on. Fill any additional
+	// preallocated capacity with neutral repeats, then keep the original
+	// 30 edits: 16 queued, 14 straight to repair. This exercises allocation
+	// refusal independently of the backing representation's page granularity.
+	size_t capacity = w.lighting_updates.length;
+	assert(capacity >= 16);
 	lighting_test_client_fail_reserve_after(0);
-	for(int y = 50; y < 80; y++) // 30 edits: 16 queued, 14 straight to repair
+	for(size_t n = 16; n < capacity; n++)
+		world_set_block(&w, 3, 50, 3, (struct block_data) {.type = BLOCK_AIR}, true);
+	for(int y = 50; y < 80; y++) // 30 edits: last 14 straight to repair
 		world_set_block(&w, 3, y, 3, (struct block_data) {.type = BLOCK_AIR}, true);
-	assert(stack_size(&w.lighting_updates) == 16u);
+	assert(stack_size(&w.lighting_updates) == capacity);
 	assert(world_light_repair_pending(&w) >= 1u);
 	size_t max_work, total = drain(&w, &max_work);
 	lighting_test_client_fail_reserve_after(-1);
@@ -381,15 +385,16 @@ static void test_oom_seal_cross_column_tunnel(void) {
 
 	uint32_t oom0 = lighting_client_oom_parks(), drops0 = stack_oom_drops();
 	lighting_test_client_fail_reserve_after(0);
-	// 16 light-neutral edits (stone over stone, deep in the rock of column
-	// (1, -1)) fill the preallocated edit queue, so the seal cannot be queued.
-	for(int n = 0; n < 16; n++)
+	// Light-neutral edits (stone over stone, deep in the rock of column
+	// (1, -1)) fill all preallocated capacity, so the seal cannot be queued.
+	size_t capacity = w.lighting_updates.length;
+	for(size_t n = 0; n < capacity; n++)
 		world_set_block(&w, 20, 10, -10, (struct block_data) {.type = BLOCK_STONE},
 						true);
-	assert(stack_size(&w.lighting_updates) == 16u);
+	assert(stack_size(&w.lighting_updates) == capacity);
 	world_set_block(&w, SEAL_X, TUN_Y, TUN_Z, (struct block_data) {.type = BLOCK_STONE},
 					true);
-	assert(stack_size(&w.lighting_updates) == 16u && "seal must go to the repair");
+	assert(stack_size(&w.lighting_updates) == capacity && "seal must go to the repair");
 	assert(lighting_client_oom_parks() > oom0);
 	size_t max_work, total = drain(&w, &max_work);
 	lighting_test_client_fail_reserve_after(-1);

@@ -59,6 +59,10 @@ static void fold_at(const void* p, size_t n, const char* field, unsigned line) {
 #define fold(p, n) fold_at((p), (n), #p, __LINE__)
 static void observe(const struct client_rpc* r, void* unused) {
 	(void)unused;
+	/* FIRE-OVERLAY (B48 bug 2): the solo host's presentation-only burning
+	 * flag (CRPC_LOCAL_PLAYER_FIRE, on change) is new to this stream; it stays
+	 * out of the digest so the pin still proves every other RPC unchanged. */
+	if(r->type == CRPC_LOCAL_PLAYER_FIRE) return;
 	fold(&r->type, sizeof(r->type));
 	if(r->type == CRPC_PLAYER_SET_HEALTH)
 		fold(&r->payload.player_set_health.health, sizeof(short));

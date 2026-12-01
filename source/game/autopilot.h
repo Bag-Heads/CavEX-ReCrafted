@@ -14,6 +14,7 @@
 #define AUTOPILOT_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "../platform/input.h"
@@ -60,6 +61,81 @@ void autopilot_script_portal_walk(bool on,
 
 void autopilot_script_portal_patrol(const struct autopilot_portal_return_anchor* anchor,
 	unsigned endpoint);
+
+/* Rig-only, opt-in soak controller. The caller applies these ordinary input
+ * levels BEFORE physics. Each player retains its own route in its owning world.
+ * No position/velocity/terrain writes; disarmed calls return false. */
+struct autopilot_soak_input {
+	float yaw;
+	bool forward, jump, sneak;
+};
+void autopilot_soak_reset(void);
+bool autopilot_soak_load(const char* prefix, const char* build, int64_t seed,
+	unsigned seconds, bool split_dimensions);
+bool autopilot_soak_load_players(const char* prefix, const char* build, int64_t seed,
+	unsigned seconds, unsigned players, bool split_dimensions);
+void autopilot_soak_enable(unsigned player);
+struct autopilot_soak_status {
+	unsigned waypoint, recoveries;
+	bool started, failed, ended;
+	const char* error;
+};
+bool autopilot_soak_get_status(unsigned player, struct autopilot_soak_status* out);
+/* ANCHOR-REPLAN diag (b31_s2 split_anchor_6m: four local_replan_no_path at
+ * guest waypoint 453, leaves in its headroom). Diagnostics only: why the last
+ * local replan of a player ended and which live landing checks rejected its
+ * edges. Recorded by the replan itself; route choice and recovery limits are
+ * unchanged. Appended (ungraded) to that soak_route local_replan* row. */
+enum autopilot_replan_exit {
+	AUTOPILOT_REPLAN_NONE = 0,
+	AUTOPILOT_REPLAN_FOUND,        /* a detour to a target was accepted */
+	AUTOPILOT_REPLAN_NOT_GROUNDED, /* the search runs only on the ground */
+	AUTOPILOT_REPLAN_ROUTE_FILE,   /* ftell/fseek of the route reader failed */
+	AUTOPILOT_REPLAN_NODE_CAP,     /* the 512-node queue filled */
+	AUTOPILOT_REPLAN_EXHAUSTED,    /* every reachable cell searched, no target */
+	AUTOPILOT_REPLAN_AT_START,     /* the only target reached is the start cell */
+	AUTOPILOT_REPLAN_SKIP_READ,    /* reading the skipped waypoints failed */
+	AUTOPILOT_REPLAN_EXIT_COUNT
+};
+/* The furthest landing check a rejected edge reached, in check order. */
+enum autopilot_landing_reject {
+	AUTOPILOT_REJECT_NONE = 0,
+	AUTOPILOT_REJECT_MISSING,   /* footing chunk not resident */
+	AUTOPILOT_REJECT_HAZARD,    /* lava/fire/cactus in the swept path */
+	AUTOPILOT_REJECT_WET,       /* fluid column the soak walker may not take */
+	AUTOPILOT_REJECT_FOOTING,   /* no collision/support under the landing */
+	AUTOPILOT_REJECT_COLLISION, /* swept 0.6 x 1.8 body hits a block */
+	AUTOPILOT_REJECT_APEX,      /* jump apex (canopy/overhang) hits a block */
+	AUTOPILOT_REJECT_COUNT
+};
+#define AUTOPILOT_REPLAN_DIAG_CELLS 4
+struct autopilot_replan_cell {
+	int x, y, z;   /* the rejecting cell (block id below; -1 = not resident) */
+	int block;
+	uint8_t reason; /* enum autopilot_landing_reject */
+};
+struct autopilot_replan_diag {
+	uint8_t exit; /* enum autopilot_replan_exit */
+	bool grounded;
+	int start[3], waypoint[3];
+	unsigned targets, nodes, depth_capped, range_skipped;
+	int goal_target, goal_depth; /* -1 when no target was reached */
+	unsigned rejects[AUTOPILOT_REJECT_COUNT];
+	/* Distinct rejecting cells nearest (XZ) the current waypoint. */
+	unsigned cell_count;
+	struct autopilot_replan_cell cells[AUTOPILOT_REPLAN_DIAG_CELLS];
+};
+bool autopilot_soak_replan_diag(unsigned player, struct autopilot_replan_diag* out);
+const char* autopilot_replan_exit_name(unsigned exit);
+const char* autopilot_landing_reject_name(unsigned reason);
+/* The "replan" JSON object (no braces around the key), bounded by cap. */
+size_t autopilot_replan_diag_format(const struct autopilot_replan_diag* d,
+	char* dst, size_t cap);
+/* Same controller with an explicit clock for accelerated input/physics tests. */
+bool autopilot_soak_step_ms(unsigned player, struct entity* body, uint32_t now_ms,
+	struct autopilot_soak_input* out);
+bool autopilot_soak_step(unsigned player, struct entity* body, uint32_t tick,
+	struct autopilot_soak_input* out);
 
 // Advance once per 20Hz tick, world loaded. The terrain-safe route runs BEFORE
 // player physics and publishes both its heading and forced-button state there.

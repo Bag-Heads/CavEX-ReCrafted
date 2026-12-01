@@ -162,6 +162,8 @@ struct AABB;
 struct entity {
 	uint32_t id;
 	bool on_server;
+	uint8_t visual_flags; /* client-only first-update/water latch; never persisted */
+	bool base_was_in_water; /* Entity.inWater + first-update guard for nonliving callers */
 	void* world;
 	/* A2-E (split-dimensions-plan-0924, design M6): the GENERATION-SAFE
 	 * binding of a server entity to the world instance it was constructed
@@ -228,6 +230,16 @@ struct entity {
 	uint8_t network_increments;
 
 	bool on_fire; // client-visible burning flag (networked via CRPC_ENTITY_MOVE)
+	/* SAVE-C (server only): Beta's common Entity.fire/air as read from the
+	 * entity's own record (Entity.java:869-870) for kinds whose CaveWii
+	 * simulation never changes them (carts, boats, paintings, arrows,
+	 * throwables, TNT, falling sand); written back like Entity.writeToNBT
+	 * (Entity.java:837-838). False for a freshly spawned entity: the Beta
+	 * constructor's fire 0 / air 300 (Entity.java:44-48). Items and mobs keep
+	 * their own per-kind fields. */
+	bool archived_common;
+	int16_t archived_fire;
+	int16_t archived_air;
 	bool swelling; // client-visible creeper-swelling flag (networked)
 	bool hurt; // client-visible mob-hurt flag (hurt_time>0): drives the audit #17f
 	           // red hurt-flash overlay. Networked via CRPC_ENTITY_MOVE (hurt_time
@@ -276,6 +288,13 @@ struct entity {
 			// 0.0 (no input) whenever not boat-mounted or capture_input is
 			// off.
 			float boat_rider_vel_x, boat_rider_vel_z;
+			/* Seated on a vehicle this tick (pig/cart/boat follow branches
+			 * of entity_local_player.c). A LEVEL: set by the riding branch,
+			 * cleared when the walking physics runs. Consumers: the camera
+			 * bob (a seat is Beta's setPosition, which never advances
+			 * distanceWalkedModified [740c583 Entity.setPosition:126-132 vs
+			 * Entity.moveEntity:438]). */
+			bool mounted;
 		} local_player;
 		struct entity_item {
 			struct item_data item;
@@ -828,6 +847,13 @@ struct entity {
 
 			struct item_data item;   // houdt id, count, durability
 
+			/* Remote session only: the last Packet28 velocity. Beta's
+			 * EntityMinecart.setVelocity stores it and setPositionAndRotation2
+			 * reinstalls it as motion at every move packet, so the cart runs
+			 * on the server's last motion once its approach increments are
+			 * spent [740c583 EntityMinecart.setPositionAndRotation2:793-803,
+			 * setVelocity:813-816]. Never archived. */
+			float net_vel[3];
         } minecart;
 		struct entity_arrow {
 			uint32_t owner_id; // entity that fired it; excluded from the sweep only
@@ -877,12 +903,17 @@ struct entity {
 			// onUpdate]; this engine's remote arrows are wire-position-driven,
 			// so the embed is OBSERVED instead: flight = per-tick deltas above
 			// epsilon, embed = deltas going still after having moved
-			// (arrow_client_settled, combat.h). On client copies in_ground
-			// doubles as the played-once latch (unused there otherwise).
+			// (arrow_client_settled, combat.h). On remote client copies
+			// in_ground doubles as the played-once latch; on local client
+			// copies it mirrors the server arrow's inGround (ARROW-BUBBLE,
+			// gates the flight bubbles in entity_client_visual_tick).
 			bool client_moved;          // saw at least one real network delta
 			uint8_t client_still_ticks; // consecutive still ticks since then
 			struct arrow_visual_state visual;
 			bool visual_pending; /* client: apply a new sample before countdown */
+			bool client_stick_pending; /* client, local play: the impact MOVE
+			                           * arrived; in_ground latches after this
+			                           * tick's Beta bubbles (ARROW-BUBBLE) */
 		} arrow;
 		struct entity_egg {
 			uint32_t owner_id; // thrower (0 = the local player); excluded from the
@@ -895,6 +926,17 @@ struct entity {
 			struct actor_ident thrower_actor;
 			int age;           // Beta ticksinAir; also drives the same in-air
 			                   // miss-despawn stand-in cap the arrow documents
+			/* C35 r2: EntitySnowball's own stuck/shake state (fields
+			 * EntitySnowball.java:271-279, read/write :236-254). Only a
+			 * loaded Beta record sets them: a snowball CaveWii throws never
+			 * sticks (it dies on impact, :196-205). Constructor values
+			 * -1/-1/-1/0/0/false (:18-27). ticks_in_ground is not saved
+			 * (Beta neither). */
+			int16_t x_tile, y_tile, z_tile;
+			uint8_t in_tile;
+			uint8_t shake;
+			bool in_ground;
+			int ticks_in_ground;
 		} egg; // shared by ENTITY_EGG and ENTITY_SNOWBALL (identical field pair)
 		struct entity_fireball {
 			uint32_t owner_id; // the shooting ghast (thrower-immunity while
@@ -1039,6 +1081,10 @@ struct entity {
 			// coupling is gated on `occupied` too, so a stale value here is
 			// inert, never read.
 			float rider_vel_x, rider_vel_z;
+			/* Remote session only: the last Packet28 velocity, reinstalled
+			 * as motion by every move packet [740c583 EntityBoat.
+			 * setPositionAndRotation2:102-112, setVelocity:114-118]. */
+			float net_vel[3];
 		} boat;
 		// MP S3->player-render follow-up: ENTITY_REMOTE_PLAYER's data. render
 		// is now render_entity_player (entity_remote_player.c), the shared
@@ -1514,6 +1560,11 @@ void entity_fireball_render(struct entity* e, struct camera* c,
 						   float tick_delta);
 void entity_thrown_render(struct entity* e, struct camera* c,
 						  float tick_delta);
+/* The fishing bobber (an ENTITY_ARROW carrying ITEM_FISHING_ROD): Beta's
+ * RenderFish sprite from the pack's particles atlas plus the rod line when a
+ * local angler is known. [740c583 RenderFish.func_4011_a] */
+void entity_fish_bobber_render(struct entity* e, struct camera* c,
+							   float tick_delta);
 
 // Beta EntityEgg (M4 S5): SERVER-side thrown egg. The client renders the
 // CRPC_SPAWN_ARROW display entity instead (see ENTITY_EGG in the type enum).
@@ -1664,6 +1715,64 @@ bool entity_collision_impulse(double this_x, double this_z, double mover_x,
  * 85-87] gets applyEntityCollision(mover); impulses land on e->vel at once
  * (Beta's repeated-call semantics: later movers this tick see them). The
  * host player is a candidate; its half lands on its server motion. */
+/* BOAT-SOLID r2: between begin and end, `mover`'s entity_try_move is also
+ * clipped by every other entity's box and the present player bodies of its
+ * world, `rider` excepted (Beta EntityBoat.getCollisionBox, EntityBoat.java:
+ * 36-38). Server thread only; begin and end must pair. */
+void entity_vehicle_solid_begin(struct server_local* s,
+								const struct entity* mover,
+								const struct server_player* rider);
+void entity_vehicle_solid_end(void);
+/* PERF-PARTICLE-FIX (T1): particle.c brackets its particle_update with
+ * begin/end around its one collision body (`mover`). At the mover's FIRST
+ * boat-box query inside the bracket the mover's client world entity list is
+ * walked ONCE (lazily: an update with no colliding particle move walks
+ * nothing) and its live boats are kept in list order; that query and the
+ * later ones then visit only those boats (same boats, same order, same boxes
+ * -> identical clips) instead of walking the whole list per axis move. More
+ * than ENTITY_PARTICLE_BOATS_MAX boats: the rest of the bracket takes the old
+ * full walk (exact, slower). Main thread only; the client entity list is not
+ * changed inside the bracket (particle_update spawns particles, never
+ * entities). The C82 diag counts the lazy walk inside the first query's scan
+ * interval (visits + scan time). */
+#define ENTITY_PARTICLE_BOATS_MAX 64
+void entity_particle_boats_begin(struct entity* mover);
+void entity_particle_boats_end(void);
+#ifdef CAVEWII_PARTICLE_TEST
+/* Test-only: force the old full walk (begin arms nothing), and the counters
+ * proving which path answered (reset by the getter): brackets armed, lazy
+ * list walks completed, overflows (walk aborted, full-walk fallback). */
+struct entity_particle_boats_test_stats {
+	uint32_t armed, builds, snap_queries, walk_queries, overflows;
+};
+void entity_particle_boats_test_force_walk(bool on);
+void entity_particle_boats_test_take(struct entity_particle_boats_test_stats* out);
+#endif
+/* PFX-BLOCK (T1): particle.c brackets each particle's three entity_try_move
+ * calls (one move) with begin/end. begin arms the union swept box (the box at
+ * pos extended by every component of vel, Beta's boundingBox.addCoord,
+ * Entity.java:300); at the move's first nonzero axis clip the block boxes of
+ * that range are gathered ONCE (same per-cell fetch and box list as the axis
+ * walk, same x/z/y order), and every axis clip of the mover whose own cell
+ * range lies inside visits only those boxes whose cell is in its range: same
+ * boxes, same order, same per-box rules -> identical clips. Not covered, a
+ * box range past the caps or a non-finite box: that axis takes the old
+ * per-cell walk (exact, slower). Main thread only; the world is not changed
+ * inside a move. Every other mover, and a server mover, takes the old walk. */
+void entity_particle_blocks_begin(struct entity* mover, const vec3 pos,
+								  const vec3 vel, const struct AABB* bbox);
+void entity_particle_blocks_end(void);
+#ifdef CAVEWII_PARTICLE_TEST
+/* Test-only: force the old walk (begin arms nothing), and the counters
+ * proving which path answered (reset by the getter). */
+struct entity_particle_blocks_test_stats {
+	uint32_t armed, not_armed, gathers, boxes, overflows, cached_axes,
+		uncovered_axes, walk_axes;
+};
+void entity_particle_blocks_test_force_walk(bool on);
+void entity_particle_blocks_test_take(
+	struct entity_particle_blocks_test_stats* out);
+#endif
 void entity_living_collide_with_nearby(struct entity* mover,
 									   struct server_local* s);
 /* G8-BLAST-VELOCITY v4: the same loop with a PLAYER body (host or guest) as

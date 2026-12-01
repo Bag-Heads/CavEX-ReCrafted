@@ -149,8 +149,10 @@ static void check_siblings_not_harmonised(void) {
 		const char* path;
 		const char* keep;
 	} sib[] = {
-		/* Approved inventory now has its own 36px composition, tested in test_container_menu. */
-		{"source/game/gui/screen_crafting.c", "84 + "},
+		/* Approved inventory now has its own 36px composition, tested in test_container_menu.
+		 * UI card 13 (lead OK 2026-11-20): the crafting table is the crafting
+		 * station (r13-table-hb2), pinned in test_ui_lock_craft_catalog; its
+		 * screen file no longer carries GuiCrafting's blit rows at all. */
 		{"source/game/gui/screen_furnace.c", "84 + "},
 	};
 	for(size_t i = 0; i < sizeof(sib) / sizeof(sib[0]); i++) {

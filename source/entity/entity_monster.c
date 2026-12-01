@@ -19,6 +19,7 @@
 
 #include "../block/blocks.h" /* block_world: the dispatch (entity tick) world */
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include "entity.h"
 #include "entity_monster.h"
@@ -43,6 +44,7 @@
 #include "../util.h"
 #include "../particle.h"
 #include "../game/game_state.h"
+#include "../game/seasonal.h" // SEASONAL-CODE: client renderer only (entity_render)
 #include "../network/server_world.h"
 #include "../item/items.h"
 #include "entity_wolf.h"
@@ -86,7 +88,16 @@ enum monster_damage_result entity_monster_apply_damage(
     if (fresh)
         e->data.monster.hurt_time = MOB_HURT_ANIMATION_TICKS;
 
-    e->health -= (short)applied;
+    /* C40 r2 (Sol R35): Beta's damageEntity is `health -= i` on an int
+     * (EntityLiving.java:357, :433-439 for a fall). The old (short)applied
+     * narrowed an imported fall of 65,536 points to 0 (the mob lived) and
+     * 2147483520 to -128 (a heal). Subtract in int; health > 0 here, so any
+     * hit at least health + 32768 points saturates at SHRT_MIN: dead, never
+     * wrapped. */
+    if (applied >= (int)e->health - SHRT_MIN)
+        e->health = SHRT_MIN;
+    else
+        e->health = (short)(e->health - applied);
     if(e->health <= 0)
         e->data.monster.windup_cue.phase = 0;
     if(e->health <= 0 && e->on_server && e->world
@@ -707,12 +718,8 @@ static bool client_tick_monster(struct entity* e) {
     // render thread -- see client_interface.c. The old health<=0 && fuse>0 block here
     // was dead: the client never receives health or fuse changes that way.)
 
-    // Creeper swell warning: puff explosion-smoke while the fuse runs, so the
-    // player gets a visible ~1.5s cue to back out of the blast before detonation.
-	if (e->swelling) {
-        particle_generate_explosion_smoke(
-            (vec3) {e->pos[0], e->pos[1] + 0.8f, e->pos[2]}, 0.8f);
-    }
+    /* Beta EntityCreeper.onUpdate:45-76: swelling changes the model/fuse,
+     * never emits smoke. Detonation still uses CRPC_ENTITY_EXPLODE. */
 
     return false;
 }
@@ -801,6 +808,20 @@ static struct entity* mob_spawn_item(struct entity* e, struct server_local* s,
     return w == &s->worlds[0]
         ? server_local_spawn_item(pos, item, true, s)
         : server_local_spawn_item_w(w, pos, item, true);
+}
+
+/* PR-ACH-MONSTER (When Pigs Fly): EntityPig.fall(f) runs super.fall(f) (the
+ * landing damage) and then, for a fall over 5 blocks with a player riding,
+ * awards flyPig [EntityPig.java:109-116]. fall()
+ * is reached from Entity.updateFallState on the landing move whenever
+ * fallDistance > 0 [Entity.java:534-548], living or dead body alike. The
+ * rider is the player pig_rider_actor names (NULL when stale -> nothing). */
+static void mob_pig_fall_achievement(struct entity* e, struct server_local* s,
+    float fall) {
+    if (e->data.monster.id != MONSTER_PIG || !e->data.monster.pig_ridden)
+        return;
+    server_local_achievement_pig_fall(s,
+        server_local_actor_resolve(s, e->data.monster.pig_rider_actor), fall);
 }
 
 // AUDIT #18 ITEMS 3+4: EntityLiving.onDeath/dropFewItems is distinct from the
@@ -1483,6 +1504,7 @@ static void mob_corpse_move(struct entity* e, struct server_local* s,
     if (landed_in_water) {
         e->data.monster.fall_distance = 0.0f;
     } else if (e->on_ground) {
+        mob_pig_fall_achievement(e, s, e->data.monster.fall_distance);
         if (!monster_def_get(monster_id)->fall_immune
             && mob_fall_damage(e->data.monster.fall_distance) > 0) {
             struct block_data under;
@@ -1604,6 +1626,22 @@ static bool server_tick_monster(struct entity* e, struct server_local* s) {
             mob_living_sound_pitch(e) * 1.8f);
     }
 
+    // EntityLiving.onEntityUpdate:107 calls Entity.onEntityUpdate BEFORE
+    // the living-sound roll, even for a corpse (and for a dead squid whose
+    // movement implementation returns early). Do the shared water edge once.
+    bool corpse_water = false;
+    if(e->health <= 0 || e->data.monster.death_time > 0) {
+        struct mob_motion* md = &e->data.monster.motion_d;
+        corpse_water = entity_handle_water_movement(
+            e, md->pos[0], md->bb.min[1], md->pos[2], e->width, e->height);
+        server_local_splash_edge(s, e, corpse_water,
+                                 &e->data.monster.was_in_water);
+        if(corpse_water) {
+            e->data.monster.fall_distance = 0.0F;
+            e->data.monster.fire_time = 0;
+        }
+    }
+
     // AUDIT #18 ITEM 3: a mob that is ALREADY in its death animation (health<=0 was
     // reached on a prior tick) skips ALL AI -- it just advances the deathTime flop and is
     // reaped at deathTime > 20. Loot already dropped on the edge tick, so mob_die_tick
@@ -1667,7 +1705,7 @@ static bool server_tick_monster(struct entity* e, struct server_local* s) {
             }
             return true; // reaped this tick: CRPC_ENTITY_DESTROY fires, no move RPC needed
         }
-        mob_corpse_move(e, s, NULL); // death-motion-0927: Beta keeps moving the corpse
+        mob_corpse_move(e, s, &corpse_water); // death-motion-0927: Beta keeps moving the corpse
         // Still flopping: network the dying pose (death_time drives the client flop). Keep
         // on_fire so a mob that died burning still shows flames mid-flop; no swell on a
         // dying creeper.
@@ -1738,7 +1776,7 @@ static bool server_tick_monster(struct entity* e, struct server_local* s) {
         // death-motion-0927: ...and moveEntityWithHeading with zero input before that push
         // (mob_corpse_move ends with it).
         if (e->delay_destroy != 0)
-            mob_corpse_move(e, s, NULL);
+            mob_corpse_move(e, s, &corpse_water);
         return false;
     }
 
@@ -3272,6 +3310,7 @@ static bool server_tick_monster(struct entity* e, struct server_local* s) {
     // Beta onGround / isCollidedHorizontally, kept until the next move;
     // mirrored into the persisted/networked fields.
     e->data.monster.prev_on_ground = e->on_ground;
+
     e->data.monster.prev_collided_xz = collision_xz;
 
     // --- Entity.updateFallState on the applied dy and onGround [Entity.java:505-515]:
@@ -3290,6 +3329,7 @@ static bool server_tick_monster(struct entity* e, struct server_local* s) {
             landed_in_water = true;
     }
     int pending_fall_damage = 0;
+    float pig_landing_fall = 0.0f; /* PR-ACH-MONSTER: EntityPig.fall's f */
     if (landed_in_water) {
         e->data.monster.fall_distance = 0.0f;
     } else if (e->on_ground) {
@@ -3298,17 +3338,7 @@ static bool server_tick_monster(struct entity* e, struct server_local* s) {
         if (!monster_def_get(monster_id)->fall_immune)
             pending_fall_damage
                 = mob_fall_damage(e->data.monster.fall_distance);
-        // S2 SLIME LAND squish on the airborne-to-onGround edge, size > 2 only,
-        // vol 0.6F, pitch wobble/0.8F, on the slime's own Random
-        // (LIVING-SOUND-RNG). RESIDUAL: Beta first draws size*8*2 landing-
-        // particle floats on that same Random (EntitySlime.onUpdate); those
-        // particle draws are not modelled server-side yet.
-        // [server EntitySlime.onUpdate]
-        if (e->data.monster.fall_distance > 0.0f
-            && slime_beta_size(monster_id) > 2)
-            server_local_emit_sound(
-                SOUND_MOB_SLIME, (vec3) {e->pos[0], e->pos[1], e->pos[2]},
-                0.6f, mob_living_sound_pitch(e) / 0.8f);
+        pig_landing_fall = e->data.monster.fall_distance;
         e->data.monster.fall_distance = 0.0f;
     } else if (!mv.incomplete && mv.dy < 0.0) {
         e->data.monster.fall_distance
@@ -3337,6 +3367,9 @@ static bool server_tick_monster(struct entity* e, struct server_local* s) {
                 audio_block_sound_volume(under.type) * 0.5f,
                 audio_block_sound_pitch(under.type) * 0.75f);
     }
+    /* EntityPig.fall: super.fall (the hit above) first, then flyPig. */
+    if (pig_landing_fall > 0.0f)
+        mob_pig_fall_achievement(e, s, pig_landing_fall);
 
     // --- S2 MOB SPLASH + FOOTSTEPS (post-move, full tick displacement) -----
     // Both are movement-driven and can fire for MANY live mobs per second, so
@@ -4343,7 +4376,31 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
     // and its float write discarded (the doubles are authoritative), and the
     // float mirror is refreshed from the doubles after this tick.
     mob_motion_tick_begin(e, &e->data.monster.motion_d);
+    const bool was_on_ground = e->on_ground;
     bool remove = server_tick_monster(e, s);
+    // EntitySlime.onUpdate:43-65: AFTER the entire superclass update,
+    // including death movement. The edge is independent of fallDistance
+    // and water, and still executes if super marked the entity for removal.
+    int slime_size = slime_beta_size(e->data.monster.id);
+    if(slime_size > 0 && !was_on_ground && e->on_ground) {
+        for(int i = 0; i < slime_size * 8; i++) {
+            (void)jrand_next_float(&e->gameplay_rng); // particle angle
+            (void)jrand_next_float(&e->gameplay_rng); // particle radius
+        }
+        server_local_send_entity(s, e, (struct client_rpc) {
+            .type = CRPC_SMOKE_PUFF,
+            .payload.smoke_puff = {
+                .effect = CLIENT_PARTICLE_SLIME,
+                .intensity = (float)slime_size,
+                .pos = {e->pos[0],
+                    (float)e->data.monster.motion_d.bb.min[1], e->pos[2]},
+            },
+        });
+        if(slime_size > 2)
+            server_local_emit_sound_w(server_local_entity_world(s, e),
+                SOUND_MOB_SLIME, e->pos, 0.6F,
+                mob_living_sound_pitch(e) / 0.8F);
+    }
     /* Some death edges have no MOVE until the following tick. Retire a
      * previously advertised pose immediately, touching only cue metadata.
      * The cached phase also prevents resending this cancellation twice. */
@@ -4481,6 +4538,15 @@ static void entity_render(struct entity* e, mat4 view, float td) {
         e->data.monster.windup_cue, e->data.monster.id,
         e->health > 0 && e->data.monster.death_time == 0
             && config_mob_attack_windup_cue(&gstate.config_user));
+    /* SEASONAL-CODE (approved non-Beta ADDITION, render-only): a Halloween
+     * pumpkin / jack-o'-lantern head for some zombies, skeletons (spider-
+     * jockey riders included: they are ordinary skeleton entities) and zombie
+     * pigmen. The choice is a pure hash of this CLIENT entity id and the
+     * cached season (seasonal_mob_head) -- never the world RNG, never stored
+     * in the entity, never saved or sent; the giant is not eligible (its
+     * case below draws the plain zombie). Cleared right after the model draw. */
+    render_entity_set_seasonal_head(seasonal_head_block(
+        seasonal_mob_head(e->id, e->data.monster.id, seasonal_current())));
     switch(e->data.monster.id) {
     case MONSTER_ZOMBIE:
         render_entity_zombie_cue(mv, glm_deg(headYaw), glm_deg(bodyYaw),
@@ -4570,6 +4636,7 @@ static void entity_render(struct entity* e, mat4 view, float td) {
                               e->data.monster.frame, e->data.monster.fuse, td);
         break;
     }
+    render_entity_set_seasonal_head(0); // SEASONAL-CODE: never leaks to the next draw
 
     // audit #17f: RESET the emissive tint so the shadow + every following entity/world
     // draw is untinted. MANDATORY -- on GX a leftover 2-stage TEV pipeline would

@@ -1,3 +1,7 @@
+#ifndef CW_TEST_PROFILES
+#include "../../game/test_profiles.h"
+#endif
+#line 1
 /*
 	Copyright (c) 2026 CaveWii_v2 contributors
 
@@ -14,9 +18,11 @@
 #include <ogc/lwp_watchdog.h> // gettime(), ticks_to_millisecs()
 #include <sys/types.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
-#include <stdio.h> // fopen/fwrite/remove (report write), fprintf (stderr dump)
+#include <stdio.h> // fprintf (stderr dump)
 #include <string.h> // strcmp (FBGUARD vs HANG report routing)
+#include <unistd.h> // write/close: no newlib FILE allocation or FILE locks
 
 #include "wd_internal.h"
 #include "../watchdog.h"
@@ -26,6 +32,7 @@
 #include "../../lighting.h" // lighting_flood_ceiling_hits(): aborted pathological relights
 #include "../../profile.h" // WD_PROFILE_TAG: which budget profile this .dol compiled
 #include "../../network/region_archive.h" // region_archive_io_busy(): M1 libfat priority inversion
+#include "../../network/save_path.h"
 
 // The 2026-06-12 audit found FCAVEX_PROFILE_WII_LOW had NEVER been compiled into any
 // .dol (the Makefile lacked the -D) -- hardware silently ran the fast-core budgets.
@@ -243,7 +250,18 @@ static const char* SRV_NM[] = {"IDLE", "RPC", "SPAWN", "RANDOM_TICK", "WORLD_TIC
 	"SAVE_SELECT", "EVICT_SELECT",
 	// APPENDED 2026-09-24 (lava-aabb-0924/H1): honest far-select / tail /
 	// epilogue phases (watchdog.h).
+#if CW_TEST_PROFILES
+#line 249
+	"FAR_SELECT", "TAIL", "EPILOGUE", "TRAVEL"};
+#else
+#line 249
 	"FAR_SELECT", "TAIL", "EPILOGUE"};
+#endif
+#if CW_TEST_PROFILES
+#line 247
+#else
+#line 249
+#endif
 static const char* WRK_NM[] = {"IDLE", "RECV", "BUILD", "SEND"};
 // watchdog_draw_site (watchdog.h): index = enum value (0=NONE..9=WEATHER).
 static const char* SITE_NM[] = {"none", "sky", "world", "screen3D", "particles",
@@ -486,23 +504,23 @@ static void wd_paint_diag(void) {
 // wd_emit_dump stamps a `regionio=` line before sealing.
 #define WD_REGION_IO_DEFER_MS 300u
 
-// Write the sealed dump[0..n) to `path`. A short fwrite or a failing fflush/fclose leaves
+// Write the sealed dump[0..n) to `path`. A short write or a failing close leaves
 // a TRUNCATED file, which reads as a report and is worse than none, so it counts as a
 // failure and retries (the "w" reopen truncates, so a retry never appends to the partial
 // attempt). What the caller gets back is what is ON THE CARD at `path` afterwards, which
 // is what the status row has to agree with:
 //   WD_WRITE_OK      the whole sealed report, END trailer and all
-//   WD_WRITE_NONE    nothing -- either fopen never succeeded, or the partial file left by
+//   WD_WRITE_NONE    nothing -- either open never succeeded, or the partial file left by
 //                    a failed attempt was successfully removed
-//   WD_WRITE_PARTIAL an incomplete file survives (remove() refused too). It cannot carry
+//   WD_WRITE_PARTIAL an incomplete file survives (unlink refused too). It cannot carry
 //                    the trailer, so a reader can still tell, but the status row must say
 //                    a file is there.
-// The remove() is why the OK/NONE cases can be trusted: fopen("w") destroys any earlier
+// The unlink is why the OK/NONE cases can be trusted: O_TRUNC destroys any earlier
 // report the moment it succeeds, so "the write failed" would otherwise silently mean
 // "there is now a stub where a good report used to be".
 static enum wd_write_result wd_write_report(const char* path, size_t n) {
 	bool created = false;
-	// M1: never call fopen() into a partition lock the prio-48 region I/O
+	// M1: never open into a partition lock the prio-48 region I/O
 	// helper is holding. Bounded wait, then give up on the SD sink -- the
 	// telemetry stream (emitted BEFORE this, see wd_emit_dump) and the cell
 	// bars are what carry the report in that case.
@@ -513,30 +531,32 @@ static enum wd_write_result wd_write_report(const char* path, size_t n) {
 	if(region_archive_io_busy())
 		return WD_WRITE_NONE;
 	for(int attempt = 0; attempt < WD_SD_ATTEMPTS; attempt++) {
-		FILE* f = fopen(path, "w");
-		if(!f)
+		// A fault may interrupt a wrapped mkdir/open while it owns save_path's
+		// non-recursive gate; a hang may leave another owner stuck there.
+		// Both open AND cleanup must bypass that gate. Paths are device-absolute.
+		int fd = save_path_emergency_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+		if(fd < 0)
 			continue;
-		created = true; // "w" truncated/created it: something is on the card from here on
-		size_t wrote = fwrite(wd_dump_buf(), 1, n, f);
-		int flushed = fflush(f);
-		int closed = fclose(f);
-		if(wrote == n && flushed == 0 && closed == 0)
+		created = true; // O_TRUNC: something is on the card from here on
+		ssize_t wrote = write(fd, wd_dump_buf(), n);
+		int closed = close(fd); // native close flushes the file, no stdio buffer
+		if(wrote >= 0 && (size_t)wrote == n && closed == 0)
 			return WD_WRITE_OK;
 	}
 	if(!created) {
-		// RETIRE A STALE REPORT (2026-07-29). fopen never succeeded, so nothing was
+		// RETIRE A STALE REPORT (2026-07-29). Open never succeeded, so nothing was
 		// written THIS boot -- but a complete, sealed report from an EARLIER boot can
 		// still be sitting at `path`, and WD_WRITE_NONE (and the FAILED status row it
-		// feeds) claims the path is empty. Try to make that claim true. remove() failing
+		// feeds) claims the path is empty. Try to make that claim true. Unlink failing
 		// with ENOENT means there was nothing there to begin with, which is the same
 		// outcome; if the remove itself is refused the stale file survives, and the
 		// report's build/boot identity line is then the only thing that tells it from
 		// this boot's -- which is exactly why wd_emit_dump stamps one.
-		int removed = remove(path);
+		int removed = save_path_emergency_remove(path);
 		int remove_error = errno;
 		return wd_write_cleanup_result(removed, remove_error);
 	}
-	int removed = remove(path);
+	int removed = save_path_emergency_remove(path);
 	int remove_error = errno;
 	return wd_write_cleanup_result(removed, remove_error);
 }
@@ -977,7 +997,7 @@ void wd_emit_dump(const char* cause, uint32_t srr0, uint32_t srr1, uint32_t lr,
 	// it simply no longer gates the one sink that cannot block.
 	// ABSOLUTE sd:/ paths (HW_TELEMETRY_*_PATH): the old CWD-relative names only landed at
 	// sd:/ because the HBC-launch CWD happens to be the device root -- the "CWD =
-	// sd:/apps/CavEX" comment that used to be here was FALSE. The crash-mailbox reader
+	// sd:/apps/cavex-recrafted" comment that used to be here was FALSE. The crash-mailbox reader
 	// and the stage-server fetch use these same paths.
 	// wd_dump_identity above already advanced the sequence, so this is THIS report's
 	// number -- report 1 lands on the canonical path, 2..8 get the `_<seq>` suffix, and

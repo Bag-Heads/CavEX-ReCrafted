@@ -462,7 +462,7 @@ struct block block_rail = {
 };
 
 struct block block_powered_rail = {
-	.name = "Powered rail",
+	.name = "Powered Rail",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,
@@ -596,7 +596,7 @@ static void detector_rail_world_tick(struct server_local* s, struct block_info* 
 }
 
 struct block block_detector_rail = {
-	.name = "Detector rail",
+	.name = "Detector Rail",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,

@@ -20,6 +20,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../cNBT/nbt.h"
+#include "../item/item_nbt.h"
 #include "../item/items.h" // direct include (was transitive via death_drop_journal.h pre-split)
 #include "../item/window_container.h"
 #include "../platform/mem2.h"
@@ -32,14 +34,59 @@
 #endif
 
 #define DEATH_DROP_JOURNAL_MAGIC 0x43574444u /* "CWDD" */
-#define DEATH_DROP_JOURNAL_VERSION 3u
+/* Version 4 (C37) adds each stack's import-template bytes (a u16 length, then
+ * the bytes) right after id/Count/Damage, for drop records and container
+ * slots alike. Versions 3 and 2 carry no tag bytes and still decode exactly
+ * as before: every stack in Beta's id/Count/Damage form (nbt_record 0). */
+#define DEATH_DROP_JOURNAL_VERSION 4u
+#define DEATH_DROP_JOURNAL_VERSION_V3 3u
 #define DEATH_DROP_JOURNAL_VERSION_LEGACY 2u
-#define DEATH_DROP_JOURNAL_MAX_BYTES 8192u
+/* Fixed part: header 39 + personal spawn 13 + checksum 4. Each drop record
+ * is 49 bytes + tag, each container slot 22 bytes + tag. */
+#define DEATH_DROP_JOURNAL_FIXED_BYTES 56u
+#define DEATH_DROP_JOURNAL_RECORD_BYTES 49u
+#define DEATH_DROP_JOURNAL_SLOT_BYTES 22u
+#define DEATH_DROP_JOURNAL_MAX_BYTES                                      \
+	(DEATH_DROP_JOURNAL_FIXED_BYTES                                       \
+	 + DEATH_DROP_JOURNAL_MAX_RECORDS                                     \
+		 * (DEATH_DROP_JOURNAL_RECORD_BYTES                               \
+			+ DEATH_DROP_JOURNAL_MAX_TAG_BYTES)                           \
+	 + DEATH_DROP_JOURNAL_MAX_CONTAINER_SLOTS                             \
+		 * (DEATH_DROP_JOURNAL_SLOT_BYTES                                 \
+			+ DEATH_DROP_JOURNAL_MAX_TAG_BYTES))
+/* Tag offsets are kept as uint16_t while decoding (54,108 bytes worst case). */
+_Static_assert(DEATH_DROP_JOURNAL_MAX_BYTES <= UINT16_MAX,
+			   "death journal tag offsets must fit uint16_t");
+_Static_assert(DEATH_DROP_JOURNAL_MAX_TAG_BYTES == ITEM_NBT_RECORD_BYTES,
+			   "every import template must fit the journal tag cap");
 #define DEATH_DROP_WORLD_COORD_LIMIT 30000000.0f
 #define DEATH_DROP_VERTICAL_LIMIT 4096.0f
 
+static unsigned s_tag_fallbacks;
+#ifdef CAVEWII_DEATH_DROP_TEST
+static size_t s_test_tag_cap = DEATH_DROP_JOURNAL_MAX_TAG_BYTES;
+void death_drop_journal_test_set_tag_cap(size_t cap) {
+	s_test_tag_cap = cap;
+}
+#define DEATH_DROP_JOURNAL_STORE_TAG_CAP s_test_tag_cap
+#else
+#define DEATH_DROP_JOURNAL_STORE_TAG_CAP DEATH_DROP_JOURNAL_MAX_TAG_BYTES
+#endif
+
+unsigned death_drop_journal_tag_fallbacks(void) {
+	return __atomic_load_n(&s_tag_fallbacks, __ATOMIC_RELAXED);
+}
+
+static void count_tag_fallback(uint16_t id, uint8_t handle, const char* why) {
+	unsigned n = __atomic_add_fetch(&s_tag_fallbacks, 1u, __ATOMIC_RELAXED);
+	fprintf(stderr,
+			"[death_drop] tag_fallback id=%u record=%u reason=%s total=%u"
+			" (stack kept in id/Count/Damage form)\n",
+			(unsigned)id, (unsigned)handle, why, n);
+}
+
 struct death_drop_journal* death_drop_journal_alloc(void) {
-	struct death_drop_journal* journal = mem2_alloc(sizeof(*journal));
+	struct death_drop_journal* journal = mem2_alloc_tagged(sizeof(*journal), MEM2_T_DEATH_DROP);
 	if(journal)
 		memset(journal, 0, sizeof(*journal));
 	return journal;
@@ -138,9 +185,14 @@ static bool provenance_valid(const struct death_drop_provenance* p) {
 }
 
 static bool item_slot_valid(struct item_data item) {
-	/* This legacy journal encodes only scalar fields. Refuse an ownership
-	 * transfer it cannot recover losslessly, before publishing the journal. */
-	if(item.nbt_record) return false;
+	/* DEATHNBT: the journal records Beta's whole ItemStack -- id, Count and
+	 * Damage are its only fields (ItemStack.java:95-108, :287-290) -- so an
+	 * imported template or pinned record (nbt_record != 0) is NOT a reason to
+	 * refuse. Refusing here failed the PREPARED publish, and the Nether death
+	 * could never respawn (Beta drops every stack: EntityPlayer.java:246,
+	 * InventoryPlayer.java:398-416). C37: version 4 also stores a template's
+	 * bytes (put_tag), so a crash replay re-interns it; a pinned record or a
+	 * tag that cannot be stored replays as nbt_record 0, Beta's own form. */
 	if(item.id == 0 || item.count == 0)
 		return item.id == 0 && item.count == 0;
 	/* The checksum is corruption detection, not authentication. Reject a
@@ -242,6 +294,41 @@ static bool journal_valid(const struct death_drop_journal* j) {
 	return true;
 }
 
+/* C37: write a stack's import-template bytes. Handle 0 (canonical) and 255
+ * (pinned: its bytes belong to its saved scope, DEATHNBT) write length 0,
+ * exactly today's id/Count/Damage replay. A template is at most
+ * ITEM_NBT_RECORD_BYTES (256, item_nbt.h) by construction, the journal cap;
+ * an unknown handle or a template above the cap is never silently lost: it
+ * is written as length 0 (today's form) and counted in
+ * death_drop_journal_tag_fallbacks(). */
+static bool put_tag(struct journal_writer* w, struct item_data item) {
+	const uint8_t* bytes = NULL;
+	size_t length = 0;
+	if(item.nbt_record != 0 && !item_data_pinned(&item)) {
+		if(!item_nbt_template_bytes(item.nbt_record, &bytes, &length)) {
+			count_tag_fallback(item.id, item.nbt_record, "unknown_record");
+			length = 0;
+		} else if(length > DEATH_DROP_JOURNAL_STORE_TAG_CAP) {
+			count_tag_fallback(item.id, item.nbt_record, "oversize");
+			length = 0;
+		}
+	}
+	if(!put_u16(w, (uint16_t)length))
+		return false;
+	for(size_t i = 0; i < length; i++)
+		if(!put_u8(w, bytes[i]))
+			return false;
+	return true;
+}
+
+static size_t journal_encoded_bound(const struct death_drop_journal* j) {
+	return DEATH_DROP_JOURNAL_FIXED_BYTES
+		+ j->count
+		* (DEATH_DROP_JOURNAL_RECORD_BYTES + DEATH_DROP_JOURNAL_MAX_TAG_BYTES)
+		+ j->container_count
+		* (DEATH_DROP_JOURNAL_SLOT_BYTES + DEATH_DROP_JOURNAL_MAX_TAG_BYTES);
+}
+
 static bool journal_encode(const struct death_drop_journal* j,
 						   uint8_t* bytes, size_t capacity, size_t* length_out) {
 	if(!journal_valid(j) || !bytes || !length_out)
@@ -275,7 +362,7 @@ static bool journal_encode(const struct death_drop_journal* j,
 	for(size_t i = 0; i < j->count; i++) {
 		const struct death_drop_record* r = &j->records[i];
 		if(!put_u16(&w, r->item.id) || !put_u8(&w, r->item.count)
-		   || !put_u16(&w, r->item.durability))
+		   || !put_u16(&w, r->item.durability) || !put_tag(&w, r->item))
 			return false;
 		for(size_t k = 0; k < 3; k++)
 			if(!put_f32(&w, r->pos[k]))
@@ -298,6 +385,7 @@ static bool journal_encode(const struct death_drop_journal* j,
 		if(!put_u16(&w, slot->item.id)
 		   || !put_u8(&w, slot->item.count)
 		   || !put_u16(&w, slot->item.durability)
+		   || !put_tag(&w, slot->item)
 		   || !put_u8(&w, slot->window)
 		   || !put_u16(&w, (uint16_t)slot->owner_slot)
 		   || !put_u32(&w, (uint32_t)slot->owner_x)
@@ -312,8 +400,47 @@ static bool journal_encode(const struct death_drop_journal* j,
 	return true;
 }
 
+struct journal_tags {
+	uint16_t record_offset[DEATH_DROP_JOURNAL_MAX_RECORDS];
+	uint16_t record_length[DEATH_DROP_JOURNAL_MAX_RECORDS];
+	uint16_t slot_offset[DEATH_DROP_JOURNAL_MAX_CONTAINER_SLOTS];
+	uint16_t slot_length[DEATH_DROP_JOURNAL_MAX_CONTAINER_SLOTS];
+};
+
+/* Version 4 only. A length above the cap is not a stack CaveWii could have
+ * written: the file is corrupt and the whole journal is refused, as today. */
+static bool get_tag(struct journal_reader* r, uint16_t* offset,
+					uint16_t* length) {
+	if(!get_u16(r, length) || *length > DEATH_DROP_JOURNAL_MAX_TAG_BYTES
+	   || *length > r->length - r->offset)
+		return false;
+	*offset = (uint16_t)r->offset;
+	r->offset += *length;
+	return true;
+}
+
+/* C37: re-intern a decoded template. capture marks any record it cannot keep
+ * (unreadable bytes, out of memory, a full template table) pinned; the
+ * journal then falls back to Beta's form and counts it. */
+static void resolve_tag(const uint8_t* bytes, uint16_t offset,
+						uint16_t length, struct item_data* item) {
+	if(length == 0)
+		return;
+	nbt_node raw = {.type = TAG_RAW_COMPOUND};
+	raw.payload.tag_byte_array.data = (unsigned char*)(bytes + offset);
+	raw.payload.tag_byte_array.length = (int32_t)length;
+	struct item_data resolved = *item;
+	bool oom = false;
+	item_nbt_capture_checked(&raw, &resolved, &oom);
+	if(item_data_pinned(&resolved)) {
+		count_tag_fallback(item->id, 0, oom ? "replay_oom" : "replay_unkept");
+		return;
+	}
+	item->nbt_record = resolved.nbt_record;
+}
+
 static bool journal_decode(const uint8_t* bytes, size_t length,
-						   struct death_drop_journal* j) {
+						   struct death_drop_journal* j, bool intern) {
 	if(!bytes || !j || length < 4)
 		return false;
 	uint32_t expected = ((uint32_t)bytes[length - 4] << 24)
@@ -333,6 +460,7 @@ static bool journal_decode(const uint8_t* bytes, size_t length,
 	   || !get_u16(&r, &container_count)
 	   || magic != DEATH_DROP_JOURNAL_MAGIC
 	   || (version != DEATH_DROP_JOURNAL_VERSION
+		   && version != DEATH_DROP_JOURNAL_VERSION_V3
 		   && version != DEATH_DROP_JOURNAL_VERSION_LEGACY)
 	   || count > DEATH_DROP_JOURNAL_MAX_RECORDS
 	   || container_count > DEATH_DROP_JOURNAL_MAX_CONTAINER_SLOTS)
@@ -352,7 +480,7 @@ static bool journal_decode(const uint8_t* bytes, size_t length,
 		return false;
 	j->final_dimension = (enum world_dim)(int8_t)final_dimension;
 	j->final_health = (int16_t)health;
-	if(version >= DEATH_DROP_JOURNAL_VERSION) {
+	if(version >= DEATH_DROP_JOURNAL_VERSION_V3) {
 		uint8_t spawn_state;
 		uint32_t spawn[3];
 		if(!get_u8(&r, &spawn_state) || spawn_state > 2)
@@ -366,6 +494,9 @@ static bool journal_decode(const uint8_t* bytes, size_t length,
 			j->final_player_spawn[k] = (int32_t)spawn[k];
 	}
 
+	const bool tagged = version >= DEATH_DROP_JOURNAL_VERSION;
+	j->tags_recorded = tagged;
+	struct journal_tags tags = {0};
 	for(size_t i = 0; i < j->count; i++) {
 		struct death_drop_record* rec = &j->records[i];
 		uint16_t id, durability, slot, owner_slot;
@@ -373,6 +504,9 @@ static bool journal_decode(const uint8_t* bytes, size_t length,
 		uint32_t owner_x, owner_y, owner_z;
 		if(!get_u16(&r, &id) || !get_u8(&r, &item_count)
 		   || !get_u16(&r, &durability))
+			return false;
+		if(tagged && !get_tag(&r, &tags.record_offset[i],
+							  &tags.record_length[i]))
 			return false;
 		rec->item = (struct item_data) {
 			.id = id, .count = item_count, .durability = durability,
@@ -404,7 +538,10 @@ static bool journal_decode(const uint8_t* bytes, size_t length,
 		uint8_t item_count, window;
 		uint32_t owner_x, owner_y, owner_z;
 		if(!get_u16(&r, &id) || !get_u8(&r, &item_count)
-		   || !get_u16(&r, &durability) || !get_u8(&r, &window)
+		   || !get_u16(&r, &durability)
+		   || (tagged
+			   && !get_tag(&r, &tags.slot_offset[i], &tags.slot_length[i]))
+		   || !get_u8(&r, &window)
 		   || !get_u16(&r, &owner_slot) || !get_u32(&r, &owner_x)
 		   || !get_u32(&r, &owner_y) || !get_u32(&r, &owner_z))
 			return false;
@@ -417,7 +554,17 @@ static bool journal_decode(const uint8_t* bytes, size_t length,
 		slot->owner_y = (int32_t)owner_y;
 		slot->owner_z = (int32_t)owner_z;
 	}
-	return r.offset == r.length && journal_valid(j);
+	if(r.offset != r.length || !journal_valid(j))
+		return false;
+	if(intern) {
+		for(size_t i = 0; i < j->count; i++)
+			resolve_tag(bytes, tags.record_offset[i], tags.record_length[i],
+						&j->records[i].item);
+		for(size_t i = 0; i < j->container_count; i++)
+			resolve_tag(bytes, tags.slot_offset[i], tags.slot_length[i],
+						&j->container_slots[i].item);
+	}
+	return true;
 }
 
 static bool file_sync(FILE* f) {
@@ -464,11 +611,18 @@ static void journal_paths(string_t world_name, string_t current,
 
 enum death_drop_journal_store_result death_drop_journal_store(
 	string_t world_name, const struct death_drop_journal* journal) {
-	uint8_t bytes[DEATH_DROP_JOURNAL_MAX_BYTES];
-	size_t length;
-	if(!world_name || !journal_encode(
-					   journal, bytes, sizeof(bytes), &length))
+	if(!world_name || !journal_valid(journal))
 		return DEATH_DROP_JOURNAL_STORE_UNPUBLISHED_FAILURE;
+	/* C37: up to 54,108 bytes with tags -- never a server-stack frame. */
+	const size_t capacity = journal_encoded_bound(journal);
+	uint8_t* bytes = mem2_alloc(capacity);
+	size_t length;
+	if(!bytes)
+		return DEATH_DROP_JOURNAL_STORE_UNPUBLISHED_FAILURE;
+	if(!journal_encode(journal, bytes, capacity, &length)) {
+		mem2_free_sized(bytes, capacity);
+		return DEATH_DROP_JOURNAL_STORE_UNPUBLISHED_FAILURE;
+	}
 	string_t current, fresh, old;
 	journal_paths(world_name, current, fresh, old);
 	bool fresh_ok = false;
@@ -520,6 +674,7 @@ enum death_drop_journal_store_result death_drop_journal_store(
 	}
 	if(result == DEATH_DROP_JOURNAL_STORE_UNPUBLISHED_FAILURE)
 		remove(string_get_cstr(fresh));
+	mem2_free_sized(bytes, capacity);
 	string_clear(current);
 	string_clear(fresh);
 	string_clear(old);
@@ -527,24 +682,32 @@ enum death_drop_journal_store_result death_drop_journal_store(
 }
 
 static bool journal_read_file(const char* path,
-						  struct death_drop_journal* journal) {
+						  struct death_drop_journal* journal, bool intern) {
 	FILE* f = fopen(path, "rb");
 	if(!f)
 		return false;
-	uint8_t bytes[DEATH_DROP_JOURNAL_MAX_BYTES];
-	size_t length = fread(bytes, 1, sizeof(bytes), f);
+	/* An allocation failure reads as an unreadable file: load then reports an
+	 * existing journal as an error and never guesses (fail safe). */
+	uint8_t* bytes = mem2_alloc(DEATH_DROP_JOURNAL_MAX_BYTES);
+	if(!bytes) {
+		fclose(f);
+		return false;
+	}
+	size_t length = fread(bytes, 1, DEATH_DROP_JOURNAL_MAX_BYTES, f);
 	bool whole = !ferror(f) && fgetc(f) == EOF;
 	fclose(f);
-	return whole && journal_decode(bytes, length, journal);
+	bool ok = whole && journal_decode(bytes, length, journal, intern);
+	mem2_free_sized(bytes, DEATH_DROP_JOURNAL_MAX_BYTES);
+	return ok;
 }
 
-enum death_drop_journal_load_result death_drop_journal_load(
-	string_t world_name, struct death_drop_journal* journal) {
+static enum death_drop_journal_load_result journal_load(
+	string_t world_name, struct death_drop_journal* journal, bool intern) {
 	if(!world_name || !journal)
 		return DEATH_DROP_JOURNAL_LOAD_ERROR;
 	string_t current, fresh, old;
 	journal_paths(world_name, current, fresh, old);
-	if(journal_read_file(string_get_cstr(current), journal)) {
+	if(journal_read_file(string_get_cstr(current), journal, intern)) {
 		string_clear(current);
 		string_clear(fresh);
 		string_clear(old);
@@ -566,9 +729,9 @@ enum death_drop_journal_load_result death_drop_journal_load(
 	}
 
 	const char* survivor = NULL;
-	if(journal_read_file(string_get_cstr(fresh), journal))
+	if(journal_read_file(string_get_cstr(fresh), journal, intern))
 		survivor = string_get_cstr(fresh);
-	else if(journal_read_file(string_get_cstr(old), journal))
+	else if(journal_read_file(string_get_cstr(old), journal, intern))
 		survivor = string_get_cstr(old);
 	if(survivor) {
 		if(rename(survivor, string_get_cstr(current)) != 0) {
@@ -611,6 +774,16 @@ enum death_drop_journal_load_result death_drop_journal_load(
 	string_clear(old);
 	return survivor_exists ? DEATH_DROP_JOURNAL_LOAD_ERROR
 						   : DEATH_DROP_JOURNAL_LOAD_NONE;
+}
+
+enum death_drop_journal_load_result death_drop_journal_load(
+	string_t world_name, struct death_drop_journal* journal) {
+	return journal_load(world_name, journal, false);
+}
+
+enum death_drop_journal_load_result death_drop_journal_load_tags(
+	string_t world_name, struct death_drop_journal* journal) {
+	return journal_load(world_name, journal, true);
 }
 
 static bool remove_if_present(const char* path) {

@@ -3,9 +3,13 @@
  * Same semantics as thread.c's PLATFORM_PC arm (priority is a no-op there). */
 
 #include <pthread.h>
+#include <assert.h>
 #include <string.h>
 
 #include "platform/thread.h"
+
+/* The probe holds its worker inside actual cleanup and forbids an early join. */
+bool bi_test_forbid_join;
 
 bool thread_create(struct thread* t, void* (*entry)(void* arg), void* arg,
 				   uint8_t priority) {
@@ -16,6 +20,7 @@ bool thread_create(struct thread* t, void* (*entry)(void* arg), void* arg,
 }
 
 void thread_join(struct thread* t) {
+	assert(!bi_test_forbid_join && "poll joined a worker held inside cleanup");
 	if(t->created)
 		pthread_join(t->native, NULL);
 	t->created = false;

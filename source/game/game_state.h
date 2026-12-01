@@ -184,11 +184,20 @@ struct game_state {
 	/* G6 L1: the server's stated reason for a REFUSED load, shown on the
 	 * failure card; empty = the generic terrain-memory line. */
 	char world_load_failed_reason[64];
+	/* ROLLBACK-RESTORE-STUCK heading: the world was loaded when
+	 * CRPC_LOAD_FAILED arrived (a mid-play stop, not a failed open). */
+	bool world_load_failed_in_world;
 	// True while the REMOTE (multiplayer) provider is the active server
 	// interface; set/cleared by main.c at provider swap. Lets core client
 	// code branch on session kind without a layering edge into mp_session
 	// (take-51 pre-world position echo is the first consumer).
 	bool remote_session;
+	/* LEAVE-CONFIRM: the server as the Connecting card named it (a saved
+	 * server's name, else its address); "Leave game?" shows it. Written by
+	 * screen_multiplayer_connect.c when a connect starts; plain storage here
+	 * because the connect screen and the pause screen are linked into
+	 * different narrow test targets. */
+	char mp_server_label[48];
 	/* Chat composer first-use hint (docs/mp_chat_auth_research_2026-09-11.md,
 	 * decision item 4): drawn from the moment a remote world is playable until
 	 * the composer is first opened this session. Reset with the session. */
@@ -223,6 +232,9 @@ struct game_state {
 	// is the single reader. Never read/written by singleplayer code.
 	bool remote_disconnect_requested;
 	char remote_disconnect_reason[256];
+	// UI05-ERRWORDS r2: the reason's KIND (screen.h: an mp_end code or
+	// MPC_DISCONNECT_LOCAL) -- the screen picks its words by kind.
+	uint32_t remote_disconnect_kind;
 	bool paused;
 	bool debug_overlay; // F3-style perf HUD; init from config "debug.overlay",
 						// toggled live via IB_DEBUG_OVERLAY
@@ -286,9 +298,38 @@ struct game_state {
 		// hold state machine, unmodified).
 		int death_screen_ticks;
 	} autopilot;
+	/* UI card 11 ("Button hints: First minutes"), read by the play HUD only.
+	 * play_session_serial: +1 every time player 1 starts a world or a server
+	 * connection (loading_notice.c gate_send_load, main.c remote start); it
+	 * always advances and needs no other system to be up.
+	 * render_frame_serial: +1 per rendered frame (main.c), so the HUD can
+	 * tell "drawn on the frame just before" from "a frame was skipped". */
+	uint32_t play_session_serial;
+	uint32_t render_frame_serial;
+	/* RESPAWN-TIMING: the per-owner respawn timing records (0 host, 1 guest)
+	 * and the presses dropped while a completed record waited for telemetry
+	 * -- outside the sessions, reset only at process start (see struct
+	 * client_respawn_timing). */
+	struct client_respawn_timing respawn_timing[2];
+	uint32_t respawn_timing_dropped[2];
 };
 
 extern struct game_state gstate;
+
+/* RESPAWN-TIMING: inline so the death screen (also built alone in its tests)
+ * needs no client_session.c: the press frame is stamped by the next _frame.
+ * Scope: only local TRANSACTIONAL respawns complete a record (the split guest
+ * respawn and the split same-world host respawn); the caller arms it only
+ * for those presses (screen_death: !remote_session && (guest || host_local)).
+ * A completed record still waiting for telemetry is never overwritten: the
+ * new press is dropped and counted. */
+static inline void client_session_respawn_timing_press(struct client_session* s) {
+	if(!s) return;
+	const unsigned p = s == &gstate.players[1] ? 1u : 0u;
+	struct client_respawn_timing* t = &gstate.respawn_timing[p];
+	if(t->done) { gstate.respawn_timing_dropped[p]++; return; }
+	*t = (struct client_respawn_timing){.armed = true, .press = time_get()};
+}
 
 /* Client entity physics owns the live gameplay world only after loading and
  * the FIFO input-handoff ACK gate are both complete. Cosmetic ticks may keep
@@ -298,6 +339,24 @@ static inline bool game_state_client_entities_active(
 	const struct game_state* state) {
 	return state && state->world_loaded && !state->world_switch_pending
 		&& !state->remote_terrain_hold;
+}
+
+/* CREATIVE-REMOTE-STALE (2026-11-20): the one place a remote (online) session
+ * starts on the client (main.c, after server_remote_start succeeds).
+ * config_creative is armed per LOCAL world when the client requests its load
+ * (screen_select_world.c sworld_arm_client_creative, screen_title.c, the
+ * create dialog); a remote join never loads a local world, so the flag used
+ * to stay at whatever the last local world left -- a creative world's true,
+ * which hid hearts/armour/air online and made digging instant (premature
+ * Packet14 status 2). The session's game mode comes from the server: a Beta
+ * 1.7.3 server has no creative (Packet1Login carries no game mode), so a
+ * remote session is survival -- digging follows Beta's
+ * PlayerControllerMP.sendBlockRemoving timing (PlayerControllerMP.java:83-91:
+ * curBlockDamageMP += Block.blockStrength(player), status 2 at >= 1.0F).
+ * Going back to a local creative world re-arms the flag at that load. */
+static inline void gstate_remote_session_begin(void) {
+	gstate.remote_session = true;
+	gstate.config_creative = false;
 }
 
 /* F3: centralized reset for the ride-intent and camera presentation state.

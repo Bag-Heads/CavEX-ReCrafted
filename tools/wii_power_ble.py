@@ -16,6 +16,12 @@ Usage:
     python tools/wii_power_ble.py cycle [gap_s]   # press, wait, press (off->on)
     python tools/wii_power_ble.py shelly_on|shelly_off|shelly_status
     python tools/wii_power_ble.py hard_cycle      # mains off -> on -> Bot press
+    python tools/wii_power_ble.py pickup_hard_cycle --receipt out.json --run-id ID
+        # pickup-only certification and a timestamped RECEIPT of what the plug itself reported:
+        # every Switch.GetStatus sample (output, apower) while the mains were
+        # off (>= 10 s) and the first one after they were restored. The
+        # pickup_reload_3m collector certifies its power cut from this file
+        # only (tools/pickup_reload_evidence.py validate_receipt).
 
 BLE protocol: official OpenWonderLabs/SwitchBotAPI-BLE spec.
 """
@@ -23,6 +29,9 @@ import asyncio
 import json
 import os
 import sys
+import time
+import math
+import threading
 import urllib.request
 
 from bleak import BleakClient, BleakScanner
@@ -58,6 +67,147 @@ def shelly(rpc):
         return json.load(r)
 
 
+PICKUP_OFF_S = 12  # fixed hold: observation never extends recovery
+PICKUP_SETTLE_S = 5
+PICKUP_WORKER_JOIN_S = 0.25
+PICKUP_RPC_TIMEOUT_S = 6.0
+PICKUP_BOT_TIMEOUT_S = 60.0
+
+
+def _pickup_call(call, timeout, label):
+    """An absolute deadline, including response reads and BLE cleanup.
+    A late daemon result cannot certify an operation that timed out, and
+    cannot hold up asyncio.run's shutdown by resisting cancellation.
+    """
+    done = threading.Event()
+    result, errors = [], []
+
+    def request():
+        try:
+            result.append(call())
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=request, daemon=True).start()
+    if not done.wait(timeout):
+        raise TimeoutError("%s absolute deadline exceeded" % label)
+    if errors:
+        raise errors[0]
+    return result[0]
+
+
+def _pickup_rpc(rpc):
+    reply = _pickup_call(lambda: shelly(rpc), PICKUP_RPC_TIMEOUT_S, "Shelly " + rpc)
+    if rpc.startswith("Switch.Set") and (
+            type(reply) is not dict or type(reply.get("was_on")) is not bool
+            or "error" in reply or "code" in reply):
+        raise ValueError("Shelly Set refused or malformed: %r" % reply)
+    return reply
+
+
+async def pickup_hard_cycle(receipt_path, run_id):
+    """Observe the plug independently of the OFF/ON/Bot recovery sequence.
+
+    Only this pickup-specific command produces certification evidence. Status
+    requests run on a daemon worker (shelly's HTTP timeout is six seconds), so
+    neither a hung read nor worker shutdown can postpone ON or the Bot press.
+    A stuck worker fails certification and cannot keep this process alive.
+    """
+    from pickup_reload_evidence import validate_receipt
+
+    receipt = {"schema": 1, "action": "pickup_hard_cycle", "run_id": run_id,
+               "shelly": SHELLY_IP, "samples": [], "errors": [], "completed": False}
+    stop = threading.Event()
+    worker = None
+    samples, errors = receipt["samples"], receipt["errors"]
+
+    def failed(where, exc):
+        errors.append("%s: %s: %s" % (where, type(exc).__name__, exc))
+
+    def observe():
+        try:
+            while not stop.is_set():
+                sample = {"request_t": time.monotonic()}
+                try:
+                    st = _pickup_rpc("Switch.GetStatus?id=0")
+                    sample.update(t=time.monotonic(), wall=time.time(), raw=st)
+                    if (type(st) is not dict or type(st.get("output")) is not bool
+                            or type(st.get("apower")) not in (int, float)
+                            or not math.isfinite(st["apower"])):
+                        raise ValueError("status requires boolean output and finite apower")
+                    sample.update(output=st["output"], apower=st["apower"])
+                except Exception as exc:
+                    sample.update(t=time.monotonic(), wall=time.time(), error=str(exc))
+                    failed("status", exc)
+                samples.append(sample)
+                if stop.wait(1.0):
+                    break
+        except BaseException as exc:
+            failed("poll_worker", exc)
+
+    try:
+        receipt["off_request_t"] = time.monotonic()
+        try:
+            print(_pickup_rpc("Switch.Set?id=0&on=false"), "-> mains CUT")
+            receipt["off_set_t"] = time.monotonic()
+            worker = threading.Thread(target=observe, daemon=True)
+            worker.start()
+            await asyncio.sleep(PICKUP_OFF_S)
+        except BaseException as exc:
+            failed("off/hold", exc)
+    finally:
+        # Recovery is unconditional once OFF has been attempted. In particular,
+        # no status read, join, validation, or file publication precedes it.
+        try:
+            receipt["on_request_t"] = time.monotonic()
+            try:
+                print(_pickup_rpc("Switch.Set?id=0&on=true"), "-> mains restored (Wii in standby)")
+                receipt["on_set_t"] = time.monotonic()
+            except BaseException as exc:
+                failed("on command (mains restoration unconfirmed)", exc)
+        finally:
+            try:
+                await asyncio.sleep(PICKUP_SETTLE_S)
+            except BaseException as exc:
+                failed("post-on settle", exc)
+            finally:
+                receipt["press_attempt_t"] = time.monotonic()
+                try:
+                    _pickup_call(lambda: asyncio.run(press_once()), PICKUP_BOT_TIMEOUT_S, "Bot press")
+                    receipt["press_done_t"] = time.monotonic()
+                except BaseException as exc:
+                    failed("Bot press", exc)
+
+    stop.set()
+    if worker is not None and worker.ident is not None:
+        worker.join(PICKUP_WORKER_JOIN_S)
+        if worker.is_alive():
+            receipt["errors"].append("poll_worker shutdown deadline exceeded")
+    # A timed-out daemon may still return; publish a detached, fail-closed
+    # snapshot, never a mutable or partial certification artifact.
+    receipt["samples"] = list(samples)
+    receipt["errors"] = list(errors)
+    receipt["completed"] = True
+    problem = validate_receipt(receipt, run_id)
+    if problem:
+        receipt["errors"].append(problem)
+    try:
+        with open(receipt_path, "w", encoding="utf-8") as f:
+            json.dump(receipt, f, indent=1, allow_nan=False)
+    except Exception as exc:
+        receipt["errors"].append("receipt publication: %s: %s" % (type(exc).__name__, exc))
+    if receipt["errors"]:
+        raise SystemExit("FAIL: " + "; ".join(receipt["errors"]))
+    print("pickup_hard_cycle complete -- recovery attempted and receipt valid")
+    return receipt
+
+
+def _flag(name):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv[2:-1] else ""
+
+
 async def main():
     action = sys.argv[1] if len(sys.argv) > 1 else "press"
     if action == "press":
@@ -73,6 +223,11 @@ async def main():
         w = st["apower"]
         guess = "RUNNING" if w > 11 else ("STANDBY" if w > 3 else "no console / mains cut")
         print(f"outlet={'ON' if st['output'] else 'OFF'} power={w}W voltage={st['voltage']}V -> {guess}")
+    elif action == "pickup_hard_cycle":
+        path, run_id = _flag("--receipt"), _flag("--run-id")
+        if not path or not run_id:
+            raise SystemExit("FAIL: pickup_hard_cycle requires --receipt PATH --run-id ID")
+        await pickup_hard_cycle(path, run_id)
     elif action == "hard_cycle":
         print(shelly("Switch.Set?id=0&on=false"), "-> mains CUT")
         await asyncio.sleep(10)

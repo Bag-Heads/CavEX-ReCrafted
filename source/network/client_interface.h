@@ -108,6 +108,14 @@ struct far_rpc_slot {
 #define PLAYER_CORRECTION_SET_ROTATION   0x40u
 #define PLAYER_CORRECTION_FINISH_REMOTE_LOAD 0x80u
 
+/* Local render-thread cosmetic request kinds; never Beta wire packets. */
+enum client_particle_effect {
+    CLIENT_PARTICLE_LEGACY, CLIENT_PARTICLE_SMOKE, CLIENT_PARTICLE_LARGE_SMOKE,
+    CLIENT_PARTICLE_BUBBLE, CLIENT_PARTICLE_SPLASH, CLIENT_PARTICLE_FISH_BITE,
+    CLIENT_PARTICLE_SLIME, CLIENT_PARTICLE_LAVA_FIZZ, CLIENT_PARTICLE_BURNOUT,
+    CLIENT_PARTICLE_SNOWBALL
+};
+
 enum client_rpc_type {
 	CRPC_CHUNK,
 	CRPC_UNLOAD_CHUNK,
@@ -466,6 +474,8 @@ enum client_rpc_type {
 	 * (graphics/render_lightning.h). By value, pointer-free, world-scoped
 	 * cosmetic; packable as an `other` record. Appended, ordinal-stable. */
 	CRPC_LIGHTNING_BOLT,
+	/* Local-only MobSpawner snapshot/burst; Beta online has no TE packet. */
+	CRPC_SPAWNER,
 };
 /* 12 + 19 * 40 = 772 B <= the 776-B payload union (host and Wii alike; a
  * CRPC_SPAWN_ITEM record and an `other` record are no larger than a
@@ -624,6 +634,10 @@ struct client_rpc {
 			uint8_t slot;
 			uint32_t mem1_bytes, mem2_bytes;
 			uint32_t ticket; /* COMMIT / RELEASE */
+			/* ADMITREUSE: chunk shells inside mem1_bytes
+			 * (world_local_shared_capacity_shells; 0 = not split out). In-process
+			 * RPC only; not a Beta wire field. */
+			uint32_t mem1_shells;
 		} capacity_request;
 		struct {
 			/* Stamped with the landing world (world_index/world_generation). */
@@ -691,6 +705,13 @@ struct client_rpc {
 			/* O07 / R04 D2-1: the guest-binding sequence this admission belongs
 			 * to (same fence as world_reset.guest_bind_seq). 0 = unstamped. */
 			uint32_t guest_bind_seq;
+			/* LOCAL_GUEST_CORRECTION only: player_pos.dismount's twin. */
+			bool dismount;
+			uint32_t dismount_vehicle_id;
+			/* JOIN-BOUND: LOCAL_GUEST_GAMEPLAY_DENIED / JOIN_LOADING_FAILED
+			 * only -- enum local_guest_join_reason (server_interface.h); 0 =
+			 * unknown. Zero elsewhere. */
+			uint8_t join_reason;
 		} local_guest;
 		struct {
 			w_coord_t x, y, z;
@@ -755,6 +776,12 @@ struct client_rpc {
 			// A replacement EntityPlayer also drops death-only local ownership
 			// (jump state and minecart rider claims).
 			bool fresh_body;
+			/* DISMOUNT-POS (local server only): this correction is the
+			 * toggle-off dismount spot for the body riding vehicle
+			 * dismount_vehicle_id; the client ends that seat relation
+			 * locally before the vehicle's own release arrives. */
+			bool dismount;
+			uint32_t dismount_vehicle_id;
 		} player_pos;
 		uint64_t time_set;
 		struct {
@@ -764,7 +791,7 @@ struct client_rpc {
 			float thunder_strength;
 		} weather_set;
 		// Longest Beta bed string is 39 chars ("Your home bed was missing or obstructed").
-		char hud_message[48];
+		char hud_message[128];
 		/* CRPC_LOAD_FAILED: why the load was REFUSED, for the failure card
 		 * (G6 L1). Empty = the generic terrain-memory text. */
 		char load_failed_reason[64];
@@ -927,9 +954,14 @@ struct client_rpc {
 			uint32_t entity_id;
 			uint16_t item_id;
 			bool fireball; /* Explicit visual kind; snowballs share the icon. */
+			uint32_t owner_id; /* Local fishing angler's wire id; 0 = host. */
 			vec3 pos;
 			vec3 vel;
 			struct arrow_visual_state visual;
+			/* ARROW-BUBBLE: local provider only; the server copy is already
+			 * stuck (EntityArrow.inGround), so the client copy never emits
+			 * flight bubbles. Remote providers leave it false. */
+			bool in_ground;
 		} spawn_arrow;
 		struct {
 			uint32_t entity_id;
@@ -1029,6 +1061,10 @@ struct client_rpc {
 			              // side soft-snap attack assist only (docs/deviations.md
 			              // "Soft-snap melee assist"). Monster branch only.
 			struct arrow_visual_state arrow_visual;
+			/* ARROW-BUBBLE: the local server arrow's inGround at the end of
+			 * this (air-branch) tick; true only on the impact tick, since a
+			 * stuck arrow sends no MOVE. Local provider only. */
+			bool arrow_in_ground;
 		} entity_move;
 		struct entity_physics_correction_rpc entity_physics_correction;
 		struct {
@@ -1038,6 +1074,10 @@ struct client_rpc {
 		struct {
 			vec3 pos;
 			float intensity;
+			uint8_t effect;
+			vec3 velocity;
+			vec3 points[12];
+			vec3 bubble_velocity[6];
 		} smoke_puff;
 		struct {
 			vec3 pos;
@@ -1174,6 +1214,11 @@ struct client_rpc {
 			w_coord_t x, y, z;
 			char grid[64];
 		} sign_text;
+		struct {
+			w_coord_t x, y, z;
+			char mob_id[24];
+			int delay, bursts;
+		} spawner;
 		// CRPC_SIGN_TEXT_REMOVED payload: the broken sign's former position.
 		struct {
 			w_coord_t x, y, z;
@@ -1279,6 +1324,11 @@ uint32_t clin_local_position_backpressure_count(unsigned owner);
 struct input_player_frame;
 void main_client_host_tick_dispatch(const unsigned* tick_slots, unsigned tick_n,
 	bool host_entities_active, bool guest_only_active, int guest_tick_slot);
+/* main.c's "input is driven" rule (controller frame, autopilot-driven host,
+ * synthetic guest); the frame gate's capture_input is this AND the menu/pause
+ * guards. Exported for the fly-soak guard (FLYFIX). */
+bool main_local_input_driven(unsigned p, const struct input_player_frame* frame,
+	bool synthetic_guest);
 void main_client_guest_tick_dispatch(const struct input_player_frame* frame);
 bool clin_local_tick_begin(unsigned owner);
 /* Entity-local-player signals the executed owner step; main tests it after
@@ -1333,10 +1383,13 @@ void clin_rpc_pending_stats(uint32_t* pending, uint32_t* peak,
  * ring full) on a blast burst. A send waits only once 16 inbox tokens +
  * this many deferred envelopes are outstanding. A packed envelope
  * (CRPC_SET_BLOCK_PACK) is ONE entry holding up to CRPC_SET_BLOCK_PACK_MAX
- * records. Cost: sizeof(struct clin_rpc_pending_entry) = 800 B (792 B
- * envelope + 8 B generation) x 256 = 204,800 B, one lazy MEM2 allocation on
- * the Wii (was 102,400 B at 128: +100 KiB); never MEM1 .bss. Transport
- * only: token count, delivery order and packing are unchanged. */
+ * records. Cost: sizeof(struct clin_rpc_pending_entry) = 808 B (792 B
+ * envelope + 8 B generation + the spare flag) x (256 + the
+ * CLIN_RPC_LOCAL_BATCH_MAX spare entries that back a guest batch
+ * reservation) = 216,544 B, one lazy MEM2 allocation on the Wii (was
+ * 204,800 B before JOIN-BOUND-RESERVE-STALL, 102,400 B at 128); never MEM1
+ * .bss. Transport only: token count, delivery order and packing are
+ * unchanged. */
 #define CLIN_RPC_PENDING_CAPACITY 256u
 /* G9 R21 packing counters (server thread; monotonic since clin_init): packed
  * envelopes created, and records appended into an already-pending entry. */
@@ -1364,6 +1417,51 @@ bool clin_rpc_send_local(const struct client_rpc* call, unsigned recipient,
  * False leaves the producer to retry. */
 bool clin_try_rpc_send_local(const struct client_rpc* call, unsigned recipient,
 	uint64_t generation);
+/* JOIN-BOUND (2026-11-25): admit n guest replies (the types above) as ONE
+ * ordered batch: delivered now when nothing is pending and n tokens are free,
+ * else appended whole to the pending FIFO behind queued output, else false
+ * with a RESERVATION of n so the producer's retry finds room: the retry is
+ * admitted into the ring's spare entries (CLIN_RPC_LOCAL_BATCH_MAX of them,
+ * beyond CLIN_RPC_PENDING_CAPACITY). It is refused again only while those
+ * spare entries are in use (an earlier batch's undelivered entries, or output
+ * that took them over during exhaustion) or the ring could not be allocated;
+ * a batch waiting like that is not starved (an exhausted send then delivers
+ * one extra entry, see client_interface.c). A reservation alone never makes
+ * ordinary output wait (JOIN-BOUND-RESERVE-STALL). All or nothing; never
+ * dropped or reordered. Server thread, local only. */
+#define CLIN_RPC_LOCAL_BATCH_MAX 12u
+bool clin_rpc_send_local_batch(const struct client_rpc* calls, unsigned n,
+	uint64_t generation);
+/* JOIN-BOUND (Fable escalation): post one local guest lifecycle status
+ * (CRPC_LOCAL_GUEST, untagged). Never waits, never fails: delivered now, or
+ * parked in the status lane INSIDE the one ordered output path -- later
+ * output of any kind is delivered after it. Per Join ticket the lane keeps
+ * at most one GAMEPLAY_READY and one other status (level state: a newer
+ * status replaces the parked one of ITS kind and is ordered by its own post
+ * time; a repeat keeps the parked one; a parked READY is replaced only by
+ * another READY, never by a DENIED), CLIN_RPC_STATUS_LANE entries in all; `live` (<= CLIN_RPC_STATUS_LIVE_MAX tickets,
+ * 0 = unused entry) names the tickets whose status is never retired; a full
+ * lane retires the oldest status of a ticket that is not live. Server thread,
+ * local only. */
+#define CLIN_RPC_STATUS_LANE 8u
+#define CLIN_RPC_STATUS_LIVE_MAX 3u
+void clin_rpc_post_status(uint64_t ticket, uint64_t generation, int result,
+						  uint8_t reason, const uint64_t* live, unsigned live_n);
+/* The same for a status with a full payload (GAMEPLAY_READY: body id, pose,
+ * world): `status` is a CRPC_LOCAL_GUEST envelope. */
+void clin_rpc_post_status_call(const struct client_rpc* status,
+							   const uint64_t* live, unsigned live_n);
+/* Lane invariant violations since boot (0 in a correct build): each is
+ * logged, counted and survived. Any thread. Heartbeat "join_fault"[0]. */
+uint32_t clin_rpc_status_faults(void);
+/* Statuses parked right now; and since clin_init: parked, replaced by a newer
+ * status of the same ticket, retired for a ticket that is no longer live. */
+unsigned clin_rpc_status_parked(void);
+void clin_rpc_status_stats(uint32_t* parked_total, uint32_t* superseded,
+						   uint32_t* retired);
+/* Drop a held batch reservation (the attempt that needed it was retired). */
+void clin_rpc_batch_release(void);
+unsigned clin_rpc_batch_reserved(void);
 /* CHIP B (task_18b9ae41, 2026-08-31): send SRPC_UNLOAD_WORLD with reliable
  * delivery -- a saturated svin_rpc_send failure latches a per-frame retry
  * (clin_update) instead of silently dropping the unload. Returns the first
@@ -1534,6 +1632,10 @@ void clin_test_set_pending_capacity(unsigned cap);
 /* ci-1101/61: the exhaustion (dead-consumer) deadline in ms; 0 restores the
  * shipping RPC_EXHAUSTION_TIMEOUT_MS. Lets a fail-closed proof run fast. */
 void clin_test_set_rpc_exhaustion_timeout_ms(uint32_t ms);
+/* Token waits BEGUN by the sender since process start (atomic; any thread):
+ * lets a test's consumer thread free a token exactly when the sender is
+ * parked, without timing. */
+uint32_t clin_test_rpc_token_waits_begun(void);
 /* G9 R21: packing on (default) / off -- the unpacked arm of equivalence
  * proofs. Only with the ring empty. */
 void clin_test_set_block_pack(bool enabled);
@@ -1583,6 +1685,9 @@ enum clin_block_event_result clin_remote_block_event(
  * is no inventory window yet. server_remote re-sends Packet16 from it after
  * login/respawn. Main/client thread only. */
 int clin_selected_hotbar_slot(void);
+/* Packet9: retire online window/UI predictions, retaining world/body storage.
+ * Main/client thread only; no server actions or item drops. */
+void clin_remote_respawn_windows(void);
 // Headless-test only: recycle inbox tokens and any pooled chunk payloads without
 // processing them into a client world. See the .c.
 void clin_drain_discard(void);

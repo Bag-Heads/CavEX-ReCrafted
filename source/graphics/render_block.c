@@ -258,9 +258,15 @@ static inline void render_block_side(struct displaylist* d, int16_t x,
 								  SIDE_RIGHT, vertex_light, luminance);
 			break;
 		case SIDE_BOTTOM: // y minus
+			// WORLD-BOTTOM-MIRROR (C58): Beta's renderBottomFace
+			// (RenderBlocks.java:2854-2873,2926-2937) samples u = 16x, v = 16z.
+			// render_block_side_adv_v2's SIDE_BOTTOM corner order gives v along
+			// -z for (flip 0, rotate 0); (flip 1, rotate +2) is that same table
+			// mirrored in v, i.e. v along +z (as render_block_bounded_tex does
+			// for the falling block). Positions and light are unchanged.
 			render_block_side_adv(d, x * BLK_LEN, y * BLK_LEN + yoffset + inset,
 								  z * BLK_LEN, BLK_LEN, BLK_LEN, tex_x, tex_y,
-								  tex_flip_h, tex_rotate, shade_sides,
+								  !tex_flip_h, tex_rotate + 2, shade_sides,
 								  SIDE_BOTTOM, vertex_light, luminance);
 			break;
 		case SIDE_TOP: // y positive
@@ -1109,12 +1115,7 @@ static void fluid_render_top(struct displaylist* d, struct block_info* this,
 	bool flowing = fluid_render_flow_angle(
 		this, fluid_render_material_for(this->block->type), &angle);
 
-	/*
-		Beta selects the side texture for a moving top. Water's block callback
-		maps that to anim.png's flow cell; the current asset architecture has no
-		separate lava-flow filmstrip, so lava retains its still art but receives
-		the same direction-aware UV rotation.
-	*/
+	/* Beta selects the side texture for a moving top (including lava). */
 	uint8_t texture
 		= block_texture_index(this, flowing ? SIDE_FRONT : SIDE_TOP);
 	float center_u = (float)TEX_OFFSET(TEXTURE_X(texture)) + 8.0F;
@@ -2920,6 +2921,61 @@ size_t render_block_full_tex(struct displaylist* d, struct block_info* this,
 			d, W2C_COORD(this->x), W2C_COORD(this->y), W2C_COORD(this->z), 0,
 			BLK_LEN, tex, blocks[this->block->type]->luminance, true, 0, false,
 			0, side, vertex_light);
+	return 1;
+}
+
+// C41 FALLTEX: one face of the cuboid min..max (1/16 block, 0..16) at the
+// origin, as Beta's RenderBlocks face renderers draw it for the falling block
+// (non-AO branch, flipTexture false, uv-rotate fields 0): the quad lies on
+// the bound plane and samples the tile cropped to the bounds. Texel per
+// corner (tile-relative; sides v = 16 - 16y):
+//   bottom renderBottomFace RenderBlocks.java:2854-2873,2926-2937 u=16x v=16z
+//   top    renderTopFace    :2949-2966,3008-3028                  u=16x v=16z
+//   -z     renderEastFace   :3042-3065,3107-3127  u=16(minX+maxX)-16x
+//   +z     renderWestFace   :3141-3164,3206-3226  u=16x
+//   -x     renderNorthFace  :3240-3263,3305-3325  u=16z
+//   +x     renderSouthFace  :3339-3362,3400-3428  u=16(minZ+maxZ)-16z
+// The bottom passes (flip 1, rotate 2) = v along +z, as render_block_side's
+// SIDE_BOTTOM does since C58 WORLD-BOTTOM-MIRROR. With full bounds all six
+// faces are byte-identical to render_block_full_tex.
+size_t render_block_bounded_tex(struct displaylist* d, enum side side,
+								const uint8_t min[3], const uint8_t max[3],
+								uint8_t tex, uint8_t luminance,
+								uint8_t* vertex_light, bool count_only) {
+	if(count_only)
+		return 1;
+	const int16_t u = BLK_LEN / 16;
+	int16_t x0 = min[0] * u, y0 = min[1] * u, z0 = min[2] * u;
+	uint16_t xs = (max[0] - min[0]) * u, ys = (max[1] - min[1]) * u,
+			 zs = (max[2] - min[2]) * u;
+	uint8_t tx = TEX_OFFSET(TEXTURE_X(tex)), ty = TEX_OFFSET(TEXTURE_Y(tex));
+	switch(side) {
+		case SIDE_LEFT: // x minus: texel u along +z, v from the top
+			render_block_side_adv(d, x0, y0, z0, zs, ys, tx + min[2],
+				ty + 16 - max[1], false, 0, true, side, vertex_light, luminance);
+			break;
+		case SIDE_RIGHT: // x plus: texel u along -z within minZ..maxZ
+			render_block_side_adv(d, max[0] * u, y0, z0, zs, ys, tx + min[2],
+				ty + 16 - max[1], false, 0, true, side, vertex_light, luminance);
+			break;
+		case SIDE_BOTTOM: // y minus: texel u along +x, v along +z (Beta)
+			render_block_side_adv(d, x0, y0, z0, xs, zs, tx + min[0],
+				ty + min[2], true, 2, true, side, vertex_light, luminance);
+			break;
+		case SIDE_TOP: // y plus: texel u along +x, v along +z
+			render_block_side_adv(d, x0, max[1] * u, z0, xs, zs, tx + min[0],
+				ty + min[2], false, 0, true, side, vertex_light, luminance);
+			break;
+		case SIDE_FRONT: // z minus: texel u along -x within minX..maxX
+			render_block_side_adv(d, x0, y0, z0, xs, ys, tx + min[0],
+				ty + 16 - max[1], false, 0, true, side, vertex_light, luminance);
+			break;
+		case SIDE_BACK: // z plus: texel u along +x
+			render_block_side_adv(d, x0, y0, max[2] * u, xs, ys, tx + min[0],
+				ty + 16 - max[1], false, 0, true, side, vertex_light, luminance);
+			break;
+		default: return 0;
+	}
 	return 1;
 }
 

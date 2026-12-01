@@ -3,6 +3,7 @@
  * TileEntityFurnace:49-84, TileEntityDispenser:69-101,
  * EntityPlayer:308-329, InventoryPlayer:199-244. */
 #include <assert.h>
+#include "support/test_source_path.h" /* CCACHE-FILEPATH: fixtures via CW_SOURCE_DIR */
 #include <errno.h>
 #include <zlib.h>
 #include <time.h>
@@ -105,6 +106,12 @@ int __wrap_inflateInit2_(z_streamp z,int bits,const char* version,int size) {
 	if(load_fault==1) { load_fault=0; return Z_MEM_ERROR; }
 	return __real_inflateInit2_(z,bits,version,size);
 }
+/* Pooled decoders reset after the first load instead of reinitializing. */
+int __real_inflateReset(z_streamp);
+int __wrap_inflateReset(z_streamp z) {
+	if(load_fault==1) { load_fault=0; return Z_MEM_ERROR; }
+	return __real_inflateReset(z);
+}
 size_t __wrap_fread(void* p,size_t size,size_t count,FILE* f) {
 	unsigned fault=load_fault;
 	if(fault>=2 && fault<=4) {
@@ -162,7 +169,10 @@ static void check_mode(int mode) {
 	struct item_data items[INVENTORY_SIZE];
 	assert(item_nbt_read_list(list,items,INVENTORY_SIZE,true));
 	assert(items[INVENTORY_SLOT_MAIN].id==5);
-	assert(item_data_pinned(&items[INVENTORY_SLOT_MAIN])==(mode>=2));
+	/* PR-SAVE-B: mode 3 (duplicate Slot) is an ordinary stack, last record
+	 * wins (InventoryPlayer.java:281-288); only the oversized record (mode 2,
+	 * no room for a template) stays pinned. */
+	assert(item_data_pinned(&items[INVENTORY_SLOT_MAIN])==(mode==2));
 	nbt_node* output=item_nbt_write_list(list,items,INVENTORY_SIZE,true); assert(output);
 	output->name=malloc(10); assert(output->name); memcpy(output->name,"Inventory",10);
 	struct buffer dumped=nbt_dump_binary(output); same(&input,&dumped);
@@ -195,9 +205,26 @@ static void check_mode(int mode) {
 		input.data[17+36+23]=9;
 		same(&input,&dumped); buffer_free(&dumped); nbt_free(output);
 	}
-	if(mode>=2) {
+	if(mode==2) {
 		items[INVENTORY_SLOT_MAIN].count--;
 		assert(!item_nbt_write_list(list,items,INVENTORY_SIZE,true));
+	}
+	if(mode==3) {
+		/* PR-SAVE-B: changing the duplicated stack never refuses; the slot is
+		 * written ONCE with the held stack, as Beta's writer does
+		 * (InventoryPlayer.java:241-266), keeping the record's own bytes. */
+		items[INVENTORY_SLOT_MAIN].count--;
+		output=item_nbt_write_list(list,items,INVENTORY_SIZE,true); assert(output);
+		struct item_data back[INVENTORY_SIZE];
+		assert(item_nbt_read_list(output,back,INVENTORY_SIZE,true));
+		assert(back[INVENTORY_SLOT_MAIN].id==5 && back[INVENTORY_SLOT_MAIN].count==7
+			   && back[INVENTORY_SLOT_MAIN].durability==0x102
+			   && !item_data_pinned(&back[INVENTORY_SLOT_MAIN]));
+		/* Hotbar 0 plus ONE slot-9 record (the input had two for slot 9). */
+		unsigned records=0; struct list_head* p;
+		list_for_each(p,&output->payload.tag_list->entry) records++;
+		assert(records==2);
+		nbt_free(output);
 	}
 	nbt_free(list); buffer_free(&input);
 }
@@ -218,7 +245,7 @@ static void level_fixture(const char* dir,int mode) {
 	struct buffer before=read_file(string_get_cstr(la.file_name));
 	assert(level_archive_write_inventory(&la,&inv)); assert(level_archive_save(&la));
 	struct buffer after=read_file(string_get_cstr(la.file_name)); same(&before,&after); buffer_free(&after);
-	if(mode>=2) {
+	if(mode==2) {
 		items[INVENTORY_SLOT_MAIN].count--;
 		assert(!level_archive_write_inventory(&la,&inv));
 		assert(level_archive_save(&la));
@@ -348,10 +375,15 @@ static void region_fixture(const char* dir,int mode) {
 	struct region_archive ra; assert(region_archive_create(&ra,world,0,0,WORLD_DIM_OVERWORLD));
 	struct server_chunk sc={0}; struct chunk_tile_entities te={0}; struct chunk_entities entities={0};
 	assert(region_archive_get_chunk(&ra,0,0,&sc,&te,&entities));
-	assert(entities.count==1 && entities.entities[0].kind==ARCHIVED_ENTITY_MINECART);
+	/* DUPCLASS (FABLE-DUPCLASS-1111): this imported cart record has no Air
+	 * (Beta's Entity.writeToNBT always writes it, Entity.java:837-838) and,
+	 * by mode, foreign/oversized/duplicate cargo, so CaveWii cannot write it
+	 * back once it changes: it is NOT admitted (no live cart whose cargo could
+	 * be taken) and every save keeps its bytes verbatim (asserted below). */
+	assert(entities.count==0);
 	assert(te.n_chest==1 && te.n_furnace==1 && te.n_dispenser==1);
 	store_roundtrip(&te);
-	assert(item_data_pinned(&te.chests[0].items[1])==(mode>=2));
+	assert(item_data_pinned(&te.chests[0].items[1])==(mode==2));
 	/* ROUND-3 SHORT-PATH PREDICATE. region_archive_set_chunk skips the lossless
 	 * clone of the merged tree exactly when item_nbt_has_retained(merged) is
 	 * false -- no TAG_RAW_COMPOUND node and no retained item image anywhere,
@@ -384,24 +416,31 @@ static void region_fixture(const char* dir,int mode) {
 		assert(raw.data[k]==8 && changed.data[k]==7); changes++;
 	}
 	assert(changes==1);
-	entities.entities[0].data.minecart.inventory[0].count--;
+	/* DUPCLASS: the opaque cart record survives another save byte-for-byte;
+	 * only the chest Count edited above differs from the fixture. */
 	assert(region_archive_set_chunk(&ra,0,0,&sc,&te,&entities)); assert(region_archive_sync(&ra));
 	buffer_free(&after); after=read_file(path); buffer_free(&changed); changed=chunk_payload(&after);
 	assert(raw.len==changed.len); changes=0;
 	for(size_t k=0;k<raw.len;k++) if(raw.data[k]!=changed.data[k]) {
 		assert(raw.data[k]==8 && changed.data[k]==7); changes++;
 	}
-	assert(changes==2);
-	if(mode>=2) {
+	assert(changes==1);
+	if(mode==2) {
 		te.chests[0].items[1].count--;
 		assert(!region_archive_set_chunk(&ra,0,0,&sc,&te,&entities));
 		struct buffer refused=read_file(path); same(&after,&refused); buffer_free(&refused);
 	}
 	if(native) {
-		/* Unknown owner state may not be discarded even in a native scope. */
+		/* Unknown owner state may not be discarded even in a native scope
+		 * while its host chest block stands. (C33 BOOMCHEST: over a block
+		 * that is no chest -- this fixture's air -- Beta drops the record,
+		 * Chunk.java:467-478, so CaveWii may too.) */
+		uint8_t host_was=sc.ids[64];
+		sc.ids[64]=54; /* BLOCK_CHEST at the record's (0,64,0) */
 		te.n_chest=0;
 		assert(!region_archive_set_chunk(&ra,0,0,&sc,&te,&entities));
 		te.n_chest=1;
+		sc.ids[64]=host_was;
 		struct buffer refused=read_file(path);same(&after,&refused);buffer_free(&refused);
 	}
 	/* The other half of the predicate: a chunk with NOTHING foreign. Chunk
@@ -494,7 +533,7 @@ static void native_inventory_golden(const char* dir) {
 }
 static void unrepresentable_scope(void) {
 	const uint8_t raw[]={10,0,0,8,0,1,'x',0,3,'a',0,'b',0};
-	nbt_node* tree=nbt_parse(raw,sizeof(raw)); assert(tree);
+	nbt_node* tree=nbt_parse_retained(raw,sizeof(raw)); assert(tree);
 	assert(!item_nbt_scope_writable(tree)); nbt_free(tree);
 }
 
@@ -510,7 +549,11 @@ static void raw_filter_ownership(void) {
 	free(raw.payload.tag_byte_array.data); nbt_free(filtered);
 }
 
-static void journal_refusal(const char* dir) {
+/* DEATHNBT: the death journal records Beta's whole ItemStack (id/Count/Damage,
+ * ItemStack.java:95-108). A pinned or template record is stored durably and
+ * never refused (refusing kept a Nether death from ever respawning); see the
+ * C37 note below for the template's tag bytes. */
+static void journal_scalar_form(const char* dir) {
 	blocks_init(); items_init();
 	struct death_drop_journal* journal=death_drop_journal_alloc(); assert(journal);
 	journal->phase=DEATH_DROP_JOURNAL_PREPARED; journal->transaction_id=1;
@@ -521,16 +564,34 @@ static void journal_refusal(const char* dir) {
 	assert(death_drop_journal_store(world,journal)==DEATH_DROP_JOURNAL_STORE_DURABLE);
 	char path[256]; snprintf(path,sizeof(path),"%s/death_drops.dat",dir);
 	struct buffer before=read_file(path);
-	journal->records[0].item.nbt_record=255;
-	assert(death_drop_journal_store(world,journal)==DEATH_DROP_JOURNAL_STORE_UNPUBLISHED_FAILURE);
-	struct buffer after=read_file(path); same(&before,&after);
-	buffer_free(&before); buffer_free(&after); death_drop_journal_free(journal); string_clear(world);
+	/* C37 (maintainer 11-11 sign-off item 3, lead: fix): journal v4 keeps a
+	 * template stack's tag bytes, so handle 1 now makes the file longer; a
+	 * plain load still gives Beta's form (nbt_record 0) and only the recovery
+	 * load (death_drop_journal_load_tags) re-interns the same template. A
+	 * pinned record (255) stays byte-identical to the plain stack (DEATHNBT). */
+	for(unsigned handle=1;handle<=255;handle+=254) {
+		journal->records[0].item.nbt_record=(uint8_t)handle;
+		assert(death_drop_journal_store(world,journal)==DEATH_DROP_JOURNAL_STORE_DURABLE);
+		struct buffer after=read_file(path);
+		if(handle==255) same(&before,&after);
+		else assert(after.data && after.len>before.len);
+		buffer_free(&after);
+		struct death_drop_journal* loaded=death_drop_journal_alloc(); assert(loaded);
+		assert(death_drop_journal_load(world,loaded)==DEATH_DROP_JOURNAL_LOAD_OK);
+		assert(loaded->count==1 && loaded->records[0].item.id==5 && loaded->records[0].item.count==8
+			&& loaded->records[0].item.durability==0 && loaded->records[0].item.nbt_record==0);
+		if(handle==1) {
+			assert(death_drop_journal_load_tags(world,loaded)==DEATH_DROP_JOURNAL_LOAD_OK);
+			assert(loaded->records[0].item.nbt_record==1);
+		}
+		death_drop_journal_free(loaded);
+	}
+	buffer_free(&before); death_drop_journal_free(journal); string_clear(world);
 }
 
 static struct buffer native_file(const char* relative) {
-	char path[1024]; snprintf(path,sizeof(path),"%s",__FILE__);
-	char* end=strrchr(path,'/'); if(!end) end=strrchr(path,'\\'); assert(end);
-	snprintf(end+1,sizeof(path)-(size_t)(end+1-path),"fixtures/sort2_native/%s",relative);
+	char rel[512]; snprintf(rel,sizeof(rel),"tests/fixtures/sort2_native/%s",relative);
+	char path[1024]; TEST_SOURCE_PATH(path,rel);
 	return read_file(path);
 }
 static void native_whole_files(const char* dir) {
@@ -776,10 +837,14 @@ static void reader_boundary_classes(const char* dir) {
 		int status=errno;
 		assert(load_fault==0 && status==(!fault?NBT_EMEM:fault==1?NBT_EZ:NBT_ERR));
 		assert(nbt_classify_load_failure(status)==(!fault?NBT_OPERATIONAL:NBT_CONTENT));
+		assert(region_archive_result(&ra)==(!fault?REGION_RESULT_TRANSIENT
+			:fault==1?REGION_RESULT_CORRUPT:REGION_RESULT_BLOCKED));
 		assert(region_archive_destroy(&ra));
 		struct buffer after=read_file(path);same(&file,&after);
 		buffer_free(&after);buffer_free(&file);
 	}
+	char quarantine[256];snprintf(quarantine,sizeof quarantine,"%s/quarantine",dir);
+	struct stat st;assert(stat(quarantine,&st)!=0 && errno==ENOENT);
 	char paths[3][256];const char* suffix[]={"","_new","_old"};
 	struct buffer backup=native_file("edited/level.dat");
 	for(unsigned k=0;k<3;k++) snprintf(paths[k],sizeof(paths[k]),"%s/level.dat%s",dir,suffix[k]);
@@ -927,7 +992,7 @@ int main(void) {
 	sidecars(dir,false); unknown_shape();
 	native_inventory_golden(dir); unrepresentable_scope();
 	raw_filter_ownership();
-	journal_refusal(dir);
+	journal_scalar_form(dir);
 	pinned_ticks();
 	native_whole_files(dir);
 	legacy_os_byte_level(dir);

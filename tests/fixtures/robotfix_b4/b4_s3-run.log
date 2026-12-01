@@ -1,0 +1,9 @@
+Soak route extra waypoint tokens: 
+C:\tmp\cavex-jobs\fix012-1104\walkerfix\rebind-20261107T083822-c9cauldw\s3-42\planned.p1.route
+At C:\tmp\cavex-jobs\fix012-1104\wii\b4clone\tools\soak_options.ps1:201 char:37
++ ... unt -ge $count*3) { throw "Soak route extra waypoint tokens: $path" }
++                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : OperationStopped: (Soak route extr...lanned.p1.route:String) [], RuntimeException
+    + FullyQualifiedErrorId : Soak route extra waypoint tokens: C:\tmp\cavex-jobs\fix012-1104\walkerfix\rebind-2026110 
+   7T083822-c9cauldw\s3-42\planned.p1.route
+ 

@@ -84,7 +84,6 @@
 #include "network/server_local_state.h"
 #include "network/server_world.h"
 #include "platform/thread.h"
-#include "support/clin_drain.h"
 #include "support/drain_quiesce.h" /* quiesce-0926 */
 
 static char s_fixture[128];
@@ -752,8 +751,10 @@ static void test_onground_reload(void) {
 	/* quiesce-0926: prove the inbox empty, then one strict attempt (was a
 	 * 500 x 2 ms retry racing the async drain). */
 	server_world_light_drain(&s.worlds[0]); /* G9: unload waits for the drain */
+	/* The background drain is the only inbox consumer; main only flushes. */
+	while(!clin_rpc_flush_pending())
+		test_drain_quiesce();
 	test_drain_quiesce();
-	test_clin_drain();
 	bool saved = server_world_save_chunk(&s.worlds[0], true /*erase*/, 2, 0);
 	assert(saved && !server_world_is_chunk_loaded(&s.worlds[0], 2, 0));
 	struct server_chunk* sc = NULL;

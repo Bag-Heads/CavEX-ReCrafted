@@ -26,6 +26,7 @@
 #include <m-lib/m-string.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #define MAX_PLAYER_HEALTH 160
 /* Convert-only is a bounded LOCAL mailbox, never an SRPC or a remote packet.
@@ -50,10 +51,48 @@ struct svin_convert_result {
 	 * then cannot promise that disk is unchanged; this is not a rollback. */
 	bool may_have_changed;
 };
-uint64_t svin_convert_request(const char* path);
+/* CONVERT-BACKUP-GONE r3: the typed request. "Back up & convert" names the
+ * backup folder its flow published and that backup's identity (byte size +
+ * SHA-256 of its final level.dat, world_copy_result.level_fingerprint); the
+ * worker converts only if that folder still holds exactly those bytes and
+ * no .incomplete marker. "Convert only" has has_backup false. Every byte of
+ * a name is carried as is (no separator). */
+struct svin_convert_request {
+	char path[SVIN_CONVERT_PATH_MAX];
+	bool has_backup;
+	char backup_path[SVIN_CONVERT_PATH_MAX];
+	uint64_t backup_level_size;
+	uint8_t backup_level_sha256[32];
+};
+/* Fill a request (encode): false, *req untouched, when a path is empty or
+ * would not fit (never truncated). backup_path NULL = no backup. Inline: a
+ * pure fill, so screen-only test rigs (no server_interface.c) still link. */
+static inline bool svin_convert_request_encode(struct svin_convert_request* req,
+	const char* path, const char* backup_path, uint64_t backup_level_size,
+	const uint8_t backup_level_sha256[32]) {
+	if(!req || !path || !path[0] || strlen(path) >= sizeof req->path
+	   || (backup_path && (!backup_path[0] || !backup_level_sha256
+		   || strlen(backup_path) >= sizeof req->backup_path)))
+		return false;
+	memset(req, 0, sizeof *req);
+	memcpy(req->path, path, strlen(path) + 1);
+	if(backup_path) {
+		req->has_backup = true;
+		memcpy(req->backup_path, backup_path, strlen(backup_path) + 1);
+		req->backup_level_size = backup_level_size;
+		memcpy(req->backup_level_sha256, backup_level_sha256,
+			sizeof req->backup_level_sha256);
+	}
+	return true;
+}
+uint64_t svin_convert_request_typed(const struct svin_convert_request* req);
+uint64_t svin_convert_request(const char* path); /* = typed, no backup */
 bool svin_convert_cancel(uint64_t ticket);
 bool svin_convert_read(uint64_t ticket, struct svin_convert_result* result);
 bool svin_convert_release(uint64_t ticket);
+/* Decode: the taken request stays valid until svin_convert_finish. */
+bool svin_convert_take_typed(uint64_t* ticket,
+	const struct svin_convert_request** req, bool* cancelled);
 bool svin_convert_take(uint64_t* ticket, const char** path, bool* cancelled);
 bool svin_convert_finish(uint64_t ticket, enum svin_convert_outcome outcome,
 	bool may_have_changed);
@@ -171,9 +210,49 @@ enum local_guest_result {
 	LOCAL_GUEST_JOIN_LOADING_FAILED
 };
 
+/* JOIN-BOUND (2026-11-25, merge/JOIN-BOUND-CONTRACT.md): why an unadmitted
+ * Join is still waiting, or why it ended. Carried by GAMEPLAY_DENIED and
+ * JOIN_LOADING_FAILED (client_rpc local_guest.join_reason). These are CavEX
+ * lifecycle facts, not Beta values. Appended values only. */
+enum local_guest_join_reason {
+	LOCAL_GUEST_JOIN_REASON_UNKNOWN = 0,   /* "Join timed out" */
+	LOCAL_GUEST_JOIN_REASON_NO_RESPONSE,   /* client only: nothing came back */
+	LOCAL_GUEST_JOIN_REASON_SERVER_BUSY,   /* output queue full at publish */
+	LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE,  /* world switch / transfer / hand-off */
+	LOCAL_GUEST_JOIN_REASON_HOST_RESPAWN,
+	LOCAL_GUEST_JOIN_REASON_SPLIT_OFF,
+	LOCAL_GUEST_JOIN_REASON_PLAYER_DATA,   /* body, world or dimension unusable */
+	LOCAL_GUEST_JOIN_REASON_INVALID_POSITION,
+	LOCAL_GUEST_JOIN_REASON_TERRAIN,       /* the body's column never published */
+	LOCAL_GUEST_JOIN_REASON_COUNT
+};
+/* The whole unadmitted Join (REQUESTED .. ATTACHED-but-unadmitted) shares one
+ * budget of server updates from the first accepted request; it expires when
+ * the count reaches this value (the former terrain-only allowance). */
+#define LOCAL_GUEST_JOIN_DEADLINE_TICKS 600u
+/* The failure-screen reason line, exactly as approved in the contract. */
+static inline const char* local_guest_join_reason_text(unsigned reason) {
+	switch(reason) {
+		case LOCAL_GUEST_JOIN_REASON_NO_RESPONSE: return "Server did not respond";
+		case LOCAL_GUEST_JOIN_REASON_SERVER_BUSY: return "Server busy";
+		case LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE: return "Host is changing worlds";
+		case LOCAL_GUEST_JOIN_REASON_HOST_RESPAWN: return "Host is respawning";
+		case LOCAL_GUEST_JOIN_REASON_SPLIT_OFF: return "Split-screen is off";
+		case LOCAL_GUEST_JOIN_REASON_PLAYER_DATA: return "Player data unavailable";
+		case LOCAL_GUEST_JOIN_REASON_INVALID_POSITION: return "Invalid player position";
+		case LOCAL_GUEST_JOIN_REASON_TERRAIN: return "Terrain did not arrive";
+		default: return "Join timed out";
+	}
+}
+
 /* Chat composer draft cap [740c583 GuiChat.keyTyped: message.length() < 100];
  * the composer trims before it submits, so the wire never sees more. */
 #define SRPC_CHAT_TEXT_CAP 100
+
+/* MINECART-P2: a split guest's ride intent carries its lifetime generation
+ * with this bit set as the correlation epoch, so it can never equal the
+ * host's input-handoff epoch (a small counter) on the shared reply. */
+#define SRPC_GUEST_RIDE_EPOCH_BIT 0x80000000u
 
 enum server_rpc_type {
 	SRPC_PLAYER_POS,
@@ -506,6 +585,10 @@ struct server_rpc {
 		struct {
 			uint16_t id;
 			uint16_t durability;
+			/* DESIGN-BUILD 11-22 (r21 creative B, "To inventory"): false =
+			 * the first empty hotbar slot, then the bag (every sender
+			 * before); true = the first empty bag slot, then the hotbar. */
+			bool to_inventory;
 		} creative_give;
 		struct { char text[SRPC_CHAT_TEXT_CAP + 1]; } chat_send;
 		/* SRPC_SPLIT_SET: the DESIRED state, not a toggle, so a duplicate

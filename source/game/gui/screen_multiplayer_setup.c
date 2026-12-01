@@ -158,6 +158,8 @@
 #include "../../platform/thread.h"
 #include "widget_osk.h"
 #include "widget_slotlist.h"
+#include "menu_header.h"
+#include "r20_paint.h" /* call 5: Load's title strip */
 #include "frontend_presentation.h"
 #include "play_session.h"
 
@@ -221,10 +223,11 @@ enum mps_button {
 };
 
 static enum mps_view view;
-/* Options survives its child editor, but never allows input through it. */
-static bool mps_options_open;
-static bool mps_options_return;
-static size_t mps_page;
+/* UI card 05 r2: the remove-server confirmation answered Back -- reset()
+ * reopens the Edit server form it was asked from (its drafts are kept). */
+static bool mps_edit_return;
+/* First list item the fixed three-row viewport shows (UI card 05). */
+static size_t mps_scroll;
 static void mps_remember_selection(void);
 static void mps_return_focus(void);
 
@@ -260,6 +263,8 @@ static unsigned sub_previous_down, sub_blocked;
 static bool sub_seen, sub_connected;
 static int sub_category;
 static struct gutil_menu_focus sub_pointer;
+/* The pointer rule memory of the forms (see the Join list). */
+static struct osk_pointer_rest sub_rest;
 static bool pointer_available;
 static float pointer_x, pointer_y, pointer_angle;
 static float tick_accum;
@@ -350,22 +355,7 @@ static bool join_pending;
 static void mps_enter_edit_name(void);
 /* Defined with the sub-editor activation rule below. */
 static void mps_sub_focus_reset(void);
-
-/* Same selection-clamp shape as screen_select_world.c's sworld_next_selection
- * (screen_select_world.c:695-705); count==0 collapses to 0 rather than
- * underflowing count-1 on a size_t. */
-static size_t mps_next_selection(size_t cur, size_t count, bool up,
-								 bool down) {
-	if(count == 0)
-		return 0;
-	if(up && cur > 0)
-		cur--;
-	if(down && cur + 1 < count)
-		cur++;
-	if(cur >= count)
-		cur = count - 1;
-	return cur;
-}
+static void mps_settle_reset(void);
 
 /* Direct Connect's own validity gate: address only, same parser as every
  * other address field in this screen, no name required (uses username_buf). */
@@ -560,8 +550,10 @@ static bool mps_persist_servers(void) {
  * path that actually commits to connecting writes BOTH mp.server and
  * mp.username so mpc_begin_connect's unchanged read keeps working, then
  * hands off to the unchanged connect screen. */
+static void mps_note_join_status(const struct config_mp_server* srv);
 static void mps_activate(const struct config_mp_server* srv) {
 	mps_remember_selection();
+	mps_note_join_status(srv);
 	if(!mp_username_chosen(username_buf)) {
 		pending_join = *srv;
 		join_pending = true;
@@ -613,6 +605,42 @@ struct mps_row_ping {
 
 static struct mps_row_ping row_ping[CONFIG_MP_SERVER_LIST_MAX];
 
+/* The server's MOTD, the small grey line under its name in the Join row (r3,
+ * maintainer 2026-11-20: back, as 0.1.1 showed it). The line is FITTED ONCE,
+ * when the row's ping result is stored (mps_row_set_result), into this fixed
+ * table -- the render only draws the cached string: no heap, no format and no
+ * measuring per frame. row_motd_height is the gfx_height() the fit was made
+ * for (0 = not fitted); the render refits a row only when that changes. */
+#define MPS_MOTD_FIT_CAP (MPS_PING_MOTD_CAP + 3) /* the whole MOTD or its cut + "..." */
+#define MPS_MOTD_SIZE 12
+static char row_motd_fit[CONFIG_MP_SERVER_LIST_MAX][MPS_MOTD_FIT_CAP];
+static int row_motd_height[CONFIG_MP_SERVER_LIST_MAX];
+static unsigned mps_motd_fits; /* how many times a line was really fitted */
+static void mps_motd_refit(size_t i);
+/* The measured half of a row's right-hand status ("3 of 20 players", "45
+ * ms"): formatted once, when the result is stored, never by the render. */
+static char row_status_text[CONFIG_MP_SERVER_LIST_MAX][40];
+static void mps_row_status_cache(size_t i) {
+	if(i >= CONFIG_MP_SERVER_LIST_MAX)
+		return;
+	const struct mps_row_ping* p = &row_ping[i];
+	row_status_text[i][0] = '\0';
+	if(p->state != MPS_PING_REACHABLE)
+		return;
+	if(p->has_status && p->status.online >= 0 && p->status.max >= 0)
+		snprintf(row_status_text[i], sizeof(row_status_text[i]),
+				 "%d of %d players", (int)p->status.online, (int)p->status.max);
+	else if(p->latency_ms >= 0)
+		snprintf(row_status_text[i], sizeof(row_status_text[i]), "%d ms",
+				 (int)p->latency_ms);
+}
+static void mps_motd_forget(size_t i) {
+	if(i < CONFIG_MP_SERVER_LIST_MAX) {
+		row_motd_fit[i][0] = '\0';
+		row_motd_height[i] = 0;
+	}
+}
+
 #define MPS_PING_CONNECT_BUDGET_MS 2000
 #define MPS_PING_PHASE_B_BUDGET_MS 1500
 
@@ -641,6 +669,20 @@ static size_t ping_row_index; /* which row `ping_handoff` belongs to */
 static struct thread ping_thread;
 static struct mps_ping_handoff* ping_handoff;
 static bool ping_net_ready; /* PC: always true; Wii: gated on net_bringup */
+
+/* What the list holds for the row being joined (a saved row is passed by its
+ * own servers[] slot; Direct connect and the name gate's parked copy are
+ * matched by address), else "not measured". Read by the connect card only. */
+static struct mps_row_ping mps_join_ping;
+static void mps_note_join_status(const struct config_mp_server* srv) {
+	mps_join_ping = (struct mps_row_ping) {.state = MPS_PING_IDLE, .latency_ms = -1};
+	for(size_t i = 0; i < server_count; i++)
+		if(srv == &servers[i] || (!strcmp(srv->address, servers[i].address)
+				&& !strcmp(srv->name, servers[i].name))) {
+			mps_join_ping = row_ping[i];
+			return;
+		}
+}
 
 static void mps_ping_handoff_unref(struct mps_ping_handoff* h) {
 	thread_mutex_lock(&h->lock);
@@ -753,6 +795,7 @@ static void mps_ping_reset_sweep(void) {
 		row_ping[i].state = MPS_PING_IDLE;
 		row_ping[i].latency_ms = -1;
 		row_ping[i].has_status = false;
+		mps_motd_forget(i);
 	}
 	ping_cursor = 0;
 }
@@ -800,6 +843,21 @@ static void mps_ping_start_row(size_t idx) {
  * ordinary done==true case below and by the TOCTOU-revalidated done case in
  * the timeout branch (finding 2). Joins (never abandons) because the worker
  * has already finished. */
+/* Store one row's finished ping result (the ONE writer of a row's status),
+ * and fit its MOTD line for the row there and then. */
+static void mps_row_set_result(size_t idx, bool reachable, int32_t latency,
+							   bool has_status,
+							   const struct mps_ping_status* status) {
+	if(idx >= server_count)
+		return;
+	row_ping[idx].state = reachable ? MPS_PING_REACHABLE : MPS_PING_UNREACHABLE;
+	row_ping[idx].latency_ms = latency;
+	row_ping[idx].has_status = has_status && status;
+	if(has_status && status)
+		row_ping[idx].status = *status;
+	mps_row_status_cache(idx);
+	mps_motd_refit(idx);
+}
 static void mps_ping_apply_done(bool reachable, int32_t latency,
 								bool has_status,
 								const struct mps_ping_status* status) {
@@ -807,14 +865,7 @@ static void mps_ping_apply_done(bool reachable, int32_t latency,
 	mps_ping_handoff_unref(ping_handoff);
 	ping_handoff = NULL;
 	ping_in_flight = false;
-	if(ping_row_index < server_count) {
-		row_ping[ping_row_index].state
-			= reachable ? MPS_PING_REACHABLE : MPS_PING_UNREACHABLE;
-		row_ping[ping_row_index].latency_ms = latency;
-		row_ping[ping_row_index].has_status = has_status;
-		if(has_status)
-			row_ping[ping_row_index].status = *status;
-	}
+	mps_row_set_result(ping_row_index, reachable, latency, has_status, status);
 	ping_cursor++;
 }
 
@@ -833,6 +884,8 @@ static void mps_ping_apply_abandon(bool reachable, int32_t latency) {
 		row_ping[ping_row_index].state = reachable ? MPS_PING_REACHABLE : MPS_PING_UNREACHABLE;
 		row_ping[ping_row_index].latency_ms = reachable ? latency : -1;
 		row_ping[ping_row_index].has_status = false;
+		mps_row_status_cache(ping_row_index);
+		mps_motd_forget(ping_row_index);
 	}
 	ping_cursor++;
 }
@@ -964,17 +1017,35 @@ static void mps_enter_edit_name(void) {
 	button_hover = -1;
 	mps_sub_focus_reset();
 	view = MPS_VIEW_EDIT_NAME;
+	/* bA-astra-join-name.png: the name screen IS the keyboard, and its commit
+	 * key says what it does: "Save and join" when a join is parked behind the
+	 * name (card 04's caller-provided word; reset() restored "Done"). */
+	if(join_pending)
+		osk_frontend_set_done_label(&osk, "Save and join");
+	/* bA-astra-join-name.png: keys a player name cannot take are dark (the
+	 * alphabet of mp_username_chosen: letters, digits, '_'). */
+	{
+		struct osk_key_mask name_keys = {{0}};
+		osk_key_mask_allow_only(&name_keys,
+			"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+		osk_frontend_set_key_mask(&osk, &name_keys);
+	}
+	field_editor_open = true;
+	input_text_enable(true);
 }
 
-/* Parent actions and editable fields share one canonical target space. */
+/* Parent actions and editable fields share one canonical target space.
+ * SUB_TARGET_REMOVE exists only on the Edit server form (r2: "Remove server"
+ * lives there, behind card 01's typed destructive confirmation). */
 enum { SUB_TARGET_COMMIT=1, SUB_TARGET_CANCEL=2,
-	SUB_TARGET_FIELD_A=3, SUB_TARGET_FIELD_B=4 };
-static int sub_focus=SUB_TARGET_CANCEL;
-static enum gutil_menu_origin sub_origin;
+	SUB_TARGET_FIELD_A=3, SUB_TARGET_FIELD_B=4, SUB_TARGET_REMOVE=5,
+	SUB_TARGET_LAST=SUB_TARGET_REMOVE };
+/* A form opens on its first field: A types. Blank space does nothing under
+ * the pointer rule, so the safe Back no longer has to be the opening focus. */
+static int sub_focus=SUB_TARGET_FIELD_A;
 static void mps_sub_focus_reset(void) {
-	sub_focus=SUB_TARGET_CANCEL;
-	sub_origin=GUTIL_MENU_ORIGIN_POINTER;
-	sub_pointer=(struct gutil_menu_focus){0};
+	sub_focus=SUB_TARGET_FIELD_A;
+	mps_settle_reset();
 	sub_previous_down=sub_blocked=0;
 	sub_seen=sub_connected=false;
 	field_editor_open=false;
@@ -1040,6 +1111,20 @@ static void mps_try_save_name(void) {
 	}
 }
 
+/* The "saved" state (DESIGN-LOCK Add a server, bAB2-astra-add-saved.png):
+ * back on the Join list with the saved row focused and in view. */
+static void mps_show_saved(size_t row) {
+	gui_selection = row;
+	mps_remember_selection();
+	slotlist_set_count(&server_slots, server_count);
+	slotlist_select(&server_slots, gui_selection, true);
+	/* The list changed shape (a new row, or an existing row's address
+	 * may have changed) -- restart the ping sweep rather than track
+	 * per-row index validity through the mutation. */
+	mps_ping_reset_sweep();
+	mps_return_to_main();
+}
+
 static void mps_try_save_server(void) {
 	if(edit_latch || !mps_validate_entry(edit_name_buf, edit_addr_buf, NULL))
 		return;
@@ -1055,16 +1140,7 @@ static void mps_try_save_server(void) {
 		 * disk write failed -- the player just gets warned about it (see
 		 * mps_render_main). */
 		(void)mps_persist_servers();
-		gui_selection = edit_is_new ? server_count - 1 : edit_index;
-	mps_remember_selection();
-	mps_page = gui_selection / 4;
-		slotlist_set_count(&server_slots, server_count);
-		slotlist_select(&server_slots, gui_selection, true);
-		/* The list changed shape (a new row, or an existing row's address
-		 * may have changed) -- restart the ping sweep rather than track
-		 * per-row index validity through the mutation. */
-		mps_ping_reset_sweep();
-		mps_return_to_main();
+		mps_show_saved(edit_is_new ? server_count - 1 : edit_index);
 	} else {
 		fprintf(stderr, "[mp-setup] failed to %s server entry\n",
 				edit_is_new ? "add" : "edit");
@@ -1093,7 +1169,7 @@ static void mps_try_direct_connect(void) {
  * screen re-reads the persisted list, so no manual slotlist/selection
  * fixup is needed here. */
 static void mps_delete_confirmed(bool yes) {
-	mps_options_return = !yes;
+	mps_edit_return = !yes;
 	if(yes && delete_index < server_count) {
 		mps_array_delete(delete_index);
 		/* See mps_try_save_server's identical comment: mps_save_failed
@@ -1104,25 +1180,83 @@ static void mps_delete_confirmed(bool yes) {
 }
 
 static void mps_delete_selected(void) {
-	mps_remember_selection();
-	if(gui_selection >= server_count)
+	/* Reached only from the Edit server form (r2): the server that form is
+	 * editing, which is the selected row. */
+	if(view != MPS_VIEW_EDIT_SERVER || edit_is_new || edit_index >= server_count)
 		return;
+	gui_selection = edit_index;
+	mps_remember_selection();
 	delete_index = gui_selection;
-	char warn[192];
-	snprintf(warn, sizeof(warn),
-			"'%s' (%s) will be removed from your saved servers.",
-			servers[gui_selection].name, servers[gui_selection].address);
-	/* screen_select_world.c:791-804's sworld_delete_selected pattern. */
-	/* YES removes the row and persists the list, so Cancel is the answer that
-	 * changes nothing. */
-	screen_confirm_setup("Remove this saved server?", warn, "Remove",
-						 "Cancel", SCREEN_CONFIRM_ANSWER_NO,
-						 mps_delete_confirmed);
+	/* UI card 05: card 01's typed opener (bA-astra-confirm-delete.png). The
+	 * subject is the raw saved name, never parsed back out of a sentence.
+	 * YES removes the row and persists the list, so Back is the answer that
+	 * changes nothing; the dialog is DESTRUCTIVE (it deletes a saved server),
+	 * so with the pointer on screen "Remove server" fires only with the
+	 * pointer resting on it and a fresh press. */
+	screen_confirm_setup_subject(&(struct screen_confirm_spec) {
+		.title = "Remove server?",
+		.subject = servers[gui_selection].name,
+		.consequence = "This only takes it off your list.",
+		.yes_label = "Remove server",
+		.no_label = "Back",
+		.safe_answer = SCREEN_CONFIRM_ANSWER_NO,
+		.cb = mps_delete_confirmed,
+		.destructive = true,
+	});
 	screen_set(&screen_confirm);
 }
 
-/* Approved Join tab. Network, persistence and OSK transactions above remain
- * authoritative; only this presentation/navigation layer owns these targets. */
+/* ---- UI card 05: the locked Join tab ------------------------------------
+ * (r4-join-{wii,classic,gc}.png; DESIGN-LOCK "Join list": Round 4, the box
+ * keeps its size and the list SCROLLS inside it.) Network, persistence and
+ * keyboard transactions above stay authoritative; this layer owns only the
+ * targets, their rectangles and the navigation between them.
+ *
+ * In 640x480 canvas pixels (height/480 scaled, centred):
+ *   tabs Load / Create / Join   card 04's SHARED strip (screen.h
+ *                               screen_play_tabs_layout / _draw: from 54,56,
+ *                               34 high, 82 / 102 / 74 wide, gap 2) -- the
+ *                               same rectangles as the Load and Create tabs
+ *   card                        44,90   552x326 (fixed)
+ *   title strip "Servers"       54,100  532x30 (Load's strip, call 5)
+ *   Player name row             56,138  528x40
+ *   list, THREE rows visible    56,186+48*k  528x42 (saved servers, then
+ *                               "+ Add a server..." as the last list row)
+ *   Direct connect / Edit server / Back   56|248|426, 364   184|170|158 x40
+ *                               (each as wide as its label needs at 16 px)
+ *   hint row                    card 01 locked row in the safe rectangle
+ *
+ * A on the highlighted server JOINS it (through mps_activate, so the name
+ * gate still parks the join). -/+ only change the Load / Create / Join tab.
+ * There is no Join button, no Previous / Next page and no page count: the
+ * ids stay in the enums (the observer contract, screen.h) and have no
+ * rectangle. "Edit server..." opens the Edit server form for the selected
+ * server (r2, lead: no separate Server options card -- the lock shows none);
+ * Remove server is a button of that form.
+ *
+ * REFRESH (r3, maintainer 2026-11-20: back, as in 0.1.1) is an action of the
+ * HINT ROW, not a button of the card: "Refresh" on the gui_drop role (Remote
+ * 2 / Classic Minus / GameCube Z), the lowest-priority hint, so Move and Back
+ * stay reserved and the row never exceeds five. It restarts the ping sweep
+ * without leaving the tab. By pad: that button. By pointer: the pointer
+ * resting on the drawn "Refresh" cell and a fresh A (the pointer rule) -- the
+ * ONE cell of the hint row the pointer acts on; it never takes the highlight.
+ * As in 0.1.1 it is refused while a sweep is still running (each abandoned
+ * probe would keep its worker and stack until its own time-out). The sweep
+ * also restarts every time this tab opens and after every list change.
+ *
+ * Each server row shows the server's MOTD as a small grey line under its
+ * name once the ping has it (r3, maintainer: back, as in 0.1.1); a row with
+ * no MOTD keeps the locked single-line look.
+ *
+ * THE POINTER RULE (maintainer, cards 01-03): with the pointer on screen, A
+ * acts only on the target the pointer has rested on for a full frame
+ * (osk_pointer_rest_step, the same memory the keyboards use). The D-pad still
+ * moves the highlight, but its target is never activated while the pointer is
+ * on screen; blank space, the hint row and the frame the pointer is lost or
+ * comes back do nothing. With the pointer off screen, D-pad + A. A pointer
+ * press on a server row that is not the highlighted one only SELECTS it (the
+ * list's standing click = select rule); the next fresh press joins. */
 enum { MPS_FOCUS_NONE = -4, MPS_FOCUS_NAME = -3,
        MPS_FOCUS_QUICK = -2, MPS_FOCUS_LIST = -1 };
 enum { MPS_TARGET_NAME = MPS_BUTTON_COUNT, MPS_TARGET_QUICK,
@@ -1130,40 +1264,77 @@ enum { MPS_TARGET_NAME = MPS_BUTTON_COUNT, MPS_TARGET_QUICK,
        MPS_TARGET_TAB_JOIN, MPS_TARGET_PREVIOUS, MPS_TARGET_NEXT,
        MPS_TARGET_ROW_BASE };
 #define MPS_TARGET_ROW(i) (MPS_TARGET_ROW_BASE + (int)(i))
+#define MPS_LIST_ROWS 3
+#define MPS_LIST_Y 186
+#define MPS_LIST_PITCH 48
+#define MPS_STRIP_Y 366
+/* Maintainer call 5 (2026-11-23, DESIGN-GAPS-2): the Join LIST's strip and
+ * button row are Load's, so nothing moves when the tab changes -- the strip
+ * 30 rows (was 28) with its title at (+10,+8), the three buttons at y 364
+ * (was 366). Their widths stay as wide as their labels need (184 | 170 |
+ * 158 across the same 528 px): "Direct connect..." does not fit Load's 170.
+ * The Add / Edit / Direct forms (own pictures, own box) keep MPS_STRIP_Y. */
+#define MPS_LIST_STRIP_Y 364
+#define MPS_LIST_TITLE_H 30
 static int mps_focus = MPS_TARGET_TAB_JOIN;
 static struct gutil_menu_focus mps_pointer_focus;
 static bool mps_pointer_owns;
-static enum gutil_menu_origin mps_origin;
-static struct gutil_menu_activate_state mps_predict;
+/* The pointer rule's memory, and whether the last update carried a direction
+ * edge (the observer never answers yes on such a frame). */
+static struct osk_pointer_rest mps_rest;
+static bool mps_last_nav;
+static struct fep_rect mps_refresh_rect(void);
 
 static void mps_remember_selection(void) {
  if(gui_selection < server_count)
   (void)play_session_remember_server(servers[gui_selection].name,
                                    servers[gui_selection].address, gui_selection);
 }
-static void mps_return_focus(void) {
- mps_focus = mps_options_open ? MPS_BUTTON_BACK :
-             server_count ? MPS_FOCUS_LIST : MPS_BUTTON_ADD;
- mps_page = gui_selection / 4;
- mps_origin = GUTIL_MENU_ORIGIN_DEFAULT;
+/* Scroll the fixed three-row viewport so list item `item` is inside it. The
+ * items are the saved servers followed by the Add row (index server_count). */
+static void mps_reveal(size_t item) {
+ size_t count = server_count + 1;
+ size_t max = count > MPS_LIST_ROWS ? count - MPS_LIST_ROWS : 0;
+ if(item < mps_scroll) mps_scroll = item;
+ if(item >= mps_scroll + MPS_LIST_ROWS) mps_scroll = item + 1 - MPS_LIST_ROWS;
+ if(mps_scroll > max) mps_scroll = max;
+}
+/* THE POINTER RULE across a transition (r2, Sol R-UI05a P2): every change of
+ * page -- list <-> form <-> keyboard, and back from another screen -- forgets
+ * where the pointer rested, on BOTH pages' memories. A control of the next
+ * page that happens to sit under the pointer (the form's Back and the list's
+ * Back overlap) needs its own full settled frame and a fresh A. */
+static void mps_settle_reset(void) {
  mps_pointer_focus = (struct gutil_menu_focus){0};
+ mps_rest = (struct osk_pointer_rest){0};
+ sub_pointer = (struct gutil_menu_focus){0};
+ sub_rest = (struct osk_pointer_rest){0};
+ mps_last_nav = false;
+}
+static void mps_return_focus(void) {
+ mps_focus = server_count ? MPS_FOCUS_LIST : MPS_BUTTON_ADD;
+ mps_reveal(server_count ? gui_selection : 0);
+ mps_settle_reset();
 }
 static bool mps_target_is_row(int target) {
  return target >= MPS_TARGET_ROW_BASE;
 }
+/* The row's saved address still parses: a hand-edited config.json can hold
+ * one that does not, and such a row never starts a join. */
+static bool mps_row_joinable(size_t i) {
+ if(i >= server_count) return false;
+ char host[MP_ADDRESS_HOST_CAPACITY]; uint16_t port;
+ return mp_address_parse(servers[i].address, host, sizeof(host), &port)
+        && host[0];
+}
 static bool mps_button_enabled(int button) {
  switch(button) {
- case MPS_BUTTON_JOIN: {
-  if(gui_selection >= server_count) return false;
-  char host[MP_ADDRESS_HOST_CAPACITY]; uint16_t port;
-  return mp_address_parse(servers[gui_selection].address, host, sizeof(host), &port);
- }
- case MPS_BUTTON_EDIT: case MPS_BUTTON_DELETE:
-  return gui_selection < server_count;
  case MPS_BUTTON_DIRECT: case MPS_BUTTON_BACK: return true;
  case MPS_BUTTON_ADD: return server_count < CONFIG_MP_SERVER_LIST_MAX;
+ /* The hint row's Refresh (r3). Refused while a sweep is running: audit
+  * finding 1a, see mps_ping_reset_sweep. */
  case MPS_BUTTON_REFRESH: return server_count > 0 && ping_cursor >= server_count;
- default: return false;
+ default: return false; /* JOIN: A on the row joins; EDIT / DELETE: the form */
  }
 }
 /* Physical bounds are derived once for rendering and hit testing. */
@@ -1173,69 +1344,57 @@ static struct fep_rect mps_rect(int x,int y,int w,int h) {
                  y*scale/480,w*scale/480,h*scale/480);
 }
 static int mps_px(int n) { return n*gfx_height()/480; }
-static int mps_details_bottom(void) {
- return gui_selection < server_count && strlen(servers[gui_selection].address)>60 ? 360 : 324;
+static struct gutil_button_bounds mps_bounds(struct fep_rect r) {
+ return (struct gutil_button_bounds){r.x,r.y,r.w,r.h};
 }
-/* The centred hint row (controller UI redesign 10-31, A1 helper). Back's hit
- * target is the row's own Back cell, so the pointer hits what is drawn. */
-static struct fep_rect mps_footer_row(bool draw) {
- struct input_player_frame prompts;input_prompt_frame(0,&prompts);
- static const struct gutil_hint_item items[]={
-  {{IB_GUI_UP},1,"Move",1,false},{{IB_GUI_CLICK},1,"Select",2,false},
-  {{IB_INVENTORY},1,"Back",0,true}};
- struct gutil_hint_row row;
- (void)gutil_hint_row_layout(&prompts,0,0,gfx_width(),gfx_height(),false,
-  GUTIL_HINT_ALIGN_CENTRE,items,3,&row);
- struct fep_rect back=fep_rect(0,0,0,0);
- for(int k=0;k<row.count;k++) if(row.cells[k].item==2)
-  back=fep_rect(row.cells[k].rect.x,row.cells[k].rect.y,row.cells[k].rect.width,row.cells[k].rect.height);
- if(draw) gutil_hint_row_draw(&row);
- return back;
+/* The Load / Create / Join strip is card 04's shared one (screen.h): the
+ * Join tab draws and hit-tests the SAME rectangles as Load and Create. */
+static void mps_tab_layout(struct menu_tab_strip* out) {
+ screen_play_tabs_layout(gfx_width(),gfx_height(),PLAY_TAB_JOIN,out);
 }
-static struct fep_rect mps_footer_back(void) { return mps_footer_row(false); }
+/* One list item (a saved server, or the Add row at index server_count): its
+ * rectangle while it is inside the three-row viewport, else empty. */
+static struct fep_rect mps_item_rect(size_t item) {
+ if(item > server_count || item < mps_scroll || item >= mps_scroll + MPS_LIST_ROWS)
+  return fep_rect(0,0,0,0);
+ return mps_rect(56,MPS_LIST_Y+(int)(item-mps_scroll)*MPS_LIST_PITCH,528,42);
+}
 static struct fep_rect mps_target_rect(int target) {
  if(mps_target_is_row(target)) {
-  if(mps_options_open) return fep_rect(0,0,0,0);
   size_t i=(size_t)(target-MPS_TARGET_ROW_BASE);
-  if(i/4 != mps_page || i>=server_count) return fep_rect(0,0,0,0);
-  return mps_rect(100,110+(int)(i%4)*48,440,46);
+  if(i>=server_count) return fep_rect(0,0,0,0);
+  return mps_item_rect(i);
  }
- if(mps_options_open) {
-  int bottom=mps_details_bottom();
-  switch(target) {
-  case MPS_BUTTON_EDIT: return mps_rect(104,bottom-56,208,44);
-  case MPS_BUTTON_DELETE: return mps_rect(328,bottom-56,208,44);
-  case MPS_BUTTON_REFRESH: return mps_rect(104,bottom,208,44);
-  case MPS_BUTTON_BACK: return mps_rect(328,bottom,208,44);
-  default: return fep_rect(0,0,0,0);
-  }
+ if(target>=MPS_TARGET_TAB_LOAD && target<=MPS_TARGET_TAB_JOIN) {
+  struct menu_tab_strip strip; mps_tab_layout(&strip);
+  struct menu_rect r=strip.tabs[target-MPS_TARGET_TAB_LOAD];
+  /* the drawn face: a closed word tab starts 8 rows lower (the kit) */
+  struct gutil_button_bounds face=gutil_word_tab_face(
+   (struct gutil_button_bounds){r.x,r.y,r.w,r.h},target==MPS_TARGET_TAB_JOIN);
+  return fep_rect(face.x,face.y,face.width,face.height);
  }
- if(target>=MPS_TARGET_TAB_LOAD && target<=MPS_TARGET_TAB_JOIN)
-  return mps_rect(88+156*(target-MPS_TARGET_TAB_LOAD),50,152,46);
  switch(target) {
- case MPS_TARGET_NAME: return mps_rect(326,4,226,44);
- case MPS_TARGET_PREVIOUS: return server_count>4?mps_rect(100,310,44,44):fep_rect(0,0,0,0);
- case MPS_TARGET_NEXT: return server_count>4?mps_rect(208,310,44,44):fep_rect(0,0,0,0);
- case MPS_BUTTON_JOIN: return server_count?mps_rect(100,366,276,44):fep_rect(0,0,0,0);
- case MPS_TARGET_OPTIONS: return server_count?mps_rect(392,366,148,44):fep_rect(0,0,0,0);
- case MPS_BUTTON_ADD: return server_count?mps_rect(264,310,128,44):mps_rect(100,242,276,44);
- case MPS_BUTTON_DIRECT: return server_count?mps_rect(396,310,144,44):mps_rect(392,242,148,44);
- case MPS_BUTTON_BACK: return mps_footer_back();
+ case MPS_TARGET_NAME: return mps_rect(56,138,528,40);
+ case MPS_BUTTON_ADD: return mps_item_rect(server_count);
+ case MPS_BUTTON_DIRECT: return mps_rect(56,MPS_LIST_STRIP_Y,184,40);
+ case MPS_TARGET_OPTIONS: return mps_rect(248,MPS_LIST_STRIP_Y,170,40);
+ case MPS_BUTTON_BACK: return mps_rect(426,MPS_LIST_STRIP_Y,158,40);
+ case MPS_BUTTON_REFRESH: return mps_refresh_rect(); /* its hint cell, as drawn */
  default: return fep_rect(0,0,0,0);
  }
 }
 static bool mps_target_enabled(int target) {
  if(target==GUTIL_MENU_TARGET_NONE) return false;
- if(mps_options_open && target!=MPS_BUTTON_EDIT && target!=MPS_BUTTON_DELETE
-    && target!=MPS_BUTTON_REFRESH && target!=MPS_BUTTON_BACK) return false;
  if(mps_target_is_row(target)) return (size_t)(target-MPS_TARGET_ROW_BASE)<server_count;
  switch(target) {
  case MPS_TARGET_NAME: case MPS_TARGET_TAB_LOAD: case MPS_TARGET_TAB_CREATE:
  case MPS_TARGET_TAB_JOIN: return true;
  case MPS_TARGET_OPTIONS: return gui_selection<server_count;
- case MPS_TARGET_PREVIOUS: return mps_page>0;
- case MPS_TARGET_NEXT: return (mps_page+1)*4<server_count;
- default: return mps_button_enabled(target);
+ case MPS_BUTTON_ADD: case MPS_BUTTON_DIRECT: case MPS_BUTTON_BACK:
+ case MPS_BUTTON_REFRESH:
+  return mps_button_enabled(target);
+ default: return false; /* no Join button, pages, Quick Connect, Edit /
+                         * Delete buttons: none has a rectangle */
  }
 }
 static int mps_focus_target(void) {
@@ -1247,59 +1406,57 @@ static int mps_focus_target(void) {
 static void mps_focus_set_target(int target) {
  if(mps_target_is_row(target)) {
   gui_selection=(size_t)(target-MPS_TARGET_ROW_BASE); mps_focus=MPS_FOCUS_LIST;
-  mps_page=gui_selection/4; slotlist_select(&server_slots,gui_selection,true);
+  mps_reveal(gui_selection); slotlist_select(&server_slots,gui_selection,true);
   mps_remember_selection();
- } else mps_focus=target;
+ } else {
+  mps_focus=target;
+  if(target==MPS_BUTTON_ADD) mps_reveal(server_count);
+ }
 }
 static void mps_focus_revalidate(void) {
  if(!mps_target_enabled(mps_focus_target())) mps_focus=MPS_FOCUS_NONE;
 }
-static const char* mps_nav_hint(void) { return NULL; }
-static int mps_strip_top(int width,int height) {(void)width;(void)height;return mps_px(366);}
-static void mps_page_change(int direction) {
- size_t pages=(server_count+3)/4,previous=mps_page;
- if(direction<0 && mps_page) mps_page--;
- else if(direction>0 && mps_page+1<pages) mps_page++;
- /* Paging never changes the selected server. It moves focus away from
-  * an action on an offscreen selection until navigation reveals it again. */
- if(previous!=mps_page)mps_focus=direction<0?MPS_TARGET_PREVIOUS:MPS_TARGET_NEXT;
+static void mps_open_tab(enum play_tab tab) {
+ mps_remember_selection();play_session_set_tab(tab);
+ if(tab==PLAY_TAB_LOAD) screen_set(&screen_select_world);
+ else if(tab==PLAY_TAB_CREATE) screen_set(&screen_create_world);
 }
 static void mps_activate_button(int button) {
  if(!mps_button_enabled(button)) return;
  audio_play_ui(SOUND_RANDOM_CLICK,1.0F,1.0F);
  mps_remember_selection();
  switch(button) {
- case MPS_BUTTON_JOIN: mps_page=gui_selection/4;mps_activate(&servers[gui_selection]);break;
  case MPS_BUTTON_DIRECT: mps_enter_direct_connect();break;
  case MPS_BUTTON_ADD: mps_enter_edit_server(true,0);break;
- case MPS_BUTTON_EDIT: mps_enter_edit_server(false,gui_selection);break;
- case MPS_BUTTON_DELETE: mps_delete_selected();break;
- case MPS_BUTTON_REFRESH: mps_ping_reset_sweep();mps_focus=MPS_FOCUS_NONE;break;
- case MPS_BUTTON_BACK:
-  if(mps_options_open){mps_options_open=false;mps_focus=MPS_TARGET_OPTIONS;}
-  else screen_set(&screen_title);
-  break;
+ case MPS_BUTTON_BACK: screen_set(&screen_title);break;
+ /* Ping every saved server again, here, without leaving the tab. */
+ case MPS_BUTTON_REFRESH: mps_ping_reset_sweep();break;
  default:break;
  }
 }
 static void mps_activate_target(int target) {
  if(mps_target_is_row(target)) {
-  mps_focus_set_target(target);mps_focus=MPS_BUTTON_JOIN;
-  audio_play_ui(SOUND_RANDOM_CLICK,1.0F,1.0F);return;
+  /* A on the highlighted server joins it; the name gate is mps_activate's. */
+  size_t i=(size_t)(target-MPS_TARGET_ROW_BASE);
+  if(!mps_row_joinable(i)) return;
+  mps_focus_set_target(target);
+  audio_play_ui(SOUND_RANDOM_CLICK,1.0F,1.0F);
+  mps_activate(&servers[i]);
+  return;
  }
  if(target>=MPS_TARGET_TAB_LOAD && target<=MPS_TARGET_TAB_JOIN) {
-  enum play_tab tab=(enum play_tab)(target-MPS_TARGET_TAB_LOAD);
-  mps_remember_selection();play_session_set_tab(tab);
-  if(tab==PLAY_TAB_LOAD) screen_set(&screen_select_world);
-  else if(tab==PLAY_TAB_CREATE) screen_set(&screen_create_world);
+  mps_open_tab((enum play_tab)(target-MPS_TARGET_TAB_LOAD));
   return;
  }
  switch(target) {
  case MPS_TARGET_NAME:mps_enter_edit_name();return;
- case MPS_TARGET_OPTIONS:mps_page=gui_selection/4;mps_remember_selection();mps_options_open=true;mps_focus=MPS_BUTTON_BACK;
-  mps_origin=GUTIL_MENU_ORIGIN_DEFAULT;return;
- case MPS_TARGET_PREVIOUS:mps_page_change(-1);return;
- case MPS_TARGET_NEXT:mps_page_change(1);return;
+ case MPS_TARGET_OPTIONS:
+  /* "Edit server...": the Add / Edit form, prefilled with the selected
+   * server (r2, lead; the lock shows no Server options card). */
+  if(gui_selection>=server_count)return;
+  audio_play_ui(SOUND_RANDOM_CLICK,1.0F,1.0F);
+  mps_reveal(gui_selection);mps_remember_selection();
+  mps_enter_edit_server(false,gui_selection);return;
  default:mps_activate_button(target);return;
  }
 }
@@ -1357,11 +1514,9 @@ static void mps_reset(struct screen* s, int width, int height) {
 	pointer_available = false;
 	button_hover = -1;
 	quick_hover = false;
-	mps_focus = MPS_TARGET_TAB_JOIN;
-	mps_options_open = mps_options_return;
-	mps_options_return = false;
+	bool edit_return = mps_edit_return;
+	mps_edit_return = false;
 	play_session_set_tab(PLAY_TAB_JOIN);
-	mps_pointer_focus = (struct gutil_menu_focus) {0};
 	mps_pointer_owns = false;
 	name_edit_latch = false;
 	edit_latch = false;
@@ -1379,20 +1534,10 @@ static void mps_reset(struct screen* s, int width, int height) {
 		if(!strcmp(servers[i].name, rn) && !strcmp(servers[i].address, ra)) {
 			gui_selection = i; break;
 		}
-	mps_page = gui_selection / 4;
-	if(mps_options_open && !server_count) mps_options_open = false;
-	if(mps_options_open) mps_focus = MPS_BUTTON_BACK;
-	mps_origin = GUTIL_MENU_ORIGIN_DEFAULT;
-	/* The observer's prediction is otherwise left over from the PREVIOUS time
-	 * this screen ran and would answer for a ring that no longer exists. No
-	 * pointer sample has been taken yet. */
-	mps_predict = (struct gutil_menu_activate_state) {
-		.pressed = true,
-		.hovered = GUTIL_MENU_TARGET_NONE,
-		.selection_origin = mps_origin,
-		.selected = mps_focus_target(),
-		.selected_enabled = mps_target_enabled(mps_focus_target()),
-	};
+	/* Opens on the remembered server (r4-join-*.png: its row is the
+	 * highlight, A joins), on Add when the list is empty. */
+	mps_scroll = 0;
+	mps_return_focus();
 	/* mps_save_failed is DELIBERATELY NOT reset here (audit finding 3): a
 	 * Join/Direct Connect that failed to persist hands off to
 	 * screen_multiplayer_connect immediately, so the warning can only ever
@@ -1419,128 +1564,295 @@ static void mps_reset(struct screen* s, int width, int height) {
 #else
 	ping_net_ready = true;
 #endif
+	/* Back on the remove-server confirmation: the Edit server form it was
+	 * asked from, with the drafts as they were and the highlight on Back (the
+	 * answer that changes nothing). Nothing was removed, so the index holds. */
+	if(edit_return && delete_index < server_count) {
+		gui_selection = delete_index;
+		mps_reveal(gui_selection);
+		slotlist_select(&server_slots, gui_selection, true);
+		edit_is_new = false;
+		edit_index = delete_index;
+		osk_frontend_reset(&osk, edit_name_buf, sizeof(edit_name_buf),
+			CONFIG_MP_SERVER_NAME_CAP - 1, 0, false);
+		mps_edit_server_focus(0);
+		edit_latch = false;
+		mps_sub_focus_reset();
+		sub_focus = SUB_TARGET_CANCEL;
+		view = MPS_VIEW_EDIT_SERVER;
+	}
 }
 
 
 static int mps_pointer_target(void) {
  if(!pointer_available) return GUTIL_MENU_TARGET_NONE;
  for(int t=0;t<MPS_TARGET_ROW_BASE+(int)server_count;t++)
-  if(fep_rect_hit(mps_target_rect(t),pointer_x,pointer_y))return t;
+  {
+   struct fep_rect tr=mps_target_rect(t);
+   /* round 3: a tab is hit only on its painted pixels */
+   bool is_tab=t>=MPS_TARGET_TAB_LOAD&&t<=MPS_TARGET_TAB_JOIN;
+   if(is_tab?gutil_tab_face_hit((struct gutil_button_bounds){tr.x,tr.y,tr.w,tr.h},pointer_x,pointer_y)
+    :fep_rect_hit(tr,pointer_x,pointer_y))return t;
+  }
  return GUTIL_MENU_TARGET_NONE;
 }
+/* The bottom row, left to right. */
+static const int mps_strip[]={MPS_BUTTON_DIRECT,MPS_TARGET_OPTIONS,MPS_BUTTON_BACK};
+/* Reading order: tabs, Player name, the servers, Add, then the bottom row.
+ * UP from the bottom row returns to the SELECTED server (so the row "Edit
+ * server..." acts on is the one on screen); RIGHT from a list row drops to the
+ * bottom row; LEFT from its first button steps back to the Add row. */
 static void mps_navigate(bool up,bool down,bool left,bool right) {
  int t=mps_focus_target();
- if(mps_options_open) {
-  static const int order[]={MPS_BUTTON_EDIT,MPS_BUTTON_DELETE,MPS_BUTTON_REFRESH,MPS_BUTTON_BACK};
-  int at=-1;for(int i=0;i<4;i++)if(order[i]==t)at=i;
-  int dir=(up||left)?-1:1;
-  for(int i=0;i<4;i++){at=(at+dir+4)%4;if(mps_target_enabled(order[at])){mps_focus=order[at];break;}}
-  return;
- }
+ bool add=mps_target_enabled(MPS_BUTTON_ADD);
  if(t>=MPS_TARGET_TAB_LOAD&&t<=MPS_TARGET_TAB_JOIN) {
   if(left||right)mps_focus=MPS_TARGET_TAB_LOAD+(t-MPS_TARGET_TAB_LOAD+(left?2:1))%3;
-  else if(up)mps_focus=MPS_TARGET_NAME;
-  else if(down){mps_focus=server_count?MPS_FOCUS_LIST:MPS_BUTTON_ADD;mps_page=gui_selection/4;}
+  else if(down)mps_focus=MPS_TARGET_NAME;
   return;
  }
- if(t==MPS_TARGET_NAME){if(down)mps_focus=MPS_TARGET_TAB_JOIN;return;}
+ if(t==MPS_TARGET_NAME) {
+  if(up)mps_focus=MPS_TARGET_TAB_JOIN;
+  else if(down) {
+   if(server_count)mps_focus_set_target(MPS_TARGET_ROW(0));
+   else mps_focus_set_target(add?MPS_BUTTON_ADD:MPS_BUTTON_DIRECT);
+  }
+  return;
+ }
  if(mps_target_is_row(t)) {
-  if(up && !gui_selection){mps_focus=MPS_TARGET_TAB_JOIN;return;}
-  size_t next=mps_next_selection(gui_selection,server_count,up,down);
-  if(next!=gui_selection)mps_focus_set_target(MPS_TARGET_ROW(next));
-  else if(down)mps_focus=MPS_BUTTON_JOIN;
-  if(right){mps_focus=MPS_BUTTON_JOIN;mps_page=gui_selection/4;}
+  if(up) {
+   if(gui_selection)mps_focus_set_target(MPS_TARGET_ROW(gui_selection-1));
+   else mps_focus=MPS_TARGET_NAME;
+  } else if(down) {
+   if(gui_selection+1<server_count)mps_focus_set_target(MPS_TARGET_ROW(gui_selection+1));
+   else mps_focus_set_target(add?MPS_BUTTON_ADD:MPS_BUTTON_DIRECT);
+  } else if(right)mps_focus=MPS_BUTTON_DIRECT;
   return;
  }
- if(up){mps_focus=server_count?MPS_FOCUS_LIST:MPS_TARGET_TAB_JOIN;mps_page=gui_selection/4;return;}
- static const int order[]={MPS_TARGET_PREVIOUS,MPS_TARGET_NEXT,MPS_BUTTON_ADD,MPS_BUTTON_DIRECT,MPS_BUTTON_JOIN,MPS_TARGET_OPTIONS,MPS_BUTTON_BACK};
- int at=-1;for(int i=0;i<7;i++)if(order[i]==t)at=i;
+ if(t==MPS_BUTTON_ADD) {
+  if(up) {
+   if(server_count)mps_focus_set_target(MPS_TARGET_ROW(server_count-1));
+   else mps_focus=MPS_TARGET_NAME;
+  } else if(down||right)mps_focus=MPS_BUTTON_DIRECT;
+  return;
+ }
+ /* The bottom row (or no focus at all). */
+ if(up) {
+  if(server_count)mps_focus_set_target(MPS_TARGET_ROW(gui_selection<server_count?gui_selection:0));
+  else mps_focus_set_target(add?MPS_BUTTON_ADD:MPS_TARGET_NAME);
+  return;
+ }
+ if(down)return;
+ int at=-1;for(int i=0;i<3;i++)if(mps_strip[i]==t)at=i;
+ if(left&&at==0&&add){mps_focus_set_target(MPS_BUTTON_ADD);return;}
  int dir=left?-1:1;
- for(int i=0;i<7;i++){at=(at+dir+7)%7;struct fep_rect r=mps_target_rect(order[at]);if(r.w&&mps_target_enabled(order[at])){mps_focus=order[at];break;}}
+ for(int i=0;i<3;i++){at=(at+dir+3)%3;if(mps_target_enabled(mps_strip[at])){mps_focus=mps_strip[at];break;}}
+}
+/* THE POINTER RULE's decision, shared by the press and by the Join observer.
+ * `rest` is osk_pointer_rest_step's answer for the frame. Returns the target
+ * A acts on, or GUTIL_MENU_TARGET_NONE; *select_only is set when the press
+ * only moves the selection onto a server row the pointer rests on. */
+static int mps_ruled_target(int rest,int selected,bool* select_only) {
+ *select_only=false;
+ if(rest>=0) {
+  if(!mps_target_enabled(rest))return GUTIL_MENU_TARGET_NONE;
+  *select_only=mps_target_is_row(rest)&&rest!=selected;
+  return rest;
+ }
+ if(rest==OSK_REST_DPAD&&mps_target_enabled(selected))return selected;
+ return GUTIL_MENU_TARGET_NONE;
 }
 static void mps_update_main(struct screen* s,float dt) {
  (void)s; tick_accum+=dt;
+ bool was_valid=pointer_available;
  pointer_available=input_pointer(&pointer_x,&pointer_y,&pointer_angle);
+ /* The frame the pointer is lost carries no direction: the highlight cannot
+  * be walked somewhere the returning pointer then seems to have chosen. */
+ bool lost=was_valid&&!pointer_available;
  bool up=input_pressed(IB_GUI_UP),down=input_pressed(IB_GUI_DOWN);
  bool left=input_pressed(IB_GUI_LEFT),right=input_pressed(IB_GUI_RIGHT);
- bool nav=up||down||left||right;
+ bool nav=!lost&&(up||down||left||right);
+ mps_last_nav=nav;
  mps_pointer_owns=gutil_menu_pointer_focus(&mps_pointer_focus,pointer_available,pointer_x,pointer_y,nav);
  mps_focus_revalidate();
  int hovered=mps_pointer_target();
- if(mps_pointer_owns&&!mps_target_is_row(hovered)&&mps_target_enabled(hovered)) {
-  mps_focus_set_target(hovered);mps_origin=GUTIL_MENU_ORIGIN_POINTER;
+ int rest=osk_pointer_rest_step(&mps_rest,pointer_available,hovered);
+ /* THE POINTER RULE, case 4 (r3, Astra R-UI05b): the frame the pointer is
+  * LOST ends the one highlight on Back -- the answer that joins nothing --
+  * whatever else the frame carried. A server row left highlighted would be
+  * joined by the next A with the Remote lowered, though the player never
+  * chose it with the D-pad. The selected server is NOT forgotten
+  * (gui_selection): UP from the bottom row returns to it, and only that
+  * fresh direction (or a pointer settled on the row) makes A join again. */
+ if(lost)mps_focus=MPS_BUTTON_BACK;
+ /* A moving pointer takes the highlight onto a control. Never onto a server
+  * row: a row is chosen by a press, so the pointer crossing the list on its
+  * way to "Edit server..." cannot change which server that edits. Never onto
+  * the hint row's Refresh either: it is not one of the card's controls. */
+ if(mps_pointer_owns&&!mps_target_is_row(hovered)&&hovered!=MPS_BUTTON_REFRESH
+    &&mps_target_enabled(hovered))
+  mps_focus_set_target(hovered);
+ if(nav)mps_navigate(up,down,left,right);
+ if(input_pressed(IB_GUI_CLICK)) {
+  bool select_only=false;
+  int target=nav?GUTIL_MENU_TARGET_NONE
+                :mps_ruled_target(rest,mps_focus_target(),&select_only);
+  if(target!=GUTIL_MENU_TARGET_NONE) {
+   if(select_only){mps_focus_set_target(target);audio_play_ui(SOUND_RANDOM_CLICK,1.0F,1.0F);}
+   else{
+    if(!mps_target_is_row(target)&&target!=MPS_BUTTON_REFRESH)mps_focus_set_target(target);
+    mps_activate_target(target);
+   }
+  }
+  return; /* the press is consumed whatever it did (R-C) */
  }
- if(nav){mps_origin=GUTIL_MENU_ORIGIN_DIRECTIONAL;mps_navigate(up,down,left,right);}
- bool click=input_pressed(IB_GUI_CLICK);
- struct gutil_menu_activate_state state={.pressed=click,.navigated=nav,
-  .pointer_valid=pointer_available,.selection_origin=mps_origin,.hovered=hovered,
-  .hovered_enabled=mps_target_enabled(hovered),.selected=mps_focus_target(),
-  .selected_enabled=mps_target_enabled(mps_focus_target())};
- struct gutil_menu_decision d=gutil_menu_activate_decide(state);
- if(d.action==GUTIL_MENU_FOCUS_ONLY)mps_focus_set_target(d.target);
- mps_origin=d.selection_origin;
- if(d.action==GUTIL_MENU_ACTIVATE)mps_activate_target(d.target);
- state.pressed=true;state.navigated=nav;state.selection_origin=mps_origin;
- state.selected=mps_focus_target();state.selected_enabled=mps_target_enabled(state.selected);
- state.hovered_enabled=mps_target_enabled(state.hovered);
- mps_predict=state;
- if(click)return;
- if(!mps_options_open) {
-  if(input_pressed(IB_GUI_PREVIOUS))mps_page_change(-1);
-  if(input_pressed(IB_GUI_PAGE))mps_page_change(1);
+ /* -/+ (Classic / GameCube L/R) change the tab and nothing else. */
+ bool previous=input_pressed(IB_GUI_PREVIOUS),next=input_pressed(IB_GUI_PAGE);
+ if(previous!=next) {
+  audio_play_ui(SOUND_RANDOM_CLICK,1.0F,1.0F);
+  mps_open_tab((enum play_tab)menu_tab_step(PLAY_TAB_JOIN,3,previous,next));
+  return;
  }
- if(input_pressed(IB_HOME)||input_pressed(IB_INVENTORY))mps_activate_button(MPS_BUTTON_BACK);
+ if(input_pressed(IB_HOME)||input_pressed(IB_INVENTORY)){mps_activate_button(MPS_BUTTON_BACK);return;}
+ /* Refresh by pad (the hint row's own button): after Back and the tab keys,
+  * so a remap that puts it on one of those buttons never does two things. */
+ if(input_pressed(IB_GUI_DROP))mps_activate_button(MPS_BUTTON_REFRESH);
 }
-/* A row now SELECTS. Only the explicit Join action can satisfy the observer. */
+/* "A press now starts the join of the selected server": what mp_play's rejoin
+ * leg asks before it presses (main.c mpp_hook_menu_focus). True only on the
+ * Join list with a chosen player name -- so the press cannot be parked behind
+ * the name gate -- when the pointer rule would hand a fresh press to a
+ * joinable server row: the highlighted row with the pointer off screen, or
+ * the highlighted row the pointer rests on. mps_rest holds this frame's
+ * pointer state, which is exactly what the next frame's press is judged on. */
 bool screen_mps_focus_is_join(void) {
- if(gstate.players[0].current_screen!=&screen_multiplayer_setup_impl||view!=MPS_VIEW_MAIN||mps_options_open)return false;
+ if(gstate.players[0].current_screen!=&screen_multiplayer_setup_impl||view!=MPS_VIEW_MAIN)return false;
  if(input_held(IB_GUI_CLICK)&&!input_pressed(IB_GUI_CLICK))return false;
  if(!screen_multiplayer_connect||!mp_username_chosen(username_buf))return false;
- struct gutil_menu_decision d=gutil_menu_activate_decide(mps_predict);
- return d.action==GUTIL_MENU_ACTIVATE&&d.target==MPS_BUTTON_JOIN&&mps_button_enabled(MPS_BUTTON_JOIN);
+ if(mps_last_nav)return false;
+ bool select_only=false;
+ int target=mps_ruled_target(mps_rest.valid?mps_rest.key:OSK_REST_DPAD,mps_focus_target(),&select_only);
+ return mps_target_is_row(target)&&!select_only
+  &&mps_row_joinable((size_t)(target-MPS_TARGET_ROW_BASE));
 }
 bool screen_load_focus_is_join(void) {
  return play_session_tab()==PLAY_TAB_JOIN&&screen_mps_focus_is_join();
 }
-static void mps_text(int x,int y,int size,int room,const char* text,bool dark) {
- char fit[512];fep_text_fit(fit,sizeof(fit),text,mps_px(size),mps_px(room));
- struct fep_rect r=mps_rect(x,y,0,0);
- gutil_text_rgb(r.x,r.y,fit,mps_px(size),!dark,dark?53:244,dark?53:244,dark?53:237);
+/* Text fitted to `room` canvas pixels starting at x: align 0 left, 1 centred,
+ * 2 right. ink 0 = Beta's idle button ink, 1 = hover yellow, 2 = disabled
+ * grey, 3 = the dark card ink (no shadow), 4 = the orange "No answer",
+ * 5 = white: a list row's own name while it is not selected (wave 2,
+ * AUDIT-A front-end common 3: "row text that is not selected is drawn
+ * greyer than the approved white"). */
+#define MPS_INK_ROW 5
+static int mps_label(int x,int y,int size,int room,const char* text,int align,int ink) {
+ uint8_t rgb[6][3]={{0xE0,0xE0,0xE0},{0xFF,0xFF,0xA0},
+  {0xA0,0xA0,0xA0},{53,53,53},{0xFF,0xAA,0x00},{0xFF,0xFF,0xFF}};
+ /* the card ink follows the pack's box (53 on a Beta-coloured one) */
+ gutil_card_ink(53,rgb[3]);
+ char fit[256];fep_text_fit(fit,sizeof(fit),text,mps_px(size),mps_px(room));
+ struct fep_rect at=mps_rect(x,y,room,0);int w=gutil_font_width(fit,mps_px(size));
+ int px=align==1?at.x+(at.w-w)/2:align==2?at.x+at.w-w:at.x;
+ gutil_text_rgb(px,at.y,fit,mps_px(size),ink!=3,rgb[ink][0],rgb[ink][1],rgb[ink][2]);
+ return w;
 }
-static void mps_draw_control(int target,const char* label,bool quiet) {
- struct fep_rect r=mps_target_rect(target);if(!r.w)return;
- bool enabled=mps_target_enabled(target),focused=mps_focus_target()==target;
- if(!quiet||focused)fep_widget(r,focused&&enabled);else fep_fill(r,0,0,0,70);
- if(focused)fep_outline(r,2,255,255,160,255);
+/* ONE highlight: the pack's own Beta button row, blue with yellow ink when
+ * focused (gutil_menu_row_draw's look at any width). */
+static void mps_plate(struct fep_rect r,const char* label,bool enabled,bool focused) {
+ if(!r.w)return;
+ fep_widget(r,enabled&&focused);
  if(!enabled)fep_fill(r,0,0,0,110);
- char fit[96];int size=mps_px(target==MPS_BUTTON_DIRECT||target==MPS_TARGET_OPTIONS?14:16);
+ if(!label)return;
+ char fit[96];int size=mps_px(16);
  fep_text_fit(fit,sizeof(fit),label,size,r.w-mps_px(8));
  gutil_text_rgb(r.x+(r.w-gutil_font_width(fit,size))/2,r.y+(r.h-size)/2,fit,size,true,
-               enabled?244:160,enabled?244:160,enabled?237:160);
+               !enabled?0xA0:focused?0xFF:0xE0,!enabled?0xA0:focused?0xFF:0xE0,!enabled?0xA0:focused?0xA0:0xE0);
+}
+static void mps_draw_control(int target,const char* label,int focus) {
+ mps_plate(mps_target_rect(target),label,mps_target_enabled(target),focus==target);
+}
+/* The card 01 locked hint row inside the safe rectangle (x32-607, y24-455):
+ * Move (legend) / `act` on Select / Tab on -/+ when `tab` / `back`. Drawn
+ * only; the pointer never acts on it. */
+/* `refresh` (the Join list with a saved server) adds "Refresh" before Back at
+ * the LOWEST priority: when the row is over the cap or too wide it is the
+ * first hint dropped (the button still refreshes), Move (the reserved legend)
+ * and Back (keep) never. *refresh_item is its item index, or -1. ONE layout
+ * for the draw, the pointer's hit test and the test observer. */
+static bool mps_hint_layout(const char* act,bool tab,bool refresh,const char* back,
+                            struct gutil_hint_row* row,int* refresh_item) {
+ struct input_player_frame prompts;input_prompt_frame(0,&prompts);
+ bool one=prompts.glyphs[IB_GUI_UP]==prompts.glyphs[IB_GUI_DOWN]
+  &&prompts.glyphs[IB_GUI_UP]==prompts.glyphs[IB_GUI_LEFT]
+  &&prompts.glyphs[IB_GUI_UP]==prompts.glyphs[IB_GUI_RIGHT];
+ struct gutil_hint_item items[5];int n=0;
+ if(refresh_item)*refresh_item=-1;
+ items[n++]=(struct gutil_hint_item){{IB_GUI_LEFT,IB_GUI_UP},one?1:2,"Move",0,false};
+ items[n++]=(struct gutil_hint_item){{IB_GUI_CLICK},1,act,3,false};
+ if(tab)items[n++]=(struct gutil_hint_item){{IB_GUI_PREVIOUS,IB_GUI_PAGE},2,"Tab",2,false};
+ if(refresh) {
+  if(refresh_item)*refresh_item=n;
+  items[n++]=(struct gutil_hint_item){{IB_GUI_DROP},1,"Refresh",1,false};
+ }
+ items[n++]=(struct gutil_hint_item){{IB_INVENTORY},1,back,0,true};
+ return gutil_hint_row_layout_locked(&prompts,mps_bounds(mps_rect(32,24,576,432)),false,
+   GUTIL_HINT_ALIGN_CENTRE,items,n,1u<<0,row);
+}
+static void mps_hint_row(const char* act,bool tab,bool refresh,const char* back) {
+ struct gutil_hint_row row;
+ if(mps_hint_layout(act,tab,refresh,back,&row,NULL))gutil_hint_row_draw(&row);
+}
+/* The Join list's row: Move / Join (Select off a server) / Tab / Refresh /
+ * Back. Refresh is advertised whenever there is a server to ping. */
+static bool mps_main_hint_layout(struct gutil_hint_row* row,int* refresh_item) {
+ return mps_hint_layout(mps_target_is_row(mps_focus_target())?"Join":"Select",true,
+                        server_count>0,"Back",row,refresh_item);
+}
+/* Where "Refresh" is drawn in the hint row (glyph to label end): the pointer
+ * hits exactly that. Empty when the row does not show it. */
+static struct fep_rect mps_refresh_rect(void) {
+ struct gutil_hint_row row;int item=-1;
+ if(view!=MPS_VIEW_MAIN||!mps_main_hint_layout(&row,&item)||item<0)return fep_rect(0,0,0,0);
+ for(int k=0;k<row.count;k++)
+  if(row.cells[k].item==item)
+   return fep_rect(row.cells[k].rect.x,row.cells[k].rect.y,
+                   row.cells[k].rect.width,row.cells[k].rect.height);
+ return fep_rect(0,0,0,0);
+}
+static void mps_draw_pointer(void) {
+ if(!pointer_available)return;
+ gfx_bind_texture(&texture_pointer);
+ gutil_texquad_rt_any(pointer_x,pointer_y,glm_rad(pointer_angle),0,0,256,256,48,48);
 }
 /* Original pixel shapes; measured latency, unknown and failure are distinct.
  * The renderer does not turn a missing legacy status response into a success. */
-static void mps_draw_ping(int x,int y,const struct mps_row_ping* p) {
- int frame=0;
- if(p->state==MPS_PING_UNREACHABLE)frame=1;
- else if(p->state==MPS_PING_PROBING)frame=7+(int)(tick_accum/0.4f)%2;
- else if(p->state==MPS_PING_REACHABLE&&p->latency_ms>=0)
-  frame=mps_ping_bars_for_latency(p->latency_ms)+1;
+static int mps_ping_frame(const struct mps_row_ping* p,float t) {
+ if(p->state==MPS_PING_UNREACHABLE)return 1;
+ if(p->state==MPS_PING_PROBING)return 7+(int)(t/0.4f)%2;
+ if(p->state==MPS_PING_REACHABLE&&p->latency_ms>=0)
+  return mps_ping_bars_for_latency(p->latency_ms)+1;
+ return 0;
+}
+/* One 16-px frame of the reception sheet at 32x32, its colours multiplied by
+ * `tint` / 255. False when the pack has no sheet (the caller draws shapes). */
+static bool mps_ping_sheet_frame(int x,int y,int frame,uint8_t tint) {
+ const struct tex_gfx* tex=&texture_menu_reception;
+ if(!(tex->data&&tex->width>=144&&tex->height>=16))return false;
+ struct fep_rect r=mps_rect(x,y,32,32);
+ float u0=(float)(frame*16)/(float)tex->width;
+ float u1=(float)(frame*16+16)/(float)tex->width;
+ float v1=16.0F/(float)tex->height;
+ gfx_bind_texture((struct tex_gfx*)tex);
+ gfx_draw_quads_flt(4,
+  (float[]){r.x,r.y,-2,r.x+r.w,r.y,-2,r.x+r.w,r.y+r.h,-2,r.x,r.y+r.h,-2},
+  (uint8_t[]){tint,tint,tint,255,tint,tint,tint,255,tint,tint,tint,255,tint,tint,tint,255},
+  (float[]){u0,0,u1,0,u1,v1,u0,v1});
+ return true;
+}
+static void mps_draw_ping_at(int x,int y,const struct mps_row_ping* p,float t) {
+ int frame=mps_ping_frame(p,t);
  /* The approved sheet has nine 16px frames. UVs are normalized because
   * gutil_texquad's fixed 1/256 coordinates do not describe a144px sheet. */
- const struct tex_gfx* tex=&texture_menu_reception;
- if(tex->data&&tex->width>=144&&tex->height>=16) {
-  struct fep_rect r=mps_rect(x,y,32,32);
-  float u0=(float)(frame*16)/(float)tex->width;
-  float u1=(float)(frame*16+16)/(float)tex->width;
-  float v1=16.0F/(float)tex->height;
-  gfx_bind_texture((struct tex_gfx*)tex);
-  gfx_draw_quads_flt(4,
-   (float[]){r.x,r.y,-2,r.x+r.w,r.y,-2,r.x+r.w,r.y+r.h,-2,r.x,r.y+r.h,-2},
-   (uint8_t[]){255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255},
-   (float[]){u0,0,u1,0,u1,v1,u0,v1});
-  return;
- }
+ if(mps_ping_sheet_frame(x,y,frame,255))return;
 
  if(p->state==MPS_PING_IDLE || (p->state==MPS_PING_REACHABLE&&p->latency_ms<0)) {
   fep_fill(mps_rect(x+10,y+15,12,2),180,180,175,255);return;
@@ -1549,90 +1861,189 @@ static void mps_draw_ping(int x,int y,const struct mps_row_ping* p) {
   for(int i=0;i<10;i++){fep_fill(mps_rect(x+6+i*2,y+6+i*2,2,2),190,90,75,255);fep_fill(mps_rect(x+24-i*2,y+6+i*2,2,2),190,90,75,255);}return;
  }
  if(p->state==MPS_PING_PROBING) {
-  for(int i=0;i<2+(int)(tick_accum/0.4f)%2;i++)fep_fill(mps_rect(x+6+i*8,y+15,4,4),180,180,175,255);
+  for(int i=0;i<2+(int)(t/0.4f)%2;i++)fep_fill(mps_rect(x+6+i*8,y+15,4,4),180,180,175,255);
   return;
  }
  int bars=mps_ping_bars_for_latency(p->latency_ms);
  for(int i=0;i<5;i++)fep_fill(mps_rect(x+2+i*6,y+28-(i+1)*5,4,(i+1)*5),i<bars?180:70,i<bars?180:70,i<bars?175:65,255);
 }
+static void mps_draw_ping(int x,int y,const struct mps_row_ping* p) {
+ mps_draw_ping_at(x,y,p,tick_accum);
+}
+/* The status icon of the join the connect card is showing (r2, lead:
+ * bA-fable-connecting.png / -connect-error.png put it beside the server
+ * name). EXISTING art only -- this screen's own reception sheet / shapes.
+ * `failed`: the "no answer" mark. Otherwise what the list last measured for
+ * the joined row (its bars), and for a row it had not measured yet or a
+ * Direct connect the "checking" frames -- never invented bars. */
+static struct mps_row_ping mps_join_status(bool failed) {
+ struct mps_row_ping p=mps_join_ping;
+ if(failed)p.state=MPS_PING_UNREACHABLE;
+ else if(!(p.state==MPS_PING_REACHABLE&&p.latency_ms>=0))p.state=MPS_PING_PROBING;
+ return p;
+}
+/* Wave 2 (AUDIT-A "Could not connect": a red X alone vs the approved signal
+ * bars with a red X, bA-fable-connect-error.png Q.bars(n = 0)): the failed
+ * card draws the sheet's own bars frame with every bar dark -- the one-bar
+ * frame multiplied down to the unlit bars' tone -- and the no-answer X over
+ * it. EXISTING art only; no new texel. Without a sheet: five dark bars, then
+ * the shape X. The Join list's own rows are unchanged. */
+#define MPS_FAILED_BARS_FRAME 2
+#define MPS_FAILED_BARS_TINT 112
+static int mps_join_status_layers(bool failed,int frames[2]) {
+ struct mps_row_ping p=mps_join_status(failed);
+ if(!failed){frames[0]=mps_ping_frame(&p,0.0F);return 1;}
+ frames[0]=MPS_FAILED_BARS_FRAME;frames[1]=mps_ping_frame(&p,0.0F);
+ return 2;
+}
+void screen_mps_draw_join_status(int x,int y,bool failed,float anim_time) {
+ struct mps_row_ping p=mps_join_status(failed);
+ int frames[2];
+ if(mps_join_status_layers(failed,frames)==2) {
+  if(!mps_ping_sheet_frame(x,y,frames[0],MPS_FAILED_BARS_TINT))
+   for(int i=0;i<5;i++)fep_fill(mps_rect(x+2+i*6,y+28-(i+1)*5,4,(i+1)*5),70,70,65,255);
+ }
+ mps_draw_ping_at(x,y,&p,anim_time);
+}
+/* The right-hand side of a server row: what the ping this screen already
+ * holds says, else the saved address. Nothing is probed here. */
+static const char* mps_row_status(size_t i,bool* warn) {
+ const struct mps_row_ping* p=&row_ping[i];
+ *warn=p->state==MPS_PING_UNREACHABLE;
+ if(*warn)return "No answer";
+ if(p->state==MPS_PING_PROBING)return "Checking...";
+ /* Formatted when the result was stored (mps_row_status_cache). */
+ if(p->state==MPS_PING_REACHABLE&&row_status_text[i][0])return row_status_text[i];
+ return servers[i].address;
+}
+/* Canvas pixels the name and the MOTD line have, from x 112 to 12 short of
+ * the right-hand status text, which is `used` PHYSICAL pixels wide. */
+static int mps_row_room(int used) { return 572-112-12-used*480/gfx_height(); }
+/* Fit row i's MOTD line for the row as it is drawn now. Called when the
+ * row's ping result is stored, and by the render only if the canvas height
+ * changed since. A row with no MOTD caches the empty string. */
+static void mps_motd_refit(size_t i) {
+ if(i>=CONFIG_MP_SERVER_LIST_MAX)return;
+ const struct mps_row_ping* p=&row_ping[i];
+ row_motd_fit[i][0]=0;row_motd_height[i]=gfx_height();
+ if(i>=server_count||p->state!=MPS_PING_REACHABLE||!p->has_status)return;
+ const char* motd=p->status.motd;
+ while(*motd==' ')motd++;
+ if(!*motd)return;
+ char fit[CONFIG_MP_SERVER_ADDRESS_CAP+4];bool warn;
+ fep_text_fit(fit,sizeof(fit),mps_row_status(i,&warn),mps_px(16),mps_px(204));
+ int room=mps_row_room(gutil_font_width(fit,mps_px(16)));
+ if(room>0)fep_text_fit(row_motd_fit[i],MPS_MOTD_FIT_CAP,motd,mps_px(MPS_MOTD_SIZE),mps_px(room));
+ mps_motd_fits++;
+}
+/* Where row i's MOTD line starts (inside the locked 42-px row: the name moves
+ * up to y+5, the line sits at y+24, 12 px high). */
+static struct fep_rect mps_motd_at(size_t i) {
+ struct fep_rect row=mps_item_rect(i);
+ if(!row.w)return row;
+ return mps_rect(112,MPS_LIST_Y+(int)(i-mps_scroll)*MPS_LIST_PITCH+24,0,MPS_MOTD_SIZE);
+}
 static float menu_motion_time;
 
 static void mps_render_main(int width,int height) {
- if(!fep_backdrop_at(width,height,90,menu_motion_time,true))gutil_bg();
- mps_text(88,14,26,230,"Play game",false);
- struct fep_rect panel=mps_rect(88,94,464,server_count?214:132);
- fep_paper(panel);fep_bevel(panel);
- static const char* tabs[]={"Load","Create","Join"};
- for(int i=0;i<3;i++) {
-  struct fep_rect r=mps_rect(88+i*156,50,152,46);
-  if(mps_focus_target()==MPS_TARGET_TAB_LOAD+i)fep_widget(r,true);else{fep_paper(r);if(i!=2)fep_fill(r,0,0,0,35);}
-  fep_bevel(r);mps_text(88+i*156+32,63,19,116,tabs[i],mps_focus_target()!=MPS_TARGET_TAB_LOAD+i);
-  if(i==2)fep_fill(mps_rect(88+i*156+12,88,128,4),53,53,53,255);
+ if(!fep_backdrop_at(width,height,FEP_BACKDROP_WASH_MENU,menu_motion_time,true))gutil_bg();
+ int focus=mps_focus_target();
+ /* DESIGN-GAPS-2: the play tabs' ONE box (the r20 Load box 42,88 556x330),
+  * so nothing moves when the tab changes; the list inside keeps its places */
+ struct gutil_button_bounds box=mps_bounds(mps_rect(42,88,556,330));
+ gutil_light_card(&box);
+ /* Card 04's shared strip: one layout, one draw for Load / Create / Join. */
+ struct menu_tab_strip layout;mps_tab_layout(&layout);
+ screen_play_tabs_draw(&layout,
+  focus>=MPS_TARGET_TAB_LOAD&&focus<=MPS_TARGET_TAB_JOIN?focus-MPS_TARGET_TAB_LOAD:-1);
+ box=mps_bounds(mps_rect(54,100,532,MPS_LIST_TITLE_H));
+ r20_strip(&box,"Servers",NULL,0,0,0);
+ /* Formatted when the name changes, not per frame. */
+ static char label[48],label_for[sizeof(username_buf)];
+ if(!label[0]||strcmp(label_for,username_buf)) {
+  snprintf(label_for,sizeof(label_for),"%s",username_buf);
+  snprintf(label,sizeof(label),"Player name: %s...",username_buf[0]?username_buf:"not chosen");
  }
- char label[128];snprintf(label,sizeof(label),"Player: %s",username_buf[0]?username_buf:"not chosen");
- mps_draw_control(MPS_TARGET_NAME,label,true);
- if(!server_count){mps_text(100,132,23,440,"No saved servers",true);mps_text(100,178,16,440,"Add a server or connect directly.",true);}
- for(size_t i=mps_page*4;i<server_count&&i<(mps_page+1)*4;i++) {
-  struct fep_rect r=mps_target_rect(MPS_TARGET_ROW(i));bool focused=mps_focus_target()==MPS_TARGET_ROW(i);
-  fep_widget_row(r,focused);fep_bevel(r);
-  if(i==gui_selection)fep_outline(r,2,255,255,160,255);
-  int y=110+(int)(i%4)*48;
-  mps_draw_ping(108,y+7,&row_ping[i]);
-  mps_text(152,y+2,19,378,servers[i].name,false);
-  mps_text(152,y+26,13,378,servers[i].address,false);
- }
- if(server_count>4){mps_draw_control(MPS_TARGET_PREVIOUS,"<",true);mps_draw_control(MPS_TARGET_NEXT,">",true);snprintf(label,sizeof(label),"%zu / %zu",mps_page+1,(server_count+3)/4);mps_text(148,325,15,60,label,false);}
- else if(server_count){snprintf(label,sizeof(label),"%zu server%s",server_count,server_count==1?"":"s");mps_text(108,325,15,150,label,false);}
- mps_draw_control(MPS_BUTTON_ADD,"Add server",server_count>0);
- mps_draw_control(MPS_BUTTON_DIRECT,"Direct connect",true);
- mps_draw_control(MPS_BUTTON_JOIN,"Join server",false);
- mps_draw_control(MPS_TARGET_OPTIONS,"Server options",true);
- if(mps_save_failed)mps_text(100,412,13,440,"Couldn't save multiplayer settings",false);
- if(!mps_options_open || view!=MPS_VIEW_MAIN) {
-  (void)mps_footer_row(true);
- } else if(view==MPS_VIEW_MAIN && gui_selection<server_count) {
-  int bottom=mps_details_bottom(),top=bottom==360?76:112;
-  fep_fill(fep_rect(0,0,width,height),0,0,0,160);panel=mps_rect(80,top,480,bottom-top+64);fep_paper(panel);fep_bevel(panel);
-  mps_text(104,top+18,24,432,"Server options",true);
-  mps_text(104,top+58,20,432,servers[gui_selection].name,true);
-  /* Preserve the complete address with bounded character wrapping. */
-  const char* at=servers[gui_selection].address;int yy=top+90;
-  while(*at && yy<bottom-58){char line[CONFIG_MP_SERVER_ADDRESS_CAP];size_t n=0;
-   while(at[n]&&n+1<sizeof(line)){line[n]=at[n];line[n+1]=0;if(gutil_font_width(line,mps_px(13))>mps_px(432)){line[n]=0;break;}n++;}
-   if(!n)break;
-   mps_text(104,yy,13,432,line,true);at+=n;yy+=18;
+ mps_draw_control(MPS_TARGET_NAME,label,focus);
+ for(size_t i=mps_scroll;i<=server_count&&i<mps_scroll+MPS_LIST_ROWS;i++) {
+  struct fep_rect r=mps_item_rect(i);
+  int y=MPS_LIST_Y+(int)(i-mps_scroll)*MPS_LIST_PITCH;
+  if(i==server_count) {
+   bool enabled=mps_target_enabled(MPS_BUTTON_ADD),hot=focus==MPS_BUTTON_ADD;
+   mps_plate(r,NULL,enabled,hot);
+   mps_label(72,y+13,16,496,enabled?"+ Add a server...":"The server list is full",0,!enabled?2:hot?1:MPS_INK_ROW);
+   continue;
   }
-  const struct mps_row_ping* p=&row_ping[gui_selection];
-  if(p->state==MPS_PING_REACHABLE && p->latency_ms>=0) {
-   if(p->has_status&&p->status.online>=0&&p->status.max>=0)
-    snprintf(label,sizeof(label),"%d ms - %d / %d players",(int)p->latency_ms,(int)p->status.online,(int)p->status.max);
-   else snprintf(label,sizeof(label),"%d ms - status unavailable",(int)p->latency_ms);
+  bool hot=focus==MPS_TARGET_ROW(i);
+  mps_plate(r,NULL,true,hot);
+  mps_draw_ping(64,y+5,&row_ping[i]);
+  bool warn;
+  const char* status=mps_row_status(i,&warn);
+  int used=mps_label(368,y+13,16,204,status,2,warn?4:0);
+  int room=mps_row_room(used);
+  /* The MOTD line: the string cached when the ping result came in. */
+  if(row_motd_height[i]!=gfx_height())mps_motd_refit(i);
+  bool motd=row_motd_fit[i][0]!=0;
+  if(room>0)mps_label(112,y+(motd?5:13),16,room,servers[i].name,0,hot?1:MPS_INK_ROW);
+  if(motd) {
+   struct fep_rect at=mps_motd_at(i);
+   uint8_t grey=hot?0xD0:0xA0;
+   gutil_text_rgb(at.x,at.y,row_motd_fit[i],mps_px(MPS_MOTD_SIZE),true,grey,grey,grey);
   }
-  else snprintf(label,sizeof(label),"%s",p->state==MPS_PING_PROBING?"Checking connection":p->state==MPS_PING_UNREACHABLE?"No response":"Not checked");
-  if(yy+14<bottom-56){mps_text(104,yy,13,432,label,true);yy+=18;}
-  if(p->has_status&&p->status.motd[0]&&yy+14<bottom-56)
-   mps_text(104,yy,13,432,p->status.motd,true);
-  mps_draw_control(MPS_BUTTON_EDIT,"Edit server",false);mps_draw_control(MPS_BUTTON_DELETE,"Remove",false);
-  mps_draw_control(MPS_BUTTON_REFRESH,"Refresh list",false);mps_draw_control(MPS_BUTTON_BACK,"Back",false);
  }
- if(pointer_available && view==MPS_VIEW_MAIN){gfx_bind_texture(&texture_pointer);gutil_texquad_rt_any(pointer_x,pointer_y,glm_rad(pointer_angle),0,0,256,256,48,48);}
+ if(server_count+1>MPS_LIST_ROWS) {
+  /* Where the three visible rows sit in the whole list. */
+  int track=MPS_LIST_PITCH*(MPS_LIST_ROWS-1)+42,count=(int)server_count+1;
+  fep_fill(mps_rect(587,MPS_LIST_Y,4,track),0x55,0x55,0x55,255);
+  fep_fill(mps_rect(587,MPS_LIST_Y+track*(int)mps_scroll/count,4,track*MPS_LIST_ROWS/count),0xFF,0xFF,0xFF,255);
+ }
+ if(mps_save_failed)mps_label(56,340,14,528,"Couldn't save multiplayer settings",0,3);
+ mps_draw_control(MPS_BUTTON_DIRECT,"Direct connect...",focus);
+ mps_draw_control(MPS_TARGET_OPTIONS,"Edit server...",focus);
+ mps_draw_control(MPS_BUTTON_BACK,"Back",focus);
+ struct gutil_hint_row hints;
+ if(mps_main_hint_layout(&hints,NULL))gutil_hint_row_draw(&hints);
+ mps_draw_pointer();
 }
 
-/* ---- Parent forms and their isolated field editor ----------------------- */
+/* ---- The forms (Add / Edit server, Direct connect) and the keyboard ------
+ * bAB2-fable-add.png: one card with the fields as rows, Save left and Back
+ * right. A on a field opens card 03's keyboard for that field
+ * (bAB2-astra-add-typing.png); Done / Back there return to the form.
+ * bA-astra-join-name.png: the player name has NO form -- the name screen IS
+ * the keyboard, Done saves the name (and resumes the parked join), Back
+ * leaves without saving. */
 static bool mps_parent_valid(void) {
 	if(view == MPS_VIEW_EDIT_NAME) return mps_username_valid(username_edit_buf);
 	if(view == MPS_VIEW_DIRECT_CONNECT) return mps_direct_addr_valid();
 	return mps_validate_entry(edit_name_buf, edit_addr_buf, NULL);
 }
-static bool mps_parent_enabled(int target) {
-	return target >= SUB_TARGET_COMMIT && target <=
-		(view == MPS_VIEW_EDIT_SERVER ? SUB_TARGET_FIELD_B : SUB_TARGET_FIELD_A)
-		&& (target != SUB_TARGET_COMMIT || mps_parent_valid());
+/* Edit server (never Add, never Direct connect) has a third bottom button. */
+static bool mps_form_has_remove(void) {
+	return view == MPS_VIEW_EDIT_SERVER && !edit_is_new;
 }
+static bool mps_parent_exists(int target) {
+	if(target == SUB_TARGET_REMOVE) return mps_form_has_remove();
+	if(target == SUB_TARGET_FIELD_B) return view == MPS_VIEW_EDIT_SERVER;
+	return target >= SUB_TARGET_COMMIT && target <= SUB_TARGET_FIELD_A;
+}
+static bool mps_parent_enabled(int target) {
+	return mps_parent_exists(target)
+		&& (target != SUB_TARGET_COMMIT || mps_parent_valid())
+		&& (target != SUB_TARGET_REMOVE || edit_index < server_count);
+}
+/* bAB2-fable-add.png: Save left, Back right (260 each). The Edit server form
+ * fits "Remove server" between them: 172 | 172 | 172, 6 apart. */
 static struct fep_rect mps_parent_rect(int target) {
-	if(target == SUB_TARGET_CANCEL) return mps_rect(104,346,196,44);
-	if(target == SUB_TARGET_COMMIT) return mps_rect(320,346,216,44);
-	return mps_rect(104,target == SUB_TARGET_FIELD_B ? 236 : 152,432,44);
+	if(!mps_parent_exists(target)) return fep_rect(0,0,0,0);
+	if(mps_form_has_remove()) {
+		if(target == SUB_TARGET_COMMIT) return mps_rect(56,MPS_STRIP_Y,172,40);
+		if(target == SUB_TARGET_REMOVE) return mps_rect(234,MPS_STRIP_Y,172,40);
+		if(target == SUB_TARGET_CANCEL) return mps_rect(412,MPS_STRIP_Y,172,40);
+	}
+	if(target == SUB_TARGET_COMMIT) return mps_rect(56,MPS_STRIP_Y,260,40);
+	if(target == SUB_TARGET_CANCEL) return mps_rect(324,MPS_STRIP_Y,260,40);
+	return mps_rect(56,target == SUB_TARGET_FIELD_B ? 226 : 158,528,38);
 }
 static void mps_open_field(int field, bool preserve_keyboard) {
 	if(view == MPS_VIEW_EDIT_SERVER) mps_edit_server_focus(field);
@@ -1643,6 +2054,7 @@ static void mps_open_field(int field, bool preserve_keyboard) {
 		osk_frontend_reset(&osk,buf,cap,max,0,address);
 	}
 	field_editor_open = true;
+	mps_settle_reset();
 	input_text_enable(true);
 }
 static void mps_close_field(bool cancel) {
@@ -1650,11 +2062,11 @@ static void mps_close_field(bool cancel) {
 	input_text_enable(false);
 	field_editor_open = false;
 	sub_focus = SUB_TARGET_FIELD_A + (view == MPS_VIEW_EDIT_SERVER ? edit_focus : 0);
-	sub_origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
-	/* Re-arm at the layer boundary: held Done/Cancel cannot act on the form. */
+	/* Re-arm at the layer boundary: held Done/Cancel cannot act on the form,
+	 * and the pointer has to rest on a form control again. */
 	sub_seen = sub_connected = false;
 	sub_previous_down = sub_blocked = 0;
-	sub_pointer = (struct gutil_menu_focus){0};
+	mps_settle_reset();
 }
 static unsigned mps_parent_edges(const struct input_player_frame* owner) {
 	static const enum input_button roles[] = {IB_GUI_LEFT,IB_GUI_RIGHT,
@@ -1674,12 +2086,32 @@ static unsigned mps_parent_edges(const struct input_player_frame* owner) {
 }
 static void mps_update_parent(struct screen* s, float dt) {
 	(void)s; (void)dt;
+	bool was_valid=pointer_available;
 	pointer_available=input_pointer(&pointer_x,&pointer_y,&pointer_angle);
 	struct input_player_frame scratch;
 	const struct input_player_frame* owner=osk_frontend_input_frame(&scratch);
 	if(field_editor_open) {
+		bool name=view==MPS_VIEW_EDIT_NAME;
+		bool rested=osk.rest.valid;
 		enum osk_event ev=osk_frontend_update_owned(&osk,gfx_width(),gfx_height(),owner,
-			true,pointer_available,pointer_x,pointer_y,true,true);
+			true,pointer_available,pointer_x,pointer_y,true,!name || mps_parent_valid());
+		/* THE POINTER RULE, case 4 (r2, Sol R-UI05a P1; as card 04's Rename):
+		 * the frame the pointer is LOST ends the one highlight on Back -- it
+		 * saves nothing and starts nothing -- never on the commit key, which
+		 * on the name screen starts the parked join. Whatever else the frame
+		 * carried, a D-pad press included; the keyboard itself already refuses
+		 * A on that frame and on the frame the pointer comes back. */
+		if(rested && !osk.rest.valid) {
+			osk.target=OSK_FRONT_CANCEL;
+			osk.origin=GUTIL_MENU_ORIGIN_DEFAULT;
+		}
+		if(name) {
+			/* The name screen is the keyboard: Done saves (and resumes the
+			 * parked join), Back abandons it. */
+			if(ev==OSK_EV_CANCEL) mps_return_to_main();
+			else if(ev==OSK_EV_DONE) mps_try_save_name();
+			return;
+		}
 		if(ev==OSK_EV_CANCEL) mps_close_field(true);
 		else if(ev==OSK_EV_DONE) mps_close_field(false);
 		else if(ev==OSK_EV_NEXT) {
@@ -1689,50 +2121,54 @@ static void mps_update_parent(struct screen* s, float dt) {
 		return;
 	}
 	unsigned edges=mps_parent_edges(owner);
-	bool nav=(edges&15)!=0;
+	bool lost=was_valid && !pointer_available;
+	bool nav=!lost && (edges&15)!=0;
 	if(nav) {
 		bool two=view==MPS_VIEW_EDIT_SERVER;
+		bool field=sub_focus==SUB_TARGET_FIELD_A || sub_focus==SUB_TARGET_FIELD_B;
 		if(edges&3) {
-			if(sub_focus<=SUB_TARGET_CANCEL && mps_parent_valid())
-				sub_focus=sub_focus==SUB_TARGET_CANCEL ? SUB_TARGET_COMMIT : SUB_TARGET_CANCEL;
+			/* The bottom row, left to right: Save / Connect, Remove server
+			 * (Edit only), Back. LEFT / RIGHT step over a disabled button and
+			 * wrap; on a field they do nothing. */
+			static const int row[3]={SUB_TARGET_COMMIT,SUB_TARGET_REMOVE,SUB_TARGET_CANCEL};
+			int at=-1; for(int i=0;i<3;i++) if(row[i]==sub_focus) at=i;
+			for(int i=0;at>=0 && i<3;i++) {
+				at=(at+((edges&1)?2:1))%3;
+				if(mps_parent_enabled(row[at])) { sub_focus=row[at]; break; }
+			}
 		} else if(edges&4) {
-			sub_focus=sub_focus<=SUB_TARGET_CANCEL ? (two?SUB_TARGET_FIELD_B:SUB_TARGET_FIELD_A)
+			sub_focus=!field ? (two?SUB_TARGET_FIELD_B:SUB_TARGET_FIELD_A)
 				: sub_focus==SUB_TARGET_FIELD_B ? SUB_TARGET_FIELD_A : SUB_TARGET_CANCEL;
 		} else {
 			sub_focus=sub_focus==SUB_TARGET_FIELD_A && two ? SUB_TARGET_FIELD_B
-				: sub_focus>=SUB_TARGET_FIELD_A ? SUB_TARGET_CANCEL : SUB_TARGET_FIELD_A;
+				: field ? SUB_TARGET_CANCEL : SUB_TARGET_FIELD_A;
 		}
-		sub_origin=GUTIL_MENU_ORIGIN_DIRECTIONAL;
 	}
 	int hovered=GUTIL_MENU_TARGET_NONE;
-	for(int t=SUB_TARGET_COMMIT;pointer_available && t<=
-		(view==MPS_VIEW_EDIT_SERVER?SUB_TARGET_FIELD_B:SUB_TARGET_FIELD_A);t++) {
-		struct fep_rect r=mps_parent_rect(t);
-		if(pointer_x>=r.x && pointer_x<r.x+r.w && pointer_y>=r.y && pointer_y<r.y+r.h) hovered=t;
-	}
+	for(int t=SUB_TARGET_COMMIT;pointer_available && t<=SUB_TARGET_LAST;t++)
+		if(fep_rect_hit(mps_parent_rect(t),pointer_x,pointer_y)) hovered=t;
+	int rest=osk_pointer_rest_step(&sub_rest,pointer_available,hovered);
+	/* Connect starts a connection, Save writes the list, Remove server asks
+	 * to delete: on every form the frame the pointer is lost ends on Back,
+	 * the answer that changes nothing. */
+	if(lost) sub_focus=SUB_TARGET_CANCEL;
 	if(gutil_menu_pointer_focus(&sub_pointer,pointer_available,pointer_x,pointer_y,nav)
-	   && mps_parent_enabled(hovered)) { sub_focus=hovered; sub_origin=GUTIL_MENU_ORIGIN_POINTER; }
-	if(view==MPS_VIEW_EDIT_SERVER && sub_focus>=SUB_TARGET_FIELD_A
+	   && mps_parent_enabled(hovered)) sub_focus=hovered;
+	if(view==MPS_VIEW_EDIT_SERVER && (sub_focus==SUB_TARGET_FIELD_A || sub_focus==SUB_TARGET_FIELD_B)
 	   && edit_focus!=sub_focus-SUB_TARGET_FIELD_A)
 		mps_edit_server_focus(sub_focus-SUB_TARGET_FIELD_A);
 	if(nav) return;
 	if(edges&16) {
-		struct gutil_menu_decision d=gutil_menu_activate_decide((struct gutil_menu_activate_state){
-			.pressed=true, .pointer_valid=pointer_available,
-			.selection_origin=sub_origin, .hovered=hovered,
-			.hovered_enabled=mps_parent_enabled(hovered), .selected=sub_focus,
-			.selected_enabled=mps_parent_enabled(sub_focus), .selected_destructive=false});
-		sub_origin=d.selection_origin;
-		if(d.action==GUTIL_MENU_FOCUS_ONLY) {
-			sub_focus=d.target;
-			if(view==MPS_VIEW_EDIT_SERVER && sub_focus>=SUB_TARGET_FIELD_A)
-				mps_edit_server_focus(sub_focus-SUB_TARGET_FIELD_A);
-		}
-		if(d.action==GUTIL_MENU_ACTIVATE) {
+		/* THE POINTER RULE (see the Join list above): the rested control with
+		 * the pointer on screen, the D-pad focus with it off screen. */
+		int target=rest>=0 ? rest : rest==OSK_REST_DPAD ? sub_focus
+			: GUTIL_MENU_TARGET_NONE;
+		if(mps_parent_enabled(target)) {
+			sub_focus=target;
 			audio_play_ui(SOUND_RANDOM_CLICK,1.0F,1.0F);
-			if(d.target>=SUB_TARGET_FIELD_A) mps_open_field(d.target-SUB_TARGET_FIELD_A,false);
-			else if(d.target==SUB_TARGET_CANCEL) mps_return_to_main();
-			else if(view==MPS_VIEW_EDIT_NAME) mps_try_save_name();
+			if(target==SUB_TARGET_REMOVE) mps_delete_selected();
+			else if(target>=SUB_TARGET_FIELD_A) mps_open_field(target-SUB_TARGET_FIELD_A,false);
+			else if(target==SUB_TARGET_CANCEL) mps_return_to_main();
 			else if(view==MPS_VIEW_DIRECT_CONNECT) mps_try_direct_connect();
 			else mps_try_save_server();
 		}
@@ -1740,95 +2176,106 @@ static void mps_update_parent(struct screen* s, float dt) {
 	}
 	if(edges&96) mps_return_to_main();
 }
-static void mps_parent_control(int target,const char* label) {
+static void mps_form_field(int target,const char* text,const char* placeholder) {
 	struct fep_rect r=mps_parent_rect(target);
-	bool enabled=mps_parent_enabled(target), hot=enabled && sub_focus==target;
-	bool field=target>=SUB_TARGET_FIELD_A;
-	bool quiet=target==SUB_TARGET_CANCEL && !hot;
-	if(field) { fep_fill(r,37,38,35,255); fep_outline(r,mps_px(2),85,85,85,255); }
-	else if(quiet) {
-		fep_paper(r); fep_outline(r,mps_px(1),85,85,85,255);
-		fep_fill(fep_rect(r.x,r.y+r.h-mps_px(2),r.w,mps_px(2)),85,85,85,255);
-	} else fep_widget(r,hot);
-	if(hot) fep_outline(r,mps_px(2),255,255,160,255);
-	if(!enabled) fep_fill(r,0,0,0,110);
-	/* No glyph inside the button (controller UI redesign 10-31): its role
-	 * is named in the centred hint row below. */
-	int font=mps_px(field?19:18); char text[256];
-	(void)fep_text_fit(text,sizeof(text),label,font,r.w-mps_px(32));
-	int group=gutil_font_width(text,font);
-	int x=target>=SUB_TARGET_FIELD_A ? r.x+mps_px(16) : r.x+(r.w-group)/2;
-	gutil_text_rgb(x,r.y+(r.h-font)/2,text,font,!field && !quiet,
-		quiet?53:hot&&!field?255:enabled?244:160,
-		quiet?53:hot&&!field?255:enabled?244:160,
-		quiet?53:hot&&!field?160:enabled?237:160);
+	bool hot=sub_focus==target;
+	if(hot) fep_widget(r,true); else fep_fill(r,0,0,0,255);
+	int font=mps_px(16); char fit[CONFIG_MP_SERVER_ADDRESS_CAP + 4];
+	(void)fep_text_fit(fit,sizeof(fit),*text?text:placeholder,font,r.w-mps_px(20));
+	uint8_t c=*text?0xFF:0xA0;
+	gutil_text_rgb(r.x+mps_px(10),r.y+(r.h-font)/2,fit,font,hot,hot?0xFF:c,hot?0xFF:c,hot?0xA0:c);
+}
+#define MPS_FORM_TEXT 16
+static void mps_render_form(int width,int height) {
+	if(!fep_backdrop_at(width,height,FEP_BACKDROP_WASH_MENU,menu_motion_time,true)) gutil_bg();
+	bool server=view==MPS_VIEW_EDIT_SERVER;
+	struct gutil_button_bounds box=mps_bounds(mps_rect(44,90,552,326));
+	gutil_light_card(&box);
+	box=mps_bounds(mps_rect(54,100,532,28));
+	gutil_title_strip(&box,!server?"Direct connect":edit_is_new?"Add a server":"Edit server");
+	/* Wave 2 (AUDIT-A "Add a server: field labels and the two help lines are
+	 * drawn smaller than approved"): bAB2-fable-add.png draws them at the
+	 * body size, 16 (they were 14). Places unchanged: a label still ends 2
+	 * rows above its field. */
+	mps_label(56,140,MPS_FORM_TEXT,260,server?"Server name":"Server address",0,3);
+	mps_label(324,140,MPS_FORM_TEXT,260,server?"your own name for it":"needed",2,3);
+	mps_form_field(SUB_TARGET_FIELD_A,server?edit_name_buf:direct_addr_buf,
+		server?"Type a name...":"Type the address...");
+	if(server) {
+		mps_label(56,208,MPS_FORM_TEXT,260,"Server address",0,3);
+		mps_label(324,208,MPS_FORM_TEXT,260,"needed",2,3);
+		mps_form_field(SUB_TARGET_FIELD_B,edit_addr_buf,"Type the address...");
+	}
+	const char* addr=server?edit_addr_buf:direct_addr_buf;
+	bool invalid=false;
+	if(*addr) {
+		char trimmed[CONFIG_MP_SERVER_ADDRESS_CAP],host[MP_ADDRESS_HOST_CAPACITY];
+		uint16_t port;
+		screen_cworld_java_trim(addr,trimmed,sizeof(trimmed));
+		invalid=!mp_address_parse(trimmed,host,sizeof(host),&port) || !host[0];
+	}
+	int help=server?280:212;
+	if(invalid) {
+		mps_label(56,help,MPS_FORM_TEXT,528,"That address will not work.",0,3);
+		mps_label(56,help+22,MPS_FORM_TEXT,528,"It looks like 192.168.1.20 or mc.example.net",0,3);
+	} else {
+		mps_label(56,help,MPS_FORM_TEXT,528,"Ask the server owner for the address.",0,3);
+		mps_label(56,help+22,MPS_FORM_TEXT,528,"It looks like 192.168.1.20 or mc.example.net",0,3);
+	}
+	mps_plate(mps_parent_rect(SUB_TARGET_COMMIT),server?"Save server":"Connect",
+		mps_parent_enabled(SUB_TARGET_COMMIT),sub_focus==SUB_TARGET_COMMIT);
+	if(mps_form_has_remove())
+		mps_plate(mps_parent_rect(SUB_TARGET_REMOVE),"Remove server",
+			mps_parent_enabled(SUB_TARGET_REMOVE),sub_focus==SUB_TARGET_REMOVE);
+	mps_plate(mps_parent_rect(SUB_TARGET_CANCEL),"Back",true,sub_focus==SUB_TARGET_CANCEL);
+	mps_hint_row(sub_focus==SUB_TARGET_FIELD_A || sub_focus==SUB_TARGET_FIELD_B?"Type":"Select",false,false,"Back");
 }
 static void mps_render_field(int width,int height) {
-	if(!fep_backdrop(width,height,90)) gutil_bg();
-	struct fep_rect panel=mps_rect(20,16,600,448); fep_paper(panel); fep_bevel(panel);
-	const char* title=view==MPS_VIEW_EDIT_NAME?"Player name":osk.address?"Server address":"Server name";
-	mps_text(32,28,27,440,title,true);
-	char count[32]; size_t cap=osk.edit.beta_max>0?(size_t)osk.edit.beta_max:osk.edit.buf_cap-1;
-	snprintf(count,sizeof(count),"%u / %u",(unsigned)strlen(osk.edit.buf),(unsigned)cap);
-	int cf=mps_px(14); struct fep_rect right=mps_rect(608,37,0,0);
-	gutil_text_rgb(right.x-gutil_font_width(count,cf),right.y,count,cf,false,53,53,53);
-	struct fep_rect field=mps_rect(32,76,576,52);
-	fep_fill(field,25,26,23,255); fep_outline(field,mps_px(1),85,85,85,255);
-	fep_fill(fep_rect(field.x,field.y+field.h-mps_px(2),field.w,mps_px(2)),184,188,178,255);
-	int pad=mps_px(16),font=mps_px(20),cw=mps_px(2);
+	if(!fep_backdrop_at(width,height,FEP_BACKDROP_WASH_MENU,menu_motion_time,true)) gutil_bg();
+	bool name=view==MPS_VIEW_EDIT_NAME;
+	struct gutil_button_bounds box=mps_bounds(mps_rect(44,24,552,368));
+	gutil_light_card(&box);
+	box=mps_bounds(mps_rect(54,32,532,28));
+	gutil_title_strip(&box,name?"Choose a player name"
+		:osk.address?"Server address":"Server name");
+	/* "len / max": formatted when either number changes, not per frame. */
+	static char count[32]; static size_t count_len=(size_t)-1,count_cap;
+	size_t cap=osk.edit.beta_max>0?(size_t)osk.edit.beta_max:osk.edit.buf_cap-1;
+	size_t len=strlen(osk.edit.buf);
+	if(len!=count_len || cap!=count_cap) {
+		count_len=len; count_cap=cap;
+		snprintf(count,sizeof(count),"%u / %u",(unsigned)len,(unsigned)cap);
+	}
+	mps_label(380,38,16,200,count,2,0);
+	struct fep_rect field=mps_rect(56,68,528,44);
+	fep_fill(field,0,0,0,255);
+	int pad=mps_px(10),font=mps_px(16),cw=mps_px(2);
 	size_t start=osk_frontend_reveal(&osk,font,field.w-2*pad-cw);
 	int x=field.x+pad,y=field.y+(field.h-font)/2,cx=x;
 	gfx_scissor(true,(uint32_t)x,(uint32_t)field.y,(uint32_t)(field.w-2*pad),(uint32_t)field.h);
-	gutil_text_rgb(x,y,osk.edit.buf+start,font,false,244,244,237);
+	gutil_text_rgb(x,y,osk.edit.buf+start,font,false,255,255,255);
 	for(size_t i=start;i<osk.caret;i++){char ch[2]={osk.edit.buf[i],0};cx+=gutil_font_width(ch,font);}
 	fep_fill(fep_rect(cx,y,cw,font),255,255,160,255); gfx_scissor(false,0,0,0,0);
-	if(osk.address) mps_text(32,136,14,576,"Host name or IP - port optional",true);
-	else if(view==MPS_VIEW_EDIT_NAME) mps_text(32,136,14,576,"Letters, numbers and _ only. Choose your own name.",true);
-	osk_frontend_render(&osk,width,height,true);
+	const char* note="Your own name for this server.";
+	if(name) note="Use letters, numbers or an underscore.";
+	else if(osk.address && view==MPS_VIEW_EDIT_SERVER && edit_name_buf[0]) {
+		/* Formatted when the server's name changes, not per frame. */
+		static char editing[96],editing_for[sizeof(edit_name_buf)];
+		if(!editing[0] || strcmp(editing_for,edit_name_buf)) {
+			snprintf(editing_for,sizeof(editing_for),"%s",edit_name_buf);
+			snprintf(editing,sizeof(editing),"Editing the address for %s",edit_name_buf);
+		}
+		note=editing;
+	} else if(osk.address) note="It looks like 192.168.1.20 or mc.example.net";
+	mps_label(56,122,14,528,note,0,3);
+	osk_frontend_render(&osk,width,height,!name || mps_parent_valid());
 	struct input_player_frame prompts; input_prompt_frame(0,&prompts);
 	osk_frontend_hint_row(&osk,&prompts,width,height);
 }
 static void mps_render_parent(int width,int height) {
 	if(field_editor_open) mps_render_field(width,height);
-	else {
-		mps_render_main(width,height);
-		fep_fill(fep_rect(0,0,width,height),0,0,0,160);
-		struct fep_rect panel=mps_rect(70,62,500,356); fep_paper(panel); fep_bevel(panel);
-		const char* title=view==MPS_VIEW_EDIT_NAME?"Player name":view==MPS_VIEW_DIRECT_CONNECT?"Direct Connect":edit_is_new?"Add Server":"Edit Server";
-		int font=mps_px(24); struct fep_rect head=mps_rect(102,84,436,24);
-		gutil_text_rgb(head.x+(head.w-gutil_font_width(title,font))/2,head.y,title,font,false,53,53,53);
-		bool server=view==MPS_VIEW_EDIT_SERVER;
-		mps_text(104,130,14,432,view==MPS_VIEW_EDIT_NAME?"Player name":server?"Server name":"Server address",true);
-		const char* first=server?edit_name_buf:view==MPS_VIEW_EDIT_NAME?username_edit_buf:direct_addr_buf;
-		mps_parent_control(SUB_TARGET_FIELD_A,*first?first:server?"New Server":view==MPS_VIEW_EDIT_NAME?"Choose a player name":"Address and port");
-		if(server) {
-			mps_text(104,214,14,432,"Server address",true);
-			mps_parent_control(SUB_TARGET_FIELD_B,*edit_addr_buf?edit_addr_buf:"Address and port");
-		}
-		const char* hint=view==MPS_VIEW_EDIT_NAME?(join_pending?"Choose a player name to join":"Letters, numbers and _ only") : "Host name or IP - port optional";
-		bool invalid=false;
-		const char* addr=server?edit_addr_buf:direct_addr_buf;
-		if(view!=MPS_VIEW_EDIT_NAME && *addr) {
-			char trimmed[CONFIG_MP_SERVER_ADDRESS_CAP],host[MP_ADDRESS_HOST_CAPACITY];
-			uint16_t port;
-			screen_cworld_java_trim(addr,trimmed,sizeof(trimmed));
-			if(!mp_address_parse(trimmed,host,sizeof(host),&port) || !host[0]) {
-				hint="Enter a valid host name or IP and optional port"; invalid=true;
-			}
-		}
-		if(view==MPS_VIEW_EDIT_NAME && *first && !mps_username_valid(first)) {
-			hint="Use letters, numbers and _; choose your own name"; invalid=true;
-		}
-		char hint_text[128]; int hint_font=mps_px(15);
-		(void)fep_text_fit(hint_text,sizeof(hint_text),hint,hint_font,mps_px(432));
-		struct fep_rect hint_at=mps_rect(104,server?286:202,432,15);
-		gutil_text_rgb(hint_at.x,hint_at.y,hint_text,hint_font,false,
-			invalid?121:53,invalid?44:53,invalid?37:53);
-		mps_parent_control(SUB_TARGET_CANCEL,"Back");
-		mps_parent_control(SUB_TARGET_COMMIT,view==MPS_VIEW_DIRECT_CONNECT?"Connect":"Save");
-		(void)mps_footer_row(true);
-	}
-	if(pointer_available){gfx_bind_texture(&texture_pointer);gutil_texquad_rt_any(pointer_x,pointer_y,glm_rad(pointer_angle),0,0,256,256,48,48);}
+	else mps_render_form(width,height);
+	mps_draw_pointer();
 }
 static void mps_update_edit_name(struct screen* s,float dt){mps_update_parent(s,dt);}
 static void mps_update_edit_server(struct screen* s,float dt){mps_update_parent(s,dt);}
@@ -1964,14 +2411,72 @@ int screen_mps_test_ping_toctou_decide(bool done_now,
  * thing that distinguishes Quick Connect (servers[0]) from a Join on the
  * selected row. Nothing here changes state. */
 int screen_mps_test_scroll(void) {
- return (int)mps_page * mps_px(4 * 48);
+ return (int)mps_scroll * mps_px(MPS_LIST_PITCH);
 }
 size_t screen_mps_test_page(void);
-size_t screen_mps_test_page(void) { return mps_page; }
-bool screen_mps_test_options_open(void);
-bool screen_mps_test_options_open(void) { return mps_options_open; }
+size_t screen_mps_test_page(void) { return mps_scroll; }
+/* r2: the commit key's word on the open keyboard, and the frame of the
+ * reception sheet the connect card's status icon shows (1 = no answer,
+ * 2-6 = bars, 7/8 = checking). Read-only. */
+const char* screen_mps_test_editor_done_label(void);
+const char* screen_mps_test_editor_done_label(void) { return osk_frontend_done_label(&osk); }
+/* Wave 2: the sheet frames the connect card's status icon is made of, in
+ * draw order (2 on the failed card: dark bars, then the X). */
+int screen_mps_test_join_status_layers(bool failed,int frames[2]);
+int screen_mps_test_join_status_layers(bool failed,int frames[2]) {
+ return mps_join_status_layers(failed,frames);
+}
+/* Capture harness only: the Add a server form, with these field texts. */
+void screen_mps_test_show_add_form(const char* name,const char* address);
+void screen_mps_test_show_add_form(const char* name,const char* address) {
+ mps_enter_edit_server(true,0);
+ snprintf(edit_name_buf,sizeof(edit_name_buf),"%s",name?name:"");
+ snprintf(edit_addr_buf,sizeof(edit_addr_buf),"%s",address?address:"");
+}
+/* Capture harness only: the form's field keyboard open (0 name, 1 address),
+ * and the list as a save leaves it (mps_show_saved, without the disk write). */
+void screen_mps_test_open_field(int field);
+void screen_mps_test_open_field(int field) { mps_open_field(field ? 1 : 0, false); }
+void screen_mps_test_show_saved(size_t row);
+void screen_mps_test_show_saved(size_t row) {
+ if(row < server_count) mps_show_saved(row);
+}
+/* MASK (lane 2 osk_key_mask wiring): feed one character to the open editor
+ * exactly as a PC keystroke would; returns the editor's buffer after it. */
+const char* screen_mps_test_editor_feed(char c);
+const char* screen_mps_test_editor_feed(char c) {
+	(void)osk_frontend_feed_char(&osk, c);
+	return osk.edit.buf;
+}
+bool screen_mps_test_editor_refuses(char c);
+bool screen_mps_test_editor_refuses(char c) {
+	return osk.masked && osk_key_mask_refuses(&osk.mask, c);
+}
+int screen_mps_test_join_status_frame(bool failed);
+int screen_mps_test_join_status_frame(bool failed) {
+ struct mps_row_ping p=mps_join_status(failed);
+ return mps_ping_frame(&p,0.0F);
+}
+void screen_mps_test_set_row_ping(size_t row,int32_t latency_ms);
+void screen_mps_test_set_row_ping(size_t row,int32_t latency_ms) {
+ if(row>=CONFIG_MP_SERVER_LIST_MAX)return;
+ row_ping[row].state=latency_ms>=0?MPS_PING_REACHABLE:MPS_PING_UNREACHABLE;
+ row_ping[row].latency_ms=latency_ms;
+ mps_row_status_cache(row);
+}
+/* r3: how many times a MOTD line was fitted (never per frame), and a ping
+ * result stored through the product's own writer. */
+unsigned screen_mps_test_motd_fits(void);
+unsigned screen_mps_test_motd_fits(void) { return mps_motd_fits; }
+void screen_mps_test_set_row_status(size_t row,int32_t latency_ms,const char* motd,int online,int max);
+void screen_mps_test_set_row_status(size_t row,int32_t latency_ms,const char* motd,int online,int max) {
+ struct mps_ping_status st={.online=online,.max=max};
+ if(motd)snprintf(st.motd,sizeof(st.motd),"%s",motd);
+ mps_row_set_result(row,latency_ms>=0,latency_ms,motd!=NULL,&st);
+}
+
 int screen_mps_test_list_bottom(void);
-int screen_mps_test_list_bottom(void) { return mps_px(302); }
+int screen_mps_test_list_bottom(void) { return mps_px(MPS_LIST_Y + MPS_LIST_PITCH * (MPS_LIST_ROWS - 1) + 42); }
 bool screen_mps_test_target_rect(int target, struct gutil_button_bounds* out);
 bool screen_mps_test_target_rect(int target, struct gutil_button_bounds* out) {
  struct fep_rect r=mps_target_rect(target);
@@ -2037,6 +2542,8 @@ bool screen_mps_test_save_failed(void) { return mps_save_failed; }
 
 /* THE NAVIGATION HINT as the render draws it (A19) -- same pure decision,
  * same rect function, plus the two edges it must stay between. Read-only. */
+static const char* mps_nav_hint(void) { return NULL; }
+static int mps_strip_top(int width,int height) {(void)width;(void)height;return mps_px(view==MPS_VIEW_MAIN?MPS_LIST_STRIP_Y:MPS_STRIP_Y);}
 bool screen_mps_test_hint(char* text, size_t cap, int* y, int* h,
 						  int* list_bottom, int* strip_top) {
 	int width = gfx_width(), height = gfx_height();
@@ -2050,7 +2557,7 @@ bool screen_mps_test_hint(char* text, size_t cap, int* y, int* h,
 	if(h)
 		*h = r.height;
 	if(list_bottom)
-		*list_bottom = mps_px(302);
+		*list_bottom = screen_mps_test_list_bottom();
 	if(strip_top)
 		*strip_top = mps_strip_top(width, height);
 	return hint != NULL && r.width > 0;
@@ -2064,8 +2571,7 @@ bool screen_mps_test_hint(char* text, size_t cap, int* y, int* h,
 bool screen_mps_test_editor_open(void) { return field_editor_open; }
 int screen_mps_test_parent_focus(void) { return sub_focus; }
 bool screen_mps_test_parent_rect(int target, struct gutil_button_bounds* out) {
-	if(!out || view==MPS_VIEW_MAIN || target<SUB_TARGET_COMMIT || target>
-		(view==MPS_VIEW_EDIT_SERVER?SUB_TARGET_FIELD_B:SUB_TARGET_FIELD_A)) return false;
+	if(!out || view==MPS_VIEW_MAIN || !mps_parent_exists(target)) return false;
 	struct fep_rect r=mps_parent_rect(target);
 	*out=(struct gutil_button_bounds){.x=r.x,.y=r.y,.width=r.w,.height=r.h};
 	return true;

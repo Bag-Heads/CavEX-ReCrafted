@@ -196,7 +196,43 @@ def guard_interval_cases():
     print("PASS never effective after admission/completion")
 
 
+def guard_load_cases():
+    # Verbatim b51_ps1211a/death-wire.ndjson lines 39/40, including CRLF.
+    guard = b'{"event":"perf_survival_guard","clock_hz":60750000,"heartbeat_tick":2,"record":[2,1,1,0,0,160,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,899],"run_id":"b51_ps1211a_s1211"}\n'
+    assert hashlib.sha256(guard).hexdigest() == 'c8ba28d679f035fe8fa48d6319fe98b3e9f379de9cb34b71a2c6d1ad32fb07a5'
+    heartbeat = b'{"event":"heartbeat","run_id":"b51_ps1211a_s1211","profile":"perf_stress_5m","build_id":"d27379d_11.15","up_ms":848041368233,"tick":2,"wf":18.11,"gpu_ms":0.81,"vsync_ms":14.79,"ms_bfs":0.00,"ms_light":0.00,"ms_lod":0.00,"ms_build":0.01,"ms_recv":0.00,"ms_render":0.00,"ms_tick":1.62,"ms_bfs_max":0.00,"ms_light_max":0.00,"ms_lod_max":0.00,"ms_build_max":0.01,"chunks":0,"mesh_q":0,"mesh_stale":0,"mesh_trunc":0,"estk":0,"near_evict_defer":0,"srv_rt_us":0,"srv_wt_us":0,"heap_used_kb":4641,"heap_free_kb":125,"hblk":51,"htop_kb":7,"mem1_free_kb":7988,"m1k":[0,17,0,1,1,0],"mem2_free_kb":1371,"spill":0,"oom":0,"dlbad":0,"dlcall":0,"wpad":-1,"wksp":146200,"wkspT":262104,"wkspU":115912,"wkspB":1,"x":0.00,"y":0.00,"z":0.00,"rx_deg":0.00,"ry_deg":0.00,"near_radius":4,"far_view_distance":6,"fring":1,"far_missing":0,"far_missing_max":0,"far_settle_ms":0,"srv_gen_us":0,"srv_gen_cols":0,"srv_gen_backlog":0,"srv_loop_it":53,"srv_elapsed_ms":0,"srv_ticks_pend":0,"srv_partial_m":0,"srv_sleep_ms":1,"srv_far_us_max":0,"cw_set_n":3,"lw_to_admits":0,"cflood":0,"ndisp":0,"lq":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"lqd_v":3,"lqd":[0,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,0,0],"wd_main":20,"wd_srv":13,"wd_worker":1,"wd_hb_gap_max_ms":273,"world_loaded":false,"map_step":0,"map_max":0,"np_entered":0,"np_skipped":0,"np_focus":0,"np_flags":0,"np_rows":0,"map_sign":false,"smig_state":0,"smig_ms":0,"smig_regions":0,"smig_chunks":0,"smig_signs":0,"smig_expected":0,"smig_verified":0,"smig_chests":0,"smig_chests_expected":0,"smig_chests_verified":0,"smig_spawners":0,"smig_spawners_expected":0,"smig_spawners_verified":0,"save_fail_n":0,"save_fail_stage":0,"save_fail_sub":0,"save_skip_n":0,"save_idx_fb":0,"mp_state":0,"mp_gen":0,"mp_login":0,"mp_ret_kb":0,"mp_ret_n":0,"mp_ready":0,"mp_backlog":0,"mp_evt_q":0,"mp_evict":0,"mp_alloc_fail":0,"mp_reconn":0,"wl_pending":1,"wl_failed":0,"mp_rx_kb":0,"mp_end":0,"mp_end_phase":0,"mp_end_rx":0,"mp_end_reason":"","mp_dec_phase":0,"mp_dec_pkt":0,"mp_dec_have":0,"mp_dec_need":0,"mp_move_ticks":0,"mp_move_samples":0,"rpcdrop":0,"mp_adm_radius":0,"mp_resident_cols":0,"mp_backed_cols":0,"mp_backing_kb":0,"mp_backing_peak_kb":0,"mp_demotions":0,"mp_compactions":0,"mp_backing_refusals":0,"mp_ready_pending":0,"music_key":0,"music_ms":0,"music_underruns":0,"music_starts":0,"music_rejects":0,"music_dur":0,"mrs_cycles":0,"mrs_target":0,"mrs_wedge":false,"creative":false,"dlcalls":0,"tris":0,"ms_mesh_worker":0.00,"ms_mesh_worker_max":0.00,"mem2_lock_wait":0,"tel_fail":0,"tel_last_errno":0,"tel_quiesced":false,"frame_counter":34,"mem2_carve_free_kb":21381,"chunks_meshed":0,"near_missing":0,"near_mesh_pending":0,"near_missing_max":0,"near_settle_ms":0,"edit_to_visible_frames":0,"load_screen_ms":0,"player_health":160,"loading_screen":true,"perf_frames":0,"perf_max_us":0,"perf_over_30ms":0,"perf_gpu_over_16600":0,"perf_gpu_over_8000":0,"perf_invalid":0,"perf_duration_us":0,"far_storage":0,"vi_ready_max_us":0,"vi_ready_over_8000":0,"gpu_poll_late_max_us":0,"gpu_poll_late_over_8000":0,"server_time":0,"sd_trace_max_us":0,"sd_trace_over_30ms":0,"tel_drop":1,"tel_it":131,"tel_sends":22,"tel_smax_us":5122,"tel_qmax":4,"tel_hb_repl":0,"tel_wto":0,"tel_stg":0,"tel_stg_us":7000,"tel_pmax_us":272,"tel_xmax_us":1617,"tel_abd":0,"tel_pret":1,"tel_prev":8,"tel_sret":1,"srv_us":[904664,0,0,0,0,0,0,0,0,0,0],"guard_scan_us":[2635,658],"world_us":[216116,171270,106435,0,0,0,448143,1374,28,1883,2613,44786,256508,10],"worst_parts_us":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"split_live":0,"split_pending":0,"split_toggle_ms":0,"split_last_ok":-1,"d1":[1,0,0,0,0],"g1":1,"tnt_valid":1,"tnt_st":0,"tnt_bits":0,"tnt_primed_left":0,"tnt_carved":0,"tnt_pad":0,"tnt_gen":2,"tnt_tick":0,"rzv":2,"rzt":535,"rzf":0,"rza":[[0,2,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[255,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],"rze":[[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0]],"g9p_v":1,"g9p":[1,1000,1,8,133,0,133,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"cpu_clock_step_ns":872,"cpu_valid":1,"cpu_ticks":534,"cpu_srv_us":[904954,0,0,0,0,0,0,0,0,0,0],"cpu_nested_us":[0,216214,171307,8213,106450,0,0,0,0,0,448158,1604,30,1886,2616,44807,256522,17,0,0,0,18],"cpu_waits":[0,0,0,0,0,0],"cpu_main_us":9763306,"cpu_mesher_us":0,"cpu_frames":34,"cpu_preemptions_available":false,"cpu_packed_us":0,"cpu_clock_mode":3,"item_nbt_exhaustions":0,"op":0,"oph":0,"opc":8448,"opf":0,"oer":0,"orc":0,"ocy":0,"oex":0,"owu":0,"db":9,"ds":0,"dln":0,"dls":0,"dlp":0,"dlbm":3,"dlbs":0,"dlbc":0,"dlbx":0,"srv_ph":[0,248704,0,0,0,0,0,0,0,0,0,0,0,664396,0,0,40662,0,0,0,0,0,192,0],"tclk":[0,0,0,0,0,0,104,105,0,0,0,2,0,0],"server_radius":5,"mem2_carve_largest_valid":true,"mem2_carve_largest_allocatable_bytes":21888288,"paused":false,"srv_why":[0,0,0,0,27,0,0],"tks":[7,5950,0,0,0,2031,7981,1496,0,0,0,1009,2505],"fxs":[0,30,5319,0,579,0,0,0,0,3,1015028,4]}\n'
+    assert hashlib.sha256(heartbeat).hexdigest() == 'a8a5e2e761dc32052b7d138b5f160a12dffc4a67301906029fb76270f5a14879'
+    rows = [guard.decode(), heartbeat.decode()]
+    build = "d27379d_11.15"
+    manifest = check(rows, None, "b51 tick-2 loading SCOPE/DEAD excluded",
+                     expected_build=build, require_guard=True)
+    assert manifest["coverage"]["excluded_rows"] == 1
+    assert manifest["coverage"]["effective_rows"] == 0
+    wire = lambda e: json.dumps(e, separators=(",", ":")) + "\n"
+    live = dict(json.loads(heartbeat), loading_screen=False, world_loaded=True)
+    check([guard.decode(), wire(live)], "survival_guard_invalid",
+          "b51 SCOPE/DEAD on non-loading row remains fatal",
+          expected_build=build, require_guard=True)
+    # Use the actual completion gate after accepting the honest loading row.
+    with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+        out = Path(td)
+        c = collector.Collector(collector._selftest_args(
+            out, live["run_id"], "perf_stress_5m", duration=300, expected_build=build))
+        c.require_g9_evidence = True
+        for row in rows:
+            collector.ingest_telemetry_line(c, row)
+        assert not c.done, c.fail_reason
+        c.pass_("test completion")
+        assert c.failure_class == "survival_guard_invalid", c.fail_reason
+        assert c.fail_reason == "requested guard never effective after admission"
+        assert c.write_result() != 0
+        assert not (out / "PASS.json").exists()
+        assert json.loads((out / "FAIL.json").read_text())["failure_class"] == "survival_guard_invalid"
+    print("PASS b51 loading-only run never effective after admission/completion")
+
+
 def main():
+    guard_load_cases()
     if "--dg-red" in sys.argv:
         guard_interval_cases()
         return

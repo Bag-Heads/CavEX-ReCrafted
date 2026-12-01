@@ -196,7 +196,7 @@ static void free_all_entities(dict_entity_t entities) {
 
 static void init_widths(void) {
 	memset(g_width, 6, sizeof(g_width));
-	g_width[(unsigned char) ' '] = 4;
+	g_width[(unsigned char) ' '] = 3; /* gui_util space: Beta advance 4 (PARITY-TEXT) */
 }
 
 static void make_camera(struct camera* c, float x, float y, float z) {

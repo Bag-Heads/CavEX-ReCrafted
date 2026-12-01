@@ -36,6 +36,7 @@
 #include "../network/server_local_state.h" // full server state (split from server_local.h)
 #include "combat.h" /* PLAYER_EYE_HEIGHT for the player-to-cart nudge */
 #include "entity.h"
+#include "entity_local_player.h" /* STATS-PARITY r3: vehicle landing -> rider fall */
 #include "../platform/audio.h"
 #include "../graphics/gfx_settings.h"
 #include "entity_minecart.h"
@@ -498,10 +499,14 @@ static bool minecart_offrail_tick(struct entity* e, struct server_local* s) {
     entity_make_local_bbox(e, &bbox);
     bool collision_xz = false;
     static const size_t order[3] = {1, 0, 2};
+    const float move_y0 = e->pos[1]; /* STATS-PARITY r3 */
     for (int k = 0; k < 3; k++)
         entity_try_move(e, e->pos, e->vel, &bbox, order[k], &collision_xz,
                         &e->on_ground);
     e->collided_horizontally = collision_xz;
+    /* STATS-PARITY r3: moveEntity:439's updateFallState [Entity.java:419]
+     * for a client copy only (statistics; motion untouched). */
+    entity_local_player_vehicle_moved(e, (double)e->pos[1] - (double)move_y0);
     if (!e->on_ground) {                                     /* :416-420 */
         e->vel[0] *= 0.95f;
         e->vel[1] *= 0.95f;
@@ -1362,8 +1367,8 @@ static bool minecart_server_tick_body(struct entity* e, struct server_local* s) 
     // vector, which stops next tick's push-physics branch (mag(push)==0) and
     // therefore stops further decrements too -- fuel settles at exactly -1 and
     // never drifts further negative. The "largesmoke" particle spawn
-    // [740c583 :491] is a documented, deferred cosmetic (MINECART_SLICE_NOTES.md)
-    // with no simulation effect. [740c583 EntityMinecart.onUpdate:485-492]
+    // [740c583 :491] is sent to the client on this same successful roll,
+    // without any additional simulation draw. [740c583 EntityMinecart.onUpdate:485-492]
     // The roll uses its own rand -- the cart's OWN Random, not World.rand
     // (W3-s2): see minecart_entity_rng.
     /* I03 (board #8): now the cart's OWN lifetime stream, not the shared
@@ -1375,6 +1380,10 @@ static bool minecart_server_tick_body(struct entity* e, struct server_local* s) 
             e->data.minecart.push_x = 0.0f;
             e->data.minecart.push_z = 0.0f;
         }
+        server_local_send_entity(s,e,(struct client_rpc){.type=CRPC_SMOKE_PUFF,
+            .payload.smoke_puff={.effect=CLIENT_PARTICLE_LARGE_SMOKE,
+                .pos={e->pos[0],e->pos[1]+.8F,e->pos[2]}}});
+
     }
 
     /* PERFORMANCE DEVIATION: Beta has no generic rail cutoff. This must remain
@@ -1538,6 +1547,30 @@ static bool minecart_client_tick(struct entity* e) {
      * ENTITY, not "alive". The first version of this gate read it as "alive"
      * and played the roll sound only on the removal frame, i.e. NEVER: every
      * normal minecart tick returns false. Play on the frames the cart LIVES. */
+    /* Remote-server approach [740c583 EntityMinecart.onUpdate:165-194]: the
+     * hit counters decay first, then while increments remain the cart eases
+     * toward the wire target by (target - pos) / k (yaw wrapped, pitch
+     * likewise) and runs NO physics; at k == 0 the ordinary physics below
+     * resumes on the reinstalled server motion. Armed only by a remote
+     * CRPC_ENTITY_MOVE (approach_ticks + 2); the local server never arms
+     * it, so SP/split prediction is byte-unchanged. pos_old = pos is
+     * World.updateEntity's lastTickPos sample (:1288). */
+    if(gstate.remote_session && e->network_increments > 0) {
+        glm_vec3_copy(e->pos, e->pos_old);
+        glm_vec2_copy(e->orient, e->orient_old);
+        if(e->data.minecart.shake_ticks > 0)
+            e->data.minecart.shake_ticks--;
+        if(e->data.minecart.damage_taken > 0)
+            e->data.minecart.damage_taken--;
+        /* apply_look=false: the helper wraps yaw in DEGREES (mob/player
+         * frame) while a cart's orient is radians, and no wire look is ever
+         * routed to a cart (MOVE rebases network_orient = orient), so the
+         * look half would be a unit-mismatched no-op. Position only. */
+        entity_network_approach_tick(e, false);
+        minecart_roll_sound(e);
+        minecart_inside_sound(e);
+        return false;
+    }
     int32_t current_input = e->data.minecart.pending_throttle;
     if(e->data.minecart.replay_throttle != 0) {
         /* Corrections arrive in clin_update before the entity pass. Consume the
@@ -1750,8 +1783,13 @@ static size_t getBoundingBox(const struct entity *e, struct AABB *out) {
 
 // entity_minecart.c (of waar je onRightClick staat)
 
-static bool onRightClick(struct entity* e) {
-	assert(e);
+/* MINECART-P2: the client ride intent for ONE local session (the host's
+ * players[0] or the split guest's players[1]); the session owns the ride
+ * transaction and its local player is the predicted occupant. The host's
+ * onRightClick below is this with players[0], unchanged. */
+bool entity_minecart_ride_intent_for(struct entity* e,
+	struct client_session* session) {
+	assert(e && session);
 
 	/* Type 1 (chest) and type 2 (furnace) carts do not mount -- Beta's
 	 * interact() branches entirely differently for them (displayGUIChest /
@@ -1766,7 +1804,7 @@ static bool onRightClick(struct entity* e) {
 	if(e->data.minecart.minecart_type != 0)
 		return false;
 
-	struct entity* player = gstate.players[0].local_player;
+	struct entity* player = session->local_player;
 	if(!player) return false;
 
 	/* Preserve the existing ownership rule: an occupied cart belonging to a
@@ -1784,14 +1822,14 @@ static bool onRightClick(struct entity* e) {
 
 	/* Set up the centralized ride state. input_epoch is filled by the
 	 * send logic in clin_update which has access to s_last_input_epoch. */
-	gstate.players[0].ride.target_id = e->id;
-	gstate.players[0].ride.next_request_seq++;
-	if(gstate.players[0].ride.next_request_seq == 0)
-		gstate.players[0].ride.next_request_seq = 1;
-	gstate.players[0].ride.pending_request_seq = gstate.players[0].ride.next_request_seq;
-	gstate.players[0].ride.desired_occupied = desired;
-	gstate.players[0].ride.send_dirty = true;
-	gstate.players[0].ride.pending = true;
+	session->ride.target_id = e->id;
+	session->ride.next_request_seq++;
+	if(session->ride.next_request_seq == 0)
+		session->ride.next_request_seq = 1;
+	session->ride.pending_request_seq = session->ride.next_request_seq;
+	session->ride.desired_occupied = desired;
+	session->ride.send_dirty = true;
+	session->ride.pending = true;
 
 	/* Optimistic local prediction for immediate feel on a Wii. The
 	 * authoritative reply will correct this if the server disagrees. */
@@ -1815,8 +1853,8 @@ static bool onRightClick(struct entity* e) {
 			player->pos[1] = floor_y;
 		if(player->pos_old[1] < floor_y)
 			player->pos_old[1] = floor_y;
-		gstate.players[0].ride.exit_floor_y = floor_y;
-		gstate.players[0].ride.exit_lift_pending = true;
+		session->ride.exit_floor_y = floor_y;
+		session->ride.exit_lift_pending = true;
 		/* Lifecycle criterion 12: explicitly set
 		 * exit_repin_eligible=false on dismount authoring. It may be set
 		 * true only by a future reconciliation path that actually moves the
@@ -1824,11 +1862,16 @@ static bool onRightClick(struct entity* e) {
 		 * With the follow/snapshot guards that should normally never
 		 * happen in production -- the positive handler is exercised by
 		 * a fixture that drives the explicit latch/move. */
-		gstate.players[0].ride.exit_repin_eligible = false;
+		session->ride.exit_repin_eligible = false;
 		e->rightClickText = "Ride";
 	}
 
 	return true;
+}
+
+static bool onRightClick(struct entity* e) {
+	assert(e);
+	return entity_minecart_ride_intent_for(e, &gstate.players[0]);
 }
 
 static bool onLeftClick(struct entity *e) {
@@ -1889,6 +1932,14 @@ void entity_minecart(uint32_t id, struct entity* e, bool server, void* world) {
      * odometer must start at zero, not at recycled heap bytes -- a garbage
      * float here (or NaN) makes the first moving tick misfire or go silent. */
     e->data.minecart.roll_dist = 0.0f;
+    glm_vec3_zero(e->data.minecart.net_vel); /* no Packet28 seen yet */
+    /* Client carts are plain malloc (clin_entity_spawn_alloc) and the cart
+     * spawn never calls teleport, the only other writer of these fields. The
+     * client tick now READS network_increments, so recycled heap here would
+     * send a single-player cart into the remote approach branch. */
+    e->network_increments = 0;
+    glm_vec3_zero(e->network_pos);
+    glm_vec2_zero(e->network_orient);
     /* Same malloc trap again: break-state must start clean or a fresh cart can
      * spawn pre-shaken or pre-damaged from recycled heap. This block belongs
      * in the constructor -- it previously sat in minecart_roll_sound's parked

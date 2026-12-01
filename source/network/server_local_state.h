@@ -610,11 +610,21 @@ struct server_local {
 		uint8_t slot;          /* the admission world's slot */
 		bool admitted_world;   /* this Join brought that world up */
 		uint16_t wait_ticks;
-		uint32_t timed_out_id; /* the last RESERVE that timed out: a late OK
-		                        * for exactly it is RELEASEd */
-		uint8_t timed_out_slot;
-		/* Latest-timeout OK plus the already-pending Join may both need
-		 * cleanup. No new Join starts while either known ticket is held. */
+		/* JOIN-BOUND (Fable escalation): EXACT ownership -- ONE live
+		 * capacity request. flight_id is the one RESERVE sent and not yet
+		 * answered (the pending Join's own, or one whose Join was cancelled
+		 * or timed out). While it is set NO new RESERVE is sent: a Retry
+		 * waits for this answer inside its own budget. It is cleared only
+		 * by its own answer -- which always comes, because the client keeps
+		 * and re-offers a reply the transport refuses (client_admission.c
+		 * join_reply_offer). An OK nobody waits for is RELEASEd. request_id
+		 * is the pending Join's own RESERVE (0 = not sent yet: it waits for
+		 * flight_id or for a cleanup slot). */
+		uint32_t flight_id;
+		uint16_t flight_ticks; /* updates since flight_id was sent (log) */
+		/* A grant nobody waits for whose RELEASE the transfer queue could
+		 * not take. One request is live, so one grant at a time can need a
+		 * slot, and no RESERVE is sent while a slot is held. */
 		uint32_t cleanup_ticket[2];
 	} guest_join_cap;
 	/* residency-1005/6 R2: a confirmed Join whose body's own column is not
@@ -628,7 +638,18 @@ struct server_local {
 	struct {
 		uint16_t wait_ticks;
 		bool armed, failed;
+		/* JOIN-BOUND: the last refusal seen (enum local_guest_join_reason);
+		 * the failure reports it. Never resets the count. */
+		uint8_t reason;
+		/* JOIN-BOUND: the JOIN_LOADING_FAILED notice is still owed (the
+		 * queue was full on the failing update); retried nonblocking. */
+		bool notice_owed;
 	} guest_join_wait;
+	/* JOIN-BOUND (Fable escalation): the ticket of the newest guest request
+	 * the client sent -- the one ticket it can still hold (it has one at a
+	 * time). With guest_ticket and guest_join_cap.join_ticket these are the
+	 * LIVE tickets whose parked status is never retired (clin_rpc_post_status). */
+	uint64_t guest_live_ticket;
 	uint64_t guest_respawn_generation;
 	/* Exact admitted Overworld generation for this respawn. Never infer the
 	 * target from the dead actor's still-bound world after preflight. */
@@ -696,6 +717,18 @@ struct server_local {
 	// gameplay RPC belongs to the old/ambiguous epoch and simulation is suspended.
 	uint32_t input_epoch_counter;
 	uint32_t input_ack_pending;
+	/* Menu world entry only, rearmed for each load in this boot and cleared
+	 * at its first input handoff. Portal/death barriers do not rearm it. */
+	bool world_entry_pending;
+	/* Spawn probes may spend the refusal budget before WORLD_RESET. A
+	 * terminal card is allowed only once that reset is queued. */
+	bool world_entry_reset_queued;
+	/* Runtime warnings survive dimension-world teardown, until a menu load. */
+	struct server_chunk_load_notice {
+		w_coord_t x, z;
+		enum world_dim dimension;
+		struct server_chunk_load_notice* next;
+	}* chunk_load_notices;
 	uint8_t input_handoff_retry_count;
 	uint8_t input_handoff_clean_ticks;
 	/* Nonzero from an accepted stable-world SRPC_STREAM_RECOVER through its
@@ -1627,6 +1660,23 @@ struct server_local {
 	 * let startup recovery complete the already-durable PREPARED plan. */
 	bool death_drop_recover_from_disk;
 	size_t death_drop_transfer_index;
+	/* NETHER-DEATH-CKPT: the world the death transaction's drops belong to,
+	 * captured (slot + generation) at the Respawn press. Slot 0 is the legacy
+	 * routed-world death; a slot-1 Nether death runs the same transaction on
+	 * its own world and then rehomes the host, both worlds staying resident.
+	 * death_slot_attempts bounds that route's automatic retries (named
+	 * failures, then the no-save terminal); death_slot_resume: PREPARED was
+	 * published without a proven sync and nothing has moved yet -- the
+	 * deferred step re-stores it, then runs the live transfer. */
+	uint32_t death_drop_generation;
+	uint8_t death_drop_slot;
+	uint8_t death_slot_attempts;
+	bool death_slot_resume;
+	/* R2: the press owns the death; the preparation (plan, prepare
+	 * checkpoint, PREPARED) has not succeeded yet and is retried, bounded. */
+	bool death_slot_preparing;
+	bool death_slot_keep_bed; /* the resume's respawn plan (the press's) */
+	double death_slot_plan[3];
 	/* Monotonic death-transaction id counter (bug-hunt D6): highest id ever
 	 * ISSUED for this world, mirrored from/persisted to level.dat
 	 * (LEVEL_CAVEWII_DEATH_TX_COUNTER) BEFORE the id is used, so region-file
@@ -2036,6 +2086,10 @@ struct server_local {
 	bool a2w_host_presentation;
 	bool a2w_guest_presentation;
 	uint32_t a2w_host_marker_wait;
+	/* SPLIT-DEATH-FREEZE: the pending host marker closes a death (the
+	 * replacement body joined the live Overworld, server_local.c
+	 * server_local_death_rehome_host): its handoff carries fresh_body. */
+	bool a2w_host_marker_fresh_body;
 	uint32_t a2w_sent[SERVER_LOCAL_WORLD_SLOTS];	 /* columns streamed */
 	uint32_t a2w_evicted[SERVER_LOCAL_WORLD_SLOTS]; /* columns evicted */
 };
@@ -2302,8 +2356,18 @@ static inline struct piston_moving_owner server_world_piston_owner(
 			 : (struct piston_moving_owner) {0, 0};
 }
 
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+/* MAPFILL S2 r3 tests: run the PC fixture at the Wii's radii (single 5,
+ * split 4) so a held map really out-reaches walking. 0 = platform default. */
+extern int server_local_test_view_radius_override;
+#endif
 static inline int server_local_view_radius(const struct server_local* s) {
 	int r = MAX_VIEW_DISTANCE;
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+	if(server_local_test_view_radius_override > 0
+	   && server_local_test_view_radius_override < r)
+		r = server_local_test_view_radius_override;
+#endif
 	/* The two-world backing budget can hold two radius-four rings plus 14
 	 * transfer columns. Keep the configured dial for 1..4; 0/full and larger
 	 * values resolve to four only while that opt-in mode is active. */
@@ -2318,5 +2382,8 @@ static inline int server_local_view_radius(const struct server_local* s) {
 		r = s->split_view_radius;
 	return r > MAX_VIEW_DISTANCE ? MAX_VIEW_DISTANCE : r;
 }
+
+/* Aggregate verified chunk recovery notices after the loading episode settles. */
+void server_local_recovery_notice(struct server_local* s);
 
 #endif

@@ -1,0 +1,16 @@
+{"event":"split_recovery","seq":2,"phase":"p0","marker":"block_placed","ms":14104,"corr":0,"ok":true,"i":0,"x":1,"y":4,"z":9,"id":3,"meta":0,"run_id":"p6_s4b_s12345"}
+{"event":"split_recovery","seq":3,"phase":"p0","marker":"block_placed","ms":14156,"corr":0,"ok":true,"i":1,"x":-1,"y":4,"z":9,"id":3,"meta":0,"run_id":"p6_s4b_s12345"}
+{"event":"split_recovery","seq":4,"phase":"p0","marker":"block_placed","ms":14206,"corr":0,"ok":true,"i":2,"x":1,"y":4,"z":1,"id":3,"meta":0,"run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit","seq":1,"marker":"portal_lit","up_ms":33917,"tick":360,"remaining_ticks":2,"ok":true,"guest_outside":true,"run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit","seq":2,"marker":"dwell_trigger","up_ms":37817,"tick":438,"remaining_ticks":2,"ok":true,"observed_remaining":2,"run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit","seq":3,"marker":"confirm_sent","up_ms":37818,"tick":438,"remaining_ticks":2,"ok":true,"run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit","seq":4,"marker":"quit_requested","up_ms":37833,"tick":438,"remaining_ticks":2,"ok":true,"production_srpc":true,"run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit_server","marker":"unload_seen","seq":1,"up_ms":37855,"tick":439,"switch":"not_begun","switch_begin_up_ms":0,"request_id":null,"run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit","seq":5,"marker":"race_unload_first","up_ms":38599,"tick":439,"remaining_ticks":2,"ok":true,"switch_started":false,"run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit","seq":6,"marker":"save_settled","up_ms":38600,"tick":439,"remaining_ticks":2,"ok":true,"world_unloaded":true,"run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit","seq":7,"marker":"title_entered","up_ms":38615,"tick":439,"remaining_ticks":2,"ok":true,"after_settle":true,"run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit","seq":8,"marker":"reload_verified","up_ms":41952,"tick":439,"remaining_ticks":2,"ok":true,"host_inventory_match":true,"blocks_match":true,"position_match":true,"region_intact":true,"run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit","seq":9,"marker":"guest_rejoined","up_ms":42187,"tick":443,"remaining_ticks":2,"ok":true,"guest_inventory_match":true,"guest_phase":"ACTIVE","run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit","seq":10,"marker":"fail","up_ms":42189,"tick":443,"remaining_ticks":2,"ok":false,"reason":"race_not_reached","run_id":"p6_s4b_s12345"}
+{"event":"split_portal_quit","seq":11,"marker":"run_summary","up_ms":42189,"tick":443,"remaining_ticks":2,"ok":true,"winning_leg":-1,"run_id":"p6_s4b_s12345"}
+{"event":"profile_done","run_id":"p6_s4b_s12345","profile":"split_portal_quit_4m","status":"race_not_reached"}

@@ -5,10 +5,48 @@
 */
 
 #include "hw_run.h"
+#include "test_profiles.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Main-thread rig-only settings for drivers whose existing arm hooks carry no
+ * hw_run_config. Published only after a complete successful parse. */
+static int s_soak_seconds;
+static uint32_t s_soak_run_offset_ms = UINT32_MAX;
+static enum hw_run_profile s_soak_profile;
+int hw_run_soak_seconds(void) { return s_soak_seconds; }
+
+bool hw_run_npj_emit_queue(struct hw_run_npj_emit* q, const char* line) {
+	if(q->failure) return false;
+	size_t n = line ? strlen(line) : 0;
+	if(n >= sizeof q->lines[0]) q->failure = "telemetry_oversize";
+	else if(!n || line[n - 1] != '}') q->failure = "telemetry_invalid";
+	else if(q->count == 4) q->failure = "telemetry_pending_overflow";
+	if(q->failure) return false;
+	memcpy(q->lines[q->count++], line, n + 1);
+	return true;
+}
+
+bool hw_run_npj_emit_pump(struct hw_run_npj_emit* q, uint32_t now_ms,
+	const char* (*emit)(const char*)) {
+	if(q->failure) return false;
+	while(q->next < q->count) {
+		const char* reason = emit(q->lines[q->next]);
+		if(reason) {
+			if(strcmp(reason, "telemetry_ring_full")) q->failure = reason;
+			else if(q->waiting && now_ms - q->since_ms >= 10000u)
+				q->failure = "telemetry_ring_full_timeout";
+			else if(!q->waiting) { q->waiting = true; q->since_ms = now_ms; }
+			return false;
+		}
+		q->next++;
+	}
+	q->count = q->next = 0;
+	q->waiting = false;
+	return true;
+}
 
 bool hw_run_periodic_sd_trace(const struct hw_run_config* cfg) {
 	if(!cfg || !cfg->enabled)
@@ -26,12 +64,21 @@ bool hw_run_periodic_sd_trace(const struct hw_run_config* cfg) {
 		case HW_RUN_PROFILE_SPLIT_RECOVERY_6M:
 		case HW_RUN_PROFILE_SPLIT_PORTAL_QUIT_4M:
 		case HW_RUN_PROFILE_SPLIT_DIMS_6M:
+		case HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M:
 		case HW_RUN_PROFILE_HOST_VEHICLE_SMOKE_8M:
 		/* Same strict tel_drop==0 evidence profile as the vehicle smoke: the
 		 * sender must not stall on SD trace writes during the boot burst. */
 		case HW_RUN_PROFILE_SPLIT_OFFER_PISTON_2M:
 		case HW_RUN_PROFILE_PERF_STRESS_5M:
 		case HW_RUN_PROFILE_MP_LAN_WALK_10M:
+#if CW_TEST_PROFILES
+		/* SPLITMENU-PERF: a frame-time measurement; an SD trace write would
+		 * be inside the frames it reports. */
+		case HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M:
+		/* GUEST-RESPAWN-PROFILE: the same strict split evidence profile as
+		 * split_nether_death_3m. */
+		case HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M:
+#endif
 			return false;
 		default:
 			return true;
@@ -49,17 +96,31 @@ static void copy_text(char* dst, size_t dst_size, const char* src) {
 void hw_run_config_init(struct hw_run_config* cfg) {
 	if(!cfg)
 		return;
+	s_soak_seconds = 0;
+	s_soak_run_offset_ms = UINT32_MAX;
 	memset(cfg, 0, sizeof(*cfg));
 	cfg->profile = HW_RUN_PROFILE_FAR_IDLE_2M;
 	copy_text(cfg->profile_name, sizeof(cfg->profile_name),
 			  hw_run_profile_name(cfg->profile));
 	copy_text(cfg->run_id, sizeof(cfg->run_id), "manual");
 	cfg->telemetry_port = 39017;
+	cfg->npj_cancel_at = -1;
+	cfg->npj_play_seconds = 300;
 	cfg->far_view_distance = -1;
 	cfg->far_storage = HW_RUN_FAR_STORAGE_UNSET;
 	cfg->far_send_near_owed = -1; // config "lod.far_send_near_owed" stays in control
 	hw_run_apply_profile(cfg, cfg->profile);
 	cfg->enabled = false;
+}
+
+bool hw_run_profile_in_build(enum hw_run_profile profile) {
+#if CW_TEST_PROFILES
+	(void)profile;
+	return true;
+#else
+	return profile != HW_RUN_PROFILE_HOST_VEHICLE_SMOKE_8M
+		&& profile != HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M;
+#endif
 }
 
 const char* hw_run_profile_name(enum hw_run_profile profile) {
@@ -97,6 +158,13 @@ const char* hw_run_profile_name(enum hw_run_profile profile) {
 		case HW_RUN_PROFILE_SPLIT_OFFER_PISTON_2M: return "split_offer_piston_2m";
 		case HW_RUN_PROFILE_WORLD_COPY_CONVERT: return "world_copy_convert";
 		case HW_RUN_PROFILE_SAVE_RELOAD_3M: return "save_reload_3m";
+		case HW_RUN_PROFILE_NEW_PLAYER_JOURNEY: return "new_player_journey";
+		case HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M: return "split_nether_death_3m";
+#if CW_TEST_PROFILES
+		case HW_RUN_PROFILE_PICKUP_RELOAD_3M: return "pickup_reload_3m";
+		case HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M: return "split_menus_perf_5m";
+		case HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M: return "split_guest_respawn_3m";
+#endif
 		default: return "far_idle_2m";
 	}
 }
@@ -111,12 +179,70 @@ const char* hw_run_vehicle_kind_name(enum hw_run_vehicle_kind kind) {
 }
 
 bool hw_run_profile_forces_peaceful(enum hw_run_profile profile) {
-	return profile == HW_RUN_PROFILE_SPLIT_DIMS_6M;
+	/* split_nether_death_3m: only the scripted lethal call may kill. */
+	return profile == HW_RUN_PROFILE_SPLIT_DIMS_6M
+		|| profile == HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M
+#if CW_TEST_PROFILES
+		/* GUEST-RESPAWN-PROFILE: the same rule for the guest */
+		|| profile == HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M
+#endif
+		;
+}
+
+int hw_run_split_dims_order(int config_value) {
+	return config_value == 1 ? 1 : 0;
+}
+
+enum hw_split_dims_leg hw_run_split_dims_first_leg(int order) {
+	return hw_run_split_dims_order(order) == 1 ? HW_SPLIT_DIMS_LEG_HOST_STEP_OUT
+		: HW_SPLIT_DIMS_LEG_GUEST_CLEAR;
+}
+
+enum hw_split_dims_leg hw_run_split_dims_next_leg(int order,
+	enum hw_split_dims_leg leg) {
+	if(hw_run_split_dims_order(order) == 1) {
+		switch(leg) {
+			case HW_SPLIT_DIMS_LEG_HOST_STEP_OUT: return HW_SPLIT_DIMS_LEG_GUEST_CLEAR;
+			case HW_SPLIT_DIMS_LEG_GUEST_CLEAR: return HW_SPLIT_DIMS_LEG_GUEST_CROSS;
+			case HW_SPLIT_DIMS_LEG_GUEST_CROSS: return HW_SPLIT_DIMS_LEG_HOST_FOLLOW;
+			case HW_SPLIT_DIMS_LEG_HOST_FOLLOW: return HW_SPLIT_DIMS_LEG_GUEST_RETURN;
+			case HW_SPLIT_DIMS_LEG_GUEST_RETURN: return HW_SPLIT_DIMS_LEG_HOST_RETURN;
+			case HW_SPLIT_DIMS_LEG_HOST_RETURN: return HW_SPLIT_DIMS_LEG_GUEST_RECROSS;
+			default: return HW_SPLIT_DIMS_LEG_DONE;
+		}
+	}
+	switch(leg) {
+		case HW_SPLIT_DIMS_LEG_GUEST_CLEAR: return HW_SPLIT_DIMS_LEG_HOST_TRIP;
+		case HW_SPLIT_DIMS_LEG_HOST_TRIP: return HW_SPLIT_DIMS_LEG_GUEST_CROSS;
+		default: return HW_SPLIT_DIMS_LEG_DONE;
+	}
+}
+
+bool hw_run_split_dims_leg_guest(enum hw_split_dims_leg leg) {
+	return leg == HW_SPLIT_DIMS_LEG_GUEST_CLEAR
+		|| leg == HW_SPLIT_DIMS_LEG_GUEST_CROSS
+		|| leg == HW_SPLIT_DIMS_LEG_GUEST_RETURN
+		|| leg == HW_SPLIT_DIMS_LEG_GUEST_RECROSS;
+}
+
+bool hw_run_split_dims_leg_travels(enum hw_split_dims_leg leg) {
+	return leg != HW_SPLIT_DIMS_LEG_HOST_STEP_OUT
+		&& leg != HW_SPLIT_DIMS_LEG_GUEST_CLEAR
+		&& leg != HW_SPLIT_DIMS_LEG_DONE;
+}
+
+bool hw_run_split_dims_host_may_return(int order, enum hw_split_dims_leg leg) {
+	return hw_run_split_dims_order(order) != 1
+		|| leg >= HW_SPLIT_DIMS_LEG_HOST_RETURN;
 }
 
 bool hw_run_profile_from_name(const char* name, enum hw_run_profile* out) {
 	if(!name || !out)
 		return false;
+	if(strcmp(name, "new_player_journey") == 0) {
+		*out = HW_RUN_PROFILE_NEW_PLAYER_JOURNEY;
+		return true;
+	}
 	if(strcmp(name, "heartbeat_selftest") == 0) {
 		*out = HW_RUN_PROFILE_HEARTBEAT_SELFTEST;
 		return true;
@@ -224,6 +350,11 @@ bool hw_run_profile_from_name(const char* name, enum hw_run_profile* out) {
 		*out = HW_RUN_PROFILE_SPLIT_DIMS_6M;
 		return true;
 	}
+	/* No short alias: the harness and the collector spell it in full. */
+	if(strcmp(name, "split_nether_death_3m") == 0) {
+		*out = HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M;
+		return true;
+	}
 	if(strcmp(name, "mob_motion_2m") == 0 || strcmp(name, "mob_motion") == 0) {
 		*out = HW_RUN_PROFILE_MOB_MOTION_2M;
 		return true;
@@ -239,6 +370,23 @@ bool hw_run_profile_from_name(const char* name, enum hw_run_profile* out) {
 		*out = HW_RUN_PROFILE_SAVE_RELOAD_3M;
 		return true;
 	}
+#if CW_TEST_PROFILES
+	/* PICKUP-WII-ROW: test-profile builds only; no short alias. */
+	if(strcmp(name, "pickup_reload_3m") == 0) {
+		*out = HW_RUN_PROFILE_PICKUP_RELOAD_3M;
+		return true;
+	}
+	/* SPLITMENU-PERF: test-profile builds only; no short alias. */
+	if(strcmp(name, "split_menus_perf_5m") == 0) {
+		*out = HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M;
+		return true;
+	}
+	/* GUEST-RESPAWN-PROFILE: test-profile builds only; no short alias. */
+	if(strcmp(name, "split_guest_respawn_3m") == 0) {
+		*out = HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M;
+		return true;
+	}
+#endif
 	if(strcmp(name, "world_copy_convert") == 0) {
 		*out = HW_RUN_PROFILE_WORLD_COPY_CONVERT;
 		return true;
@@ -331,6 +479,24 @@ void hw_run_apply_profile(struct hw_run_config* cfg, enum hw_run_profile profile
 	cfg->auto_exit_grace_seconds = 5.0F;
 
 	switch(profile) {
+		case HW_RUN_PROFILE_NEW_PLAYER_JOURNEY:
+			cfg->duration_seconds = 1800;
+			cfg->autoload_new = false;
+			cfg->autoload_name[0] = '\0';
+			cfg->driver_owns_completion = true;
+			cfg->force_overlay = false; /* hotbar scroll must keep its player role */
+			cfg->far_view_distance = -1;
+			cfg->seed_set = cfg->seed_from_profile = true;
+			cfg->seed = 12345;
+			break;
+#if CW_TEST_PROFILES
+		/* PICKUP-WII-ROW: pickup_reload_3m shares heartbeat_selftest's world
+		 * (superflat Overworld, no far ring, the ordinary "+new" autoload or
+		 * the staged --cw-autoload-name) and adds no code here; its run
+		 * length is always staged (--cw-duration: cut leg 360 s, reload leg
+		 * 90 s, tools/stage_wii_dol.ps1), the collector ends the cut leg. */
+		case HW_RUN_PROFILE_PICKUP_RELOAD_3M:
+#endif
 		case HW_RUN_PROFILE_HEARTBEAT_SELFTEST:
 			cfg->duration_seconds = 60;
 			cfg->superflat = true;
@@ -508,6 +674,24 @@ void hw_run_apply_profile(struct hw_run_config* cfg, enum hw_run_profile profile
 		 * main.c split_dims_host_step, collector SplitDimsEvidence. */
 		case HW_RUN_PROFILE_SPLIT_DIMS_6M:
 			cfg->duration_seconds = 360;
+			cfg->split_guest = true;
+			cfg->split_guest_walk = true;
+			cfg->split_guest_yaw_deg = 0;
+			cfg->superflat = true;
+			cfg->force_overworld = true;
+			if(!cfg->seed_set) {
+				cfg->seed_set = true;
+				cfg->seed_from_profile = true;
+				cfg->seed = 12345;
+			}
+			break;
+		/* NETHER-DEATH-PROFILE: split_dims_6m's fixture (two real bodies,
+		 * superflat Overworld, seed 12345, guest-first portal travel forced by
+		 * main.c), no anchor observer; the death driver owns completion (its
+		 * own 170 s cap fires inside this 180 s window). */
+		case HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M:
+			cfg->duration_seconds = 180;
+			cfg->driver_owns_completion = true;
 			cfg->split_guest = true;
 			cfg->split_guest_walk = true;
 			cfg->split_guest_yaw_deg = 0;
@@ -858,6 +1042,56 @@ void hw_run_apply_profile(struct hw_run_config* cfg, enum hw_run_profile profile
 			cfg->world_copy_convert = true;
 			cfg->far_view_distance = -1;
 			break;
+#if CW_TEST_PROFILES
+		/* SPLITMENU-PERF (split_menus_perf_script.h): the driver makes its
+		 * own world from the title (no autoload, so no "+new" junk world
+		 * races its create) and owns completion; its 290 s cap fires inside
+		 * this 300 s window. Superflat Overworld keeps the server's container
+		 * fixture on a known floor (-Set debug.smp_terrain=1 asks main for
+		 * ordinary terrain instead). The guest is armed; the driver holds its
+		 * auto-join back until the full-screen half is done. force_overlay
+		 * is OFF: the forced F3 text would be drawn in every measured frame.
+		 * far_view_distance stays -1: the card's config decides, as it does
+		 * for a player. */
+		case HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M:
+			cfg->duration_seconds = 300;
+			cfg->driver_owns_completion = true;
+			cfg->autoload_new = false;
+			cfg->autoload_name[0] = '\0';
+			cfg->superflat = true;
+			cfg->force_overworld = true;
+			cfg->force_overlay = false;
+			cfg->split_guest = true;
+			cfg->far_view_distance = -1;
+			if(!cfg->seed_set) {
+				cfg->seed_set = true;
+				cfg->seed_from_profile = true;
+				cfg->seed = 12345;
+			}
+			break;
+		/* GUEST-RESPAWN-PROFILE (split_guest_respawn_script.h): two real
+		 * bodies standing in an ordinary generated Overworld (not superflat:
+		 * the hands-on world), seed 12345, the ordinary "+new" autoload, the
+		 * guest auto-joined and NOT walked, no host walk. The driver owns
+		 * completion (its own 170 s cap fires inside this 180 s window) and
+		 * holds the auto-join back only between its Leave and its Join. */
+		case HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M:
+			cfg->duration_seconds = 180;
+			cfg->driver_owns_completion = true;
+			cfg->split_guest = true;
+			cfg->force_overworld = true;
+			if(!cfg->seed_set) {
+				cfg->seed_set = true;
+				cfg->seed_from_profile = true;
+				cfg->seed = 12345;
+			}
+			break;
+#else
+		/* CW_TEST_PROFILES=0: not a name in this build (hw_run_profile_from_
+		 * name), so never reached; listed so the switch stays complete. */
+		case HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M:
+			break;
+#endif
 		case HW_RUN_PROFILE_SAVE_RELOAD_3M:
 			// SPEC R12: title -> fresh seeded world (the dialog's create
 			// entry, no autoload so the named-autoload latch stays free for
@@ -1076,6 +1310,9 @@ bool hw_run_parse_args(struct hw_run_config* cfg, int argc, char** argv,
 	bool mp_username_requested = false;
 	const char* mp_username_value = NULL;
 	bool wcc_variant_requested = false;
+	bool npj_requested = false;
+	int soak_minutes = 0;
+	int explicit_duration = 0;
 	int wcc_variant_value = 0;
 	const char* wcc_root_value = NULL;
 	bool portal_remaining_requested = false;
@@ -1149,8 +1386,66 @@ bool hw_run_parse_args(struct hw_run_config* cfg, int argc, char** argv,
 					snprintf(err, err_size, "unknown --cw-profile '%s'", name);
 				return parse_fail(cfg);
 			}
+			/* CW_TEST_PROFILES=0: a known profile whose driver is not
+			 * linked fails the parse explicitly instead of running inert. */
+			if(!hw_run_profile_in_build(p)) {
+				if(err && err_size)
+					snprintf(err, err_size,
+							 "--cw-profile '%s': profile not in this build "
+							 "(CW_TEST_PROFILES=0)", name);
+				return parse_fail(cfg);
+			}
 			hw_run_apply_profile(cfg, p);
 			cfg->enabled = true;
+		} else if(strcmp(arg, "--cw-npj") == 0) {
+			if(!need_value(i, argc, arg, err, err_size)) return parse_fail(cfg);
+			const char* kv = argv[++i];
+			npj_requested = true;
+			if(strcmp(kv, "world=new") == 0 || strcmp(kv, "world=tutorial") == 0) {
+				cfg->npj_new_world = strcmp(kv, "world=new") == 0;
+				cfg->npj_open_world[0] = 0;
+			} else if(strncmp(kv, "world=open:", 11) == 0) {
+				const char* name = kv + 11;
+				size_t n = strlen(name);
+				bool valid = n > 0 && n < sizeof cfg->npj_open_world && name[0] != '.';
+				/* One visible FAT directory leaf, also representable by the
+				 * runners' comma-separated Journey option and JSON witness. */
+				for(size_t k = 0; valid && k < n; k++) {
+					unsigned char c = (unsigned char)name[k];
+					if(c < 32 || c > 126 || strchr("/\\:*?\"<>|,", c)) valid = false;
+				}
+				if(valid && (name[n - 1] == '.' || name[n - 1] == ' ')) valid = false;
+				if(!valid) {
+					if(err && err_size) snprintf(err, err_size, "invalid journey world directory");
+					return parse_fail(cfg);
+				}
+				copy_text(cfg->npj_open_world, sizeof cfg->npj_open_world, name);
+				cfg->npj_new_world = false;
+			}
+			else if(strcmp(kv, "allow_tutorial=1") == 0) cfg->npj_allow_tutorial = true;
+			else if(strcmp(kv, "allow_tutorial=0") == 0) cfg->npj_allow_tutorial = false;
+			else if(strcmp(kv, "jar=present") == 0) cfg->npj_jar = 1;
+			else if(strcmp(kv, "jar=absent") == 0) cfg->npj_jar = 2;
+			else if(strcmp(kv, "power_quit=1") == 0) cfg->npj_power_quit = true;
+			else if(strcmp(kv, "power_quit=0") == 0) cfg->npj_power_quit = false;
+			else if(strcmp(kv, "dupe_check=painting") == 0) cfg->npj_dupe_check = 1;
+			else if(strcmp(kv, "dupe_check=record") == 0) cfg->npj_dupe_check = 2;
+			else if(strcmp(kv, "expect_recovery=1") == 0) cfg->npj_expect_recovery = true;
+			else if(strcmp(kv, "expect_recovery=0") == 0) cfg->npj_expect_recovery = false;
+			else {
+				bool cancel = strncmp(kv, "cancel_at=", 10) == 0;
+				const char* n = cancel ? kv + 10
+					: strncmp(kv, "play_seconds=", 13) == 0 ? kv + 13 : NULL;
+				char* end = NULL;
+				long value = n ? strtol(n, &end, 10) : -1;
+				if(!n || !*n || !end || *end || value < (cancel ? 0 : 60)
+					|| value > (cancel ? 99 : 300)) {
+					if(err && err_size) snprintf(err, err_size, "invalid --cw-npj value");
+					return parse_fail(cfg);
+				}
+				if(cancel) cfg->npj_cancel_at = (int)value;
+				else cfg->npj_play_seconds = (int)value;
+			}
 		} else if(strcmp(arg, "--cw-tps-cpu") == 0) {
 			cfg->tps_cpu = true;
 		} else if(strcmp(arg, "--cw-settle") == 0) {
@@ -1252,6 +1547,26 @@ bool hw_run_parse_args(struct hw_run_config* cfg, int argc, char** argv,
 			}
 			cfg->anchor_sep = (int)n;
 			cfg->enabled = true;
+		} else if(strcmp(arg, "--cw-soak-minutes") == 0) {
+			if(!need_value(i, argc, arg, err, err_size)) return parse_fail(cfg);
+			const char* text = argv[++i];
+			char* end = NULL;
+			long value = strtol(text, &end, 10);
+			if(!*text || *end || value < 11 || value > 180) {
+				if(err && err_size) snprintf(err, err_size, "--cw-soak-minutes requires 11..180");
+				return parse_fail(cfg);
+			}
+			soak_minutes = (int)value;
+			cfg->enabled = true;
+		} else if(strcmp(arg, "--cw-soak-route") == 0) {
+			if(!need_value(i, argc, arg, err, err_size)) return parse_fail(cfg);
+			const char* path = argv[++i];
+			if(!*path || strlen(path) >= sizeof(cfg->soak_route)
+			   || strpbrk(path, " \t\r\n")) {
+				if(err && err_size) snprintf(err, err_size, "invalid --cw-soak-route prefix");
+				return parse_fail(cfg);
+			}
+			snprintf(cfg->soak_route, sizeof(cfg->soak_route), "%s", path);
 		} else if(strcmp(arg, "--cw-duration") == 0) {
 			if(!need_value(i, argc, arg, err, err_size))
 				return parse_fail(cfg);
@@ -1262,6 +1577,7 @@ bool hw_run_parse_args(struct hw_run_config* cfg, int argc, char** argv,
 				return parse_fail(cfg);
 			}
 			cfg->duration_seconds = seconds;
+			explicit_duration = seconds;
 			cfg->enabled = true;
 		} else if(strcmp(arg, "--cw-pin-cameras") == 0) {
 			/* Debug capture lever (hw_run.h pin_cameras). */
@@ -1620,6 +1936,27 @@ bool hw_run_parse_args(struct hw_run_config* cfg, int argc, char** argv,
 			return parse_fail(cfg);
 		}
 	}
+	if(npj_requested && cfg->profile != HW_RUN_PROFILE_NEW_PLAYER_JOURNEY) {
+		if(err && err_size) snprintf(err, err_size, "--cw-npj requires new_player_journey");
+		return parse_fail(cfg);
+	}
+	if(cfg->npj_open_world[0] && !cfg->npj_allow_tutorial) {
+		char lower[sizeof cfg->npj_open_world];
+		for(size_t k = 0; k < sizeof lower; k++) {
+			char c = cfg->npj_open_world[k];
+			lower[k] = c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+		}
+		if(!strcmp(lower, "cavex tutorial") || !strcmp(lower, "cavewii tutorial")) {
+			if(err && err_size) snprintf(err, err_size, "journey Tutorial directory requires allow_tutorial=1");
+			return parse_fail(cfg);
+		}
+	}
+	if(cfg->profile == HW_RUN_PROFILE_NEW_PLAYER_JOURNEY
+		&& (!cfg->npj_jar || (cfg->npj_cancel_at >= 0 && cfg->npj_jar != 1))) {
+		if(err && err_size) snprintf(err, err_size,
+			"new_player_journey requires jar=present|absent; cancel_at requires jar=present");
+		return parse_fail(cfg);
+	}
 	if(portal_remaining_requested) {
 		if(cfg->profile != HW_RUN_PROFILE_SPLIT_PORTAL_QUIT_4M
 		   && cfg->profile != HW_RUN_PROFILE_SPLIT_DIMS_6M) {
@@ -1782,6 +2119,50 @@ bool hw_run_parse_args(struct hw_run_config* cfg, int argc, char** argv,
 		copy_text(cfg->wcc_root, sizeof(cfg->wcc_root), wcc_root_value);
 	}
 
+	if(soak_minutes) {
+		bool allowed = cfg->profile == HW_RUN_PROFILE_FAR_WALK_6M
+			|| cfg->profile == HW_RUN_PROFILE_SPLIT_ANCHOR_6M
+			|| cfg->profile == HW_RUN_PROFILE_SPLIT_DIMS_6M
+			|| cfg->profile == HW_RUN_PROFILE_MP_LAN_WALK_10M
+			|| cfg->profile == HW_RUN_PROFILE_PERF_STRESS_5M
+			|| cfg->profile == HW_RUN_PROFILE_SAVE_RELOAD_3M;
+		if(!allowed || (explicit_duration && explicit_duration != soak_minutes * 60)
+			|| (cfg->profile == HW_RUN_PROFILE_SAVE_RELOAD_3M && soak_minutes < 60)) {
+			if(err && err_size) snprintf(err, err_size, "unsupported soak profile/duration combination");
+			return parse_fail(cfg);
+		}
+		cfg->duration_seconds = soak_minutes * 60;
+		if(cfg->profile == HW_RUN_PROFILE_FAR_WALK_6M
+		   || cfg->profile == HW_RUN_PROFILE_SPLIT_ANCHOR_6M
+		   || cfg->profile == HW_RUN_PROFILE_SPLIT_DIMS_6M
+		   || cfg->profile == HW_RUN_PROFILE_MP_LAN_WALK_10M) {
+			cfg->superflat = false;
+			if(!cfg->seed_set) { cfg->seed_set = true; cfg->seed = 12345; }
+			if(!cfg->soak_route[0]) snprintf(cfg->soak_route, sizeof(cfg->soak_route), "cw_soak_route");
+		}
+		if(cfg->profile == HW_RUN_PROFILE_FAR_WALK_6M
+			|| cfg->profile == HW_RUN_PROFILE_MP_LAN_WALK_10M) {
+			cfg->autopilot_walk = false;
+			cfg->autopilot_unstick = false;
+			cfg->autopilot_keepup = true;
+		}
+		if(cfg->profile == HW_RUN_PROFILE_SPLIT_ANCHOR_6M) {
+			/* Long soaks exercise two real bodies and independently planned
+			 * routes. The short profile keeps its synthetic offset anchor. */
+			cfg->split_guest = true;
+			cfg->split_guest_walk = true;
+			cfg->anchor_sep = 0;
+		}
+	}
+	if(cfg->soak_route[0] && (!soak_minutes
+	   || (cfg->profile != HW_RUN_PROFILE_FAR_WALK_6M
+	       && cfg->profile != HW_RUN_PROFILE_SPLIT_ANCHOR_6M
+	       && cfg->profile != HW_RUN_PROFILE_SPLIT_DIMS_6M
+	       && cfg->profile != HW_RUN_PROFILE_MP_LAN_WALK_10M))) {
+		if(err && err_size) snprintf(err, err_size, "--cw-soak-route requires a walking soak");
+		return parse_fail(cfg);
+	}
+
 	if(cfg->enabled && cfg->telemetry_host[0] == '\0') {
 		if(err && err_size)
 			snprintf(err, err_size, "--cw-tel-host is required for hardware runs");
@@ -1790,6 +2171,8 @@ bool hw_run_parse_args(struct hw_run_config* cfg, int argc, char** argv,
 	if(strcmp(cfg->telemetry_host, "pull") == 0
 	   || strcmp(cfg->telemetry_host, "tcp-listen") == 0)
 		cfg->telemetry_pull = true;
+	s_soak_seconds = soak_minutes * 60;
+	s_soak_profile = cfg->profile;
 	return true;
 }
 
@@ -1914,12 +2297,24 @@ bool hw_run_duration_reached_ms(uint32_t elapsed_ms, int duration_seconds) {
 	// bug. Same refusal the `duration_seconds > 0` guard in main.c made.
 	if(duration_seconds <= 0)
 		return false;
+	/* For opt-in run-clock soaks, the first completion poll follows the first
+		* heartbeat in main. Initial synchronous loading cannot consume any of the
+		* requested measured heartbeat window. Readiness-clock/driver profiles own
+		* their epochs already. Default calls retain the pure legacy predicate. */
+	if(s_soak_seconds && (s_soak_profile == HW_RUN_PROFILE_FAR_WALK_6M
+		|| s_soak_profile == HW_RUN_PROFILE_MP_LAN_WALK_10M
+		|| s_soak_profile == HW_RUN_PROFILE_PERF_STRESS_5M)) {
+		if(s_soak_run_offset_ms == UINT32_MAX) s_soak_run_offset_ms = elapsed_ms;
+		elapsed_ms -= s_soak_run_offset_ms;
+	}
 	// 64-bit on both sides: see the header for why neither a 32-bit product
 	// nor the uint32 counter alone is safe at an arbitrary --cw-duration.
 	return (uint64_t)elapsed_ms >= (uint64_t)duration_seconds * UINT64_C(1000);
 }
 
 bool hw_run_tps_duration_end(const struct hw_run_config* cfg, float elapsed) {
+	if(s_soak_seconds && s_soak_run_offset_ms != UINT32_MAX)
+		elapsed -= (float)s_soak_run_offset_ms / 1000.0F;
 	return cfg->duration_seconds > 0 && elapsed >=
 		(float)(cfg->duration_seconds > HW_RUN_TPS_SEAL_MARGIN_SECONDS ?
 			cfg->duration_seconds - HW_RUN_TPS_SEAL_MARGIN_SECONDS : 0);

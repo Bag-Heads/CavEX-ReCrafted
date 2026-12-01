@@ -36,6 +36,43 @@
 static struct config* reload_config;
 static int reload_calls;
 static const char* rejected_pack;
+static const char* test_home;
+const char* __real_storage_home(void);
+const char* __wrap_storage_home(void) {
+	return test_home ? test_home : __real_storage_home();
+}
+static bool accept_reload(void) { return true; }
+static void test_home_relative_selection(void) {
+	char base[128], pack[256], file[300], cfg[256];
+	test_fixture_dir("home_relative_pack",base,sizeof(base));
+	assert(MKDIR(base) == 0); test_home = base;
+	snprintf(pack,sizeof(pack),"%s/texturepacks",base); assert(MKDIR(pack) == 0);
+	snprintf(pack,sizeof(pack),"%s/texturepacks/beta",base); assert(MKDIR(pack) == 0);
+	snprintf(file,sizeof(file),"%s/sound",pack); assert(MKDIR(file) == 0);
+	snprintf(file,sizeof(file),"%s/sound/click.wav",pack);
+	FILE* f = fopen(file,"wb"); assert(f); fputs("sample",f); assert(!fclose(f));
+	snprintf(cfg,sizeof(cfg),"%s/config.json",base);
+	struct config c = {0}; c.root = json_parse_string("{\"paths\":{\"texturepack\":\"assets\"}}");
+	assert(texturepacks_apply_textures(&c,pack,cfg,accept_reload) == TEXTUREPACKS_OK);
+	assert(texturepacks_apply_audio(&c,pack,cfg,accept_reload) == TEXTUREPACKS_OK);
+	config_destroy(&c); assert(config_create(&c,cfg));
+	assert(!strcmp(json_object_dotget_string(json_object(c.root),"paths.texturepack"),"texturepacks/beta"));
+	assert(!strcmp(json_object_dotget_string(json_object(c.root),"paths.audiopack"),"texturepacks/beta"));
+	config_destroy(&c); test_home = NULL; test_fixture_dir_cleanup(base);
+	puts("PASS texture/audio transactions persist home-relative choices");
+}
+
+/* RELOADBEAT r2: the Apply rollback pumps the loaders' service main.c
+ * registers (texturepacks_set_service, real registration) right before and
+ * right after its second reload; s_pump_at_reload records which reload each
+ * pump was adjacent to. */
+void texturepacks_set_service(void (*fn)(void*), void* ctx);
+static int s_txn_pumps, s_txn_pump_reloads[8];
+static void count_txn_pump(void* ctx) {
+	assert(ctx == &s_txn_pumps);
+	assert(s_txn_pumps < 8);
+	s_txn_pump_reloads[s_txn_pumps++] = reload_calls;
+}
 
 static bool fake_reload(void) {
 	reload_calls++;
@@ -152,8 +189,14 @@ static void test_apply_is_transactional(void) {
 
 	/* A renderer rejection restores both the live pack and the saved choice. */
 	reload_calls = 0;
+	texturepacks_set_service(count_txn_pump, &s_txn_pumps);
+	s_txn_pumps = 0;
 	assert(!texturepacks_apply(&c, bad, path, fake_reload));
 	assert(reload_calls == 2);
+	/* RELOADBEAT r2: pumped once between the failed and the rollback reload
+	 * and once after the rollback reload; never on the first reload. */
+	assert(s_txn_pumps == 2 && s_txn_pump_reloads[0] == 1
+		   && s_txn_pump_reloads[1] == 2);
 	assert(strcmp(config_read_string(&c, "paths.texturepack", "?"), "assets")
 		   == 0);
 	struct config disk;
@@ -172,8 +215,11 @@ static void test_apply_is_transactional(void) {
 
 	/* A successful reload is the only path that commits the choice. */
 	reload_calls = 0;
+	s_txn_pumps = 0;
 	assert(texturepacks_apply(&c, good, path, fake_reload));
 	assert(reload_calls == 1);
+	assert(s_txn_pumps == 0); /* no rollback, no pump */
+	texturepacks_set_service(NULL, NULL);
 	config_destroy(&c);
 	assert(config_create(&disk, path));
 	assert(strcmp(config_read_string(&disk, "paths.texturepack", "?"),
@@ -468,7 +514,7 @@ static void test_long_roots_are_distinct(void) {
 			   && "two distinct long roots compared equal (truncation)");
 		/* ...and the relative vs sd:/ contract still holds at that length. */
 		char anchored[600];
-		snprintf(anchored, sizeof(anchored), "sd:/%s", a);
+		snprintf(anchored, sizeof(anchored), "sd:/apps/cavex-recrafted/%s", a);
 		assert(texturepacks_value_eq(a, anchored));
 	}
 
@@ -529,45 +575,86 @@ static void test_wii_dimension_gate_is_shared(void) {
 	assert(!tex_gfx_dimensions_valid(1028, 16, TEX_FMT_RGBA16));
 }
 
-/* path_from_sd_root: the Wii launch-CWD anchor (config_read_path's core).
+/* path_from_root: the Wii launch-CWD anchor (config_read_path's core).
    A relative pack path must resolve to the SAME sd:/ location under every
-   launcher (HBC-direct CWD sd:/apps/CavEX/ vs chainloaded CWD sd:/ --
+   launcher (HBC-direct CWD sd:/apps/cavex-recrafted/ vs chainloaded CWD sd:/ --
    the two-config/two-CWD trap); absolute forms pass through untouched. */
-static void test_path_from_sd_root(void) {
+static void test_path_from_root(void) {
 	char buf[64];
 
 	/* relative -> anchored to the SD root */
-	assert(strcmp(path_from_sd_root("texturepacks/beta-1.7.3", buf, sizeof(buf)),
-				  "sd:/texturepacks/beta-1.7.3")
+	assert(strcmp(path_from_root("texturepacks/beta-1.7.3", buf, sizeof(buf)),
+				  "sd:/apps/cavex-recrafted/texturepacks/beta-1.7.3")
 		   == 0);
-	assert(strcmp(path_from_sd_root("assets", buf, sizeof(buf)), "sd:/assets")
+	assert(strcmp(path_from_root("assets", buf, sizeof(buf)), "sd:/apps/cavex-recrafted/assets")
 		   == 0);
 
 	/* absolute (device prefix or leading '/') -> untouched, SAME pointer */
-	const char* abs1 = "sd:/texturepacks/beta-1.7.3";
-	assert(path_from_sd_root(abs1, buf, sizeof(buf)) == abs1);
+	const char* abs1 = "sd:/apps/cavex-recrafted/texturepacks/beta-1.7.3";
+	assert(path_from_root(abs1, buf, sizeof(buf)) == abs1);
 	const char* abs2 = "usb:/packs/x";
-	assert(path_from_sd_root(abs2, buf, sizeof(buf)) == abs2);
+	assert(path_from_root(abs2, buf, sizeof(buf)) == NULL);
 	const char* abs3 = "/texturepacks/x";
-	assert(path_from_sd_root(abs3, buf, sizeof(buf)) == abs3);
+	assert(path_from_root(abs3, buf, sizeof(buf)) == NULL);
 
 	/* both spellings of the same pack normalize equal (the picker's
 	   active-row match across the absolute field-mitigation config) */
 	char buf2[64];
-	assert(strcmp(path_from_sd_root("texturepacks/beta-1.7.3", buf, sizeof(buf)),
-				  path_from_sd_root("sd:/texturepacks/beta-1.7.3", buf2,
+	assert(strcmp(path_from_root("texturepacks/beta-1.7.3", buf, sizeof(buf)),
+				  path_from_root("sd:/apps/cavex-recrafted/texturepacks/beta-1.7.3", buf2,
 									sizeof(buf2)))
 		   == 0);
 }
 
+static void test_downloaded_packs(void) {
+	char base[128], p[300];
+	test_fixture_dir("test_downloaded_packs", base, sizeof(base));
+	assert(MKDIR(base) == 0);
+	const char* dirs[] = {"__MACOSX", "Nested", "Nested/Inner", "Nested/__MACOSX",
+		"Direct", "Direct/gui", "Direct/Inner", "Ambiguous", "Ambiguous/A", "Ambiguous/B"};
+	for(size_t i = 0; i < sizeof(dirs) / sizeof(*dirs); i++) {
+		snprintf(p, sizeof(p), "%s/%s", base, dirs[i]); assert(MKDIR(p) == 0);
+	}
+	const char* files[] = {"Nested/Inner/terrain.png", "Direct/Inner/terrain.png",
+		"Ambiguous/A/pack.png", "Ambiguous/B/terrain.png", "Zipped.ZIP"};
+	for(size_t i = 0; i < sizeof(files) / sizeof(*files); i++) {
+		snprintf(p, sizeof(p), "%s/%s", base, files[i]);
+		FILE* f = fopen(p, "wb"); assert(f); fclose(f);
+	}
+	string_t names[8];
+	size_t n = texturepacks_list(base, names, 8);
+	assert(n == 4);
+	const char* expected[] = {"Ambiguous", "Direct", "Nested/Inner", "Zipped.ZIP"};
+	for(size_t i = 0; i < n; i++) {
+		assert(!strcmp(string_get_cstr(names[i]), expected[i])); string_clear(names[i]);
+	}
+	/* More than the former 32-entry ceiling; explicit notice when bounded. */
+	for(int i = 39; i >= 0; i--) {
+		snprintf(p, sizeof(p), "%s/Pack%02d", base, i); assert(MKDIR(p) == 0);
+	}
+	string_t many[64];
+	n = texturepacks_list(base, many, 64); assert(n == 44);
+	for(size_t i = 0; i < n; i++) {
+		if(i) assert(strcmp(string_get_cstr(many[i - 1]), string_get_cstr(many[i])) < 0);
+	}
+	for(size_t i = 0; i < n; i++) string_clear(many[i]);
+	n = texturepacks_list(base, names, 8); assert(n == 8);
+	assert(!strcmp(string_get_cstr(names[7]), ".pack-list-full"));
+	for(size_t i = 0; i < n; i++) string_clear(names[i]);
+	test_fixture_dir_cleanup(base);
+	puts("PASS downloaded packs: nested/direct/ambiguous, Mac junk, zip, sorted >32, overflow notice");
+}
+
 int main(void) {
+	test_home_relative_selection();
 	test_config_roundtrip();
 	test_pack_scan();
+	test_downloaded_packs();
 	test_apply_is_transactional();
 	test_explicit_transactions();
 	test_long_roots_are_distinct();
 	test_wii_dimension_gate_is_shared();
-	test_path_from_sd_root();
+	test_path_from_root();
 	puts("test_texture_packs: PASS config roundtrip, pack scan, legacy "
 		 "transaction, explicit texture/audio transactions (independent keys, "
 		 "legacy pin, exact rollback after reload and save failure incl. "

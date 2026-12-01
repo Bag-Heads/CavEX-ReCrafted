@@ -195,14 +195,17 @@ int main(void) {
 	 * MENUS_DWELL_STEP_CONTRACT from menu_ap_script_step_required_for_pass()
 	 * and add the superseded number to MENUS_DWELL_STEP_SPENT with the
 	 * reason it is spent. */
-	/* hw1030i hand count of the enum in menu_autopilot_script.c (the header
+	/* WALKER-CREATIVE hand count of the enum in menu_autopilot_script.c (the header
 	 * exports its accessors): 0..23 title/packs, 24..48 Select/Create,
-	 * 49..58 world/sign, 59..76 inventory, 77..107 containers,
-	 * 108..126 pause/quit, 127..161 no-pointer (+2 Texture Packs scroll), DONE 162, COUNT 163.
+	 * 49..58 world/sign, 59..76 inventory,
+	 * 77..88 the Creative picker leg (WALKER-CREATIVE, +12), 89..119
+	 * containers, 120..138 pause/quit, 139..173 no-pointer, DONE 174, COUNT 175.
 	 * Pin independently: moving BOTH copies without auditing the spent set
 	 * must not silently keep this contract green. */
-	assert(contract == 161);
-	assert(menu_ap_script_step_count() == 163);
+	assert(contract == 173);
+	assert(menu_ap_script_step_count() == 175);
+	assert(menu_ap_script_step_creative_first() == 77);
+	assert(menu_ap_script_step_creative_last() == 88);
 	assert(menu_ap_script_step_cworld_sub_begin() == 36);
 	assert(menu_ap_script_step_inv_pages() == 67);
 	long required = menu_ap_script_step_required_for_pass();
@@ -221,7 +224,7 @@ int main(void) {
 
 	/* Every retired number is named with a reason, is strictly older than
 	 * the current contract, and the current one is not among them. */
-	const long expected_spent[] = {39, 47, 48, 100, 138, 139, 159};
+	const long expected_spent[] = {39, 47, 48, 100, 138, 139, 159, 161};
 	assert(spent_n == sizeof(expected_spent) / sizeof(expected_spent[0]));
 	for(size_t k = 0; k < spent_n; k++) {
 		assert(spent[k] == expected_spent[k]

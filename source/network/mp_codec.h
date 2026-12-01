@@ -251,6 +251,9 @@ struct mp_map_chunk {
 	size_t inflated_length;
 	uint8_t* compressed;
 	size_t compressed_length;
+#ifdef PLATFORM_WII
+	uint32_t mp_fill_arrived_us; /* local clock only; never serialized */
+#endif
 };
 
 /* Shared ItemStack-on-the-wire shape used by Packet15/102/103/104: i16 id;

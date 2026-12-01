@@ -1,3 +1,7 @@
+#ifndef CW_TEST_PROFILES
+#include "../game/test_profiles.h"
+#endif
+#line 1
 /*
 	Copyright (c) 2026 CaveWii_v2 contributors
 
@@ -140,7 +144,7 @@ const char* wd_report_path_for_seq(char* buf, size_t cap, const char* base_path,
 	if(!base_path)
 		return base_path;
 	// Report 1 keeps the canonical name: every existing collector, and every human who
-	// knows to look at sd:/hang_report.txt, keeps working with no change.
+	// knows to look at <root>/hang_report.txt, keeps working with no change.
 	if(seq <= 1 || !buf || cap == 0)
 		return base_path;
 	// CLAMP rather than grow without bound: a stall that re-fires every 250ms would
@@ -149,7 +153,7 @@ const char* wd_report_path_for_seq(char* buf, size_t cap, const char* base_path,
 	if(seq > WD_REPORT_SEQ_MAX)
 		seq = WD_REPORT_SEQ_MAX;
 
-	// Insert before the extension, so "sd:/hang_report.txt" -> "sd:/hang_report_2.txt"
+	// Insert before the extension, so "<root>/hang_report.txt" -> "<root>/hang_report_2.txt"
 	// and the files still open as text. Only a '.' AFTER the last '/' counts as an
 	// extension -- otherwise a path like "./reports/hang_report" would split at the
 	// leading "./" and produce garbage.
@@ -213,12 +217,38 @@ static ptime_t s_wds_last;
 static uint32_t s_wds_prev;
 static bool s_wds_started;
 
+#if CW_TEST_PROFILES
+#line 216
+_Static_assert(G9WT_PHASES == (unsigned)WDS_TRAVEL,
+	"G9 must cover every legacy phase before TRAVEL");
+_Static_assert(WDS_TRAVEL == WDS_EPILOGUE + 1 && WDS_MAX == WDS_TRAVEL + 1,
+	"TRAVEL must be the sole separately reported phase");
+#else
+#line 216
 _Static_assert(G9WT_PHASES == (unsigned)WDS_MAX,
 			   "g9_worst_tick phase arrays must cover every wd_phase_srv");
+#endif
+#if CW_TEST_PROFILES
+#line 217
+#else
+#line 217
+#endif
 _Static_assert(SO_PHASES == (unsigned)WDS_MAX, "observer must cover every server phase");
 static void wds_account(uint32_t p) {
 	/* debug.g9_worst_tick_int (R20 Q3): one relaxed load while off. */
+#if CW_TEST_PROFILES
+#line 223
+	/* Keep the enclosing legacy phase while TRAVEL has its own profiler row. */
+	if(p != WDS_TRAVEL) g9_worst_tick_phase(p);
+#else
+#line 221
 	g9_worst_tick_phase(p);
+#endif
+#if CW_TEST_PROFILES
+#line 222
+#else
+#line 221
+#endif
 	ptime_t now = time_get();
 	SERVICE_OBSERVER(service_observer_phase(p, service_observer_at(now)));
 	if(s_wds_started) {

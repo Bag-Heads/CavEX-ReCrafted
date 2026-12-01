@@ -39,6 +39,8 @@ enum screen_beta_import_view {
 /* Start the import and show this screen. Called by the Texture Packs screen's
  * Import button; returns to the Texture Packs screen when the player leaves. */
 void screen_beta_import_open(void);
+/* Snapshot only: does not poll the worker or run the pack selector. */
+enum screen_beta_import_view screen_beta_import_observe(bi_progress* progress);
 
 /* The Texture Packs screen's main-thread selector (beta_import_set_selector):
  * it QUEUES the texture apply of `pack_value` and the pack screen runs it,

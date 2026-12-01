@@ -50,7 +50,10 @@ static bool approx(float a, float b) {
 
 static void feed(struct server_remote* owner, const uint8_t* bytes, size_t n,
 				 enum mp_event_type type) {
-	struct remote_event event = {.kind = REMOTE_EVENT_PACKET};
+	struct server_remote_impl* r = owner->impl;
+	struct remote_event event = {.kind = REMOTE_EVENT_PACKET,
+		.generation = r->generation, .world_epoch = r->world_epoch,
+		.seq = ++r->arrival_sequence};
 	event.packet = decode_exact(bytes, n, type);
 	assert(process_event(owner, &event));
 }
@@ -84,13 +87,22 @@ static void put(int x, int y, int z, uint8_t type, uint8_t meta) {
 		(struct block_data) {.type = type, .metadata = meta}, false);
 }
 
-static void install_air_chunk(void) {
-	struct chunk_rpc_slot* slot = clin_chunk_slot_acquire();
-	memset(slot, 0, sizeof(*slot));
-	struct client_rpc chunk = {.type = CRPC_CHUNK, .payload.chunk = {
-		.x = 0, .y = 0, .z = 0, .sx = CHUNK_SIZE, .sy = WORLD_HEIGHT,
-		.sz = CHUNK_SIZE, .slot = slot}};
-	clin_process(&chunk);
+static void install_air_chunk(struct server_remote* owner) {
+	/* Use the real retention/promotion ownership, so a live action cannot
+	 * accidentally pass only because an unannounced client chunk exists. */
+	struct server_remote_impl* r = owner->impl;
+	unsigned char raw[81920] = {0};
+	uLongf n = compressBound(sizeof(raw));
+	unsigned char* compressed = malloc(n); assert(compressed);
+	assert(compress(compressed, &n, raw, sizeof(raw)) == Z_OK);
+	struct mp_event e = {.type = MP_EVENT_MAP_CHUNK, .payload.map_chunk = {
+		.x = 0, .y = 0, .z = 0, .sx = 16, .sy = 128, .sz = 16,
+		.compressed = compressed, .compressed_length = n,
+		.inflated_length = sizeof(raw)}};
+	assert(remote_pre_chunk_locked(r, 0, 0, true));
+	assert(remote_retain_map_locked(r, &e));
+	for(unsigned i = 0; i < 40; i++)
+		assert(remote_promotion_step_locked(r));
 	assert(world_find_chunk(&gstate.world, 4, 64, 4));
 }
 
@@ -158,10 +170,8 @@ static void test_block_events(struct server_remote* owner) {
 		&& !client_piston_moving_query(5, 64, 4, &head),
 		"retract: head cell cleared");
 
-	/* The server's settle Packet53 replaces the moving cells. Its client
-	 * apply is CRPC_SET_BLOCK (remote_apply_block_change's output; this
-	 * harness's column is not in server_remote's residency table, so the
-	 * apply is driven directly). */
+	/* The server's settle Packet53 replaces the moving cells through the
+	 * same CRPC_SET_BLOCK consumed by remote_apply_block_change. */
 	struct client_rpc settle = {.type = CRPC_SET_BLOCK,
 		.payload.set_block = {.x = 4, .y = 64, .z = 4,
 			.block = {.type = BLOCK_PISTON_BASE, .metadata = 5}}};
@@ -314,11 +324,224 @@ static void test_held_slot_resync(struct server_remote* owner) {
 		const struct mp_frame* f
 			= &impl->frames[(impl->frame_head + i) % REMOTE_QUEUE_CAPACITY].frame;
 		if(f->length == 3 && f->data[0] == 0x10 && f->data[1] == 0
-		   && f->data[2] == 5)
+		   && f->data[2] == 0)
 			found = true;
 	}
 	thread_mutex_unlock(&impl->frame_lock);
-	check(found, "respawn: Packet16 re-sends the selected slot 5");
+	check(found, "respawn: Packet16 sends fresh InventoryPlayer.currentItem = 0");
+}
+
+/* C5: RetroMCP b1.7.3 NetClientHandler.func_9448_a -> Minecraft.respawn
+ * replaces EntityPlayerSP and its inventory/container even in the same world.
+ * Packet fixtures enter the shipping decoder/remote adapter/clin consumers;
+ * no window consumer or prediction implementation is stubbed. */
+static void c5_slot(struct server_remote* owner, int window, int slot,
+	int id, int count) {
+	uint8_t b[] = {0x67, (uint8_t)window, 0, 0, 0, 0, (uint8_t)count, 0, 0};
+	put_i16(b + 2, slot);
+	put_i16(b + 4, id);
+	feed(owner, b, id < 0 ? 6 : sizeof b, MP_EVENT_SET_SLOT);
+}
+
+static void c5_open(struct server_remote* owner, uint8_t type) {
+	/* Packet100: id 5, empty title, 27 storage slots (fixed-layout types
+	 * ignore that count). The real GUI/window allocation must be admitted. */
+	gstate.players[0].current_screen = NULL;
+	uint8_t b[] = {0x64, 5, type, 0, 0, 27};
+	feed(owner, b, sizeof b, MP_EVENT_OPEN_WINDOW);
+	assert(gstate.players[0].windows[5]);
+}
+
+static void c5_transaction(struct server_remote* owner, uint8_t window,
+	uint16_t action, bool accepted) {
+	uint8_t b[] = {0x6a, window, 0, 0, accepted};
+	put_i16(b + 2, action);
+	feed(owner, b, sizeof b, MP_EVENT_TRANSACTION);
+}
+
+static void test_respawn_windows(struct server_remote* owner) {
+	struct server_remote_impl* impl = owner->impl;
+	struct client_session* session = &gstate.players[0];
+	const uint8_t respawn[] = {0x09, 0};
+	const uint8_t close[] = {0x65, 5};
+	for(unsigned type = 0; type <= WINDOW_TYPE_DISPENSER; type++) {
+		c5_open(owner, type);
+		struct window_container* wc = session->windows[5];
+		/* A server-authoritative player stack followed by a real predicted
+		 * pickup. A late ACCEPT used to mirror this old player section. */
+		int player_slot = (int)wc->slot_count - 9;
+		c5_slot(owner, 5, player_slot, BLOCK_STONE, 7);
+		c5_slot(owner, 5, 0, BLOCK_DIRT, 3);
+		uint16_t action;
+		assert(windowc_new_action(wc, &action, false, 0));
+		assert(windowc_actions_pending(wc));
+		assert(windowc_get_latest(wc)->picked_item.id == BLOCK_DIRT);
+		c5_slot(owner, -1, -1, BLOCK_DIRT, 3);
+		uint8_t progress[] = {0x69, 5, 0, 0, 0, 80};
+		feed(owner, progress, sizeof progress, MP_EVENT_UPDATE_PROGRESSBAR);
+		session->deferred_reopen_window = 5;
+		struct entity* body = session->local_player;
+		struct chunk* chunk = world_find_chunk(&gstate.world, 0, 0, 0);
+		feed(owner, respawn, sizeof respawn, MP_EVENT_RESPAWN);
+		check(!session->windows[5] && impl->active_window == 0,
+			"C5 Packet9 retires the old container and wire id");
+		check(session->visible_window == -1 && session->deferred_reopen_window == -1,
+			"C5 Packet9 retires visible/deferred GUI ownership");
+		check(session->local_player == body
+			&& world_find_chunk(&gstate.world, 0, 0, 0) == chunk,
+			"C5 same-dimension respawn preserves body/world storage");
+		struct inventory* inv = windowc_get_latest(session->windows[0]);
+		check(inv->items[36].id == 0 && inv->picked_item.id == 0,
+			"C5 fresh inventory/cursor contain no pre-respawn items");
+		/* New authoritative inventory/cursor must survive every old-window
+		 * packet, including the unconditional player-section mirror on ACK. */
+		c5_slot(owner, 0, 36, BLOCK_PLANKS, 11);
+		c5_slot(owner, -1, -1, BLOCK_COBBLESTONE, 2);
+		c5_transaction(owner, 5, action, true);
+		c5_transaction(owner, 5, action, false);
+		c5_slot(owner, 5, player_slot, BLOCK_STONE, 64);
+		struct mp_item_stack slots[63] = {0};
+		slots[player_slot] = (struct mp_item_stack){true, BLOCK_STONE, 64, 0};
+		struct mp_window_items wi = {.window = 5};
+		/* Do not retain/dereference wc after Packet9: it must be destroyed. */
+		wi.count = player_slot + 9;
+		wi.items = slots;
+		struct mp_frame frame;
+		assert(mp_encode_window_items(&frame, &wi));
+		feed(owner, frame.data, frame.length, MP_EVENT_WINDOW_ITEMS);
+		feed(owner, progress, sizeof progress, MP_EVENT_UPDATE_PROGRESSBAR);
+		feed(owner, close, sizeof close, MP_EVENT_CLOSE_WINDOW);
+		inv = windowc_get_latest(session->windows[0]);
+		check(inv->items[36].id == BLOCK_PLANKS && inv->items[36].count == 11
+			&& inv->picked_item.id == BLOCK_COBBLESTONE && inv->picked_item.count == 2,
+			"C5 stale 101/103/104/105/106 cannot replay old inventory/cursor");
+		c5_open(owner, type); /* the server may reuse 5 after the old packets */
+		check(!windowc_actions_pending(session->windows[5])
+			&& windowc_get_latest(session->windows[5])->picked_item.id == 0
+			&& session->windows[5]->furnace_cook_time == 0,
+			"C5 reused Packet100 id starts without old predictions/progress");
+		c5_slot(owner, 5, player_slot, BLOCK_PLANKS, 11);
+		check(windowc_get_latest(session->windows[5])->items[player_slot].count == 11,
+			"C5 reused id accepts fresh authoritative slots");
+		uint16_t fresh_action;
+		wc = session->windows[5];
+		assert(windowc_new_action(wc, &fresh_action, false, player_slot));
+		struct inventory* predicted = windowc_get_latest(wc);
+		struct server_rpc fresh = {.type = SRPC_WINDOW_CLICK,
+			.payload.window_click = {.window = 5, .slot = player_slot,
+				.action_id = fresh_action, .expected = predicted->revision.expected}};
+		assert(svin_rpc_send(&fresh));
+		predicted->revision.sent = true;
+		svin_process_messages(remote_process_srpc, owner, false);
+		c5_transaction(owner, 5, fresh_action, true);
+		check(!windowc_actions_pending(wc) && windowc_get_latest(wc)->picked_item.count == 11
+			&& windowc_get_latest(wc)->items[player_slot].id == 0,
+			"C5 reused id accepts a fresh real predicted click/Packet106 without duplication");
+		feed(owner, close, sizeof close, MP_EVENT_CLOSE_WINDOW);
+	}
+	/* Inventory-only death has no nonzero Open/CloseWindow at all. */
+	struct window_container* inv_wc = session->windows[0];
+	c5_slot(owner, 0, 36, BLOCK_STONE, 9);
+	c5_slot(owner, -1, -1, -1, 0);
+	uint16_t action;
+	assert(windowc_new_action(inv_wc, &action, false, 36));
+	assert(windowc_actions_pending(inv_wc));
+	feed(owner, respawn, sizeof respawn, MP_EVENT_RESPAWN);
+	check(!windowc_actions_pending(session->windows[0])
+		&& windowc_get_latest(session->windows[0])->picked_item.id == 0
+		&& windowc_get_latest(session->windows[0])->items[36].id == 0,
+		"C5 inventory-only respawn discards cursor and pending click");
+	c5_slot(owner, 0, 36, BLOCK_PLANKS, 11);
+	c5_transaction(owner, 0, action, true);
+	check(windowc_get_latest(session->windows[0])->items[36].count == 11,
+		"C5 late inventory ACK cannot restore a dead prediction");
+}
+
+/* Fill the actual main-thread reliable FIFO, then use server_remote_pump:
+ * it drains the inbox BEFORE Packet9, leaving overflow until the next frame.
+ * A stale close/click must never reach a newly reused server window. */
+static void test_respawn_pending_requests(struct server_remote* owner) {
+	struct server_remote_impl* impl = owner->impl;
+	svin_rpc_flush_pending();
+	svin_process_messages(remote_process_srpc, owner, false);
+	assert(svin_pending_count() == 0);
+	c5_open(owner, WINDOW_TYPE_CHEST);
+	struct server_rpc swing = {.type = SRPC_ARM_SWING};
+	while(!svin_pending_count()) assert(svin_rpc_send(&swing));
+	struct server_rpc close = {.type = SRPC_WINDOW_CLOSE,
+		.payload.window_close.window = 5};
+	struct server_rpc click = {.type = SRPC_WINDOW_CLICK,
+		.payload.window_click = {.window = 0, .slot = 36, .action_id = 42}};
+	struct server_rpc drop = {.type = SRPC_WINDOW_DROP,
+		.payload.window_drop = {.window = 5, .action_id = 43}};
+	struct server_rpc ack = {.type = SRPC_WINDOW_TRANSACTION,
+		.payload.window_transaction = {.window = 5, .action_id = 44, .accepted = true}};
+	struct server_rpc chat = {.type = SRPC_CHAT_SEND};
+	snprintf(chat.payload.chat_send.text, sizeof(chat.payload.chat_send.text), "C5 FIFO survivor");
+	assert(svin_rpc_send(&close) && svin_rpc_send(&click)
+		&& svin_rpc_send(&drop) && svin_rpc_send(&ack) && svin_rpc_send(&chat));
+	assert(svin_pending_count() >= 6);
+	const uint8_t respawn[] = {0x09, 0};
+	struct remote_event event = {.kind = REMOTE_EVENT_PACKET,
+		.generation = impl->generation, .world_epoch = impl->world_epoch};
+	event.packet = decode_exact(respawn, sizeof respawn, MP_EVENT_RESPAWN);
+	assert(impl->event_count == 0);
+	impl->events[impl->event_head] = event;
+	impl->event_count = 1;
+	server_remote_pump(owner);
+	c5_open(owner, WINDOW_TYPE_CHEST);
+	c5_slot(owner, 0, 36, BLOCK_PLANKS, 11);
+	/* Simulate the next client frame's normal flush/provider pass. */
+	svin_rpc_flush_pending();
+	svin_process_messages(remote_process_srpc, owner, false);
+	unsigned stale = 0, chats = 0;
+	for(size_t i = 0; i < impl->frame_count; i++) {
+		struct mp_frame* f = &impl->frames[(impl->frame_head + i) % REMOTE_QUEUE_CAPACITY].frame;
+		if(f->data[0] == 0x65 || f->data[0] == 0x66 || f->data[0] == 0x6a) stale++;
+		if(f->data[0] == 0x03) chats++;
+	}
+	printf("C5 reliable FIFO: stale_window_frames=%u chat_frames=%u active_window=%u pending=%zu\n",
+		stale, chats, impl->active_window, svin_pending_count());
+	check(stale == 0 && impl->active_window == 5 && svin_pending_count() == 0,
+		"C5 saturated reliable queue cannot send old close/click/drop/ACK after Packet9");
+	check(chats == 1, "C5 respawn retirement preserves unrelated reliable messages");
+}
+
+static void test_respawn_sign_and_dimension(struct server_remote* owner) {
+	struct server_remote_impl* impl = owner->impl;
+	struct client_session* session = &gstate.players[0];
+	for(unsigned changed = 0; changed < 2; changed++) {
+		/* The shipping sign placement echo creates the real local-only
+		 * editor. No synthetic CRPC_OPEN_WINDOW bypass. */
+		session->current_screen = NULL;
+		impl->sign_place_pending.armed = true;
+		impl->sign_place_pending.x = impl->sign_place_pending.z = 1;
+		impl->sign_place_pending.y = 1;
+		uint8_t block[] = {0x35, 0,0,0,1, 1, 0,0,0,1, BLOCK_SIGN_POST, 0};
+		feed(owner, block, sizeof block, MP_EVENT_BLOCK_CHANGE);
+		assert(session->windows[REMOTE_SIGN_EDIT_WINDOW]);
+		assert(impl->sign_edit.active);
+		struct server_rpc edit = {.type = SRPC_SIGN_SET,
+			.payload.sign_set = {.window = REMOTE_SIGN_EDIT_WINDOW,
+				.slot = 0, .ch = 'A', .action_id = 1}};
+		remote_process_srpc(&edit, owner);
+		assert(impl->sign_edit.lines[0][0] == 'A');
+		impl->sign_place_pending.armed = true;
+		uint8_t respawn[] = {0x09, changed ? 0xff : 0};
+		feed(owner, respawn, sizeof respawn, MP_EVENT_RESPAWN);
+		check(!session->windows[REMOTE_SIGN_EDIT_WINDOW] && !impl->sign_edit.active
+			&& !impl->sign_place_pending.armed,
+			"C5 Packet9 retires sign editor and pending placement (same/change dimension)");
+		check(session->windows[0] && !windowc_actions_pending(session->windows[0])
+			&& windowc_get_latest(session->windows[0])->picked_item.id == 0,
+			"C5 dimension control retains a usable fresh inventory");
+		size_t before = impl->frame_count;
+		struct server_rpc close = {.type = SRPC_WINDOW_CLOSE,
+			.payload.window_close.window = REMOTE_SIGN_EDIT_WINDOW};
+		remote_process_srpc(&close, owner);
+		check(impl->frame_count == before,
+			"C5 obsolete sign close emits neither Packet101(200) nor old-world Packet130");
+	}
 }
 
 /* hw1029b/G1: the telemetry-only per-kind wire counters
@@ -404,13 +627,17 @@ int main(void) {
 	struct server_remote_impl* impl = owner.impl;
 	impl->entity_id = LOCAL_ID;
 	impl->dimension = WORLD_DIM_OVERWORLD;
-	install_air_chunk();
+	install_air_chunk(&owner);
 
 	test_block_events(&owner);
 	test_aux_effects(&owner);
 	test_own_entity(&owner);
 	test_held_slot_resync(&owner);
 	test_kind_counts(&owner);
+	test_respawn_windows(&owner);
+	impl->frame_count = 0;
+	test_respawn_pending_requests(&owner);
+	test_respawn_sign_and_dimension(&owner);
 
 	server_remote_destroy(&owner);
 	if(failures) {

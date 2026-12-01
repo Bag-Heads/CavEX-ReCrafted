@@ -17,7 +17,9 @@
 // a maximally-combined cw_run_args.txt (every debug.* injection plus a full
 // 8-entry --cw-set line) could otherwise exceed the old 16-slot cap and hit
 // config_mark_ephemeral's overflow assert on real hardware.
-#define CONFIG_MAX_EPHEMERAL_KEYS 24
+// MP-ENDPOINT-SERVERS adds mp.servers (and holds mp.server/mp.username):
+// 24 -> 28 keeps headroom over 13 + 2 + 8 + 1.
+#define CONFIG_MAX_EPHEMERAL_KEYS 28
 
 struct config {
 	JSON_Value* root;
@@ -32,7 +34,20 @@ struct config {
 	// one does; nothing here can drift out of step with main.c by itself.
 	const char* ephemeral_keys[CONFIG_MAX_EPHEMERAL_KEYS];
 	size_t ephemeral_key_count;
+	// MP-ENDPOINT-SERVERS: per marked slot (index < ephemeral_key_count,
+	// written when the slot is marked): restore=true means config_hold_
+	// ephemeral snapshotted the key's value BEFORE the run overwrote it, and
+	// config_save writes that original (a deep copy, or nothing when the key
+	// was absent) instead of only stripping the key.
+	bool ephemeral_restore[CONFIG_MAX_EPHEMERAL_KEYS];
+	JSON_Value* ephemeral_originals[CONFIG_MAX_EPHEMERAL_KEYS];
 };
+
+/* Wii startup only, before run-scoped overrides/readers. Repairs invalid managed
+ * paths in memory and saves once. False means persistence failed; boot continues.
+ * Audio's shipped (absent-key) default follows the repaired texture selection. */
+bool config_repair_storage_paths(struct config* c, const char* filename,
+	unsigned* repaired, FILE* log);
 
 struct config_g9_lease { bool enabled, main_handoff; int max_us, service_us; };
 struct config_g9_lease config_read_g9_lease(struct config* c);
@@ -57,14 +72,12 @@ enum config_profiles_status config_read_profiles(const struct config* c,
 												 char out[2][CONFIG_PROFILE_ID_CAP]);
 const char* config_read_string(struct config* c, const char* key,
 							   const char* fallback);
-// config_read_string for FILESYSTEM PATH values. On PLATFORM_WII a relative
-// value is anchored to the SD root ("sd:/<value>") so it resolves identically
-// under every launcher (HBC-direct CWD is sd:/apps/CavEX/, chainloaded/
-// staged CWD is sd:/ -- the two-config/two-CWD trap, PROJECT_MEMORY parts
-// 9-11); absolute values pass through untouched. On PC this is exactly
-// config_read_string: the capture rigs depend on CWD-relative resolution.
-// Use for paths handed to fopen/opendir; use config_read_string when the
-// value is compared or re-persisted (selection screens, texturepacks_apply).
+// Filesystem paths: Wii relative values anchor to the selected device root;
+// same-device absolute paths pass through. Foreign/malformed device prefixes
+// are rejected by key with the caller's fallback. Raw paths.* string readers
+// (including worlds) share that rejection, preserving relative world CWDs.
+// PC keeps config_read_string behavior, including CWD-relative resolution.
+// Use config_read_string for comparisons/persistence, config_read_path for IO.
 const char* config_read_path(struct config* c, const char* key,
 							 const char* fallback);
 bool config_read_int_array(struct config* c, const char* key, int* dest,
@@ -105,6 +118,14 @@ bool config_set_difficulty(struct config* c, int difficulty);
 // process's own runtime behaviour changes -- only what survives to the next
 // boot. Idempotent (marking the same key twice costs one slot, not two).
 void config_mark_ephemeral(struct config* c, const char* key);
+// MP-ENDPOINT-SERVERS: like config_mark_ephemeral, but call it BEFORE the
+// run overwrites `key`: it snapshots the key's current value, and
+// config_save then writes that snapshot back (or leaves the key absent if
+// it was absent), so the on-disk config keeps the card's own value instead
+// of losing the key. Idempotent for a key already held. False (nothing
+// marked) on out-of-memory or when `key` was already marked without a hold
+// (its original is gone); the caller then falls back to a plain mark.
+bool config_hold_ephemeral(struct config* c, const char* key);
 /* Writes a complete sibling before rotating the previous file to .cw-backup.
  * Failed writes preserve the old copy; config_create can recover that backup
  * when promotion/rollback was interrupted. Main-thread only. This is not a
@@ -155,5 +176,14 @@ bool config_read_server_list(struct config* c, struct config_mp_server* out,
 bool config_write_server_list(struct config* c,
 							  const struct config_mp_server* list,
 							  size_t count);
+
+// MP-ENDPOINT-SERVERS (hardware runs only: main.c's --cw-mp-endpoint):
+// makes `address` this process's whole connect target -- mp.server AND a
+// one-entry mp.servers ("Default", address) -- with both keys held by
+// config_hold_ephemeral, so the Multiplayer screen's Join (which writes
+// mp.server from the selected row) dials the endpoint and config_save never
+// writes the endpoint or the one-entry list to disk. False on invalid
+// arguments or out-of-memory (nothing usable injected).
+bool config_inject_ephemeral_mp_server(struct config* c, const char* address);
 
 #endif

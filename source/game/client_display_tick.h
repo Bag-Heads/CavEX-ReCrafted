@@ -31,6 +31,19 @@
 // Replaces the old server-side torch onWorldTick, which raced the render
 // thread on the particle array and the client RNG.
 void client_display_tick(void);
+/* SPLIT-SOUND: panes shown this frame (main.c, once per frame). With 2, a
+   second pane in the same world gets its own randomDisplayTick sampling
+   (particles + fire/water/portal ambience), deduplicated against the first
+   pane's cube. 1 (default) = the original single-origin sampler. */
+#define CLIENT_DISPLAY_TICK_VIEWS 2
+void client_display_tick_set_views(unsigned views);
+void client_display_block_particles(w_coord_t x, w_coord_t y, w_coord_t z,
+	struct block_data blk);
+
+/* BlockPortal.randomDisplayTick: seven nextFloat draws, plus nextInt(2)'s
+ * sign. Separate from RNG/dispatch so the Java spawn coordinates are pinned. */
+void portal_display_pos(w_coord_t x, w_coord_t y, w_coord_t z, bool along_x,
+	const float draws[7], int sign, vec3 pos, vec3 vel);
 
 // Where a torch's flame particle spawns, given the torch's placement
 // metadata. Offsets are Beta 1.7.3 randomDisplayTick's constants (base

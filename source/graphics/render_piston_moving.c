@@ -230,8 +230,21 @@ static size_t render_emit_stored(
 		if(raw_oak)
 			info.texture_override = block_leaves_raw_oak_texture;
 	}
+	/* SEASONAL leaf lights: nothing extra for a pushed raw-oak leaf block.
+	 * Its list is drawn through gfx_tint like a chunk's tinted lists, so the
+	 * atlas light mask (gfx_tint_mask) keeps the light texels untinted. */
+	/* EASTER-TEXTURES: a pushed grass block's top the same way (its baked
+	 * grass-top cell under the raw top with holes at the flowers). */
+	bool grass_under = grass && tex_atlas_grass_lights();
 	size_t quads = 0;
 	for(int side = 0; side < SIDE_MAX; side++) {
+		if(grass_under && side == SIDE_TOP) {
+			if(list && !count_only)
+				displaylist_set_tint(list, 255, 255, 255);
+			quads += render_block_full_tex(
+				list, &info, (enum side)side, light,
+				tex_atlas_lookup(TEXAT_GRASS_TOP_ITEM), count_only);
+		}
 		if(list && !count_only) {
 			uint32_t tint = leaves ? leaf_col
 				: !grass ? render_face_tint(access, block, entry->x, entry->z,

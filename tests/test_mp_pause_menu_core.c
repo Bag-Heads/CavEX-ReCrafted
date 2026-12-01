@@ -4,7 +4,63 @@
 #include "game/mp_pause_menu_core.h"
 #include "game/mp_pause_menu_input.h"
 #include "game/mp_pause_menu_script.h"
+#include "graphics/menu_focus.h"
 
+/* UI10-DRV: the pause screen's own call order (screen_pause_update) under
+ * card 10's settled-pointer rule: gutil_settle_lost, the D-pad, then
+ * gutil_settled_activate (a frame that moved the highlight never also acts;
+ * safe row 0). Rows 0..3, the Leave row is 3. */
+struct pause_model { struct gutil_settle settle; int focus; };
+static int pause_model_frame(struct pause_model* p, bool valid, int hovered,
+                             bool down, bool click) {
+    bool lost=gutil_settle_lost(&p->settle,valid);
+    down=down && !lost;
+    if(down) p->focus=(p->focus+1)%4;
+    int focus=p->focus;
+    int target=gutil_settled_activate(&p->settle,valid,hovered,&focus,
+                                      click && !down,click,0,0u);
+    p->focus=focus;
+    return target;
+}
+/* The leave leg from the in-game HOME to the title. `pointer`: a live
+ * mouse/IR resting on row `hover` (-1 blank); `seam`: the driver's
+ * mpm_pointer_owned is honoured, as mpm_pointer_script does. */
+static enum mpm_phase leave_route(bool pointer, int hover, bool seam) {
+    struct mpm_state t={.phase=MPM_LEAVE_OPEN,.deadline_ms=20000};
+    struct mpm_obs o={.remote=true,.world=true,.body=true,.ingame=true,.ground=true};
+    struct mpm_out out;
+    struct pause_model pm;
+    memset(&pm,0,sizeof pm);
+    for(unsigned k=0;k<1000u && t.phase!=MPM_DONE && t.phase!=MPM_FAIL;k++) {
+        o.ms+=50;
+        mpm_tick(&t,&o,&out);
+        bool owned=mpm_pointer_owned(true,&t);
+        if(o.pause && t.phase!=MPM_DONE && t.phase!=MPM_FAIL) assert(owned);
+        bool valid=pointer && !(seam && owned);
+        if(o.pause) {
+            int target=pause_model_frame(&pm,valid,valid ? hover : -1,
+                                         (out.buttons & MPM_DOWN)!=0,
+                                         (out.buttons & MPM_CLICK)!=0);
+            /* LEAVE-CONFIRM: the Leave row opens the box on "Back" */
+            if(target==3) { o.pause=false; o.leave_confirm=true; o.leave_confirm_focus=false; }
+            o.leave_focus=o.pause && pm.focus==3;
+        } else if(o.leave_confirm) {
+            if(out.buttons & MPM_LEFT) o.leave_confirm_focus=true;
+            if(out.buttons & MPM_CLICK) {
+                o.leave_confirm=false;
+                if(o.leave_confirm_focus) { o.title=true; o.remote=false; }
+                else { o.pause=true; }
+            }
+        }
+        if((out.buttons & MPM_HOME) && o.ingame) {
+            o.ingame=false; o.pause=true; o.leave_focus=false;
+            memset(&pm,0,sizeof pm); /* zeroed on every open */
+        }
+    }
+    return t.phase;
+}
+
+static unsigned confirm_lefts, confirm_clicks; /* LEAVE-CONFIRM */
 static bool capture_marker(void* user, const char* line) {
     assert(user==line);
     return true;
@@ -52,8 +108,12 @@ int main(void) {
         if(s.phase==MPM_WALK) o.x+=0.05f; /* the body really walks */
         if(s.phase==MPM_LEAVE_OPEN) { o.pause=true; o.ingame=false; }
         if(s.phase==MPM_LEAVE_SELECT) o.leave_focus=true;
-        if(s.phase==MPM_LEAVE_WAIT) { o.title=true; o.remote=false; }
+        /* LEAVE-CONFIRM: the box comes up on "Back"; LEFT reaches "Leave game" */
+        if(s.phase==MPM_LEAVE_CONFIRM) { o.pause=false; o.leave_confirm=true; }
+        if(s.phase==MPM_LEAVE_WAIT) { o.leave_confirm=false; o.title=true; o.remote=false; }
         mpm_tick(&s,&o,&out);
+        if(out.buttons & MPM_LEFT) { assert(o.leave_confirm); o.leave_confirm_focus=true; confirm_lefts++; }
+        if((out.buttons & MPM_CLICK) && o.leave_confirm) { assert(o.leave_confirm_focus); confirm_clicks++; }
         if(out.buttons & MPM_HOME) {
             assert(mpm_map_buttons(out.buttons,codes)>=1 && codes[0]==IB_HOME);
             home=true;
@@ -102,6 +162,8 @@ int main(void) {
         }
     }
     assert(s.phase==MPM_DONE && count==6);
+    /* LEAVE-CONFIRM: one LEFT to "Leave game", one Select on it */
+    assert(confirm_lefts==1 && confirm_clicks==1);
     assert(order[0]==MPM_MARK_PAUSE_OPEN);
     assert(order[1]==MPM_MARK_HOLD_FORWARD);
     assert(order[2]==MPM_MARK_HOLD_END);
@@ -150,6 +212,14 @@ int main(void) {
             {{.phase=MPM_LOGIN,.deadline_ms=100000}, {.ms=100,.remote=true,.login_failed=true}, "login_failed"},
             {{.phase=MPM_LEAVE_SELECT,.deadline_ms=1000,.leave_steps=10},
              {.ms=300,.remote=true,.pause=true,.leave_focus=false}, "leave_focus_unreachable"},
+            /* LEAVE-CONFIRM: no box 3 s after the row; a box whose Leave
+             * answer LEFT never reaches; a session that ended unasked */
+            {{.phase=MPM_LEAVE_CONFIRM,.deadline_ms=10000},
+             {.ms=3100,.remote=true}, "leave_confirm_missing"},
+            {{.phase=MPM_LEAVE_CONFIRM,.deadline_ms=10000,.leave_steps=10},
+             {.ms=300,.remote=true,.leave_confirm=true}, "leave_confirm_unreachable"},
+            {{.phase=MPM_LEAVE_CONFIRM,.deadline_ms=10000},
+             {.ms=300,.remote=false,.title=true}, "left_without_confirm"},
         };
         for(size_t i=0;i<sizeof(failures)/sizeof(failures[0]);i++) {
             mpm_tick(&failures[i].state,&failures[i].obs,&out);
@@ -359,5 +429,30 @@ int main(void) {
         assert(t.phase==MPM_LOGIN && t.deadline_ms==500000u+MPM_TOTAL_MS);
     }
     puts("PASS mp_pause_menu_core: blocked-heading walk and site retry, deadline from in-game");
+    {
+        /* UI10-DRV (card 10 merge gate H1): the driver owns the pointer for
+         * the pause legs only (hold open/close and Leave), never unarmed. */
+        struct mpm_state t={0};
+        { struct mpm_state lc={.phase=MPM_LEAVE_CONFIRM}; assert(mpm_pointer_owned(true,&lc)); }
+        for(int p=MPM_READY;p<=MPM_FAIL;p++) {
+            t.phase=(enum mpm_phase)p;
+            bool want=p==MPM_OPEN || p==MPM_HOLD || p==MPM_CLOSE ||
+                p==MPM_LEAVE_OPEN || p==MPM_LEAVE_SELECT || p==MPM_LEAVE_WAIT;
+            assert(mpm_pointer_owned(true,&t)==want);
+            assert(!mpm_pointer_owned(false,&t));
+        }
+        assert(!mpm_pointer_owned(true,NULL));
+        /* Remote lowered (baseline): DOWN to Leave + Select leaves. */
+        assert(leave_route(false,-1,false)==MPM_DONE);
+        /* A live pointer on blank space or on another row: the suppression
+         * lets the same presses leave. */
+        assert(leave_route(true,-1,true)==MPM_DONE);
+        assert(leave_route(true,1,true)==MPM_DONE);
+        /* The dependency: without it the Select does nothing (blank) or only
+         * moves the highlight (another row), and the run fails. */
+        assert(leave_route(true,-1,false)==MPM_FAIL);
+        assert(leave_route(true,1,false)==MPM_FAIL);
+    }
+    puts("PASS mp_pause_menu_core: pause legs answer no pointer; Leave acts only through it");
     return 0;
 }

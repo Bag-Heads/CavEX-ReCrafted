@@ -217,7 +217,7 @@ static int replay_living_sound_roll(struct java_random* g) {
 // server_tick_monster's latched branch, then mob_path_follow_tail. These
 // fixed seeds keep any held path and miss the background wander search.
 // Assert the gates so a changed seed cannot silently enter an unreplayed branch.
-static uint64_t replay_entered_chase_path(uint32_t seed, bool existing_path) {
+static uint64_t replay_entered_chase_path(uint64_t seed, bool existing_path) {
 	struct java_random g;
 	jrand_set_seed(&g, (int64_t)(uint64_t)seed);
 	(void)replay_living_sound_roll(&g);
@@ -422,6 +422,18 @@ static void test_rng_cursor_existing_path_bounded(void) {
  * nextInt20, background nextInt80, follow nextInt100, then path float.
  * Idle fallback misses BOTH nextInt80 gates, then draws only when liquid.
  * These are actual ticks/terrain/path handling, not raw-generator-only tests. */
+/* Entity.onEntityUpdate:175-190: pitch floats 2, 13 bubble triples,
+ * 13 splash pairs for width 0.6F = 67 LCG steps, before Living:108 and AI.
+ * Return a declared Java seed for the existing gate replay; arithmetic is
+ * test-local and does not read the engine's resulting Random state. */
+static uint64_t replay_water_entry_seed(uint32_t seed) {
+	uint64_t state = (uint64_t)seed ^ UINT64_C(0x5deece66d);
+	for(unsigned i = 0; i < 67; i++)
+		state = (state * UINT64_C(0x5deece66d) + 11)
+			& UINT64_C(0xffffffffffff);
+	return state ^ UINT64_C(0x5deece66d);
+}
+
 static void test_path_swim_branch_counts(void) {
 	const uint32_t seed = 0xC0FFEE01u;
 	for(int wet = 0; wet <= 1; wet++) {
@@ -440,9 +452,11 @@ static void test_path_swim_branch_counts(void) {
 		assert(!m->tick_server(m, &s));
 		fprintf(stderr, "  held path wet=%d owned=%012" PRIx64
 			" expected=%012" PRIx64 " length=%d\n",
-			wet, m->gameplay_rng.seed, replay_entered_chase_path(seed, true),
+			wet, m->gameplay_rng.seed, replay_entered_chase_path(
+			wet ? replay_water_entry_seed(seed) : seed, true),
 			(int)m->data.monster.path.length);
-		assert(m->gameplay_rng.seed == replay_entered_chase_path(seed, true));
+		assert(m->gameplay_rng.seed == replay_entered_chase_path(
+			wet ? replay_water_entry_seed(seed) : seed, true));
 		assert(s.rand_src.seed == world_seed);
 		if(wet)
 			for(int y = FEET_Y; y <= FEET_Y + 1; y++)

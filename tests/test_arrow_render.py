@@ -32,6 +32,7 @@ code = r'''
 #include <string.h>
 #include "entity/entity.h"
 #include "game/camera.h"
+#include "game/client_spawner.h"
 #include "graphics/render_item.h"
 #include "graphics/render_entity_fire.h"
 #include "platform/gfx.h"
@@ -89,11 +90,20 @@ void entity_thrown_render(struct entity* e,struct camera* c,float td) {
     thrown++;
 }
 void entity_fireball_render(struct entity* e,struct camera* c,float td) {fireballs++;}
+/* The world-level dispatch also draws spawners; this fixture records arrows. */
+struct world* world_view_current(void) { return NULL; }
+void client_spawner_render(struct world* w,struct camera* c,float td) {
+    (void)w; (void)c; (void)td;
+}
+static unsigned bobbers;
+void entity_fish_bobber_render(struct entity* e,struct camera* c,float td) {
+    assert(e->data.arrow.item_id==ITEM_FISHING_ROD);bobbers++;
+}
 void render_entity_fire_draw(const struct entity* e,const struct camera* c,float td) {flames++;}
 FUNCTION
 DISPATCH
 static bool near(float a,float b) {return fabsf(a-b)<0.00001f;}
-static void reset(void) {draws=fallback=thrown=fireballs=flames=binds=lighting=matrices=0;}
+static void reset(void) {draws=fallback=thrown=fireballs=flames=binds=lighting=matrices=bobbers=0;}
 /* Independent Java/OpenGL order; compare world/camera-space results after
  * reversing each vertex/UV pair for CaveWii's clockwise front faces. */
 static void mesh_check(struct entity* e,struct camera* c,float td) {
@@ -190,7 +200,9 @@ int main(void) {
         e.data.arrow.fireball=k==4;struct entity before=e;
         entities_client_render(dict,&c,.5f);
         assert(draws==(k==0));assert(thrown==(k==1||k==2));
-        assert(fallback==(k==3));assert(fireballs==(k==4));assert(flames==(k==4));
+        /* The fishing hook takes Beta's RenderFish route, not the icon fallback. */
+        assert(fallback==0);assert(bobbers==(k==3));
+        assert(fireballs==(k==4));assert(flames==(k==4));
         assert(memcmp(&e,&before,sizeof e)==0);
     }
     dict_entity_clear(dict);

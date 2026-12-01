@@ -1,3 +1,7 @@
+#ifndef CW_TEST_PROFILES
+#include "../game/test_profiles.h"
+#endif
+#line 1
 #ifndef G9_WORST_TICK_H
 #define G9_WORST_TICK_H
 
@@ -24,7 +28,18 @@
  * NESTED (each is a subset of some phase above, never additive with it):
  * the light drains, the checkpoint trial, IO/barrier waits, the RPC
  * token-pool (blocked send) wait. */
+#if CW_TEST_PROFILES
+#line 27
+#define G9WT_PHASES 23u /* Legacy phases; TRAVEL is reported separately. */
+#else
+#line 27
 #define G9WT_PHASES 23u /* == WDS_MAX (static-asserted in thread.c) */
+#endif
+#if CW_TEST_PROFILES
+#line 25
+#else
+#line 27
+#endif
 #define G9WT_LINE_CAP 1600u /* includes the bounded disk-mutex attribution */
 
 enum g9wt_flag {

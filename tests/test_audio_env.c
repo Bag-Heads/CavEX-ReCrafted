@@ -1077,7 +1077,10 @@ static void real_pack_report(void) {
 
 /* ===== E: CRPC_SOUND emission through the env server =================== */
 
-int main(void) {
+#include "support/entity_particle_rng_golden.h"
+#include "support/entity_water_callers_golden.h"
+
+int main(int argc, char** argv) {
 	test_fixture_dir("test_audio_env_tmp", s_fixture_TMP_WORLD, sizeof s_fixture_TMP_WORLD);
 	test_fixture_dir("test_audio_env_pack_tmp", s_fixture_TMP_PACK, sizeof s_fixture_TMP_PACK);
 	test_mix_math();
@@ -1146,6 +1149,28 @@ int main(void) {
 	s.player.z = 8.5;
 
 	clin_test_set_rpc_observer(capture_sound, NULL);
+
+	int parity1_result = test_entity_particle_rng(feet);
+	int parity2_result = argc == 2 && strcmp(argv[1], "--parity1-only") == 0
+		? 0 : test_entity_water_callers(feet);
+	if(argc == 2 && strcmp(argv[1], "--parity2-only") == 0) {
+		clin_test_set_rpc_observer(NULL, NULL);
+		g_drain_run = 0;
+		thread_join(&drain);
+		test_fixture_dir_cleanup(TMP_WORLD);
+		test_fixture_dir_cleanup(TMP_PACK);
+		return parity2_result;
+	}
+	if(argc == 2 && strcmp(argv[1], "--parity1-only") == 0) {
+		clin_test_set_rpc_observer(NULL, NULL);
+		g_drain_run = 0;
+		thread_join(&drain);
+		test_fixture_dir_cleanup(TMP_WORLD);
+		test_fixture_dir_cleanup(TMP_PACK);
+		return parity1_result;
+	}
+	assert(parity1_result == 0);
+	assert(parity2_result == 0);
 
 	/* --- E1: block BREAK = aux-2001 break name, (v+1)/2 @ p*0.8 --------- */
 	{
@@ -1606,6 +1631,9 @@ int main(void) {
 		struct entity* big = server_local_spawn_monster_at(
 			(vec3) {3.5F, feet, 6.5F}, MONSTER_SLIME_BIG, &s);
 		assert(big);
+		/* This leg starts with a hop. A fresh airborne slime touching the
+		 * floor first legitimately plays EntitySlime.onUpdate's landing. */
+		big->on_ground = true;
 		snd_reset();
 		int guard = 0;
 		while(g_snd_by_id[SOUND_MOB_SLIME] == 0 && guard++ < 30)

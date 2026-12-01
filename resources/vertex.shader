@@ -14,6 +14,9 @@ attribute vec2 a_light;
 
 varying vec3 v_pos;
 varying vec4 v_color;
+// SEASONAL leaf lights: the same colour WITHOUT the biome tint (light only),
+// for the texels the tint mask marks. Equal to v_color for untinted geometry.
+varying vec4 v_untinted;
 varying vec2 v_texcoord;
 
 void main() {
@@ -24,8 +27,11 @@ void main() {
 		v_color = vec4(vec3(lighting[int(a_light.x) + int(a_light.y) * 16])
 						   * a_color.rgb,
 					   1.0);
+		v_untinted = vec4(vec3(lighting[int(a_light.x) + int(a_light.y) * 16]),
+						  1.0);
 	} else {
 		v_color = a_color;
+		v_untinted = a_color;
 	}
 
 	v_pos = a_pos;

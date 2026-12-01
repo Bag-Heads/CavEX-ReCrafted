@@ -64,7 +64,7 @@ static void onRightClick(struct server_local* s, struct server_player* actor, st
 }
 
 struct block block_workbench = {
-	.name = "Workbench",
+	.name = "Crafting Table",
 	.getSideMask = getSideMask,
 	.getBoundingBox = getBoundingBox,
 	.getMaterial = getMaterial,
