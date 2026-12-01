@@ -17,6 +17,16 @@
    "size": 3402
   },
   {
+   "path": ".github/ISSUE_TEMPLATE/bug.yml",
+   "sha256": "b466f5d80940adf1efe24f5fb238d178840f3669dc3c03c815ab08373dc3742a",
+   "size": 2090
+  },
+  {
+   "path": ".github/ISSUE_TEMPLATE/parity.yml",
+   "sha256": "b94b1abbc923331afa8282eb21b08da99995688d6da26a32d91715676a7f0d80",
+   "size": 1592
+  },
+  {
    "path": ".github/workflows/ci.yml",
    "sha256": "200b399c0e37904d3d54583c462b330ca5d7fd19ab3815b48c39a804dc51eeb2",
    "size": 4666
@@ -60,6 +70,11 @@
    "path": "CMakePresets.json",
    "sha256": "2a8cec3d0fad9c71c239455277d217c30ac28a50d11e92240091e7c0591fcd13",
    "size": 1927
+  },
+  {
+   "path": "CONTRIBUTING.md",
+   "sha256": "85afa237af10e91e55218dc7ca4d1fa8f819dae0006e7fc3dd0d7163dd2320c2",
+   "size": 3588
   },
   {
    "path": "DEPENDENCIES.md",
@@ -178,8 +193,8 @@
   },
   {
    "path": "README.md",
-   "sha256": "429a3d56ac74ecacf5c823ebd7873753f12d5ec92bcc0ffc8f1f9586927e42f4",
-   "size": 15360
+   "sha256": "310b42dd5329e9430b04e847e2f167b953a50926d2236e318f9370ce8e1f6b18",
+   "size": 17296
   },
   {
    "path": "VERSION",
@@ -1587,19 +1602,19 @@
    "size": 148744
   },
   {
+   "path": "docs/screenshots/hero.gif",
+   "sha256": "ce594b6b842accc4d9c3a0d4eefd7f5dbc3835fdeced95a8449107ae05527443",
+   "size": 6766354
+  },
+  {
    "path": "docs/screenshots/landscape.png",
    "sha256": "24d8e001d8515df3462998b423dfad314dfa01e48b0847731e9bcf720c1dbeb6",
    "size": 115075
   },
   {
-   "path": "docs/screenshots/nether.png",
-   "sha256": "93fb821fbff04b37cfa5fb51d9c10e1ef705f7b8018984ae55fc3e679cd3b6a8",
-   "size": 163926
-  },
-  {
-   "path": "docs/screenshots/rails.png",
-   "sha256": "762cc9a96509df75f5a3900b890a541f786b5f1e2c545d2d8221040c19d157a1",
-   "size": 142886
+   "path": "docs/screenshots/split-screen-play.gif",
+   "sha256": "3e197fbd3c4a5a7051d5c8c17ae462115a5424157419918c9e1dcf342d2dc125",
+   "size": 2286682
   },
   {
    "path": "docs/screenshots/split-screen.png",
@@ -1672,6 +1687,11 @@
    "size": 11311
   },
   {
+   "path": "docs/troubleshooting.md",
+   "sha256": "e082f9e1c96ffa0ba5626687314e58a2f9710a0e7bfb42fe3abb2b4037af388c",
+   "size": 7849
+  },
+  {
    "path": "docs/whats-new-0.1.2.md",
    "sha256": "616ccabf2ea58e8da958d9ee976770db23393e5e95faa3a9d2b089527fb0d748",
    "size": 10673
@@ -1708,8 +1728,8 @@
   },
   {
    "path": "meta.xml",
-   "sha256": "2a78420c87b446885da67c890570b064b765989509c449e4993e03986c006a22",
-   "size": 777
+   "sha256": "cc055cf3a13983105eaa18427d0ee0e8b2429af79d675df4f2c3746dc3f3227b",
+   "size": 771
   },
   {
    "path": "packs/beta-base/README.txt",
@@ -15653,8 +15673,8 @@
   },
   {
    "path": "tools/meta.xml.in",
-   "sha256": "307898dd091ac6e72b2b2bfbeefbfc6fb6bff54b3c80c59892ca434b4d2f6d9f",
-   "size": 1511
+   "sha256": "95c7910d6f2a21ba93b1fa37cfafc5751c28ac84718e3187ae997516502e5f6f",
+   "size": 1505
   },
   {
    "path": "tools/mp_fixture/server.properties",

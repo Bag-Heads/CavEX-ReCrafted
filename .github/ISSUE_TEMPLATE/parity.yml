@@ -1,0 +1,59 @@
+name: Beta parity report
+description: The game does something differently from Beta 1.7.3.
+labels: ["parity"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this when the game does not behave like Beta 1.7.3 (world generation, blocks, recipes, redstone, fluids, mobs, sounds, screens).
+        Please do not paste decompiled code and do not attach Mojang files. Class and method names are fine.
+  - type: input
+    id: version
+    attributes:
+      label: Game version
+      placeholder: "0.1.2"
+    validations:
+      required: true
+  - type: textarea
+    id: beta
+    attributes:
+      label: What Beta 1.7.3 does
+    validations:
+      required: true
+  - type: textarea
+    id: ours
+    attributes:
+      label: What CavEX ReCrafted does
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to see it
+      description: World seed, coordinates and steps if you have them. A side-by-side picture helps.
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Where it lives in Beta (optional)
+      description: Class and method name only. No code.
+      placeholder: "BlockRedstoneWire.updateAndPropagateCurrentStrength"
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - World generation
+        - Blocks and items
+        - Recipes
+        - Redstone and timing
+        - Fluids
+        - Mobs
+        - Light
+        - Sound
+        - Screens and controls
+        - Online play
+        - Other
+    validations:
+      required: true

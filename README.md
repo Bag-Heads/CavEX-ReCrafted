@@ -1,10 +1,10 @@
 # CavEX: ReCrafted
 
-A blocky survival and building game for the Nintendo Wii. It plays like Beta 1.7.3, runs fast, and needs only Wii controllers. By **BagHeads**.
+**Beta 1.7.3 for the Wii.** A fan-made homebrew survival and building game: fast, and fully playable with only Wii controllers. By **BagHeads**.
 
-[![Title screen on a real Wii](docs/screenshots/title.png)](docs/screenshots/title.png)
+[![Gameplay on a real Wii: the title screen, snowy hills, a village, a dock, a camp with a Nether portal, and two players in split-screen](docs/screenshots/hero.gif)](docs/screenshots/hero.gif)
 
-**[Download](../../releases/latest)** · **[Install](#install-wii)** · **[Update](#updating-from-an-older-version)** · **[New in 0.1.2](docs/whats-new-0.1.2.md)** · **[Controls](#controls-playing)** · **[Texture packs](#texture-packs)** · **[What changed](CHANGES.md)** · **[Known issues](KNOWN_ISSUES.md)**
+**[Download](../../releases/latest)** · **[Install](#install-wii)** · **[Update](#updating-from-an-older-version)** · **[New in 0.1.2](docs/whats-new-0.1.2.md)** · **[Controls](#controls-playing)** · **[Texture packs](#texture-packs)** · **[What changed](CHANGES.md)** · **[FAQ](#faq)** · **[Troubleshooting](docs/troubleshooting.md)** · **[Known issues](KNOWN_ISSUES.md)**
 
 Latest release: **0.1.2** (2026-12-01).
 
@@ -16,7 +16,7 @@ Repository: CavEX-ReCrafted (`github.com/Bag-Heads/CavEX-ReCrafted`).
 A game engine made for the Wii, built on CavEX (xtreme8000) and fCavEX. The goal is to match Beta 1.7.3: the same world generation, block rules, recipes, redstone timing and fluids. A few Wii-only additions sit on top; they are listed in [`CHANGES.md`](CHANGES.md) and never change the world's rules.
 
 ## What works
-- **Plays like Beta 1.7.3.** Redstone machines (torches, wire, repeaters, pistons), fluids, mob spawning, recipes and world generation follow Beta, checked by golden and oracle tests.
+- **Beta 1.7.3 rules.** Redstone machines (torches, wire, repeaters, pistons), fluids, mob spawning, recipes and world generation follow Beta, checked by golden and oracle tests.
 - **Two-player split-screen** on one Wii, including Nether travel together (far land is off while split, by design).
 - **Far land.** Distant terrain is drawn beyond the normal view distance (optional LOD setting).
 - **Statistics screen like Beta** (Game menu > Statistics), with each player's own numbers in split-screen. [How it works](docs/whats-new-0.1.2.md#statistics-screen)
@@ -35,9 +35,12 @@ All pictures are from a real Wii. They show the game with the player's own Beta 
 | | |
 |---|---|
 | [![A village with a stone keep](docs/screenshots/village.png)](docs/screenshots/village.png)<br>A village to explore. | [![Two players in split-screen at a camp with a Nether portal](docs/screenshots/split-screen.png)](docs/screenshots/split-screen.png)<br>Two-player split-screen. |
-| [![A Nether portal on a snowy hill](docs/screenshots/landscape.png)](docs/screenshots/landscape.png)<br>A Nether portal in the snow. | [![A lava lake in the Nether](docs/screenshots/nether.png)](docs/screenshots/nether.png)<br>The Nether. |
-| [![Minecart rails and redstone torches in the snow](docs/screenshots/rails.png)](docs/screenshots/rails.png)<br>Rails and redstone. | [![Recipe list and inventory](docs/screenshots/crafting.png)](docs/screenshots/crafting.png)<br>Recipes and inventory, with the button-hint row at the bottom. |
-| [![Game menu](docs/screenshots/game-menu.png)](docs/screenshots/game-menu.png)<br>Game menu, with Achievements and Statistics. | |
+| [![A Nether portal on a snowy hill](docs/screenshots/landscape.png)](docs/screenshots/landscape.png)<br>A Nether portal in the snow. | [![Title screen](docs/screenshots/title.png)](docs/screenshots/title.png)<br>The title screen. |
+| [![Recipe list and inventory](docs/screenshots/crafting.png)](docs/screenshots/crafting.png)<br>Recipes and inventory, with the button-hint row at the bottom. | [![Game menu](docs/screenshots/game-menu.png)](docs/screenshots/game-menu.png)<br>Game menu, with Achievements and Statistics. |
+
+**In motion** (a short clip from a real Wii):
+
+[![Two players walking around a snowy camp in split-screen](docs/screenshots/split-screen-play.gif)](docs/screenshots/split-screen-play.gif)<br>Two players in split-screen.
 
 ## Install (Wii)
 You need a Wii with the Homebrew Channel and a FAT32 SD card or USB stick. Full guide: [`docs/release-install.md`](docs/release-install.md).
@@ -126,8 +129,33 @@ Joins Beta 1.7.3 servers (protocol 14) in **offline mode** (`online-mode=false`)
 - Or unzip your jar into `apps/cavex-recrafted/texturepacks/<name>/` on the card by hand. This route has no sounds unless you add them: point the sound folder at `.minecraft/resources`.
 - Details: [`docs/release-install.md`](docs/release-install.md) section 6 and [Where are my Beta sounds?](docs/release-install.md#where-are-my-beta-sounds).
 
+## FAQ
+**Do I need a Minecraft jar?**
+No. The game is complete without one and comes with its own Earth & Ash textures and sound effects. A Beta 1.7.3 jar of your own is only needed if you want the Beta look and sound. See [Texture packs](#texture-packs).
+
+**Can I play online?**
+Yes, on Beta 1.7.3 servers that run in offline mode (`online-mode=false`). Mojang account login is not supported. See [Real Beta servers](#real-beta-servers).
+
+**Which controllers work?**
+Wii Remote + Nunchuk, Classic Controller, or GameCube controller. A Wii Remote on its own is not enough. Buttons are in [Controls](#controls-playing).
+
+**How many players?**
+One or two. Two players share the screen (split-screen) on one Wii.
+
+**Is there music?**
+Only after you import your own Beta 1.7.3 sounds. The built-in sound effects have no music.
+
+**Where are my worlds?**
+In `apps/cavex-recrafted/saves/` on the SD card or USB stick you started the game from. Statistics are in `stats/` and settings in `config.json`, in the same folder. Back up the whole `apps/cavex-recrafted/` folder now and then.
+
+**Will it change my old CavEX install?**
+No. The game only writes inside `apps/cavex-recrafted/`. An upstream CavEX install in its own folder is never touched. When you update from 0.1.0 or 0.1.1, old ReCrafted files are copied, never changed. See [Updating from an older version](#updating-from-an-older-version).
+
+**Something is not working.**
+See [Troubleshooting](docs/troubleshooting.md) and [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md). To report a bug or a difference from Beta 1.7.3, open an issue; see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
 ## Known issues
-See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md).
+See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md). Fixes for common problems: [Troubleshooting](docs/troubleshooting.md).
 
 ## Credits
 Full list: [`NOTICE`](NOTICE); licence texts in [`LICENSES/`](LICENSES).
@@ -144,9 +172,10 @@ Full list: [`NOTICE`](NOTICE); licence texts in [`LICENSES/`](LICENSES).
 This project branched from [jilleb/fCavEX](https://github.com/jilleb/fCavEX) at commit [`7023e0e`](https://github.com/jilleb/fCavEX/commit/7023e0e025ac5ad45e389755192e84392ee1b040) (2025-08-31), itself a fork of [xtreme8000/CavEX](https://github.com/xtreme8000/CavEX). See those repositories for the upstream commit history and authors. About 3,550 commits of CavEX: ReCrafted work followed; this public repository starts from a single clean snapshot of that work (release 0.1.0).
 
 ## Building from source
+Want to help? Read [`CONTRIBUTING.md`](CONTRIBUTING.md) first.
 Players do not need this; the release zip is ready to play.
 - Wii: devkitPro devkitPPC plus a **patched libogc "sidecar"** (256 KB KERNEL_HEAP; recipe in [`third_party/libogc-kernel-heap/README.md`](third_party/libogc-kernel-heap/README.md)). Stock libogc starves the Wiimote. Use the `cwbuild wii-release` flow; release builds are gated (changed md5, build ID, TLS, boot-safety check).
-- PC (tests): `cmake --preset verify && cmake --build --preset verify`, then `ctest --test-dir build-verify`. See [`docs/build_architecture.md`](docs/build_architecture.md).
+- PC (tests): `cmake --preset verify && cmake --build --preset verify`, then `ctest --test-dir build-verify`.
 
 ## Licence
 GPLv3 (see [`LICENSE`](LICENSE)); third-party parts under their own licences as listed in [`NOTICE`](NOTICE).
