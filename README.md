@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/screenshots/banner.png" alt="CavEX: ReCrafted. The Christmas update, 0.1.3, out now. Beta 1.7.3 on the Wii." width="100%">
+  <img src="docs/screenshots/banner-013.png" alt="CavEX: ReCrafted. The Christmas update, 0.1.3, out now. Beta 1.7.3 on the Wii." width="100%">
 </p>
 
 <p align="center">A fan-made homebrew survival and building game: fast, and fully playable with only Wii controllers. By <b>BagHeads</b>.</p>
