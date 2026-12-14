@@ -153,7 +153,7 @@ Other ways to do it:
 - **On Windows:** the CavEX Asset Importer (Pack Helper) pulls textures and sounds from your jar and names the pack "Beta 1.7.3". Nothing is downloaded.
 - **By hand:** unzip your jar into `apps/cavex-recrafted/texturepacks/<name>/` on the card. You get no sounds this way unless you add them yourself.
 
-Details are in [section 6 of the install guide](docs/release-install.md).
+Details are in the [install guide](docs/release-install.md#your-own-beta-173-look-and-sound).
 
 ## FAQ
 **Do I need a Minecraft jar?**

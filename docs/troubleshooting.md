@@ -17,7 +17,7 @@ Short fixes for the problems players meet most. Install steps are in the [instal
 ## The game does not start
 
 **A text screen says "Cannot access installation on ..."**
-The game cannot find its folder. Check on a PC that the card or stick has `apps/cavex-recrafted/boot.dol`, `apps/cavex-recrafted/config_wii.json` and the `apps/cavex-recrafted/assets/` folder. A common mistake is one folder too many, like `apps/apps/cavex-recrafted/` or `apps/CavEX-ReCrafted-0.1.2/apps/...`. On that screen **A** tries again and **B** or **Home** goes back to the Homebrew Channel.
+The game cannot find its folder. Check on a PC that the card or stick has `apps/cavex-recrafted/boot.dol`, `apps/cavex-recrafted/config_wii.json` and the `apps/cavex-recrafted/assets/` folder. A common mistake is one folder too many, like `apps/apps/cavex-recrafted/` or `apps/CavEX-ReCrafted-0.1.3/apps/...`. On that screen **A** tries again and **B** or **Home** goes back to the Homebrew Channel.
 
 **A text screen says "Cannot access USB drive (usb:/)"**
 The game was started from USB and cannot read the stick. Press **A** to try again. If it keeps failing, check the stick on a PC (it must be FAT32) or use an SD card.
@@ -73,7 +73,7 @@ The old install is still on the card. When you have checked your worlds in the n
 
 ## Short pauses while playing
 
-These are known and listed in [`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md): a short pause when the world autosaves (every 30 seconds) and when statistics save (every 5 minutes), about 9 seconds on the pack screen after a sound import, and about 36 seconds the first time a pack's title backdrop is made.
+From 0.1.3 the game saves in the background, so the old autosave pauses are gone. Two pauses are left and listed in [`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md): about 9 seconds on the pack screen right after a sound import, and about 36 seconds the first time a pack's title backdrop is made.
 
 ## I can't join a server
 
@@ -96,4 +96,4 @@ The game joins **Beta 1.7.3** servers that run in **offline mode** (`online-mode
 
 ## Still stuck?
 
-Open an issue on GitHub and say: the game version (0.1.2), SD or USB, which controller, what you did, and the exact words on the screen. A photo of the screen helps. Please do not attach Mojang files (jars, sounds, textures).
+Open an issue on GitHub and say: the game version (for example 0.1.3), SD or USB, which controller, what you did, and the exact words on the screen. A photo of the screen helps. Please do not attach Mojang files (jars, sounds, textures).

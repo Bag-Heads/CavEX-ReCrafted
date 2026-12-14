@@ -106,7 +106,7 @@ Art credits are in [`NOTICE`](../NOTICE).
 
 ## Importing your Beta 1.7.3 textures and sounds
 
-No Mojang files come with the game. If you own Beta 1.7.3 you can bring its look and sound over on the Wii itself, without a PC program. The full guide is in the [install guide, section 6](release-install.md#6-your-own-beta-173-look-and-sound-optional).
+No Mojang files come with the game. If you own Beta 1.7.3 you can bring its look and sound over on the Wii itself, without a PC program. The full guide is in the [install guide, section 6](release-install.md#your-own-beta-173-look-and-sound).
 
 1. From your own `.minecraft` folder copy only two things (about 50 MB), keeping the folders, into `apps/cavex-recrafted/beta/.minecraft/` on the card or stick:
    - `versions/b1.7.3/b1.7.3.jar` (the textures)

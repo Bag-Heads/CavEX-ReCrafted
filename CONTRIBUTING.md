@@ -46,3 +46,5 @@ Only original work, or work under a licence that allows it, with the source and 
 
 ## Be kind
 Be patient and polite. This is a hobby project.
+
+Release packaging rules (what the packager refuses, proof-shot overlay): [`docs/release-packaging.md`](docs/release-packaging.md).
