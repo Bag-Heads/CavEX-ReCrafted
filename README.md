@@ -1,6 +1,10 @@
-# CavEX: ReCrafted
+<p align="center">
+  <img src="docs/screenshots/banner.png" alt="CavEX: ReCrafted" width="100%">
+</p>
 
-**Beta 1.7.3 for the Wii.** A fan-made homebrew survival and building game: fast, and fully playable with only Wii controllers. By **BagHeads**.
+<h3 align="center">Beta 1.7.3 for the Wii</h3>
+
+<p align="center">A fan-made homebrew survival and building game: fast, and fully playable with only Wii controllers. By <b>BagHeads</b>.</p>
 
 [![Gameplay on a real Wii: the title screen, snowy hills, a village, a dock, a camp with a Nether portal, and two players in split-screen](docs/screenshots/hero.gif)](docs/screenshots/hero.gif)
 
