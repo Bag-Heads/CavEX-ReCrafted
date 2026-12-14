@@ -4,7 +4,7 @@
 
 [![Gameplay on a real Wii: the title screen, snowy hills, a village, a dock, a camp with a Nether portal, and two players in split-screen](docs/screenshots/hero.gif)](docs/screenshots/hero.gif)
 
-**[Download](../../releases/latest)** · **[Install](#install-wii)** · **[Update](#updating-from-an-older-version)** · **[New in 0.1.2](docs/whats-new-0.1.2.md)** · **[Controls](#controls-playing)** · **[Texture packs](#texture-packs)** · **[What changed](CHANGES.md)** · **[FAQ](#faq)** · **[Troubleshooting](docs/troubleshooting.md)** · **[Known issues](KNOWN_ISSUES.md)**
+**[Download](../../releases/latest)** · **[Install](#install-wii)** · **[Update](#updating-from-an-older-version)** · **[New in 0.1.3](CHANGES.md#013-2026-12-13)** · **[New in 0.1.2](docs/whats-new-0.1.2.md)** · **[Controls](#controls-playing)** · **[Texture packs](#texture-packs)** · **[What changed](CHANGES.md)** · **[FAQ](#faq)** · **[Troubleshooting](docs/troubleshooting.md)** · **[Known issues](KNOWN_ISSUES.md)**
 
 Latest release: **0.1.3** (2026-12-13).
 
@@ -25,12 +25,16 @@ A game engine made for the Wii, built on CavEX (xtreme8000) and fCavEX. The goal
 - **Statistics screen like Beta** (Game menu > Statistics), with each player's own numbers in split-screen. [How it works](docs/whats-new-0.1.2.md#statistics-screen)
 - **Custom player skins** (your own screen only). [How to add one](docs/whats-new-0.1.2.md#custom-player-skins)
 - **Holiday looks** that switch on by date (decoration only; the world's rules never change). [Dates and details](docs/whats-new-0.1.2.md#holiday-looks)
+- **Background saving.** No more autosave pauses (new in 0.1.3).
+- **Sort button** for your inventory and chests (new in 0.1.3).
+- **One-press crafting**, also on Beta 1.7.3 servers (new in 0.1.3).
+- **Optional update check**, off by default (new in 0.1.3).
 - **Your own Beta 1.7.3 textures and sounds**, imported on the Wii, no PC needed.
 - **Beta 1.7.3 servers** in offline mode.
 - **Runs from an SD card or a USB stick.**
 - **Saving and reloading worlds**, with a new-world tutorial.
 
-How the new 0.1.2 features work, with the exact buttons: [`docs/whats-new-0.1.2.md`](docs/whats-new-0.1.2.md). What changed in each release is in [`CHANGES.md`](CHANGES.md).
+Everything new in 0.1.3 is listed in [`CHANGES.md`](CHANGES.md#013-2026-12-13). How the 0.1.2 features work, with the exact buttons: [`docs/whats-new-0.1.2.md`](docs/whats-new-0.1.2.md). What changed in each release is in [`CHANGES.md`](CHANGES.md).
 
 ## Screenshots
 All pictures are from a real Wii. They show the game with the player's own Beta 1.7.3 textures imported. Those textures are **not included**; the game comes with the Earth & Ash pack.
