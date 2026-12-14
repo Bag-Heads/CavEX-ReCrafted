@@ -544,6 +544,7 @@ struct world_switch_rpc_capture {
 	struct client_rpc input_handoff;
 	size_t handoff_count;
 	enum server_world_switch_phase handoff_phase;
+	bool boosted_at_handoff;
 };
 
 static void capture_world_switch_rpc(const struct client_rpc* call, void* user) {
@@ -712,6 +713,8 @@ static void capture_world_switch_handoff(
 	assert(capture->events[capture->count - 1] == CRPC_BEGIN_WORLD_SWITCH);
 	capture->handoff_count++;
 	capture->handoff_phase = phase;
+	struct g9_tick_boost_stats tb_st;
+	thread_g9_tick_boost_snapshot(&tb_st, &capture->boosted_at_handoff);
 }
 
 static void assert_world_switch_barrier_blocks(
@@ -4370,6 +4373,16 @@ int main(int argc, char** argv) {
 		string_set_str(s2.level.file_name,
 					   test_fixture_join(TEST_PORTAL_TMP2, "/level.dat/nope"));
 		struct world_switch_rpc_capture portal_abort_capture = {0};
+		/* Commit 10: arm prio-65 G9 tick boost before portal travel and prove
+		 * server_local_world_switch_begin drops it BEFORE thread_yield() so
+		 * Wii prio-64 main thread can run and paint the loading frame. */
+		struct g9_tick_boost_stats tb_before_st;
+		bool tb_before = false;
+		thread_g9_tick_boost_configure(true, 60);
+		thread_g9_tick_boost_local(true, 63);
+		thread_g9_tick_boost_begin();
+		thread_g9_tick_boost_snapshot(&tb_before_st, &tb_before);
+		assert(tb_before);
 		clin_test_set_rpc_observer(
 			capture_world_switch_rpc, &portal_abort_capture);
 		server_local_test_set_world_switch_handoff(
@@ -4377,6 +4390,10 @@ int main(int argc, char** argv) {
 		server_local_portal_travel(&s2);
 		server_local_test_set_world_switch_handoff(NULL, NULL);
 		clin_test_set_rpc_observer(NULL, NULL);
+		thread_g9_tick_boost_local(false, 63);
+		thread_g9_tick_boost_configure(false, 60);
+		assert(!portal_abort_capture.boosted_at_handoff
+			   && "server_local_world_switch_begin yielded while still prio-65 boosted!");
 		const enum client_rpc_type portal_abort_expected[] = {
 			CRPC_RETURN_INGAME,
 			CRPC_BEGIN_WORLD_SWITCH,

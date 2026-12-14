@@ -149,7 +149,15 @@ static bool s_episode_centre_set;
 static w_coord_t s_episode_cx, s_episode_cz;
 static int s_episode_readings;
 
-void lworld_set_world_path(const char* path) {
+/* Cold (STACK-0121 size): once per world opened (loading_notice.c), and the
+ * split-screen wait pane below is drawn only while the server waits at a
+ * portal checkpoint. Size-optimized out of line; same C, same results. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define LWORLD_COLD __attribute__((noinline, optimize("Os", "no-unroll-loops", "no-peel-loops")))
+#else
+#define LWORLD_COLD
+#endif
+LWORLD_COLD void lworld_set_world_path(const char* path) {
 	s_world_name[0] = 0;
 	if(!path || !path[0]) return;
 	const char* base = path;
@@ -1167,7 +1175,9 @@ static bool lworld_portal_heading(const char* heading) {
  * in an online session (r2 P2-3: the server's dimension change opens this
  * same screen; NetClientHandler.handleRespawn). Headings: the portal's own
  * (Beta's title), Player 2's join (r2 P2-4), else "Building terrain". */
-void lworld_draw_loading_status(bool remote, int width, int height,
+/* Drawn only on the loading screen and the portal notice (no gameplay
+ * frame): size-optimized like the cold helpers above (STACK-0121). */
+LWORLD_COLD void lworld_draw_loading_status(bool remote, int width, int height,
 	float elapsed_s, const char* heading, const char* world_name,
 	const char* stage, int percent) {
 	struct loading_column c;
@@ -1376,6 +1386,25 @@ void lworld_render_loading_owner(unsigned owner,int width,int height,
 	snprintf(stage,sizeof stage,"Preparing terrain (%u chunks loaded)",
 		(unsigned)loaded_chunks);
 	lworld_render_loading_art(owner,width,height,now_ms,now_ms/1000.0F,stage);
+}
+
+void lworld_render_host_hold(int width, int height) {
+	if(!s_tip_clock_started) {
+		s_tip_epoch = time_get();
+		s_tip_clock_started = true;
+	}
+	uint64_t now_ms = time_diff_us(s_tip_epoch, time_get()) / 1000u;
+	float elapsed_s = (float)now_ms / 1000.0F;
+	bool split = height <= 240;
+	enum loading_reason reason = loading_reason_get(0);
+	lworld_draw_loading_backdrop(reason, width, height, elapsed_s, 1);
+	lworld_draw_loading_status(false, width, height, elapsed_s,
+		loading_reason_heading(reason), lworld_world_name(),
+		"Building terrain", -1);
+	struct loading_tip_context context;
+	lworld_tip_context(0, width, split, false, &context);
+	const struct loading_tip* tip = loading_tips_tick(0, now_ms, &context);
+	lworld_render_tip(0, tip);
 }
 
 void lworld_render_loading_viewport(int width,int height,float elapsed_s,

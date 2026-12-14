@@ -119,6 +119,7 @@ enum server_transfer_rollback_reason {
 	SERVER_TRANSFER_ROLLBACK_CLIENT_NO_CONTEXT,
 	SERVER_TRANSFER_ROLLBACK_CLIENT_NO_MEM1,
 	SERVER_TRANSFER_ROLLBACK_CLIENT_NO_MEM2,
+	SERVER_TRANSFER_ROLLBACK_DRAIN_TIMEOUT,
 };
 
 /* The client round trips are bounded: a reply that never comes rolls the
@@ -209,14 +210,19 @@ void server_transfer_column_preflight_finish(struct server_world* w);
  * this many slices the transfer rolls back (counted) instead of holding the
  * actor indefinitely. 2400 server ticks = 2 minutes. */
 #define SERVER_TRANSFER_PREPARE_MAX_TICKS 2400u
+/* SOURCE_DRAINING is bounded: consecutive ticks with zero outer-ring eviction
+ * progress (e.g. a stuck light-pin or persistent save failure) roll the
+ * transfer back cleanly instead of holding the actor forever. 600 ticks = 30 s. */
+#define SERVER_TRANSFER_DRAIN_MAX_TICKS 600u
 uint32_t server_transfer_prepare_timeouts(void);
 /* Column-ceiling excursions caught at the allocation points (column loads and
  * finished population preflights) while the budget is ENFORCED: count and
  * peak live_backings + reserved. Zero in a correct run. */
 void server_transfer_cap_excursions(uint32_t* count, uint32_t* peak);
 #ifdef CAVEWII_SERVER_LOCAL_TEST
-/* 0 restores SERVER_TRANSFER_PREPARE_MAX_TICKS */
+/* 0 restores SERVER_TRANSFER_PREPARE_MAX_TICKS / SERVER_TRANSFER_DRAIN_MAX_TICKS */
 void server_transfer_test_set_prepare_max_ticks(unsigned ticks);
+void server_transfer_test_set_drain_max_ticks(unsigned ticks);
 #endif
 bool server_transfer_teleporter_pin(const struct server_local* s,
 									const struct server_world* w,
@@ -270,11 +276,10 @@ void server_local_transfer_terminal(struct server_local* s, const char* reason);
  * read-side stall so level.dat is never left ahead of its chunks). */
 bool server_local_autosave_sweep_armed(const struct server_local* s);
 
-/* M4: the client shows a HUD notice for CLIENT_HUD_NOTICE_MS (3 s); the
- * travelling notice is re-sent every 2.5 s so it stays up for the whole wait
- * (PREPARE + the two client round trips, up to ~60 s) instead of silence. */
-#define SERVER_TRANSFER_HUD_REFRESH_TICKS 50u
-#define SERVER_TRANSFER_HUD_TRAVELLING "Travelling..."
+/* M4 (updated 2026-12-05, maintainer ruling): active transfers use each
+ * travelling player's Entering/Leaving the Nether loading pane immediately on
+ * CRPC_TRANSFER_HOLD instead of a "Travelling..." HUD toast; HUD toasts are
+ * reserved for explicit refusals and unexpected rollbacks. */
 #define SERVER_TRANSFER_HUD_CANCELLED "Travel cancelled"
 
 /* One actor's transaction (session state; one per actor slot). */
@@ -305,9 +310,9 @@ struct server_transfer_txn {
 	bool capacity_reserved; /* RESERVE answered OK: `capacity_ticket` is held */
 	bool capacity_disabled; /* CLIN_CAP_DISABLED: single-world client, no landing */
 	uint32_t capacity_ticket;
-	/* M4: the "Travelling..." notice is refreshed every
-	 * SERVER_TRANSFER_HUD_REFRESH_TICKS while the transaction is open */
-	unsigned hud_ticks;
+	/* M4: armed while an active transfer is open for a live actor so an
+	 * unexpected rollback (neither actor death nor explicit capacity refusal)
+	 * emits SERVER_TRANSFER_HUD_CANCELLED. */
 	bool hud_shown;
 	/* M3: a LANDING_ARM was admitted by the transport: any rollback from here
 	 * on (LANDING or COMMIT_READY) sends the cancel */
@@ -321,6 +326,13 @@ struct server_transfer_txn {
 	 * handed to the transport for this transaction, and the count of columns
 	 * sent in total (diagnostics / tests) */
 	uint16_t landing_sent_mask;
+	/* Subset of landing_sent_mask sent into an unviewed prepared secondary
+	 * slot (dst_slot >= 1, armed while !a2w_stream_on && !slot_has_member)
+	 * with no subsequent world reset or concurrent stream takeover. Checked
+	 * together with sc->landing_terrain_clean at COMMIT to skip redundant
+	 * stage-0 CRPC_CHUNK re-streams safely. */
+	uint16_t landing_terrain_clean_mask;
+	bool landing_armed_unviewed;
 	unsigned landing_columns_sent;
 	struct portal_teleporter_pose pose; /* staged destination pose */
 	struct portal_teleporter_job* job;
@@ -329,6 +341,9 @@ struct server_transfer_txn {
 	/* Sol review 2 (A): PREPARING slices so far; bounded by
 	 * SERVER_TRANSFER_PREPARE_MAX_TICKS */
 	unsigned prepare_ticks;
+	/* Consecutive SOURCE_DRAINING ticks with no eviction progress; bounded by
+	 * SERVER_TRANSFER_DRAIN_MAX_TICKS (audit 2026-12-07 W10). */
+	unsigned drain_ticks;
 	uint32_t last_id; /* the closed transaction's id and terminal state */
 	enum server_transfer_state last_state;
 };
@@ -412,14 +427,29 @@ bool server_transfer_respawn_host(struct server_local* s);
  * failure). */
 bool server_local_worlds_release_secondary(struct server_local* s);
 /* The checkpoint half alone (all-or-nothing, nothing discarded, no rollback
- * of open transactions): the production unload runs it BEFORE the routed
- * world's own checkpoint so a refusal leaves every world -- and the host's
- * committed slot -- exactly as they were. */
+ * of open transactions):
+ * - Synchronous region IO: runs BEFORE the routed world's own checkpoint so a
+ *   refusal stops before slot 0 writes anything.
+ * - Deferred region IO (Wii): checkpoint_secondary_chunks writes and queues
+ *   batch-end publications for held secondary worlds so deferred IO runs
+ *   concurrently while slot 0 runs zlib-6 compression; sync_secondary then
+ *   completes their durability barrier strictly BEFORE level.dat is saved
+ *   (CKPT-ORDER / C80 / C84 preserved). If sync_secondary fails after slot 0
+ *   chunks were written, ckpt_undo (armed with I1 before-images for every
+ *   touched secondary and primary chunk) rolls both worlds back to their
+ *   pre-checkpoint disk image, or recovers them on next load if interrupted. */
 bool server_local_worlds_checkpoint_secondary(struct server_local* s);
+bool server_local_worlds_checkpoint_secondary_chunks(struct server_local* s);
+bool server_local_worlds_sync_secondary(struct server_local* s);
 /* server_local.c: the host's client side of an A2-T COMMIT (BEGIN for the
  * source world, stamped WORLD_RESET for the destination, the destination's
  * sent claims dropped unless the host joins the guest's live world). */
 void server_local_host_transfer_publish(struct server_local* s, uint8_t src_slot);
+/* Host A2-T travel COMMIT record (symmetric with server_local_guest_commit_record):
+ * journaled live-world checkpoint staging the host's destination pose/dimension
+ * together with its live inventory, armor, health, entity state, and held chunks. */
+bool server_local_host_commit_record(struct server_local* s,
+	enum world_dim dimension, double x, double y, double z, float rx, float ry);
 /* Profile-scoped S4 observation; never changes transfer or unload ownership. */
 void server_local_portal_quit_trace(struct server_local* s, const char* marker,
 	uint32_t input_ready_epoch);
@@ -462,6 +492,9 @@ bool server_transfer_flush_owned_batch(struct server_local* s,
 void server_transfer_secondary_entity_joined(struct server_local* s,
 										 const struct entity* e);
 void server_transfer_stream_enable(struct server_local* s, uint8_t slot);
+/* Invalidate any open transaction's prepared landing terrain mask for `slot`
+ * (e.g. after a scoped CRPC_STREAM_RESET or dropped non-block world RPC). */
+void server_transfer_invalidate_landing_world(struct server_local* s, uint8_t slot);
 /* server_local.c: arm the host's input handoff and send its marker (the
  * load-screen release) for the host's current world. False when a handoff is
  * already pending. */
@@ -541,6 +574,9 @@ enum server_transfer_restore_fail {
 };
 void server_transfer_test_fail_restore(enum server_transfer_restore_fail kind,
 									   unsigned count);
+/* X1 test toggle (default true): enables or disables steady-state secondary-
+ * world streaming pacing so tests can prove settle-equivalence ON vs OFF. */
+void server_transfer_test_set_steady_pace_enabled(bool enabled);
 #endif
 
 #endif

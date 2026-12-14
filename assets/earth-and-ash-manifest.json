@@ -632,9 +632,9 @@
       256
     ],
     "mode": "RGBA",
-    "sha256": "75177c8c68c866638131f2c0270f19a8fd4a13b87802ff4736f5935481ac54a4",
+    "sha256": "17f644671f1b39549aa756ffce2e3e231e79a00434e0a3ea8e271b9dcbdd00a6",
     "license": "CC0-1.0",
-    "method": "Original native pixel artwork: full_items.py + woodcut_items.py; \"woodcut storybook\" redraw of all 106 item cells from explicit pixel grids, approved 2026-11-22, plus the four armour-slot outlines at column 15 rows 0-3 (bundled default since 2026-10-10)"
+    "method": "Original native pixel artwork: full_items.py + woodcut_items.py; \"woodcut storybook\" redraw of all 106 item cells from explicit pixel grids, approved 2026-11-22, plus the four armour-slot outlines at column 15 rows 0-3 and, since 2026-12-02, the 15 dye colour icons at column 14 rows 5-11 and column 15 rows 4-11 (woodcut_items.dyes(), original grids) (bundled default since 2026-10-10)"
   },
   {
     "path": "gui/armour-outlines.png",

@@ -72,7 +72,7 @@ struct client_world_context { uint32_t server_generation; int dimension; };
 struct client_ctx_registry { int fixture_identity; };
 struct local_pause { bool active; };
 struct split_layout_rect { int y, height; };
-struct input_player_frame { bool connected; };
+struct input_player_frame { bool connected; bool pointer_valid; };
 enum { LOCAL_MENU_CREATIVE = 5 };
 struct creative_picker { int fixture_selection; };
 struct local_menu_host {
@@ -142,7 +142,7 @@ static struct { bool suppress_autojoin, guest_frame_valid, guest_look;
     float guest_yaw, guest_pitch;
     struct input_player_frame guest_frame; } s_vehicle_act;
 static bool hw_profile_done_sent;
-static bool fixture_payloads, fixture_guest_held, fixture_host_transfer_episode;
+static bool fixture_payloads, fixture_host_held, fixture_guest_held, fixture_host_transfer_episode;
 static uint32_t fixture_guest_request_id;
 static int fixture_guest_view_slot;
 static struct client_ctx_registry fixture_registry;
@@ -160,7 +160,7 @@ uint32_t clin_transfer_actor_request_id(unsigned p) {
     assert(p == 1); return fixture_guest_request_id;
 }
 bool clin_transfer_actor_held(unsigned p) {
-    assert(p == 1); return fixture_guest_held;
+    assert(p < 2); return p == 1 ? fixture_guest_held : fixture_host_held;
 }
 bool clin_host_transfer_pane_active(void) { return fixture_host_transfer_episode; }
 int clin_world_view_slot(unsigned p) { assert(p == 1); return fixture_guest_view_slot; }
@@ -479,6 +479,7 @@ static void guest_frame(void) {
 static void render3d_frame(unsigned viewport, unsigned view_count) {
     struct client_session* owner = &gstate.players[viewport];
     struct camera* render_camera = &owner->camera;
+    bool render_view = true;
 /* MAIN_RENDER3D_BLOCK */
 }
 
@@ -520,7 +521,19 @@ static void s7_guest_loading_null_screen_render(void) {
     assert(guest->current_screen == &screen_ingame);
     render3d_frame(1, views);
     assert(render3d_calls[0] == 1 && render3d_calls[1] == 1);
-    puts("PASS (7) retained two-pane guest loading skips NULL screen 3D; host and restored guest render");
+    /* Ruling 2 (Commit 11): P1 CRPC_TRANSFER_HOLD suppresses P1 3D view
+     * immediately (loading pane) while keeping P2 live in split-screen. */
+    fixture_host_transfer_episode = true;
+    fixture_host_held = true;
+    local_transfer_panes_update();
+    struct clin_frame_loading_policy host_hold = local_frame_loading_policy();
+    assert(!host_hold.draw_view[0] && host_hold.draw_view[1]
+           && host_hold.guest_continues && !host_hold.guest_transfer_loading
+           && host_hold.keep_split);
+    fixture_host_held = false;
+    fixture_host_transfer_episode = false;
+    local_transfer_panes_update();
+    puts("PASS (7) retained two-pane guest loading skips NULL screen 3D; host hold keeps P2 live");
 }
 
 static void join_arm_frame(void) {
@@ -695,7 +708,7 @@ static void reset_world(void) {
     host.health = guest_body.health = 20;
     gstate.world_loaded = true;
     gstate.world_switch_pending = false;
-    fixture_payloads = fixture_guest_held = fixture_host_transfer_episode = false;
+    fixture_payloads = fixture_host_held = fixture_guest_held = fixture_host_transfer_episode = false;
     fixture_guest_request_id = 0;
     fixture_guest_view_slot = -1;
     memset(fixture_contexts, 0, sizeof fixture_contexts);
@@ -1393,8 +1406,8 @@ def main():
         "\n\n\t\t\t\tif(render_view) {", "render3D dispatch")
     if args.without_render_guard:
         render3d = render3d.replace(
-            "if(owner->current_screen && owner->current_screen->render3D) {",
-            "if(owner->current_screen->render3D) {", 1)
+            "if(owner->current_screen && owner->current_screen->render3D && render_view) {",
+            "if(owner->current_screen->render3D && render_view) {", 1)
     respawn_lod = slice_between(
         main_c,
         "\t\tif(client_session_host_respawn_hidden_camera(",

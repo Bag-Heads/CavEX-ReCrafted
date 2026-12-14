@@ -9422,7 +9422,8 @@ static void test_join_bound_r2_capacity(void) {
 		}
 		if(clin_rpc_flush_pending()) break;
 	}
-	assert(result == LOCAL_GUEST_REJECTED && reason == LOCAL_GUEST_JOIN_REASON_SERVER_BUSY);
+	/* P2JOIN: a CLIN_CAP_BUSY answer names itself (was SERVER_BUSY) */
+	assert(result == LOCAL_GUEST_REJECTED && reason == LOCAL_GUEST_JOIN_REASON_CAP_BUSY);
 	assert(!hud); /* no uncontracted "Player 2's world cannot open now" */
 	assert(!s.guest_actor);
 	/* fixture: the real client answered OK and holds the reservation; only

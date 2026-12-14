@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "release_version": "0.1.2",
+  "release_version": "0.1.3",
   "map_revision": "1.8.0",
   "limits": {
     "max_encoded_bytes": 33554432,

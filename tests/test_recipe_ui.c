@@ -177,7 +177,7 @@ static void test_recipe_catalog_145(void) {
 	 * registry change fails loudly instead of dropping an entry out of reach. */
 	size_t shaped = array_recipe_size(recipes_crafting);
 	size_t shapeless = array_recipe_shapeless_size(recipes_crafting_shapeless);
-	assert(shaped == 120 && shapeless == 31);
+	assert(shaped == 119 && shapeless == 31);
 	assert(shaped + shapeless == RECIPE_CATALOG_REGISTRATIONS);
 	assert(inventory_crafting_recipe_count() == RECIPE_CATALOG_REGISTRATIONS);
 	assert(recipe_catalog_category_count() == RECIPE_CATALOG_CATEGORIES);
@@ -247,7 +247,8 @@ static void test_recipe_catalog_145(void) {
 	assert(reached + merged == RECIPE_CATALOG_REPRESENTED);
 
 	/* Everything not represented is deliberately excluded, and it is exactly
-	 * the iron chest plus the four chainmail pieces -- nothing else fell out. */
+	 * the four chainmail pieces (non-Beta iron chest recipe removed per
+	 * maintainer 2026-12-12) -- nothing else fell out. */
 	const uint16_t chain[] = {ITEM_CHAIN_HELMET, ITEM_CHAIN_CHESTPLATE,
 		ITEM_CHAIN_LEGGINGS, ITEM_CHAIN_BOOTS};
 	unsigned excluded = 0, chain_seen = 0, iron_chest_seen = 0;
@@ -260,7 +261,7 @@ static void test_recipe_catalog_145(void) {
 		if(e.result.id == BLOCK_IRON_CHEST) iron_chest_seen++;
 		for(unsigned j = 0; j < 4; j++) chain_seen += e.result.id == chain[j];
 	}
-	assert(excluded == 5 && iron_chest_seen == 1 && chain_seen == 4);
+	assert(excluded == 4 && iron_chest_seen == 0 && chain_seen == 4);
 
 	/* Reachable is not enough: every entry must be CRAFTABLE through the
 	 * authoritative transaction. An index shadowed by an earlier registration
@@ -282,9 +283,9 @@ static void test_recipe_catalog_145(void) {
 			}
 
 	puts("PASS test_recipe_catalog_145: 145 reachable entries over 146 "
-		 "registrations (stew merged), 66 families in 8 categories, iron chest "
-		 "and four chainmail excluded, every entry crafts through the "
-		 "authoritative transaction");
+		 "registrations (stew merged), 66 families in 8 categories, four "
+		 "chainmail excluded (non-Beta iron chest removed), every entry crafts "
+		 "through the authoritative transaction");
 }
 
 /* --------------------------------------------------------- 2. bindings --- */

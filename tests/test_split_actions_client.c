@@ -1133,6 +1133,272 @@ static void test_guest_action_uses_own_world(void) {
 	puts("PASS guest action world scope: guest-only target and block, prior view restored");
 }
 
+/* Real-Wii smoking gun (2026-12-05): P1 (view 0) in payload slot 1 (e.g.
+ * Nether while P2 stays in Overworld slot 0). screen_ingame_update() MUST enter
+ * clin_world_view_enter(0, &action_world) just like screen_ingame_update_owned()
+ * does for P2, otherwise world_view_entities() / world_view_current() query slot 0
+ * and P1 swings through mobs/P2 in slot 1 with zero SRPC_ENTITY_ATTACK and fails
+ * to dig slot-1 blocks. */
+static void test_host_action_uses_own_world(void) {
+	struct client_session* host = &gstate.players[0];
+	struct clin_world_payload extra;
+	assert(client_ctx_registry_install(clin_world_contexts(), WORLD_DIM_NETHER,
+		1, 201));
+	assert(clin_world_payload_bind_view(1, 0));
+	assert(clin_world_payload_of_slot(1, &extra));
+	assert(extra.terrain != &gstate.world && extra.entities != gstate.entities);
+	assert(clin_world_view_slot(0) == 1);
+
+	world_set_block(extra.terrain, HIT_X, HIT_Y, HIT_Z,
+		(struct block_data) {.type = BLOCK_STONE}, false);
+	world_set_block(&gstate.world, HIT_X, HIT_Y, HIT_Z,
+		(struct block_data) {.type = BLOCK_AIR}, false);
+
+	/* Slot-1-only mob target (onLeftClick != NULL) and slot-1-only peer player
+	 * (onLeftClick == NULL, matching local-player PvP entities). */
+	static struct entity nether_mob;
+	memset(&nether_mob, 0, sizeof nether_mob);
+	nether_mob.id = TEST_TARGET_ENTITY_ID + 10;
+	nether_mob.onLeftClick = onLeftClick;
+	struct entity* mob_ptr = &nether_mob;
+	dict_entity_set_at(extra.entities, nether_mob.id, mob_ptr);
+	assert(!dict_entity_get(gstate.entities, nether_mob.id));
+
+	static struct entity nether_peer;
+	entity_local_player(TEST_GUEST_ENTITY_ID + 10, &nether_peer, extra.terrain);
+	nether_peer.pos[0] = nether_peer.pos[2] = 4.5F;
+	nether_peer.pos[1] = 105.0F;
+	nether_peer.health = MAX_PLAYER_HEALTH;
+	struct entity* peer_ptr = &nether_peer;
+	struct entity* saved_guest_body = gstate.players[1].local_player;
+	gstate.players[1].local_player = peer_ptr;
+	dict_entity_set_at(extra.entities, nether_peer.id, peer_ptr);
+	assert(!dict_entity_get(gstate.entities, nether_peer.id));
+	assert(nether_peer.onLeftClick == NULL);
+
+	assert(world_view_current() == &gstate.world);
+	assert(world_view_entities() == gstate.entities);
+
+	/* 1. P1 attacks slot-1-only mob through screen_ingame.update() */
+	cap_clear();
+	host_frame("MINE=0");
+	cap_clear();
+	aim_at_entity(host);
+	host->camera_hit.entity_id = nether_mob.id;
+	host_frame("MINE=1");
+	assert(world_view_current() == &gstate.world);
+	assert(world_view_entities() == gstate.entities);
+	bool hit_mob = false;
+	for(size_t i = 0; i < cap_count; i++)
+		hit_mob |= cap[i].src.slot == 0
+			&& cap[i].call.type == SRPC_ENTITY_ATTACK
+			&& cap[i].call.payload.entity_attack.entity_id == nether_mob.id;
+	assert(hit_mob && "P1 attack in payload slot 1 dropped mob SRPC_ENTITY_ATTACK");
+	host_frame("MINE=0");
+
+	/* 2. P1 attacks slot-1-only peer player (PvP) through screen_ingame.update() */
+	cap_clear();
+	aim_at_entity(host);
+	host->camera_hit.entity_id = nether_peer.id;
+	host_frame("MINE=1");
+	assert(world_view_current() == &gstate.world);
+	assert(world_view_entities() == gstate.entities);
+	bool hit_peer = false;
+	for(size_t i = 0; i < cap_count; i++)
+		hit_peer |= cap[i].src.slot == 0
+			&& cap[i].call.type == SRPC_ENTITY_ATTACK
+			&& cap[i].call.payload.entity_attack.entity_id == nether_peer.id;
+	assert(hit_peer && "P1 attack in payload slot 1 dropped peer PvP SRPC_ENTITY_ATTACK");
+	host_frame("MINE=0");
+
+	/* 3. P1 digs slot-1-only block (slot 0 has AIR at HIT_X/Y/Z) */
+	cap_clear();
+	host->digging.active = false;
+	host->digging.cooldown = (ptime_t) {0};
+	aim_at_block(host);
+	gstate.config_creative = true;
+	host_frame("MINE=1");
+	thread_msleep(10);
+	host_frame(NULL);
+	host_frame("MINE=0");
+	gstate.config_creative = false;
+	assert(world_view_current() == &gstate.world);
+	assert(world_view_entities() == gstate.entities);
+	bool started = false, finished = false;
+	for(size_t i = 0; i < cap_count; i++)
+		if(cap[i].src.slot == 0 && cap[i].call.type == SRPC_BLOCK_DIG) {
+			started |= !cap[i].call.payload.block_dig.finished;
+			finished |= cap[i].call.payload.block_dig.finished;
+		}
+	assert(started && finished && "P1 dig in payload slot 1 missed slot-1 block");
+
+	cap_clear();
+	gstate.players[1].local_player = saved_guest_body;
+	dict_entity_erase(extra.entities, nether_mob.id);
+	dict_entity_erase(extra.entities, nether_peer.id);
+	assert(clin_world_payload_bind_view(0, 0));
+	client_ctx_registry_retire(clin_world_contexts(), 1);
+	world_set_block(&gstate.world, HIT_X, HIT_Y, HIT_Z,
+		(struct block_data) {.type = BLOCK_STONE}, false);
+	puts("PASS host action world scope: P1 attacks mob & peer and digs block in payload slot 1");
+}
+
+/* Split-screen combat bugs (2026-12-05):
+ *   1. main_client_guest_tick_dispatch() omitted clin_world_view_enter(1, &gw),
+ *      so P2 entity-push (entity_local_player.c:2274 world_view_entities())
+ *      was pushed by Overworld slot-0 mobs instead of Nether slot-1 mobs.
+ *   2. mob_idle_look_tick() (entity_monster.c:519) hardcoded players[0].camera,
+ *      so a mob standing next to P2 in slot 1 (while P1 is far away in slot 0)
+ *      never looked at P2.
+ *   3. attack_live_peer() / main.c:12172 must never pick a peer whose world
+ *      differs from the acting player's world. */
+static void test_guest_push_and_mob_look_own_world(void) {
+	struct client_session* host = &gstate.players[0];
+	struct client_session* guest = &gstate.players[1];
+	struct clin_world_payload extra;
+	assert(client_ctx_registry_install(clin_world_contexts(), WORLD_DIM_NETHER,
+		1, 202));
+	assert(clin_world_payload_bind_view(1, 1));
+	assert(clin_world_payload_of_slot(1, &extra));
+	assert(clin_world_view_slot(1) == 1);
+
+	/* Solid floor at y=103 in slot 1 (Nether) so local_player_column_present
+	 * passes and P2 stands on solid ground at eye y = 104 + 1.62. */
+	for(int dx = 3; dx <= 6; dx++)
+		for(int dz = 3; dz <= 6; dz++)
+			world_set_block(extra.terrain, dx, 103, dz,
+				(struct block_data) {.type = BLOCK_STONE}, false);
+
+	struct entity* saved_guest = guest->local_player;
+	static struct entity slot1_guest;
+	entity_local_player(TEST_GUEST_ENTITY_ID + 20, &slot1_guest, extra.terrain);
+	slot1_guest.pos[0] = 4.5F;
+	slot1_guest.pos[1] = 104.0F + 1.62F;
+	slot1_guest.pos[2] = 4.5F;
+	slot1_guest.on_ground = true;
+	slot1_guest.health = MAX_PLAYER_HEALTH;
+	guest->local_player = &slot1_guest;
+	guest->local_phase = CLIENT_GUEST_ATTACHED;
+	guest->local_gameplay_ready = true;
+
+	/* Put a zombie ONLY in slot 0 (gstate.entities) at x=4.25 (overlapping P2's
+	 * coordinates in slot 1!). P2 in slot 1 must NOT be pushed by it. */
+	static struct entity ow_zombie;
+	entity_monster(9901, &ow_zombie, false, &gstate.world, MONSTER_ZOMBIE);
+	ow_zombie.pos[0] = 4.25F;
+	ow_zombie.pos[1] = 104.0F;
+	ow_zombie.pos[2] = 4.5F;
+	ow_zombie.delay_destroy = 1;
+	struct entity* ow_ptr = &ow_zombie;
+	dict_entity_set_at(gstate.entities, ow_zombie.id, ow_ptr);
+
+	const struct input_player_frame neutral = {.connected = true};
+	struct clin_local_tick_stats st_before = {0}, st_after = {0};
+	clin_local_tick_stats(1, &st_before);
+	glm_vec3_zero(slot1_guest.vel);
+	clin_update();
+	main_client_guest_tick_dispatch(&neutral);
+	clin_local_tick_stats(1, &st_after);
+	assert(st_after.executed == st_before.executed + 1
+		   && "P2 tick did not execute on slot-0 isolation check!");
+	assert(fabsf(slot1_guest.vel[0]) < 1e-5F
+		   && "P2 in slot 1 was pushed by a mob in slot 0!");
+
+	/* Now put a zombie ONLY in slot 1 (extra.entities) at x=4.25 next to P2.
+	 * P2 MUST be pushed away (+X) by the slot-1 mob! */
+	static struct entity ne_zombie;
+	entity_monster(9902, &ne_zombie, false, extra.terrain, MONSTER_ZOMBIE);
+	ne_zombie.teleport(&ne_zombie, (vec3) {4.25F, 104.0F, 4.5F});
+	ne_zombie.health = 20;
+	ne_zombie.delay_destroy = 1;
+	struct entity* ne_ptr = &ne_zombie;
+	dict_entity_set_at(extra.entities, ne_zombie.id, ne_ptr);
+
+	glm_vec3_zero(slot1_guest.vel);
+	slot1_guest.pos[0] = 4.5F;
+	slot1_guest.pos[1] = 104.0F + 1.62F;
+	slot1_guest.pos[2] = 4.5F;
+	clin_update();
+	main_client_guest_tick_dispatch(&neutral);
+	assert(slot1_guest.vel[0] > 0.01F
+		   && "P2 in slot 1 was NOT pushed by an overlapping slot-1 mob!");
+
+	/* 2a. Mob idle look cross-world negative check: P1 is right next to
+	 * ne_zombie's coords BUT in slot 0 (Overworld), while P2 is far away in
+	 * slot 1 (Nether). Deterministic RNG seed -> must NEVER acquire P1. */
+	struct camera saved_c0 = host->camera;
+	struct camera saved_c1 = guest->camera;
+	host->camera.x = 6.25F;
+	host->camera.y = 105.62F;
+	host->camera.z = 4.5F;
+	guest->camera.x = 100.0F;
+	guest->camera.y = 105.62F;
+	guest->camera.z = 100.0F;
+	ne_zombie.data.monster.idle_has_target = false;
+	ne_zombie.data.monster.idle_target_ticks = 0;
+	gstate.rand_src.seed = 0xA17DE001u;
+	gstate.rand_src.has_next_gaussian = false;
+	for(int tick = 0; tick < 300; tick++) {
+		ne_zombie.tick_client(&ne_zombie);
+		assert(!ne_zombie.data.monster.idle_has_target
+			   && "slot-1 mob acquired nearby P1 from slot 0!");
+	}
+
+	/* 2b. Mob idle look positive check: P1 far in slot 0, P2 2 blocks +X in
+	 * slot 1 -> deterministic RNG seed acquires P2 cleanly. */
+	host->camera.x = 100.0F;
+	host->camera.y = 105.62F;
+	host->camera.z = 100.0F;
+	guest->camera.x = 6.25F;
+	guest->camera.y = 105.62F;
+	guest->camera.z = 4.5F;
+	ne_zombie.data.monster.idle_has_target = false;
+	ne_zombie.data.monster.idle_target_ticks = 0;
+	gstate.rand_src.seed = 0xA17DE001u;
+	gstate.rand_src.has_next_gaussian = false;
+	bool acquired_p2 = false;
+	for(int tick = 0; tick < 300; tick++) {
+		ne_zombie.tick_client(&ne_zombie);
+		if(ne_zombie.data.monster.idle_has_target) {
+			acquired_p2 = true;
+			break;
+		}
+	}
+	assert(acquired_p2 && "slot-1 mob never acquired nearby P2 in mob_idle_look_tick");
+
+	/* 3. Cross-world peer pick: even if peer is in the same dict, a peer whose
+	 * world != self->world must never be picked by attack_pick_world(). */
+	dict_entity_erase(gstate.entities, ow_zombie.id);
+	{
+		struct camera c = {
+			.x = 4.5F, .y = 105.62F, .z = 2.5F,
+			.rx = 0.0F, .ry = (float)M_PI / 2.0F, /* looking +Z */
+		};
+		slot1_guest.pos[0] = 4.5F;
+		slot1_guest.pos[1] = 105.62F;
+		slot1_guest.pos[2] = 4.5F;
+		struct entity* sg_ptr = &slot1_guest;
+		/* Temporarily insert slot1_guest (world=extra.terrain) into gstate.entities
+		 * while host->local_player has world=&gstate.world. */
+		dict_entity_set_at(gstate.entities, slot1_guest.id, sg_ptr);
+		struct camera_ray_result hit = {0};
+		attack_pick_world(&gstate.entities, host->local_player, &slot1_guest,
+						  &c, &gstate.world, 0, false, &hit);
+		dict_entity_erase(gstate.entities, slot1_guest.id);
+		assert(!hit.entity_hit
+			   && "attack_pick_world picked a peer from another dimension/world");
+	}
+
+	host->camera = saved_c0;
+	guest->camera = saved_c1;
+	guest->local_player = saved_guest;
+	dict_entity_erase(extra.entities, ne_zombie.id);
+	assert(clin_world_payload_bind_view(0, 1));
+	client_ctx_registry_retire(clin_world_contexts(), 1);
+	cap_clear();
+	puts("PASS split guest push + slot-1 mob idle look + cross-world peer pick guard");
+}
+
 static void test_host_exit_real_dispatch(void) {
 	struct client_session* h=&gstate.players[0];
 	/* WORLD_RESET owns/free()s every remaining dictionary body. This fixture's
@@ -1258,6 +1524,8 @@ int main(void) {
 	test_guest_first_left_actions_at_wii_uptime();
 	test_guest_dig_cooldown_at_wii_uptime();
 	test_guest_action_uses_own_world();
+	test_host_action_uses_own_world();
+	test_guest_push_and_mob_look_own_world();
 	test_host_exit_real_dispatch();
 #endif
 

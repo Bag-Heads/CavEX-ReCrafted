@@ -352,6 +352,14 @@ STRATA = {
         # smoke particle tile. Same up-stratum client-render debt class as the
         # sim stratum's texture_atlas.h grant; not an endorsement.
         "source/graphics/texture_atlas.h",
+        # 2026-12-04 (Milestone 2 #78) + 2026-12-05 (Wii-safe autoupdater U1/U3):
+        # opt-in async updater reads update.check/update.url from config.h,
+        # calls pure manifest/semver helpers in update_check.h and SHA-256/
+        # Ed25519 primitives in update_crypto.h, and polls Wii net_bringup.h.
+        "source/config.h",
+        "source/game/update_check.h",
+        "source/game/update_crypto.h",
+        "source/platform/wii/net_bringup.h",
     },
     # 2026-09-01 harvest (per-stratum, NOT via _CLIENT_EDGES, to keep the
     # grants minimal): held-map render (648e431) reads the client's map

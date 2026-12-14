@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)]
     [string]$WiiHost,
-    [ValidateSet("heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m")]
+    [ValidateSet("heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m","split_sep_ow_6m","split_sep_nether_6m","split_sep_dual_6m")]
     [string]$Profile = "far_idle_2m",
     # G9 observer/controller diagnostic only: the existing stress fixture and
     # 600-tick checkpoint cadence, with a 600 s window instead of 300 s.
@@ -215,6 +215,9 @@ function Get-ProfileDuration {
         "mp_pause_menu_3m" { 180 }
         "split_portal_quit_4m" { 240 }
         "split_dims_6m" { 360 }
+        "split_sep_ow_6m" { 240 }
+        "split_sep_nether_6m" { 240 }
+        "split_sep_dual_6m" { 240 }
         "host_vehicle_smoke_8m" { 480 }
         "split_offer_piston_2m" { 140 }
         "keepup_walk_6m" { 360 } # deterministic keep-up profile; same window as far_walk_6m
@@ -438,7 +441,7 @@ if($Profile -eq "split_anchor_6m" -or $Profile -eq "split_regrow_8m") { $collect
 # split_play_2m waits on the SAME two-anchor readiness gate before it starts
 # measuring, plus the guest Join handshake.
 if($Profile -eq "split_play_2m") { $collectorTimeout += 840 }
-if($Profile -eq "split_play_8m" -or $Profile -eq "split_actions_6m" -or $Profile -eq "split_recovery_6m") { $collectorTimeout += 840 }
+if($Profile -eq "split_play_8m" -or $Profile -eq "split_actions_6m" -or $Profile -eq "split_recovery_6m" -or $Profile -eq "split_sep_ow_6m" -or $Profile -eq "split_sep_nether_6m" -or $Profile -eq "split_sep_dual_6m") { $collectorTimeout += 840 }
 if($Profile -eq "watchdog_inject") {
     # The collector's expect_dump fail window (stale + dump-wait) runs AFTER the
     # last heartbeat; without this budget the hard kill below can beat the

@@ -182,7 +182,6 @@ static void gutil_render_stars(mat4 view_matrix, float time) {
 	gfx_draw_quads_flt(GUTIL_STAR_COUNT * 4, s_star_verts, s_star_colors,
 					   s_star_texcoords);
 
-	gfx_alpha_test(true);
 	gfx_blending(MODE_OFF);
 	gfx_texture(true);
 	gfx_cull_func(MODE_BACK);
@@ -347,6 +346,13 @@ void gutil_sky_box(mat4 view_matrix, float celestial_angle, vec3 color_top,
 
 void gutil_sky_box_owned(mat4 view_matrix, float celestial_angle, vec3 color_top,
 	vec3 color_bottom, const struct camera* camera) {
+	gutil_sky_box_owned_time(view_matrix, celestial_angle, daytime_get_time(),
+							 color_top, color_bottom, camera);
+}
+
+void gutil_sky_box_owned_time(mat4 view_matrix, float celestial_angle,
+	float time_ticks, vec3 color_top, vec3 color_bottom,
+	const struct camera* camera) {
 	assert(view_matrix && color_top && color_bottom);
 	/* Celestial quads reach 109 blocks from the eye. Split terrain can
 	 * clip at 96: using that projection clips a centred sun/moon while
@@ -397,7 +403,7 @@ void gutil_sky_box_owned(mat4 view_matrix, float celestial_angle, vec3 color_top
 	gfx_fog(false);
 	gfx_texture(true);
 
-	gutil_render_stars(view_matrix, daytime_get_time());
+	gutil_render_stars(view_matrix, time_ticks);
 
 	gfx_blending(MODE_BLEND2);
 

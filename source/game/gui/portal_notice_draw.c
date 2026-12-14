@@ -13,7 +13,15 @@
 static uint32_t s_marker_token;
 static ptime_t s_marker_start;
 
-void portal_notice_draw(uint32_t token, unsigned views) {
+/* Drawn only while the server waits at a portal checkpoint (the game is
+ * paused on this screen), never during play: size-optimized (STACK-0121,
+ * the testprof .dol's bss-end ceiling); same C, same picture. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define NOTICE_DRAW_SMALL __attribute__((noinline, optimize("Os", "no-unroll-loops", "no-peel-loops")))
+#else
+#define NOTICE_DRAW_SMALL
+#endif
+NOTICE_DRAW_SMALL void portal_notice_draw(uint32_t token, unsigned views) {
 	int width = gfx_width(), height = gfx_height();
 	if(views != 2) views = 1;
 	int view_height = height / (int)views;
@@ -25,6 +33,10 @@ void portal_notice_draw(uint32_t token, unsigned views) {
 		s_marker_start = now;
 	}
 	float elapsed_s = (float)time_diff_ms(s_marker_start, now) / 1000.0F;
+	/* PORTAL-NOTICE-PANE (maintainer 2026-12-02): in split-screen only the
+	 * travelling player's pane gets the loading screen. Pane 0 is Player 1,
+	 * pane 1 Player 2. No traveller named, or both: every pane loads. */
+	unsigned who = views == 2 ? portal_notice_travellers(token) & 3u : 0;
 	gfx_scissor(false, 0, 0, 0, 0);
 	gfx_texture(true);
 	gfx_tint(false);
@@ -37,6 +49,12 @@ void portal_notice_draw(uint32_t token, unsigned views) {
 		int h = view + 1 == views ? height - y0 : view_height;
 		gfx_set_viewport(0, y0, width, h);
 		gfx_mode_gui_viewport(width, h);
+		if(who && !(who >> view & 1u)) {
+			/* Maintainer ruling 2026-12-05: leave the non-travelling player's
+			 * pane untouched -- never overwrite it with a "#101010 Player N
+			 * is travelling..." wait screen. */
+			continue;
+		}
 		/* The same scene the portal loading screen shows next (no flash):
 		 * the resident Nether picture, else the active pack's netherrack
 		 * cell from the resident terrain atlas. Nothing is loaded here. */
@@ -52,8 +70,55 @@ void portal_notice_draw(uint32_t token, unsigned views) {
 		lworld_draw_loading_status(false, width, h, elapsed_s, title,
 								   lworld_world_name(), "Building terrain", -1);
 	}
+	gfx_cull_func(MODE_BACK);
 	gfx_set_viewport(0, 0, width, height);
 	gfx_mode_gui();
+}
+
+NOTICE_DRAW_SMALL void portal_notice_draw_rect(uint32_t token, int y0, int h) {
+	int width = gfx_width(), height = gfx_height();
+	if(h <= 0 || width <= 0 || height <= 0) return;
+	if(y0 < 0) { h += y0; y0 = 0; }
+	if(y0 >= height || h <= 0) return;
+	if(y0 + h > height) h = height - y0;
+	bool nether = (token & 1u) != 0;
+	const char* title = nether ? "Entering the Nether" : "Leaving the Nether";
+	ptime_t now = time_get();
+	if(token != s_marker_token) {
+		s_marker_token = token;
+		s_marker_start = now;
+	}
+	float elapsed_s = (float)time_diff_ms(s_marker_start, now) / 1000.0F;
+	gfx_scissor(true, 0, y0, width, h);
+	gfx_texture(true);
+	gfx_tint(false);
+	gfx_entity_tint(0, 0, 0, 0);
+	gfx_cull_func(MODE_NONE);
+	gfx_depth_range(0, 1);
+	gfx_matrix_texture(false, NULL);
+	gfx_set_viewport(0, y0, width, h);
+	gfx_mode_gui_viewport(width, h);
+	if(texture_nether_background.data || texture_terrain.data)
+		lworld_draw_loading_backdrop(nether ? PORTAL_IN : PORTAL_OUT,
+									 width, h, elapsed_s, 1);
+	if(h >= 240)
+		lworld_draw_loading_status(false, width, h, elapsed_s, title,
+								   lworld_world_name(), "Building terrain", -1);
+	gfx_scissor(false, 0, 0, 0, 0);
+	gfx_cull_func(MODE_BACK);
+	gfx_set_viewport(0, 0, width, height);
+	gfx_mode_gui();
+}
+
+NOTICE_DRAW_SMALL void portal_notice_draw_pane(uint32_t token, unsigned views,
+											   unsigned view) {
+	int height = gfx_height();
+	if(views != 2) views = 1;
+	if(view >= views) return;
+	int view_height = height / (int)views;
+	int y0 = (int)view * view_height;
+	int h = view + 1 == views ? height - y0 : view_height;
+	portal_notice_draw_rect(token, y0, h);
 }
 
 bool portal_notice_frame(unsigned views) {

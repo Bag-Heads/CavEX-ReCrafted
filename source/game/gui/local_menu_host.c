@@ -352,6 +352,7 @@ void local_menu_host_recovery_render(struct client_session* s,
  int glyph=frame?frame->glyphs[IB_GUI_CLICK]:-1;
  struct recovery_lock_layout l;
  recovery_lock_layout_in(0,0,width,height,true,host->player>0,&card,ready,glyph,&l); /* player 2 = the lower pane */
+ gfx_blending(MODE_BLEND);
  gfx_texture(false);
  gutil_texquad_col(0,0,0,0,0,0,width,height,0,0,0,153);
  gfx_texture(true);

@@ -811,8 +811,100 @@ static int lod_surface_height(struct block_data* bd, w_coord_t x, w_coord_t z) {
 	return -1;
 }
 
+struct lod_skirt_cell {
+	uint8_t valid;
+	uint8_t ylo;
+	uint8_t ytop;
+	uint8_t tex;
+	uint8_t light;
+	uint8_t lum;
+};
+
+static bool lod_skirt_cell_compute(struct block_data* bd, const int* surf,
+								   w_coord_t cx, w_coord_t cy, w_coord_t cz,
+								   w_coord_t x, w_coord_t z, int dx, int dz,
+								   enum side side, struct lod_skirt_cell* out) {
+	int H = surf[x + z * CHUNK_SIZE];
+	if(H < 0)
+		return false;
+
+	w_coord_t nx = x + dx;
+	w_coord_t nz = z + dz;
+	int Hn;
+	if(nx >= 0 && nx < CHUNK_SIZE && nz >= 0 && nz < CHUNK_SIZE)
+		Hn = surf[nx + nz * CHUNK_SIZE];
+	else
+		Hn = lod_surface_height(bd, nx, nz); // ring (signed -1/16 ok)
+
+	if(Hn >= H)
+		return false; // neighbour not lower -> no silhouette step
+
+	struct block_data sbd = BLK_DATA(bd, x, H, z);
+	struct block* sb = blocks[sbd.type];
+	if(!sb || !sb->getTextureIndex)
+		return false;
+
+	// Build the surface block's 6 neighbours so getTextureIndex is safe
+	// (grass/snow read neighbours[SIDE_TOP]); mirrors the main emit loop.
+	struct block_data nbd[6];
+	for(int k = 0; k < SIDE_MAX; k++) {
+		int ox, oy, oz;
+		blocks_side_offset((enum side)k, &ox, &oy, &oz);
+		nbd[k] = BLK_DATA(bd, x + ox, H + oy, z + oz);
+	}
+	struct block_info sinfo = (struct block_info) {
+		.block = &sbd,
+		.neighbours = nbd,
+		.x = cx + x,
+		.y = cy + H,
+		.z = cz + z,
+	};
+
+	uint8_t lum = sb->luminance;
+	// Air cell adjacent to this skirt face: just above the neighbour
+	// column's surface (in-bounds: Hn < H <= 15). When the neighbour
+	// column is all-see-through in this section (Hn < 0), fall back
+	// to the air above OUR surface (y = H+1 <= 16; the mesher buffer
+	// carries the +1 ring -- the main loop reads it for SIDE_TOP).
+	struct block_data abd = (Hn >= 0) ? BLK_DATA(bd, nx, Hn + 1, nz)
+									  : BLK_DATA(bd, x, H + 1, z);
+	uint8_t tl = abd.torch_light > lum ? abd.torch_light : lum;
+	uint8_t light = (tl << 4) | abd.sky_light;
+
+	// Half-open band [ylo .. H+1): from one above the neighbour surface
+	// (or the section floor if it drops below this section) up to this
+	// column's surface top.
+	int ylo = (Hn < 0) ? 0 : Hn + 1;
+	int ytop = H + 1;
+
+	uint8_t tex = sb->getTextureIndex(&sinfo, side);
+	// DC-GRASS G2: the grass side cell is the raw tile 3 now (the full
+	// mesh adds a tinted tile-38 overlay quad). A far-ring skirt is one
+	// stretched untinted quad, so it keeps its pre-G2 look by sampling
+	// the baked composite cell (tile 38 x fallback over tile 3) --
+	// byte-identical texels to the old TEXAT_GRASS_SIDE cell, pinned
+	// by test_mesher_nongrass_equiv's lod-grass scene.
+	if(sbd.type == BLOCK_GRASS && tex == tex_atlas_lookup(TEXAT_GRASS_SIDE))
+		tex = tex_atlas_lookup(TEXAT_GRASS_SIDE_ITEM);
+
+	out->valid = 1;
+	out->ylo = (uint8_t)ylo;
+	out->ytop = (uint8_t)ytop;
+	out->tex = tex;
+	out->light = light;
+	out->lum = lum;
+	return true;
+}
+
+static bool lod_skirt_cell_same(const struct lod_skirt_cell* a,
+								const struct lod_skirt_cell* b) {
+	return a->valid && b->valid && a->ylo == b->ylo && a->ytop == b->ytop
+		&& a->tex == b->tex && a->light == b->light && a->lum == b->lum;
+}
+
 static void lod_emit_skirts(struct block_data* bd, w_coord_t cx, w_coord_t cy,
-							w_coord_t cz, struct displaylist* d, size_t* vertices) {
+							w_coord_t cz, struct displaylist* d,
+							size_t* vertices, bool merge_horiz) {
 	// Section-local surface height per column, scanned once.
 	int surf[CHUNK_SIZE * CHUNK_SIZE];
 	for(w_coord_t z = 0; z < CHUNK_SIZE; z++)
@@ -829,91 +921,89 @@ static void lod_emit_skirts(struct block_data* bd, w_coord_t cx, w_coord_t cy,
 		{0, 1, SIDE_BACK},
 	};
 
+	if(merge_horiz) {
+		/* M3 T2 horizontal skirt strip merge (gated on lod.geomip so flag-off
+		 * golden tests stay byte-identical): merge contiguous runs of identical
+		 * (ylo, ytop, tex, light, lum) skirts along Z for LEFT/RIGHT and along
+		 * X for FRONT/BACK into a single stretched quad via render_block_lod_skirt. */
+		for(int dch = 0; dch < 4; dch++) {
+			enum side side = dirs[dch].side;
+			bool along_z = (side == SIDE_LEFT || side == SIDE_RIGHT);
+			for(w_coord_t fixed = 0; fixed < CHUNK_SIZE; fixed++) {
+				struct lod_skirt_cell strip[CHUNK_SIZE];
+				for(w_coord_t run = 0; run < CHUNK_SIZE; run++) {
+					w_coord_t x = along_z ? fixed : run;
+					w_coord_t z = along_z ? run : fixed;
+					strip[run].valid = 0;
+					lod_skirt_cell_compute(bd, surf, cx, cy, cz, x, z,
+										   dirs[dch].dx, dirs[dch].dz, side,
+										   &strip[run]);
+				}
+				w_coord_t r = 0;
+				while(r < CHUNK_SIZE) {
+					if(!strip[r].valid) {
+						r++;
+						continue;
+					}
+					w_coord_t r_end = r + 1;
+					while(r_end < CHUNK_SIZE
+						  && lod_skirt_cell_same(&strip[r], &strip[r_end]))
+						r_end++;
+
+					uint8_t vl[24];
+					memset(vl, strip[r].light, sizeof(vl));
+					uint16_t width = (uint16_t)((r_end - r) * LOD_BLK_LEN);
+					uint16_t height
+						= (uint16_t)((strip[r].ytop - strip[r].ylo)
+									 * LOD_BLK_LEN);
+					int16_t py = (int16_t)(strip[r].ylo * LOD_BLK_LEN);
+					int16_t px, pz;
+					switch(side) {
+					case SIDE_RIGHT:
+						px = (int16_t)((fixed + 1) * LOD_BLK_LEN);
+						pz = (int16_t)(r * LOD_BLK_LEN);
+						break;
+					case SIDE_LEFT:
+						px = (int16_t)(fixed * LOD_BLK_LEN);
+						pz = (int16_t)(r * LOD_BLK_LEN);
+						break;
+					case SIDE_BACK:
+						px = (int16_t)(r * LOD_BLK_LEN);
+						pz = (int16_t)((fixed + 1) * LOD_BLK_LEN);
+						break;
+					case SIDE_FRONT:
+					default:
+						px = (int16_t)(r * LOD_BLK_LEN);
+						pz = (int16_t)(fixed * LOD_BLK_LEN);
+						break;
+					}
+					vertices[side]
+						+= render_block_lod_skirt(d + side, px, py, pz, width,
+												  height, strip[r].tex, side,
+												  vl, strip[r].lum)
+						* 4;
+					r = r_end;
+				}
+			}
+		}
+		return;
+	}
+
 	for(w_coord_t z = 0; z < CHUNK_SIZE; z++) {
 		for(w_coord_t x = 0; x < CHUNK_SIZE; x++) {
-			int H = surf[x + z * CHUNK_SIZE];
-			if(H < 0)
-				continue; // empty (all-see-through) column
-
-			struct block_data sbd = BLK_DATA(bd, x, H, z);
-			struct block* sb = blocks[sbd.type];
-			if(!sb || !sb->getTextureIndex)
-				continue;
-
-			// Build the surface block's 6 neighbours so getTextureIndex is safe
-			// (grass/snow read neighbours[SIDE_TOP]); mirrors the main emit loop.
-			struct block_data nbd[6];
-			for(int k = 0; k < SIDE_MAX; k++) {
-				int ox, oy, oz;
-				blocks_side_offset((enum side)k, &ox, &oy, &oz);
-				nbd[k] = BLK_DATA(bd, x + ox, H + oy, z + oz);
-			}
-			struct block_info sinfo = (struct block_info) {
-				.block = &sbd,
-				.neighbours = nbd,
-				.x = cx + x,
-				.y = cy + H,
-				.z = cz + z,
-			};
-
-			// Skirt light comes from the AIR CELL the skirt face abuts -- NOT from
-			// the opaque surface block's own stored light. Several real paths
-			// (demoted full->skin chunks, underwater shelves, slopes crossing a
-			// section plane, relit edits) leave the surface block's stored sky at
-			// 0, which painted the 16x-stretched skirt walls near-BLACK: the
-			// "black lighting errors" / dark-pillars-in-the-water artifacts of the
-			// on-device playtests. The cell just above the NEIGHBOUR's surface is
-			// sky-lit by definition; emissive surface blocks still lift the torch
-			// term via luminance. Computed per-direction inside the loop below.
-			uint8_t lum = sb->luminance;
-
 			for(int dch = 0; dch < 4; dch++) {
-				w_coord_t nx = x + dirs[dch].dx;
-				w_coord_t nz = z + dirs[dch].dz;
-				int Hn;
-				if(nx >= 0 && nx < CHUNK_SIZE && nz >= 0 && nz < CHUNK_SIZE)
-					Hn = surf[nx + nz * CHUNK_SIZE];
-				else
-					Hn = lod_surface_height(bd, nx, nz); // ring (signed -1/16 ok)
-
-				if(Hn >= H)
-					continue; // neighbour not lower -> no silhouette step
-
-				// Air cell adjacent to this skirt face: just above the neighbour
-				// column's surface (in-bounds: Hn < H <= 15). When the neighbour
-				// column is all-see-through in this section (Hn < 0), fall back
-				// to the air above OUR surface (y = H+1 <= 16; the mesher buffer
-				// carries the +1 ring -- the main loop reads it for SIDE_TOP).
-				struct block_data abd = (Hn >= 0) ? BLK_DATA(bd, nx, Hn + 1, nz)
-												  : BLK_DATA(bd, x, H + 1, z);
-				uint8_t tl = abd.torch_light > lum ? abd.torch_light : lum;
-				uint8_t light = (tl << 4) | abd.sky_light;
-				uint8_t vl[24];
-				for(int i = 0; i < 24; i++)
-					vl[i] = light;
-
-				// Half-open band [ylo .. H+1): from one above the neighbour surface
-				// (or the section floor if it drops below this section) up to this
-				// column's surface top. The section below continues the silhouette
-				// from its own top, so the two tile edge-to-edge -- no gap, no
-				// double-draw at the shared section-boundary plane.
-				int ylo = (Hn < 0) ? 0 : Hn + 1;
-				int ytop = H + 1;
-				uint16_t height = (uint16_t)((ytop - ylo) * LOD_BLK_LEN);
-
+				struct lod_skirt_cell cell;
 				enum side side = dirs[dch].side;
-				uint8_t tex = sb->getTextureIndex(&sinfo, side);
-				// DC-GRASS G2: the grass side cell is the raw tile 3 now (the full
-				// mesh adds a tinted tile-38 overlay quad). A far-ring skirt is one
-				// stretched untinted quad, so it keeps its pre-G2 look by sampling
-				// the baked composite cell (tile 38 x fallback over tile 3) --
-				// byte-identical texels to the old TEXAT_GRASS_SIDE cell, pinned
-				// by test_mesher_nongrass_equiv's lod-grass scene.
-				if(sbd.type == BLOCK_GRASS
-				   && tex == tex_atlas_lookup(TEXAT_GRASS_SIDE))
-					tex = tex_atlas_lookup(TEXAT_GRASS_SIDE_ITEM);
+				if(!lod_skirt_cell_compute(bd, surf, cx, cy, cz, x, z,
+										   dirs[dch].dx, dirs[dch].dz, side,
+										   &cell))
+					continue;
 
-				int16_t py = (int16_t)(ylo * LOD_BLK_LEN);
+				uint8_t vl[24];
+				memset(vl, cell.light, sizeof(vl));
+				uint16_t height
+					= (uint16_t)((cell.ytop - cell.ylo) * LOD_BLK_LEN);
+				int16_t py = (int16_t)(cell.ylo * LOD_BLK_LEN);
 				int16_t px, pz;
 				switch(side) {
 				case SIDE_RIGHT:
@@ -933,8 +1023,9 @@ static void lod_emit_skirts(struct block_data* bd, w_coord_t cx, w_coord_t cy,
 				}
 
 				vertices[side] += render_block_lod_skirt(d + side, px, py, pz,
-														 LOD_BLK_LEN, height, tex,
-														 side, vl, lum)
+														 LOD_BLK_LEN, height,
+														 cell.tex, side, vl,
+														 cell.lum)
 					* 4;
 			}
 		}
@@ -1725,9 +1816,10 @@ static bool chunk_mesher_rebuild(struct arena* arena, struct block_data* bd,
 	}
 
 	// M1 far-ring LOD: close the silhouette gaps the top-only skin leaves above by
-	// emitting per-column skirts. lod=0 never enters here -> full mesh byte-identical.
+	// emitting per-column skirts (horizontally merged when geomip_enabled is on).
+	// lod=0 never enters here -> full mesh byte-identical.
 	if(lod_skin)
-		lod_emit_skirts(bd, cx, cy, cz, d, vertices);
+		lod_emit_skirts(bd, cx, cy, cz, d, vertices, geomip_enabled);
 
 	// `light_data` was either from the arena (resets next job) or
 	// from a malloc fallback; the helper checks the flag and frees

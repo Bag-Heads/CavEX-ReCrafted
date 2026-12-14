@@ -273,9 +273,8 @@ void flush_entity_status(struct server_remote_impl* remote) {
 		}
 		if(entry->death_active) {
 			int32_t elapsed_ms = time_diff_ms(entry->death_started, now);
-			int8_t target = (int8_t)((elapsed_ms / 50) + 1);
-			if(target > 20)
-				target = 20;
+			int64_t raw = ((int64_t)elapsed_ms / 50) + 1;
+			int8_t target = raw < 1 ? 1 : (raw > 20 ? 20 : (int8_t)raw);
 			if(target != entry->death_time_sent) {
 				entry->death_time_sent = target;
 				emit = true;

@@ -22,6 +22,7 @@
 #include <limits.h>
 #include <math.h>
 #include "entity.h"
+#include "entity_local_player.h" /* #97: local_player_column_present, entity_local_player_vehicle_moved */
 #include "entity_monster.h"
 #include "combat.h"
 #include "los.h"
@@ -120,10 +121,17 @@ enum monster_damage_result entity_monster_apply_damage(
         float mob_vol;
         audio_mob_sounds(e->data.monster.id, NULL, &hurt_sid, &death_sid,
                          &mob_vol);
-        server_local_emit_sound(
-            e->health <= 0 ? death_sid : hurt_sid,
-            (vec3) {e->pos[0], e->pos[1], e->pos[2]}, mob_vol,
-            mob_living_sound_pitch(e));
+        float pitch = mob_living_sound_pitch(e);
+        struct server_local* es = server_local_of_entity(e);
+        if(es)
+            server_local_emit_sound_w(
+                server_local_entity_world(es, e),
+                e->health <= 0 ? death_sid : hurt_sid,
+                (vec3) {e->pos[0], e->pos[1], e->pos[2]}, mob_vol, pitch);
+        else
+            server_local_emit_sound(
+                e->health <= 0 ? death_sid : hurt_sid,
+                (vec3) {e->pos[0], e->pos[1], e->pos[2]}, mob_vol, pitch);
     }
     return fresh ? MONSTER_DAMAGE_FRESH : MONSTER_DAMAGE_EXCESS;
 }
@@ -515,10 +523,37 @@ static int mob_talk_interval(int monster_id);
 // comment) for consistency with the rest of the mob-AI distance gates.
 static void mob_idle_look_tick(struct entity* e) {
     struct entity_monster* m = &e->data.monster;
-    float dx = gstate.players[0].camera.x - e->pos[0];
-    float dy = gstate.players[0].camera.y - PLAYER_EYE_HEIGHT - e->pos[1];
-    float dz = gstate.players[0].camera.z - e->pos[2];
-    float dist_sq = dx * dx + dy * dy + dz * dz;
+    /* Beta EntityLiving.updatePlayerActionState calls getClosestPlayerToEntity
+     * in this mob's own world. Check both local viewers whose body lives in
+     * e->world (falling back to players[0].camera when no local_player exists
+     * in headless tests). */
+    float dx = 0.0f, dz = 0.0f;
+    float dist_sq = MOB_IDLE_LOOK_RANGE_SQ + 1.0f;
+    bool any_body = (gstate.players[0].local_player != NULL)
+        || (gstate.players[1].local_player != NULL);
+    for(unsigned s = 0; s < CLIENT_LOCAL_PLAYERS; s++) {
+        const struct client_session* cs = &gstate.players[s];
+        if(any_body) {
+            if(!cs->local_player)
+                continue;
+            if(s == 1 && !cs->local_gameplay_ready)
+                continue;
+            if(e->world && cs->local_player->world
+               && cs->local_player->world != e->world)
+                continue;
+        } else if(s > 0) {
+            continue;
+        }
+        float cdx = cs->camera.x - e->pos[0];
+        float cdy = cs->camera.y - PLAYER_EYE_HEIGHT - e->pos[1];
+        float cdz = cs->camera.z - e->pos[2];
+        float cd2 = cdx * cdx + cdy * cdy + cdz * cdz;
+        if(cd2 < dist_sq) {
+            dist_sq = cd2;
+            dx = cdx;
+            dz = cdz;
+        }
+    }
     struct random_gen* rng = &gstate.rand_src;
 
     if(rand_gen_flt(rng) < MOB_IDLE_ACQUIRE_CHANCE) {
@@ -532,17 +567,103 @@ static void mob_idle_look_tick(struct entity* e) {
     }
 
     if(m->idle_has_target) {
-        float target_yaw = atan2f(dx, dz); // this file's atan2f(dx,dz) head_yaw convention
-        m->head_yaw = mob_turn_toward(m->head_yaw, target_yaw,
-                                      MOB_IDLE_YAW_TURN_RATE);
-        if(--m->idle_target_ticks <= 0 || dist_sq >= MOB_IDLE_LOOK_RANGE_SQ)
+        if(dist_sq >= MOB_IDLE_LOOK_RANGE_SQ) {
             m->idle_has_target = false;
+        } else {
+            float target_yaw = atan2f(dx, dz); // this file's atan2f(dx,dz) head_yaw convention
+            m->head_yaw = mob_turn_toward(m->head_yaw, target_yaw,
+                                          MOB_IDLE_YAW_TURN_RATE);
+            if(--m->idle_target_ticks <= 0)
+                m->idle_has_target = false;
+        }
     } else {
         if(rand_gen_flt(rng) < MOB_IDLE_YAW_REROLL_CHANCE)
             m->idle_random_yaw_vel
                 = (rand_gen_flt(rng) - 0.5f) * MOB_IDLE_RANDOM_YAW_RANGE;
         m->head_yaw += m->idle_random_yaw_vel;
     }
+}
+
+/* #97 STATS-PARITY-PIGFALL-ONLINE (Bucket A parity):
+ * Beta 1.7.3 EntityLiving.onLivingUpdate:642 runs movement/collision/fall
+ * tracking on living entities even on a remote client, so a ridden pig's
+ * landing runs Entity.updateFallState(dy, onGround) [Entity.java:505-514] ->
+ * EntityPig.fall(f) [EntityPig.java:71-72] -> Entity.fall(f) [Entity.java:
+ * 527-530: if (riddenByEntity != null) riddenByEntity.fall(f)] ->
+ * EntityPlayer.fall(f) [EntityPlayer.java:783-789: if (f >= 2.0F)
+ * addStat(fallOneCm, (int)Math.round((double)f * 100.0))].
+ * CaveWii's client monster only interpolates via entity_network_approach_tick,
+ * so in gstate.remote_session ONLY (never in local mode, where the local
+ * server already fires GE_PIG_FELL_WITH_RIDER), we track the ridden pig's
+ * vertical descent, reset on water/dismount/unmounted/landing, and forward
+ * grounded landings through entity_local_player_vehicle_moved -> GE_FELL. */
+static bool pig_ridden_by_local_player(const struct entity* e) {
+    if(!e->data.monster.pig_ridden)
+        return false;
+    for(unsigned slot = 0; slot < 2; slot++) {
+        const struct client_session* session = &gstate.players[slot];
+        if(session->local_player
+           && session->local_player->id == e->data.monster.pig_rider_id)
+            return true;
+    }
+    return false;
+}
+
+static bool pig_client_in_water(struct entity* e) {
+    if(!e || !e->world)
+        return false;
+    vec3 saved_vel;
+    glm_vec3_copy(e->vel, saved_vel);
+    bool in_water = entity_handle_water_movement(
+        e, (double)e->pos[0], (double)e->pos[1], (double)e->pos[2],
+        e->width, e->height);
+    glm_vec3_copy(saved_vel, e->vel);
+    return in_water;
+}
+
+static bool pig_client_on_ground(struct entity* e) {
+    if(!e || !e->world)
+        return false;
+    w_coord_t bx = (w_coord_t)floorf(e->pos[0]);
+    w_coord_t bz = (w_coord_t)floorf(e->pos[2]);
+    if(!local_player_column_present((struct world*)e->world, bx, bz))
+        return false;
+    float half_w = e->width * 0.5f - 0.001f;
+    if(half_w < 0.0f)
+        half_w = 0.0f;
+    /* Probe a thin sole slab just below the pig's feet, inset horizontally so
+     * a flush side wall never triggers a false landing; 1/16 block deep covers
+     * Beta's 1/32-block wire quantization and full/slab/fence top faces. */
+    struct AABB probe = {
+        .x1 = e->pos[0] - half_w,
+        .y1 = e->pos[1] - 0.0625f,
+        .z1 = e->pos[2] - half_w,
+        .x2 = e->pos[0] + half_w,
+        .y2 = e->pos[1] - 0.001f,
+        .z2 = e->pos[2] + half_w,
+    };
+    return entity_aabb_intersection(e, &probe);
+}
+
+static void pig_client_online_fall_tick(struct entity* e) {
+    if(!e || e->on_server || e->type != ENTITY_MONSTER
+       || e->data.monster.id != MONSTER_PIG)
+        return;
+    if(!gstate.remote_session || !pig_ridden_by_local_player(e)) {
+        e->fall_distance = 0.0f;
+        return;
+    }
+    double dy = (double)e->pos[1] - (double)e->pos_old[1];
+    if(pig_client_in_water(e)) {
+        e->fall_distance = 0.0f;
+        e->on_ground = false;
+        return;
+    }
+    if(dy < 0.0)
+        e->fall_distance = (float)((double)e->fall_distance - dy);
+    e->on_ground = pig_client_on_ground(e);
+    if(e->on_ground && e->fall_distance > 0.0f)
+        entity_local_player_vehicle_moved(e, 0.0);
 }
 
 static bool client_tick_monster(struct entity* e) {
@@ -557,6 +678,7 @@ static bool client_tick_monster(struct entity* e) {
      * network_head_yaw comment) when a real wire look is armed, else
      * movement-derived. [740c583 EntityLiving.onLivingUpdate] */
     entity_network_approach_tick(e, false);
+    pig_client_online_fall_tick(e);
 
     vec3 delta;
     entity_get_delta(e, delta);
@@ -628,7 +750,9 @@ static bool client_tick_monster(struct entity* e) {
         e->data.monster.head_yaw
             += dyaw / (float)e->data.monster.network_head_increments;
         e->data.monster.network_head_increments--;
-    } else if (monster_is_slime(e->data.monster.id) && gstate.players[0].local_player
+    } else if (monster_is_slime(e->data.monster.id)
+              && (gstate.remote_session || !gstate.config_creative)
+              && gstate.players[0].local_player
               && slime_face_player_yaw(e->pos[0], e->pos[1], e->pos[2],
                                        gstate.players[0].local_player->pos[0],
                                        gstate.players[0].local_player->pos[1],
@@ -1225,7 +1349,7 @@ static void mob_acquire_chase_path(struct server_local* s, struct entity* e,
 // path is searched into a scratch (not e->data.monster.path) so the existing
 // chase re-acquisition + its 1-in-20 keep RNG stream are left untouched.
 static bool wolf_has_path_to_owner(struct server_local* s, struct entity* e,
-								   struct server_player* owner) {
+								   const struct server_player* owner) {
 	struct path_entity scratch;
 	path_entity_clear(&scratch);
 	bool found = pathfinder_create_path_to_entity(
@@ -2306,11 +2430,32 @@ static bool server_tick_monster(struct entity* e, struct server_local* s) {
 	const bool world_local_targeting = (!entity_is_wolf(e)
 		&& !monster_is_passive(e->data.monster.id))
 		|| (entity_is_wolf(e)
+			&& !wolf_flag_get(e->data.monster.wolf_flags, WOLF_FLAG_TAMED)
 			&& wolf_flag_get(e->data.monster.wolf_flags, WOLF_FLAG_ANGRY));
-	const bool fresh_target = world_local_targeting
+	const bool creative_peaceful = s->creative_mode && world_local_targeting;
+	const bool fresh_target = !creative_peaceful && world_local_targeting
 		&& (e->data.monster.id == MONSTER_GHAST
 			|| !target || e->data.monster.aggro_time <= 0);
-	bool target_available = target != NULL;
+	bool target_available = !creative_peaceful && target != NULL;
+	if(creative_peaceful) {
+		/* CREATIVE (docs/creative_mode.md): hostile mobs and wild/angry wolves
+		 * stay peaceful toward Creative players -- never acquire, chase, shoot,
+		 * fuse on, or attack them. Tamed wolves have world_local_targeting ==
+		 * false so they keep following their Creative owner and fighting mobs.
+		 * Survival (s->creative_mode == false) skips this branch completely. */
+		target = NULL;
+		e->data.monster.aggro_time = 0;
+		if(e->data.monster.id == MONSTER_PIG_ZOMBIE) {
+			e->data.monster.anger_level = 0;
+			e->data.monster.anger_sound_delay = 0;
+		}
+		if(entity_is_wolf(e)
+		   && !wolf_flag_get(e->data.monster.wolf_flags, WOLF_FLAG_TAMED)) {
+			wolf_flag_set(&e->data.monster.wolf_flags, WOLF_FLAG_ANGRY, false);
+			if(e->data.monster.wolf_target_id == 0)
+				e->data.monster.wolf_target_id = UINT32_MAX;
+		}
+	}
 	if(fresh_target) {
 		struct server_world* owner = server_local_entity_world(s, e);
 		struct server_player* candidates[SERVER_LOCAL_MAX_PRESENT_ACTORS];
@@ -4516,18 +4661,21 @@ static void entity_render(struct entity* e, mat4 view, float td) {
     } else if(e->data.monster.id == MONSTER_CREEPER) {
         // creeper only: pulse the white swell wash off THIS creeper's fuse. (Positive id
         // test so future passive-animal ids don't white-flash -- see the swell-scale note.)
-        tint_r = CREEPER_FLASH_TINT_R;
-        tint_g = CREEPER_FLASH_TINT_G;
-        tint_b = CREEPER_FLASH_TINT_B;
-        tint_amount = creeper_flash_amount(e->data.monster.fuse, td);
-    } else if(e->data.monster.id == MONSTER_CREEPER && e->data.monster.charged) {
-        // weather slice minimal render pass (see combat.h CHARGED_TINT_*): a
-        // persistent low blue wash for a lightning-charged creeper, below
-        // hurt/swell precedence.
-        tint_r = CHARGED_TINT_R;
-        tint_g = CHARGED_TINT_G;
-        tint_b = CHARGED_TINT_B;
-        tint_amount = CHARGED_TINT_AMOUNT;
+        float flash = creeper_flash_amount(e->data.monster.fuse, td);
+        if(flash > 0.0f) {
+            tint_r = CREEPER_FLASH_TINT_R;
+            tint_g = CREEPER_FLASH_TINT_G;
+            tint_b = CREEPER_FLASH_TINT_B;
+            tint_amount = flash;
+        } else if(e->data.monster.charged) {
+            // weather slice minimal render pass (see combat.h CHARGED_TINT_*): a
+            // persistent low blue wash for a lightning-charged creeper, below
+            // hurt/swell precedence.
+            tint_r = CHARGED_TINT_R;
+            tint_g = CHARGED_TINT_G;
+            tint_b = CHARGED_TINT_B;
+            tint_amount = CHARGED_TINT_AMOUNT;
+        }
     }
     gfx_entity_tint(tint_r, tint_g, tint_b, tint_amount);
 

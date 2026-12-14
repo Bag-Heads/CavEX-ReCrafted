@@ -331,17 +331,44 @@ void entity_local_player_render_other(const struct client_session* owner,
 	struct inventory* inv = windowc_get_latest(owner->windows[WINDOWC_INVENTORY]);
 	vec3 p;
 	glm_vec3_lerp(e->pos_old, e->pos, td, p);
-	struct block_data blk;
+	const bool lying = owner->sleeping && e->health > 0;
+	struct block_data blk = {0};
 	entity_get_block(e, floorf(e->pos[0]),
-		underwater_overlay_sample_y(e->pos[1], e->height, PLAYER_EYE_HEIGHT),
+		lying ? floorf(e->pos[1])
+			  : underwater_overlay_sample_y(e->pos[1], e->height, PLAYER_EYE_HEIGHT),
 		floorf(e->pos[2]), &blk);
 	const uint8_t model_light = (uint8_t)((blk.torch_light << 4) | blk.sky_light);
 	render_entity_update_light(model_light);
-	p[1] -= PLAYER_EYE_HEIGHT;
-	bool sneak = owner->player_sync.state_sneaking;
-	if(sneak) p[1] -= .125F;
+	bool sneak = !lying && owner->player_sync.state_sneaking;
+	float bed_orient_deg = 0.0F;
+	if(lying) {
+		struct block_data bed_blk = {0};
+		if(entity_get_block(e, floorf(e->pos[0]), floorf(e->pos[1]),
+							floorf(e->pos[2]), &bed_blk)
+		   && bed_blk.type == BLOCK_BED) {
+			static const float orient[4] = {90.0F, 0.0F, 270.0F, 180.0F};
+			int dir = bed_blk.metadata & 3;
+			bed_orient_deg = orient[dir];
+			switch(dir) {
+				case 0: p[2] -= 1.8F; break;
+				case 1: p[0] += 1.8F; break;
+				case 2: p[2] += 1.8F; break;
+				default: p[0] -= 1.8F; break;
+			}
+		}
+		p[1] -= 0.2F;
+	} else {
+		p[1] -= PLAYER_EYE_HEIGHT;
+		if(sneak) p[1] -= .125F;
+	}
 	mat4 model, mv;
 	glm_translate_make(model, p);
+	float lying_yaw_deg = 0.0F;
+	if(lying) {
+		glm_rotate_y(model, glm_rad(bed_orient_deg), model);
+		glm_rotate_z(model, glm_rad(90.0F), model);
+		lying_yaw_deg = 90.0F;
+	}
 	if(e->health <= 0 && hurt->death_time > 0) {
 		/* Beta RenderLiving.rotateCorpse: sqrt((deathTime+partial-1)/20
 		 * *1.6), clamped to one, then getDeathMaxRotation(player)=90,
@@ -352,11 +379,12 @@ void entity_local_player_render_other(const struct client_session* owner,
 	}
 	glm_mat4_mul(view, model, mv);
 	float dx = e->pos[0] - e->pos_old[0], dz = e->pos[2] - e->pos_old[2];
-	render_entity_set_limb_swing(e->health > 0 ? fminf(1, sqrtf(dx*dx + dz*dz)*4) : 0);
+	render_entity_set_limb_swing((e->health > 0 && !lying)
+		? fminf(1, sqrtf(dx*dx + dz*dz)*4) : 0);
 	/* The owner already maintains a render-only walk odometer, even when
 	 * first-person bobbing is disabled. Use distance so idle limbs do not cycle. */
 	float walk = glm_lerp(owner->camera.bob.dwm_prev, owner->camera.bob.dwm, td);
-	int frame = (int)(fmodf(walk, 4.0F) * 15);
+	int frame = lying ? 0 : (int)(fmodf(walk, 4.0F) * 15);
 	/* The peer pane sees this owner's swing (Beta: every client renders
 	 * EntityPlayer.swingProgress); an equip-only dip is not a swing. */
 	float swing = held_anim_swing_lerp(&owner->held_item_animation, time_get());
@@ -366,20 +394,22 @@ void entity_local_player_render_other(const struct client_session* owner,
 	for(unsigned i=0;i<4;i++)
 		if(inventory_get_slot(inv, INVENTORY_SLOT_ARMOR+i, &item)) armor[i] = item.id;
 	bool riding = false;
-	dict_entity_it_t it;
-	dict_entity_it(it, world_view_entities());
-	while(!dict_entity_end_p(it)) {
-		const struct entity* mount = dict_entity_ref(it)->value;
-		if(mount && ((mount->type == ENTITY_MINECART
-			&& mount->data.minecart.occupied && mount->data.minecart.occupant_id == e->id)
-			|| (mount->type == ENTITY_BOAT && mount->data.boat.occupied
-				&& mount->data.boat.occupant_id == e->id)
-			|| (mount->type == ENTITY_MONSTER && mount->data.monster.id == MONSTER_PIG
-				&& mount->data.monster.pig_ridden && mount->data.monster.pig_rider_id == e->id))) {
-			riding = true;
-			break;
+	if(!lying) {
+		dict_entity_it_t it;
+		dict_entity_it(it, world_view_entities());
+		while(!dict_entity_end_p(it)) {
+			const struct entity* mount = dict_entity_ref(it)->value;
+			if(mount && ((mount->type == ENTITY_MINECART
+				&& mount->data.minecart.occupied && mount->data.minecart.occupant_id == e->id)
+				|| (mount->type == ENTITY_BOAT && mount->data.boat.occupied
+					&& mount->data.boat.occupant_id == e->id)
+				|| (mount->type == ENTITY_MONSTER && mount->data.monster.id == MONSTER_PIG
+					&& mount->data.monster.pig_ridden && mount->data.monster.pig_rider_id == e->id))) {
+				riding = true;
+				break;
+			}
+			dict_entity_next(it);
 		}
-		dict_entity_next(it);
 	}
 	/* Health deltas feed the local owner's timer, not e->hurt (the
 	 * network entity-status flag). Beta tints both hurt and dying bodies. */
@@ -388,8 +418,11 @@ void entity_local_player_render_other(const struct client_session* owner,
 		struct hurt_wash w = hurt_wash_for_brightness(light_brightness_current(model_light));
 		gfx_entity_tint(w.r, w.g, w.b, w.amount);
 	}
-	render_entity_player(mv, glm_deg(owner->camera.rx), glm_deg(owner->camera.rx),
-		glm_deg(owner->camera.ry)-90, frame, held, sneak, swing,
+	float headYawDeg = lying ? lying_yaw_deg : glm_deg(owner->camera.rx);
+	float bodyYawDeg = lying ? lying_yaw_deg : glm_deg(owner->camera.rx);
+	float headPitchDeg = lying ? 0.0F : glm_deg(owner->camera.ry) - 90.0F;
+	render_entity_player(mv, headYawDeg, bodyYawDeg,
+		headPitchDeg, frame, held, sneak, swing,
 		riding, armor, tex_player_skin(player_skin_body_slot(true,
 			(unsigned)(owner - gstate.players))));
 	if(tinted) gfx_entity_tint(0,0,0,0);

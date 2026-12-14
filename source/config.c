@@ -121,7 +121,7 @@ bool config_g9_settled_light_reuse(struct config* c) {
 
 bool config_g9_save_io(struct config* c) {
 	return c && c->root && config_g9_bounded_int(json_object(c->root),
-		"experimental.g9_save_io_int", 0, 0, 1) == 1;
+		"experimental.g9_save_io_int", 1, 0, 1) == 1;
 }
 
 int config_g9_save_zlib_level(struct config* c) {
@@ -132,6 +132,17 @@ int config_g9_save_zlib_level(struct config* c) {
 bool config_mob_attack_windup_cue(const struct config* c) {
 	return c && c->root && json_object_dotget_boolean(
 		json_value_get_object(c->root), "ui.mob_attack_windup_cue") == 1;
+}
+
+int config_read_split_far_view_distance(struct config* c, int max_cap) {
+	if(!c || !c->root || max_cap <= 0)
+		return 0;
+	int v = config_read_int(c, "split.far_view_distance", 0);
+	if(v < 0)
+		return 0;
+	if(v > max_cap)
+		return max_cap;
+	return v;
 }
 
 static char* config_sibling_path(const char* filename, const char* suffix) {

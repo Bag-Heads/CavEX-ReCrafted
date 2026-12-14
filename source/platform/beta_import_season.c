@@ -35,10 +35,13 @@
  * Sequential: one staged sheet decode at a time (256 KiB), one layer decode,
  * one encode. No bundled beta-layers folder -> nothing is written at all. */
 
+#define BI_SEASON_IMPLEMENTATION
 #include "../util.h"
 #include "beta_import_internal.h"
+#include "beta_import_season.h"
 #include "png_write.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -808,4 +811,365 @@ bool bi_season_validate(const char* staging, uint64_t written, char* why,
 		}
 	}
 	return true;
+}
+
+/* ---- Read-only in-memory holiday fallback for upgraded / PC Beta packs ---- */
+
+static bool bi_eq_ci(const char* a, const char* b) {
+	for(; *a && *b; a++, b++)
+		if(tolower((unsigned char)*a) != tolower((unsigned char)*b))
+			return false;
+	return !*a && !*b;
+}
+
+static bool bi_pfx_ci(const char* s, const char* pfx) {
+	for(; *pfx; s++, pfx++)
+		if(tolower((unsigned char)*s) != tolower((unsigned char)*pfx))
+			return false;
+	return true;
+}
+
+struct bi_jscan {
+	FILE* f;
+	uint8_t buf[1024];
+	size_t pos, len, total;
+	bool eof;
+};
+
+static int bi_jnext(struct bi_jscan* s) {
+	if(s->eof)
+		return EOF;
+	if(s->pos >= s->len) {
+		if(s->total >= 2u * 1024u * 1024u) {
+			s->eof = true;
+			return EOF;
+		}
+		s->len = fread(s->buf, 1, sizeof(s->buf), s->f);
+		s->pos = 0;
+		s->total += s->len;
+		if(s->len == 0) {
+			s->eof = true;
+			return EOF;
+		}
+	}
+	return s->buf[s->pos++];
+}
+
+/* Consume a JSON string after its opening '"' and store its ASCII prefix in
+ * out[0..cap-1]. Always consumes through the matching closing '"' or EOF. */
+static bool bi_jstring(struct bi_jscan* s, char* out, size_t cap) {
+	size_t n = 0;
+	for(;;) {
+		int c = bi_jnext(s);
+		if(c == EOF)
+			return false;
+		if(c == '"')
+			break;
+		if(c == '\\') {
+			c = bi_jnext(s);
+			if(c == EOF)
+				return false;
+			if(c == 'u') {
+				for(int k = 0; k < 4; k++)
+					if(bi_jnext(s) == EOF)
+						return false;
+				c = '?';
+			}
+		}
+		if(n + 1 < cap)
+			out[n++] = (char)c;
+	}
+	if(cap > 0)
+		out[n] = '\0';
+	return true;
+}
+
+static bool bi_scan_beta_manifest(const char* pack_root, bool* is_beta_out,
+								  bool* has_season_out) {
+	*is_beta_out = false;
+	*has_season_out = false;
+	if(!pack_root || !pack_root[0])
+		return false;
+	char path[BI_PATH_MAX];
+	if(!path_join(path, sizeof(path), pack_root, BI_MANIFEST))
+		return false;
+	struct stat st;
+	if(stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0
+	   || (unsigned long long)st.st_size > 2ull * 1024ull * 1024ull) {
+		/* Pre-manifest legacy Beta-1.7.3 / "Beta 1.7.3" folder (e.g. 0.1.0 or
+		 * owned_importer.py CLI): detect by canonical folder basename +
+		 * terrain.png, without touching custom third-party packs. */
+		size_t rlen = strlen(pack_root);
+		while(rlen > 0 && (pack_root[rlen - 1] == '/' || pack_root[rlen - 1] == '\\'))
+			rlen--;
+		const char* base = pack_root + rlen;
+		while(base > pack_root && base[-1] != '/' && base[-1] != '\\')
+			base--;
+		char bname[64];
+		size_t blen = (size_t)((pack_root + rlen) - base);
+		if(blen > 0 && blen < sizeof(bname)) {
+			memcpy(bname, base, blen);
+			bname[blen] = '\0';
+			if(bi_eq_ci(bname, BI_PACK_NAME) || bi_eq_ci(bname, BI_LEGACY_NAME)) {
+				char tp[BI_PATH_MAX], sd[BI_PATH_MAX];
+				if(path_join(tp, sizeof(tp), pack_root, "terrain.png")
+				   && stat(tp, &st) == 0 && S_ISREG(st.st_mode)) {
+					*is_beta_out = true;
+					*has_season_out
+						= path_join(sd, sizeof(sd), pack_root, "seasonal")
+						&& stat(sd, &st) == 0 && S_ISDIR(st.st_mode);
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+	FILE* f = fopen(path, "rb");
+	if(!f)
+		return false;
+	struct bi_jscan s;
+	s.f = f;
+	s.pos = 0;
+	s.len = 0;
+	s.total = 0;
+	s.eof = false;
+	int depth = 0;
+	bool have_key = false, expect_val = false;
+	bool is_beta = false, has_season = false;
+	char key[32] = "";
+	int c;
+	while((c = bi_jnext(&s)) != EOF) {
+		if(c == ' ' || c == '\t' || c == '\r' || c == '\n')
+			continue;
+		if(c == '{') {
+			depth++;
+			have_key = false;
+			expect_val = false;
+		} else if(c == '}') {
+			if(depth > 0)
+				depth--;
+			have_key = false;
+			expect_val = false;
+		} else if(c == '[' || c == ']' || c == ',') {
+			have_key = false;
+			expect_val = false;
+		} else if(c == ':') {
+			if(have_key)
+				expect_val = true;
+		} else if(c == '"') {
+			char val[96];
+			if(!bi_jstring(&s, val, sizeof(val)))
+				break;
+			if(expect_val) {
+				expect_val = false;
+				if(depth == 1) {
+					if(strcmp(key, "name") == 0) {
+						if(strcmp(val, BI_PACK_DISPLAY) == 0
+						   || strncmp(val, BI_PACK_DISPLAY " (",
+									  sizeof(BI_PACK_DISPLAY) + 1) == 0)
+							is_beta = true;
+					} else if(strcmp(key, "folder_name") == 0) {
+						if(bi_eq_ci(val, BI_PACK_NAME)
+						   || bi_eq_ci(val, BI_LEGACY_NAME)
+						   || bi_pfx_ci(val, BI_PACK_NAME "-"))
+							is_beta = true;
+					}
+				} else if(depth == 2) {
+					if(strcmp(key, "path") == 0 && bi_pfx_ci(val, "seasonal/"))
+						has_season = true;
+				}
+				have_key = false;
+			} else {
+				snprintf(key, sizeof(key), "%.31s", val);
+				have_key = true;
+			}
+		} else {
+			/* Bare JSON primitive (number, true, false, null). */
+			expect_val = false;
+			have_key = false;
+		}
+	}
+	fclose(f);
+	*is_beta_out = is_beta;
+	*has_season_out = has_season;
+	return is_beta;
+}
+
+bool bi_pack_is_beta_import(const char* pack_root) {
+	bool is_beta = false, has_season = false;
+	return bi_scan_beta_manifest(pack_root, &is_beta, &has_season) && is_beta;
+}
+
+bool bi_pack_needs_season_fallback(const char* pack_root) {
+	bool is_beta = false, has_season = false;
+	return bi_scan_beta_manifest(pack_root, &is_beta, &has_season)
+		&& is_beta && !has_season;
+}
+
+static enum bi_season_fb_rule bi_fb_rule_of(unsigned char rule) {
+	switch((enum bis_rule)rule) {
+		case BIS_OVER: return BI_SFB_OVER;
+		case BIS_RED: return BI_SFB_RED;
+		case BIS_RED_CART: return BI_SFB_RED_CART;
+		case BIS_STRAW: return BI_SFB_STRAW;
+		case BIS_CHICK: return BI_SFB_CHICK;
+		case BIS_LIGHTS: return BI_SFB_LIGHTS;
+		case BIS_OWN: return BI_SFB_OWN;
+		case BIS_MASK: return BI_SFB_MASK;
+	}
+	return BI_SFB_OVER;
+}
+
+static bool bi_parse_tile_png(const char* name, unsigned* idx) {
+	if(!name || !isdigit((unsigned char)name[0]))
+		return false;
+	if(name[0] == '0' && isdigit((unsigned char)name[1]))
+		return false;
+	unsigned v = 0;
+	const char* p = name;
+	while(isdigit((unsigned char)*p)) {
+		v = v * 10u + (unsigned)(*p - '0');
+		if(v >= 256u)
+			return false;
+		p++;
+	}
+	if(strcmp(p, ".png") != 0)
+		return false;
+	*idx = v;
+	return true;
+}
+
+size_t bi_season_fb_tile_rows(const char* season_dir, const char* sub_prefix,
+							  struct bi_season_fb_row* out, size_t max) {
+	if(!season_dir || !sub_prefix || !out || max == 0)
+		return 0;
+	char pfx[96];
+	int n = snprintf(pfx, sizeof(pfx), "%s/%s/", season_dir, sub_prefix);
+	if(n <= 0 || (size_t)n >= sizeof(pfx))
+		return 0;
+	size_t count = 0;
+	for(size_t i = 0; i < BI_SEASON_ROWS && count < max; i++) {
+		const struct bi_season_row* r = &bi_season_rows[i];
+		if(strncmp(r->out, pfx, (size_t)n) != 0)
+			continue;
+		unsigned idx = 0;
+		if(!bi_parse_tile_png(r->out + n, &idx))
+			continue;
+		out[count].index = idx;
+		out[count].group = r->group;
+		out[count].rule = bi_fb_rule_of(r->rule);
+		out[count].layer = r->layer;
+		out[count].sha256 = r->sha256;
+		count++;
+	}
+	return count;
+}
+
+bool bi_season_fb_whole_row(const char* season_dir, const char* sub_path,
+							struct bi_season_fb_row* out) {
+	if(!season_dir || !sub_path || !out)
+		return false;
+	char want[128];
+	int n = snprintf(want, sizeof(want), "%s/%s", season_dir, sub_path);
+	if(n <= 0 || (size_t)n >= sizeof(want))
+		return false;
+	for(size_t i = 0; i < BI_SEASON_ROWS; i++) {
+		const struct bi_season_row* r = &bi_season_rows[i];
+		if(strcmp(r->out, want) != 0)
+			continue;
+		out->index = r->index;
+		out->group = r->group;
+		out->rule = bi_fb_rule_of(r->rule);
+		out->layer = r->layer;
+		out->sha256 = r->sha256;
+		return true;
+	}
+	return false;
+}
+
+bool bi_season_fb_apply_tile(uint8_t* sheet, size_t width, size_t height,
+							 unsigned index, enum bi_season_fb_rule rule,
+							 const uint8_t* layer) {
+	if(!sheet || width != 256u || height != 256u || index >= 256u)
+		return false;
+	uint8_t tile[16 * 16 * 4];
+	unsigned tx = (index % 16u) * 16u, ty = (index / 16u) * 16u;
+	if(rule == BI_SFB_OWN) {
+		if(!layer)
+			return false;
+		memcpy(tile, layer, sizeof(tile));
+	} else {
+		for(unsigned y = 0; y < 16u; y++)
+			memcpy(tile + y * 64u, sheet + ((ty + y) * 256u + tx) * 4u, 64u);
+		bool tinted = true;
+		switch(rule) {
+			case BI_SFB_RED:
+				tinted = tint_region(tile, 16, 16, 64, sel_opaque, k_red, false);
+				break;
+			case BI_SFB_RED_CART:
+				tinted = tint_region(tile, 16, 16, 64, sel_cart, k_red, false);
+				break;
+			case BI_SFB_STRAW:
+				tinted = tint_region(tile, 16, 16, 64, sel_opaque, k_straw, true);
+				break;
+			default: break;
+		}
+		if(!tinted)
+			return false;
+		if(rule == BI_SFB_MASK) {
+			if(!layer)
+				return false;
+			for(size_t k = 0; k < 16u * 16u; k++)
+				if(layer[k * 4 + 3] > 128 && tile[k * 4 + 3] > 128)
+					memcpy(tile + k * 4, layer + k * 4, 4);
+		} else if(layer) {
+			for(size_t k = 0; k < 16u * 16u; k++)
+				over_px(tile + k * 4, layer + k * 4);
+		}
+	}
+	for(unsigned y = 0; y < 16u; y++)
+		memcpy(sheet + ((ty + y) * 256u + tx) * 4u, tile + y * 64u, 64u);
+	return true;
+}
+
+unsigned bi_season_fb_mask_lights(const uint8_t* sheet, size_t width,
+								  size_t height, unsigned index,
+								  const uint8_t* layer, uint8_t* out_rgba) {
+	if(!sheet || !layer || !out_rgba || width != 256u || height != 256u
+	   || index >= 256u)
+		return 0;
+	unsigned tx = (index % 16u) * 16u, ty = (index / 16u) * 16u;
+	unsigned kept = 0;
+	for(unsigned y = 0; y < 16u; y++) {
+		const uint8_t* srow = sheet + ((ty + y) * 256u + tx) * 4u;
+		for(unsigned x = 0; x < 16u; x++) {
+			size_t k = (size_t)y * 16u + x;
+			const uint8_t* l = layer + k * 4u;
+			const uint8_t* sp = srow + x * 4u;
+			if(l[3] > 128 && sp[3] > 128) {
+				memcpy(out_rgba + k * 4u, l, 4);
+				kept++;
+			} else {
+				memset(out_rgba + k * 4u, 0, 4);
+			}
+		}
+	}
+	return kept;
+}
+
+void bi_season_fb_over_rgba(uint8_t* dst, const uint8_t* layer, size_t pixels) {
+	if(!dst || !layer)
+		return;
+	for(size_t k = 0; k < pixels; k++)
+		over_px(dst + k * 4u, layer + k * 4u);
+}
+
+bool bi_season_fb_apply_chick(uint8_t* sheet, unsigned w, unsigned h) {
+	if(!sheet || w == 0 || h == 0)
+		return false;
+	return tint_region(sheet, w, h, (size_t)w * 4u, sel_chick, k_down, false);
+}
+
+bool bi_season_fb_sha256_ok(const uint8_t* data, size_t n, const char* hex) {
+	return data && approved(data, n, hex);
 }

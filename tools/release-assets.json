@@ -461,7 +461,7 @@
    "paths": [
     "assets/gui/items.png"
    ],
-   "sha256": "75177c8c68c866638131f2c0270f19a8fd4a13b87802ff4736f5935481ac54a4",
+   "sha256": "17f644671f1b39549aa756ffce2e3e231e79a00434e0a3ea8e271b9dcbdd00a6",
    "ships": "release-zip",
    "source": "assets/earth-and-ash-manifest.json (per-file hash/method)",
    "status": "ok"

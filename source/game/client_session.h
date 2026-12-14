@@ -12,6 +12,7 @@
 #include "gui/local_pause.h"
 #include "gui/screen_death.h"
 #include "../network/recipe_craft.h"
+#include "../network/inventory_crafting.h"
 #include "../network/server_interface.h"
 
 #define CLIENT_LOCAL_PLAYERS 2
@@ -98,6 +99,48 @@ enum client_local_leave_outcome {
 };
 enum respawn_failure_state {
 	RESPAWN_FAILURE_NONE,RESPAWN_FAILURE_RETRY,RESPAWN_FAILURE_TERMINAL
+};
+
+/* Online one-press crafting sequencer (Beta 1.7.3 protocol 14: lockstep
+ * 1-click-in-flight over Packet102WindowClick + Packet106Transaction with
+ * server correction and partial-craft cursor/grid recovery). */
+#define CLIENT_ONLINE_CRAFT_ACK_TIMEOUT_MS 3500
+#define CLIENT_ONLINE_CRAFT_CLEAR_MAX 9
+#define CLIENT_ONLINE_CRAFT_RECOVER_CURSOR_MAX 4
+#define CLIENT_ONLINE_CRAFT_RECOVER_GRID_MAX 16
+
+enum online_craft_phase {
+	ONLINE_CRAFT_IDLE = 0,
+	ONLINE_CRAFT_PLACE,            /* placing ingredients & returning remainders */
+	ONLINE_CRAFT_TAKE_OUTPUT,      /* left-clicking output slot 0 onto cursor */
+	ONLINE_CRAFT_PLACE_OUTPUT,     /* left-clicking cursor output into player inv */
+	ONLINE_CRAFT_CLEAR_CONTAINERS, /* shift-clicking returned buckets/containers */
+	ONLINE_CRAFT_RESYNC_WAIT,      /* waiting for server correction after NACK */
+	ONLINE_CRAFT_RECOVER_CURSOR,   /* returning held cursor stack to player inv */
+	ONLINE_CRAFT_RECOVER_GRID,     /* shift-clicking leftover grid items back */
+};
+
+struct online_craft_state {
+	enum online_craft_phase phase;
+	uint32_t window_instance_id;
+	ptime_t step_deadline;
+	ptime_t output_ack_time;
+	uint16_t in_flight_action_id;
+	bool in_flight;
+	bool ack_received;
+	bool ack_accepted;
+	bool deadline_armed;
+	uint8_t window;
+	uint8_t source_idx;
+	uint8_t sub_stage; /* 0=pick source, 1=place cell, 2=return remainder */
+	uint8_t target_idx;
+	uint8_t last_source_slot;
+	uint8_t output_place_clicks;
+	uint8_t clear_clicks;
+	uint8_t recover_cursor_clicks;
+	uint8_t recover_grid_clicks;
+	enum recipe_craft_reason abort_reason;
+	struct inventory_craft_click_plan plan;
 };
 
 struct screen;
@@ -242,6 +285,21 @@ struct client_session {
 	double host_respawn_x,host_respawn_y,host_respawn_z;
 	bool host_respawn_render_camera_frozen;
 	struct camera host_respawn_render_camera;
+	/* RESPAWN-SPEEDUPS (B): the PROVISIONAL respawn target the server sent at
+	 * this player's death (LOCAL_GUEST_RESPAWN_HINT / HOST_RESPAWN_HINT). While
+	 * the death screen is up and no respawn loads, the respawn first-mesh
+	 * focus works toward it (client_session_respawn_build_focus): render
+	 * order of columns the client already holds, nothing else. The LOADING
+	 * reply replaces it with the real target. */
+	bool respawn_hint_valid;
+	double respawn_hint_x, respawn_hint_z;
+	uint8_t respawn_hint_world_slot;
+	uint32_t respawn_hint_world_generation;
+	int8_t respawn_hint_dimension;
+	/* RESPAWN-PREP r3 (Astra r2 #1): the HOST's hint belongs to one split
+	 * ownership: the guest session (provider generation + ticket) attached
+	 * when it arrived. A Leave and re-Join makes it ineligible. */
+	uint64_t respawn_hint_guest_generation, respawn_hint_guest_ticket;
 	enum respawn_failure_state respawn_failure;
 	uint64_t respawn_failure_epoch;
 	uint32_t respawn_failure_serial;
@@ -260,6 +318,7 @@ struct client_session {
 	uint8_t craft_pending_window;
 	enum recipe_craft_reason craft_reason;
 	bool craft_pending;
+	struct online_craft_state online_craft;
 	/* Outgoing prediction belongs to this body/session, never another local
 	 * player's correction or send cadence. Terrain admission remains separate. */
 	struct {
@@ -388,6 +447,19 @@ bool client_session_window_reply(struct client_session* session,
 bool client_session_recipe_craft_request(struct client_session* session,
 	uint8_t player, uint8_t window, uint16_t recipe_index,
 	container_send_fn send, void* user);
+/* Explicit online one-press craft entry point (also invoked by
+ * client_session_recipe_craft_request when gstate.remote_session is true).
+ * Accepts an explicit timestamp `now` so unit tests can drive timeouts without
+ * wall-clock sleeps. */
+bool client_session_recipe_craft_start_online(struct client_session* session,
+	uint8_t player, uint8_t window, uint16_t recipe_index, ptime_t now,
+	container_send_fn send, void* user);
+/* Advance an in-flight online one-press craft by at most one click (1-in-flight
+ * lockstep), handling ACK progression, external-mutation detection, NACK resync
+ * waits, and partial-craft cursor/grid recovery. For local crafts, delegates to
+ * client_session_recipe_craft_tick(). */
+void client_session_recipe_craft_step(struct client_session* session,
+	ptime_t now, container_send_fn send, void* user);
 
 /* How long the guide waits for the reply before retiring the request itself.
  * Generous on purpose: an accepted request is answered on the very next server
@@ -502,6 +574,10 @@ void client_session_respawn_timing_frame(void);
 void client_session_respawn_timing_ready(struct client_session*);
 void client_session_respawn_timing_alive(struct client_session*);
 void client_session_respawn_timing_abandon(struct client_session*);
+/* RESPAWN-SPEEDUPS (B): the LOADING reply arrived -- did the armed hint name
+ * its column? Also clears the provisional hint so the real target replaces it. */
+void client_session_respawn_hint_resolve(struct client_session*, double x,
+	double z, bool same_world);
 bool client_session_respawn_timing_take(struct client_session*,
 	struct client_respawn_timing* out);
 bool client_session_local_respawn_readiness(struct client_session*,

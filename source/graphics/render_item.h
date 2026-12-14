@@ -59,6 +59,16 @@ unsigned render_item_viewport(void);
 // (k = texel), 256 for a whole private 16x16 needle surface (k = 16 texels),
 // clamped to 255 at the far edge. k = 16 is the face's far edge (s1/t1).
 uint8_t render_item_flat_uv(uint8_t origin, int cell, int k);
+/* DYE-ICON: the items.png cell every flat-item draw uses for this stack: Beta's
+ * per-stack cell (item_icon_cell, items.h: the 16 dye colours), unless the
+ * loaded pack has no art in that cell (every texel under half alpha, the
+ * armour-outline rule). Then the item's base cell is drawn, so a pack with
+ * only the ink sac shows ink sacs and never an empty slot. This is a CaveWii
+ * pack fallback, not Beta (Beta would draw the empty cell); a complete
+ * items.png never takes it. Non-block items only. */
+void render_item_icon_cell(const struct item* item,
+						   const struct item_data* stack, uint8_t* cell_x,
+						   uint8_t* cell_y);
 void render_item_flat(struct item* item, struct item_data* stack, mat4 view,
 					  bool fullbright, enum render_item_env env);
 void render_item_block(struct item* item, struct item_data* stack, mat4 view,

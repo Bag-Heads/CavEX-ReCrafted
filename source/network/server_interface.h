@@ -207,7 +207,12 @@ enum local_guest_result {
 	 * can no longer be admitted; the window session stays ATTACHED until its
 	 * Leave, and a deliberate re-Join restores the saved record again.
 	 * Appended: preserve every established local-mailbox value. */
-	LOCAL_GUEST_JOIN_LOADING_FAILED
+	LOCAL_GUEST_JOIN_LOADING_FAILED,
+	/* RESPAWN-SPEEDUPS (B): at the death, a PROVISIONAL respawn target
+	 * (respawn_world_*, x, z; respawn_epoch 0) the client may mesh toward
+	 * while the death screen is up. Render order only; the press computes
+	 * the real target. Local mailbox only, never a Beta packet. Appended. */
+	LOCAL_GUEST_RESPAWN_HINT
 };
 
 /* JOIN-BOUND (2026-11-25, merge/JOIN-BOUND-CONTRACT.md): why an unadmitted
@@ -217,13 +222,26 @@ enum local_guest_result {
 enum local_guest_join_reason {
 	LOCAL_GUEST_JOIN_REASON_UNKNOWN = 0,   /* "Join timed out" */
 	LOCAL_GUEST_JOIN_REASON_NO_RESPONSE,   /* client only: nothing came back */
-	LOCAL_GUEST_JOIN_REASON_SERVER_BUSY,   /* output queue full at publish */
+	LOCAL_GUEST_JOIN_REASON_SERVER_BUSY,   /* output queue full at publish (only) */
 	LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE,  /* world switch / transfer / hand-off */
 	LOCAL_GUEST_JOIN_REASON_HOST_RESPAWN,
 	LOCAL_GUEST_JOIN_REASON_SPLIT_OFF,
 	LOCAL_GUEST_JOIN_REASON_PLAYER_DATA,   /* body, world or dimension unusable */
 	LOCAL_GUEST_JOIN_REASON_INVALID_POSITION,
 	LOCAL_GUEST_JOIN_REASON_TERRAIN,       /* the body's column never published */
+	/* P2JOIN (hands-on 2026-12-02: a Join refused for client memory read
+	 * "Server busy"): every Join refusal names its own cause. A refused
+	 * client capacity RESERVE (a Join into a world the client does not hold)
+	 * maps its clin_capacity_result one to one. Appended values only. */
+	LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM1,   /* CLIN_CAP_NO_MEM1 */
+	LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM2,   /* CLIN_CAP_NO_MEM2 */
+	LOCAL_GUEST_JOIN_REASON_CAP_NO_CONTEXT, /* CLIN_CAP_NO_CONTEXT */
+	LOCAL_GUEST_JOIN_REASON_CAP_BAD_SLOT,  /* CLIN_CAP_BAD_SLOT */
+	LOCAL_GUEST_JOIN_REASON_CAP_BUSY,      /* CLIN_CAP_BUSY: slot held or no ticket */
+	LOCAL_GUEST_JOIN_REASON_CAP_UNKNOWN,   /* any other capacity result */
+	LOCAL_GUEST_JOIN_REASON_GUEST_EXISTS,  /* a guest body/ownership already exists */
+	LOCAL_GUEST_JOIN_REASON_JOIN_PENDING,  /* another Join's capacity request is out */
+	LOCAL_GUEST_JOIN_REASON_CLEANUP_PENDING, /* an earlier grant is still being returned */
 	LOCAL_GUEST_JOIN_REASON_COUNT
 };
 /* The whole unadmitted Join (REQUESTED .. ATTACHED-but-unadmitted) shares one
@@ -241,6 +259,15 @@ static inline const char* local_guest_join_reason_text(unsigned reason) {
 		case LOCAL_GUEST_JOIN_REASON_PLAYER_DATA: return "Player data unavailable";
 		case LOCAL_GUEST_JOIN_REASON_INVALID_POSITION: return "Invalid player position";
 		case LOCAL_GUEST_JOIN_REASON_TERRAIN: return "Terrain did not arrive";
+		case LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM1: return "Not enough memory for P2's world";
+		case LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM2: return "Not enough memory for P2's world";
+		case LOCAL_GUEST_JOIN_REASON_CAP_NO_CONTEXT: return "No room for another world";
+		case LOCAL_GUEST_JOIN_REASON_CAP_BAD_SLOT: return "Bad world slot for P2";
+		case LOCAL_GUEST_JOIN_REASON_CAP_BUSY: return "P2 world reservation busy";
+		case LOCAL_GUEST_JOIN_REASON_CAP_UNKNOWN: return "Unexpected world reply";
+		case LOCAL_GUEST_JOIN_REASON_GUEST_EXISTS: return "Player 2 is already in the game";
+		case LOCAL_GUEST_JOIN_REASON_JOIN_PENDING: return "Another join is in progress";
+		case LOCAL_GUEST_JOIN_REASON_CLEANUP_PENDING: return "Last join still cleaning up";
 		default: return "Join timed out";
 	}
 }

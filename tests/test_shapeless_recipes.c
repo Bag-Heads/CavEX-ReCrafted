@@ -46,8 +46,8 @@ static void place(struct item_data slots[9], bool empty[9], int idx,
  * Columns are literal output {id, damage, count}, NEVER engine constants or
  * values copied from recipe.c. Rows follow CaveWii's registry order, not
  * Beta's sorted order; every registered row must have exactly one golden.
- * CM below means CraftingManager. Iron chest is the existing non-Beta
- * addition: explicitly pinned separately from the Beta parity claim.
+ * CM below means CraftingManager. Non-Beta iron chest recipe was removed
+ * (maintainer 2026-12-12); all 150 registrations are Beta 1.7.3 outputs.
  * CaveWii folds CM's coal/charcoal torches into one wildcard recipe.
  */
 struct output_golden {
@@ -61,7 +61,6 @@ static const struct output_golden shaped_outputs[] = {
 	{57, 0, 1}, /* RecipesIngots: diamond block */
 	{22, 0, 1}, /* RecipesIngots: lapis block */
 	{54, 0, 1}, /* RecipesCrafting: chest */
-	{200, 0, 1}, /* CaveWii addition: iron chest, NO Beta equivalent */
 	{61, 0, 1}, /* RecipesCrafting: furnace */
 	{84, 0, 1}, /* CM: jukebox */
 	{25, 0, 1}, /* CM: note block */
@@ -230,8 +229,8 @@ static void check_all_recipe_outputs(void) {
 		check_output("shapeless", i,
 			&array_recipe_shapeless_cget(recipes_crafting_shapeless, i)->result,
 			&shapeless_outputs[i]);
-	puts("  A5: all 151 registered outputs pinned (120 shaped + 31 shapeless); "
-		"150 Beta outputs + 1 explicit iron-chest addition");
+	puts("  A5: all 150 registered outputs pinned (119 shaped + 31 shapeless); "
+		"150 Beta outputs (non-Beta iron chest removed)");
 }
 
 int main(void) {

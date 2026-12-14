@@ -242,9 +242,9 @@ def load_frozen_mapping(path: Path) -> dict:
         raise ValueError("frozen mapping is missing required fields")
     return value
 
-# sd:/texturepacks/beta-1.7.3 -- the exact folder name tools/provision_wii_sd.ps1
-# auto-selects and config.json's paths.texturepack points at on the live card.
-SD_PACK_SUBDIR = Path("apps") / "cavex-recrafted" / "texturepacks" / "beta-1.7.3"
+# sd:/apps/cavex-recrafted/texturepacks/Beta-1.7.3 -- matches the in-game
+# importer and PC Pack Helper canonical folder casing.
+SD_PACK_SUBDIR = Path("apps") / "cavex-recrafted" / "texturepacks" / "Beta-1.7.3"
 
 # The project's documented oracle record for a genuine b1.7.3.jar
 # (docs/ship_distribution_plan_2026-08-17.md, Track 2 step 4). INFORMATIONAL
@@ -1220,7 +1220,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              help="write the pack directly into this directory")
     dest_group.add_argument("--sd", type=Path,
                              help="an SD card drive/mount; writes into "
-                                  "<sd>/apps/cavex-recrafted/texturepacks/beta-1.7.3/")
+                                  "<sd>/apps/cavex-recrafted/texturepacks/Beta-1.7.3/")
     p.add_argument("--dry-run", action="store_true",
                     help="report what would happen; write nothing")
     p.add_argument("--manifest", action="store_true",

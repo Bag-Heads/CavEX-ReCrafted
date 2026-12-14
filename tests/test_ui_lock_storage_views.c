@@ -107,6 +107,7 @@ static const char* section = "?";
 struct quad {
 	const struct tex_gfx* tex;
 	bool textured;
+	enum gfx_blend blend;
 	int x, y, w, h;
 	uint8_t r, g, b; /* the first vertex colour (section I) */
 };
@@ -118,6 +119,7 @@ struct drawn_item {
 static struct drawn_item items_drawn[256];
 static int nitems;
 static bool recording, tex_on = true;
+static enum gfx_blend blend_now = MODE_BLEND;
 static const struct tex_gfx* bound;
 static struct input_player_frame frames[2];
 static int frame_w = 640, frame_h = 480;
@@ -164,7 +166,7 @@ static void digest_item(const struct item_data* item, int x, int y, int size, in
 
 void __wrap_gfx_bind_texture(struct tex_gfx* t) { bound = t; digest_bind(t); }
 void __wrap_gfx_texture(bool enabled) { tex_on = enabled; if(digesting) dmix_int(enabled ? 301 : 300); }
-void __wrap_gfx_blending(enum gfx_blend mode) { if(digesting) dmix_int(400 + (int)mode); }
+void __wrap_gfx_blending(enum gfx_blend mode) { blend_now = mode; if(digesting) dmix_int(400 + (int)mode); }
 void __wrap_gfx_alpha_test(bool enabled) { (void)enabled; }
 void __wrap_gfx_draw_quads(size_t n, const int16_t* v, const uint8_t* c,
 						   const uint16_t* uv) {
@@ -179,7 +181,7 @@ void __wrap_gfx_draw_quads(size_t n, const int16_t* v, const uint8_t* c,
 		if(v[3 * k + 1] < miny) miny = v[3 * k + 1];
 		if(v[3 * k + 1] > maxy) maxy = v[3 * k + 1];
 	}
-	quads[nquads++] = (struct quad) {bound, tex_on, minx, miny, maxx - minx,
+	quads[nquads++] = (struct quad) {bound, tex_on, blend_now, minx, miny, maxx - minx,
 									 maxy - miny, c ? c[0] : 0, c ? c[1] : 0, c ? c[2] : 0};
 }
 static void item_note(struct item_data* item, int x, int y, int size) {
@@ -353,7 +355,9 @@ static size_t focus_wire(const struct container_compact* v) {
 }
 static bool step_in(struct container_compact* v, struct window_container* wc,
 					struct capture* c, struct container_input in) {
-	return container_compact_step(v, wc, 7, &in, .016F, capture_send, c);
+	uint8_t win = wc->type == WINDOW_TYPE_FURNACE ? WINDOWC_FURNACE
+		: wc->slot_count == 90 ? WINDOWC_IRON_CHEST : WINDOWC_CHEST;
+	return container_compact_step(v, wc, win, &in, .016F, capture_send, c);
 }
 static void press_dir(struct container_compact* v, struct window_container* wc, int dir) {
 	struct capture c = {0};
@@ -1506,7 +1510,12 @@ static void test_isabella_ink(void) {
  * pack art's own colour (it was tinted 66/255).
  * Full-screen storage digests (chest, Large Chest 1 / 2, furnace, dispenser at
  * 640 then 802), old: 0xf30a326e 0x6b1d254b 0x5bf09a1c 0x6ec8e19a 0x7d10b802 0x81a064e1 0x9e349934 0x56580253 0xcec63f8a 0x53728a2e */
-#define DIGEST_D_PINS 	{0x188310ce, 0x2569f2db, 0xd191adac, 0x61cbe5ea, 0x1db85d22, 	 0x4680e181, 0x2d235dc4, 0x4f4a09c3, 0x3ba185ca, 0x8d439f8e}
+/* Milestone 2 #66 (2026-12-04, maintainer: "Wire up and polish existing source/item/inventory_sort.c")
+ * re-pinned BY DESIGN: wooden single & large chests now render the non-overlapping Sort entry
+ * button in the header; furnace (indices 3, 8) and dispenser (indices 4, 9) are byte-identical.
+ * old -> new (wooden chests only): 0x188310ce->0x2a14915b, 0x2569f2db->0x3a3b6fd6,
+ * 0xd191adac->0xe2428561, 0x4680e181->0xc619f2a4, 0x2d235dc4->0x0778ff91, 0x4f4a09c3->0x329f7c96 */
+#define DIGEST_D_PINS 	{0x2a14915b, 0x3a3b6fd6, 0xe2428561, 0x61cbe5ea, 0x1db85d22, 	 0xc619f2a4, 0x0778ff91, 0x329f7c96, 0x3ba185ca, 0x8d439f8e}
 #endif
 static void test_digest(void) {
 	section = "D";
@@ -1566,6 +1575,310 @@ static void test_digest(void) {
 	owners_down();
 }
 
+/* ==== U: Sort UI on locked chests & recipe_station inventory ============== */
+static void test_sort_ui(void) {
+	section = "U";
+	owners_up();
+	enum container_row_action got[CONTAINER_ROW_LOCKED_ITEMS];
+	for(int W = 640; W <= 802; W += 162)
+	for(int mode = 0; mode < 3; mode++) /* 0 full, 1 split P1 upper, 2 split P2 lower */
+	for(int k = 0; k < KINDS; k++) {
+		bool full = mode == 0;
+		unsigned owner = mode == 2 ? 1u : 0u;
+		unsigned pane = mode == 1 ? CONTAINER_COMPACT_PANE_UPPER : CONTAINER_COMPACT_PANE_LOWER;
+		int ox = (W - 640) / 2;
+		int b = full ? 0 : pane_b(pane);
+		int pane_y = full || !owner ? 0 : 240;
+		struct container_compact v;
+		struct window_container wc;
+		frame_w = W;
+		frame_h = full ? 480 : 240;
+		if(full) open_kind(&v, &wc, (enum kind)k, W, 480, 0);
+		else open_kind_pane(&v, &wc, (enum kind)k, W, 0, pane);
+		v.menu.sort_owner = &gstate.players[owner];
+		if(k == FURNACE) {
+			CHECK(v.menu.sort_entry_w == 0 && !container_menu_sort_enabled(&v.menu, &wc),
+				  "furnace must not expose Sort UI");
+			windowc_destroy(&wc);
+			continue;
+		}
+		struct gutil_button_bounds box[2] = {{0}}, entry = {0}, popup = {0};
+		assert(container_compact_boxes(&v, box) >= 1);
+		container_menu_sort_entry_bounds(&v.menu, &wc, 0, 0, &entry);
+		CHECK(entry.width > 0 && entry.height > 0, "chest Sort entry empty");
+		/* Entry stays inside box[0] header, clear of title, tabs and every slot. */
+		CHECK(entry.x >= box[0].x + 4 && entry.x + entry.width <= box[0].x + box[0].width - 4
+			  && entry.y >= box[0].y + 2 && entry.y + entry.height <= box[0].y + (full ? 34 : 20),
+			  "%s mode %d w%d: Sort entry %d,%d %dx%d leaves box[0] header",
+			  kind_name[k], mode, W, entry.x, entry.y, entry.width, entry.height);
+		struct rect er = {entry.x, entry.y, entry.width, entry.height};
+		int title_x = box[0].x + (full ? 16 : 9);
+		int title_y = box[0].y + (full ? 12 : 5);
+		int title_sz = full ? 16 : 14;
+		struct rect tr = {title_x, title_y, gutil_font_width(k == LARGE ? "Large Chest" : "Chest", title_sz), title_sz};
+		CHECK(!overlap(er, tr), "%s mode %d: Sort entry overlaps title", kind_name[k], mode);
+		if(k == LARGE) {
+			struct menu_tab_strip s = strip_of(&v);
+			for(int t = 0; t < s.count; t++) {
+				struct rect tabr = {s.tabs[t].x, s.tabs[t].y, s.tabs[t].w, s.tabs[t].h};
+				CHECK(!overlap(er, tabr), "%s mode %d: Sort entry overlaps tab %d", kind_name[k], mode, t);
+			}
+		}
+		for(size_t d = 0; d < v.count; d++) {
+			int e = container_slot_extent(&v.menu, &v.slots[d]);
+			struct rect sr = {v.slots[d].x, v.slots[d].y, e, e};
+			CHECK(!overlap(er, sr), "%s mode %d: Sort entry overlaps slot %u", kind_name[k], mode, (unsigned)d);
+		}
+		/* Control hit-test and Card 02 settled-pointer rule on Sort entry. */
+		float sx = entry.x + entry.width * 0.5F, sy = entry.y + entry.height * 0.5F;
+		CHECK(container_compact_control_at(&v, false, &frames[owner], sx, sy, got) == CONTAINER_COMPACT_CONTROL_SORT,
+			  "%s mode %d: pointer on Sort entry did not hit CONTROL_SORT", kind_name[k], mode);
+		struct capture c = {0};
+		struct container_input on_sort = ptr_at(sx, sy);
+		step_in(&v, &wc, &c, press(on_sort, 0)); /* arrival frame: must NOT open */
+		CHECK(!v.menu.sort_open && !c.clicks, "%s mode %d: arrival-frame A opened Sort", kind_name[k], mode);
+		step_in(&v, &wc, &c, on_sort); /* rested one full frame */
+		step_in(&v, &wc, &c, press(on_sort, 0)); /* fresh A: opens Sort */
+		CHECK(v.menu.sort_open && !c.clicks, "%s mode %d: rested A on Sort did not open popup", kind_name[k], mode);
+		/* Popup stays inside safe columns and above hearts (full) / hint row (split). */
+		container_menu_sort_popup_bounds(&v.menu, &wc, 0, 0, W, full ? 480 : 240, &popup);
+		CHECK(popup.x >= ox + 32 && popup.x + popup.width <= ox + 608,
+			  "%s mode %d w%d: Sort popup x %d..%d leaves safe margins", kind_name[k], mode, W, popup.x, popup.x + popup.width);
+		if(full) {
+			struct screen_ingame_hud_layout H;
+			screen_ingame_hud_layout(W, 480, &H);
+			CHECK(popup.y >= MENU_SAFE_OUTER_Y && popup.y + popup.height <= H.hearts.y,
+				  "%s full: Sort popup y %d..%d covers HUD hearts (%d)", kind_name[k], popup.y, popup.y + popup.height, H.hearts.y);
+		} else {
+			struct gutil_button_bounds band = container_compact_split20_band(&v);
+			CHECK(popup.y >= b && popup.y + popup.height <= band.y,
+				  "%s split: Sort popup y %d..%d covers hint band (%d)", kind_name[k], popup.y, popup.y + popup.height, band.y);
+		}
+		/* Render while sort_open: zero widget quads in split, popup inside safe area,
+		 * blending restored to MODE_BLEND (never leaked MODE_OFF into font/glyphs/caller),
+		 * and every modal button fits strictly inside the card inner panel (6 px bevel). */
+		blend_now = MODE_BLEND;
+		render_at(&v, &wc, owner, 0, pane_y);
+		CHECK(blend_now == MODE_BLEND,
+			  "%s mode %d: Sort modal leaked gfx_blending(MODE_OFF) to caller", kind_name[k], mode);
+		{
+			int modal_unblended = 0;
+			int max_modal_btn_bottom = 0;
+			int py0 = popup.y + pane_y;
+			int want_btn_h = full ? 28 : 24;
+			for(int q = 0; q < nquads; q++) {
+				if(quads[q].textured
+				   && (quads[q].tex == &texture_font
+					   || quads[q].tex == &texture_controls
+					   || quads[q].tex == &texture_approved_controls)
+				   && quads[q].x >= popup.x && quads[q].x + quads[q].w <= popup.x + popup.width
+				   && quads[q].y >= py0 && quads[q].y + quads[q].h <= py0 + popup.height
+				   && quads[q].blend != MODE_BLEND)
+					modal_unblended++;
+				if(!quads[q].textured && quads[q].h == want_btn_h
+				   && quads[q].x >= popup.x && quads[q].x + quads[q].w <= popup.x + popup.width
+				   && quads[q].y >= py0 && quads[q].y + quads[q].h > max_modal_btn_bottom)
+					max_modal_btn_bottom = quads[q].y + quads[q].h;
+			}
+			CHECK(modal_unblended == 0,
+				  "%s mode %d: %d Sort modal font/glyph quads rendered with blending OFF",
+				  kind_name[k], mode, modal_unblended);
+			CHECK(max_modal_btn_bottom > 0,
+				  "%s mode %d: expected Sort modal action button quads (h=%d)",
+				  kind_name[k], mode, want_btn_h);
+			if(max_modal_btn_bottom > 0)
+				CHECK(max_modal_btn_bottom <= py0 + popup.height - 6,
+					  "%s mode %d: Sort button bottom %d clips into card bottom bevel (inner max %d)",
+					  kind_name[k], mode, max_modal_btn_bottom, py0 + popup.height - 6);
+		}
+		if(!full) {
+			int widgets = 0;
+			for(int q = 0; q < nquads; q++)
+				if(quads[q].textured && quads[q].tex == &texture_gui_widgets) widgets++;
+			CHECK(widgets == 0, "%s split sort_open: %d unexpected widget quads", kind_name[k], widgets);
+		}
+		/* Close dismisses Sort popup without closing the chest. */
+		CHECK(!step_in(&v, &wc, &c, (struct container_input) {.close = true}) && !v.menu.sort_open && !c.closes,
+			  "%s mode %d: Close did not dismiss Sort popup cleanly", kind_name[k], mode);
+		/* Wiimote IR + D-pad lockout/focus-trap & Card 02 negative regression checks:
+		 * (1) Left/Right escapes sort_focus symmetrically without dropping/double-stepping.
+		 * (2) Pointer loss while sort_focus clears sort_focus (chest + station).
+		 * (3) Arrival-frame click off-Sort while sort_focus does NOT open Sort.
+		 * (4) Stationary Wiimote IR off Sort + D-pad Up -> D-pad A opens Sort.
+		 * (5) Inside open modal: arrival-frame click, loss-frame click while !pointer_owner,
+		 *     and clicking visibly hovered Back while !pointer_owner NEVER execute Apply;
+		 *     settled click on Back closes; D-pad Down + A off all targets applies Sort. */
+		if(W == 640 && mode == 0 && k == SINGLE) {
+			struct container_input idle = {0};
+			struct container_input up = {.up = true};
+			struct container_input ir_off = ptr_at(10.0F, 10.0F);
+			struct container_input ir_right = ir_off; ir_right.right = true;
+			struct container_input ir_up = ir_off; ir_up.up = true;
+			struct container_input ir_down = ir_off; ir_down.down = true;
+			struct container_input ir_pick = ir_off; ir_pick.pick = true;
+			struct entity dummy_body = {0};
+			struct client_session sort_sess = {.local_player = &dummy_body, .visible_window = WINDOWC_CHEST};
+			sort_sess.windows[WINDOWC_CHEST] = &wc;
+			v.menu.sort_owner = &sort_sess;
+			windowc_get_latest(&wc)->items[2] = (struct item_data){.id = 1, .count = 4};
+			/* (1) Left/Right escapes Sort focus cleanly without moving selected slot. */
+			v.menu.sort_focus = false;
+			focus_set(&v, 0);
+			step_in(&v, &wc, &c, ir_off);
+			step_in(&v, &wc, &c, ir_up);
+			CHECK(v.menu.sort_focus && !v.menu.sort_open,
+				  "Wiimote IR + D-pad: Up from top row reaches Sort focus");
+			size_t sel_before = v.menu.selected;
+			step_in(&v, &wc, &c, ir_right);
+			CHECK(!v.menu.sort_focus && v.menu.selected == sel_before,
+				  "Wiimote IR + D-pad: Right escapes Sort focus cleanly (no trap/double-step)");
+			/* (2) Pointer loss while sort_focus clears sort_focus on chest. */
+			step_in(&v, &wc, &c, ir_off);
+			step_in(&v, &wc, &c, ir_up);
+			CHECK(v.menu.sort_focus, "Wiimote IR + D-pad: re-focused Sort for loss check");
+			step_in(&v, &wc, &c, idle); /* pointer valid -> invalid */
+			CHECK(!v.menu.sort_focus,
+				  "Card 02 Rule 4: pointer loss clears chest sort_focus");
+			/* (3) Arrival-frame click off-Sort while sort_focus must NOT open Sort. */
+			step_in(&v, &wc, &c, up); /* pointerless D-pad focus Sort */
+			CHECK(v.menu.sort_focus && !v.menu.sort_open, "pointerless D-pad reached Sort");
+			step_in(&v, &wc, &c, ir_pick); /* pointer arrives + A in same frame */
+			CHECK(!v.menu.sort_open,
+				  "Card 02 Rule 2: arrival-frame click off-Sort must NOT open Sort");
+			/* (4) Stationary IR off Sort + D-pad Up -> D-pad A opens Sort. */
+			focus_set(&v, 0);
+			step_in(&v, &wc, &c, ir_off);
+			step_in(&v, &wc, &c, ir_up);
+			CHECK(v.menu.sort_focus, "Wiimote IR + D-pad: re-focused Sort");
+			step_in(&v, &wc, &c, ir_off);
+			step_in(&v, &wc, &c, ir_pick);
+			CHECK(v.menu.sort_open,
+				  "Wiimote IR + D-pad: A opens Sort while IR pointer is stationary off Sort");
+			/* (5a) Loss-frame click inside open modal while !pointer_owner must NOT apply. */
+			step_in(&v, &wc, &c, ir_down); /* !pointer_owner, settle_valid=true */
+			CHECK(v.menu.sort_operation == 1u,
+				  "Wiimote IR + D-pad: Down selects sort option 1");
+			step_in(&v, &wc, &c, (struct container_input) {.pick = true}); /* pointer lost + A */
+			CHECK(v.menu.sort_open && wc.sort.status == WINDOW_SORT_IDLE,
+				  "Card 02 Rule 4: loss-frame click inside Sort modal must NOT apply");
+			/* (5b) Arrival-frame click inside open modal must NOT apply. */
+			step_in(&v, &wc, &c, idle);
+			step_in(&v, &wc, &c, ir_pick); /* pointer arrives + A */
+			CHECK(v.menu.sort_open && wc.sort.status == WINDOW_SORT_IDLE,
+				  "Card 02 Rule 2: arrival-frame click inside Sort modal must NOT apply");
+			/* (5c) Clicking visibly hovered Back while !pointer_owner NEVER applies,
+			 *      and settled click on Back closes the modal cleanly. */
+			float back_x = popup.x + popup.width * 0.62F;
+			float back_y = popup.y + 180.0F + 14.0F; /* full modal btn_y = popup.y + 180, h = 28 */
+			struct container_input on_back = ptr_at(back_x, back_y);
+			struct container_input on_back_pick = on_back; on_back_pick.pick = true;
+			step_in(&v, &wc, &c, on_back); /* settle on Back */
+			step_in(&v, &wc, &c, (struct container_input) {.pointer_valid = true,
+				.pointer_x = back_x, .pointer_y = back_y, .down = true}); /* !pointer_owner on Back */
+			step_in(&v, &wc, &c, on_back); /* settle on Back with A up */
+			step_in(&v, &wc, &c, on_back_pick); /* click highlighted Back */
+			CHECK(!v.menu.sort_open && wc.sort.status == WINDOW_SORT_IDLE,
+				  "Card 02 Rule 1: clicking hovered Back while !pointer_owner closes via Back, never Apply");
+			/* (5d) Reopen and verify stationary IR off all targets + D-pad Down + A applies Sort. */
+			focus_set(&v, 0);
+			step_in(&v, &wc, &c, ir_off);
+			step_in(&v, &wc, &c, ir_up);
+			step_in(&v, &wc, &c, ir_off);
+			step_in(&v, &wc, &c, ir_pick);
+			CHECK(v.menu.sort_open, "Wiimote IR + D-pad: reopened Sort for apply check");
+			step_in(&v, &wc, &c, ir_down);
+			step_in(&v, &wc, &c, ir_off);
+			step_in(&v, &wc, &c, ir_pick);
+			CHECK(!v.menu.sort_open && wc.sort.status != WINDOW_SORT_IDLE,
+				  "Wiimote IR + D-pad: A applies Sort while IR pointer is stationary off all modal targets");
+			v.menu.sort_owner = NULL;
+			wc.sort.status = WINDOW_SORT_IDLE;
+		}
+		windowc_destroy(&wc);
+	}
+	/* Local minecart chest (WINDOWC_MINECART_CHEST) disables Sort UI. */
+	{
+		struct container_compact mc;
+		struct window_container wc;
+		open_kind(&mc, &wc, SINGLE, 640, 480, 0);
+		focus_set(&mc, 0);
+		struct capture c = {0};
+		container_compact_step(&mc, &wc, WINDOWC_MINECART_CHEST,
+			&(struct container_input) {.up = true}, .016F, capture_send, &c);
+		CHECK(mc.menu.sort_disabled && !mc.menu.sort_focus && !mc.menu.sort_open,
+			  "local minecart chest must exclude Sort UI");
+		windowc_destroy(&wc);
+	}
+	/* recipe_station Inventory Sort bounds: zero overlap full + split (upper/lower). */
+	{
+		struct window_container inv_wc;
+		assert(windowc_create(&inv_wc, WINDOW_TYPE_INVENTORY, INVENTORY_SIZE));
+		for(int W = 640; W <= 802; W += 162)
+		for(int mode = 0; mode < 3; mode++) {
+			bool full = mode == 0;
+			unsigned pane = mode == 1 ? 1u : 0u;
+			int ox = (W - 640) / 2;
+			int H = full ? 480 : 240;
+			struct container_menu m = {0};
+			container_menu_sort_station_layout(&m, W, H, pane, &inv_wc);
+			struct gutil_button_bounds entry = {0}, popup = {0};
+			container_menu_sort_entry_bounds(&m, &inv_wc, 0, 0, &entry);
+			container_menu_sort_popup_bounds(&m, &inv_wc, 0, 0, W, H, &popup);
+			CHECK(entry.width > 0 && entry.height > 0, "station inv mode %d: empty Sort entry", mode);
+			CHECK(popup.x >= ox + 32 && popup.x + popup.width <= ox + 608,
+				  "station inv mode %d w%d: Sort popup leaves safe width", mode, W);
+			if(full) {
+				struct rect er = {entry.x, entry.y, entry.width, entry.height};
+				struct rect title_r = {ox + 301, 70, 292, 28};
+				struct rect craft_lbl = {ox + 423, 113, gutil_font_width("Crafting", 16), 16};
+				struct rect output = {ox + 557, 162, 36, 36};
+				struct rect portrait = {ox + 336, 110, 70, 120};
+				CHECK(!overlap(er, title_r) && !overlap(er, craft_lbl)
+					  && !overlap(er, output) && !overlap(er, portrait),
+					  "station inv full w%d: Sort entry overlaps station UI", W);
+				struct screen_ingame_hud_layout hud;
+				screen_ingame_hud_layout(W, 480, &hud);
+				CHECK(popup.y >= MENU_SAFE_OUTER_Y && popup.y + popup.height <= hud.hearts.y,
+					  "station inv full: Sort popup covers HUD hearts");
+			} else {
+				int dy = pane == 1u ? 12 : 0;
+				int b = pane == 1u ? 24 : 12;
+				struct rect er = {entry.x, entry.y, entry.width, entry.height};
+				struct rect inv_lbl = {ox + 333, dy + 27, gutil_font_width("Inventory", 14), 14};
+				struct rect bag = {ox + 331, dy + 42, 270, 90};
+				CHECK(!overlap(er, inv_lbl) && !overlap(er, bag)
+					  && entry.x >= ox + 289 && entry.x + entry.width <= ox + 608,
+					  "station inv split mode %d w%d: Sort entry overlaps title/bag", mode, W);
+				CHECK(popup.y >= b && popup.y + popup.height <= b + 176,
+					  "station inv split mode %d: Sort popup covers hint band", mode);
+			}
+		}
+		/* container_menu_sort_station_step: pointer loss clears sort_focus cleanly. */
+		{
+			struct container_menu sm = {0};
+			struct container_slot dummy_slots[1] = {{0, 0, INVENTORY_SLOT_MAIN, 30}};
+			struct capture sc = {0};
+			bool sf = false;
+			container_menu_sort_station_layout(&sm, 640, 480, 0u, &inv_wc);
+			struct gutil_button_bounds se = {0};
+			container_menu_sort_entry_bounds(&sm, &inv_wc, 0, 0, &se);
+			struct container_input on_se = ptr_at(se.x + se.width * 0.5F, se.y + se.height * 0.5F);
+			container_menu_sort_station_step(&sm, NULL, dummy_slots, 1, 640, 480, 0u,
+				&inv_wc, WINDOWC_INVENTORY, &on_se, .016F, capture_send, &sc, &sf);
+			CHECK(sm.sort_focus, "station Sort: pointer hover sets sort_focus");
+			struct container_input lost = {0};
+			container_menu_sort_station_step(&sm, NULL, dummy_slots, 1, 640, 480, 0u,
+				&inv_wc, WINDOWC_INVENTORY, &lost, .016F, capture_send, &sc, &sf);
+			CHECK(!sm.sort_focus, "station Sort: pointer loss clears sort_focus");
+		}
+		windowc_destroy(&inv_wc);
+	}
+	frame_w = 640;
+	frame_h = 480;
+	owners_down();
+	printf("  U Sort UI: full/split chest & recipe_station inventory entry/popup bounds disjoint, settled pointer, minecart excluded\n");
+}
+
 int main(void) {
 	puts("UI card 15: chests, Large Chest and furnace (one hotbar, Q7 halves)");
 	blocks_init();
@@ -1592,6 +1905,7 @@ int main(void) {
 	RUN("T", test_r20);
 	RUN("W", test_full_words);
 	RUN("I", test_isabella_ink);
+	RUN("U", test_sort_ui);
 	if(failures) {
 		printf("FAIL UI card 15: %d check(s) failed\n", failures);
 		return 1;

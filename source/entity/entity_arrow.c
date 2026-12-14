@@ -424,7 +424,7 @@ static enum monster_damage_result arrow_damage_mob(
 	 * this.shootingEntity as the damage source]. */
 	/* v5: only a genuine player owner is a player target (EntityMob.
 	 * attackEntityFrom:33-38 sets playerToAttack = the ATTACKER = the owner). */
-	if(player_owner && !monster_is_passive(mob->data.monster.id)) {
+	if(player_owner && !s->creative_mode && !monster_is_passive(mob->data.monster.id)) {
 		mob->data.monster.aggro_time = MOB_TARGET_RETENTION_TICKS;
 		mob->data.monster.target_actor = shooter;
 	}

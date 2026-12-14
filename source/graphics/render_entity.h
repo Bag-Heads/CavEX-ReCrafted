@@ -79,6 +79,9 @@ void render_entity_skeleton(mat4 view, float headYawDeg, float bodyYawDeg, int f
 // SKINS: `skin` is tex_player_skin(slot) -- a network player passes the pack
 // skin (PLAYER_SKIN_SLOT_PACK), a local split owner its own profile slot.
 struct tex_gfx;
+bool render_item_is_full_3d(int item_id);
+void render_player_held_item_local(int held_item, bool is_3d_block,
+                                   bool is_full_3d, mat4 out);
 void render_entity_player(mat4 view, float headYawDeg, float bodyYawDeg,
 						  float headPitchDeg, int frame, int held_item,
 						  bool is_sneak, float swing_progress,

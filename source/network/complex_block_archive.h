@@ -93,6 +93,9 @@ bool chest_archive_read_w(const struct te_store* st, string_t path,
 						  enum world_dim dim);
 bool sign_archive_read_w(const struct te_store* st, string_t path,
 						 enum world_dim dim);
+/* X5: 32 KiB setvbuf write-buffer census:
+ * out = [chest_granted, chest_fallback, sign_granted, sign_fallback]. */
+void complex_block_archive_buf_stats(uint32_t out[4]);
 
 #ifdef CAVEWII_COMPLEX_BLOCK_ARCHIVE_TEST
 /* Fail the next archive write after `successful_writes` calls have passed.

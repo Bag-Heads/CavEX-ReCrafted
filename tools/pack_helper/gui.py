@@ -176,11 +176,11 @@ class PackHelper:
         right.columnconfigure(0, weight=1)
         ttk.Label(right, text="Your CavEX location", style="PanelTitle.TLabel").grid(
             row=0, column=0, sticky="w", pady=(0, 8))
-        ttk.Label(right, text="SD card root or PC game folder", style="Panel.TLabel").grid(row=1, column=0, sticky="w")
+        ttk.Label(right, text="SD card / USB drive root or PC game folder", style="Panel.TLabel").grid(row=1, column=0, sticky="w")
         self.register(ttk.Entry(right, textvariable=self.sd)).grid(row=2, column=0, sticky="ew", pady=(6, 6))
         self.register(ttk.Button(right, text="Choose location…", command=self.choose_card)).grid(
             row=3, column=0, sticky="w")
-        ttk.Label(right, text="SD: choose the drive itself (E:\\).\nPC: game and config.json folder.",
+        ttk.Label(right, text="SD / USB: choose the drive itself (E:\\).\nPC: game and config.json folder.",
                   style="PanelMuted.TLabel").grid(row=4, column=0, sticky="w", pady=(6, 12))
         ttk.Separator(right).grid(row=5, column=0, sticky="ew", pady=(0, 10))
         for row, (label, variable) in enumerate((("Selected", self.asset_summary),
@@ -290,7 +290,7 @@ class PackHelper:
             self.audio.set(result)
 
     def choose_card(self):
-        result = filedialog.askdirectory(title="Choose the SD card root or CavEX PC folder")
+        result = filedialog.askdirectory(title="Choose the SD card / USB drive root or CavEX PC folder")
         if result:
             self.sd.set(result)
 
@@ -375,7 +375,7 @@ class PackHelper:
             messagebox.showinfo("Choose assets", "Choose a texture pack, a sounds folder, or both.")
             return
         if not destination:
-            messagebox.showinfo("Choose CavEX", "Choose your SD card's top folder or CavEX PC folder.")
+            messagebox.showinfo("Choose CavEX", "Choose your SD card or USB drive's top folder, or CavEX PC folder.")
             return
         look, select = self.look.get(), self.select.get()
         self.set_status("Checking CavEX and preparing your assets…", "importing")

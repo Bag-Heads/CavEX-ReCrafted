@@ -173,9 +173,12 @@ int container_compact_boxes(const struct container_compact* view,
 #define CONTAINER_COMPACT_CONTROL_ROW 0
 #define CONTAINER_COMPACT_CONTROL_PREV 16
 #define CONTAINER_COMPACT_CONTROL_NEXT 17
+#define CONTAINER_COMPACT_CONTROL_SORT 18
 #define CONTAINER_COMPACT_CONTROL_TAB 32
 struct menu_tab_strip;
 bool container_compact_locked(const struct container_compact* view);
+void container_compact_sort_layout(struct container_compact* view,
+	const struct window_container* wc);
 /* False (and an empty strip) when the view has no strip: not locked, one
  * page, or no box declared. (x, y) = the pane's origin. */
 bool container_compact_tab_strip(const struct container_compact* view, int x,

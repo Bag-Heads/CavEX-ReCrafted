@@ -2833,3 +2833,46 @@ function Invoke-CwSavesSelfTest {
 
     Write-Host "PASS cw_saves_common selftest"
 }
+
+<#
+    Audit 2026-12-07 S4: return the matching boot hex string ONLY when a
+    fetched hang_report*.txt came from a sibling run whose PASS.json explicitly
+    proves profile == "watchdog_inject" AND whose watchdog_dump.txt carries the
+    same boot=<hex>. Scans direct (depth-1) sibling directories under RunsParent
+    only; real hangs from other profiles return $null so they are never deleted
+    or misclassified as injected faults.
+#>
+function Test-CwWatchdogInjectHangReport {
+    param(
+        [string]$HangText,
+        [string]$RunsParent
+    )
+    if([string]::IsNullOrWhiteSpace($HangText) -or [string]::IsNullOrWhiteSpace($RunsParent)) {
+        return $null
+    }
+    if(-not ($HangText -match '\bboot=([0-9a-fA-F]{6,16})\b')) {
+        return $null
+    }
+    $hangBoot = $matches[1]
+    if(-not (Test-Path -LiteralPath $RunsParent -PathType Container)) {
+        return $null
+    }
+    $bootPattern = '\bboot=' + [regex]::Escape($hangBoot) + '\b'
+    foreach($dir in @(Get-ChildItem -LiteralPath $RunsParent -Directory -ErrorAction SilentlyContinue)) {
+        $wdPath = Join-Path $dir.FullName "watchdog_dump.txt"
+        $passPath = Join-Path $dir.FullName "PASS.json"
+        if(-not (Test-Path -LiteralPath $wdPath -PathType Leaf)) { continue }
+        if(-not (Test-Path -LiteralPath $passPath -PathType Leaf)) { continue }
+        try {
+            $passMeta = (Get-Content -Raw -LiteralPath $passPath -ErrorAction Stop) | ConvertFrom-Json
+            if($null -eq $passMeta -or $passMeta.profile -ne "watchdog_inject") { continue }
+            $wdText = Get-Content -Raw -LiteralPath $wdPath -ErrorAction Stop
+            if($wdText -and ($wdText -match $bootPattern)) {
+                return $hangBoot
+            }
+        } catch {
+            continue
+        }
+    }
+    return $null
+}

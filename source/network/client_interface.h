@@ -490,6 +490,9 @@ enum host_respawn_result {
 	HOST_RESPAWN_GAMEPLAY_READY,
 	HOST_RESPAWN_RETRY,
 	HOST_RESPAWN_TERMINAL,
+	/* RESPAWN-SPEEDUPS (B): the provisional target at the host's death (x, z;
+	 * epoch 0), render order only. Appended. */
+	HOST_RESPAWN_HINT,
 };
 
 /* Longest rejection text CRPC_SPLIT_STATE carries, NUL included. Fixed-size and
@@ -605,6 +608,11 @@ struct client_rpc {
 			float rx, ry;
 			uint32_t correction_seq;
 			uint8_t correction_flags;
+			/* HOST_RESPAWN_HINT only: the world the hint is for (server
+			 * world_index + generation), checked against the host's view
+			 * world before the hint may focus anything. */
+			uint8_t hint_world_slot;
+			uint32_t hint_world_generation;
 		} host_respawn;
 		/* IMP-QUIT-UNSAVABLE: CRPC_RETURN_INGAME. Zero (every other sender) =
 		 * a plain refusal. unsaved_chunk = a Save and quit was refused ONLY
@@ -679,6 +687,8 @@ struct client_rpc {
 			/* Authoritative health on GAMEPLAY_READY, including saved zero.
 			 * Install with the body before the death/gameplay pane can open. */
 			short health;
+			/* Authoritative air on GAMEPLAY_READY (s->guest_actor->oxygen). */
+			int16_t oxygen;
 			/* Also GAMEPLAY_READY only: where the server admitted the body.
 			 * The client installs the entity and its camera here before it
 			 * streams its first owned position, so the guest never starts
@@ -1415,6 +1425,18 @@ bool clin_rpc_send_local(const struct client_rpc* call, unsigned recipient,
 /* Nonblocking, generation-tagged guest status/correction and private snapshot
  * route (window items/open/cursor/hotbar/health only, no pooled pointers).
  * False leaves the producer to retry. */
+/* RESPAWN-PREP (Astra r1 #2): a DISPOSABLE send for the respawn hint
+ * (LOCAL_GUEST_RESPAWN_HINT to recipient 1, HOST_RESPAWN_HINT to recipient 0
+ * with generation 0). Never waits, never takes the exhaustion or the
+ * publication-stop path: the hint is DROPPED (and counted) unless nothing is
+ * pending (ring, parked statuses, overflow), no JOIN batch reservation is
+ * held and at least CLIN_RPC_DISPOSABLE_MARGIN + 1 inbox tokens are free --
+ * it takes one and leaves CLIN_RPC_DISPOSABLE_MARGIN for lossless replies.
+ * Server thread, local only. */
+#define CLIN_RPC_DISPOSABLE_MARGIN 2u
+bool clin_rpc_send_disposable(const struct client_rpc* call, unsigned recipient,
+	uint64_t generation);
+uint32_t clin_rpc_disposable_dropped(void);
 bool clin_try_rpc_send_local(const struct client_rpc* call, unsigned recipient,
 	uint64_t generation);
 /* JOIN-BOUND (2026-11-25): admit n guest replies (the types above) as ONE

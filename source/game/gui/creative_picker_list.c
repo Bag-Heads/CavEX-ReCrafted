@@ -41,6 +41,7 @@ static bool picker_technical(int id) {
 		case BLOCK_REDSTONE_TORCH: case BLOCK_REED: case BLOCK_PORTAL:
 		case BLOCK_CAKE: case BLOCK_REDSTONE_REPEATER:
 		case BLOCK_REDSTONE_REPEATER_LIT: case BLOCK_LOCKED_CHEST:
+		case BLOCK_IRON_CHEST: /* non-Beta fork block (maintainer 2026-12-12) */
 			return true;
 		default: return false;
 	}
@@ -84,19 +85,18 @@ static const struct item_data featured[] = {
 };
 #define FEATURED_COUNT (sizeof(featured) / sizeof(featured[0]))
 
-static bool picker_is_featured_id(int id) {
+static bool picker_is_featured_entry(int id, uint16_t durability) {
 	for(size_t k = 0; k < FEATURED_COUNT; k++)
-		if(featured[k].id == id)
+		if(featured[k].id == id && featured[k].durability == durability)
 			return true;
 	return false;
 }
 
 /* Enumerate every entry in display order, invoking `emit` until it returns
  * false. Featured section (predicate-filtered) first, then the ascending-id
- * sweep of everything not already featured; ITEM_DYE expands into its 16
- * damage colors (two of them live in the featured section, so the sweep
- * skips the dye id like any other featured id -- the 14 remaining colors
- * follow the sweep position of id 351 via the explicit expansion below). */
+ * sweep expanding all Beta 1.7.3 metadata/damage variants (logs, leaves,
+ * saplings, wool, slabs, tallgrass/fern, coal/charcoal, dyes) not already
+ * emitted in the featured section. */
 static bool picker_visit(bool (*emit)(void* user, const struct item_data* it),
 						 void* user) {
 	for(size_t k = 0; k < FEATURED_COUNT; k++) {
@@ -110,25 +110,42 @@ static bool picker_visit(bool (*emit)(void* user, const struct item_data* it),
 	for(int id = 1; id < ITEMS_MAX; id++) {
 		if(!picker_includes(id))
 			continue;
-		if(id == ITEM_DYE) {
-			/* all 16 colors, featured ones (4, 15) excluded */
-			for(int dmg = 0; dmg < 16; dmg++) {
-				if(dmg == 4 || dmg == 15)
-					continue;
-				struct item_data it = {.id = ITEM_DYE,
-									   .durability = (uint16_t)dmg,
-									   .count = items[id]->max_stack};
-				if(!emit(user, &it))
-					return false;
-			}
-			continue;
+		int dmg_start = 0, dmg_end = 1;
+		switch(id) {
+			case BLOCK_LOG:
+			case BLOCK_LEAVES:
+			case BLOCK_SAPLING:
+				dmg_start = 0;
+				dmg_end = 3; /* Oak, Spruce, Birch */
+				break;
+			case BLOCK_WOOL:
+			case ITEM_DYE:
+				dmg_start = 0;
+				dmg_end = 16; /* all 16 Beta 1.7.3 colors */
+				break;
+			case BLOCK_SLAB:
+				dmg_start = 0;
+				dmg_end = 4; /* Stone, Sandstone, Wood, Cobblestone */
+				break;
+			case BLOCK_TALL_GRASS:
+				dmg_start = 1;
+				dmg_end = 3; /* Tall Grass (1), Fern (2); Dead Bush is id 32 */
+				break;
+			case ITEM_COAL:
+				dmg_start = 0;
+				dmg_end = 2; /* Coal (0), Charcoal (1) */
+				break;
+			default: break;
 		}
-		if(picker_is_featured_id(id))
-			continue;
-		struct item_data it = {.id = (uint16_t)id,
-							   .count = items[id]->max_stack};
-		if(!emit(user, &it))
-			return false;
+		for(int dmg = dmg_start; dmg < dmg_end; dmg++) {
+			if(picker_is_featured_entry(id, (uint16_t)dmg))
+				continue;
+			struct item_data it = {.id = (uint16_t)id,
+								   .durability = (uint16_t)dmg,
+								   .count = items[id]->max_stack};
+			if(!emit(user, &it))
+				return false;
+		}
 	}
 	return true;
 }

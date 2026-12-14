@@ -89,6 +89,15 @@ static bool cba_test_sync_allowed(void) {
 #define cba_test_sync_allowed() true
 #endif
 
+static uint32_t s_cba_buf_stats[4]; /* chest_ok, chest_fb, sign_ok, sign_fb */
+
+void complex_block_archive_buf_stats(uint32_t out[4]) {
+	if(!out)
+		return;
+	for(size_t i = 0; i < 4; i++)
+		out[i] = __atomic_load_n(&s_cba_buf_stats[i], __ATOMIC_RELAXED);
+}
+
 static bool cba_file_sync(FILE* f) {
 	if(!f || fflush(f) != 0)
 		return false;
@@ -324,6 +333,21 @@ static bool chest_archive_write_impl(const struct te_store* st,
 		string_clear(tmp);
 		return false;
 	}
+	/* Pure-T1: collapse ~86 KiB of Wii 1 KiB BUFSIZ SD writes into 3 writes
+	 * without changing a single output byte, fsync, or atomic rotation step. */
+	char* io_buf = malloc(32768u);
+	if(io_buf && setvbuf(f, io_buf, _IOFBF, 32768u) != 0) {
+		free(io_buf);
+		io_buf = NULL;
+	}
+	if(io_buf) {
+		if(__atomic_add_fetch(&s_cba_buf_stats[0], 1u, __ATOMIC_RELAXED) == 1u)
+			fprintf(stderr, "[cba] chests 32 KiB write buffer granted\n");
+	} else {
+		uint32_t fb = __atomic_add_fetch(&s_cba_buf_stats[1], 1u, __ATOMIC_RELAXED);
+		fprintf(stderr, "[cba] chests 32 KiB write buffer fallback #%u (default stdio)\n",
+				(unsigned)fb);
+	}
 
 	bool ok = fputc(COMPLEX_BLOCK_FORMAT_VERSION, f) != EOF; //format version byte
 
@@ -372,6 +396,7 @@ static bool chest_archive_write_impl(const struct te_store* st,
 		ok = false;
 	if(fclose(f) != 0) // close failure also surfaces here
 		ok = false;
+	free(io_buf);
 
 	if(ok)
 		ok = cba_rotate_into_place(string_get_cstr(final));
@@ -474,6 +499,21 @@ static bool sign_archive_write_impl(const struct te_store* st,
 		string_clear(tmp);
 		return false;
 	}
+	/* Pure-T1: collapse ~20 KiB of Wii 1 KiB BUFSIZ SD writes into 1 write
+	 * without changing a single output byte, fsync, or atomic rotation step. */
+	char* io_buf = malloc(32768u);
+	if(io_buf && setvbuf(f, io_buf, _IOFBF, 32768u) != 0) {
+		free(io_buf);
+		io_buf = NULL;
+	}
+	if(io_buf) {
+		if(__atomic_add_fetch(&s_cba_buf_stats[2], 1u, __ATOMIC_RELAXED) == 1u)
+			fprintf(stderr, "[cba] signs 32 KiB write buffer granted\n");
+	} else {
+		uint32_t fb = __atomic_add_fetch(&s_cba_buf_stats[3], 1u, __ATOMIC_RELAXED);
+		fprintf(stderr, "[cba] signs 32 KiB write buffer fallback #%u (default stdio)\n",
+				(unsigned)fb);
+	}
 
 	bool ok = fputc(0, f) != EOF; //format version byte
 
@@ -511,6 +551,7 @@ static bool sign_archive_write_impl(const struct te_store* st,
 		ok = false;
 	if(fclose(f) != 0)
 		ok = false;
+	free(io_buf);
 
 	if(ok)
 		ok = cba_rotate_into_place(string_get_cstr(final));
@@ -586,28 +627,6 @@ bool sign_archive_read(struct complex_block_pos* pos, char* texts, string_t path
 }
 
 /* ===== A1b world-selected legacy archives ================================ */
-
-static bool cba_table_has_foreign(const struct te_store* st,
-								  enum te_kind kind,
-								  const struct complex_block_pos* pos,
-								  size_t rows) {
-	for(size_t i = 0; i < rows; i++)
-		if(cba_foreign_row(st, kind, pos, i))
-			return true;
-	return false;
-}
-
-static void cba_stamp_all(const struct te_store* st, enum te_kind kind,
-						  struct complex_block_pos* pos, size_t rows) {
-	const struct te_owner_view* o = &st->owners[kind];
-	if(!st->owner_keyed || !o->slot || !o->generation)
-		return;
-	for(size_t i = 0; i < rows; i++) {
-		bool occupied = pos[i].y >= 0; /* free rows are world-neutral {0,0} */
-		o->slot[i] = occupied ? st->owner_slot : 0;
-		o->generation[i] = occupied ? st->owner_generation : 0;
-	}
-}
 
 bool chest_archive_write_w(const struct te_store* st, string_t path,
 						   enum world_dim dim) {

@@ -31,7 +31,7 @@
  *      an in-place server slot update) rebuilds exactly once
  *   A  preview id == name id == the id A sends; one request per A; full
  *      output space refused; denied + timed-out reply; nothing predicted
- *   O  online: Craft sends nothing (disabled), the grid still clicks
+ *   O  online: one-press craft drives lockstep window clicks, ordinary clicks still work
  *   F  stable focus when the list changes under it
  *   N  D-pad: recipe box <-> window box <-> live hotbar crossings
  *   X  the pointer checklist 1-6 at this screen's call sites
@@ -101,6 +101,7 @@
 #include "item/items.h"
 #include "item/recipe.h"
 #include "item/window_container.h"
+#include "network/client_interface.h"
 #include "network/inventory_crafting.h"
 #include "network/server_interface.h"
 #include "platform/gfx.h"
@@ -638,15 +639,63 @@ static void section_o(void) {
 	b->station.slots_focus = false;
 	struct capture c = {0};
 	step(0, false, (struct container_input) {.pick = true}, &c);
-	CHECK(c.crafts == 0 && !b->pending, "online: one-press craft disabled");
-	/* the grid still clicks through ordinary window clicks */
+	CHECK(c.crafts == 0 && b->pending && gstate.players[0].craft_pending,
+		"online: one-press craft initiated via lockstep window clicks");
+	CHECK(c.clicks == 1 && c.last.type == SRPC_WINDOW_CLICK
+		&& c.last.payload.window_click.slot == INVENTORY_SLOT_MAIN
+		&& !c.last.payload.window_click.right_click
+		&& !c.last.payload.window_click.quick_move,
+		"online craft click 1 picked source slot (%u, slot %d)",
+		c.clicks, c.last.payload.window_click.slot);
+	/* Mid-craft input lock: PAGE_SWAP and duplicate A are ignored while pending */
+	step(0, false, (struct container_input) {.page_swap = true}, &c);
+	CHECK(!b->station.slots_focus && c.clicks == 1,
+		"online craft: PAGE_SWAP locked while pending");
+	step(0, false, (struct container_input) {.pick = true}, &c);
+	CHECK(c.clicks == 1, "online craft: no second click sent before ACK");
+	/* ACK click 1 -> click 2 places into grid slot 1 */
+	struct client_rpc ack = {.type = CRPC_WINDOW_TRANSACTION,
+		.payload.window_transaction = {.window = WINDOWC_INVENTORY,
+			.action_id = c.last.payload.window_click.action_id, .accepted = true}};
+	CHECK(client_session_window_reply(&gstate.players[0], &ack), "online craft ack 1");
+	step(0, false, (struct container_input) {0}, &c);
+	CHECK(c.clicks == 2 && c.last.payload.window_click.slot == INVENTORY_SLOT_CRAFTING,
+		"online craft click 2 placed into grid slot 1 (%u, slot %d)",
+		c.clicks, c.last.payload.window_click.slot);
+	/* ACK click 2 -> click 3 left-clicks output slot 0 onto cursor */
+	ack.payload.window_transaction.action_id = c.last.payload.window_click.action_id;
+	CHECK(client_session_window_reply(&gstate.players[0], &ack), "online craft ack 2");
+	step(0, false, (struct container_input) {0}, &c);
+	CHECK(c.clicks == 3 && c.last.payload.window_click.slot == INVENTORY_SLOT_OUTPUT
+		&& !c.last.payload.window_click.quick_move,
+		"online craft click 3 left-clicked output slot 0 (%u)", c.clicks);
+	/* ACK click 3 -> click 4 places cursor output into hotbar slot */
+	ack.payload.window_transaction.action_id = c.last.payload.window_click.action_id;
+	CHECK(client_session_window_reply(&gstate.players[0], &ack), "online craft ack 3");
+	step(0, false, (struct container_input) {0}, &c);
+	CHECK(c.clicks == 4 && c.last.payload.window_click.slot == INVENTORY_SLOT_HOTBAR,
+		"online craft click 4 placed output into hotbar (%u)", c.clicks);
+	/* ACK click 4 -> craft completes with 4 planks */
+	ack.payload.window_transaction.action_id = c.last.payload.window_click.action_id;
+	CHECK(client_session_window_reply(&gstate.players[0], &ack), "online craft ack 4");
+	step(0, false, (struct container_input) {0}, &c);
+	CHECK(!b->pending && !b->has_reason && gstate.players[0].craft_reason == RECIPE_CRAFT_OK,
+		"online craft completed cleanly");
+	unsigned planks = 0;
+	struct inventory* inv = windowc_get_latest(win(0, false));
+	for(size_t k = INVENTORY_SLOT_MAIN; k < INVENTORY_SIZE; k++)
+		if(inv->items[k].id == BLOCK_PLANKS) planks += inv->items[k].count;
+	CHECK(planks == 4, "online craft produced 4 planks (got %u)", planks);
+	/* Ordinary grid/bag clicks still work when not crafting */
+	put(0, false, INVENTORY_SLOT_MAIN, BLOCK_COBBLESTONE, 4);
 	b->station.slots_focus = true;
 	for(size_t k = 0; k < b->station.slot_count; k++)
 		if(b->station.slots[k].slot == INVENTORY_SLOT_MAIN) b->station.menu.selected = k;
 	idle(0, false, 1);
+	unsigned clicks_before = c.clicks;
 	step(0, false, (struct container_input) {.pick = true}, &c);
-	CHECK(c.clicks == 1 && c.last.payload.window_click.slot == INVENTORY_SLOT_MAIN,
-		"online bag click sent %u", c.clicks);
+	CHECK(c.clicks == clicks_before + 1 && c.last.payload.window_click.slot == INVENTORY_SLOT_MAIN,
+		"online bag click sent %u", c.clicks - clicks_before);
 	gstate.remote_session = false;
 }
 
@@ -1667,11 +1716,16 @@ static void section_l(void) {
  * 0x33434604, 0x7bc4a882 -> 0x5895c332, 0x4cf32a91 -> 0x07b566dc,
  * 0x9ad02dd5 -> 0xfdef9102); combined with the design re-pins all six are new:
  * old -> new: 0xcbe21a29 -> 0x8dc8ec34, 0x11c09175 -> 0x9409eab4, 0x7c2923e0 -> 0xb02a1c4d, 0xd6899e67 -> 0xf29a4967, 0xf6086973 -> 0x9d3ca92e, 0xf01b8736 -> 0x1a482c0b */
-#define DIGEST_PIN_0 0x8dc8ec34
-#define DIGEST_PIN_1 0x9409eab4
+/* Milestone 2 #66 (2026-12-04, maintainer: "Wire up and polish existing source/item/inventory_sort.c")
+ * re-pinned BY DESIGN for the three personal inventory (g2) frames only (the
+ * crafting table g3 digests 2, 3, 5 are byte-identical): personal inventory now
+ * renders the non-overlapping Sort entry button above the 2x2 output slot.
+ * old -> new (g2 only): 0x8dc8ec34->0xe3167a6f, 0x9409eab4->0x59a5ccef, 0x9d3ca92e->0xbc5f1335 */
+#define DIGEST_PIN_0 0xe3167a6f
+#define DIGEST_PIN_1 0x59a5ccef
 #define DIGEST_PIN_2 0xb02a1c4d
 #define DIGEST_PIN_3 0xf29a4967
-#define DIGEST_PIN_4 0x9d3ca92e
+#define DIGEST_PIN_4 0xbc5f1335
 #define DIGEST_PIN_5 0x1a482c0b
 
 /* DESIGN-BUILD 11-22 (maintainer ruling 2026-11-22: the 11-20 r20 picks win,

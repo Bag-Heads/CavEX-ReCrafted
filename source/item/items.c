@@ -277,6 +277,22 @@ static const char* const wool_names[16] = {
 static const char* const slab_names[4] = {"Stone Slab", "Sandstone Slab",
 										  "Wooden Slab", "Stone Slab"};
 
+void item_icon_cell(const struct item* item, const struct item_data* stack,
+					uint8_t* cell_x, uint8_t* cell_y) {
+	assert(item && stack && cell_x && cell_y);
+	int icon = item->render_data.item.texture_y * 16
+		+ item->render_data.item.texture_x;
+	if(stack->id == ITEM_DYE) {
+		/* [ItemDye.java:25-29]; C99 / and % truncate toward zero like Java */
+		int damage = (int16_t)stack->durability;
+		int dyed = icon + (damage % 8) * 16 + damage / 8;
+		if(dyed >= 0 && dyed < 256)
+			icon = dyed;
+	}
+	*cell_x = (uint8_t)(icon % 16);
+	*cell_y = (uint8_t)(icon / 16);
+}
+
 const char* item_display_name(const struct item_data* item) {
 	assert(item);
 	struct item* def = item->id < ITEMS_MAX ? items[item->id] : NULL;

@@ -930,12 +930,27 @@ struct hw_anchor_pool_evidence {
 	uint32_t pac[HW_PAC_FIELDS];
 };
 
+/* Live P1-P2 separation telemetry (Milestone 3): opt-in on non-dims split
+ * runs (never emitted beside the dims block, so dims keeps its 200 B spare).
+ * sep_blocks is horizontal Euclidean distance in blocks when both players are
+ * live in the same dimension, -1 otherwise; p0_travel/p1_travel are horizontal
+ * displacement in blocks from each player's spawn or dimension-entry point. */
+struct hw_split_sep_evidence {
+	bool enabled;
+	int32_t sep_blocks;
+	int32_t p0_dim;
+	int32_t p1_dim;
+	uint32_t p0_travel;
+	uint32_t p1_travel;
+};
+
 struct hw_telemetry_heartbeat {
 	struct g9_priority_lease g9_lease; /* ON only; rides the priority heartbeat lane. */
 	struct tps_cpu_evidence cpu;
 	struct hw_split_dims_evidence dims;
 	struct hw_anchor_evidence anchor;
 	struct hw_anchor_pool_evidence pool;
+	struct hw_split_sep_evidence sep;
 	uint32_t tnt_valid, tnt_st, tnt_bits, tnt_primed_left;
 	uint32_t tnt_carved, tnt_pad, tnt_gen, tnt_tick;
 	/* mob_motion_2m fixture verdict (server_local_mob_motion_evidence) and the

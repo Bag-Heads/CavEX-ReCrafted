@@ -1,7 +1,7 @@
 param(
     [string]$PassPath = "",
     [string]$ExpectedRunId = "",
-    [ValidateSet("heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","menus_dwell_creative","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m","")]
+    [ValidateSet("heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","menus_dwell_creative","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m","split_sep_ow_6m","split_sep_nether_6m","split_sep_dual_6m","")]
     [string]$ExpectedProfile = "",
     [string]$ExpectedBuild = "",
     [Alias("cw-vehicle-kind")]
@@ -104,6 +104,9 @@ function Get-MinHeartbeatsForProfile {
         "mp_pause_menu_3m" { return 5 }
         "split_portal_quit_4m" { return 20 }
         "split_dims_6m" { return 300 }
+        "split_sep_ow_6m" { return 200 }
+        "split_sep_nether_6m" { return 200 }
+        "split_sep_dual_6m" { return 200 }
         default { return 1 }
     }
 }

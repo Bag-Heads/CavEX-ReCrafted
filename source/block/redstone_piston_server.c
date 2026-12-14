@@ -137,7 +137,7 @@ static bool ps_power(void* c, int x, int y, int z, int side) {
 /* A1b: the piston server runs on the D4 callback bridge (slot 0), so every
  * lookup/insert is owned by slot 0's instance; another world's same-coordinate
  * moving entry is invisible here and never replaced. D4 swaps this world. */
-static struct piston_moving_owner pmove_owner(const struct server_local* s) {
+static struct piston_moving_owner pmove_owner(struct server_local* s) {
 	return server_world_piston_owner(block_world(s));
 }
 static size_t pmove_find_raw(struct server_local* s, int x, int y, int z) {

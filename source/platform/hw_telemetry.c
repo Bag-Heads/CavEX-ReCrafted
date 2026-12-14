@@ -3737,6 +3737,13 @@ size_t hw_telemetry_format_heartbeat(
 		}
 		off = append_raw(dst, dst_size, off, "}");
 	}
+	if(hb->sep.enabled && !hb->dims.enabled) {
+		off = append_format(dst, dst_size, off - 1,
+			",\"sep_blocks\":%d,\"p0_dim\":%d,\"p1_dim\":%d,"
+			"\"p0_travel\":%u,\"p1_travel\":%u}",
+			(int)hb->sep.sep_blocks, (int)hb->sep.p0_dim, (int)hb->sep.p1_dim,
+			hb->sep.p0_travel, hb->sep.p1_travel);
+	}
 	if(hb->g9p_present) {
 		off = append_raw(dst, dst_size, off - 1, ",\"g9p_v\":1,\"g9p\":[");
 		for(unsigned i = 0; i < 22; i++)

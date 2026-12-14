@@ -310,6 +310,34 @@ static void test_owner_loading_policy(void) {
 	s.guest_active=true;
 	assert(!clin_frame_loading_policy(&s).keep_split
 		&&"a drawable guest requires its bound view");
+	/* Commit 11: host engages its Entering/Leaving the Nether loading pane
+	 * immediately on CRPC_TRANSFER_HOLD (host_held=true) before CRPC_WORLD_RESET
+	 * sets host_pending/screen_load_world, matching P2's guest_held behavior.
+	 * Death screen still takes priority if P1 died right as the hold arrived. */
+	{
+		struct clin_frame_loading_state hh={
+			.payloads=true,.guest_view_bound=true,
+			.guest_bound=true,.guest_attached=true,
+			.guest_active=true,.guest_established=true,
+			.host_transfer_episode=true,.host_held=true,
+			.host_pending=false,.host_loading_screen=false,
+			.host_ingame_screen=true,.host_loaded=true,
+			.host_active=false,.host_established=true,
+		};
+		struct clin_frame_loading_policy hp=clin_frame_loading_policy(&hh);
+		assert(hp.keep_split&&!hp.draw_view[0]&&hp.draw_view[1]
+			&&!hp.host_continues&&hp.guest_continues
+			&&"host_held engages P1 loading pane before CRPC_WORLD_RESET");
+		hh.host_ingame_screen=false;
+		hh.host_death_screen=false;
+		hp=clin_frame_loading_policy(&hh);
+		assert(!hp.keep_split&&hp.draw_view[0]
+			&&"host_held must not blank world behind a non-ingame screen");
+		hh.host_death_screen=true;
+		hp=clin_frame_loading_policy(&hh);
+		assert(!hp.keep_split&&hp.draw_view[0]
+			&&"host_held must not cover P1 death screen");
+	}
 	/* An initial guest join has no accepted transfer BEGIN. A rapid BEGIN +
 	 * END can drain before one frame; its identity must survive the idle gap
 	 * while the old guest body has been released and READY has not arrived. */
@@ -325,8 +353,12 @@ static void test_owner_loading_policy(void) {
 	hold.payload.transfer_hold.actor_generation=77;
 	hold.payload.transfer_hold.request_id=42;
 	hold.payload.transfer_hold.begin=true;
+	snprintf(guest->hud_message, sizeof(guest->hud_message), "Stale P2 toast");
+	guest->hud_message_protected=false;
 	clin_process(&hold);
 	assert(clin_transfer_actor_held(1)&&clin_transfer_actor_request_id(1)==42);
+	assert(guest->hud_message[0]=='\0'
+		&&"CRPC_TRANSFER_HOLD begin clears stale guest hud_message");
 	hold.payload.transfer_hold.begin=false;
 	clin_process(&hold);
 	assert(!clin_transfer_actor_held(1)&&clin_transfer_actor_request_id(1)==42);
@@ -337,7 +369,11 @@ static void test_owner_loading_policy(void) {
 	host_hold.payload.transfer_hold.actor_slot=0;
 	host_hold.payload.transfer_hold.request_id=43;
 	host_hold.payload.transfer_hold.begin=true;
+	snprintf(gstate.players[0].hud_message, sizeof(gstate.players[0].hud_message), "Stale P1 toast");
+	gstate.players[0].hud_message_protected=false;
 	clin_process(&host_hold);
+	assert(gstate.players[0].hud_message[0]=='\0'
+		&&"CRPC_TRANSFER_HOLD begin clears stale host hud_message");
 	host_hold.payload.transfer_hold.begin=false;
 	clin_process(&host_hold);
 	assert(!clin_transfer_actor_held(0)&&clin_transfer_actor_request_id(0)==43);
@@ -760,6 +796,100 @@ static void test_masked_guest_clears_real_render_list(void) {
 	puts("PASS masked guest: real intrusive render list cleared before real build; prior GPU token drains");
 }
 
+static void test_transfer_hud_rules(void) {
+	flag(true);
+	gstate.remote_session = false;
+	world_reset(0, 300);
+
+	/* 1. Protected HUD notice survives CRPC_TRANSFER_HOLD(begin=true) and
+	 *    local portal CRPC_WORLD_RESET(local_entity=0). */
+	struct client_rpc hh = {.type = CRPC_TRANSFER_HOLD,
+		.payload.transfer_hold = {.actor_slot = 0, .request_id = 100, .begin = true}};
+	snprintf(gstate.players[0].hud_message, sizeof(gstate.players[0].hud_message),
+		"Protected host notice");
+	gstate.players[0].hud_message_protected = true;
+	clin_process(&hh);
+	assert(strcmp(gstate.players[0].hud_message, "Protected host notice") == 0
+		&& "protected host hud_message survives CRPC_TRANSFER_HOLD");
+
+	/* 2. Local portal CRPC_WORLD_RESET (local_entity == 0) while held clears
+	 *    stale unprotected host hud_message. */
+	snprintf(gstate.players[0].hud_message, sizeof(gstate.players[0].hud_message),
+		"Stale pre-portal host toast");
+	gstate.players[0].hud_message_protected = false;
+	clin_process(&(struct client_rpc) {.type = CRPC_WORLD_RESET,
+		.payload.world_reset = {.dimension = WORLD_DIM_NETHER,
+			.local_entity = 0, .world_index = 1, .world_generation = 301}});
+	assert(gstate.players[0].hud_message[0] == '\0'
+		&& "local portal CRPC_WORLD_RESET (local_entity=0) clears stale host toast while held");
+
+	/* End P1's transfer hold: clin_transfer_actor_request_id(0) stays 100! */
+	hh.payload.transfer_hold.begin = false;
+	clin_process(&hh);
+	gstate.players[0].current_screen = &screen_ingame;
+	gstate.world_loaded = true;
+	gstate.world_switch_pending = false;
+	struct entity dummy_host = {0};
+	gstate.players[0].local_player = &dummy_host;
+	clin_update(); /* settles s_host_transfer_pane & retires PORTAL_IN */
+	gstate.players[0].local_player = NULL;
+	assert(!clin_transfer_actor_held(0) && clin_transfer_actor_request_id(0) == 100);
+
+	/* 3. Post-portal P1 death-respawn CRPC_WORLD_RESET (local_entity == 0) MUST
+	 *    preserve unprotected "Your home bed was missing or obstructed". */
+	snprintf(gstate.players[0].hud_message, sizeof(gstate.players[0].hud_message),
+		"Your home bed was missing or obstructed");
+	gstate.players[0].hud_message_protected = false;
+	clin_process(&(struct client_rpc) {.type = CRPC_WORLD_RESET,
+		.payload.world_reset = {.dimension = WORLD_DIM_OVERWORLD,
+			.local_entity = 0, .world_index = 0, .world_generation = 302}});
+	assert(strcmp(gstate.players[0].hud_message,
+			"Your home bed was missing or obstructed") == 0
+		&& "P1 bed-obstructed toast survives post-portal death-respawn WORLD_RESET");
+
+	/* 4. Guest (P2) portal CRPC_WORLD_RESET while held clears stale toast,
+	 *    protected toast survives, and post-portal death-respawn preserves
+	 *    unprotected bed-obstructed toast even while request_id(1) != 0. */
+	struct client_session* guest = &gstate.players[1];
+	guest->local_bound = true;
+	guest->local_phase = CLIENT_GUEST_ATTACHED;
+	guest->local_generation = 99;
+	struct client_rpc gh = {.type = CRPC_TRANSFER_HOLD,
+		.payload.transfer_hold = {.actor_slot = 1, .actor_generation = 99,
+			.request_id = 200, .begin = true}};
+	snprintf(guest->hud_message, sizeof(guest->hud_message), "Protected guest notice");
+	guest->hud_message_protected = true;
+	clin_process(&gh);
+	assert(strcmp(guest->hud_message, "Protected guest notice") == 0
+		&& "protected guest hud_message survives CRPC_TRANSFER_HOLD");
+
+	snprintf(guest->hud_message, sizeof(guest->hud_message), "Stale pre-portal guest toast");
+	guest->hud_message_protected = false;
+	clin_process(&(struct client_rpc) {.type = CRPC_WORLD_RESET,
+		.payload.world_reset = {.dimension = WORLD_DIM_NETHER,
+			.world_index = 1, .world_generation = 303,
+			.guest_world = true, .guest_view = 1, .guest_bind_seq = 10}});
+	assert(guest->hud_message[0] == '\0'
+		&& "guest portal CRPC_WORLD_RESET clears stale guest toast while held");
+
+	gh.payload.transfer_hold.begin = false;
+	clin_process(&gh);
+	assert(!clin_transfer_actor_held(1) && clin_transfer_actor_request_id(1) == 200);
+
+	snprintf(guest->hud_message, sizeof(guest->hud_message),
+		"Your home bed was missing or obstructed");
+	guest->hud_message_protected = false;
+	clin_process(&(struct client_rpc) {.type = CRPC_WORLD_RESET,
+		.payload.world_reset = {.dimension = WORLD_DIM_OVERWORLD,
+			.world_index = 0, .world_generation = 302,
+			.guest_world = true, .guest_view = 1, .guest_bind_seq = 11}});
+	assert(strcmp(guest->hud_message,
+			"Your home bed was missing or obstructed") == 0
+		&& "P2 bed-obstructed toast survives post-portal death-respawn WORLD_RESET");
+	guest->local_bound = false;
+	puts("PASS transfer HUD rules: portal reset clears stale toast; protected & bed-obstructed toasts survive");
+}
+
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	blocks_init();
@@ -778,6 +908,7 @@ int main(void) {
 	test_view_atmosphere_owner();
 	test_guest_pose_during_host_transfer();
 	test_owner_loading_policy();
+	test_transfer_hud_rules();
 	flag(false);
 	puts("PASS test_b2_frame_worlds");
 	return 0;

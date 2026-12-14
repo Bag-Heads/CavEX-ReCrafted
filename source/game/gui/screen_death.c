@@ -158,14 +158,54 @@ static void screen_death_reset(struct screen* s, int width, int height) {
 	screen_death_owner_enter(&gstate.players[0]);
 }
 
+/* Motion-gated pointer focus (identical to gutil_menu_pointer_focus, kept
+ * local so standalone screen_death tests that don't link gui_util.c still
+ * link cleanly). */
+static struct gutil_menu_focus death_pointer_focus[CLIENT_LOCAL_PLAYERS];
+
+static bool death_menu_pointer_focus(struct gutil_menu_focus* focus, bool valid,
+									 float x, float y, bool navigating) {
+	if(!valid) {
+		focus->pointer_valid = false;
+		focus->pointer_owner = false;
+		if(navigating)
+			focus->initialized = true;
+		return false;
+	}
+	if(!focus->pointer_valid) {
+		focus->pointer_owner = !focus->initialized;
+		focus->initialized = true;
+		focus->x = x;
+		focus->y = y;
+	}
+	float dx = x - focus->x, dy = y - focus->y;
+	float threshold = GUTIL_MENU_POINTER_JITTER;
+	if(navigating)
+		focus->pointer_owner = false;
+	else if(dx * dx + dy * dy >= threshold * threshold)
+		focus->pointer_owner = true;
+	if(navigating || focus->pointer_owner) {
+		focus->x = x;
+		focus->y = y;
+	}
+	focus->pointer_valid = true;
+	return focus->pointer_owner;
+}
+
 void screen_death_owner_reset(struct client_session* owner) {
-	if(owner) owner->death = (struct death_ui){0};
+	if(owner) {
+		owner->death = (struct death_ui){0};
+		unsigned slot = owner == &gstate.players[1] ? 1u : 0u;
+		death_pointer_focus[slot] = (struct gutil_menu_focus){0};
+	}
 }
 
 void screen_death_owner_enter(struct client_session* owner) {
 	if(!owner || owner->death.active) return;
 	owner->death = (struct death_ui){.active=true,
 		.grace_s=DEATH_GRACE_S, .hold_target=0};
+	unsigned slot = owner == &gstate.players[1] ? 1u : 0u;
+	death_pointer_focus[slot] = (struct gutil_menu_focus){0};
 }
 
 /* Per-button hold requirement in seconds; 0 = the faithful single click. */
@@ -402,6 +442,13 @@ bool screen_death_owner_update(struct client_session* owner, unsigned player,
 	 * Button hit boxes and drawing must use the same dimensions. */
 	struct menu_composition c;
 	death_compose(&c, width, height);
+	bool up=player ? frame&&(frame->pressed[IB_GUI_UP]||frame->pressed[IB_GUI_LEFT])
+		: (input_pressed(IB_GUI_UP)||input_pressed(IB_GUI_LEFT));
+	bool down=player ? frame&&(frame->pressed[IB_GUI_DOWN]||frame->pressed[IB_GUI_RIGHT])
+		: (input_pressed(IB_GUI_DOWN)||input_pressed(IB_GUI_RIGHT));
+	bool navigating = up || down;
+	bool pointer_owner = death_menu_pointer_focus(&death_pointer_focus[player],
+		death->pointer_available, death->pointer_x, death->pointer_y, navigating);
 	int pointer_target=-1;
 	if(death->pointer_available && death->hold_s==0.0F) {
 		for(size_t k = 0; k < c.action_count; k++) {
@@ -409,22 +456,19 @@ bool screen_death_owner_update(struct client_session* owner, unsigned player,
 												 c.actions[k].w,
 												 c.actions[k].h};
 			if(gutil_button_hit(&bounds, death->pointer_x, death->pointer_y)) {
-    pointer_target=(int)k;
-    if(death->selected==(int)k)continue;
-				death->selected = (int)k;
-				/* "Existing scroll on changed selection." */
-				audio_menu_event(MENU_SOUND_FOCUS, time_get());
+				pointer_target=(int)k;
+				if(pointer_owner && death->selected!=(int)k) {
+					death->selected = (int)k;
+					/* "Existing scroll on changed selection." */
+					audio_menu_event(MENU_SOUND_FOCUS, time_get());
+				}
 			}
 		}
 	}
-	bool up=player ? frame&&(frame->pressed[IB_GUI_UP]||frame->pressed[IB_GUI_LEFT])
-		: (input_pressed(IB_GUI_UP)||input_pressed(IB_GUI_LEFT));
 	if(up && death->selected != 0) {
 		death->selected = 0;
 		audio_menu_event(MENU_SOUND_FOCUS, time_get());
 	}
-	bool down=player ? frame&&(frame->pressed[IB_GUI_DOWN]||frame->pressed[IB_GUI_RIGHT])
-		: (input_pressed(IB_GUI_DOWN)||input_pressed(IB_GUI_RIGHT));
 	if(down && death->selected != 1) {
 		death->selected = 1;
 		audio_menu_event(MENU_SOUND_FOCUS, time_get());
@@ -448,13 +492,13 @@ bool screen_death_owner_update(struct client_session* owner, unsigned player,
 		death->hold_s = 0.0f;
 		bool pressed=gate_open&&(player ? frame&&frame->pressed[IB_GUI_CLICK]
 			: input_pressed(IB_GUI_CLICK));
-		if(gate_open && pressed && (!death->pointer_available||pointer_target==death->selected)) {
+		if(gate_open && pressed && (!pointer_owner||pointer_target==death->selected)) {
 			death->click_armed = false;
 			screen_death_activate(owner,player,death->selected);
 		}
 	} else if(gate_open && frame&&frame->down[IB_GUI_CLICK]
   && (death->hold_s>0.0F || ((player?frame->pressed[IB_GUI_CLICK]:input_pressed(IB_GUI_CLICK))
-	      &&(!death->pointer_available||pointer_target==death->selected)))) {
+	      &&(!pointer_owner||pointer_target==death->selected)))) {
 		death->hold_s += dt;
 		if(death->hold_s >= need) {
 			death->hold_s = 0.0f;
@@ -594,7 +638,8 @@ void screen_death_owner_render(struct client_session* owner,unsigned player,
   if(gutil_hint_row_layout(&prompts,vx,vy,vw,vh,!full,GUTIL_HINT_ALIGN_CENTRE,items,2,&row))
    gutil_hint_row_draw(&row);
  }
- screen_notice_compose(c.notice.x,c.notice.y,c.notice.w,c.notice.h,c.notice_in_header);
+ if(player==0)
+  screen_notice_compose(c.notice.x,c.notice.y,c.notice.w,c.notice.h,c.notice_in_header);
  if(death->pointer_available){gfx_bind_texture(&texture_pointer);gutil_texquad_rt_any(death->pointer_x,death->pointer_y,glm_rad(death->pointer_angle),0,0,256,256,48,48);}
 }
 static void screen_death_render2D(struct screen* s,int width,int height){

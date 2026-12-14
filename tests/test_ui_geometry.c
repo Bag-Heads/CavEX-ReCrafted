@@ -3676,39 +3676,46 @@ static void check_chat_feed(void) {
 	texture_gui_widgets.width = texture_gui_widgets.height = 256;
 	recording = true;
 	used = 0;
-	chat_hud_render(&ring, 34, 300, false, 10);
+	chat_hud_render(&ring, CHAT_FEED_X, 300, false, 10);
 	recording = false;
 	trace_x_range(&lo, &hi);
-	assert(lo == 34 && hi == 34 + 330
-		   && "chat feed: the band is not 330 px from the feed's x (bD-fable-chat-feed not built)");
-	assert(chat_hud_feed_x && chat_hud_feed_x(&ring, 640, 10) == 34
-		   && chat_hud_feed_x(&ring, 802, 10) == 81 + 34);
-	/* a long line: its band is the text + 10, and the block moves left only
-	 * as far as that line needs to end on screen */
+	assert(lo == CHAT_FEED_X && hi == CHAT_FEED_X + CHAT_FEED_BAND_MIN
+		   && "chat feed: short line band must match CHAT_FEED_BAND_MIN from left edge");
+	/* Both 4:3 (640) and 16:9 (802) anchor at the left margin CHAT_FEED_X
+	 * (not centred into the 640-px frame, maintainer 2026-12-12). */
+	assert(chat_hud_feed_x && chat_hud_feed_x(&ring, 640, 10) == CHAT_FEED_X
+		   && chat_hud_feed_x(&ring, 802, 10) == CHAT_FEED_X);
+	/* a long line: its band is the text + CHAT_FEED_BAND_PAD at compact
+	 * CHAT_FEED_FONT_PX, and the block moves left only as far as that line
+	 * needs to end on screen (70 'W's = 630 px at 12 px -> 12+4+630 > 640,
+	 * exercising the left-shift clamp on 4:3 while staying at CHAT_FEED_X on 16:9) */
 	char longline[120];
-	memset(longline, 'W', 52);
-	longline[52] = 0;
+	memset(longline, 'W', 70);
+	longline[70] = 0;
 	chat_ring_push(&ring, longline);
-	int tw = gutil_font_width(longline, 8 * GFX_GUI_SCALE);
-	assert(tw > 330 && tw <= 640);
+	int tw = gutil_font_width(longline, CHAT_FEED_FONT_PX);
+	assert(tw > CHAT_FEED_BAND_MIN && tw <= 640);
 	int x640 = chat_hud_feed_x(&ring, 640, 10);
-	assert(x640 == (34 + 4 + tw > 640 ? 640 - tw - 4 : 34) && x640 >= 0);
-	assert(chat_hud_feed_x(&ring, 802, 10) == (115 + 4 + tw > 802 ? 802 - tw - 4 : 115));
+	assert(x640 < CHAT_FEED_X && x640 == 640 - tw - CHAT_FEED_TEXT_DX && x640 >= 0);
+	assert(chat_hud_feed_x(&ring, 802, 10) == CHAT_FEED_X);
 	recording = true;
 	used = 0;
 	chat_hud_render(&ring, x640, 300, false, 10);
 	recording = false;
 	trace_x_range(&lo, &hi);
-	assert(lo == x640 && hi == x640 + tw + 10 && "chat feed: a long line's band is text + 10");
-	/* the open composer's history keeps Beta's fixed strip */
+	assert(lo == x640 && hi == x640 + tw + CHAT_FEED_BAND_PAD
+		   && "chat feed: a long line's band is text + CHAT_FEED_BAND_PAD");
+	/* the open composer's history keeps Beta's fixed strip (at 16 px font) */
+	chat_ring_reset(&ring);
+	chat_ring_push(&ring, "<Steve> hi");
 	recording = true;
 	used = 0;
 	chat_hud_render(&ring, 4, 300, true, 10);
 	recording = false;
 	trace_x_range(&lo, &hi);
 	assert(lo == 4 && hi == 4 + 320 * GFX_GUI_SCALE);
-	puts("PASS chat feed (wave 2): x 34 in the 640 frame, band max(330, text + 10), "
-		 "text 4 px in, long lines stay on screen, the composer keeps Beta's strip");
+	puts("PASS chat feed (2026-12-12): bottom-left CHAT_FEED_X on 4:3 & 16:9, "
+		 "compact 12 px font / 13 px pitch, composer keeps Beta's strip");
 }
 
 static void check_chat_history_clamp(void) {
@@ -3723,18 +3730,15 @@ static void check_chat_history_clamp(void) {
 		texture_gui_widgets.width = texture_gui_widgets.height = 256;
 		recording = true;
 		used = 0;
-		chat_hud_render(&ring, 2 * GFX_GUI_SCALE, base, false, 10);
+		chat_hud_render(&ring, CHAT_FEED_X, base, false, 10);
 		recording = false;
 		int drawn_bottom = trace_lowest_y();
 		assert(drawn_bottom > 0 && "the chat HUD drew nothing to measure");
 		assert(chat_hud_bottom(base) == drawn_bottom
 			   && "chat_hud_bottom does not match what the HUD draws");
-		/* L1: the lowest mark is gutil_text's hard SHADOW, whose offset is
-		 * `scale / 8` (gui_util.c gutil_text_rgba), not a fixed 2 px --
-		 * chat_hud_draw passes scale = 8 * GFX_GUI_SCALE, so the offset is
-		 * GFX_GUI_SCALE and the block's depth is 9 * GFX_GUI_SCALE. */
-		assert(chat_hud_bottom(base) - base == 9 * GFX_GUI_SCALE
-			   && "the history block's depth is not 9 * GUI scale");
+		assert(chat_hud_bottom(base) - base
+				   == CHAT_FEED_FONT_PX + (CHAT_FEED_FONT_PX / 8)
+			   && "the history block's depth matches compact font + shadow");
 		/* A.3's ceiling, and the fact that the SHIPPED anchor already clears
 		 * it -- so the clamp is a guard, not a move. */
 		int limit = H - 88;

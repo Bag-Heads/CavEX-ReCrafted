@@ -347,9 +347,11 @@ static void bis_compose(int width, int height) {
 				bis_add_wrapped(
 					storage_message(
 						"Sounds aren't inside the jar. Copy only .minecraft/resources "
-						"(about 50 MB) to sd:/apps/cavex-recrafted/beta/.minecraft/resources",
+						"(about 50 MB) to sd:/apps/cavex-recrafted/beta/.minecraft/resources "
+						"(or beta/resources, or assets/indexes/pre-1.6.json + assets/objects/).",
 						"Sounds aren't inside the jar. Copy only .minecraft/resources "
-						"(about 50 MB) to usb:/apps/cavex-recrafted/beta/.minecraft/resources"),
+						"(about 50 MB) to usb:/apps/cavex-recrafted/beta/.minecraft/resources "
+						"(or beta/resources, or assets/indexes/pre-1.6.json + assets/objects/)."),
 					text_w, font);
 			/* IMPORT-SAFE: the previous pack is never deleted; say where it is. */
 			if(p->archived[0]) {

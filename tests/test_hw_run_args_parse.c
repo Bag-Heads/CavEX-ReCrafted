@@ -1808,6 +1808,11 @@ static void test_profile_table_pinned(void) {
 		/* GUEST-RESPAWN-PROFILE: two standing bodies on ordinary terrain,
 		 * the ordinary "+new" autoload, driver-owned. */
 		{"split_guest_respawn_3m", 180, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 6, 1},
+		/* Milestone 3: split-screen extreme separation across Overworld, Nether,
+		 * and dual-dimension (all 240 s, seed 12345, real terrain). */
+		{"split_sep_ow_6m",     240, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, -1, 1},
+		{"split_sep_nether_6m", 240, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, -1, 1},
+		{"split_sep_dual_6m",   240, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, -1, 1},
 	};
 	const size_t rows = sizeof table / sizeof *table;
 	struct hw_run_config cfg;

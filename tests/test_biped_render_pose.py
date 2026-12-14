@@ -22,6 +22,8 @@ harness = r'''
 #include "graphics/render_entity_anchor.h"
 #include "graphics/render_biped_swing_pose.h"
 typedef struct { uint8_t u,v,w,h; } UVRect;
+#define ITEMS_MAX 2304
+static void *items[ITEMS_MAX];
 struct tex_gfx { void *data; } texture_creeper;
 static int dl, piece;
 static float limb_swing_amount;

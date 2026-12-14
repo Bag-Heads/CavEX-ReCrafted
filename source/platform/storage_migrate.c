@@ -993,6 +993,39 @@ static bool publish_now(const char* source, const char* destination) {
 	return rename(source, destination) == 0;
 #endif
 }
+static bool replace_file(const char* source, const char* destination, const char* backup) {
+#ifdef _WIN32
+	DWORD error;
+	for(unsigned attempt = 0;; attempt++) {
+		if(MoveFileExA(source, destination,
+			   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+			return true;
+		error = GetLastError();
+		if(attempt == 20 || (error != ERROR_ACCESS_DENIED
+		   && error != ERROR_SHARING_VIOLATION)) break;
+		Sleep(50);
+	}
+	errno = EACCES;
+	(void)backup;
+	return false;
+#else
+	if(rename(source, destination) == 0) return true;
+	/* libfat's rename() cannot replace an existing destination (EEXIST).
+	 * Rotate the existing file to a sibling backup first so a power cut
+	 * never leaves both absent; startup recovers from the backup. */
+	if(!backup || !exists(destination)) return false;
+	if(exists(backup) && remove(backup) != 0) return false;
+	if(rename(destination, backup) != 0) return false;
+	if(rename(source, destination) == 0) {
+		(void)remove(backup);
+		return true;
+	}
+	int error = errno;
+	(void)rename(backup, destination);
+	errno = error;
+	return false;
+#endif
+}
 /* One-time acknowledgements, one small file each under .migration-v1:
  * notice-seen (copied/conflict note) and left-seen (worlds-not-moved note)
  * for complete.txt, and their -late twins for complete-other.txt. */
@@ -1541,13 +1574,44 @@ static bool card_open(const char* path, char view[MPATH]) {
 	 * keeps the disc until card_close(). Not mounted, whichever step failed:
 	 * ours was the last, and the disc is destroyed here, once. */
 	dvmDiscAddUser(disc);
-	/* The partition dvmInit mounted under the plain device name: a card with
-	 * no partition table (start 0), or the table's first entry. */
-	DvmPartInfo part[4]; sec_t start = 0;
-	unsigned count = dvmReadPartitionTable(disc, part, 4, DVM_IDENT_FSTYPE);
-	for(unsigned i = 0; i < count; i++)
-		if(part[i].index == 0 && part[i].fstype && !strcmp(part[i].fstype, "vfat")) start = part[i].start_sector;
-	bool mounted_view = dvmMountVolume(CARD_VIEW, disc, start, "vfat");
+	/* Collect all vfat partitions (not just index 0: dual-partition USB drives
+	 * often have NTFS/WBFS/ESP at index 0 and FAT32 at index 1+). Prefer the
+	 * first vfat partition whose mounted cwv:/apps/cavex-recrafted exists, or
+	 * fall back to the first mountable vfat partition (or sector 0 when there
+	 * is no partition table). */
+	DvmPartInfo part[8];
+	sec_t vfat_starts[8];
+	unsigned vfat_count = 0;
+	unsigned count = dvmReadPartitionTable(disc, part, 8, DVM_IDENT_FSTYPE);
+	for(unsigned i = 0; i < count && i < 8; i++)
+		if(part[i].fstype && !strcmp(part[i].fstype, "vfat"))
+			vfat_starts[vfat_count++] = part[i].start_sector;
+	bool mounted_view = false;
+	if(vfat_count == 0) {
+		mounted_view = dvmMountVolume(CARD_VIEW, disc, 0, "vfat");
+	} else if(vfat_count == 1) {
+		mounted_view = dvmMountVolume(CARD_VIEW, disc, vfat_starts[0], "vfat");
+	} else {
+		bool have_fallback = false;
+		sec_t fallback_start = 0;
+		for(unsigned i = 0; i < vfat_count; i++) {
+			if(!dvmMountVolume(CARD_VIEW, disc, vfat_starts[i], "vfat"))
+				continue;
+			if(!have_fallback) {
+				have_fallback = true;
+				fallback_start = vfat_starts[i];
+			}
+			if(directory(CARD_VIEW ":/apps/cavex-recrafted")) {
+				mounted_view = true;
+				break;
+			}
+			const devoptab_t* probe = GetDeviceOpTab(CARD_VIEW ":/");
+			if(probe && probe->name && !strcmp(probe->name, CARD_VIEW))
+				dvmUnmountVolume(CARD_VIEW ":");
+		}
+		if(!mounted_view && have_fallback)
+			mounted_view = dvmMountVolume(CARD_VIEW, disc, fallback_start, "vfat");
+	}
 	dvmDiscRemoveUser(disc);
 	if(!mounted_view) { errno = EIO; return false; }
 	card_view_mounted = true;
@@ -2180,8 +2244,12 @@ static bool migrate(const char* root, const char* home, const char* other, const
 	}
 	if(!clean_attempts(meta, home)) {
 		if(!completed) goto fail;
-		fprintf(stderr, "[migration] completed; attempt cleanup skipped (errno=%d): %s\n", errno, meta);
-		return true;
+		int cleanup_err = errno;
+		fprintf(stderr, "[migration] completed; attempt cleanup skipped (errno=%d): %s\n", cleanup_err, meta);
+		/* A read-only filesystem cannot run follow-up passes either; for any
+		 * other single-attempt cleanup error, continue so late_pass,
+		 * space_pass, and tutorial bootstrap still run. */
+		if(cleanup_err == EROFS) return true;
 	}
     char diagnostics[MPATH];
     if(!join(diagnostics, home, "diagnostics")) goto fail;
@@ -2199,6 +2267,15 @@ static bool migrate(const char* root, const char* home, const char* other, const
 	 * start of a finished migration with nothing waiting. */
 	uint64_t free_now = 0; bool free_known = false;
 	if(!join(wait_path, meta, "space-wait.txt")) goto fail;
+	{
+		char wait_bak[MPATH], wait_tmp[MPATH];
+		if(join(wait_bak, meta, "space-wait.bak") && !exists(wait_path) && exists(wait_bak))
+			(void)rename(wait_bak, wait_path);
+		if(exists(wait_path)) {
+			if(join(wait_bak, meta, "space-wait.bak") && exists(wait_bak)) (void)remove(wait_bak);
+			if(join(wait_tmp, meta, "space-wait.tmp") && exists(wait_tmp)) (void)remove(wait_tmp);
+		}
+	}
 	if(exists(wait_path)) {
 		size_t length; unsigned long long was = 0, least = 0;
 		s_waiting = read_meta(wait_path, &length);
@@ -2408,16 +2485,25 @@ static bool migrate(const char* root, const char* home, const char* other, const
 	if(first_error) errno = first_error;
 	if(ok && (space_pass || !completed || wait_text)) {
 		/* Before the receipt publishes, so a finished migration always has
-		 * its list. Replaced by remove + rename: a power cut exactly between
-		 * the two ends the automatic retry (the items stay in their old
-		 * folders, untouched, and the receipt names them). */
-		char temp[MPATH];
-		if((!exists(wait_path) || remove(wait_path) == 0) && wait_text && join(temp, tx, "space-wait")) {
-			FILE* w = fopen(temp, "wb");
-			bool written = w && fwrite(wait_text, 1, wait_used, w) == wait_used;
-			if(w && !sync_close(w)) written = false;
-			if(!written || !publish(temp, wait_path))
-				fprintf(stderr, "[migration] waiting list not written (errno=%d)\n", errno);
+		 * its list. Write to a sibling temp file, fsync, and atomically
+		 * replace wait_path (with backup rotation where rename cannot
+		 * overwrite) so a power cut never loses the retry list. */
+		char temp[MPATH], backup[MPATH];
+		if(wait_text) {
+			if(join(temp, meta, "space-wait.tmp") && join(backup, meta, "space-wait.bak")) {
+				FILE* w = fopen(temp, "wb");
+				bool written = w && fwrite(wait_text, 1, wait_used, w) == wait_used;
+				if(w && !sync_close(w)) written = false;
+				if(!written || !replace_file(temp, wait_path, backup)) {
+					int err = errno;
+					if(exists(temp)) (void)remove(temp);
+					fprintf(stderr, "[migration] waiting list not written (errno=%d)\n", err);
+				}
+			}
+		} else {
+			if(exists(wait_path)) (void)remove(wait_path);
+			if(join(backup, meta, "space-wait.bak") && exists(backup)) (void)remove(backup);
+			if(join(temp, meta, "space-wait.tmp") && exists(temp)) (void)remove(temp);
 		}
 	}
 	free(wait_text);

@@ -2920,6 +2920,42 @@ static void case_runtime_fault(void) {
 	server_local_rz_retire_body(g);
 	check(!g->rz.req[5].cancelled,
 		"R7 late-service receipt: loading/transfer retirement clears accounting");
+	/* FLAKES.md row 15 regression proof: arming the runtime residency fault
+	 * while the retiring ring is at cap inside an open tick save batch must
+	 * settle retiring-ring backpressure (draining real retiring entries) and
+	 * arm rather than refusing on transient stage=retiring_reserve. */
+	{
+		struct block_data cur = {0}, off = {0};
+		assert(server_world_get_block(w0, 40, 2, 40, &cur));
+		assert(server_world_set_block(w0, 40, 2, 40,
+			(struct block_data){.type = cur.type == BLOCK_STONE ? BLOCK_DIRT : BLOCK_STONE}));
+		assert(server_world_get_block(w0, 4, 2, 20, &off));
+		assert(server_world_set_block(w0, 4, 2, 20,
+			(struct block_data){.type = off.type == BLOCK_STONE ? BLOCK_DIRT : BLOCK_STONE}));
+		tick(s); /* drain light pins while keeping (2,2) and (0,1) dirty */
+		if(!w0->save_batch_open)
+			server_world_save_batch_begin(w0);
+		/* Evict off-footprint chunk (0,1) inside the open batch to populate a
+		 * real retiring-ring entry that server_world_sync_regions must drain. */
+		assert(server_world_save_chunk(w0, true, 0, 1));
+		assert(w0->retiring_active >= 1u);
+		uint32_t refused_before = w0->retiring_refused;
+		w0->retiring_bytes += SERVER_WORLD_RETIRING_MAX_BYTES;
+		server_local_rz_fault_request(1);
+		tick(s);
+		bool armed_under_bp = s->rz_fault.armed;
+		bool saw_bp = w0->retiring_refused != refused_before;
+		assert(w0->retiring_bytes >= SERVER_WORLD_RETIRING_MAX_BYTES);
+		w0->retiring_bytes -= SERVER_WORLD_RETIRING_MAX_BYTES;
+		bool drained_ring = (w0->retiring_active == 0u && w0->retiring_bytes == 0u);
+		server_local_rz_fault_disarm(s);
+		check(saw_bp,
+			"runtime fault: retiring-ring backpressure was genuinely hit");
+		check(armed_under_bp,
+			"runtime fault: settles retiring_reserve backpressure and arms");
+		check(drained_ring,
+			"runtime fault: real retiring-ring entry drained durably");
+	}
 	teardown(s);
 	/* clean session reuse: a request left pending at session end and a
 	 * fresh server_local_init in the same process (poisoned storage) */

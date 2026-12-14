@@ -320,6 +320,7 @@ MENU_ONE_COPY bool container_compact_open_pane(struct container_compact* v,
  }
  if(type==WINDOW_TYPE_INVENTORY)v->menu.slot_extent=36;
  v->menu.selected=v->selection[v->view];
+	container_compact_sort_layout(v, NULL);
 	return true;
 }
 
@@ -410,16 +411,20 @@ bool container_compact_step(struct container_compact* v,
 	if(!v->active || !wc || wc->type != v->type
 	   || wc->slot_count != v->main_base + 36)
 		return false;
+	if(!gstate.remote_session && window == WINDOWC_MINECART_CHEST
+	   && wc->type == WINDOW_TYPE_CHEST && wc->slot_count == CHEST_SIZE)
+		v->menu.sort_disabled = true;
 	struct container_input local = *input;
 	container_menu_sort_layout(&v->menu, v->width, v->height, wc);
+	container_compact_sort_layout(v, wc);
 	local.pointer_valid = local.pointer_valid && local.pointer_x >= 0
 		&& local.pointer_x < v->width && local.pointer_y >= 0
 		&& local.pointer_y < v->height;
 	bool locked = container_compact_locked(v);
 	int tab = -1; /* a tab the pointer pressed: show that page */
 	if(locked) {
-		/* Card 02 round 2: a locked view's hint row and tab strip are
-		 * pointer targets under the pointer rule (container_menu.h): the
+		/* Card 02 round 2: a locked view's hint row, tab strip and Sort entry
+		 * are pointer targets under the pointer rule (container_menu.h): the
 		 * control the pointer is on comes from the layout the painter
 		 * draws, with the OWNER's glyphs, and it acts only on a fresh A
 		 * after the pointer rested on it for a full frame -- never as a
@@ -445,8 +450,16 @@ bool container_compact_step(struct container_compact* v,
 			local.previous = true;
 		else if(pressed == CONTAINER_COMPACT_CONTROL_NEXT)
 			local.page = true;
-		else if(pressed >= CONTAINER_COMPACT_CONTROL_ROW)
+		else if(pressed == CONTAINER_COMPACT_CONTROL_SORT && !local.close
+			&& !local.suspended && !v->menu.close_requested) {
+			windowc_sort_interrupt(wc);
+			container_menu_sort_open_panel(&v->menu, v->slots, v->count, wc);
+			audio_menu_event(MENU_SOUND_SECTION, time_get());
+			return false;
+		} else if(pressed >= CONTAINER_COMPACT_CONTROL_ROW)
 			container_row_apply_locked(actions[pressed - CONTAINER_COMPACT_CONTROL_ROW], &local);
+		else if(control == CONTAINER_COMPACT_CONTROL_SORT && local.pick)
+			local.pick = false; /* unsettled arrival press on Sort */
 		/* A tab or arrow press needs no consuming: the page change below
 		 * returns before any slot is stepped, and when it is refused
 		 * (closing) the pointer rule finds no slot under a tab. */
@@ -771,6 +784,7 @@ void container_inventory_portrait(struct window_container* wc,int x,int y,int w,
  glm_rotate_x(view,glm_rad(look->figure_pitch),view);glm_rotate_y(view,glm_rad(look->body_yaw),view);
  glm_translate(view,(vec3){0,28,0});
  struct item_data held,helmet,chest,legs,boots;
+ gfx_depth_range(0.1F,0.2F);
  gfx_write_buffers(true,true,true);
  render_model_player(view,look->head_pitch,look->head_yaw,0,0,
   inventory_get_hotbar_item(inv,&held)?&held:NULL,
@@ -780,7 +794,8 @@ void container_inventory_portrait(struct window_container* wc,int x,int y,int w,
   inventory_get_slot(inv,INVENTORY_SLOT_ARMOR+3,&boots)?&boots:NULL,
   /* SKINS: the doll wears the skin of the profile owning this inventory. */
   tex_player_skin(wc==gstate.players[1].windows[WINDOWC_INVENTORY]));
- gfx_write_buffers(true,false,false);gfx_matrix_modelview(GLM_MAT4_IDENTITY);
+ gfx_write_buffers(true,false,false);gfx_depth_range(0.0F,1.0F);
+ gfx_matrix_modelview(GLM_MAT4_IDENTITY);
 #else
  (void)wc;(void)x;(void)y;(void)w;(void)h;(void)look;
 #endif
@@ -885,6 +900,66 @@ bool container_compact_locked(const struct container_compact* v) {
 	return v && v->active && v->menu.live_count != 0;
 }
 
+static void compact_fill_sort_menu(const struct container_compact* v,
+	const struct window_container* wc, struct container_menu* out) {
+	out->sort_entry_x = out->sort_entry_y = out->sort_entry_w = out->sort_entry_h = 0;
+	out->sort_panel_x = out->sort_panel_y = out->sort_panel_w = out->sort_panel_h = 0;
+	out->sort_entry_font = 0;
+	if(!v || !v->active || !container_compact_locked(v)
+	   || v->type != WINDOW_TYPE_CHEST || out->sort_disabled)
+		return;
+	if(wc) {
+		if(!container_menu_sort_enabled(out, wc))
+			return;
+	} else {
+		struct window_container probe = {.type = v->type, .slot_count = v->main_base + 36};
+		if(!container_menu_sort_enabled(out, &probe))
+			return;
+	}
+	if(v->height >= 480) {
+		/* Full-screen chest (storage_render): light card 388x314 at ox+126, oy+24.
+		 * Large Chest tabs sit at ox+332..ox+500, oy+30..oy+56; title ends at
+		 * ox+266 ("Large Chest") or ox+198 ("Chest"). Sort sits cleanly left of
+		 * tabs (ox+270) for Large Chest or right-aligned (ox+444) for Single Chest. */
+		int ox = (v->width - 640) / 2, oy = (v->height - 480) / 2;
+		int sw = gutil_font_width("Sort", 16) + 12;
+		out->sort_compact = false;
+		out->sort_entry_x = v->view_count > 1 ? ox + 332 - 6 - sw : ox + 500 - sw;
+		out->sort_entry_y = oy + 32;
+		out->sort_entry_w = sw;
+		out->sort_entry_h = 24;
+		out->sort_entry_font = 16;
+		out->sort_panel_x = ox + 146;
+		out->sort_panel_y = oy + 68;
+		out->sort_panel_w = 348;
+		out->sort_panel_h = 224;
+		return;
+	}
+	/* Split-screen chest (split20_render): box[0] 284x158 at ox+33, b+7.
+	 * Large Chest "1"/"2" tabs sit at ox+254..ox+308, b+9..b+26; title ends at
+	 * ox+146 ("Large Chest") or ox+89 ("Chest"). Sort sits cleanly left of
+	 * tabs (ox+201) for Large Chest or right-aligned (ox+261) for Single Chest. */
+	int ox, by;
+	split20_origin(v, &ox, &by);
+	int sw = gutil_font_width("Sort", 14) + 10;
+	out->sort_compact = true;
+	out->sort_entry_x = v->view_count > 1 ? ox + 254 - 6 - sw : ox + 308 - sw;
+	out->sort_entry_y = by + 9;
+	out->sort_entry_w = sw;
+	out->sort_entry_h = 17;
+	out->sort_entry_font = 14;
+	out->sort_panel_x = ox + 146;
+	out->sort_panel_y = by + 7;
+	out->sort_panel_w = 348;
+	out->sort_panel_h = 164;
+}
+
+void container_compact_sort_layout(struct container_compact* v,
+	const struct window_container* wc) {
+	if(!v) return;
+	compact_fill_sort_menu(v, wc, &v->menu);
+}
+
 bool container_compact_tab_strip(const struct container_compact* v, int x,
 	int y, struct menu_tab_strip* out) {
 	if(!out)
@@ -952,6 +1027,10 @@ int container_compact_control_at(const struct container_compact* v, bool held,
 		if(hit >= 0)
 			return CONTAINER_COMPACT_CONTROL_TAB + hit;
 	}
+	if(!v->menu.sort_open && v->menu.sort_entry_w > 0 && v->menu.sort_entry_h > 0
+	   && gutil_button_hit(&(struct gutil_button_bounds) {v->menu.sort_entry_x,
+		v->menu.sort_entry_y, v->menu.sort_entry_w, v->menu.sort_entry_h}, px, py))
+		return CONTAINER_COMPACT_CONTROL_SORT;
 	if(container_compact_split20(v)) {
 		/* r20: the same row, in the pane's own band (split20_row) */
 		struct gutil_hint_row row;
@@ -1290,11 +1369,13 @@ static void storage_render(const struct container_compact* v, struct window_cont
 	/* ONE hotbar: the owner's live HUD, showing THIS window's hotbar, with
 	 * the highlight when the focus is on it and no held-slot frame. */
 	struct hud_menu_hotbar bar = {.x = x, .y = y, .window = wc,
-		.hotbar_base = (unsigned)(v->main_base + 27), .focus = live,
+		.hotbar_base = (unsigned)(v->main_base + 27),
+		.focus = (v->menu.sort_focus || v->menu.sort_open) ? -1 : live,
 		.hide_item = held && live >= 0 && !on_pointer ? live : -1};
 	hud_menu_draw_hotbar(compact_owner(v), v->width, v->height, &bar);
-	if(live < 0 && !v->menu.sort_focus) gutil_slot_frame(x + sel->x, y + sel->y, extent);
-	if(name->text[0] && name->plate) {
+	if(live < 0 && !v->menu.sort_focus && !v->menu.sort_open)
+		gutil_slot_frame(x + sel->x, y + sel->y, extent);
+	if(name->text[0] && name->plate && !v->menu.sort_open) {
 		/* [GuiContainer.drawScreen tooltip]: 0xF0100010 plate, 0x505000FF ->
 		 * 0x5028007F border (flat mid tone, as the dispenser) */
 		int tx = x + name->x, ty = y + name->y, tw = name->w;
@@ -1311,7 +1392,9 @@ static void storage_render(const struct container_compact* v, struct window_cont
 		else if(extent >= 36) gutil_draw_item(&item, x + sel->x + (extent - 32) / 2, y + sel->y + (extent - 32) / 2, 0);
 		else gutil_draw_item_sized(&item, x + sel->x + 2, y + sel->y + 2, extent - 4, 0);
 	}
-	container_menu_sort_render(&v->menu, wc, x, y, v->width, v->height, prompts);
+	struct container_menu sort_menu = v->menu;
+	compact_fill_sort_menu(v, wc, &sort_menu);
+	container_menu_sort_render(&sort_menu, wc, x, y, v->width, v->height, prompts);
 }
 
 /* ---- DESIGN-BUILD 11-22: the r20 / r21 split painter ---------------------
@@ -1441,12 +1524,15 @@ static void split20_render(const struct container_compact* v, struct window_cont
 	container_compact_controls_draw(v, held, prompts, x, y, tabs);
 	const struct container_slot* sel = &v->slots[v->menu.selected];
 	int extent = container_slot_extent(&v->menu, sel);
-	if(!v->menu.sort_focus) gutil_slot_frame(x + sel->x, y + sel->y, extent);
+	if(!v->menu.sort_focus && !v->menu.sort_open)
+		gutil_slot_frame(x + sel->x, y + sel->y, extent);
 	if(held) {
 		if(on_pointer) gutil_draw_item(&held_item, x + v->menu.pointer_x - 16, y + v->menu.pointer_y - 16, 0);
 		else split20_cell(&held_item, x + sel->x, y + sel->y, extent, 0);
 	}
-	container_menu_sort_render(&v->menu, wc, x, y, v->width, v->height, prompts);
+	struct container_menu sort_menu = v->menu;
+	compact_fill_sort_menu(v, wc, &sort_menu);
+	container_menu_sort_render(&sort_menu, wc, x, y, v->width, v->height, prompts);
 }
 
 void container_compact_render(const struct container_compact* v,
@@ -1564,9 +1650,16 @@ bool container_compact_screen_open(struct container_compact* v,
 	if(!wc)
 		return false;
 	/* player 1's pane is the upper one (its top is the TV's top edge) */
-	return container_compact_open_pane(v, wc->type, wc->slot_count,
+	if(!container_compact_open_pane(v, wc->type, wc->slot_count,
 		inventory_get_hotbar(windowc_get_latest(gstate.players[0].windows[WINDOWC_INVENTORY])),
-		width, height, CONTAINER_COMPACT_PANE_UPPER);
+		width, height, CONTAINER_COMPACT_PANE_UPPER))
+		return false;
+	v->menu.sort_owner = &gstate.players[0];
+	if(!gstate.remote_session && window == WINDOWC_MINECART_CHEST) {
+		v->menu.sort_disabled = true;
+		container_compact_sort_layout(v, wc);
+	}
+	return true;
 }
 
 void container_compact_screen_update(struct container_compact* v,

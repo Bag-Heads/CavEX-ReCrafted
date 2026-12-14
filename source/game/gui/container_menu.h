@@ -45,6 +45,13 @@ struct container_menu {
 	bool sort_disabled; /* presenter has no Sort control */
 	unsigned sort_operation;
 	int sort_x, sort_y;
+	/* Explicit Sort entry & popup placement for locked views (full/split chest
+	 * in container_compact.c, full/split inventory in recipe_browser.c). When
+	 * sort_entry_w == 0 / sort_panel_w == 0, legacy layout math applies. */
+	int sort_entry_x, sort_entry_y, sort_entry_w, sort_entry_h;
+	uint8_t sort_entry_font; /* 0 -> 16 px; split locked views use 14 px */
+	int sort_panel_x, sort_panel_y, sort_panel_w, sort_panel_h;
+	struct gutil_settle sort_settle;
 	struct gutil_menu_focus focus;
 	int selection_origin; /* enum gutil_menu_origin; keep gui_util out of this header */
 	int pointer_hit; /* raw hovered slot index, even while the ring owns focus */
@@ -209,10 +216,17 @@ size_t container_menu_live_step(struct container_menu* menu,
 	const struct container_slot* slots, size_t count, size_t selected,
 	int direction);
 
-/* Parked 2026-10-25 (maintainer): always false in release, so no screen draws
- * or focuses Sort. See container_menu.c (CONTAINER_MENU_SORT_UI). */
+/* Sort UI (Milestone 2 #66): enabled for single/large wooden chests (63/90)
+ * and player main inventory (45). Hotbar, armor, crafting grid/output and
+ * local minecart chests are excluded. */
 bool container_menu_sort_supported(const struct window_container*);
+bool container_menu_sort_enabled(const struct container_menu*,
+	const struct window_container*);
+void container_menu_sort_open_panel(struct container_menu*,
+	const struct container_slot* slots, size_t count,
+	const struct window_container*);
 struct input_player_frame;
+struct container_input;
 void container_menu_sort_layout(struct container_menu*, int width, int height,
 	const struct window_container*);
 void container_menu_sort_render(const struct container_menu*, struct window_container*,
@@ -221,6 +235,31 @@ void container_menu_sort_render(const struct container_menu*, struct window_cont
 struct gutil_button_bounds;
 void container_menu_sort_entry_bounds(const struct container_menu*,
  const struct window_container*, int x, int y, struct gutil_button_bounds*);
+void container_menu_sort_popup_bounds(const struct container_menu*,
+	const struct window_container*, int ox, int oy, int width, int height,
+	struct gutil_button_bounds* out);
+
+/* Self-contained Inventory-Sort helpers for recipe_station (WINDOW_TYPE_INVENTORY,
+ * full screen and split panes). `pane`: 0 = lower, 1 = upper.
+ *   _station_layout: installs non-overlapping Sort entry & popup bounds inside
+ *                    recipe_station's right box (L.right).
+ *   _station_step:   call near the top of station_step; returns true when the
+ *                    Sort popup or Sort button consumed this frame.
+ *   _station_render: call right before drawing texture_pointer in
+ *                    recipe_station_render. */
+struct server_rpc;
+typedef bool (*container_send_fn)(void* user, struct server_rpc* rpc);
+void container_menu_sort_station_layout(struct container_menu*, int width,
+	int height, unsigned pane, const struct window_container*);
+bool container_menu_sort_station_step(struct container_menu*,
+	struct client_session* owner, const struct container_slot* slots,
+	size_t count, int width, int height, unsigned pane,
+	struct window_container* wc, uint8_t window,
+	const struct container_input* input, float dt,
+	container_send_fn send, void* user, bool* slots_focus);
+void container_menu_sort_station_render(const struct container_menu*,
+	struct window_container*, int width, int height, unsigned pane,
+	const struct input_player_frame*);
 /* Frozen chest-only presentation; rect order: Prev, title, Next, Sort. */
 void container_chest_panel(int x, int y, int width, int height);
 void container_chest_header_rects(int x, int y, int width, const char* title,
@@ -259,7 +298,6 @@ struct container_input {
 	bool pointer_valid;
 	float pointer_x, pointer_y, pointer_angle;
 };
-typedef bool (*container_send_fn)(void* user, struct server_rpc* rpc);
 
 void container_menu_read_input(struct container_input* input,
 	int x, int y, int width, int height);

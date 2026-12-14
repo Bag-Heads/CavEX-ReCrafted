@@ -32,6 +32,7 @@
 #include "../net_socket.h"
 #include "../time.h"
 #include "net_bringup.h"
+#include "net_socket_trace.h"
 
 #include <errno.h>
 #include <fcntl.h> /* F_GETFL/F_SETFL for net_fcntl (hw_telemetry precedent) */
@@ -65,6 +66,8 @@ int usleep(useconds_t __useconds);
 /* select()-wait granularity: short enough that socket close/teardown from
  * another thread is noticed promptly, long enough not to busy-spin. */
 #define NET_WAIT_SLICE_MS 250
+
+static struct wii_net_trace_table s_wii_net_trace;
 
 static void wii_set_error(char* error, size_t error_size,
 						  const char* message) {
@@ -251,6 +254,7 @@ net_socket_t net_socket_connect(const char* host, uint16_t port, char* error,
 
 	/* Socket deliberately STAYS non-blocking: receive/send below own the
 	 * 30s Beta bound with deadline loops (SO_RCVTIMEO on IOS unverified). */
+	wii_net_trace_reset_socket(&s_wii_net_trace, (int32_t)sock);
 	return (net_socket_t)sock;
 }
 
@@ -277,16 +281,18 @@ int net_socket_receive(net_socket_t socket_value, void* data, size_t length) {
 	 * net_socket_send's first_send below (a DIFFERENT thread's write --
 	 * see that comment). Own file now, shared only with this same read
 	 * thread's other tracers in server_remote_transport.c. */
-	static int s_recv_logged;
 	for(;;) {
 		s32 count = net_recv(sock, data, (s32)length, 0);
-		if(s_recv_logged < 3 && !CW_SD_TRACE_OFF()) {
-			s_recv_logged++;
-			FILE* t = fopen(storage_file(STORAGE_TRACE_READ), "a");
-			if(t) {
-				fprintf(t, "recv_ret n=%d sock=%ld count=%ld\n", s_recv_logged,
-						(long)sock, (long)count);
-				fclose(t);
+		if(!CW_SD_TRACE_OFF()) {
+			uint32_t trace_n
+				= wii_net_trace_reserve_recv(&s_wii_net_trace, (int32_t)sock);
+			if(trace_n > 0u) {
+				FILE* t = fopen(storage_file(STORAGE_TRACE_READ), "a");
+				if(t) {
+					fprintf(t, "recv_ret n=%u sock=%ld count=%ld\n",
+							(unsigned)trace_n, (long)sock, (long)count);
+					fclose(t);
+				}
 			}
 		}
 		if(count > 0)
@@ -297,6 +303,27 @@ int net_socket_receive(net_socket_t socket_value, void* data, size_t length) {
 			return (int)count; /* Preserve IOS error for the connection diagnosis. */
 		if(!wii_wait_io(sock, false, deadline))
 			return -ETIMEDOUT; /* Distinguish silent peer from a socket reset. */
+	}
+}
+
+int net_socket_receive_timeout(net_socket_t socket_value, void* data,
+							   size_t length, unsigned timeout_ms) {
+	s32 sock = (s32)socket_value;
+	if(sock < 0 || !data || length == 0)
+		return -1;
+	if(length > NET_IOS_MAX_CHUNK)
+		length = NET_IOS_MAX_CHUNK;
+	ptime_t deadline = time_add_ms(time_get(), timeout_ms);
+	for(;;) {
+		s32 count = net_recv(sock, data, (s32)length, 0);
+		if(count > 0)
+			return (int)count;
+		if(count == 0)
+			return 0;
+		if(count != -EAGAIN && count != -EWOULDBLOCK && count != -EINTR)
+			return -1;
+		if(!wii_wait_io(sock, false, deadline))
+			return NET_SOCKET_WOULDBLOCK;
 	}
 }
 
@@ -322,16 +349,17 @@ int net_socket_send(net_socket_t socket_value, const void* data,
 	 * THIRD distinct thread writing there. Own file, shared only with this
 	 * same write thread's cw_write_trace markers
 	 * (server_remote_transport.c). */
-	static bool s_first_send_logged;
 	for(;;) {
 		s32 count = net_send(sock, data, (s32)length, 0);
-		if(!s_first_send_logged && !CW_SD_TRACE_OFF()) {
-			s_first_send_logged = true;
-			FILE* t = fopen(storage_file(STORAGE_TRACE_WRITE), "a");
-			if(t) {
-				fprintf(t, "first_send sock=%ld len=%u r=%ld\n", (long)sock,
-						(unsigned)length, (long)count);
-				fclose(t);
+		if(!CW_SD_TRACE_OFF()) {
+			if(wii_net_trace_reserve_send(&s_wii_net_trace, (int32_t)sock)
+			   > 0u) {
+				FILE* t = fopen(storage_file(STORAGE_TRACE_WRITE), "a");
+				if(t) {
+					fprintf(t, "first_send sock=%ld len=%u r=%ld\n", (long)sock,
+							(unsigned)length, (long)count);
+					fclose(t);
+				}
 			}
 		}
 		if(count > 0)

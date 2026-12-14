@@ -2197,7 +2197,7 @@ static void texpacks_draw_icon(struct fep_rect r, size_t idx) {
 		 * range whatever the preview's real pixel size is. */
 		gfx_bind_texture((struct tex_gfx*)&p->tex);
 		gutil_texquad(r.x, r.y, 0, 0, 256, 256, r.w, r.h);
-		gfx_blending(MODE_OFF);
+		gfx_blending(MODE_BLEND);
 		return;
 	}
 	fep_paper(r);
@@ -2977,6 +2977,7 @@ static struct {
 	int arm_pack;        /* packs[] index the armed switch is for */
 	bool failed;         /* the last switch did not load */
 	struct gutil_menu_focus focus;
+	struct gutil_menu_arrival arrival;
 	enum gutil_menu_origin origin;
 	bool pointer_available;
 	float pointer_x, pointer_y, pointer_angle; /* pane-local */
@@ -3147,6 +3148,8 @@ screen_packs_pane_update(const struct input_player_frame* f, int x, int y,
 	pp.pointer_angle = a;
 	bool pointer_owns = gutil_menu_pointer_focus(&pp.focus,
 		pp.pointer_available, px, py, direction);
+	bool pointer_arrived = gutil_menu_pointer_arrived(&pp.arrival,
+		pp.pointer_available, px, py, direction);
 	int target = -1;
 	if(pp.pointer_available) {
 		for(int k = 0; k < PP_ROWS && pp.first + k < pp_count; k++) {
@@ -3160,7 +3163,8 @@ screen_packs_pane_update(const struct input_player_frame* f, int x, int y,
 			target = PP_HIT_BACK;
 	}
 	pp.pointer_target = target;
-	if(pointer_owns && target >= 0) {
+	if((pointer_owns || (pointer_arrived && target >= 0 && target < PP_ROWS))
+	   && target >= 0) {
 		pp.origin = GUTIL_MENU_ORIGIN_POINTER;
 		if(target < PP_ROWS && pp.sel != pp.first + target) {
 			pp.sel = pp.first + target;
@@ -3278,6 +3282,7 @@ void screen_packs_pane_switch_render(unsigned viewport, int w, int h) {
 	 * pane's scissor keeps its half): the title and "Loading textures..."
 	 * stand above the seam, the bar and the note below it. */
 	struct menu_rect b = screen_packs_pane_switch_box(viewport, w);
+	gfx_blending(MODE_BLEND);
 	fep_fill(fep_rect(0, 0, w, h), 0, 0, 0, 215);
 	/* The busy bar (no measurable progress). The frame then stands still
 	 * for the reload, so the block starts mid-track, in view. */

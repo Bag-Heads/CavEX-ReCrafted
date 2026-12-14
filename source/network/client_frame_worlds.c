@@ -11,8 +11,9 @@
 struct clin_frame_loading_policy clin_frame_loading_policy(
 	const struct clin_frame_loading_state* s) {
 	bool allowed=s->payloads&&!s->remote&&!s->paused&&!s->failed;
-	bool host_loading=allowed&&s->host_transfer_episode&&s->host_pending
-		&&s->host_loading_screen
+	bool host_loading=allowed&&s->host_transfer_episode
+		&&((s->host_pending&&s->host_loading_screen)
+			||(s->host_held&&s->host_ingame_screen&&!s->host_death_screen))
 		&&((s->guest_established
 			&&(s->guest_view_bound||s->guest_respawn_loading))
 			||(s->guest_transfer_episode&&s->guest_bound
@@ -237,6 +238,10 @@ size_t clin_frame_build(const struct clin_frame_worlds* f, size_t tokens,
 	 * after three frames on which the pre-pass really sent a job, player 0's
 	 * world builds first until it has sent one itself, so it is served even
 	 * when a single mesher entry comes back per frame. */
+	/* A death-screen provisional target (RESPAWN-PREP hint) does not arm
+	 * respawn_camera (that is armed for LOADING only), so a cross-world hint
+	 * gets no pre-pass here: world 1 meshes it in its own build after
+	 * player 0's world. Limited coverage by design, not a defect. */
 	const bool respawn_pair = f->n_live == 2 && build[1] && f->respawn_camera
 		&& f->respawn_live_index == 1;
 	const bool respawn_first = respawn_pair

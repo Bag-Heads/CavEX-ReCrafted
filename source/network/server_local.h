@@ -1204,6 +1204,13 @@ void server_local_test_process_rpc(struct server_local* s,
 bool server_local_test_respawn_target_clear(struct server_local*,
 	double x, double y, double z);
 void server_local_test_fail_next_host_respawn_plan(void);
+/* RESPAWN-SPEEDUPS (B): the provisional respawn target sent to the dying
+ * player's client at death (server_local_respawn_hint), computed WITHOUT
+ * loading a chunk or drawing from any RNG. false = no hint (no Overworld). */
+bool server_local_test_respawn_hint_target(struct server_local* s,
+	const struct server_player* p, double* x, double* z, bool* bed);
+/* Test switch: false = no hint is sent at death (the pre-change behaviour). */
+void server_local_test_set_respawn_hint(bool enabled);
 /* Production archive snapshot of one entity (server_entity_archive_copy). */
 struct archived_entity;
 void server_local_test_archive_entity(const struct entity* e,
@@ -2051,5 +2058,7 @@ bool server_local_import_progress(uint32_t* percent);
  * pre-IMP-MIGRATE-FAST behaviour) -- the equivalence test's reference. */
 void server_local_test_migration_survey_enable(bool enabled);
 #endif
+
+void server_local_release_slot_world_tables(struct server_local* s, uint8_t slot);
 
 #endif

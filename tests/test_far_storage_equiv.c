@@ -60,6 +60,7 @@
 #include "block/blocks_data.h"
 #include "chunk.h"
 #include "chunk_mesher.h"
+#include "game/camera.h"
 #include "network/client_interface.h"
 #include "platform/displaylist.h"
 #include "platform/thread.h"
@@ -343,6 +344,8 @@ int main(void) {
 	blocks_init();
 	chunk_mesher_init();
 	world_create(&w);
+	/* Default stays VOXEL until real-Wii proof certifies flipping config_wii.json. */
+	assert(world_get_far_storage() == WORLD_FAR_STORAGE_VOXEL);
 	test_height_queries();
 	test_full_install_equiv();
 
@@ -599,6 +602,173 @@ int main(void) {
 			   "cert): %d far-column build+mesh cycles, voxel=%.2f ms "
 			   "(%.4f ms/col), skin=%.4f ms (%.4f ms/col)\n",
 			   (int)ITERS, voxel_ms, voxel_ms / ITERS, skin_ms, skin_ms / ITERS);
+	}
+
+	// --- CASE F: shared 1-per-column MEM2 far_column_skin + refcount ------
+	{
+		struct world mw;
+		world_create(&mw);
+		struct world_memory m0, m1;
+		world_memory_usage(&mw, &m0);
+
+		uint8_t skin_y[CHUNK_SIZE * CHUNK_SIZE];
+		uint8_t top_id[CHUNK_SIZE * CHUNK_SIZE];
+		uint8_t gi[CHUNK_SIZE * CHUNK_SIZE] = {0};
+		uint8_t gj[CHUNK_SIZE * CHUNK_SIZE] = {0};
+		/* Span 4 Y-slices: cy=2 (y=36) through cy=5 (y=82+2=84). */
+		for(int i = 0; i < CHUNK_SIZE * CHUNK_SIZE; i++) {
+			skin_y[i] = (i == 0) ? 36 : 82;
+			top_id[i] = (i == 0) ? BLOCK_SAND : BLOCK_STONE;
+		}
+		world_set_far_storage(WORLD_FAR_STORAGE_SKIN);
+		assert(world_build_far_section(&mw, 0, 0, skin_y, top_id, gi, gj));
+
+		struct chunk* slices[COLUMN_HEIGHT];
+		int n_slices = 0;
+		const struct far_column_skin* shared = NULL;
+		for(int cy = 0; cy < COLUMN_HEIGHT; cy++) {
+			slices[cy] = world_find_chunk(&mw, 0, cy * CHUNK_SIZE, 0);
+			if(!slices[cy])
+				continue;
+			n_slices++;
+			assert(slices[cy]->blocks == NULL);
+			assert(slices[cy]->far_skin != NULL);
+			assert(slices[cy]->far_skin->mem2_backed);
+			if(!shared)
+				shared = slices[cy]->far_skin;
+			else
+				assert(slices[cy]->far_skin == shared
+					   && "all Y-slices must share one far_column_skin");
+		}
+		assert(n_slices == 4 && shared != NULL);
+		assert(shared->refcount == (uint32_t)n_slices);
+
+		/* world_memory_usage bills sizeof(far_column_skin) ONCE in MEM2. */
+		world_memory_usage(&mw, &m1);
+		assert(m1.mem2_bytes - m0.mem2_bytes == sizeof(struct far_column_skin));
+
+		/* Out-of-order eviction survival: hold one slice while unloading the
+		 * section; shared skin stays live (refcount==1) and readable until the
+		 * last slice releases it. */
+		struct chunk* survivor = slices[5];
+		assert(survivor);
+		chunk_ref(survivor);
+		world_unload_section(&mw, 0, 0);
+		assert(survivor->far_skin == shared && shared->refcount == 1u);
+		struct block_data b = chunk_get_block(survivor, 1, 2, 0);
+		assert(b.type == BLOCK_STONE);
+		chunk_unref(survivor);
+
+		world_destroy(&mw);
+		printf("CASE F (shared 1-per-column MEM2 far_column_skin, %d slices -> "
+			   "1 skin = %zu B MEM2, 0 B MEM1, out-of-order refcount): PASS\n",
+			   n_slices, sizeof(struct far_column_skin));
+	}
+
+	// --- CASE G: horizontal skirt merging under lod.geomip ON -------------
+	{
+		uint8_t skin_y[CHUNK_SIZE * CHUNK_SIZE];
+		uint8_t top_id[CHUNK_SIZE * CHUNK_SIZE];
+		uint8_t gi[CHUNK_SIZE * CHUNK_SIZE] = {0};
+		uint8_t gj[CHUNK_SIZE * CHUNK_SIZE] = {0};
+		/* Straight 16-wide cliff terrace along z=8 (y=68 for z<8, y=64 for z>=8):
+		 * unmerged emits 16 SIDE_BACK skirt quads (64 verts) along z=7 -> z=8;
+		 * horizontal skirt merge collapses all 16 into 1 quad (4 verts)! */
+		for(int lx = 0; lx < CHUNK_SIZE; lx++) {
+			for(int lz = 0; lz < CHUNK_SIZE; lz++) {
+				int i = lx * CHUNK_SIZE + lz;
+				skin_y[i] = (lz < 8) ? 68 : 64;
+				top_id[i] = BLOCK_STONE;
+			}
+		}
+
+		/* Build surrounding identical terrace chunks so only internal cliff matters. */
+		w_coord_t cx_v = 700, cz_v = 0;
+		w_coord_t cx_s = 710, cz_s = 0;
+		for(int dz = -1; dz <= 1; dz++)
+			for(int dx = -1; dx <= 1; dx++) {
+				if(dx == 0 && dz == 0)
+					continue;
+				world_set_far_storage(WORLD_FAR_STORAGE_VOXEL);
+				assert(world_build_far_section(&w, (cx_v + dx) * CHUNK_SIZE,
+											   (cz_v + dz) * CHUNK_SIZE, skin_y,
+											   top_id, gi, gj));
+				world_set_far_storage(WORLD_FAR_STORAGE_SKIN);
+				assert(world_build_far_section(&w, (cx_s + dx) * CHUNK_SIZE,
+											   (cz_s + dz) * CHUNK_SIZE, skin_y,
+											   top_id, gi, gj));
+			}
+
+		world_lod_set_geomip(false, 2.0F, 70.0F, 480.0F);
+		struct chunk* v_off[COLUMN_HEIGHT];
+		struct chunk* s_off[COLUMN_HEIGHT];
+		assert(build_far(WORLD_FAR_STORAGE_VOXEL, cx_v, cz_v, skin_y, top_id,
+						 gi, gj, v_off));
+		assert(build_far(WORLD_FAR_STORAGE_SKIN, cx_s, cz_s, skin_y, top_id, gi,
+						 gj, s_off));
+		assert(columns_equal("CASE G geomip-off", v_off, s_off));
+		size_t unmerged_back = v_off[4]->has_displist[SIDE_BACK]
+			? v_off[4]->mesh[SIDE_BACK].index
+			: 0;
+		assert(unmerged_back == 16u * 4u);
+
+		world_lod_set_geomip(true, 2.0F, 70.0F, 480.0F);
+		assert(mesh_column(v_off) && mesh_column(s_off));
+		assert(columns_equal("CASE G geomip-on", v_off, s_off));
+		size_t merged_back = v_off[4]->has_displist[SIDE_BACK]
+			? v_off[4]->mesh[SIDE_BACK].index
+			: 0;
+		assert(merged_back == 1u * 4u);
+
+		world_lod_set_geomip(false, 2.0F, 70.0F, 480.0F);
+		printf("CASE G (horizontal skirt merge under geomip ON, voxel==skin): "
+			   "SIDE_BACK cliff verts %zu -> %zu (-%.1f%%): PASS\n",
+			   unmerged_back, merged_back,
+			   100.0 * (double)(unmerged_back - merged_back)
+				   / (double)unmerged_back);
+	}
+
+	// --- CASE H: split-screen far-ring hook in world_update_lod_views -----
+	{
+		struct world sw;
+		world_create(&sw);
+		int saved_near = world_lod_near_radius();
+		int saved_reach = world_split_render_reach();
+
+		uint8_t skin_y[CHUNK_SIZE * CHUNK_SIZE];
+		uint8_t top_id[CHUNK_SIZE * CHUNK_SIZE];
+		uint8_t gi[CHUNK_SIZE * CHUNK_SIZE] = {0};
+		uint8_t gj[CHUNK_SIZE * CHUNK_SIZE] = {0};
+		memset(skin_y, 64, sizeof(skin_y));
+		memset(top_id, BLOCK_STONE, sizeof(top_id));
+
+		world_set_far_storage(WORLD_FAR_STORAGE_SKIN);
+		const int dists[] = {3, 5, 6, 7};
+		for(size_t i = 0; i < sizeof(dists) / sizeof(dists[0]); i++)
+			assert(world_build_far_section(&sw, dists[i] * CHUNK_SIZE, 0,
+										   skin_y, top_id, gi, gj));
+
+		world_lod_set_near_radius(2);
+		world_set_split_render_reach(6); /* split.far_view_distance=6 > server=4 */
+		struct camera c0 = {0}, c1 = {0};
+		c0.x = 8.0F;
+		c0.y = 70.0F;
+		c0.z = 8.0F;
+		c1 = c0;
+		struct camera* cams[2] = {&c0, &c1};
+		world_update_lod_views(&sw, cams, 2);
+
+		/* dist 3 (near+1), 5, 6 stay active in lod=1; dist 7 goes dormant (lod=2). */
+		assert(world_find_chunk(&sw, 3 * CHUNK_SIZE, 64, 0)->lod == 1);
+		assert(world_find_chunk(&sw, 5 * CHUNK_SIZE, 64, 0)->lod == 1);
+		assert(world_find_chunk(&sw, 6 * CHUNK_SIZE, 64, 0)->lod == 1);
+		assert(world_find_chunk(&sw, 7 * CHUNK_SIZE, 64, 0)->lod == 2);
+
+		world_set_split_render_reach(saved_reach);
+		world_lod_set_near_radius(saved_near);
+		world_destroy(&sw);
+		printf("CASE H (split-screen far-ring hook, reach=6: dist 3/5/6 -> "
+			   "lod=1, dist 7 -> lod=2): PASS\n");
 	}
 
 	g_drain_run = 0;

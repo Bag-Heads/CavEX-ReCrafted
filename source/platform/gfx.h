@@ -167,6 +167,12 @@ void gfx_write_buffers(bool color, bool depth, bool depth_test);
 // second viewport exists (splitscreen/PiP). PC maps to glViewport.
 void gfx_set_viewport(float x, float y, float w, float h);
 void gfx_depth_range(float near, float far);
+/* Clear the depth buffer to far (1.0 / GX_MAX_Z24) inside the active viewport
+ * (intersected with the active scissor in split-screen), without modifying the
+ * colour buffer. Preserves projection, modelview, cull, alpha, lighting, tint
+ * and write-mask state, and resets the depth range to [0.0, 1.0]. Used before
+ * the first-person held-hand pass [Beta EntityRenderer.java:568-569]. */
+void gfx_clear_depth(void);
 void gfx_depth_func(enum depth_func func);
 void gfx_texture(bool enable);
 void gfx_lighting(bool enable);

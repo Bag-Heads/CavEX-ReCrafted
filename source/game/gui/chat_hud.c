@@ -77,6 +77,9 @@ static void chat_hud_draw(const struct chat_ring_state* ring, int x, int base_y,
 	if(!ring || max_lines <= 0)
 		return;
 	const int s = GFX_GUI_SCALE;
+	const int font_px = open ? (8 * s) : CHAT_FEED_FONT_PX;
+	const int pitch = open ? (9 * s) : CHAT_FEED_LINE_PITCH;
+	const int top_pad = open ? (1 * s) : 1;
 	bool bracket = false;
 	for(size_t i = 0; i < ring->count && (int)i < max_lines; i++) {
 		size_t idx = (ring->head + ring->count - 1 - i) % CHAT_RING_CAPACITY;
@@ -90,34 +93,32 @@ static void chat_hud_draw(const struct chat_ring_state* ring, int x, int base_y,
 			gfx_alpha_test(false);
 			bracket = true;
 		}
-		int y = base_y - (int)i * 9 * s;
+		int y = base_y - (int)i * pitch;
 		const char* text = ring->lines[idx];
 		int band_w = strip_w, text_x = x;
 		if(strip_w < 0) {
-			/* The closed feed (bD-fable-chat-feed.png): the band is as wide
-			 * as this line, the text starts inside it. */
-			band_w = gutil_font_width(text, 8 * s) + CHAT_FEED_BAND_PAD;
+			/* Closed bottom-left feed: band fits the compact line cleanly. */
+			band_w = gutil_font_width(text, font_px) + CHAT_FEED_BAND_PAD;
 			if(band_w < CHAT_FEED_BAND_MIN)
 				band_w = CHAT_FEED_BAND_MIN;
 			text_x = x + CHAT_FEED_TEXT_DX;
 		}
-		/* drawRect(2, y - 1, 322, y + 8, alpha / 2 << 24): a 9-unit tall
-		 * black strip under the text (Beta: 320 logical wide). */
+		/* Translucent black backing strip under each chat line. */
 		gfx_texture(false);
-		gutil_texquad_col(x, y - 1 * s, 0, 0, 0, 0, band_w, 9 * s, 0, 0, 0,
+		gutil_texquad_col(x, y - top_pad, 0, 0, 0, 0, band_w, pitch, 0, 0, 0,
 						  (uint8_t)(alpha / 2));
 		gfx_texture(true);
-		if(clip_w > 0 && gutil_font_width(text, 8 * s) > clip_w) {
+		if(clip_w > 0 && gutil_font_width(text, font_px) > clip_w) {
 			/* Drop whole trailing characters until the line fits the band; the
 			 * stored ring line is never rewrapped or modified, and a Beta
 			 * colour pair is never left half-cut (chat_clip_display). */
 			char cut[CHAT_LINE_BYTES];
-			s_clip_scale = 8 * s;
+			s_clip_scale = font_px;
 			chat_clip_display(text, cut, sizeof cut, clip_w, chat_hud_clip_width);
-			gutil_text_rgba(text_x, y, cut, 8 * s, true, 0xFF, 0xFF, 0xFF,
+			gutil_text_rgba(text_x, y, cut, font_px, true, 0xFF, 0xFF, 0xFF,
 							(uint8_t)alpha);
 		} else {
-			gutil_text_rgba(text_x, y, text, 8 * s, true, 0xFF, 0xFF, 0xFF,
+			gutil_text_rgba(text_x, y, text, font_px, true, 0xFF, 0xFF, 0xFF,
 							(uint8_t)alpha);
 		}
 	}
@@ -148,14 +149,15 @@ void chat_hud_render(const struct chat_ring_state* ring, int x, int base_y,
 
 int chat_hud_feed_x(const struct chat_ring_state* ring, int width,
 					int max_lines) {
-	int x = (width - 640) / 2 + CHAT_FEED_X, widest = 0;
-	if(x < CHAT_FEED_X)
-		x = CHAT_FEED_X;
+	/* Always anchor at the viewport's left margin (not centred into 640 px)
+	 * so widescreen 16:9 keeps chat in the lower-left instead of over the
+	 * centre crosshair (maintainer 2026-12-12). */
+	int x = CHAT_FEED_X, widest = 0;
 	for(size_t i = 0; ring && i < ring->count && (int)i < max_lines; i++) {
 		size_t idx = (ring->head + ring->count - 1 - i) % CHAT_RING_CAPACITY;
 		if(chat_line_alpha(ring->age[idx], false) <= 0)
 			continue;
-		int w = gutil_font_width(ring->lines[idx], 8 * GFX_GUI_SCALE);
+		int w = gutil_font_width(ring->lines[idx], CHAT_FEED_FONT_PX);
 		if(w > widest)
 			widest = w;
 	}
@@ -175,22 +177,11 @@ int chat_hud_line_width(const char* text) {
 	return text ? gutil_font_width(text, 8) : 0;
 }
 
-/* Build spec 15 A.3. Both are pure and live on the CALLER's side of the two
- * renderers above, which are unchanged -- so the composer's open band and a
- * single-player HUD emit exactly the bytes they emitted before.
- *
- * The 8 * GFX_GUI_SCALE is the newest line's text height (the same scale
- * chat_hud_draw passes gutil_text_rgba) and the second term is gutil_text's
- * hard shadow offset, which is `scale / 8` (gui_util.c gutil_text_rgba) --
- * NOT a fixed 2 px, as this comment used to claim (review 28 L1). The scale
- * passed here is 8 * GFX_GUI_SCALE, so the offset is GFX_GUI_SCALE itself: 1
- * at GUI scale 1, 2 at the shipped scale 2, 3 at scale 3. Written as the
- * scale rather than the 2 it currently evaluates to, so the helper stays
- * correct if GFX_GUI_SCALE ever moves. The line's black strip runs from
- * base_y - scale for 9 * scale and therefore ends one shadow-offset higher,
- * so the shadow is the lowest mark the block makes. */
+/* Lowest pixel reached by the closed HUD feed (6 * GFX_GUI_SCALE = 12 px at
+ * 2x scale, plus gutil_text's hard shadow offset `font_px / 8`). */
 int chat_hud_bottom(int base_y) {
-	return base_y + 8 * GFX_GUI_SCALE + GFX_GUI_SCALE;
+	int font_px = 6 * GFX_GUI_SCALE;
+	return base_y + font_px + (font_px / 8);
 }
 
 int chat_hud_clamp_base_y(int base_y, int bottom_limit) {

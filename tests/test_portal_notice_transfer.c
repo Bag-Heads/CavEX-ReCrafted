@@ -14,6 +14,7 @@ static ptime_t request_time;
 static double first_io_ms;
 static uint32_t pending_wrong;
 static uint32_t running, receipt, observed;
+static uint32_t observed_who; /* PORTAL-NOTICE-PANE: travellers + 0x100 once seen */
 static unsigned delay_ms;
 static bool miss_receipt, inject_fault;
 static FILE* mutation_trace;
@@ -50,6 +51,8 @@ static void* presenter(void* unused) {
 			request_time = time_get();
 			__atomic_store_n(&pending_wrong, 1, __ATOMIC_RELEASE);
 			__atomic_store_n(&observed, token, __ATOMIC_RELEASE);
+			__atomic_store_n(&observed_who,
+				0x100u | portal_notice_travellers(token), __ATOMIC_RELEASE);
 			portal_notice_displayed(token - 2);
 			thread_msleep(20);
 			if(delay_ms) thread_msleep(delay_ms);
@@ -158,6 +161,11 @@ int main(int argc, char** argv) {
 			"presenter observes request without acquiring server/world locks");
 		check((__atomic_load_n(&observed, __ATOMIC_ACQUIRE) & 1u) != 0,
 			"entering title token identifies Nether");
+		/* PORTAL-NOTICE-PANE: the real transfer names its own traveller, so
+		 * main gives only that player's split pane the loading screen. */
+		check(__atomic_load_n(&observed_who, __ATOMIC_ACQUIRE)
+			== (0x100u | PORTAL_NOTICE_PLAYER(guest ? 1u : 0u)),
+			"notice names the travelling player (host = Player 1, guest = Player 2)");
 		check(miss_receipt ? io_receipted == 0 : io_receipted > 0,
 			"checkpoint sees exact receipt under normal/delayed schedule");
 		check(portal_notice_late_count() - late_before == (miss_receipt ? 1u : 0u),

@@ -202,7 +202,21 @@ void gfx_neighbor_info(uint32_t fb_phys[3], uint32_t fb_size[3],
 	}
 	*fifo_phys = (uint32_t)fifoAlloc & 0x1FFFFFFFu;
 }
-static uint8_t colors[256 * 3] ATTRIBUTE_ALIGN(32);
+/* Ring-buffer the 256-entry GX_VA_CLR0 light LUT across 4 aligned slots.
+ * GX display lists reference this array asynchronously via GX_INDEX8 while
+ * the CPU is already encoding the next viewport: in split-screen with one
+ * player in the Overworld (Viewport 0) and the other in the Nether (Viewport
+ * 1), overwriting a single static colors[] buffer mid-frame corrupts Viewport
+ * 0's in-flight Overworld geometry with Nether darkness. Advancing the slot
+ * and issuing GX_SetArray (FIFO-ordered) before each viewport's draws keeps
+ * every queued viewport bound to its own intact LUT. */
+#define GFX_LIGHT_LUT_SLOTS 4u
+static uint8_t colors[GFX_LIGHT_LUT_SLOTS][256 * 3] ATTRIBUTE_ALIGN(32);
+_Static_assert((GFX_LIGHT_LUT_SLOTS & (GFX_LIGHT_LUT_SLOTS - 1u)) == 0,
+			   "GFX_LIGHT_LUT_SLOTS must be a power of two");
+_Static_assert(sizeof(colors[0]) % 32 == 0,
+			   "Each GX light LUT slot must be 32-byte cache-line aligned");
+static unsigned colors_slot = 0;
 
 static bool gfx_matrix_texture_prev = false;
 static bool gfx_fog_prev = false;
@@ -235,9 +249,18 @@ void gfx_entity_tint_current(float* r, float* g, float* b, float* amount) {
 	*amount = gfx_entity_tint_cur[3];
 }
 
+static uint32_t gfx_color_last = GX_TRUE;
 static uint32_t gfx_depth_last = GX_TRUE;
 static uint32_t gfx_depth_test_last = GX_TRUE;
 static uint32_t gfx_depth_func_last = GX_LEQUAL;
+static uint32_t gfx_cull_last = GX_CULL_BACK;
+static bool gfx_lighting_last = true;
+static bool gfx_alpha_enabled_last = true;
+static uint8_t gfx_alpha_cmp_last = GX_GEQUAL;
+static uint8_t gfx_alpha_ref_last = 16;
+static Mtx44 gfx_proj_last;
+static uint8_t gfx_proj_type_last = GX_PERSPECTIVE;
+static bool gfx_proj_valid = false;
 
 static int gfx_screen_width = 802;
 
@@ -389,6 +412,7 @@ static void* gfx_alloc_fb_guarded(int idx) {
 	// Drop the stale dlmalloc-written cached lines (see the FIFO alloc) before
 	// touching the K1 alias, so no writeback corrupts the XFB or its guard.
 	DCInvalidateRange(MEM_K1_TO_K0(base), sz + FB_GUARD);
+	VIDEO_ClearFrameBuffer(screenMode, base, COLOR_BLACK);
 	memset(base + sz, FIFO_GUARD_BYTE, FB_GUARD);
 	fbAllocBase[idx] = base;
 	fbDataSize[idx] = sz;
@@ -609,7 +633,20 @@ bool gfx_setup() {
 	GX_SetVtxAttrFmt(GX_VTXFMT4, GX_VA_CLR1, GX_CLR_RGB, GX_RGB8, 0);
 	GX_SetVtxAttrFmt(GX_VTXFMT4, GX_VA_TEX0, GX_TEX_ST, GX_U8, 8);
 
-	GX_SetArray(GX_VA_CLR0, colors, 3 * sizeof(uint8_t));
+	// T1 compact integer-position blocks (GX_S8 frac=0): exact equivalent of
+	// VTXFMT0 / VTXFMT4 when every vertex coordinate in a display list is an
+	// integer block coordinate in [-128..127] (low 8 bits == 0). Cuts vertex
+	// stride 9->6 B untinted (-33.3%) and 12->9 B tinted (-25%).
+	GX_SetVtxAttrFmt(GX_VTXFMT5, GX_VA_POS, GX_POS_XYZ, GX_S8, 0);
+	GX_SetVtxAttrFmt(GX_VTXFMT5, GX_VA_CLR0, GX_CLR_RGB, GX_RGB8, 0);
+	GX_SetVtxAttrFmt(GX_VTXFMT5, GX_VA_TEX0, GX_TEX_ST, GX_U8, 8);
+
+	GX_SetVtxAttrFmt(GX_VTXFMT6, GX_VA_POS, GX_POS_XYZ, GX_S8, 0);
+	GX_SetVtxAttrFmt(GX_VTXFMT6, GX_VA_CLR0, GX_CLR_RGB, GX_RGB8, 0);
+	GX_SetVtxAttrFmt(GX_VTXFMT6, GX_VA_CLR1, GX_CLR_RGB, GX_RGB8, 0);
+	GX_SetVtxAttrFmt(GX_VTXFMT6, GX_VA_TEX0, GX_TEX_ST, GX_U8, 8);
+
+	GX_SetArray(GX_VA_CLR0, colors[0], 3 * sizeof(uint8_t));
 	GX_SetNumChans(1);
 	GX_SetNumTexGens(1);
 	GX_SetNumTevStages(1);
@@ -648,19 +685,22 @@ void gfx_update_light(float daytime, float rain_strength, float thunder_strength
 	float lightmap[256];
 	gfx_build_lightmap(lightmap, daytime, rain_strength, thunder_strength,
 					   light_lookup);
+	colors_slot = (colors_slot + 1u) & (GFX_LIGHT_LUT_SLOTS - 1u);
+	uint8_t* dst = colors[colors_slot];
 	for(int i = 0; i < 256; i++) {
 		uint8_t gray = roundf(lightmap[i] * 255.0F);
-		colors[i * 3 + 0] = gray;
-		colors[i * 3 + 1] = gray;
-		colors[i * 3 + 2] = gray;
+		dst[i * 3 + 0] = gray;
+		dst[i * 3 + 1] = gray;
+		dst[i * 3 + 2] = gray;
 	}
 
-	DCStoreRange(colors, sizeof(colors));
+	DCStoreRange(dst, sizeof(colors[0]));
+	GX_SetArray(GX_VA_CLR0, dst, 3 * sizeof(uint8_t));
 	GX_InvVtxCache();
 }
 
 float gfx_lookup_light(uint8_t light) {
-	return (float)colors[light * 3] / 255.0F;
+	return (float)colors[colors_slot][light * 3] / 255.0F;
 }
 
 void gfx_clear_buffers(uint8_t r, uint8_t g, uint8_t b) {
@@ -679,6 +719,10 @@ static uint32_t s_frame_token;
 void gfx_finish(bool vsync) {
 	assert(frame);
 
+	gfx_color_last = GX_TRUE;
+	gfx_depth_last = GX_TRUE;
+	gfx_depth_test_last = GX_TRUE;
+	gfx_depth_func_last = GX_LEQUAL;
 	GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
 	GX_SetColorUpdate(GX_TRUE);
 	/* Observer snapshots are MAIN-owned until fb_to_vi publication. The
@@ -1055,6 +1099,7 @@ bool gfx_capture_frame_rows(gfx_capture_rows_fn sink, void* user) {
 
 void gfx_mode_world() {
 	gfx_write_buffers(true, true, true);
+	gfx_matrix_texture(false, NULL);
 }
 
 void gfx_mode_gui() {
@@ -1067,6 +1112,9 @@ void gfx_mode_gui_viewport(int width, int height) {
 	Mtx44 projection;
 
 	guOrtho(projection, 0, height, 0, width, -256, 256);
+	memcpy(gfx_proj_last, projection, sizeof(gfx_proj_last));
+	gfx_proj_type_last = GX_ORTHOGRAPHIC;
+	gfx_proj_valid = true;
 	GX_LoadProjectionMtx(projection, GX_ORTHOGRAPHIC);
 	gfx_matrix_modelview(GLM_MAT4_IDENTITY);
 
@@ -1085,8 +1133,11 @@ void gfx_matrix_projection(mat4 proj, bool is_perspective) {
 	glm_mat4_mul(convert, proj, convert);
 	glm_mat4_transpose(convert);
 
-	GX_LoadProjectionMtx(convert,
-						 is_perspective ? GX_PERSPECTIVE : GX_ORTHOGRAPHIC);
+	uint8_t type = is_perspective ? GX_PERSPECTIVE : GX_ORTHOGRAPHIC;
+	memcpy(gfx_proj_last, convert, sizeof(gfx_proj_last));
+	gfx_proj_type_last = type;
+	gfx_proj_valid = true;
+	GX_LoadProjectionMtx(convert, type);
 }
 
 void gfx_matrix_modelview(mat4 mv) {
@@ -1435,7 +1486,10 @@ void gfx_blending(enum gfx_blend mode) {
 }
 
 void gfx_alpha_test(bool enable) {
+	gfx_alpha_enabled_last = enable;
 	if(enable) {
+		gfx_alpha_cmp_last = GX_GEQUAL;
+		gfx_alpha_ref_last = 16;
 		GX_SetAlphaCompare(GX_GEQUAL, 16, GX_AOP_AND, GX_ALWAYS, 0);
 		GX_SetZCompLoc(GX_FALSE);
 	} else {
@@ -1445,6 +1499,7 @@ void gfx_alpha_test(bool enable) {
 }
 
 void gfx_alpha_test_ref(bool enable, float ref) {
+	gfx_alpha_enabled_last = enable;
 	if(enable) {
 		// Beta's GL_GREATER (strict "greater than", 516) -- distinct from
 		// gfx_alpha_test's own fixed GX_GEQUAL/16 threshold; see gfx.h's
@@ -1452,6 +1507,8 @@ void gfx_alpha_test_ref(bool enable, float ref) {
 		// ref is already clamped to [0,1] by every caller (glAlphaFunc's own
 		// domain), so the round-trip cannot go out of range.
 		uint8_t byte_ref = (uint8_t)roundf(ref * 255.0f);
+		gfx_alpha_cmp_last = GX_GREATER;
+		gfx_alpha_ref_last = byte_ref;
 		GX_SetAlphaCompare(GX_GREATER, byte_ref, GX_AOP_AND, GX_ALWAYS, 0);
 		GX_SetZCompLoc(GX_FALSE);
 	} else {
@@ -1461,7 +1518,8 @@ void gfx_alpha_test_ref(bool enable, float ref) {
 }
 
 void gfx_write_buffers(bool color, bool depth, bool depth_test) {
-	GX_SetColorUpdate(color ? GX_TRUE : GX_FALSE);
+	gfx_color_last = color ? GX_TRUE : GX_FALSE;
+	GX_SetColorUpdate(gfx_color_last);
 
 	gfx_depth_last = depth ? GX_TRUE : GX_FALSE;
 	gfx_depth_test_last = depth_test ? GX_TRUE : GX_FALSE;
@@ -1494,6 +1552,77 @@ void gfx_depth_range(float near, float far) {
 	GX_SetViewport(vp_x, vp_y, vp_w, vp_h, near, far);
 }
 
+/* Beta EntityRenderer.java:568 glClear(GL_DEPTH_BUFFER_BIT) for the
+ * first-person held hand: GX has no standalone EFB Z-clear without copying
+ * the framebuffer, so emit a single Z-only quad across the active viewport
+ * (clipped by the active GX scissor in split-screen) at near=far=1.0F
+ * (GX_MAX_Z24), using GX_PNMTX1 (leaving GX_PNMTX0 untouched) and
+ * GX_VTXFMT1 with CLR0=DIRECT / CLR1=NONE, then restore every GX state. */
+void gfx_clear_depth(void) {
+	if(vp_w <= 0.0F || vp_h <= 0.0F)
+		return;
+
+	bool prev_lighting = gfx_lighting_last;
+	bool prev_tint = gfx_tint_prev;
+	if(prev_tint)
+		gfx_tint(false);
+	if(prev_lighting)
+		gfx_lighting(false);
+
+	GX_SetColorUpdate(GX_FALSE);
+	GX_SetAlphaUpdate(GX_FALSE);
+	GX_SetZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+	GX_SetAlphaCompare(GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0);
+	GX_SetZCompLoc(GX_TRUE);
+	GX_SetCullMode(GX_CULL_NONE);
+	GX_SetViewport(vp_x, vp_y, vp_w, vp_h, 1.0F, 1.0F);
+
+	Mtx44 ortho;
+	guOrtho(ortho, 0.0F, 1.0F, 0.0F, 1.0F, -1.0F, 1.0F);
+	GX_LoadProjectionMtx(ortho, GX_ORTHOGRAPHIC);
+
+	Mtx id;
+	guMtxIdentity(id);
+	GX_LoadPosMtxImm(id, GX_PNMTX1);
+	GX_SetCurrentMtx(GX_PNMTX1);
+
+	GX_Begin(GX_QUADS, GX_VTXFMT1, 4);
+	GX_Position3f32(0.0F, 0.0F, 0.0F);
+	GX_Color4u8(255, 255, 255, 255);
+	GX_TexCoord2f32(0.0F, 0.0F);
+	GX_Position3f32(1.0F, 0.0F, 0.0F);
+	GX_Color4u8(255, 255, 255, 255);
+	GX_TexCoord2f32(0.0F, 0.0F);
+	GX_Position3f32(1.0F, 1.0F, 0.0F);
+	GX_Color4u8(255, 255, 255, 255);
+	GX_TexCoord2f32(0.0F, 0.0F);
+	GX_Position3f32(0.0F, 1.0F, 0.0F);
+	GX_Color4u8(255, 255, 255, 255);
+	GX_TexCoord2f32(0.0F, 0.0F);
+	GX_End();
+
+	GX_SetCurrentMtx(GX_PNMTX0);
+	if(gfx_proj_valid)
+		GX_LoadProjectionMtx(gfx_proj_last, gfx_proj_type_last);
+	GX_SetViewport(vp_x, vp_y, vp_w, vp_h, 0.0F, 1.0F);
+	GX_SetCullMode(gfx_cull_last);
+	if(gfx_alpha_enabled_last) {
+		GX_SetAlphaCompare(gfx_alpha_cmp_last, gfx_alpha_ref_last, GX_AOP_AND,
+						   GX_ALWAYS, 0);
+		GX_SetZCompLoc(GX_FALSE);
+	} else {
+		GX_SetAlphaCompare(GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0);
+		GX_SetZCompLoc(GX_TRUE);
+	}
+	GX_SetColorUpdate(gfx_color_last);
+	GX_SetAlphaUpdate(GX_TRUE);
+	GX_SetZMode(gfx_depth_test_last, gfx_depth_func_last, gfx_depth_last);
+	if(prev_lighting)
+		gfx_lighting(true);
+	if(prev_tint)
+		gfx_tint(true);
+}
+
 void gfx_depth_func(enum depth_func func) {
 	switch(func) {
 		default:
@@ -1509,15 +1638,17 @@ void gfx_texture(bool enable) {
 }
 
 void gfx_lighting(bool enable) {
+	gfx_lighting_last = enable;
 	GX_SetVtxDesc(GX_VA_CLR0, enable ? GX_INDEX8 : GX_DIRECT);
 }
 
 void gfx_cull_func(enum cull_func func) {
 	switch(func) {
-		case MODE_NONE: GX_SetCullMode(GX_CULL_NONE); break;
-		case MODE_BACK: GX_SetCullMode(GX_CULL_BACK); break;
-		case MODE_FRONT: GX_SetCullMode(GX_CULL_FRONT); break;
+		case MODE_NONE: gfx_cull_last = GX_CULL_NONE; break;
+		case MODE_BACK: gfx_cull_last = GX_CULL_BACK; break;
+		case MODE_FRONT: gfx_cull_last = GX_CULL_FRONT; break;
 	}
+	GX_SetCullMode(gfx_cull_last);
 }
 
 void gfx_scissor(bool enable, uint32_t x, uint32_t y, uint32_t width,

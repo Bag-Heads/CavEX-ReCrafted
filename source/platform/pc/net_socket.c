@@ -238,6 +238,46 @@ int net_socket_receive(net_socket_t socket_value, void* data, size_t length) {
 	return count;
 }
 
+int net_socket_receive_timeout(net_socket_t socket_value, void* data,
+							   size_t length, unsigned timeout_ms) {
+	if(socket_value == NET_SOCKET_INVALID || !data || length == 0)
+		return -1;
+	native_socket_t sock = (native_socket_t)socket_value;
+#ifndef _WIN32
+	if(sock < 0 || sock >= FD_SETSIZE)
+		return -1;
+#endif
+	fd_set rfds;
+	FD_ZERO(&rfds);
+	FD_SET(sock, &rfds);
+	struct timeval tv;
+	tv.tv_sec = (long)(timeout_ms / 1000u);
+	tv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
+#ifdef _WIN32
+	int sel = select(0, &rfds, NULL, NULL, &tv);
+	if(sel == 0)
+		return NET_SOCKET_WOULDBLOCK;
+	if(sel < 0)
+		return -1;
+	int cap = (length > 0x7FFFFFFFu) ? 0x7FFFFFFF : (int)length;
+	int count = recv(sock, (char*)data, cap, 0);
+	return (count < 0) ? -1 : count;
+#else
+	int sel = select(sock + 1, &rfds, NULL, NULL, &tv);
+	if(sel == 0)
+		return NET_SOCKET_WOULDBLOCK;
+	if(sel < 0)
+		return (errno == EINTR) ? NET_SOCKET_WOULDBLOCK : -1;
+	size_t cap = (length > 0x7FFFFFFFu) ? 0x7FFFFFFFu : length;
+	ssize_t count = recv(sock, data, cap, 0);
+	if(count < 0)
+		return (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+			? NET_SOCKET_WOULDBLOCK
+			: -1;
+	return (int)count;
+#endif
+}
+
 int net_socket_send(net_socket_t socket_value, const void* data, size_t length) {
 	native_socket_t socket = (native_socket_t)socket_value;
 #ifdef CAVEWII_CLIENT_INTERFACE_TEST

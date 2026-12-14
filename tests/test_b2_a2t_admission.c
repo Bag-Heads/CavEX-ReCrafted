@@ -921,6 +921,11 @@ static void test_c47_shell_credit(void) {
 	 * credited only what the pool holds now; an admitted ticket's own shells
 	 * are promised to every later decision. */
 	c47_host_at(0, 100, 4);
+	/* PORTAL-F1: b31_d6's Nether does not exist on the client (it was retired
+	 * when the host returned). Step (5) left this fixture's slot 1 world
+	 * behind unviewed; an existing unviewed world of the requested generation
+	 * is F1's own case (test_portal_f1_return_resident), not this one. */
+	client_ctx_registry_retire(reg, 1);
 	s_mem1 = wii_free;
 	c47_pool_set(41, 648, 664, 0);
 	rec = c47_decide(17, 1, 300, need1, shells);
@@ -1010,6 +1015,228 @@ static void test_c47_shell_credit(void) {
 	check(held_is(0, 0, 0), "C47 r2 fixture leaves no capacity held");
 	gstate.players[0].local_player = saved_player;
 
+	clin_capacity_set_reply_sender(NULL);
+	clin_capacity_set_shell_view_provider(NULL);
+	clin_capacity_set_budget_provider(NULL);
+	s_mem1 = 64u << 20;
+	flag(false);
+}
+
+/* PORTAL-F1 (merge/PORTAL-REFUSAL-1201.md; real Wii, released d81ec23d7,
+ * 2026-12-01 21:22:42 + 21:23:05, toast "no MEM1 n0.5 f4.5 h0.0M"): the guest
+ * entered the Nether, the host followed (share), the guest left the game, and
+ * the host's return to the Overworld was refused. The Overworld (slot 0) was
+ * still resident -- never retired, drained to the arrival core, and the
+ * landing joins it (clin_world_payload_prepare_landing) -- but with no view
+ * on it the request took the NEW branch and was charged a complete new world:
+ * need 1,258,376 - full shell credit 656 x 1,152 = 502,664 B against Arena1
+ * 4,666,163..4,696,967 - 4 MiB (short by at most 30,805 B).
+ * F1: what that world still holds, measured at the decision, is not charged:
+ * its chunk shells count like free pool slots and its section dictionary /
+ * render-list buffers come off the need's non-shell part. */
+static struct entity s_f1_guest;
+static void f1_unload(w_coord_t cx, w_coord_t cz, uint8_t index, uint32_t gen) {
+	clin_process(&(struct client_rpc) {.type = CRPC_UNLOAD_CHUNK,
+		.world_index = index, .world_generation = gen,
+		.payload.unload_chunk = {.x = cx, .z = cz}});
+}
+
+/* The table bytes a drained world keeps (the dictionary DATA buffer + the
+ * render lists; not the index, which shrinks), from the public accessors
+ * only (as c43_ring_bytes). */
+static uint64_t f1_tables(unsigned slot, uint64_t* chunks) {
+	struct clin_world_payload_memory m;
+	struct clin_world_payload p;
+	assert(clin_world_payload_memory(slot, &m)
+		&& clin_world_payload_of_slot(slot, &p) && p.terrain);
+	uint64_t r = p.terrain->sections->data
+		? (uint64_t)p.terrain->sections->freelist_cap
+			* sizeof(*p.terrain->sections->data) : 0;
+	assert(r <= m.terrain.dict_bytes);
+	for(unsigned v = 0; v < WORLD_RENDER_VIEWS; v++)
+		r += p.terrain->render_views[v].capacity * sizeof(struct chunk*);
+	if(chunks)
+		*chunks = m.terrain.chunks;
+	return r;
+}
+
+/* Host + guest both in the Nether (slot 1, gen 200), the Overworld (slot 0,
+ * gen 100) left behind with no view on it. */
+static void f1_setup(const struct clin_capacity_need* nd,
+					 clin_capacity_ticket* guest_ticket) {
+	flag(true);
+	clin_capacity_set_budget_provider(budget);
+	clin_capacity_set_shell_view_provider(c47_view);
+	clin_capacity_set_reply_sender(c43_reply);
+	s_mem1 = 64u << 20;
+	s_mem2 = 32u << 20;
+	c47_pool_set(41, 648, 664, 0);
+	c47_host_at(0, 100, 4); /* the host's 81-column Overworld ring */
+	*guest_ticket = 0;
+	assert(clin_capacity_reserve_world(1, 200, nd, guest_ticket) == CLIN_CAP_OK);
+	assert(clin_capacity_commit(*guest_ticket));
+	guest_move(1, 200);
+	c43_ring(1, 200, 4);
+	memset(&s_f1_guest, 0, sizeof s_f1_guest);
+	s_f1_guest.pos[0] = 8.5f;
+	s_f1_guest.pos[1] = 70.0f;
+	s_f1_guest.pos[2] = 8.5f;
+	gstate.players[1].local_player = &s_f1_guest;
+	host_reset(1, 200); /* the host joins the guest's Nether */
+	gstate.players[0].local_player = &s_c47_host;
+	const struct client_world_context* ow = client_ctx_registry_current(reg, 0);
+	const struct client_world_context* ne = client_ctx_registry_current(reg, 1);
+	assert(clin_world_payload_primary_slot() == 1 && ow && ne);
+	assert(ow->server_generation == 100 && !ow->bound_views);
+	assert(ne->bound_views == 3u && clin_world_payload_ready(0));
+}
+
+static void test_portal_f1_return_resident(void) {
+	const uint32_t need1 = 1258376u, shells = 656u;
+	const struct clin_capacity_need nd = {.mem1_bytes = need1,
+		.mem2_bytes = 2654208u, .mem1_shells = shells};
+	struct entity* saved0 = gstate.players[0].local_player;
+	struct entity* saved1 = gstate.players[1].local_player;
+	struct hw_admit_diag rec;
+	clin_capacity_ticket guest = 0;
+	f1_setup(&nd, &guest);
+
+	/* (0) PROOF the credit rests on: draining the Overworld to the arrival
+	 * core keeps its dictionary data buffer and its render lists. Only the
+	 * dictionary index may shrink (m-dict.h). */
+	struct clin_world_payload ow;
+	assert(clin_world_payload_of_slot(0, &ow) && ow.terrain);
+	uint64_t chunks_full = 0, chunks_core = 0;
+	uint64_t tables_full = f1_tables(0, &chunks_full);
+	size_t data_cap_full = ow.terrain->sections->freelist_cap;
+	size_t index_full = ((size_t)ow.terrain->sections->mask + 1u)
+		* sizeof(*ow.terrain->sections->index);
+	for(w_coord_t dz = -4; dz <= 4; dz++)
+		for(w_coord_t dx = -4; dx <= 4; dx++)
+			if(dx < -1 || dx > 1 || dz < -1 || dz > 1)
+				f1_unload(dx, dz, 0, 100);
+	uint64_t tables_core = f1_tables(0, &chunks_core);
+	size_t index_core = ((size_t)ow.terrain->sections->mask + 1u)
+		* sizeof(*ow.terrain->sections->index);
+	printf("F1 drain: chunks %llu -> %llu, data + render tables %llu -> %llu B, "
+		   "index %llu -> %llu B, dict data cap %llu -> %llu entries\n",
+		(unsigned long long)chunks_full, (unsigned long long)chunks_core,
+		(unsigned long long)tables_full, (unsigned long long)tables_core,
+		(unsigned long long)index_full, (unsigned long long)index_core,
+		(unsigned long long)data_cap_full,
+		(unsigned long long)ow.terrain->sections->freelist_cap);
+	check(chunks_full == 81u * COLUMN_HEIGHT && chunks_core == 9u * COLUMN_HEIGHT
+			&& ow.terrain->sections->freelist_cap == data_cap_full
+			&& tables_core == tables_full && tables_core > 0
+			&& index_core <= index_full,
+		"F1 proof: a world drained to its 3x3 core keeps its dictionary data "
+		"buffer and render lists unchanged (only the index may shrink)");
+	/* the need's non-shell part (437,064) less its dictionary-index charge,
+	 * by hand from world.c's need: 81 columns -> 256 buckets, (2 x 256 + 81)
+	 * index words + 3 x 128 rounding; the index regrows, so it stays charged */
+	const uint64_t index_charge = (2u * 256u + 81u)
+		* sizeof(*ow.terrain->sections->index) + 3u * 128u;
+	const uint64_t non_shell = need1 - (uint64_t)shells * 1252u - index_charge;
+	const uint64_t table_credit = tables_core < non_shell ? tables_core : non_shell;
+	/* full shell credit with F1 (584 free + 72 resident >= 656); before F1
+	 * min(664 - 80, 656) = 584 shells */
+	const uint64_t old_charge = need1 - 584u * 1152u;
+	const uint64_t new_charge = need1 - (uint64_t)shells * 1152u - table_credit;
+	printf("F1 charge: before %llu B, F1 %llu B (table credit %llu B, "
+		   "PC-measured; Wii tables are larger)\n",
+		(unsigned long long)old_charge, (unsigned long long)new_charge,
+		(unsigned long long)table_credit);
+	assert(new_charge < old_charge);
+
+	/* T2: the guest is still in the Nether (its ticket committed, resident). */
+	uint64_t gross = 0;
+	clin_capacity_held(&gross, NULL, NULL);
+	uint64_t ring = c43_ring_bytes(1);
+	uint64_t net = gross - (ring < gross ? ring : gross);
+	/* its ticket still promises 656 - 648 = 8 shells: 664 - 80 - 8 free
+	 * slots + 72 resident = 648 of the 656 shells credited */
+	const uint64_t t2_charge = need1 - 648u * 1152u - table_credit;
+	s_mem1 = CLIN_CAP_MEM1_MARGIN + net + t2_charge;
+	rec = c47_decide(40, 0, 100, need1, shells);
+	if(s_c43_res != CLIN_CAP_OK)
+		printf("F1 T2: res %u branch %u guard %u charged %u credit %u/%u ring %u "
+			   "promised %u\n", (unsigned)s_c43_res, rec.branch, rec.shell_guard,
+			rec.charged_mem1, rec.credit_bytes, rec.credit_shells,
+			rec.ring_outstanding, rec.shell_promised);
+	check(s_c43_res == CLIN_CAP_OK && s_c43_ticket
+			&& rec.branch == HW_ADMIT_BRANCH_NEW
+			&& rec.charged_mem1 == t2_charge
+			&& rec.credit_bytes == need1 - t2_charge
+			&& rec.credit_shells == 648u && rec.shell_promised == 8u
+			&& rec.shell_guard == HW_ADMIT_SHELL_APPLIED,
+		"F1 T2: return to the resident unviewed Overworld, guest still in the "
+		"Nether, admits at margin + held + F1 charge (RED: no_mem1)");
+	c47_release_reply();
+	s_mem1--;
+	rec = c47_decide(41, 0, 100, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && !s_c43_ticket,
+		"F1 T2 edge: one byte below the F1 line still refuses");
+
+	/* T1: the guest left the game (view 1 gone, its ticket released): the
+	 * tape. Arena1 at the top of the refused band admits. */
+	struct client_world_context* ne = client_ctx_registry_current(reg, 1);
+	assert(ne && client_ctx_unbind_view(ne, 1));
+	gstate.players[1].local_player = NULL;
+	assert(clin_capacity_release(guest));
+	check(held_is(0, 0, 0),
+		"F1 T1 fixture: nothing held after the guest left (the tape's h0.0)");
+	s_mem1 = 4696967u; /* tape: f4.5, refused; 4,696,968 needed before F1 */
+	rec = c47_decide(42, 0, 100, need1, shells);
+	if(s_c43_res != CLIN_CAP_OK)
+		printf("F1 T1: res %u branch %u guard %u charged %u credit %u/%u ring %u "
+			   "promised %u\n", (unsigned)s_c43_res, rec.branch, rec.shell_guard,
+			rec.charged_mem1, rec.credit_bytes, rec.credit_shells,
+			rec.ring_outstanding, rec.shell_promised);
+	check(s_c43_res == CLIN_CAP_OK && s_c43_ticket
+			&& rec.branch == HW_ADMIT_BRANCH_NEW && rec.would_refuse_old
+			&& rec.charged_mem1 == new_charge,
+		"F1 T1: the 12-01 tape (Arena1 4,696,967 B, need 1,258,376, 656 "
+		"shells, nothing held) admits (RED: no_mem1 n0.5 f4.5 h0.0M)");
+	c47_release_reply();
+	s_mem1 = CLIN_CAP_MEM1_MARGIN + new_charge - 1u;
+	rec = c47_decide(43, 0, 100, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1,
+		"F1 T1 edge: Arena1 one byte below margin + F1 charge refuses");
+	/* an unhealthy pool keeps the table credit only (no shell credit) */
+	c47_pool_set(41, 648, 664, 1);
+	s_mem1 = CLIN_CAP_MEM1_MARGIN + need1 - table_credit;
+	rec = c47_decide(44, 0, 100, need1, shells);
+	check(s_c43_res == CLIN_CAP_OK
+			&& rec.shell_guard == HW_ADMIT_SHELL_POOL_UNHEALTHY
+			&& rec.credit_shells == 0 && rec.credit_bytes == table_credit,
+		"F1: a live fallback shell drops the shell credit, keeps the tables");
+	c47_release_reply();
+	s_mem1--;
+	rec = c47_decide(45, 0, 100, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1, "F1: ... and one byte less refuses");
+	c47_pool_set(41, 648, 664, 0);
+
+	/* T3 guards: no credit unless it is exactly the resident world. */
+	s_mem1 = 4696967u;
+	rec = c47_decide(46, 0, 100, need1, 0); /* legacy request, no shell part */
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.charged_mem1 == need1
+			&& rec.shell_guard == HW_ADMIT_SHELL_NO_SHELL_PART,
+		"F1 T3: a request without a shell part gets no credit");
+	s_mem1 = CLIN_CAP_MEM1_MARGIN - 1u;
+	rec = c47_decide(47, 0, 100, need1, shells);
+	check(s_c43_res == CLIN_CAP_NO_MEM1,
+		"F1 T3: Arena1 below the 4 MiB margin refuses whatever is resident");
+	s_mem1 = 4696967u;
+	rec = c47_decide(48, 0, 101, need1, shells); /* another generation */
+	check(s_c43_res == CLIN_CAP_NO_MEM1 && rec.charged_mem1 == old_charge,
+		"F1 T3: another generation of the slot is a new world (no F1 credit)");
+	client_ctx_registry_retire(reg, 0); /* the Overworld is being torn down */
+	rec = c47_decide(49, 0, 100, need1, shells);
+	check(s_c43_res != CLIN_CAP_OK, "F1 T3: a retiring Overworld is not credited");
+	check(held_is(0, 0, 0), "F1 fixture leaves no capacity held");
+
+	gstate.players[0].local_player = saved0;
+	gstate.players[1].local_player = saved1;
 	clin_capacity_set_reply_sender(NULL);
 	clin_capacity_set_shell_view_provider(NULL);
 	clin_capacity_set_budget_provider(NULL);
@@ -1334,6 +1561,7 @@ int main(void) {
 	test_c43_net_held();
 	test_c45_departing_credit();
 	test_c47_shell_credit();
+	test_portal_f1_return_resident();
 	test_landing();
 	test_wire();
 	test_final_contract();

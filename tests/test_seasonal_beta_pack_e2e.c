@@ -339,6 +339,44 @@ int main(int argc, char** argv) {
 	check(load("beta", 0, 2026, 4, 9) == load("beta_off", 0, 2026, 4, 9),
 		  "E5 Off on Easter day: the Beta pack loads exactly as without its seasonal/ folder");
 
+	/* E6: upgraded 0.1.0/0.1.1/0.1.2 Beta pack (NO seasonal/ folder and NO
+	 * "seasonal/" entries in .cavewii-pack.json) produces the EXACT SAME
+	 * holiday textures in memory as a freshly re-imported pack, with zero
+	 * disk writes and zero re-import. */
+	copy_tree("beta", "beta_upgrade", "seasonal");
+	{
+		JSON_Value* mv = json_parse_file("beta_upgrade/.cavewii-pack.json");
+		assert(mv);
+		JSON_Object* mo = json_value_get_object(mv);
+		JSON_Array* files = json_object_get_array(mo, "files");
+		assert(files);
+		for(size_t i = json_array_get_count(files); i > 0; i--) {
+			JSON_Object* fo = json_array_get_object(files, i - 1);
+			const char* p = fo ? json_object_get_string(fo, "path") : NULL;
+			if(p && strncmp(p, "seasonal/", 9) == 0)
+				json_array_remove(files, i - 1);
+		}
+		assert(json_serialize_to_file_pretty(mv, "beta_upgrade/.cavewii-pack.json")
+			   == JSONSuccess);
+		json_value_free(mv);
+	}
+	for(size_t k = 0; k < sizeof days / sizeof days[0]; k++) {
+		char label[220];
+		uint64_t fresh = load("beta", 1, days[k].y, days[k].m, days[k].d);
+		uint64_t upg = load("beta_upgrade", 1, days[k].y, days[k].m, days[k].d);
+		snprintf(label, sizeof label,
+				 "E6 %s: upgraded Beta pack without seasonal/ == freshly imported pack (all slots + atlas tables)",
+				 days[k].label);
+		check(upg == fresh, label);
+	}
+	check(!is_dir("beta_upgrade/seasonal"),
+		  "E6 read-only: upgraded Beta pack fallback wrote no seasonal/ files to disk");
+	load("beta_upgrade", 1, 2026, 4, 9);
+	check(slot_is_file(&texture_sheep, "beta_upgrade/mob/sheep.png"),
+		  "E6 Easter: upgraded Beta pack keeps its own normal mob/sheep.png body");
+	check(load("beta_upgrade", 0, 2026, 4, 9) == load("beta_off", 0, 2026, 4, 9),
+		  "E6 Off on Easter day: upgraded Beta pack stays plain outside season");
+
 	seasonal_test_set_clock(NULL);
 	seasonal_test_set_localtime(NULL);
 	assert(CHDIR("..") == 0);

@@ -241,6 +241,11 @@ struct server_chunk {
 	 * rollback leaves it set (a redundant refresh is safe, a lost one is not).
 	 * Runtime-only, never serialized. */
 	bool pub_debt;
+	/* True while this column's prepared secondary-slot landing CRPC_CHUNK
+	 * snapshot is guaranteed unmodified (no block, metadata, or light store
+	 * since landing_stream_step()). Fits in the existing padding before
+	 * last_save_time_lo (sizeof unchanged). Runtime-only, never serialized. */
+	bool landing_terrain_clean;
 	uint32_t last_save_time_lo; /* PICKUP-CHUNK: Beta lastSaveTime, low word */
 	/* G9X-6: digest of the planes of the last snapshot the client FIFO
 	 * accepted (valid only for snapshots sent by server_local.c). A store
@@ -1527,6 +1532,7 @@ bool server_world_save_chunk_obj(struct server_world* w, bool erase,
  * Server thread only; called at the save-batch seams and the sync barrier. */
 void server_world_reconcile_pending_saves(struct server_world* w);
 bool server_world_checkpoint_chunks(struct server_world* w);
+bool server_world_checkpoint_chunks_batched(struct server_world* w);
 #ifdef CAVEWII_SERVER_LOCAL_TEST
 /* IMP-QUIT-UNSAVABLE: while armed, checkpoint passes refuse to save chunk
  * (x, z) exactly like a fail-closed entity_preserve (nothing written, the

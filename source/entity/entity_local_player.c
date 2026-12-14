@@ -2349,6 +2349,11 @@ void entity_local_player_vehicle_moved(struct entity* v, double dy) {
 		rider = v->data.boat.occupant_id;
 	else if(v->type == ENTITY_MINECART && v->data.minecart.occupied)
 		rider = v->data.minecart.occupant_id;
+	else if(v->type == ENTITY_MONSTER && v->data.monster.id == MONSTER_PIG
+			&& v->data.monster.pig_ridden && gstate.remote_session)
+		/* #97 STATS-PARITY-PIGFALL-ONLINE: online only (local mode already
+		 * fires GE_PIG_FELL_WITH_RIDER on the server). */
+		rider = v->data.monster.pig_rider_id;
 	else
 		return; /* riddenByEntity == null: nothing to forward */
 	int32_t cm = stats_beta_fall_cm(f);

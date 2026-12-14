@@ -24,6 +24,10 @@
 #include "config.h"
 #include "game/gui/screen.h"
 #include "parson/parson.h"
+#include "platform/net_socket.h"
+#include "platform/thread.h"
+#include "platform/time.h"
+#include "platform/wii/net_socket_trace.h"
 
 #include <stdlib.h>
 
@@ -676,6 +680,914 @@ static void test_ping_bars_thresholds(void) {
 		 "(5/<150, 4/<300, 3/<600, 2/<1000, 1/else)");
 }
 
+struct mps_shutdown_gate {
+	struct thread_mutex lock;
+	struct thread_cond cv;
+	bool release;
+	bool exited;
+};
+
+struct mps_shutdown_obs {
+	unsigned joined;
+	unsigned abandoned;
+};
+
+static void mps_shutdown_dispose_hook(const struct thread* t, bool completed,
+									  void* user) {
+	(void)t;
+	struct mps_shutdown_obs* obs = user;
+	if(completed)
+		obs->joined++;
+	else
+		obs->abandoned++;
+}
+
+static void* mps_blocked_worker_fn(void* user) {
+	struct mps_shutdown_gate* gate = user;
+	thread_mutex_lock(&gate->lock);
+	while(!gate->release)
+		thread_cond_wait(&gate->cv, &gate->lock);
+	gate->exited = true;
+	thread_cond_broadcast(&gate->cv);
+	thread_mutex_unlock(&gate->lock);
+	return NULL;
+}
+
+static void* mps_quick_worker_fn(void* user) {
+	(void)user;
+	return NULL;
+}
+
+/* Audit 2026-12-04 §1.1: screen_mps_ping_reap_poll(true) at process shutdown
+ * must join completed workers (completed=true) and honestly abandon workers
+ * still blocked in IOS/DNS (completed=false) after a bounded wait rather than
+ * calling thread_dispose(..., true) and hanging Wii LWP_JoinThread. */
+static void test_shutdown_reap_does_not_join_blocked_ping(void) {
+	screen_mps_ping_reap_poll(true);
+	struct mps_shutdown_gate gate = {0};
+	assert(thread_mutex_init(&gate.lock));
+	assert(thread_cond_init(&gate.cv));
+
+	/* Park blocked FIRST so parking quick (whose park_for_reap polls first)
+	 * does not prematurely reap quick before shutdown runs. */
+	screen_mps_test_park_worker(mps_blocked_worker_fn, &gate, false);
+	screen_mps_test_park_worker(mps_quick_worker_fn, NULL, true);
+
+	struct mps_shutdown_obs obs = {0};
+	thread_dispose_test_hook_set(mps_shutdown_dispose_hook, &obs);
+	ptime_t t0 = time_get();
+	screen_mps_ping_reap_poll(true);
+	int32_t elapsed = time_diff_ms(t0, time_get());
+	thread_dispose_test_hook_set(NULL, NULL);
+
+	thread_mutex_lock(&gate.lock);
+	gate.release = true;
+	thread_cond_broadcast(&gate.cv);
+	while(!gate.exited)
+		thread_cond_wait(&gate.cv, &gate.lock);
+	thread_mutex_unlock(&gate.lock);
+	thread_cond_destroy(&gate.cv);
+	thread_mutex_destroy(&gate.lock);
+
+	assert(elapsed < 2000);
+	assert(obs.joined == 1);
+	assert(obs.abandoned == 1);
+	puts("  shutdown ping reap joins done worker and abandons blocked worker "
+		 "(no Wii LWP_JoinThread hang)");
+}
+
+/* ---- Code Review 2026-12-11 findings 2, 3, and 8 ------------------------ */
+
+struct mps_fake_clock {
+	int64_t ms;
+};
+
+static int64_t mps_fake_clock_read(void* user) {
+	struct mps_fake_clock* c = user;
+	return __atomic_load_n(&c->ms, __ATOMIC_ACQUIRE);
+}
+
+static void mps_fake_clock_add(struct mps_fake_clock* c, int64_t delta) {
+	__atomic_fetch_add(&c->ms, delta, __ATOMIC_ACQ_REL);
+}
+
+/* Finding 2: drive the production sweep across all 16 servers with delayed
+ * workers and a fake clock, trigger Refresh mid-sweep, release the workers,
+ * and assert zero lost handles (overflow == 0), full reclamation, and
+ * restart eligibility preserved. */
+struct mps_sweep_delay_ctx {
+	struct thread_mutex lock;
+	struct thread_cond cv;
+	struct mps_fake_clock* clock;
+	bool release;
+	unsigned spawned;
+	unsigned in_recv;
+	unsigned closed;
+};
+
+static intptr_t mps_sweep_connect(const char* host, uint16_t port, char* err,
+								  size_t err_cap, void* user) {
+	(void)host;
+	(void)port;
+	(void)err;
+	(void)err_cap;
+	struct mps_sweep_delay_ctx* ctx = user;
+	thread_mutex_lock(&ctx->lock);
+	unsigned id = ++ctx->spawned;
+	thread_mutex_unlock(&ctx->lock);
+	return (intptr_t)id;
+}
+
+static int mps_sweep_send(intptr_t sock, const void* data, size_t len,
+						  void* user) {
+	(void)sock;
+	(void)data;
+	(void)user;
+	return (int)len;
+}
+
+static int mps_sweep_wait_release(struct mps_sweep_delay_ctx* ctx) {
+	thread_mutex_lock(&ctx->lock);
+	ctx->in_recv++;
+	thread_cond_broadcast(&ctx->cv);
+	while(!ctx->release)
+		thread_cond_wait(&ctx->cv, &ctx->lock);
+	thread_mutex_unlock(&ctx->lock);
+	return 0; /* peer close after release */
+}
+
+static int mps_sweep_recv_timeout(intptr_t sock, void* data, size_t len,
+								  unsigned timeout_ms, void* user) {
+	(void)sock;
+	(void)data;
+	(void)len;
+	(void)timeout_ms;
+	return mps_sweep_wait_release((struct mps_sweep_delay_ctx*)user);
+}
+
+static void mps_sweep_close(intptr_t sock, void* user) {
+	(void)sock;
+	struct mps_sweep_delay_ctx* ctx = user;
+	thread_mutex_lock(&ctx->lock);
+	ctx->closed++;
+	thread_cond_broadcast(&ctx->cv);
+	thread_mutex_unlock(&ctx->lock);
+}
+
+static bool mps_sweep_wait_in_recv_bounded(struct mps_sweep_delay_ctx* ctx,
+										   unsigned want_recv, unsigned step,
+										   uint32_t timeout_ms, char* diag,
+										   size_t diag_cap) {
+	ptime_t deadline = time_add_ms(time_get(), timeout_ms);
+	for(;;) {
+		thread_mutex_lock(&ctx->lock);
+		unsigned in_recv = ctx->in_recv;
+		unsigned spawned = ctx->spawned;
+		unsigned closed = ctx->closed;
+		thread_mutex_unlock(&ctx->lock);
+		if(in_recv >= want_recv)
+			return true;
+		if(time_reached(time_get(), deadline)) {
+			uint32_t active = 0, reclaimed = 0, overflow = 0;
+			size_t cursor = 0;
+			bool in_flight = false;
+			screen_mps_test_ping_counters(&active, &reclaimed, &overflow,
+										  &cursor, &in_flight);
+			if(diag && diag_cap > 0) {
+				snprintf(diag, diag_cap,
+						 "phase=sweep_recv step=%u want_recv=%u in_recv=%u "
+						 "spawned=%u closed=%u cursor=%zu in_flight=%d "
+						 "active_workers=%u reclaimed=%u overflow=%u",
+						 step, want_recv, in_recv, spawned, closed, cursor,
+						 (int)in_flight, active, reclaimed, overflow);
+			}
+			return false;
+		}
+		thread_msleep(1);
+	}
+}
+
+static void test_ping_sweep_16_delayed_workers_zero_overflow(void) {
+	screen_mps_ping_reap_poll(true);
+	screen_mps_test_ping_reset_counters();
+	screen_mps_test_reset_servers();
+	for(size_t i = 0; i < CONFIG_MP_SERVER_LIST_MAX; i++) {
+		char name[32], addr[64];
+		snprintf(name, sizeof(name), "Srv%02u", (unsigned)i);
+		snprintf(addr, sizeof(addr), "10.0.0.%u:25565", (unsigned)(i + 1));
+		assert(screen_mps_test_add_server(name, addr));
+	}
+	assert(screen_mps_test_server_count() == CONFIG_MP_SERVER_LIST_MAX);
+
+	struct mps_fake_clock clk = {.ms = 1000};
+	struct mps_sweep_delay_ctx ctx = {.clock = &clk};
+	assert(thread_mutex_init(&ctx.lock));
+	assert(thread_cond_init(&ctx.cv));
+
+	struct screen_mps_test_socket_ops ops = {
+		.connect = mps_sweep_connect,
+		.send = mps_sweep_send,
+		.receive_timeout = mps_sweep_recv_timeout,
+		.close = mps_sweep_close,
+		.user = &ctx,
+	};
+	struct mps_shutdown_obs disp = {0};
+	thread_dispose_test_hook_set(mps_shutdown_dispose_hook, &disp);
+	screen_mps_test_set_clock_fn(mps_fake_clock_read, &clk);
+	screen_mps_test_set_socket_ops(&ops);
+	screen_mps_test_set_ping_net_ready(true);
+	screen_mps_test_ping_reset_sweep();
+
+	/* Park up to the reap-slot ceiling by driving the real sweep across 16
+	 * rows with workers held inside status receive. */
+	for(unsigned step = 0; step < 32; step++) {
+		uint32_t active = 0, reclaimed = 0, overflow = 0;
+		size_t cursor = 0;
+		bool in_flight = false;
+		screen_mps_test_ping_tick();
+		screen_mps_test_ping_counters(&active, &reclaimed, &overflow, &cursor,
+									  &in_flight);
+		assert(overflow == 0
+			   && "Finding 2: sweep must never overflow ping reap slots");
+		if(!in_flight)
+			break; /* deferred once all 8 reap slots are occupied */
+		/* Wait until this spawned worker enters recv (phase 1), bounded so a
+		 * regression that drops or exits the worker early fails with state. */
+		unsigned want_recv = step + 1;
+		char wait_diag[256] = {0};
+		if(!mps_sweep_wait_in_recv_bounded(&ctx, want_recv, step, 5000,
+										   wait_diag, sizeof(wait_diag))) {
+			fprintf(stderr, "FAIL test_ping_sweep worker wait timeout: %s\n",
+					wait_diag);
+			thread_mutex_lock(&ctx.lock);
+			ctx.release = true;
+			thread_cond_broadcast(&ctx.cv);
+			thread_mutex_unlock(&ctx.lock);
+			assert(false && "sweep worker did not reach recv before deadline");
+		}
+		/* Advance fake clock past Phase B 1.5 s budget so UI abandons row. */
+		mps_fake_clock_add(&clk, 1600);
+		screen_mps_test_ping_tick();
+		screen_mps_test_ping_counters(&active, &reclaimed, &overflow, &cursor,
+									  &in_flight);
+		assert(overflow == 0
+			   && "Finding 2: abandoning timed-out worker must never overflow");
+		assert(!in_flight);
+	}
+
+	uint32_t active = 0, reclaimed = 0, overflow = 0;
+	size_t cursor = 0;
+	bool in_flight = false;
+	screen_mps_test_ping_counters(&active, &reclaimed, &overflow, &cursor,
+								  &in_flight);
+	assert(active == 8 && overflow == 0 && !in_flight && cursor == 8);
+	assert(disp.abandoned == 0);
+
+	/* Calling tick repeatedly while full must defer without spawning or
+	 * overflowing. */
+	for(int i = 0; i < 5; i++)
+		screen_mps_test_ping_tick();
+	screen_mps_test_ping_counters(&active, &reclaimed, &overflow, &cursor,
+								  &in_flight);
+	assert(active == 8 && overflow == 0 && !in_flight && cursor == 8);
+
+	/* Trigger Refresh while all 8 reap slots are occupied: still 0 overflow
+	 * and still defers spawning row 0 until a slot frees up. */
+	screen_mps_test_ping_reset_sweep();
+	screen_mps_test_ping_tick();
+	screen_mps_test_ping_counters(&active, &reclaimed, &overflow, &cursor,
+								  &in_flight);
+	assert(active == 8 && overflow == 0 && !in_flight && cursor == 0);
+
+	/* Now release all delayed workers so they finish and get reaped, then
+	 * drive the full 16-server sweep to completion. */
+	thread_mutex_lock(&ctx.lock);
+	ctx.release = true;
+	thread_cond_broadcast(&ctx.cv);
+	thread_mutex_unlock(&ctx.lock);
+
+	ptime_t wall_deadline = time_add_ms(time_get(), 5000);
+	for(;;) {
+		screen_mps_test_ping_tick();
+		screen_mps_test_ping_counters(&active, &reclaimed, &overflow, &cursor,
+									  &in_flight);
+		assert(overflow == 0);
+		if(cursor == CONFIG_MP_SERVER_LIST_MAX && !in_flight && active == 0)
+			break;
+		assert(!time_reached(time_get(), wall_deadline));
+		thread_msleep(1);
+	}
+
+	assert(overflow == 0);
+	assert(active == 0);
+	assert(reclaimed == 8);
+	assert(disp.abandoned == 0);
+	assert(disp.joined == ctx.spawned);
+	assert(ctx.closed == ctx.spawned);
+	assert(screen_mps_ping_reap_poll(false)
+		   && "self-restart gate (mps_ping_clean) must remain open");
+
+	screen_mps_test_set_socket_ops(NULL);
+	screen_mps_test_set_clock_fn(NULL, NULL);
+	thread_dispose_test_hook_set(NULL, NULL);
+	thread_cond_destroy(&ctx.cv);
+	thread_mutex_destroy(&ctx.lock);
+	puts("  Finding 2: 16-server delayed sweep + Refresh defers cleanly with "
+		 "0 lost handles, full reclamation, and restart eligibility intact");
+}
+
+/* Finding 3 (+ Finding 2 worker receive bound): exercise every split point of
+ * a valid 0xFF+string16 reply, every early-EOF truncation, and complete
+ * silence through the REAL production mps_ping_worker. */
+struct mps_split_sock_ctx {
+	struct mps_fake_clock* clock;
+	const uint8_t* payload;
+	size_t payload_len;
+	size_t split_at; /* 0 = 1-byte chunks, >0 = two chunks [0..split_at) + rest */
+	size_t pos;
+	bool silent_mode;
+	unsigned timeout_calls;
+	int64_t connect_latency_ms;
+};
+
+static intptr_t mps_split_connect(const char* host, uint16_t port, char* err,
+								  size_t err_cap, void* user) {
+	(void)host;
+	(void)port;
+	(void)err;
+	(void)err_cap;
+	struct mps_split_sock_ctx* ctx = user;
+	if(ctx->connect_latency_ms > 0)
+		mps_fake_clock_add(ctx->clock, ctx->connect_latency_ms);
+	return (intptr_t)1;
+}
+
+static int mps_split_send(intptr_t sock, const void* data, size_t len,
+						  void* user) {
+	(void)sock;
+	(void)user;
+	assert(len == 1 && ((const uint8_t*)data)[0] == 0xFE);
+	return 1;
+}
+
+static int mps_split_recv_common(struct mps_split_sock_ctx* ctx, void* data,
+								 size_t len) {
+	if(ctx->pos >= ctx->payload_len)
+		return 0; /* EOF */
+	size_t avail = ctx->payload_len - ctx->pos;
+	size_t chunk = avail;
+	if(ctx->split_at == 0) {
+		chunk = 1;
+	} else if(ctx->pos < ctx->split_at) {
+		chunk = ctx->split_at - ctx->pos;
+	}
+	if(chunk > len)
+		chunk = len;
+	memcpy(data, ctx->payload + ctx->pos, chunk);
+	ctx->pos += chunk;
+	return (int)chunk;
+}
+
+static int mps_split_recv_timeout(intptr_t sock, void* data, size_t len,
+								  unsigned timeout_ms, void* user) {
+	(void)sock;
+	struct mps_split_sock_ctx* ctx = user;
+	ctx->timeout_calls++;
+	if(ctx->silent_mode) {
+		mps_fake_clock_add(ctx->clock, (int64_t)(timeout_ms ? timeout_ms : 1));
+		return NET_SOCKET_WOULDBLOCK;
+	}
+	return mps_split_recv_common(ctx, data, len);
+}
+
+static void mps_split_close(intptr_t sock, void* user) {
+	(void)sock;
+	(void)user;
+}
+
+static void run_one_worker_probe(struct mps_split_sock_ctx* sctx) {
+	screen_mps_test_reset_servers();
+	assert(screen_mps_test_add_server("SplitSrv", "127.0.0.1:25565"));
+	screen_mps_test_set_ping_net_ready(true);
+	screen_mps_test_ping_reset_sweep();
+	/* Start the row and spin until the worker finishes (never advancing UI
+	 * past deadline unless silent_mode advances fake clock). */
+	ptime_t wall_deadline = time_add_ms(time_get(), 5000);
+	for(;;) {
+		screen_mps_test_ping_tick();
+		uint32_t active = 0;
+		size_t cursor = 0;
+		bool in_flight = false;
+		screen_mps_test_ping_counters(&active, NULL, NULL, &cursor, &in_flight);
+		if(cursor == 1 && !in_flight && active == 0)
+			break;
+		assert(!time_reached(time_get(), wall_deadline));
+		thread_msleep(1);
+	}
+	(void)sctx;
+}
+
+static void test_ping_worker_split_reads_eof_silence(void) {
+	screen_mps_ping_reap_poll(true);
+	screen_mps_test_ping_reset_counters();
+
+	uint8_t frame[256];
+	size_t flen = build_ping_frame("My Server\2475\24720", frame, sizeof(frame));
+	assert(flen > 6);
+
+	struct mps_fake_clock clk = {.ms = 1000};
+	struct mps_split_sock_ctx sctx = {0};
+	struct screen_mps_test_socket_ops ops = {
+		.connect = mps_split_connect,
+		.send = mps_split_send,
+		.receive_timeout = mps_split_recv_timeout,
+		.close = mps_split_close,
+		.user = &sctx,
+	};
+	screen_mps_test_set_clock_fn(mps_fake_clock_read, &clk);
+	screen_mps_test_set_socket_ops(&ops);
+
+	/* 1. Every split point 1..flen-1 AND 1-byte-at-a-time (split_at == 0). */
+	for(size_t sp = 0; sp < flen; sp++) {
+		memset(&sctx, 0, sizeof(sctx));
+		sctx.clock = &clk;
+		sctx.payload = frame;
+		sctx.payload_len = flen;
+		sctx.split_at = sp;
+		sctx.connect_latency_ms = 12;
+		run_one_worker_probe(&sctx);
+
+		int st = 0;
+		int32_t lat = -1, online = -1, max = -1;
+		bool has_status = false;
+		char motd[64] = {0}, status_txt[64] = {0};
+		assert(screen_mps_test_row_ping(0, &st, &lat, &has_status, motd,
+										sizeof(motd), &online, &max, status_txt,
+										sizeof(status_txt), NULL, 0));
+		assert(st == 3 /* MPS_PING_REACHABLE */);
+		assert(lat == 12);
+		assert(has_status
+			   && "Finding 3: split status reply must accumulate and parse");
+		assert(strcmp(motd, "My Server") == 0);
+		assert(online == 5 && max == 20);
+		assert(strcmp(status_txt, "5 of 20 players") == 0);
+		assert(sctx.timeout_calls > 0);
+	}
+
+	/* 2. Early EOF at every truncation length 0..flen-1 preserves TCP
+	 * reachability without corrupting status. */
+	for(size_t trunc = 0; trunc < flen; trunc++) {
+		memset(&sctx, 0, sizeof(sctx));
+		sctx.clock = &clk;
+		sctx.payload = frame;
+		sctx.payload_len = trunc;
+		sctx.split_at = trunc > 3 ? 3 : 0;
+		sctx.connect_latency_ms = 25;
+		run_one_worker_probe(&sctx);
+
+		int st = 0;
+		int32_t lat = -1;
+		bool has_status = true;
+		char status_txt[64] = {0};
+		assert(screen_mps_test_row_ping(0, &st, &lat, &has_status, NULL, 0,
+										NULL, NULL, status_txt,
+										sizeof(status_txt), NULL, 0));
+		assert(st == 3 && lat == 25 && !has_status);
+		assert(strcmp(status_txt, "25 ms") == 0);
+	}
+
+	/* 3. Complete silence: worker must bound its receive by the 1.5 s UI
+	 * deadline via net_socket_receive_timeout (never blocking 30 s). */
+	int64_t t0 = mps_fake_clock_read(&clk);
+	memset(&sctx, 0, sizeof(sctx));
+	sctx.clock = &clk;
+	sctx.silent_mode = true;
+	sctx.connect_latency_ms = 10;
+	run_one_worker_probe(&sctx);
+	int64_t elapsed_ms = mps_fake_clock_read(&clk) - t0;
+	int st = 0;
+	int32_t lat = -1;
+	bool has_status = true;
+	char status_txt[64] = {0};
+	assert(screen_mps_test_row_ping(0, &st, &lat, &has_status, NULL, 0, NULL,
+									NULL, status_txt, sizeof(status_txt), NULL,
+									0));
+	assert(st == 3 && lat == 10 && !has_status);
+	assert(strcmp(status_txt, "10 ms") == 0);
+	assert(sctx.timeout_calls > 0);
+	assert(elapsed_ms <= 2000
+		   && "Finding 2: silent status receive must stay within 1.5s budget");
+
+	screen_mps_test_set_socket_ops(NULL);
+	screen_mps_test_set_clock_fn(NULL, NULL);
+	puts("  Finding 3: worker reassembles every split point (1..len-1 & 1B), "
+		 "handles early EOF cleanly, and bounds silent receive to 1.5 s");
+}
+
+/* Finding 8 (replaces stale tests/test_mp_ping_timeout.py): exercise the
+ * production mps_ping_tick() timeout branch directly for BOTH Phase B (status
+ * silence preserves completed TCP reachability, caches "<N> ms", clears MOTD)
+ * and Phase A (TCP connect timeout marks row unreachable, clears status/MOTD). */
+struct mps_timeout_branch_ctx {
+	struct thread_mutex lock;
+	struct thread_cond cv;
+	struct mps_fake_clock* clock;
+	bool block_in_connect;
+	bool entered;
+	bool release;
+};
+
+static intptr_t mps_tb_connect(const char* host, uint16_t port, char* err,
+							   size_t err_cap, void* user) {
+	(void)host;
+	(void)port;
+	(void)err;
+	(void)err_cap;
+	struct mps_timeout_branch_ctx* ctx = user;
+	if(ctx->block_in_connect) {
+		thread_mutex_lock(&ctx->lock);
+		ctx->entered = true;
+		thread_cond_broadcast(&ctx->cv);
+		while(!ctx->release)
+			thread_cond_wait(&ctx->cv, &ctx->lock);
+		thread_mutex_unlock(&ctx->lock);
+		return NET_SOCKET_INVALID;
+	}
+	mps_fake_clock_add(ctx->clock, 37);
+	return (intptr_t)1;
+}
+
+static int mps_tb_send(intptr_t sock, const void* data, size_t len,
+					   void* user) {
+	(void)sock;
+	(void)data;
+	(void)user;
+	return (int)len;
+}
+
+static int mps_tb_recv_block(struct mps_timeout_branch_ctx* ctx) {
+	thread_mutex_lock(&ctx->lock);
+	ctx->entered = true;
+	thread_cond_broadcast(&ctx->cv);
+	while(!ctx->release)
+		thread_cond_wait(&ctx->cv, &ctx->lock);
+	thread_mutex_unlock(&ctx->lock);
+	return 0;
+}
+
+static int mps_tb_recv_timeout(intptr_t sock, void* data, size_t len,
+							   unsigned timeout_ms, void* user) {
+	(void)sock;
+	(void)data;
+	(void)len;
+	(void)timeout_ms;
+	return mps_tb_recv_block((struct mps_timeout_branch_ctx*)user);
+}
+
+static void mps_tb_close(intptr_t sock, void* user) {
+	(void)sock;
+	(void)user;
+}
+
+static bool mps_tb_wait_entered_bounded(struct mps_timeout_branch_ctx* ctx,
+										const char* phase, uint32_t timeout_ms,
+										char* diag, size_t diag_cap) {
+	ptime_t deadline = time_add_ms(time_get(), timeout_ms);
+	for(;;) {
+		thread_mutex_lock(&ctx->lock);
+		bool entered = ctx->entered;
+		thread_mutex_unlock(&ctx->lock);
+		if(entered)
+			return true;
+		if(time_reached(time_get(), deadline)) {
+			uint32_t active = 0, reclaimed = 0, overflow = 0;
+			size_t cursor = 0;
+			bool in_flight = false;
+			screen_mps_test_ping_counters(&active, &reclaimed, &overflow,
+										  &cursor, &in_flight);
+			if(diag && diag_cap > 0) {
+				snprintf(diag, diag_cap,
+						 "phase=%s entered=%d cursor=%zu in_flight=%d "
+						 "active_workers=%u reclaimed=%u overflow=%u",
+						 phase, (int)entered, cursor, (int)in_flight, active,
+						 reclaimed, overflow);
+			}
+			return false;
+		}
+		thread_msleep(1);
+	}
+}
+
+static void test_ping_timeout_branch_reachability_and_cache(void) {
+	screen_mps_ping_reap_poll(true);
+	screen_mps_test_ping_reset_counters();
+	screen_mps_test_reset_servers();
+	assert(screen_mps_test_add_server("PhaseB", "10.0.0.1:25565"));
+	assert(screen_mps_test_add_server("PhaseA", "10.0.0.2:25565"));
+
+	struct mps_fake_clock clk = {.ms = 1000};
+	struct mps_timeout_branch_ctx ctx = {.clock = &clk};
+	assert(thread_mutex_init(&ctx.lock));
+	assert(thread_cond_init(&ctx.cv));
+
+	struct screen_mps_test_socket_ops ops = {
+		.connect = mps_tb_connect,
+		.send = mps_tb_send,
+		.receive_timeout = mps_tb_recv_timeout,
+		.close = mps_tb_close,
+		.user = &ctx,
+	};
+	screen_mps_test_set_clock_fn(mps_fake_clock_read, &clk);
+	screen_mps_test_set_socket_ops(&ops);
+	screen_mps_test_set_ping_net_ready(true);
+	screen_mps_test_ping_reset_sweep();
+
+	/* Seed row 0 with a stale MOTD/status before Phase B times out so we prove
+	 * the timeout branch overwrites cached status text and clears MOTD. */
+	screen_mps_test_set_row_status(0, 10, "Old MOTD", 9, 20);
+
+	/* Row 0: TCP connects in 37 ms, then stalls in status receive past 1.5 s. */
+	ctx.block_in_connect = false;
+	ctx.entered = false;
+	ctx.release = false;
+	screen_mps_test_ping_tick(); /* starts row 0 */
+	char tb_diag[256] = {0};
+	if(!mps_tb_wait_entered_bounded(&ctx, "phase_b_status_recv", 5000, tb_diag,
+									sizeof(tb_diag))) {
+		fprintf(stderr, "FAIL test_ping_timeout_branch worker wait timeout: %s\n",
+				tb_diag);
+		thread_mutex_lock(&ctx.lock);
+		ctx.release = true;
+		thread_cond_broadcast(&ctx.cv);
+		thread_mutex_unlock(&ctx.lock);
+		assert(false && "Phase B worker did not reach status recv before deadline");
+	}
+	mps_fake_clock_add(&clk, 1600);
+	screen_mps_test_ping_tick(); /* production timeout -> mps_ping_apply_abandon */
+
+	int st = 0;
+	int32_t lat = -1;
+	bool has_status = true;
+	char status_txt[64] = {0}, motd_fit[160] = {0};
+	size_t cursor = 0;
+	bool in_flight = true;
+	screen_mps_test_ping_counters(NULL, NULL, NULL, &cursor, &in_flight);
+	assert(!in_flight && cursor == 1);
+	assert(screen_mps_test_row_ping(0, &st, &lat, &has_status, NULL, 0, NULL,
+									NULL, status_txt, sizeof(status_txt),
+									motd_fit, sizeof(motd_fit)));
+	assert(st == 3 /* MPS_PING_REACHABLE */ && lat == 37 && !has_status);
+	assert(strcmp(status_txt, "37 ms") == 0);
+	assert(motd_fit[0] == '\0');
+
+	/* Release row 0's worker and wait for reap before testing row 1. */
+	thread_mutex_lock(&ctx.lock);
+	ctx.release = true;
+	thread_cond_broadcast(&ctx.cv);
+	thread_mutex_unlock(&ctx.lock);
+	ptime_t wall_deadline = time_add_ms(time_get(), 5000);
+	for(;;) {
+		screen_mps_ping_reap_poll(false);
+		uint32_t active = 0;
+		screen_mps_test_ping_counters(&active, NULL, NULL, NULL, NULL);
+		if(active == 0)
+			break;
+		assert(!time_reached(time_get(), wall_deadline));
+		thread_msleep(1);
+	}
+
+	/* Seed row 1 with stale status/MOTD, then stall in TCP connect past 2.0 s. */
+	screen_mps_test_set_row_status(1, 15, "Stale MOTD", 2, 10);
+	ctx.block_in_connect = true;
+	ctx.entered = false;
+	ctx.release = false;
+	screen_mps_test_ping_tick(); /* starts row 1 */
+	tb_diag[0] = '\0';
+	if(!mps_tb_wait_entered_bounded(&ctx, "phase_a_tcp_connect", 5000, tb_diag,
+									sizeof(tb_diag))) {
+		fprintf(stderr, "FAIL test_ping_timeout_branch worker wait timeout: %s\n",
+				tb_diag);
+		thread_mutex_lock(&ctx.lock);
+		ctx.release = true;
+		thread_cond_broadcast(&ctx.cv);
+		thread_mutex_unlock(&ctx.lock);
+		assert(false && "Phase A worker did not reach connect before deadline");
+	}
+	mps_fake_clock_add(&clk, 2100);
+	screen_mps_test_ping_tick(); /* production Phase A timeout -> abandon */
+
+	screen_mps_test_ping_counters(NULL, NULL, NULL, &cursor, &in_flight);
+	assert(!in_flight && cursor == 2);
+	assert(screen_mps_test_row_ping(1, &st, &lat, &has_status, NULL, 0, NULL,
+									NULL, status_txt, sizeof(status_txt),
+									motd_fit, sizeof(motd_fit)));
+	assert(st == 2 /* MPS_PING_UNREACHABLE */ && lat == -1 && !has_status);
+	assert(status_txt[0] == '\0');
+	assert(motd_fit[0] == '\0');
+
+	thread_mutex_lock(&ctx.lock);
+	ctx.release = true;
+	thread_cond_broadcast(&ctx.cv);
+	thread_mutex_unlock(&ctx.lock);
+	wall_deadline = time_add_ms(time_get(), 5000);
+	for(;;) {
+		screen_mps_ping_reap_poll(false);
+		uint32_t active = 0, overflow = 0;
+		screen_mps_test_ping_counters(&active, NULL, &overflow, NULL, NULL);
+		assert(overflow == 0);
+		if(active == 0)
+			break;
+		assert(!time_reached(time_get(), wall_deadline));
+		thread_msleep(1);
+	}
+
+	screen_mps_test_set_socket_ops(NULL);
+	screen_mps_test_set_clock_fn(NULL, NULL);
+
+	/* Self-check: a missing worker signal must terminate at the wall-clock
+	 * bound and emit phase/cursor/active_workers diagnostics rather than hang. */
+	struct mps_sweep_delay_ctx idle_sweep = {0};
+	assert(thread_mutex_init(&idle_sweep.lock));
+	assert(thread_cond_init(&idle_sweep.cv));
+	tb_diag[0] = '\0';
+	assert(!mps_sweep_wait_in_recv_bounded(&idle_sweep, 1, 0, 15, tb_diag,
+										   sizeof(tb_diag)));
+	assert(strstr(tb_diag, "phase=sweep_recv") != NULL);
+	assert(strstr(tb_diag, "cursor=") != NULL);
+	assert(strstr(tb_diag, "active_workers=") != NULL);
+	thread_cond_destroy(&idle_sweep.cv);
+	thread_mutex_destroy(&idle_sweep.lock);
+
+	ctx.entered = false;
+	tb_diag[0] = '\0';
+	assert(!mps_tb_wait_entered_bounded(&ctx, "phase_b_status_recv", 15,
+										tb_diag, sizeof(tb_diag)));
+	assert(strstr(tb_diag, "phase=phase_b_status_recv") != NULL);
+	assert(strstr(tb_diag, "cursor=") != NULL);
+	assert(strstr(tb_diag, "active_workers=") != NULL);
+
+	thread_cond_destroy(&ctx.cv);
+	thread_mutex_destroy(&ctx.lock);
+	puts("  Finding 8: production timeout branch preserves TCP reachability + "
+		 "cached ms + cleared MOTD on Phase B timeout, unreachable on Phase A");
+}
+
+/* Finding 7: Wii per-socket atomic trace reservation under overlapping workers
+ * (including a deferred ping probe finishing AFTER Join connects and traces). */
+struct wii_trace_worker_arg {
+	struct wii_net_trace_table* tbl;
+	int32_t sock;
+	struct thread_mutex* lock;
+	struct thread_cond* cv;
+	bool* start;
+	bool delay_second_half;
+	bool* join_done;
+	uint32_t recv_mask;
+	uint32_t recv_count;
+	uint32_t send_count;
+};
+
+static void* wii_trace_worker_fn(void* user) {
+	struct wii_trace_worker_arg* a = user;
+	thread_mutex_lock(a->lock);
+	while(!*a->start)
+		thread_cond_wait(a->cv, a->lock);
+	thread_mutex_unlock(a->lock);
+
+	for(int i = 0; i < 6; i++) {
+		if(a->delay_second_half && i == 2) {
+			/* Simulate a deferred ping probe finishing AFTER Join completed. */
+			thread_mutex_lock(a->lock);
+			while(!*a->join_done)
+				thread_cond_wait(a->cv, a->lock);
+			thread_mutex_unlock(a->lock);
+		}
+		uint32_t rn = wii_net_trace_reserve_recv(a->tbl, a->sock);
+		if(rn > 0u) {
+			assert(rn <= WII_NET_TRACE_RECV_MAX);
+			uint32_t bit = 1u << (rn - 1u);
+			assert((a->recv_mask & bit) == 0u);
+			a->recv_mask |= bit;
+			a->recv_count++;
+		}
+		uint32_t sn = wii_net_trace_reserve_send(a->tbl, a->sock);
+		if(sn > 0u) {
+			assert(sn == 1u);
+			a->send_count++;
+		}
+	}
+	return NULL;
+}
+
+struct wii_trace_same_sock_arg {
+	struct wii_net_trace_table* tbl;
+	int32_t sock;
+	uint32_t recv_hits[3];
+	uint32_t send_hits;
+};
+
+static void* wii_trace_same_sock_fn(void* user) {
+	struct wii_trace_same_sock_arg* a = user;
+	for(int i = 0; i < 32; i++) {
+		uint32_t rn = wii_net_trace_reserve_recv(a->tbl, a->sock);
+		if(rn > 0u) {
+			assert(rn <= WII_NET_TRACE_RECV_MAX);
+			a->recv_hits[rn - 1u]++;
+		}
+		uint32_t sn = wii_net_trace_reserve_send(a->tbl, a->sock);
+		if(sn > 0u) {
+			assert(sn == 1u);
+			a->send_hits++;
+		}
+	}
+	return NULL;
+}
+
+static void test_wii_socket_trace_overlapping_workers(void) {
+	struct wii_net_trace_table tbl;
+	memset(&tbl, 0, sizeof(tbl));
+
+	struct thread_mutex lock;
+	struct thread_cond cv;
+	assert(thread_mutex_init(&lock));
+	assert(thread_cond_init(&cv));
+	bool start = false, join_done = false;
+
+	/* 4 ping probe sockets (one delayed until after Join finishes) + 1 Join
+	 * gameplay socket overlapping concurrently. */
+	struct wii_trace_worker_arg args[5];
+	struct thread threads[5];
+	for(int i = 0; i < 5; i++) {
+		memset(&args[i], 0, sizeof(args[i]));
+		args[i].tbl = &tbl;
+		args[i].sock = 4 + i;
+		args[i].lock = &lock;
+		args[i].cv = &cv;
+		args[i].start = &start;
+		args[i].delay_second_half = (i == 0);
+		args[i].join_done = &join_done;
+		wii_net_trace_reset_socket(&tbl, args[i].sock);
+		assert(thread_create(&threads[i], wii_trace_worker_fn, &args[i], 32));
+	}
+
+	thread_mutex_lock(&lock);
+	start = true;
+	thread_cond_broadcast(&cv);
+	thread_mutex_unlock(&lock);
+
+	/* Wait for Join (index 4) and normal probes (1..3) to finish, then release
+	 * the deferred probe (index 0) finishing after Join. */
+	for(int i = 1; i < 5; i++)
+		thread_join(&threads[i]);
+	thread_mutex_lock(&lock);
+	join_done = true;
+	thread_cond_broadcast(&cv);
+	thread_mutex_unlock(&lock);
+	thread_join(&threads[0]);
+
+	for(int i = 0; i < 5; i++) {
+		assert(args[i].send_count == 1u
+			   && "each socket must log first_send exactly once");
+		assert(args[i].recv_count == 3u && args[i].recv_mask == 0x7u
+			   && "each socket must log recv_ret n=1,2,3 exactly once");
+	}
+
+	/* Concurrent threads racing on the SAME socket fd must still reserve
+	 * unique {1,2,3} for recv and {1} for send with zero duplication. */
+	wii_net_trace_reset_socket(&tbl, 7);
+	struct wii_trace_same_sock_arg sargs[4];
+	struct thread sthreads[4];
+	for(int i = 0; i < 4; i++) {
+		memset(&sargs[i], 0, sizeof(sargs[i]));
+		sargs[i].tbl = &tbl;
+		sargs[i].sock = 7;
+		assert(thread_create(&sthreads[i], wii_trace_same_sock_fn, &sargs[i],
+							 32));
+	}
+	uint32_t total_r[3] = {0, 0, 0}, total_s = 0;
+	for(int i = 0; i < 4; i++) {
+		thread_join(&sthreads[i]);
+		for(int k = 0; k < 3; k++)
+			total_r[k] += sargs[i].recv_hits[k];
+		total_s += sargs[i].send_hits;
+	}
+	assert(total_s == 1u && total_r[0] == 1u && total_r[1] == 1u
+		   && total_r[2] == 1u);
+
+	/* Overflow fd (>= WII_NET_TRACE_SLOTS) uses atomic fallback safely. */
+	assert(wii_net_trace_reserve_send(&tbl, 99) == 1u);
+	assert(wii_net_trace_reserve_send(&tbl, 99) == 0u);
+	assert(wii_net_trace_reserve_recv(&tbl, 99) == 1u);
+	assert(wii_net_trace_reserve_recv(&tbl, 99) == 2u);
+	assert(wii_net_trace_reserve_recv(&tbl, 99) == 3u);
+	assert(wii_net_trace_reserve_recv(&tbl, 99) == 0u);
+
+	thread_cond_destroy(&cv);
+	thread_mutex_destroy(&lock);
+	puts("  Finding 7: Wii per-socket atomic trace reservations isolate "
+		 "overlapping probes and Join connection with zero duplication");
+}
+
 int main(void) {
 	test_c67_endpoint_rejoin_dials_endpoint_and_card_unchanged();
 	test_c67_no_endpoint_unchanged_behaviour();
@@ -700,6 +1612,11 @@ int main(void) {
 	test_ping_parse_missing_separators();
 	test_ping_parse_huge_values();
 	test_ping_bars_thresholds();
+	test_ping_sweep_16_delayed_workers_zero_overflow();
+	test_ping_worker_split_reads_eof_silence();
+	test_ping_timeout_branch_reachability_and_cache();
+	test_wii_socket_trace_overlapping_workers();
+	test_shutdown_reap_does_not_join_blocked_ping();
 
 	printf("test_mp_setup_screen: OK\n");
 	return 0;

@@ -35,6 +35,9 @@ struct minecart_rail_pose {
  * drawing so all three Beta rail types share exactly the same metadata rules. */
 void entity_minecart_rail_pose(uint8_t block_type, uint8_t metadata,
 							  struct minecart_rail_pose* pose);
+uint16_t entity_minecart_cargo_block_id(uint8_t minecart_type);
+uint8_t entity_minecart_cargo_block_meta(uint8_t minecart_type);
+void entity_minecart_cargo_model(mat4 cart_model, mat4 out);
 
 void entity_minecart(uint32_t id, struct entity* e, bool server, void* world);
 /* G2: Beta EntityMinecart.onUpdate's end-of-tick collision sweep [CFR

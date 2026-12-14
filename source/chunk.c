@@ -171,10 +171,15 @@ static void* s_chunk_guard_first_ptr = NULL;
 static size_t s_chunk_guard_first_off = 0;
 
 static void chunk_guard_fill(struct chunk* c) {
+#if CHUNK_GUARD > 0
 	memset((uint8_t*)c + sizeof(struct chunk), CHUNK_CANARY_BYTE, CHUNK_GUARD);
+#else
+	(void)c;
+#endif
 }
 
 static void chunk_guard_verify(struct chunk* c) {
+#if CHUNK_GUARD > 0
 	const uint8_t* g = (const uint8_t*)c + sizeof(struct chunk);
 	for(size_t i = 0; i < CHUNK_GUARD; i++) {
 		if(g[i] != CHUNK_CANARY_BYTE) {
@@ -185,6 +190,9 @@ static void chunk_guard_verify(struct chunk* c) {
 			return; // first broken byte is the diagnostic; the rest adds nothing
 		}
 	}
+#else
+	(void)c;
+#endif
 }
 
 uint32_t chunk_guard_hits(void) {
@@ -441,9 +449,10 @@ struct chunk* chunk_alloc_shared(void) {
 }
 
 // S2 far-storage compression: same shell as chunk_alloc, but skips the 10 KB
-// MEM2 blocks buffer entirely and allocates the far_column_skin the shell
-// will own instead (see chunk.h). blocks stays NULL -- chunk_get_block routes
-// every read through far_skin for a chunk in this state.
+// MEM2 blocks buffer entirely and allocates a private far_column_skin the shell
+// owns (used by direct single-shell callers / test_mem1_owners). World column
+// installs use far_column_skin_alloc + chunk_alloc_far_skin_shared below to
+// share ONE MEM2 skin across all cy_lo..cy_hi Y-slices with 0 B MEM1 skin cost.
 struct chunk* chunk_alloc_far_skin(void) {
 	struct chunk* c = chunk_alloc_shell();
 	if(!c)
@@ -454,7 +463,60 @@ struct chunk* chunk_alloc_far_skin(void) {
 		chunk_shell_release(c);
 		return NULL;
 	}
+	skin->floor_y = 0;
+	skin->mem2_backed = false;
+	skin->refcount = 1;
 	mem1_owner_acquire(MEM1_CHUNK, skin, sizeof(*skin));
+	c->far_skin = skin;
+	return c;
+}
+
+struct far_column_skin* far_column_skin_alloc(const uint8_t* heightmap,
+											  const uint8_t* top_id,
+											  uint8_t floor_y) {
+	assert(heightmap && top_id);
+	struct far_column_skin* skin = mem2_tag(
+		mem2_alloc_tagged(sizeof(struct far_column_skin), CARVE_FAR),
+		sizeof(struct far_column_skin), CARVE_FAR);
+	if(!skin)
+		return NULL;
+	memcpy(skin->heightmap, heightmap, sizeof(skin->heightmap));
+	memcpy(skin->top_id, top_id, sizeof(skin->top_id));
+	skin->floor_y = floor_y;
+	skin->mem2_backed = true;
+	skin->refcount = 1;
+	return skin;
+}
+
+void far_column_skin_ref(const struct far_column_skin* cskin) {
+	assert(cskin);
+	struct far_column_skin* skin = (struct far_column_skin*)cskin;
+	uint32_t next = __atomic_add_fetch(&skin->refcount, 1u, __ATOMIC_RELAXED);
+	assert(next > 1u);
+	(void)next;
+}
+
+void far_column_skin_unref(const struct far_column_skin* cskin) {
+	if(!cskin)
+		return;
+	struct far_column_skin* skin = (struct far_column_skin*)cskin;
+	if(__atomic_sub_fetch(&skin->refcount, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		if(skin->mem2_backed) {
+			mem2_free_sized(skin, sizeof(*skin));
+		} else {
+			mem1_owner_release(MEM1_CHUNK, skin, sizeof(*skin));
+			free(skin);
+		}
+	}
+}
+
+struct chunk* chunk_alloc_far_skin_shared(const struct far_column_skin* skin) {
+	assert(skin);
+	struct chunk* c = chunk_alloc_shell();
+	if(!c)
+		return NULL;
+	c->blocks = NULL;
+	far_column_skin_ref(skin);
 	c->far_skin = skin;
 	return c;
 }
@@ -582,6 +644,12 @@ void chunk_init_far_skin(struct chunk* c, struct world* world, w_coord_t x,
 	chunk_init_shell(c, world, x, y, z);
 }
 
+void chunk_init_far_skin_shared(struct chunk* c, struct world* world,
+								w_coord_t x, w_coord_t y, w_coord_t z) {
+	assert(c && world && !c->blocks && c->far_skin);
+	chunk_init_shell(c, world, x, y, z);
+}
+
 static void chunk_destroy(struct chunk* c) {
 	SETTLE(chunk_settle_observe, SET_EVICT, c, NULL, 0, 0, 0, 0);
 	assert(c);
@@ -599,11 +667,10 @@ static void chunk_destroy(struct chunk* c) {
 	// NULL-safe (mem2_free_sized returns immediately on NULL) -- a skin-storage
 	// far chunk has no blocks buffer at all.
 	mem2_free_sized(c->blocks, CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE * 5 / 2);
-	// S2 far-storage compression: the private column-skin copy chunk_alloc_far_skin
-	// mallocs (see chunk.h). free(NULL) is a no-op, so this is safe for every
-	// ordinary (voxel-backed) chunk too.
-	mem1_owner_release(MEM1_CHUNK, c->far_skin, sizeof(struct far_column_skin));
-	free((void*)c->far_skin);
+	// S2/M3 far-storage compression: release this shell's ref on its column
+	// skin (either a shared MEM2 skin or a legacy private MEM1 skin).
+	far_column_skin_unref(c->far_skin);
+	c->far_skin = NULL;
 	if(c->view) column_view_unref(c->view);
 	else column_backing_unref(c->backing);
 
@@ -999,11 +1066,18 @@ bool chunk_check_built(struct chunk* c) {
 	return false;
 }
 
+static mat4 s_chunk_render_view = GLM_MAT4_IDENTITY_INIT;
+
+void chunk_set_render_view(mat4 view) {
+	assert(view);
+	glm_mat4_copy(view, s_chunk_render_view);
+}
+
 void chunk_pre_render(struct chunk* c, mat4 view, bool has_fog) {
 	assert(c && view);
 	hw_mp_trace_chunk(c, HW_MT_VISIBLE, HW_MR_NONE, c->dirty_generation);
 
-	glm_translate_to(view, (vec3) {c->x, c->y, c->z}, c->model_view);
+	glm_mat4_copy(view, s_chunk_render_view);
 	c->has_fog = has_fog;
 }
 
@@ -1011,7 +1085,9 @@ static void check_matrix_set(struct chunk* c, bool* needs_matrix, float x, float
 	assert(c && needs_matrix);
 
 	if(*needs_matrix) {
-		gfx_matrix_modelview(c->model_view);
+		mat4 mv;
+		glm_translate_to(s_chunk_render_view, (vec3) {c->x, c->y, c->z}, mv);
+		gfx_matrix_modelview(mv);
 		gfx_fog(c->has_fog);
 		gfx_fog_pos(c->x - x, c->z - z,
 					gstate.config.fog_distance);

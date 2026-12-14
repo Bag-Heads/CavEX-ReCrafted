@@ -35,31 +35,31 @@
  * translation table. tests/test_recipe_ui.c re-derives the counts, the
  * exclusions and the stew merge from the live registry. */
 static const struct recipe_catalog_entry catalog_entries[RECIPE_CATALOG_ENTRIES] = {
-	{72,CATALOG_NO_ALT}, {51,CATALOG_NO_ALT}, {52,CATALOG_NO_ALT}, {53,CATALOG_NO_ALT}, {50,CATALOG_NO_ALT}, {22,CATALOG_NO_ALT},
-	{23,CATALOG_NO_ALT}, {43,CATALOG_NO_ALT}, {135,CATALOG_NO_ALT}, {134,CATALOG_NO_ALT}, {133,CATALOG_NO_ALT}, {132,CATALOG_NO_ALT},
-	{131,CATALOG_NO_ALT}, {130,CATALOG_NO_ALT}, {129,CATALOG_NO_ALT}, {128,CATALOG_NO_ALT}, {127,CATALOG_NO_ALT}, {126,CATALOG_NO_ALT},
-	{125,CATALOG_NO_ALT}, {124,CATALOG_NO_ALT}, {123,CATALOG_NO_ALT}, {122,CATALOG_NO_ALT}, {121,CATALOG_NO_ALT}, {120,CATALOG_NO_ALT},
-	{38,CATALOG_NO_ALT}, {41,CATALOG_NO_ALT}, {39,CATALOG_NO_ALT}, {40,CATALOG_NO_ALT}, {29,CATALOG_NO_ALT}, {30,CATALOG_NO_ALT},
-	{33,CATALOG_NO_ALT}, {31,CATALOG_NO_ALT}, {12,CATALOG_NO_ALT}, {37,CATALOG_NO_ALT}, {7,CATALOG_NO_ALT}, {5,CATALOG_NO_ALT},
-	{35,CATALOG_NO_ALT}, {56,CATALOG_NO_ALT}, {42,CATALOG_NO_ALT}, {57,CATALOG_NO_ALT}, {10,CATALOG_NO_ALT}, {58,CATALOG_NO_ALT},
-	{32,CATALOG_NO_ALT}, {8,CATALOG_NO_ALT}, {76,CATALOG_NO_ALT}, {81,CATALOG_NO_ALT}, {91,CATALOG_NO_ALT}, {96,CATALOG_NO_ALT},
-	{86,CATALOG_NO_ALT}, {77,CATALOG_NO_ALT}, {82,CATALOG_NO_ALT}, {92,CATALOG_NO_ALT}, {97,CATALOG_NO_ALT}, {87,CATALOG_NO_ALT},
-	{78,CATALOG_NO_ALT}, {83,CATALOG_NO_ALT}, {93,CATALOG_NO_ALT}, {98,CATALOG_NO_ALT}, {88,CATALOG_NO_ALT}, {79,CATALOG_NO_ALT},
-	{84,CATALOG_NO_ALT}, {94,CATALOG_NO_ALT}, {99,CATALOG_NO_ALT}, {89,CATALOG_NO_ALT}, {36,CATALOG_NO_ALT}, {17,CATALOG_NO_ALT},
-	{74,CATALOG_NO_ALT}, {44,CATALOG_NO_ALT}, {26,CATALOG_NO_ALT}, {25,CATALOG_NO_ALT}, {27,CATALOG_NO_ALT}, {75,CATALOG_NO_ALT},
-	{80,CATALOG_NO_ALT}, {90,CATALOG_NO_ALT}, {95,CATALOG_NO_ALT}, {85,CATALOG_NO_ALT}, {0,CATALOG_NO_ALT}, {45,CATALOG_NO_ALT},
-	{100,CATALOG_NO_ALT}, {108,CATALOG_NO_ALT}, {116,CATALOG_NO_ALT}, {112,CATALOG_NO_ALT}, {101,CATALOG_NO_ALT}, {109,CATALOG_NO_ALT},
-	{117,CATALOG_NO_ALT}, {113,CATALOG_NO_ALT}, {102,CATALOG_NO_ALT}, {110,CATALOG_NO_ALT}, {118,CATALOG_NO_ALT}, {114,CATALOG_NO_ALT},
-	{103,CATALOG_NO_ALT}, {111,CATALOG_NO_ALT}, {119,CATALOG_NO_ALT}, {115,CATALOG_NO_ALT}, {60,CATALOG_NO_ALT}, {61,CATALOG_NO_ALT},
-	{59,CATALOG_NO_ALT}, {65,CATALOG_NO_ALT}, {66,CATALOG_NO_ALT}, {64,CATALOG_NO_ALT}, {62,CATALOG_NO_ALT}, {63,CATALOG_NO_ALT},
-	{28,CATALOG_NO_ALT}, {9,CATALOG_NO_ALT}, {11,CATALOG_NO_ALT}, {19,CATALOG_NO_ALT}, {20,CATALOG_NO_ALT}, {21,CATALOG_NO_ALT},
-	{13,CATALOG_NO_ALT}, {14,CATALOG_NO_ALT}, {15,CATALOG_NO_ALT}, {16,CATALOG_NO_ALT}, {54,CATALOG_NO_ALT}, {46,47},
-	{73,CATALOG_NO_ALT}, {18,CATALOG_NO_ALT}, {24,CATALOG_NO_ALT}, {71,CATALOG_NO_ALT}, {34,CATALOG_NO_ALT}, {55,CATALOG_NO_ALT},
-	{48,CATALOG_NO_ALT}, {49,CATALOG_NO_ALT}, {137,CATALOG_NO_ALT}, {147,CATALOG_NO_ALT}, {146,CATALOG_NO_ALT}, {143,CATALOG_NO_ALT},
-	{144,CATALOG_NO_ALT}, {142,CATALOG_NO_ALT}, {139,CATALOG_NO_ALT}, {141,CATALOG_NO_ALT}, {136,CATALOG_NO_ALT}, {145,CATALOG_NO_ALT},
-	{148,CATALOG_NO_ALT}, {149,CATALOG_NO_ALT}, {150,CATALOG_NO_ALT}, {140,CATALOG_NO_ALT}, {138,CATALOG_NO_ALT}, {2,CATALOG_NO_ALT},
-	{1,CATALOG_NO_ALT}, {3,CATALOG_NO_ALT}, {4,CATALOG_NO_ALT}, {68,CATALOG_NO_ALT}, {67,CATALOG_NO_ALT}, {69,CATALOG_NO_ALT},
-	{70,CATALOG_NO_ALT},
+	{71,CATALOG_NO_ALT}, {50,CATALOG_NO_ALT}, {51,CATALOG_NO_ALT}, {52,CATALOG_NO_ALT}, {49,CATALOG_NO_ALT}, {21,CATALOG_NO_ALT},
+	{22,CATALOG_NO_ALT}, {42,CATALOG_NO_ALT}, {134,CATALOG_NO_ALT}, {133,CATALOG_NO_ALT}, {132,CATALOG_NO_ALT}, {131,CATALOG_NO_ALT},
+	{130,CATALOG_NO_ALT}, {129,CATALOG_NO_ALT}, {128,CATALOG_NO_ALT}, {127,CATALOG_NO_ALT}, {126,CATALOG_NO_ALT}, {125,CATALOG_NO_ALT},
+	{124,CATALOG_NO_ALT}, {123,CATALOG_NO_ALT}, {122,CATALOG_NO_ALT}, {121,CATALOG_NO_ALT}, {120,CATALOG_NO_ALT}, {119,CATALOG_NO_ALT},
+	{37,CATALOG_NO_ALT}, {40,CATALOG_NO_ALT}, {38,CATALOG_NO_ALT}, {39,CATALOG_NO_ALT}, {28,CATALOG_NO_ALT}, {29,CATALOG_NO_ALT},
+	{32,CATALOG_NO_ALT}, {30,CATALOG_NO_ALT}, {11,CATALOG_NO_ALT}, {36,CATALOG_NO_ALT}, {6,CATALOG_NO_ALT}, {5,CATALOG_NO_ALT},
+	{34,CATALOG_NO_ALT}, {55,CATALOG_NO_ALT}, {41,CATALOG_NO_ALT}, {56,CATALOG_NO_ALT}, {9,CATALOG_NO_ALT}, {57,CATALOG_NO_ALT},
+	{31,CATALOG_NO_ALT}, {7,CATALOG_NO_ALT}, {75,CATALOG_NO_ALT}, {80,CATALOG_NO_ALT}, {90,CATALOG_NO_ALT}, {95,CATALOG_NO_ALT},
+	{85,CATALOG_NO_ALT}, {76,CATALOG_NO_ALT}, {81,CATALOG_NO_ALT}, {91,CATALOG_NO_ALT}, {96,CATALOG_NO_ALT}, {86,CATALOG_NO_ALT},
+	{77,CATALOG_NO_ALT}, {82,CATALOG_NO_ALT}, {92,CATALOG_NO_ALT}, {97,CATALOG_NO_ALT}, {87,CATALOG_NO_ALT}, {78,CATALOG_NO_ALT},
+	{83,CATALOG_NO_ALT}, {93,CATALOG_NO_ALT}, {98,CATALOG_NO_ALT}, {88,CATALOG_NO_ALT}, {35,CATALOG_NO_ALT}, {16,CATALOG_NO_ALT},
+	{73,CATALOG_NO_ALT}, {43,CATALOG_NO_ALT}, {25,CATALOG_NO_ALT}, {24,CATALOG_NO_ALT}, {26,CATALOG_NO_ALT}, {74,CATALOG_NO_ALT},
+	{79,CATALOG_NO_ALT}, {89,CATALOG_NO_ALT}, {94,CATALOG_NO_ALT}, {84,CATALOG_NO_ALT}, {0,CATALOG_NO_ALT}, {44,CATALOG_NO_ALT},
+	{99,CATALOG_NO_ALT}, {107,CATALOG_NO_ALT}, {115,CATALOG_NO_ALT}, {111,CATALOG_NO_ALT}, {100,CATALOG_NO_ALT}, {108,CATALOG_NO_ALT},
+	{116,CATALOG_NO_ALT}, {112,CATALOG_NO_ALT}, {101,CATALOG_NO_ALT}, {109,CATALOG_NO_ALT}, {117,CATALOG_NO_ALT}, {113,CATALOG_NO_ALT},
+	{102,CATALOG_NO_ALT}, {110,CATALOG_NO_ALT}, {118,CATALOG_NO_ALT}, {114,CATALOG_NO_ALT}, {59,CATALOG_NO_ALT}, {60,CATALOG_NO_ALT},
+	{58,CATALOG_NO_ALT}, {64,CATALOG_NO_ALT}, {65,CATALOG_NO_ALT}, {63,CATALOG_NO_ALT}, {61,CATALOG_NO_ALT}, {62,CATALOG_NO_ALT},
+	{27,CATALOG_NO_ALT}, {8,CATALOG_NO_ALT}, {10,CATALOG_NO_ALT}, {18,CATALOG_NO_ALT}, {19,CATALOG_NO_ALT}, {20,CATALOG_NO_ALT},
+	{12,CATALOG_NO_ALT}, {13,CATALOG_NO_ALT}, {14,CATALOG_NO_ALT}, {15,CATALOG_NO_ALT}, {53,CATALOG_NO_ALT}, {45,46},
+	{72,CATALOG_NO_ALT}, {17,CATALOG_NO_ALT}, {23,CATALOG_NO_ALT}, {70,CATALOG_NO_ALT}, {33,CATALOG_NO_ALT}, {54,CATALOG_NO_ALT},
+	{47,CATALOG_NO_ALT}, {48,CATALOG_NO_ALT}, {136,CATALOG_NO_ALT}, {146,CATALOG_NO_ALT}, {145,CATALOG_NO_ALT}, {142,CATALOG_NO_ALT},
+	{143,CATALOG_NO_ALT}, {141,CATALOG_NO_ALT}, {138,CATALOG_NO_ALT}, {140,CATALOG_NO_ALT}, {135,CATALOG_NO_ALT}, {144,CATALOG_NO_ALT},
+	{147,CATALOG_NO_ALT}, {148,CATALOG_NO_ALT}, {149,CATALOG_NO_ALT}, {139,CATALOG_NO_ALT}, {137,CATALOG_NO_ALT}, {2,CATALOG_NO_ALT},
+	{1,CATALOG_NO_ALT}, {3,CATALOG_NO_ALT}, {4,CATALOG_NO_ALT}, {67,CATALOG_NO_ALT}, {66,CATALOG_NO_ALT}, {68,CATALOG_NO_ALT},
+	{69,CATALOG_NO_ALT},
 };
 
 static const struct recipe_catalog_family catalog_families[RECIPE_CATALOG_FAMILIES] = {
@@ -89,10 +89,11 @@ static const struct recipe_catalog_category catalog_categories[RECIPE_CATALOG_CA
 	{"Redstone", 41, 9}, {"Travel", 50, 3}, {"Food", 53, 7}, {"Materials", 60, 6},
 };
 
-/* Deliberate availability policy (crafting-chests.md): the iron chest and all
- * four chainmail registrations stay out of the menu. Chainmail remains valid
+/* Deliberate availability policy (crafting-chests.md): all four chainmail
+ * registrations stay out of the menu (non-Beta BLOCK_IRON_CHEST recipe was
+ * removed completely per maintainer 2026-12-12). Chainmail remains valid
  * inventory/chest content; this is not a claim about Beta mob drops. */
-static const uint16_t catalog_excluded[] = {6, 104, 105, 106, 107};
+static const uint16_t catalog_excluded[] = {103, 104, 105, 106};
 
 unsigned recipe_catalog_category_count(void) {
 	return RECIPE_CATALOG_CATEGORIES;
@@ -1127,7 +1128,8 @@ bool recipe_station_open_pane(struct recipe_browser* b,uint8_t window,struct win
   station_add(s,L.output_x,L.output_y,personal?INVENTORY_SLOT_OUTPUT:CRAFTING_SLOT_OUTPUT,L.output_cell);
  }
  for(int k=0;k<27;k++)station_add(s,L.bag_x+(k%9)*L.bag_cell,L.bag_y+(k/9)*L.bag_cell,s->main_base+(size_t)k,L.bag_cell);
- s->menu=(struct container_menu){.slot_extent=32,.sort_disabled=true};
+ s->menu=(struct container_menu){.slot_extent=32,.sort_disabled=!personal};
+ if(personal)container_menu_sort_station_layout(&s->menu,width,height,s->pane,wc);
  s->menu.live_first=s->slot_count;s->menu.live_count=9;
  if(L.hotbar_x>=0) {
   /* r12 split: the hotbar is the window box's 4th row -- the same 9 wire
@@ -1379,14 +1381,15 @@ static void station_poll(struct recipe_browser* b,const struct client_session* o
  recipe_browser_craft_reply(b,owner->craft_pending?RECIPE_CRAFT_TIMED_OUT:owner->craft_reason);
 }
 /* ONE request per A, for the highlighted entry; re-checked first (the
- * cache is never trusted for the send). Online: never sent. */
+ * cache is never trusted for the send). Online routes through the lockstep
+ * per-click ACK sequencer in client_session. */
 static void station_craft(struct recipe_browser* b,struct client_session* owner,unsigned player,
  struct window_container* wc,container_send_fn send,void* user) {
  struct recipe_station* s=&b->station;
  uint16_t recipe=recipe_station_recipe(b);
  /* a displayed rejection disables Craft until navigation clears it (as the
   * guide did); the Craft cell is dimmed for it (station_can_craft) */
- if(recipe==RECIPE_CRAFT_INDEX_NONE||b->pending||b->has_reason||s->online||!owner)return;
+ if(recipe==RECIPE_CRAFT_INDEX_NONE||b->pending||b->has_reason||!owner)return;
  enum recipe_craft_reason r=station_busy(owner,wc)?RECIPE_CRAFT_BUSY
   :inventory_crafting_one_batch_preflight(windowc_get_latest(wc),station_type(b),recipe);
  if(r!=RECIPE_CRAFT_OK){recipe_browser_craft_reply(b,r);return;}
@@ -1443,6 +1446,7 @@ static enum recipe_station_result station_step(struct recipe_browser* b,struct c
  }
  if(b->suspended){b->suspended=false;return RECIPE_STATION_NONE;} /* the reconnect frame acts on nothing */
  if(s->menu.close_requested)return station_close(b,wc,dt,send,user);
+ if(owner)client_session_recipe_craft_step(owner,time_get(),send,user);
  station_poll(b,owner);
  if(b->close_after_craft&&!b->pending){b->close_after_craft=false;return station_close(b,wc,dt,send,user);}
  /* r2 (H2): a rebuild that put ANOTHER recipe under the highlight this
@@ -1466,14 +1470,19 @@ static enum recipe_station_result station_step(struct recipe_browser* b,struct c
  bool tabbing=in->previous!=in->page;
  bool owns=gutil_menu_pointer_focus(&s->focus,pointer,in->pointer_x,in->pointer_y,dir!=0||tabbing);
  s->pointer_valid=pointer;s->pointer_x=in->pointer_x;s->pointer_y=in->pointer_y;s->pointer_angle=in->pointer_angle;
+ if(!b->pending&&!b->details&&container_menu_sort_station_step(&s->menu,owner,
+  s->slots,s->slot_count,W,H,s->pane,wc,s->window,in,dt,send,user,&s->slots_focus))
+  return RECIPE_STATION_NONE;
  int slot_hit=pointer?station_slot_at(s,in->pointer_x,in->pointer_y):-1;
  int target=pointer?station_target(b,&L,&row,acts,in->pointer_x,in->pointer_y):-1;
  /* The pointer that has moved since the last D-pad press owns the focus:
   * over a slot the window box has it, over a recipe the recipe box does and
-  * the highlight follows it (preview, name and craft are that recipe). */
- if(owns&&!lost) {
+  * the highlight follows it (preview, name and craft are that recipe).
+  * Locked while a craft is pending so hover cannot switch focus onto slots
+  * mid-sequence. */
+ if(owns&&!lost&&!b->pending) {
   if(slot_hit>=0){if(!s->slots_focus)s->live_from_recipes=false;s->slots_focus=true;}
-  else if(target>=ST_CELL&&target<ST_TAB&&!b->pending) {
+  else if(target>=ST_CELL&&target<ST_TAB) {
    s->slots_focus=false;
    station_select(b,(s->scroll*(unsigned)L.cols)+(unsigned)(target-ST_CELL));
   }
@@ -1502,16 +1511,16 @@ static enum recipe_station_result station_step(struct recipe_browser* b,struct c
  bool consumed=pointer&&slot_hit<0;
 
  enum recipe_station_result result=RECIPE_STATION_NONE;
- bool do_close=in->close,do_craft=false,do_tab_next=false,do_details=false,do_drop=in->drop;
+ bool do_close=in->close,do_craft=false,do_tab_next=false,do_details=false,do_drop=!b->pending&&in->drop;
  int tab_to=-1;
  if(act>=ST_ROW) {
   switch(acts[act-ST_ROW]) {
   case SA_CRAFT:do_craft=!s->slots_focus||b->details;break;
-  case SA_DETAILS:do_details=true;break;
+  case SA_DETAILS:if(!b->pending)do_details=true;break;
   case SA_TAB:do_tab_next=true;break;
   case SA_CLOSE:case SA_BACK:do_close=true;break;
-  case SA_DROP:do_drop=true;break;
-  case SA_MANUAL:result=RECIPE_STATION_MANUAL;break; /* drawn only when the button opens it */
+  case SA_DROP:if(!b->pending)do_drop=true;break;
+  case SA_MANUAL:if(!b->pending)result=RECIPE_STATION_MANUAL;break; /* drawn only when the button opens it */
   default:break; /* Pick / Split cells are words for the pointer */
   }
  } else if(act==ST_PREV)tab_to=(int)menu_tab_step(s->page,RECIPE_STATION_PAGES,true,false);
@@ -1532,8 +1541,9 @@ static enum recipe_station_result station_step(struct recipe_browser* b,struct c
   if(next!=s->page){recipe_station_set_page(b,next);b->details=false;audio_menu_event(MENU_SOUND_SECTION,time_get());}
   return RECIPE_STATION_NONE;
  }
- /* PAGE_SWAP: the focus jumps between the two boxes (C / ZL / C-stick). */
- if(in->page_swap&&!lost&&!b->details) {
+ /* PAGE_SWAP: the focus jumps between the two boxes (C / ZL / C-stick).
+  * Locked while a craft is pending so manual clicks cannot interleave. */
+ if(in->page_swap&&!lost&&!b->details&&!b->pending) {
   if(s->slots_focus){s->slots_focus=false;s->repeat=(struct gutil_menu_repeat){0};} /* an empty box says why */
   else station_to_slots(s,s->menu.selected<s->slot_count?s->menu.selected:s->menu.live_first,false);
   audio_menu_event(MENU_SOUND_SECTION,time_get());
@@ -1545,8 +1555,9 @@ static enum recipe_station_result station_step(struct recipe_browser* b,struct c
  cin.pointer_valid=pointer;
  if(lost)cin.up=cin.down=cin.left=cin.right=false;
  cin.drop=do_drop;
- if(!s->slots_focus||b->details||consumed){cin.pick=cin.split=cin.quick_move=false;}
- if(s->slots_focus&&!b->details) {
+ if(!s->slots_focus||b->details||consumed||b->pending){cin.pick=cin.split=cin.quick_move=false;}
+ if(b->pending){cin.up=cin.down=cin.left=cin.right=false;cin.pointer_valid=false;}
+ if(s->slots_focus&&!b->details&&!b->pending) {
   /* D-pad on the window box: the container's one-hotbar rule, except the
    * two crossings into the recipe box. The probe replays the container's
    * own key repeat, so a crossing happens exactly when it would step. */
@@ -1597,8 +1608,8 @@ static enum recipe_station_result station_step(struct recipe_browser* b,struct c
     if(r+1<rows_total)station_select(b,cell+cols<s->list_count?cell+cols:s->list_count-1u);
     else station_to_slots(s,s->menu.live_first+(col<9?col:8),true);
    }
-  } else if(step==1&&!s->list_count)station_to_slots(s,s->menu.live_first,true);
-  else if(step==2&&!s->list_count)station_to_slots(s,slot_from_recipes(s,L.grid_y),false);
+  } else if(step==1&&!b->pending&&!s->list_count)station_to_slots(s,s->menu.live_first,true);
+  else if(step==2&&!b->pending&&!s->list_count)station_to_slots(s,slot_from_recipes(s,L.grid_y),false);
   /* Quick move = the Manual Grid: a screen-level route (no recipe is
    * acted on), so it works with the pointer on screen too, as before. */
   if(!b->pending&&!b->details&&!lost&&in->quick_move)result=RECIPE_STATION_MANUAL;
@@ -1615,7 +1626,7 @@ static enum recipe_station_result station_step(struct recipe_browser* b,struct c
   if(merged&&!b->reduced_motion){b->detail_timer+=dt;while(b->detail_timer>=1.0F){b->detail_timer-=1.0F;b->detail_shape^=1;}}
   else{b->detail_timer=0.0F;b->detail_shape=0;}
   if(!pointer&&!lost&&a_press)do_craft=true;
-  if(in->quick_move&&!lost)result=RECIPE_STATION_MANUAL;
+  if(!b->pending&&in->quick_move&&!lost)result=RECIPE_STATION_MANUAL;
  }
  if(do_details&&recipe_station_entry(b)!=RECIPE_STATION_NO_ENTRY) {
   b->details=true;b->detail_page=0;b->detail_shape=0;b->detail_timer=0.0F;
@@ -1720,7 +1731,6 @@ static const char* station_status(const struct recipe_browser* b,bool* missing) 
  const struct recipe_station* s=&b->station;
  *missing=false;
  if(b->pending)return b->close_after_craft?"Closing after craft...":"Crafting...";
- if(s->online)return "Online: craft on the grid";
  unsigned e=recipe_station_entry(b);
  if(e>=RECIPE_CATALOG_ENTRIES)return s->page!=RECIPE_STATION_CAN_MAKE?NULL
   :s->cache_valid?"Nothing to make yet":"Checking recipes..."; /* r3: the cold sweep has not landed */
@@ -1731,7 +1741,7 @@ static const char* station_status(const struct recipe_browser* b,bool* missing) 
 MENU_ONE_COPY static bool station_can_craft(const struct recipe_browser* b) {
  const struct recipe_station* s=&b->station;
  unsigned e=recipe_station_entry(b);
- return !s->online&&!b->pending&&!b->has_reason&&e<RECIPE_CATALOG_ENTRIES
+ return !b->pending&&!b->has_reason&&e<RECIPE_CATALOG_ENTRIES
   &&s->cache_valid&&s->cache_reason[e]==RECIPE_CRAFT_OK;
 }
 
@@ -1998,7 +2008,7 @@ void recipe_station_render(const struct recipe_browser* b,const struct client_se
    cell_bg(x,y,ic);
    struct item_data it=v->stock[k].item;it.count=v->stock[k].need;
    if(it.id)cell_item(&it,x,y,ic,1);
-   if(v->stock[k].missing){gfx_texture(false);gutil_texquad_col(x+2,y+2,0,0,0,0,ic-4,ic-4,170,0,0,90);gfx_texture(true);}
+   if(v->stock[k].missing){gfx_blending(MODE_BLEND);gfx_texture(false);gutil_texquad_col(x+2,y+2,0,0,0,0,ic-4,ic-4,170,0,0,90);gfx_texture(true);}
   }
   needs_arrow(L.needs_x+14,y+c+c/2-1);
   cell_bg(L.needs_x+2*c,y+c,c);
@@ -2024,7 +2034,8 @@ void recipe_station_render(const struct recipe_browser* b,const struct client_se
  }
  /* ONE hotbar: the owner's live HUD showing THIS window's hotbar; the
   * highlight is its selector when the focus is on it, never the held frame. */
- int live=s->slots_focus?container_menu_live_index(&s->menu,s->menu.selected):-1;
+ bool sort_hi=s->menu.sort_focus||s->menu.sort_open;
+ int live=(s->slots_focus&&!sort_hi)?container_menu_live_index(&s->menu,s->menu.selected):-1;
  if(L.hotbar_x<0) {
   struct hud_menu_hotbar bar={.x=0,.y=0,.window=wc,.hotbar_base=(unsigned)(s->main_base+27u),.focus=live,
    .hide_item=held&&live>=0&&!on_pointer?live:-1};
@@ -2033,13 +2044,14 @@ void recipe_station_render(const struct recipe_browser* b,const struct client_se
  /* r12 split: no HUD hotbar or hearts in the pane (split menus hide them,
   * 2026-11-20 late); the box hotbar row is drawn above with the other
   * slots and takes the highlight like them. */
- if(s->slots_focus&&(live<0||L.hotbar_x>=0)&&s->menu.selected<s->slot_count)
+ if(s->slots_focus&&!sort_hi&&(live<0||L.hotbar_x>=0)&&s->menu.selected<s->slot_count)
   station_frame(&L,s->slots[s->menu.selected].x,s->slots[s->menu.selected].y,slot_extent(s,s->menu.selected));
  if(held) {
   if(on_pointer)gutil_draw_item(&held_item,(int)s->pointer_x-16,(int)s->pointer_y-16,0);
   else if(s->slots_focus&&s->menu.selected<s->slot_count)
    cell_item(&held_item,s->slots[s->menu.selected].x,s->slots[s->menu.selected].y,slot_extent(s,s->menu.selected),0);
  }
+ container_menu_sort_station_render(&s->menu,wc,W,H,s->pane,&frame);
  if(s->pointer_valid) {
   gfx_bind_texture(&texture_pointer);
   gutil_texquad_rt_any(s->pointer_x,s->pointer_y,glm_rad(s->pointer_angle),0,0,256,256,48,48);

@@ -732,6 +732,196 @@ static void power_cut_sweep(void) {
 	VERDICT(bad == 0 && entries >= 6 && torn_images >= 5, "P images");
 }
 
+static uint32_t read_be32_u(const unsigned char* p) {
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
+		| ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* M (Code Review 2026-12-11 finding 1): disposable multi-record image where
+ * mid-file or ambiguous journal damage must refuse the load, retain the
+ * journal, and leave chunks untouched (no partial rollback); restoring the
+ * original journal must then roll back all three chunks and item totals
+ * cleanly. */
+static void corrupt_journal_cases(const uint32_t before_crc[3]) {
+	char jpath[256];
+	snprintf(jpath, sizeof(jpath), "%s/%s", WORLD_ROOT, CKPT_UNDO_NAME);
+	FILE* f = fopen(jpath, "rb");
+	assert(f);
+	assert(!fseek(f, 0, SEEK_END));
+	long jsize = ftell(f);
+	assert(jsize > 16 && !fseek(f, 0, SEEK_SET));
+	unsigned char* orig = malloc((size_t)jsize);
+	assert(orig && fread(orig, 1, (size_t)jsize, f) == (size_t)jsize);
+	fclose(f);
+
+	/* Parse every entry offset/length in the journal. */
+	size_t rec_off[32], rec_len[32];
+	size_t rec_count = 0;
+	size_t pos = 16;
+	while(pos < (size_t)jsize) {
+		assert(pos + 28 <= (size_t)jsize);
+		assert(read_be32_u(orig + pos) == 0x434B5545u);
+		uint32_t len = read_be32_u(orig + pos + 20);
+		assert(pos + 28 + len <= (size_t)jsize);
+		assert(rec_count < 32);
+		rec_off[rec_count] = pos;
+		rec_len[rec_count] = len;
+		rec_count++;
+		pos += 28 + len;
+	}
+	assert(rec_count >= 3);
+
+	/* Pick a non-last record with payload bytes (middle record B) and the
+	 * final complete record (C). */
+	size_t mid = SIZE_MAX;
+	for(size_t i = 1; i + 1 < rec_count; i++) {
+		if(rec_len[i] > 0) {
+			mid = i;
+			break;
+		}
+	}
+	assert(mid != SIZE_MAX);
+	size_t last = rec_count - 1;
+
+	/* Snapshot post-cut (newer checkpoint) CRCs of chunks (0,0), (1,1), (2,2)
+	 * so we can prove a refused load never partially rolls back record A. */
+	uint32_t after_crc[3] = {0, 0, 0};
+	for(int k = 0; k < 3; k++) {
+		bool there = false;
+		(void)disk_chunk_items(WORLD_ROOT, WORLD_DIM_OVERWORLD, k, k, &there,
+							   &after_crc[k]);
+		assert(there && after_crc[k] != before_crc[k]);
+	}
+
+	/* Exercise 9 corruption variants on disposable world copies, each of which
+	 * must refuse the load, preserve the journal, and mutate zero chunks:
+	 *   0: bad CRC in middle record B's payload (last record C stays intact)
+	 *   1: bad magic on middle record B
+	 *   2: invalid kind on middle record B
+	 *   3: invalid length (> UNDO_RECORD_MAX) on middle record B
+	 *   4: bad CRC on the complete last record C (all bytes present)
+	 *   5: ambiguous non-magic trailing garbage after valid records
+	 *   6: mid-file length inflation (valid <= UNDO_RECORD_MAX but swallows C)
+	 *   7: corrupt 16-byte journal header with trailing valid records
+	 *   8: truncated trailing entry header with valid "CKUE" magic, bad kind
+	 */
+	const char* names[9] = {
+		"M1 mid-payload bad CRC",
+		"M2 mid bad magic",
+		"M3 mid bad kind",
+		"M4 mid bad length",
+		"M5 complete-tail bad CRC",
+		"M6 trailing garbage magic",
+		"M7 mid length inflation",
+		"M8 corrupt header with entries",
+		"M9 torn tail header bad kind",
+	};
+	for(int v = 0; v < 9; v++) {
+		char copy[200], cjpath[256];
+		snprintf(copy, sizeof(copy), "%s_corrupt_%d", WORLD_ROOT, v);
+		test_fixture_rm_rf(copy);
+		powercut_snapshot_copy_tree(WORLD_ROOT, copy);
+		snprintf(cjpath, sizeof(cjpath), "%s/%s", copy, CKPT_UNDO_NAME);
+
+		size_t extra_tail = (v == 5) ? 12u : (v == 8) ? 20u : 0u;
+		size_t out_len = (size_t)jsize + extra_tail;
+		unsigned char* buf = malloc(out_len);
+		assert(buf);
+		memcpy(buf, orig, (size_t)jsize);
+		if(v == 0) {
+			buf[rec_off[mid] + 28 + rec_len[mid] / 2] ^= 0xFFu;
+		} else if(v == 1) {
+			buf[rec_off[mid]] ^= 0x55u;
+		} else if(v == 2) {
+			buf[rec_off[mid] + 19] = 99u; /* invalid kind */
+		} else if(v == 3) {
+			buf[rec_off[mid] + 20] = 0x7Fu; /* len > UNDO_RECORD_MAX */
+		} else if(v == 4) {
+			if(rec_len[last] > 0)
+				buf[rec_off[last] + 28] ^= 0xFFu;
+			else
+				buf[rec_off[last] + 27] ^= 0xFFu;
+		} else if(v == 5) {
+			memcpy(buf + jsize, "BAD!12345678", 12);
+		} else if(v == 6) {
+			/* Inflate B's len by +16384 (<= UNDO_RECORD_MAX, past EOF) so a
+			 * naive reader would consume C and misclassify B as a torn tail. */
+			buf[rec_off[mid] + 22] |= 0x40u;
+		} else if(v == 7) {
+			buf[12] ^= 0xFFu; /* corrupt 16-byte header CRC with entries present */
+		} else {
+			static const unsigned char bad_torn_hdr[20] = {
+				'C', 'K', 'U', 'E', 0, 0, 0, 0, 0, 0, 0, 9,
+				0, 0, 0, 9, 0, 0, 0, 99};
+			memcpy(buf + jsize, bad_torn_hdr, sizeof(bad_torn_hdr));
+		}
+		FILE* wf = fopen(cjpath, "wb");
+		assert(wf && fwrite(buf, 1, out_len, wf) == out_len && !fclose(wf));
+		free(buf);
+
+		string_t dir;
+		string_init_set_str(dir, copy);
+		struct level_archive la;
+		bool refused = false;
+		bool opened = ckpt_undo_level_open(&la, dir, &refused);
+		if(opened)
+			level_archive_discard(&la);
+		string_clear(dir);
+
+		bool kept = journal_exists_in(copy);
+		bool untouched = true;
+		for(int k = 0; k < 3; k++) {
+			bool there = false;
+			uint32_t crc = 0;
+			(void)disk_chunk_items(copy, WORLD_DIM_OVERWORLD, k, k, &there, &crc);
+			if(!there || crc != after_crc[k])
+				untouched = false;
+		}
+		printf("%s -> opened=%d refused=%d journal_kept=%d chunks_untouched=%d\n",
+			   names[v], opened, refused, kept, untouched);
+		VERDICT(!opened && refused && kept && untouched, names[v]);
+		test_fixture_rm_rf(copy);
+	}
+
+	/* M10: a demonstrably incomplete final entry header (valid "CKUE" prefix
+	 * truncated at EOF) IS a torn tail and rolls back cleanly. */
+	{
+		char copy[200], cjpath[256];
+		snprintf(copy, sizeof(copy), "%s_torn_head", WORLD_ROOT);
+		test_fixture_rm_rf(copy);
+		powercut_snapshot_copy_tree(WORLD_ROOT, copy);
+		snprintf(cjpath, sizeof(cjpath), "%s/%s", copy, CKPT_UNDO_NAME);
+		static const unsigned char torn_hdr[12] = {
+			'C', 'K', 'U', 'E', 0, 0, 0, 0, 0, 0, 0, 9};
+		FILE* wf = fopen(cjpath, "ab");
+		assert(wf && fwrite(torn_hdr, 1, sizeof(torn_hdr), wf) == sizeof(torn_hdr)
+			   && !fclose(wf));
+		struct disk_image img;
+		disk_read(copy, WORLD_DIM_OVERWORLD, 2, 2, &img);
+		bool all_old = true;
+		for(int k = 0; k < 3; k++) {
+			bool there = false;
+			uint32_t crc = 0;
+			(void)disk_chunk_items(copy, WORLD_DIM_OVERWORLD, k, k, &there, &crc);
+			if(!there || crc != before_crc[k])
+				all_old = false;
+		}
+		printf("M10 torn entry header at EOF -> left=%d ground=%u inv=%u all_old=%d\n",
+			   img.journal_left, img.ground, img.host_inv, all_old);
+		VERDICT(!img.journal_left && img.ground == 1 && img.host_inv == 0
+				&& all_old, "M10 torn entry header");
+		test_fixture_rm_rf(copy);
+	}
+
+	/* Finally, restore the original intact journal on WORLD_ROOT (re-write it
+	 * explicitly from `orig` as the review prescribes) and verify an exact
+	 * rollback of all three chunks and item totals. */
+	FILE* rf = fopen(jpath, "wb");
+	assert(rf && fwrite(orig, 1, (size_t)jsize, rf) == (size_t)jsize
+		   && !fclose(rf));
+	free(orig);
+}
+
 static uint32_t live_record_crc(struct server_world* w, w_coord_t x,
 								w_coord_t z) {
 	struct region_archive* ra = server_world_chunk_region(w, x, z);
@@ -1116,12 +1306,12 @@ static int guest_main(const char* which) {
 			printf("     payload mode: guest presentation %d, finished_loading %d\n",
 				   (int)s->a2w_guest_presentation, (int)g->finished_loading);
 		if(defer) {
-			/* C84 round 2: the guest's travel is refused too; it stays in the
-			 * Overworld, 6 blocks from the host (as guest_travel_rev). */
-			check(s_travel_rc == SERVER_TRANSFER_REFUSED_BUSY
-					  && nether == &s->worlds[0] && !server_transfer_active(s),
-				  "deferred IO: the guest's travel is refused (no transaction, not moved)");
-			body_stand_at(g, s->player.x + 6.0, s->player.z);
+			/* C84 with deferred IO unlocked: the guest enters the Nether cleanly
+			 * with the undo journal active in deferred region IO mode. */
+			check(st == SERVER_TRANSFER_COMMITTED && nether && nether != &s->worlds[0]
+					  && nether->dimension == WORLD_DIM_NETHER
+					  && server_local_world_of(s, &s->player) == &s->worlds[0],
+				  "deferred IO: setup guest reached the Nether, host in Overworld");
 		} else
 		check(st == SERVER_TRANSFER_COMMITTED && nether && nether != &s->worlds[0]
 				  && nether->dimension == WORLD_DIM_NETHER
@@ -1150,17 +1340,12 @@ static int guest_main(const char* which) {
 	w_coord_t cx = WCOORD_CHUNK_OFFSET((w_coord_t)floor(ground->pos[0]));
 	w_coord_t cz = WCOORD_CHUNK_OFFSET((w_coord_t)floor(ground->pos[2]));
 	struct disk_image img;
-	/* C80 round 2: in deferred-IO mode this fixture's live-world checkpoint
-	 * does not commit (every chunk fails stage=commit in the deferred
-	 * writer; its own finding, see C80-RESULT.md), so the deferred case
-	 * proves "nothing written" by the region trace and level.dat bytes. */
-	/* C84 round 2: the same for its host-travel case guest_travel_dst_deferred_refused. */
-	if(!deferred && !defer) {
-		check(server_local_test_checkpoint_live_world(s, "unload"),
-			  "setup: the base checkpoint commits");
-		guest_card(cx, cz, &img);
-		check(guest_old_image(&img), "setup: the card has the item on the pickup world's ground");
-	}
+	/* Both sync and deferred IO modes now run the full undo-journaled
+	 * live-world checkpoint cleanly. */
+	check(server_local_test_checkpoint_live_world(s, "unload"),
+		  "setup: the base checkpoint commits");
+	guest_card(cx, cz, &img);
+	check(guest_old_image(&img), "setup: the card has the item on the pickup world's ground");
 
 	/* The real pickup: the production update, the guest's own body.
 	 * (late: released mid-travel by its case instead.) */
@@ -1222,49 +1407,26 @@ static int guest_main(const char* which) {
 		guest_card(cx, cz, &img);
 		check(guest_old_image(&img), "cut Save and quit, load: the old image is whole");
 	} else if(deferred) {
-		/* C80 round 2: the real portal latch on the guest body (the dwell
-		 * reaches 1.0 this tick), consumed by the production guest portal
-		 * tick. In deferred-IO mode the travel is refused before the request:
-		 * no transaction, no world admitted, nothing written. */
+		/* C80 with deferred IO unlocked: the guest's portal latch opens the
+		 * real transfer and commits cleanly with the undo journal active. */
 		check(region_archive_deferred_io_enabled(), "setup: deferred save IO is on");
-		long len0 = 0, len1 = 0;
-		uint32_t crc0 = 0, crc1 = 0;
-		level_dat_sig(split_path, &len0, &crc0);
 		g->in_portal = true;
 		g->time_in_portal = 0.999F;
 		g->time_until_portal = 0;
-		s_travel_payloads = s_travel_region_ops = 0;
-		region_archive_test_trace(travel_trace);
 		server_local_guest_portal_tick(s);
-		region_archive_test_trace(NULL);
-		level_dat_sig(split_path, &len1, &crc1);
-		const unsigned latch_ops = s_travel_region_ops;
 		bool latched = !g->portal_travel_requested && g->time_until_portal > 0;
-		bool opened = server_transfer_active(s);
-		/* 20 more production ticks: no transaction appears later either. The
-		 * fixture's own background chunk saves during them (the base
-		 * checkpoint is skipped in this mode) are printed, not graded. */
-		s_travel_payloads = s_travel_region_ops = 0;
-		region_archive_test_trace(travel_trace);
-		for(int t = 0; t < 20 && !server_transfer_active(s); t++)
+		check(latched && server_transfer_active(s),
+			  "deferred IO: portal latch opened the guest transfer");
+		for(unsigned i = 0; i < 600 && server_transfer_active(s); i++)
 			guest_tick(s);
-		region_archive_test_trace(NULL);
-		printf("     after the latch: transfer opened %d active %d, guest dim %d, "
-			   "guest inventory %u, latch tick %u region ops, level.dat "
-			   "%ld/%08x -> %ld/%08x; next 20 ticks %u region ops "
-			   "(%u record writes)\n",
-			   (int)opened, (int)server_transfer_active(s), (int)g->dimension,
-			   inventory_count_of(g), latch_ops, len0, (unsigned)crc0, len1,
-			   (unsigned)crc1, s_travel_region_ops, s_travel_payloads);
-		check(latched, "the portal latch fired and was consumed");
-		check(!opened && !server_transfer_active(s)
-				  && g->dimension == WORLD_DIM_OVERWORLD
-				  && server_local_world_of(s, g) == &s->worlds[0],
-			  "deferred IO: the guest's travel is refused (no transaction, not moved)");
+		check(!server_transfer_active(s) && g->dimension == WORLD_DIM_NETHER
+				  && server_local_world_of(s, g) != &s->worlds[0],
+			  "deferred IO: guest transfer committed to the Nether");
 		check(inventory_count_of(g) == 1 && inventory_count_of(&s->player) == 0,
-			  "the item is exactly once (guest inventory)");
-		check(latch_ops == 0 && len0 == len1 && crc0 == crc1,
-			  "the refusal wrote nothing (no region op, level.dat unchanged)");
+			  "the item is exactly once in play (guest inventory)");
+		guest_card(cx, cz, &img);
+		check(guest_new_image(&img),
+			  "deferred IO travel commit: item is exactly once on disk (guest inventory)");
 	} else if(!strcmp(which, "guest_travel") || rev) {
 		/* C80 (Sol R90 P1 a): the guest's own travel commit, cut right after
 		 * it. Before the fix it saved the guest's LIVE inventory into
@@ -1337,24 +1499,21 @@ static int guest_main(const char* which) {
 		guest_card(cx, cz, &img);
 		check(guest_new_image(&img), "retry, cut: the item is exactly once (guest inventory)");
 	} else if(defer) {
-		/* C84 round 2 (Sol R102 P1): the host's travel in deferred-IO mode is
-		 * refused before a world is admitted or anything is written (before
-		 * the fix the request was accepted and the destination step ran an
-		 * unjournaled checkpoint). */
+		/* C84 with deferred IO unlocked: a power cut inside the destination
+		 * step's undo-journaled checkpoint (chunks durable, level.dat not
+		 * written) rolls back and restores the old image with zero item loss. */
 		check(region_archive_deferred_io_enabled(), "setup: deferred save IO is on");
-		region_archive_test_trace(travel_trace);
-		(void)guest_travel(s, &s->player, WORLD_DIM_NETHER);
-		region_archive_test_trace(NULL); /* the request alone: ticks autosave */
-		for(int t = 0; t < 20; t++)
-			guest_tick(s);
-		printf("     host travel rc %d, transfer active %d, %u chunk record writes\n",
-			   (int)s_travel_rc, (int)server_transfer_active(s), s_travel_payloads);
-		check(s_travel_rc == SERVER_TRANSFER_REFUSED_BUSY && !server_transfer_active(s)
-				  && server_local_world_of(s, &s->player) == &s->worlds[0],
-			  "deferred IO: the host's travel is refused (no transaction, not moved)");
-		check(s_travel_payloads == 0, "the refused travel wrote no chunk record");
-		check(inventory_count_of(&s->player) == 1 && inventory_count_of(g) == 0,
-			  "the item is exactly once in play (host inventory)");
+		server_local_test_ckpt_fault(3);
+		enum server_transfer_state st = guest_travel(s, g, WORLD_DIM_OVERWORLD);
+		server_local_test_ckpt_fault(0);
+		check(st == SERVER_TRANSFER_ROLLED_BACK && g->dimension == WORLD_DIM_NETHER
+				  && journal_exists_in(split_path),
+			  "deferred IO destination cut: rolled back with undo journal on card");
+		guest_card(cx, cz, &img);
+		check(img.ground + img.guest_inv + img.host_inv == 1 && !img.journal_left,
+			  "deferred IO destination cut: item is exactly once after recovery");
+		check(guest_old_image(&img),
+			  "deferred IO destination cut: old image restored whole");
 	} else if(!strcmp(which, "guest_travel_dst_step_cut")
 			  || !strcmp(which, "guest_travel_dst_step_cut4")) {
 		/* C84: a cut INSIDE the destination step's journaled checkpoint.
@@ -3697,7 +3856,7 @@ int main(int argc, char** argv) {
 		FILE* f = fopen(path, "ab");
 		static const unsigned char torn[] = {
 			'C', 'K', 'U', 'E', 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 3,
-			0, 0, 0, 1, 0, 0, 0, 100, 1, 2, 3, 4, 9, 9, 9, 9, 9, 9};
+			0, 0, 0, 1, 0, 0, 0, 100, 1, 2, 3, 4, 0, 0, 0, 96, 2, 9};
 		assert(f && fwrite(torn, 1, sizeof(torn), f) == sizeof(torn)
 			   && !fclose(f));
 	}
@@ -3782,6 +3941,44 @@ int main(int argc, char** argv) {
 	n = count_fresh(&inv, &fresh);
 	printf("P the cut save itself -> load: items %u (inventory %u) fresh chunk on disk %d\n", n, inv, fresh);
 	VERDICT(n == 1 && inv == 0 && !fresh, "P");
+
+	/* M: three-record cut save; damage middle payload while keeping last
+	 * record complete -> load refused, journal kept, zero partial rollback;
+	 * restoring original journal rolls back all three chunks + item totals. */
+	if(!noundo) {
+		saved_then_picked_up(&server);
+		uint32_t before3[3];
+		for(int k = 0; k < 3; k++) {
+			before3[k] = live_record_crc(&server.worlds[0], k, k);
+			if(k == 2)
+				continue; /* (2,2) already modified by pick_up */
+			(void)server_world_set_block_silent(
+				&server.worlds[0], k * 16 + 3, 69, k * 16 + 3,
+				(struct block_data) {.type = BLOCK_STONE, .metadata = 0});
+			struct server_chunk* edited = dict_server_chunks_get(
+				server.worlds[0].chunks, S_CHUNK_ID(k, k));
+			assert(edited);
+			edited->modified = true;
+		}
+		server_local_test_ckpt_fault(2);
+		assert(!server_local_test_checkpoint_live_world(&server, "m"));
+		discard_server(&server);
+		corrupt_journal_cases(before3);
+		n = count_fresh(&inv, &fresh);
+		bool all_restored = true;
+		for(int k = 0; k < 3; k++) {
+			bool there = false;
+			uint32_t crc = 0;
+			(void)disk_chunk_items(WORLD_ROOT, WORLD_DIM_OVERWORLD, k, k,
+								   &there, &crc);
+			if(!there || crc != before3[k])
+				all_restored = false;
+		}
+		printf("M restored original journal -> items %u (inventory %u) fresh=%d all3=%d journal=%d\n",
+			   n, inv, fresh, all_restored, journal_exists());
+		VERDICT(n == 1 && inv == 0 && !fresh && all_restored
+				&& !journal_exists(), "M original restore");
+	}
 
 	test_fixture_dir_cleanup(WORLD_ROOT);
 	drain_run = 0;

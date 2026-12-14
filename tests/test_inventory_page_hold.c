@@ -153,7 +153,7 @@ static void compact_lifecycle(void) {
 	}
 	assert(!sends && !memcmp(before, items->items, sizeof(before))
 		&& !memcmp(&picked, &items->picked_item, sizeof(picked)));
-	assert(!container_menu_sort_supported(&inventory));
+	assert(container_menu_sort_supported(&inventory));
 	local_menu_host_reset(s);
 	s->windows[WINDOWC_INVENTORY] = NULL;
 	windowc_destroy(&inventory);

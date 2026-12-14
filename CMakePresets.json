@@ -4,9 +4,9 @@
   "configurePresets": [
     {
       "name": "dev",
-      "displayName": "PC dev (fast iteration: no IPO, tests on)",
+      "displayName": "PC dev (fast iteration: no IPO, tests on; reuses build-focus)",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build-pcdev",
+      "binaryDir": "${sourceDir}/build-focus",
       "cacheVariables": { "BUILD_TESTING": "ON", "CAVEX_IPO": "OFF" }
     },
     {
@@ -51,13 +51,13 @@
       "name": "dev",
       "configurePreset": "dev",
       "output": { "outputOnFailure": true },
-      "execution": { "jobs": 8 }
+      "execution": { "jobs": 4 }
     },
     {
       "name": "verify",
       "configurePreset": "verify",
       "output": { "outputOnFailure": true },
-      "execution": { "jobs": 8 }
+      "execution": { "jobs": 4 }
     }
   ]
 }

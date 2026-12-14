@@ -113,6 +113,7 @@ void (*server_carve_retirement)(struct server_local*, unsigned, uint32_t);
 #include "server_local.h"
 #include "ride_refuse_diag.h"
 #include "../block/block_slipperiness.h" /* G5 player friction */
+#include "../game/gui/portal_notice.h" /* host travel commit checkpoint loading notice */
 #include "../game/menu_dwell_demo.h"
 #include "server_local_state.h"
 
@@ -3211,6 +3212,23 @@ static void server_local_send_w(const struct server_world* w,
 	clin_rpc_send(&call);
 }
 
+/* Broadcast a session-wide clock/weather update to every live world slot.
+ * When dual-world payloads are OFF, keep the byte-identical unconditional
+ * slot-0 send. When ON, check a1b_world_live on slot 0 too so a retired
+ * slot 0 never emits an unstamped duplicate onto a live slot 1. */
+static void server_local_send_clock_all_live(const struct server_local* s,
+											 struct client_rpc call) {
+	if(!clin_world_payloads_enabled()) {
+		server_local_send_w(&s->worlds[0], call);
+		return;
+	}
+	for(uint8_t i = 0; i < SERVER_LOCAL_WORLD_SLOTS; i++) {
+		const struct server_world* w = &s->worlds[i];
+		if(a1b_world_live(w))
+			server_local_send_w(w, call);
+	}
+}
+
 void server_local_send_entity(struct server_local* s, const struct entity* e,
 	struct client_rpc call) {
 	if(!clin_world_payloads_enabled()) {
@@ -3362,7 +3380,9 @@ static void server_local_retire_vacant_world(struct server_local* s,
 		return; /* a failed owned publication shares the primary retry clock */
 	/* Drain: the ordinary save-then-evict, bounded like the near evictor. A
 	 * failed or deferred save keeps its column (and every owner) resident
-	 * and retries on the next update. */
+	 * and retries on the next update. Keep save_batch_open closed here so
+	 * post-checkpoint unchanged chunks take region_archive's skip_unchanged
+	 * fast path (zero disk writes; test_travel_notice_equiv). */
 	for(int n = 0; n < NEAR_EVICT_BUDGET
 		&& dict_server_chunks_size(w->chunks) != 0; n++) {
 		dict_server_chunks_it_t it;
@@ -5974,6 +5994,39 @@ static void server_local_give_test_kit(struct server_local* s) {
 	}
 }
 
+/* CRPC_WORLD_RESET creates a fresh empty client WINDOWC_INVENTORY (clearing
+ * hotbar, main bag, armor 5..8, crafting 1..4, cursor, and hotbar selection).
+ * Re-send every live nonempty slot plus the cursor and selected hotbar state so
+ * both legacy loads and A2-T split-screen host dimension transfers preserve P1's
+ * full Beta InventoryPlayer (Minecraft.changeWorld keeps EntityPlayer.inventory
+ * intact across portal crossings). Empty slots need no messages because the new
+ * window is already clear. */
+static void server_local_send_host_inventory_snapshot(struct server_local* s) {
+	assert(s);
+	for(size_t k = 0; k < INVENTORY_SIZE; k++) {
+		if(s->player.inventory.items[k].id > 0) {
+			clin_rpc_send(&(struct client_rpc) {
+				.type = CRPC_INVENTORY_SLOT,
+				.payload.inventory_slot.window = WINDOWC_INVENTORY,
+				.payload.inventory_slot.slot = k,
+				.payload.inventory_slot.item = s->player.inventory.items[k],
+			});
+		}
+	}
+	if(inventory_get_picked_item(&s->player.inventory, NULL))
+		clin_rpc_send(&(struct client_rpc) {
+			.type = CRPC_INVENTORY_SLOT,
+			.payload.inventory_slot.window = WINDOWC_INVENTORY,
+			.payload.inventory_slot.slot = SPECIAL_SLOT_PICKED_ITEM,
+			.payload.inventory_slot.item = s->player.inventory.picked_item,
+		});
+	clin_rpc_send(&(struct client_rpc) {
+		.type = CRPC_PLAYER_HOTBAR_SLOT,
+		.payload.player_hotbar_slot.slot
+			= (uint8_t)inventory_get_hotbar(&s->player.inventory),
+	});
+}
+
 static void server_local_finish_load_inventory(struct server_local* s) {
 	assert(s);
 	if(!s->inventory_finish_pending)
@@ -6006,31 +6059,7 @@ static void server_local_finish_load_inventory(struct server_local* s) {
 			vsp_srv_reload_inventory(s, inventory_loaded);
 	}
 
-	// CRPC_WORLD_RESET created a fresh empty client window. Re-send every live
-	// nonempty slot plus the cursor and selected hotbar state. Empty slots need no
-	// messages because the new window is already clear.
-	for(size_t k = 0; k < INVENTORY_SIZE; k++) {
-		if(s->player.inventory.items[k].id > 0) {
-			clin_rpc_send(&(struct client_rpc) {
-				.type = CRPC_INVENTORY_SLOT,
-				.payload.inventory_slot.window = WINDOWC_INVENTORY,
-				.payload.inventory_slot.slot = k,
-				.payload.inventory_slot.item = s->player.inventory.items[k],
-			});
-		}
-	}
-	if(inventory_get_picked_item(&s->player.inventory, NULL))
-		clin_rpc_send(&(struct client_rpc) {
-			.type = CRPC_INVENTORY_SLOT,
-			.payload.inventory_slot.window = WINDOWC_INVENTORY,
-			.payload.inventory_slot.slot = SPECIAL_SLOT_PICKED_ITEM,
-			.payload.inventory_slot.item = s->player.inventory.picked_item,
-		});
-	clin_rpc_send(&(struct client_rpc) {
-		.type = CRPC_PLAYER_HOTBAR_SLOT,
-		.payload.player_hotbar_slot.slot
-			= (uint8_t)inventory_get_hotbar(&s->player.inventory),
-	});
+	server_local_send_host_inventory_snapshot(s);
 
 	// debug.give remains an ordinary/death-load aid. A live portal crossing must
 	// never replace the carried hotbar with the destination dimension's test kit.
@@ -8681,6 +8710,21 @@ static void server_local_portal_demo(struct server_local* s) {
 	s_portal_diag_frame_y = ay;
 	s_portal_diag_frame_z = pz;
 
+	// On real Beta 1.7.3 terrain (debug.split_dims_real_terrain=1), level a
+	// compact cobblestone walkway between the host portal (pz) and guest
+	// showcase portal (pz+5) with 4 blocks of air headroom so the autopilot
+	// never snags on a tree, cliff, or pond while the surrounding world stays
+	// 100% real Beta 1.7.3 Overworld/Nether terrain.
+	if(!s->superflat && (s->portal_demo_split || s->portal_demo_showcase)) {
+		for(int x = px - 2; x <= px + 3; x++) {
+			for(int z = pz - 3; z <= pz + 7; z++) {
+				demo_set(s, x, ay - 1, z, BLOCK_COBBLESTONE, 0);
+				for(int y = 0; y <= 3; y++)
+					demo_set(s, x, ay + y, z, BLOCK_AIR, 0);
+			}
+		}
+	}
+
 	// Clear the pane volume (frame + interior), then the frame: X-axis pane
 	// through the player -- interior columns at px and px+1.
 	for(int i = -1; i <= 2; i++)
@@ -10176,6 +10220,16 @@ static void server_local_release_slot_pistons(struct server_local* s,
 			(void)piston_moving_store_remove_index(store, i);
 	if(store->count == 0)
 		piston_moving_store_clear(store);
+}
+
+void server_local_release_slot_world_tables(struct server_local* s,
+											uint8_t slot) {
+	if(!s || slot >= SERVER_LOCAL_WORLD_SLOTS)
+		return;
+	server_local_release_slot_te_rows(s, slot);
+	server_local_release_slot_chest_sign_rows(s, slot);
+	server_local_release_slot_spawner_tracker(s, slot);
+	server_local_release_slot_pistons(s, slot);
 }
 
 /* Session tile accounting (D10): bytes the shared tile storage holds for
@@ -12734,6 +12788,44 @@ static void server_local_wake_hold_tick(struct server_local* s,
 }
 
 /* ---- Closure item 12: the runtime residency fault (route E) ----------- */
+static bool rz_fault_evict_column(struct server_local* s,
+	struct server_world* w, int32_t cx, int32_t cz) {
+	assert(s && w && w->world_index < SERVER_LOCAL_WORLD_SLOTS
+		&& &s->worlds[w->world_index] == w);
+	uint32_t refused_before = w->retiring_refused;
+	if(server_world_save_chunk(w, true, cx, cz))
+		return true;
+	if(w->retiring_refused == refused_before)
+		return false; /* real write/light error, not retiring-ring backpressure */
+	/* FLAKES.md row 15: retiring-ring backpressure (stage=retiring_reserve)
+	 * while the tick's save batch is open or deferred saves are still in
+	 * flight is transient by design. Because SERVER_WORLD_RETIRING_MAX_BYTES
+	 * is a session-wide aggregate (server_world_session_retiring_bytes),
+	 * publish and sync every active world slot holding retiring entries, retry
+	 * this one-shot fault eviction once with w's batch closed, then restore
+	 * every reopened batch. */
+	bool reopen[SERVER_LOCAL_WORLD_SLOTS] = {false};
+	bool drained = true;
+	for(int i = 0; i < SERVER_LOCAL_WORLD_SLOTS; i++) {
+		struct server_world* sw = &s->worlds[i];
+		if(sw != w && (!server_world_chunks_ready(sw) || !sw->retiring_active))
+			continue;
+		reopen[i] = sw->save_batch_open;
+		if(reopen[i] && !server_world_save_batch_end(sw)) {
+			__atomic_fetch_add(&g_evict_stuck, 1, __ATOMIC_RELAXED);
+			s->chunk_save_retry_delay = 20;
+			drained = false;
+		}
+		if(!server_world_sync_regions(sw))
+			drained = false;
+	}
+	bool ok = drained && server_world_save_chunk(w, true, cx, cz);
+	for(int i = 0; i < SERVER_LOCAL_WORLD_SLOTS; i++)
+		if(reopen[i])
+			server_world_save_batch_begin(&s->worlds[i]);
+	return ok;
+}
+
 static void server_local_rz_fault_service(struct server_local* s) {
 	const uint32_t req = __atomic_exchange_n(&g_rz_fault_request, 0u,
 		__ATOMIC_ACQ_REL);
@@ -12781,7 +12873,7 @@ static void server_local_rz_fault_service(struct server_local* s) {
 			/* the columns' data is saved; they leave residency, the
 			 * body's pin is withdrawn: its next settle enters recovery */
 			for(unsigned k = 0; k < n && ok; k++)
-				ok = server_world_save_chunk(w, true, cx[k], cz[k]);
+				ok = rz_fault_evict_column(s, w, cx[k], cz[k]);
 		}
 		if(!ok) {
 			rz_fault_phase(s, RZF_REFUSED, "refused");
@@ -13239,7 +13331,8 @@ void server_local_sleep_tick(struct server_local* s) {
 	}
 
 	if(server_local_all_fully_asleep(s)
-	   && !(difficulty_allows_hostile_spawns(server_local_difficulty(s))
+	   && !(!s->creative_mode
+			&& difficulty_allows_hostile_spawns(server_local_difficulty(s))
 			&& server_local_sleep_spawn(s))) {
 		/* Beta World.tick:1740-1752 (isAllPlayersFullyAsleep): performSleepSpawning
 		 * first when hostile spawns are allowed (difficultySetting >= 1); ONLY when it
@@ -13284,7 +13377,7 @@ void server_local_sleep_tick(struct server_local* s) {
 		// -- so instead, broadcast immediately, right where the server-
 		// side state actually changes, keeping the client's next frame
 		// consistent with what the server already committed this tick.
-		server_local_send_w(&s->worlds[0], (struct client_rpc) {
+		server_local_send_clock_all_live(s, (struct client_rpc) {
 			.type = CRPC_WEATHER_SET,
 			.payload.weather_set.raining = s->weather.raining,
 			.payload.weather_set.thundering = s->weather.thundering,
@@ -13297,7 +13390,7 @@ void server_local_sleep_tick(struct server_local* s) {
 		// re-send a redundant copy of the SAME state the next time it
 		// runs -- keep its snapshot in sync with what was just published.
 		server_local_weather_mark_sent(s);
-		server_local_send_w(&s->worlds[0], (struct client_rpc) {
+		server_local_send_clock_all_live(s, (struct client_rpc) {
 			.type = CRPC_TIME_SET,
 			.payload.time_set = s->world_time,
 		});
@@ -14059,9 +14152,12 @@ static void server_local_world_switch_begin(
 		hw_telemetry_portal_quit_switch_begun();
 	clin_rpc_send(&(struct client_rpc) {.type = CRPC_BEGIN_WORLD_SWITCH});
 
-	// Wii's main/render and server threads are both priority 64; an equal-priority
-	// peer does not preempt this thread. Yield only after BEGIN is actually queued
-	// so the main thread can drain it and paint one loading frame before SD I/O.
+	// On Wii, main runs at priority 64 while the local server runs at base
+	// priority 63 (SERVER_THREAD_PRIORITY) unless G9 tick boost elevated it to
+	// priority 65. Drop any active prio-65 boost BEFORE yielding so priority-64
+	// main can immediately preempt/run, drain BEGIN, and paint the loading frame
+	// before SD I/O begins.
+	thread_g9_tick_boost_end();
 	thread_yield();
 #ifdef CAVEWII_SERVER_LOCAL_TEST
 	if(s_world_switch_handoff_hook)
@@ -14175,6 +14271,7 @@ static void server_local_retry_world_resends(struct server_local* s) {
 			}))
 			continue;
 		server_local_invalidate_client_chunk_stream_w(s, w);
+		server_transfer_invalidate_landing_world(s, w->world_index);
 		s->a2w_reset_pending[index] = false;
 	}
 }
@@ -14605,6 +14702,87 @@ static void perf_guard_note_hit(struct server_local* s, struct server_player* p,
 	s->perf_guard_words[SG_EFFECTIVE] = perf_guard_live(s, p);
 	perf_guard_store(s);
 }
+/* RESPAWN-SPEEDUPS (B): read-only provisional respawn target sent to the dying
+ * player's client on the alive->dead edge so the client can pre-mesh chunks it
+ * already holds while the death screen is up. Checks bed ONLY if the 4 corner
+ * chunks around the bed are already resident (never loads a chunk, never draws
+ * RNG); otherwise falls back to world spawn. */
+static bool s_respawn_hint_enabled = true;
+static bool server_local_respawn_hint_target(struct server_local* s,
+	const struct server_player* p, struct server_world** out_world,
+	double* x, double* z, bool* bed) {
+	struct server_world* ow = server_local_respawn_overworld(s);
+	if(!ow)
+		return false;
+	*out_world = ow;
+	*x = p->spawn_x + 0.5;
+	*z = p->spawn_z + 0.5;
+	*bed = false;
+	if(!p->has_bed_spawn)
+		return true;
+	static const int offsets[2] = {-3, 3};
+	for(size_t ix = 0; ix < 2; ix++)
+		for(size_t iz = 0; iz < 2; iz++)
+			if(!server_world_is_chunk_loaded(ow,
+				   WCOORD_CHUNK_OFFSET(p->bed_spawn_x + offsets[ix]),
+				   WCOORD_CHUNK_OFFSET(p->bed_spawn_z + offsets[iz])))
+				return true; /* not resident: never loaded for a hint */
+	int bx, by, bz;
+	if(server_local_find_bed_respawn(server_local_live_bed_block, ow,
+		   p->bed_spawn_x, p->bed_spawn_y, p->bed_spawn_z, &bx, &by, &bz)
+	   == BED_RESPAWN_VALID) {
+		*x = bx + 0.5;
+		*z = bz + 0.5;
+		*bed = true;
+	}
+	return true;
+}
+static bool server_local_host_respawn_owned(const struct server_local* s);
+static void server_local_respawn_hint(struct server_local* s,
+	struct server_player* p, bool host) {
+	if(!s_respawn_hint_enabled)
+		return;
+	struct server_world* ow = NULL;
+	double x = 0, z = 0;
+	bool bed = false;
+	if(host) {
+		/* only the split same-world host transaction has a loading phase the
+		 * client can prepare for (server_local_host_respawn_request) */
+		if(!server_local_host_respawn_owned(s)
+		   || !server_local_respawn_hint_target(s, p, &ow, &x, &z, &bed)
+		   || server_local_world_of(s, p) != ow)
+			return;
+		/* disposable: dropped (counted) rather than ever waiting here */
+		(void)clin_rpc_send_disposable(&(struct client_rpc) {.type = CRPC_HOST_RESPAWN,
+			.payload.host_respawn = {.generation = 0, .respawn_epoch = 0,
+				.owner = 0, .result = HOST_RESPAWN_HINT, .x = x, .z = z,
+				.hint_world_slot = ow->world_index,
+				.hint_world_generation = ow->generation}}, 0, 0);
+		return;
+	}
+	if(p != s->guest_actor || !s->guest_generation
+	   || !server_local_respawn_hint_target(s, p, &ow, &x, &z, &bed))
+		return;
+	struct client_rpc hint = {.type = CRPC_LOCAL_GUEST,
+		.payload.local_guest = {.ticket = s->guest_ticket,
+			.generation = s->guest_generation, .owner = 1,
+			.respawn_epoch = 0, .respawn_world_slot = ow->world_index,
+			.respawn_world_generation = ow->generation,
+			.respawn_dimension = ow->dimension,
+			.result = LOCAL_GUEST_RESPAWN_HINT, .x = x, .z = z}};
+	(void)clin_rpc_send_disposable(&hint, 1, s->guest_generation);
+}
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+bool server_local_test_respawn_hint_target(struct server_local* s,
+	const struct server_player* p, double* x, double* z, bool* bed) {
+	struct server_world* ow = NULL;
+	return server_local_respawn_hint_target(s, p, &ow, x, z, bed);
+}
+void server_local_test_set_respawn_hint(bool enabled) {
+	s_respawn_hint_enabled = enabled;
+}
+#endif
+
 static bool server_local_set_player_health_for(
 	struct server_local* s, struct server_player* player, short new_health,
 	bool is_void_damage, enum server_player_damage_cause cause) {
@@ -14631,7 +14809,8 @@ static bool server_local_set_player_health_for(
 	 * is_void_damage=false and are rejected; both damage callers treat false
 	 * as "not applied" and roll back i-frame/armor state. Healing still
 	 * passes (a heal never makes new_health < current health). */
-	if(s->creative_mode && !is_void_damage && new_health < player->health)
+	if((s->creative_mode || s->split_sep_hold_health) && !is_void_damage
+	   && new_health < player->health)
 		return false;
 	/* Most lethal paths arrive through attackEntityFrom and have already woken
 	 * before i-frame arbitration. Void kill calls this directly, though; converge
@@ -14745,6 +14924,9 @@ static bool server_local_set_player_health_for(
 		vsp_srv_health_committed(s, diagnostic_old_health, (uint32_t)cause);
 	//send updated health to the OWNING client view
 	server_local_actor_health_reply(player, player->health);
+	/* RESPAWN-SPEEDUPS (B): the alive->dead edge, after the health reply */
+	if(diagnostic_old_health > 0 && player->health <= 0)
+		server_local_respawn_hint(s, player, host);
 	return true;
 }
 
@@ -15087,6 +15269,7 @@ void server_local_host_respawn_poll(struct server_local* s) {
 	p->on_ground = p->sneaking = false;
 	p->hurt_resist_time = p->last_damage = 0;
 	p->damage_remainder = 0; p->oxygen = MAX_OXYGEN;
+	p->ticks_existed = 0;
 	/* ServerConfigurationManager.recreatePlayerEntity:140 constructs a NEW
 	 * EntityPlayerMP with its own Entity.rand. This split respawn bypasses
 	 * server_local_respawn_fresh_body, so retire the dying stream here too.
@@ -15107,7 +15290,8 @@ void server_local_host_respawn_poll(struct server_local* s) {
 	dict_entity_it(it, s->entities);
 	while(!dict_entity_end_p(it)) {
 		struct entity* e = dict_entity_ref(it)->value;
-		if(e && e->type == ENTITY_MONSTER)
+		if(e && e->type == ENTITY_MONSTER
+		   && e->data.monster.target_actor.slot == ACTOR_SLOT_HOST)
 			e->data.monster.aggro_time = 0;
 		dict_entity_next(it);
 	}
@@ -15322,7 +15506,8 @@ DEATH_COLD static bool server_local_death_slot_transfer(struct server_local* s,
 	for(dict_entity_it(it, s->entities); !dict_entity_end_p(it);
 		dict_entity_next(it)) {
 		struct entity* e = dict_entity_ref(it)->value;
-		if(e && e->type == ENTITY_MONSTER)
+		if(e && e->type == ENTITY_MONSTER
+		   && e->data.monster.target_actor.slot == ACTOR_SLOT_HOST)
 			e->data.monster.aggro_time = 0;
 	}
 	return true;
@@ -15409,6 +15594,7 @@ DEATH_COLD static bool server_local_respawn_nether_slot(struct server_local* s,
 	s->death_slot_preparing = true;
 	s->death_world_evict = true;
 	s->death_world_retry_delay = 0;
+	thread_g9_tick_boost_end();
 	bool ended = false;
 	const char* failed = server_local_death_slot_prepare(s, &ended);
 	if(failed) {
@@ -15533,6 +15719,7 @@ DEATH_COLD bool server_local_respawn_request(struct server_local* s) {
 	const bool journaled_death = nether_death && s->level.data
 		&& !string_empty_p(s->level_name);
 	if(journaled_death) {
+		thread_g9_tick_boost_end();
 		enum death_drop_begin_result begin
 			= server_local_begin_death_drop_journal(s, &respawn);
 		if(begin == DEATH_DROP_BEGIN_FAILED) {
@@ -15766,7 +15953,8 @@ DEATH_COLD bool server_local_respawn_request(struct server_local* s) {
 	dict_entity_it(latch_it, s->entities);
 	while(!dict_entity_end_p(latch_it)) {
 		struct entity* le = dict_entity_ref(latch_it)->value;
-		if(le && le->type == ENTITY_MONSTER)
+		if(le && le->type == ENTITY_MONSTER
+		   && le->data.monster.target_actor.slot == ACTOR_SLOT_HOST)
 			le->data.monster.aggro_time = 0;
 		dict_entity_next(latch_it);
 	}
@@ -16121,7 +16309,10 @@ void server_local_hurt_player_for(struct server_local* s,
 		return;
 	// A1d: EntityPlayer.attackEntityFrom wakes the player that was HIT -- the
 	// host's own wake for the host (unchanged), the guest's for the guest.
-	server_local_wake_actor_on_damage(s, player);
+	// CREATIVE (docs/creative_mode.md): mob hits deal zero damage in Creative
+	// and must not disturb a sleeping player.
+	if(!s->creative_mode)
+		server_local_wake_actor_on_damage(s, player);
 
 	// Per-mob melee: the attacker's Beta attackStrength on the player scale
 	// (zombie 40, spider/skeleton 16). The attacker is always a monster here (only
@@ -16362,8 +16553,11 @@ static bool server_local_damage_actor_core(struct server_local* s,
 	// i-frame churn and no sound -- shaped like an i-frame absorb for callers.
 	if(player->health <= 0)
 		return true;
-	/* A1d: wake the body that was hit (host path unchanged). */
-	server_local_wake_actor_on_damage(s, player);
+	/* A1d: wake the body that was hit (host path unchanged).
+	 * CREATIVE (docs/creative_mode.md): non-void hits are rejected in Creative
+	 * and must not wake a sleeping player; void hits still wake and hurt. */
+	if(!s->creative_mode || is_void_damage)
+		server_local_wake_actor_on_damage(s, player);
 	// W1F: EntityPlayer.attackEntityFrom:366-377. A scaled 0 is Beta's
 	// `return false` BEFORE super.attackEntityFrom: not accepted (an arrow
 	// bounces), survived, nothing else touched.
@@ -16373,7 +16567,12 @@ static bool server_local_damage_actor_core(struct server_local* s,
 			return true;
 	}
 
-	// Same Beta i-frame arbitration as the melee path: absorb / excess-only / fresh.
+	// [740c583 EntityPlayer.attackEntityFrom:380-382 (client) / 360-362 (server)]:
+	// EntityPlayer overrides EntityLiving.attackEntityFrom and rejects damage == 0
+	// BEFORE super.attackEntityFrom, so 0-damage hits (snowball, egg, bobber,
+	// ghast fireball direct hit) never open i-frames, knock back, or hurt players.
+	if(damage <= 0)
+		return true;
 	int old_hurt_resist_time = player->hurt_resist_time;
 	short old_last_damage = player->last_damage;
 	bool fresh;
@@ -17999,7 +18198,9 @@ static int find_arrow_slot(struct inventory* inv) {
 // ARROW_AIM_ASSIST_RANGE. Mutates `dir` in place to point at that mob's center; leaves
 // it untouched if no mob qualifies (or the cone/range is degenerate). Keeps the IR-
 // pointer shot fair without auto-firing or homing -- it only biases the initial heading.
-static void bow_apply_aim_assist(struct server_local* s, const vec3 from, vec3 dir) {
+static void bow_apply_aim_assist(struct server_local* s,
+								 const struct server_world* shooter_world,
+								 const vec3 from, vec3 dir) {
 	struct entity* best = NULL;
 	float best_cos = ARROW_AIM_ASSIST_CONE_COS; // must beat the cone to qualify
 	vec3 best_to = {0};
@@ -18009,12 +18210,11 @@ static void bow_apply_aim_assist(struct server_local* s, const vec3 from, vec3 d
 	while(!dict_entity_end_p(it)) {
 		struct entity* e = dict_entity_ref(it)->value;
 		dict_entity_next(it);
-		// Harden audit #1: only a LIVE mob can win the aim-lock. mob_is_targetable
-		// folds type==MONSTER with the alive checks (health>0 && death_time==0) so a
-		// corpse in its #18 death flop -- which keeps its box for ~20 ticks -- can't
-		// steal the IR-pointer's heading bias. (id==0 is the player, not a MONSTER, so
-		// the type half of the predicate already excludes it.)
+		// Harden audit #1: only a LIVE mob in the shooter's own world can win
+		// the aim-lock (never a corpse, never a mob in another dimension).
 		if(!e || !mob_is_targetable(e))
+			continue;
+		if(!shooter_world || server_local_entity_world(s, e) != shooter_world)
 			continue;
 
 		// Aim at the mob's box center (feet + half body height) so the assisted shot
@@ -18092,14 +18292,19 @@ static void server_local_fire_bow(struct server_local* s,
 	vec3 dir = {sinf(crx) * sinf(cry), cosf(cry), cosf(crx) * sinf(cry)};
 	glm_vec3_normalize(dir);
 
-	// Spawn muzzle = the player eye (server player.y is the eye -- see combat.h).
+	// Spawn muzzle = Beta EntityArrow.java:35-38 right-hand eye offset
+	// (posX -= cos(yaw)*0.16, posY -= 0.1, posZ -= sin(yaw)*0.16) so point-blank
+	// shots (< 1 block) hit adjacent targets instead of spawning past them.
+	struct server_world* shooter_w = server_local_world_of(s, player);
 	vec3 from = {(float)player->x, (float)player->y, (float)player->z};
-	bow_apply_aim_assist(s, from, dir); // Wii playability bias toward a near mob
+	bow_apply_aim_assist(s, shooter_w, from, dir); // Wii playability bias toward a near mob
 
 	// Faithful instant-fire launch: fixed bow speed (1.5), no charge scaling.
 	float speed = arrow_launch_speed(true);
 	vec3 vel = {dir[0] * speed, dir[1] * speed, dir[2] * speed};
-	vec3 spawn = {from[0] + dir[0], from[1] + dir[1], from[2] + dir[2]};
+	float yaw_rad = glm_rad(player->rx);
+	vec3 spawn = {from[0] - mh_cos(yaw_rad) * 0.16f, from[1] - 0.1f,
+				  from[2] - mh_sin(yaw_rad) * 0.16f};
 
 	// S0: "random.bow" 1.0F, 1.0F / (rand*0.4F + 0.8F), at the shooter
 	// (playSoundAtEntity plays at posY - yOffset = the feet). [740c583:
@@ -18127,9 +18332,8 @@ static void server_local_fire_bow(struct server_local* s,
 // ItemEgg.onItemRightClick and ItemSnowball.onItemRightClick are line-for-line
 // identical: --stackSize UNCONDITIONALLY, "random.bow" 0.5F pitch-jittered,
 // then spawn the projectile server-side at 1.5 launch speed along the look).
-// Reuses the bow's exact look-ray reconstruction + eye-muzzle convention
-// (spawn at eye + 1 along the look -- the arrow template; Beta's own thrown
-// offset is eye - 0.1 down - 0.16 behind yaw, a sub-block cosmetic delta).
+// Reuses the bow's exact look-ray reconstruction + Beta right-hand eye offset
+// (posX -= mh_cos(yaw)*0.16, posY -= 0.1, posZ -= mh_sin(yaw)*0.16).
 // NO aim assist: the bow's assist is a distinct documented carve-out for a
 // damage weapon; the 0-damage throw keeps the raw IR-pointer heading.
 // Runs from the RPC pump (outside the entity pass), so the direct dict insert
@@ -18181,7 +18385,10 @@ static void server_local_throw_thrown_item(struct server_local* s,
 	vec3 from = {(float)player->x, (float)player->y, (float)player->z};
 	vec3 vel = {dir[0] * EGG_LAUNCH_SPEED, dir[1] * EGG_LAUNCH_SPEED,
 				dir[2] * EGG_LAUNCH_SPEED};
-	vec3 spawn = {from[0] + dir[0], from[1] + dir[1], from[2] + dir[2]};
+	/* [740c583 EntityEgg/EntitySnowball.java:34-37]: right-hand eye offset. */
+	float yaw_rad = glm_rad(player->rx);
+	vec3 spawn = {from[0] - mh_cos(yaw_rad) * 0.16f, from[1] - 0.1f,
+				  from[2] - mh_sin(yaw_rad) * 0.16f};
 
 	uint32_t id = server_local_gen_id(s);
 	struct entity* e = server_entity_alloc(s, id);
@@ -19215,7 +19422,20 @@ static __attribute__((noinline)) bool server_local_stage_drop_form(
 	return true;
 }
 
-static bool server_local_write_level_state(struct server_local* s) {
+/* Host mirror of C80 s_guest_travel_record: while the host's A2-T travel
+ * COMMIT runs the journaled live-world checkpoint, level.dat stages the host's
+ * Pos/Rotation/Dimension AT the travel destination alongside the host's LIVE
+ * inventory, armor, health, fire, air, fall_distance and held-world chunks
+ * (the body itself moves only after the checkpoint commits). */
+static struct {
+	const struct server_local* s;
+	enum world_dim dimension;
+	double x, y, z;
+	float rx, ry;
+} s_host_travel_record;
+
+static bool server_local_write_level_state_ex(struct server_local* s,
+											  bool defer_disk_size) {
 	/* G9 R3: after a light stop nothing of the session is written; the disk
 	 * keeps the last coherent images (the terminal tells the player). */
 	if(server_local_light_stopped(s))
@@ -19252,7 +19472,7 @@ static bool server_local_write_level_state(struct server_local* s) {
 	if(s_test_last_played_ms)
 		last_played = s_test_last_played_ms; /* G9 R19 byte-exact runs */
 #endif
-	int64_t disk_size = level_archive_disk_size(&s->level);
+	int64_t disk_size = defer_disk_size ? 0 : level_archive_disk_size(&s->level);
 	/* Beta ContainerChest.java:22,27 / Slot.java:26: an open window's
 	 * player slots are the live InventoryPlayer. Snapshot those copies without
 	 * closing the GUI or clearing crafting/armor in the base inventory. */
@@ -19274,14 +19494,29 @@ static bool server_local_write_level_state(struct server_local* s) {
 	if(s_death_prepare_drop_form /* CKPT-DEATH-DAMAGED: see its declaration */
 	   && !server_local_stage_drop_form(s, items))
 		return false;
+	const bool host_travel = (s_host_travel_record.s == s);
+	double px = host_travel ? s_host_travel_record.x : s->player.x;
+	double py = host_travel ? s_host_travel_record.y : s->player.y;
+	double pz = host_travel ? s_host_travel_record.z : s->player.z;
+	const bool waking_for_save = !host_travel && s->player.sleeping;
+	if(waking_for_save
+	   && !server_local_sleep_wake_position(s, &s->player, &px, &py, &pz))
+		return false;
+	const float prx = host_travel ? s_host_travel_record.rx : s->player.rx;
+	const float pry = host_travel ? s_host_travel_record.ry : s->player.ry;
+	const enum world_dim pdim
+		= host_travel ? s_host_travel_record.dimension : s->player.dimension;
+	const float saved_fall_distance
+		= host_travel ? 0.0F : s->player.fall_distance;
 	return counter_ok
 		&& level_archive_write_player_exact(
-			   &s->level, (double[3]) {s->player.x, s->player.y, s->player.z},
-			   (vec2) {s->player.rx, s->player.ry}, NULL, s->player.dimension)
+			   &s->level, (double[3]) {px, py, pz},
+			   (vec2) {prx, pry}, NULL, pdim)
 		&& level_archive_write_inventory(&s->level, &snapshot)
 		&& level_archive_write(&s->level, LEVEL_TIME, &s->world_time)
 		&& level_archive_write(&s->level, LEVEL_LAST_PLAYED, &last_played)
-		&& level_archive_write(&s->level, LEVEL_DISK_SIZE, &disk_size)
+		&& (defer_disk_size
+			|| level_archive_write(&s->level, LEVEL_DISK_SIZE, &disk_size))
 		&& level_archive_write(&s->level, LEVEL_WEATHER_RAINING,
 								   &weather_raining_byte)
 		&& level_archive_write(&s->level, LEVEL_WEATHER_RAIN_TIME,
@@ -19308,17 +19543,22 @@ static bool server_local_write_level_state(struct server_local* s) {
 				.fire = server_local_clamp_i16(s->player.fire),
 				.air = server_local_clamp_i16(s->player.oxygen),
 				.on_ground = s->player.on_ground,
-				.sleeping = s->player.sleeping,
-				.sleep_timer = server_local_clamp_i16(s->player.sleep_timer),
+				.sleeping = waking_for_save ? false : s->player.sleeping,
+				.sleep_timer = waking_for_save
+					? 0 : server_local_clamp_i16(s->player.sleep_timer),
 			})
-		&& isfinite(s->player.fall_distance)
-		&& s->player.fall_distance >= 0.0F
+		&& isfinite(saved_fall_distance)
+		&& saved_fall_distance >= 0.0F
 		&& level_archive_write_player_fall_distance(
-			&s->level, s->player.fall_distance)
+			&s->level, saved_fall_distance)
 		&& level_archive_write_player_spawn(
 			&s->level, s->player.has_bed_spawn,
 			s->player.bed_spawn_x, s->player.bed_spawn_y,
 			s->player.bed_spawn_z);
+}
+
+static bool server_local_write_level_state(struct server_local* s) {
+	return server_local_write_level_state_ex(s, false);
 }
 
 #ifdef CAVEWII_SERVER_LOCAL_TEST
@@ -19554,8 +19794,6 @@ static bool server_local_ckpt_undo_begin(struct server_local* s, bool* armed,
 		*stage = "region sync"; /* the stage this failure always had */
 		return false;
 	}
-	if(region_archive_deferred_io_enabled())
-		return true;
 	/* A journal still owed by an earlier failed pass goes first. */
 	if(server_local_ckpt_undo_restore(s, false) < 0)
 		return false;
@@ -19683,7 +19921,9 @@ static bool server_local_checkpoint_live_world_uw_impl(struct server_local* s,
 #else
 #line 19586
 #endif
-		ok = server_local_worlds_checkpoint_secondary(s);
+		ok = region_archive_deferred_io_enabled()
+			? server_local_worlds_checkpoint_secondary_chunks(s)
+			: server_local_worlds_checkpoint_secondary(s);
 #if CW_TEST_PROFILES
 #line 19594
 		if(travel_us)
@@ -19709,7 +19949,7 @@ static bool server_local_checkpoint_live_world_uw_impl(struct server_local* s,
 	if(ok) {
 		stage_start = time_get();
 		s_checkpoint_fail_stage = "chunk save";
-		ok = server_world_checkpoint_chunks(&s->world);
+		ok = server_world_checkpoint_chunks_batched(&s->world);
 #if CW_TEST_PROFILES
 #line 19610
 		if(travel_us)
@@ -19758,7 +19998,10 @@ static bool server_local_checkpoint_live_world_uw_impl(struct server_local* s,
 	if(ok) {
 		stage_start = time_get();
 		s_checkpoint_fail_stage = "region sync";
-		ok = server_world_sync_regions(&s->world);
+		bool sec_synced = !region_archive_deferred_io_enabled()
+			|| server_local_worlds_sync_secondary(s);
+		bool pri_synced = server_world_sync_regions(&s->world);
+		ok = sec_synced && pri_synced;
 #if CW_TEST_PROFILES
 #line 19649
 		if(travel_us)
@@ -19876,7 +20119,7 @@ bool server_local_checkpoint_travel_destination(struct server_world* w) {
 	uint32_t us[6] = {0}, before[24];
 	ptime_t start = {0}, stage = {0};
 	if(travel) { region_archive_journal_stats(before); start = stage = time_get(); }
-	bool ok = server_world_checkpoint_chunks(w);
+	bool ok = server_world_checkpoint_chunks_batched(w);
 	if(travel) { us[3] = (uint32_t)time_diff_us(stage, time_get()); stage = time_get(); }
 	if(ok) ok = server_world_sync_regions(w);
 	if(travel) {
@@ -19969,6 +20212,34 @@ bool server_local_checkpoint_guest_travel(struct server_local* s) {
 	if(server_local_checkpoint_live_world(s, "guest_travel"))
 		return true;
 	return !strcmp(s_checkpoint_fail_stage, "tile entities");
+}
+
+/* Host A2-T travel COMMIT record (symmetric with server_local_guest_commit_record
+ * / C80): persists every held world's chunks under the undo journal, then
+ * level.dat LAST with the host's destination pose/dimension AND live inventory,
+ * armor, health, entity state, and guest record. A failure restores the card
+ * and the in-memory level.dat tree + modified flag verbatim so A2 rolls back
+ * cleanly (M1). */
+bool server_local_host_commit_record(struct server_local* s,
+	enum world_dim dimension, double x, double y, double z, float rx, float ry) {
+	if(!s || !s->level.data)
+		return false;
+	if(dimension != WORLD_DIM_OVERWORLD && dimension != WORLD_DIM_NETHER)
+		return false;
+	s_host_travel_record.s = s;
+	s_host_travel_record.dimension = dimension;
+	s_host_travel_record.x = x;
+	s_host_travel_record.y = y;
+	s_host_travel_record.z = z;
+	s_host_travel_record.rx = rx;
+	s_host_travel_record.ry = ry;
+	uint32_t notice = portal_notice_begin_for(dimension == WORLD_DIM_NETHER,
+		PORTAL_NOTICE_PLAYER(ACTOR_SLOT_HOST)); /* only the host's pane loads */
+	bool ok = server_local_checkpoint_live_world(s, "portal")
+		|| !strcmp(s_checkpoint_fail_stage, "tile entities");
+	portal_notice_end(notice);
+	s_host_travel_record.s = NULL;
+	return ok;
 }
 
 /* A0: returns true iff no world is held when it returns (the release
@@ -22627,16 +22898,13 @@ void server_local_host_transfer_publish(struct server_local* s, uint8_t src_slot
 	 * original global suspension. */
 	s->a2w_host_presentation = s->guest_gameplay && s->guest_actor
 		&& s->guest_owned && s->guest_confirmed;
+	thread_g9_tick_boost_end();
 	server_diag_set(SERVER_DIAG_HOST_BEGIN);
 	server_local_send_w(src, (struct client_rpc) {.type = CRPC_BEGIN_WORLD_SWITCH});
 	const bool host_join = s->guest_actor
 		&& server_local_world_of(s, s->guest_actor) == dst;
-	if(!host_join) {
-		dict_server_chunks_it_t it;
-		for(dict_server_chunks_it(it, dst->chunks); !dict_server_chunks_end_p(it);
-			dict_server_chunks_next(it))
-			dict_server_chunks_ref(it)->value.sent = false;
-	}
+	if(!host_join)
+		server_local_invalidate_client_chunk_stream_w(s, dst);
 	server_diag_set(SERVER_DIAG_HOST_RESET);
 	clin_rpc_send(&(struct client_rpc) {
 		.type = CRPC_WORLD_RESET,
@@ -22645,11 +22913,19 @@ void server_local_host_transfer_publish(struct server_local* s, uint8_t src_slot
 		.payload.world_reset.world_index = dst->world_index,
 		.payload.world_reset.world_generation = dst->generation,
 	});
+	if(!host_join && dst == &s->worlds[0])
+		server_local_announce_slot0_entities(s);
 	server_diag_set(SERVER_DIAG_HOST_HEALTH);
 	clin_rpc_send(&(struct client_rpc) {
 		.type = CRPC_PLAYER_SET_HEALTH,
 		.payload.player_set_health.health = s->player.health,
 	});
+	/* CRPC_WORLD_RESET replaced player 0's client WINDOWC_INVENTORY with a
+	 * fresh empty window and cleared client map pixel caches. Re-send the
+	 * host's live inventory (hotbar, bag, armor, cursor, selected hotbar) and
+	 * reset map-send tracking so held maps re-stream into the new world. */
+	server_local_send_host_inventory_snapshot(s);
+	memset(s->map_client_sent_any, 0, sizeof(s->map_client_sent_any));
 	/* A2-W: the client now holds the destination's context -- its stream
 	 * starts (slot 0 streams through its own loop), and the host's marker
 	 * waits for the near ring of this world */
@@ -22679,6 +22955,13 @@ bool server_local_host_world_marker(struct server_local* s) {
 	server_local_send_w(hw, (struct client_rpc) {
 		.type = CRPC_TIME_SET,
 		.payload.time_set = s->world_time,
+	});
+	server_local_send_w(hw, (struct client_rpc) {
+		.type = CRPC_WEATHER_SET,
+		.payload.weather_set.raining = s->weather.raining,
+		.payload.weather_set.thundering = s->weather.thundering,
+		.payload.weather_set.rain_strength = s->weather.rain_strength,
+		.payload.weather_set.thunder_strength = s->weather.thunder_strength,
 	});
 	uint32_t epoch = server_local_arm_input_handoff(s);
 	server_local_send_input_handoff(s, epoch, s->a2w_host_marker_fresh_body);
@@ -22925,7 +23208,7 @@ bool server_local_portal_travel_step(struct server_local* s) {
 		return server_local_portal_rollback(s);
 	}
 	stage_start = time_get();
-	bool chunks_checkpointed = server_world_checkpoint_chunks(&s->world);
+	bool chunks_checkpointed = server_world_checkpoint_chunks_batched(&s->world);
 	fprintf(stderr,
 			"[world_switch] portal stage=destination_chunk_checkpoint result=%s ms=%d chunks=%zu\n",
 			chunks_checkpointed ? "ok" : "fail",
@@ -25420,7 +25703,16 @@ void server_local_minecart_break_drops(struct server_local* s,
  * b4968f54, EntityPlayer.java:488-505): damage, falling bonus, then weapon
  * wear even when hurt resistance absorbs the hit. Player damage is not
  * difficulty-scaled (attackEntityFrom:366-377 scales only mobs/arrows).
- * Keep the existing six-block / eye-ray interaction policy for both bodies. */
+ * Keep the existing six-block / eye-ray interaction policy for both bodies.
+ * PORTAL-PVP: getDamageVsEntity (+ the falling point) is in Beta's health
+ * points -- the player has 20, a fist takes 1 (InventoryPlayer.java:265-268:
+ * the held item's damage, or 1 with an empty hand) -- and the target here
+ * is a PLAYER, whose engine health is MAX_PLAYER_HEALTH 160: one Beta point
+ * is HEALTH_PER_HEART / 2 units (combat.h's scale note; ZOMBIE_ATTACK_DAMAGE
+ * and player_fall_damage_hp convert the same way). The raw points were
+ * passed, so a fist took 1/8 of a half-heart and a diamond sword barely
+ * more than one: the hit landed (sound, knockback) but the hearts never
+ * visibly dropped, in either dimension. */
 static bool server_local_attack_split_player(struct server_local* s,
 	struct server_player* attacker, uint32_t id) {
 	struct server_player* target = id == SERVER_LOCAL_PLAYER_ENTITY_ID
@@ -25447,8 +25739,9 @@ static bool server_local_attack_split_player(struct server_local* s,
 		? item_get(&held) : NULL;
 	int damage = item ? player_melee_damage(item->tool.type, item->tool.tier)
 		: player_melee_damage(TOOL_TYPE_ANY, TOOL_TIER_ANY);
-	if(attacker->vel_y < 0.0F)
+	if(attacker->motion_y < 0.0)
 		damage++;
+	damage *= HEALTH_PER_HEART / 2; /* Beta points -> player-scale units */
 	server_local_note_action(s, attacker, SERVER_ACTION_ATTACK);
 	/* v5: EntityPlayer.attackTargetEntityWithCurrentItem ->
 	 * attackEntityFrom(this, damage): the attacker's double delta (a
@@ -25513,6 +25806,10 @@ static void pig_zombie_become_angry_at(struct entity* pz,
 void server_local_pig_zombie_pack_anger(struct server_local* s,
 	struct entity* struck, struct actor_ident attacker) {
 	assert(s && struck);
+	/* CREATIVE (docs/creative_mode.md): mobs stay peaceful toward Creative
+	 * players; hitting/shooting a pig zombie never angers it or its pack. */
+	if(s->creative_mode)
+		return;
 	if(struck->type != ENTITY_MONSTER
 	   || struck->data.monster.id != MONSTER_PIG_ZOMBIE)
 		return;
@@ -25548,6 +25845,8 @@ static void server_local_process_entity_attack_for(struct server_local* s,
 	bool vsp_on = vsp_armed()
 		&& vsp_srv_use_pre(s, player, call->payload.entity_attack.entity_id, 0,
 						   &vsp_pre);
+	struct server_world* atk_bw_prev
+		= block_world_enter(s, server_local_world_of(s, player));
 	do {
 		  if(!player->has_pos || !player->finished_loading)
 		    break;
@@ -25768,8 +26067,8 @@ static void server_local_process_entity_attack_for(struct server_local* s,
 		       server_player.motion_y (advanced once per update by the actor
 		       motion physics), which is what Beta's server-side attack reads:
 		       the server owns this motion, not the client's per-packet sample.
-		       (The player-vs-player path applies the same bonus from its own
-		       retransport sample, vel_y; that field is out of scope here.) */
+		       (The player-vs-player path in server_local_attack_split_player
+		       reads this same server-integrated motion_y.) */
 		    if(player->motion_y < 0.0)
 		      dmg++;
 		    /* PIG ZOMBIE GROUP ANGER [740c583: EntityPigZombie.attackEntityFrom]:
@@ -25834,7 +26133,7 @@ static void server_local_process_entity_attack_for(struct server_local* s,
 		    // PASSIVE animals (Beta 1.7.3 EntityAnimal) do NOT retaliate -- no
 		    // findPlayerToAttack / revenge target (panic + flee is Beta 1.8). A hit pig
 		    // still takes the damage + knockback below but never latches or chases.
-		    if (!monster_is_passive(m->data.monster.id)) {
+		    if (!s->creative_mode && !monster_is_passive(m->data.monster.id)) {
 		        m->data.monster.aggro_time = MOB_TARGET_RETENTION_TICKS;
 		        m->data.monster.target_actor = attacker_ident;
 		    }
@@ -25861,6 +26160,7 @@ static void server_local_process_entity_attack_for(struct server_local* s,
 		  }
 		  break;
 	} while(0);
+	block_world_leave(s, atk_bw_prev);
 	if(vsp_on)
 		vsp_srv_use_post(s, player, &vsp_pre, VSP_RPC_ENTITY_ATTACK);
 }
@@ -26803,7 +27103,7 @@ process_recovery_window_close:
 			server_local_set_paused(s, !s->paused, 0); /* the host toggled */
 			if(vsp_armed())
 				vsp_srv_pause_toggled(s);
-			server_local_send_w(&s->worlds[0], (struct client_rpc) {
+			server_local_send_clock_all_live(s, (struct client_rpc) {
 				.type = CRPC_TIME_SET,
 				.payload.time_set = s->world_time,
 			});
@@ -29965,7 +30265,12 @@ void server_local_split_policy_apply(struct server_local* s) {
 		if(!s->far_view_configured)
 			s->far_view_configured = s->far_view_distance;
 		int r = server_local_view_radius(s);
-		if(s->far_view_distance > r)
+		int split_far = s->split_far_view_distance;
+		if(split_far > MAX_FAR_VIEW_DISTANCE_CAP)
+			split_far = MAX_FAR_VIEW_DISTANCE_CAP;
+		if(split_far > r)
+			s->far_view_distance = split_far;
+		else if(s->far_view_distance > r)
 			s->far_view_distance = r;
 	} else if(s->far_view_configured) {
 		s->far_view_distance = s->far_view_configured;
@@ -29991,6 +30296,8 @@ void server_local_split_policy_apply(struct server_local* s) {
 }
 
 static bool server_local_far_invisible(const struct server_local* s) {
+	if(s && s->split_far_view_distance > server_local_view_radius(s))
+		return false;
 	return server_local_two_anchor(s) && s_split_stream_reach > 0
 		&& s_split_stream_reach <= server_local_view_radius(s);
 }
@@ -32404,6 +32711,8 @@ static bool server_local_light_stop_if_faulted(struct server_local* s) {
 					 sizeof rpc.payload.load_failed_reason, "%s",
 					 w->light_fault_reason == SERVER_LIGHT_FAULT_DRAIN_CEILING ?
 						 "World lighting stopped (runaway relight)" :
+					 w->light_fault_reason == SERVER_LIGHT_FAULT_POPULATION_STORAGE ?
+						 "World lighting stopped (storage failure)" :
 						 "World lighting stopped (out of memory)");
 			clin_rpc_send(&rpc);
 		}
@@ -34593,7 +34902,7 @@ static bool server_local_update_body(struct server_local* s) {
 		   || s->weather_last_sent_rain_strength != s->weather.rain_strength
 		   || s->weather_last_sent_thunder_strength
 			  != s->weather.thunder_strength) {
-			server_local_send_w(&s->worlds[0], (struct client_rpc) {
+			server_local_send_clock_all_live(s, (struct client_rpc) {
 				.type = CRPC_WEATHER_SET,
 				.payload.weather_set.raining = s->weather.raining,
 				.payload.weather_set.thundering = s->weather.thundering,
@@ -35112,6 +35421,28 @@ static bool server_local_update_body(struct server_local* s) {
 	 * server_local_state.h for the numbers and for why ~1 second is the right
 	 * bound on the unpublished window. */
 	server_world_save_batch_begin(&s->world);
+	/* Keep live secondary worlds (e.g. split-screen Nether in slot 1) inside
+	 * the same SAVE_BATCH_MAX_TICKS batch window as slot 0 so their periodic
+	 * autosave sweep and evictions publish asynchronously via RP_BATCH_END
+	 * instead of falling back to blocking per-chunk RP_IMMEDIATE fsyncs.
+	 * Skip while a portal travel is open (C83 / test_travel_notice_equiv: the
+	 * autosave sweep is already paused during travel, and every card mutation
+	 * of an open travel must run under the transfer's loading notice).
+	 * Only mark a2w_batch_owned[k] when we opened the window so any outer-
+	 * owned batch stays untouched. */
+	if(!server_local_autosave_travel_open(s)) {
+		for(uint8_t k = 1; k < SERVER_LOCAL_WORLD_SLOTS; k++) {
+			if(s->world_slot_state[k] == SERVER_WORLD_SLOT_LIVE
+			   && server_local_world_live(&s->worlds[k])
+			   && s->a2w_stream_on[k]
+			   && !server_transfer_world_in_flight(s, &s->worlds[k])) {
+				bool was_open = s->worlds[k].save_batch_open;
+				server_world_save_batch_begin(&s->worlds[k]);
+				if(!was_open)
+					s->a2w_batch_owned[k] = true;
+			}
+		}
+	}
 	// AUTOSAVE (2026-06-12 persistence audit; cadence rationale in
 	// server_local.h). Cheap KB-scale state at each interval, then a
 	// 1-chunk-per-tick sweep so a dirty-chunk burst (an explosion) never turns
@@ -35126,12 +35457,17 @@ static bool server_local_update_body(struct server_local* s) {
 			// Safe-rotation write; on failure the archive stays modified and
 			// simply retries at the next interval (old level.dat untouched).
 			g9_worst_tick_flag(G9WT_F_AUTOSAVE);
-			/* G9 R19: the autosave's level.dat write may run on the IO
-			 * worker (deferred save IO); every durable-success path below
-			 * keeps calling level_archive_save, a barrier. The achievements
-			 * checkpoint fact follows the accepted (queued or written) save. */
-			if(server_local_write_level_state(s)
-			   && level_archive_save_background(&s->level))
+			/* G9 R19 + S1: the autosave's level.dat write (and its SD
+			 * stat()/opendir() SizeOnDisk walk) run on the IO worker in FIFO
+			 * order when deferred save IO is enabled, avoiding ~250-340 ms
+			 * server-thread stalls behind Wii libfat's SD lock. Every durable
+			 * checkpoint path keeps calling server_local_write_level_state +
+			 * level_archive_save synchronously. */
+			const bool defer_disk = region_archive_deferred_io_enabled();
+			if(server_local_write_level_state_ex(s, defer_disk)
+			   && (defer_disk
+					   ? level_archive_save_background_disk_size(&s->level)
+					   : level_archive_save_background(&s->level)))
 				server_local_achievement_fact_sub(s, GE_SESSION_CHECKPOINT, GE_CHECKPOINT_AUTOSAVE);
 			// Map part 2a: maps are NOT chunk-bound (unlike chests/signs/
 			// furnaces below), so there is no "mark the owning chunk dirty
@@ -35254,17 +35590,36 @@ static bool server_local_update_body(struct server_local* s) {
 	}
 	/* Selection half (the furthest-column scan in the loop condition) vs the
 	 * save/free half inside the body -- measured separately (2026-09-11). */
+	const int near_evict_limit
+		= s->near_evict_budget > 0 ? s->near_evict_budget : NEAR_EVICT_BUDGET;
+	bool near_evict_exhausted = false;
 	watchdog_phase_srv(WDS_EVICT_SELECT);
+#ifdef PLATFORM_WII
+	/* S1 (2026-12-07): on Broadway, evicting NEAR_EVICT_BUDGET=8 dirty chunks
+	 * in one tick burns 200-360 ms (4-7 lost ticks). Always make progress
+	 * (at least 1 eviction per tick), then yield the rest of a non-urgent
+	 * batch to the next 50 ms tick once 16 ms have elapsed. */
+	ptime_t near_evict_start = time_get();
+#endif
 	while((!loading || retire_respawn) && near_unloads_flushed
-		  && near_evict < (s->near_evict_budget > 0 ? s->near_evict_budget : NEAR_EVICT_BUDGET)
-		  && s->chunk_save_retry_delay == 0
-		  && (!slot0_stream_anchored && clin_world_payloads_enabled()
+		  && near_evict < near_evict_limit
+		  && s->chunk_save_retry_delay == 0) {
+#ifdef PLATFORM_WII
+		if(near_evict > 0 && !retire_respawn && !loading
+		   && time_diff_ms(near_evict_start, time_get()) >= 16)
+			break;
+#endif
+		bool has_candidate = !slot0_stream_anchored && clin_world_payloads_enabled()
 			? server_local_vacant_slot0_chunk(s, &cx, &cz)
 			: server_local_two_anchor(s) ? server_world_furthest_chunk_anchors(
 			  &s->world, server_local_view_radius(s), smig_pin_x, smig_pin_z, smig_pin_r,
 			  s->residency_anchors, 2, &cx, &cz) :
 			  server_world_furthest_chunk(&s->world, server_local_view_radius(s),
-				  smig_pin_x, smig_pin_z, smig_pin_r, px, pz, &cx, &cz))) {
+				  smig_pin_x, smig_pin_z, smig_pin_r, px, pz, &cx, &cz);
+		if(!has_candidate) {
+			near_evict_exhausted = true;
+			break;
+		}
 		watchdog_coord(cx, cz);
 
 		// M1 deep reach: a far-sent chunk can become briefly RESIDENT when an
@@ -35317,7 +35672,7 @@ static bool server_local_update_body(struct server_local* s) {
 	 * UNLOAD must enter the FIFO before a re-entered coordinate's replacement. */
 	near_unloads_flushed = s->pending_near_unload_count == 0;
 	bool respawn_retired = near_unloads_flushed
-		&& near_evict < NEAR_EVICT_BUDGET && s->chunk_save_retry_delay == 0;
+		&& near_evict_exhausted && s->chunk_save_retry_delay == 0;
 
 	// M1 deep reach: far eviction. Far chunks are freed same-tick (never resident),
 	// so server_world_furthest_chunk -- which scans the resident dict -- can never
@@ -35392,6 +35747,13 @@ static bool server_local_update_body(struct server_local* s) {
 			__atomic_fetch_add(&g_evict_stuck, 1, __ATOMIC_RELAXED);
 			if(s->chunk_save_retry_delay == 0)
 				s->chunk_save_retry_delay = 20;
+		}
+		if(!server_local_autosave_travel_open(s)) {
+			for(uint8_t k = 1; k < SERVER_LOCAL_WORLD_SLOTS; k++)
+				if(s->a2w_batch_owned[k]
+				   && server_local_world_live(&s->worlds[k])
+				   && !server_transfer_world_in_flight(s, &s->worlds[k]))
+					(void)server_transfer_flush_owned_batch(s, &s->worlds[k]);
 		}
 	}
 
@@ -36965,9 +37327,11 @@ static void* server_local_thread(void* user) {
 												.payload.time_set = 0});
 #endif
 		// Update wall time includes preemption, but excludes inter-tick sleep.
-		/* G9 tick-wide boost (T2, default OFF): above MAIN from here to the
-		 * tick's real end below, or to the hard cap. Scheduling only. */
-		if(gameplay_tick) thread_g9_tick_boost_begin();
+		/* G9 tick-wide boost (T2): above MAIN from here to the tick's real end
+		 * below, or to the hard cap. Suspended during active portal transfers,
+		 * post-commit A2-W presentation/streaming, and world/death switches. */
+		if(server_local_tick_boost_allowed(s, gameplay_tick))
+			thread_g9_tick_boost_begin();
 		ptime_t t0 = time_get();
 		s_thread_t0 = t0;
 		const struct server_world* uw_host_start = server_local_world_of(s, &s->player);
@@ -37774,6 +38138,17 @@ void server_local_send_guest_world_reset(struct server_local* s,
 		.payload.world_reset.world_generation = w->generation,
 		.payload.world_reset.guest_world = true,
 		.payload.world_reset.guest_view = guest_view,
+	});
+	server_local_send_w(w, (struct client_rpc) {
+		.type = CRPC_TIME_SET,
+		.payload.time_set = s->world_time,
+	});
+	server_local_send_w(w, (struct client_rpc) {
+		.type = CRPC_WEATHER_SET,
+		.payload.weather_set.raining = s->weather.raining,
+		.payload.weather_set.thundering = s->weather.thundering,
+		.payload.weather_set.rain_strength = s->weather.rain_strength,
+		.payload.weather_set.thunder_strength = s->weather.thunder_strength,
 	});
 }
 

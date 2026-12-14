@@ -60,26 +60,7 @@ static void cw_dispatch_trace(int kind, int packet_type) {
 	fflush(f);
 	fclose(f);
 }
-// S5.3 hunt PROBE (temporary, round 2 cont.): take 10's evidence narrowed
-// the death to WITHIN (or immediately after) process_event's MP_EVENT_LOGIN
-// case -- the condvar mechanism and the read thread's per-packet lock
-// region are now BOTH proven clean across all 3 decoded events, and the
-// dispatch marker fired for kind=1 ptype=1 (LOGIN) with nothing after it.
-// This case is the FIRST place a remote MP session calls worldgen_create()
-// SYNCHRONOUSLY on the MAIN/render thread (singleplayer creates worlds on
-// the dedicated server thread instead) -- a call-depth/stack combination
-// that has never run on Wii before, and this codebase has a documented
-// precedent for exactly this failure class (boot-death-bisect: a 188KB
-// stack frame silently exceeding a 128KB budget). Own small budget, bare
-// label only (no per-call values needed -- presence/absence of each line
-// is the whole signal).
-// S5.3 hunt PROBE (temporary, round 4): main-thread stack watermark. The
-// take-15 death sits AFTER the deep world-install chain RETURNS cleanly and
-// before the next function's first line -- the classic delayed-victim shape
-// of a stack overflow at peak depth (boot-death precedent: ogc/tuxedo main
-// stack is 128KB). Paint the unused stack below SP before the deep call,
-// scan for the low-water mark after it returns, log bytes-left. Main-thread
-// only; paints strictly below SP-512 and above a conservative floor.
+#ifdef CAVEWII_S53_HUNT_PROBES
 extern void* __ppc_main_sp; /* tuxedo runtime: main stack TOP (variable) */
 #define CW_STACK_PAINT 0x5AFE5AFEu
 #define CW_MAIN_STACK_BYTES (128u * 1024u)
@@ -122,6 +103,10 @@ static void cw_stack_scan(const char* label) {
 		fclose(f);
 	}
 }
+#else
+static inline void cw_stack_paint(void) {}
+static inline void cw_stack_scan(const char* label) { (void)label; }
+#endif
 
 static void cw_dispatch_trace_bare(const char* label) {
 	static unsigned budget = 10;
@@ -1748,11 +1733,8 @@ bool process_event(struct server_remote* owner,
 				 * other hostile-length codec rejection. */
 				thread_mutex_lock(&remote->lock);
 				remote->forced_reconnects++;
-				set_reason_locked(remote,
+				kill_connection_locked(remote,
 					"remote window item count exceeds client cap");
-				remote->stop_now = true;
-				close_socket_locked(remote);
-				thread_cond_broadcast(&remote->write_signal);
 				thread_mutex_unlock(&remote->lock);
 				mp_event_destroy(&event->packet);
 				break;

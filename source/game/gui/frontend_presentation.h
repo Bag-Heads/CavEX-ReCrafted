@@ -121,6 +121,8 @@ static inline void fep_solid(struct fep_rect r, uint8_t cr, uint8_t cg,
 
 static inline void fep_fill(struct fep_rect r, uint8_t cr, uint8_t cg,
 							uint8_t cb, uint8_t ca) {
+	if(ca < 255)
+		gfx_blending(MODE_BLEND);
 	gfx_texture(false);
 	fep_solid(r, cr, cg, cb, ca);
 	gfx_texture(true);

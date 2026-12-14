@@ -827,6 +827,240 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(result["config"]["audiopack"], "texturepacks/mine")
 
 
+class RenameDenialTests(unittest.TestCase):
+    """PACK-RENAME-RETRY: Windows can refuse a fresh folder's rename for a moment
+    (WinError 5/32 while a scanner holds a file inside it). The product retries
+    that rename; these cases inject the denial on the first N os.replace calls of
+    one staging folder. The tests themselves never retry anything."""
+
+    @staticmethod
+    def denial(winerror=5):
+        exc = PermissionError(errno.EACCES, "Access is denied")
+        exc.winerror = winerror
+        return exc
+
+    def deny(self, prefix, times, winerror=5, real_replace=None):
+        base_replace = real_replace or os.replace
+        calls = {
+            "denied": 0,
+            "real_denied": 0,
+            "real_winerrors": [],
+            "tries": 0,
+            "succeeded": 0,
+        }
+
+        def fake_replace(src, dst, *args, **kwargs):
+            is_target = Path(src).name.startswith(prefix)
+            if is_target:
+                calls["tries"] += 1
+                if times is None or calls["denied"] < times:
+                    calls["denied"] += 1
+                    raise self.denial(winerror)
+            try:
+                res = base_replace(src, dst, *args, **kwargs)
+            except OSError as exc:
+                if is_target:
+                    calls["real_denied"] += 1
+                    calls["real_winerrors"].append(getattr(exc, "winerror", None))
+                raise
+            if is_target:
+                calls["succeeded"] += 1
+            return res
+
+        sleeps = []
+        patches = [mock.patch.object(core.os, "replace", side_effect=fake_replace)]
+        if hasattr(core, "_rename_sleep"):
+            patches.append(mock.patch.object(core, "_rename_sleep", side_effect=sleeps.append))
+        return patches, calls, sleeps
+
+    @staticmethod
+    def _pack_tree_bytes(pack_dir):
+        root = Path(pack_dir)
+        return {
+            p.relative_to(root).as_posix(): p.read_bytes()
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        }
+
+    def _assert_legacy_pack_contents(self, pack_dir):
+        tree = self._pack_tree_bytes(pack_dir)
+        self.assertIn(core.MANIFEST_NAME, tree)
+        manifest = json.loads(tree[core.MANIFEST_NAME].decode("utf-8"))
+        self.assertIsInstance(manifest, dict)
+        self.assertIn("terrain.png", tree)
+        self.assertIn("gui/trap.png", tree)
+        self.assertTrue(tree["terrain.png"].startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(tree["gui/trap.png"].startswith(b"\x89PNG\r\n\x1a\n"))
+        return tree
+
+    def _assert_bounded_retry_accounting(self, calls, sleeps, expected_injected):
+        max_tries = len(core._RENAME_RETRY_DELAYS) + 1
+        self.assertEqual(max_tries, 8)
+        self.assertEqual(calls["denied"], expected_injected)
+        self.assertEqual(calls["succeeded"], 1)
+        self.assertEqual(
+            calls["tries"],
+            calls["denied"] + calls["real_denied"] + 1,
+            calls,
+        )
+        self.assertLessEqual(calls["tries"], max_tries, calls)
+        self.assertEqual(len(sleeps), calls["tries"] - 1, (calls, sleeps))
+        for we in calls["real_winerrors"]:
+            self.assertIn(we, core._RENAME_RETRY_WINERRORS, calls)
+
+    def run_patched(self, patches, fn):
+        for p in patches:
+            p.start()
+        try:
+            return fn()
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def sd(self, root):
+        sd = root / "sd"
+        boot = sd / "apps/cavex-recrafted/boot.dol"
+        boot.parent.mkdir(parents=True)
+        boot.write_bytes(b"CavEX: ReCrafted synthetic dol paths.audiopack\x00")
+        return sd
+
+    def test_prepare_survives_a_brief_folder_rename_denial(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "owned.zip"
+            legacy_zip(source)
+            patches, calls, sleeps = self.deny(".cavewii-prepare-", 3)
+            result = self.run_patched(patches, lambda: core.prepare(source, root / "prepared"))
+            self.assertTrue(result["ok"], result)
+            self._assert_bounded_retry_accounting(calls, sleeps, expected_injected=3)
+            prepared_dir = Path(result["path"])
+            self.assertTrue(prepared_dir.is_dir())
+            self.assertEqual([p.name for p in (root / "prepared").iterdir()], [prepared_dir.name])
+            self._assert_legacy_pack_contents(prepared_dir)
+
+    def test_install_survives_a_brief_folder_rename_denial(self):
+        for winerror in (5, 32):
+            with self.subTest(winerror=winerror), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                source = root / "owned.zip"
+                legacy_zip(source)
+                prepared = core.prepare(source, root / "prepared")
+                self.assertTrue(prepared["ok"], prepared)
+                prepared_tree = self._assert_legacy_pack_contents(prepared["path"])
+                sd = self.sd(root)
+                patches, calls, sleeps = self.deny(".cavewii-install-", 5, winerror)
+                result = self.run_patched(patches, lambda: core.install(prepared, sd))
+                self.assertTrue(result["ok"], result)
+                self._assert_bounded_retry_accounting(calls, sleeps, expected_injected=5)
+                packs = core.data_home(sd) / "texturepacks"
+                installed_dir = packs / result["pack_name"]
+                self.assertEqual([p.name for p in packs.iterdir()], [result["pack_name"]])
+                self.assertEqual(self._pack_tree_bytes(installed_dir), prepared_tree)
+                self.assertEqual(list(core.data_home(sd).glob(".cavewii-install-*")), [])
+
+    def test_real_fs_denial_separated_and_retry_limit_preserved(self):
+        """FLAKES.md row 26: a transient host WinError 5/32 after injected
+        denials is accounted separately from injected denials, succeeds within
+        the 8-try product cap with intact installed contents, and still fails
+        cleanly if total denials exhaust the 8-try limit."""
+        real_os_replace = os.replace
+        with self.subTest(extra_host_denials=1), tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "owned.zip"
+            legacy_zip(source)
+            prepared = core.prepare(source, root / "prepared")
+            self.assertTrue(prepared["ok"], prepared)
+            prepared_tree = self._assert_legacy_pack_contents(prepared["path"])
+            sd = self.sd(root)
+            host_left = {"n": 1}
+            host_fired = {"n": 0}
+
+            def host_transient_lock(src, dst, *args, **kwargs):
+                if Path(src).name.startswith(".cavewii-install-") and host_left["n"] > 0:
+                    host_left["n"] -= 1
+                    host_fired["n"] += 1
+                    raise self.denial(32)
+                return real_os_replace(src, dst, *args, **kwargs)
+
+            # Use 4 injected + 1 synthetic host denial so even if Windows AV/indexer
+            # briefly holds the final real os.replace under parallel -j4 load, the
+            # test stays within the 8-try product cap while verifying separation.
+            patches, calls, sleeps = self.deny(
+                ".cavewii-install-", 4, winerror=32, real_replace=host_transient_lock
+            )
+            result = self.run_patched(patches, lambda: core.install(prepared, sd))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(host_fired["n"], 1)
+            self.assertEqual(calls["denied"], 4)
+            self.assertGreaterEqual(calls["real_denied"], 1)
+            self._assert_bounded_retry_accounting(calls, sleeps, expected_injected=4)
+            installed_dir = core.data_home(sd) / "texturepacks" / result["pack_name"]
+            self.assertEqual(self._pack_tree_bytes(installed_dir), prepared_tree)
+            self.assertEqual(list(core.data_home(sd).glob(".cavewii-install-*")), [])
+
+        with self.subTest(extra_host_denials=3), tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "owned.zip"
+            legacy_zip(source)
+            prepared = core.prepare(source, root / "prepared")
+            self.assertTrue(prepared["ok"], prepared)
+            sd = self.sd(root)
+
+            def host_persistent_lock(src, dst, *args, **kwargs):
+                if Path(src).name.startswith(".cavewii-install-"):
+                    raise self.denial(32)
+                return real_os_replace(src, dst, *args, **kwargs)
+
+            patches, calls, sleeps = self.deny(
+                ".cavewii-install-", 5, winerror=32, real_replace=host_persistent_lock
+            )
+            result = self.run_patched(patches, lambda: core.install(prepared, sd))
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(calls["denied"], 5)
+            self.assertEqual(calls["real_denied"], 3)
+            self.assertEqual(calls["tries"], 8)
+            self.assertEqual(calls["succeeded"], 0)
+            self.assertEqual(len(sleeps), 7)
+            packs = core.data_home(sd) / "texturepacks"
+            self.assertEqual(list(packs.iterdir()) if packs.exists() else [], [])
+            self.assertEqual(list(core.data_home(sd).glob(".cavewii-install-*")), [])
+
+    def test_persistent_denial_fails_cleanly_after_bounded_tries(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "owned.zip"
+            legacy_zip(source)
+            prepared = core.prepare(source, root / "prepared")
+            self.assertTrue(prepared["ok"], prepared)
+            sd = self.sd(root)
+            patches, calls, sleeps = self.deny(".cavewii-install-", None)
+            result = self.run_patched(patches, lambda: core.install(prepared, sd))
+            self.assertFalse(result["ok"])
+            self.assertEqual(calls["tries"], 8)
+            self.assertEqual(len(sleeps), 7)
+            self.assertLessEqual(sum(sleeps), 2.0)
+            packs = core.data_home(sd) / "texturepacks"
+            self.assertEqual(list(packs.iterdir()) if packs.exists() else [], [])
+            self.assertEqual(list(core.data_home(sd).glob(".cavewii-install-*")), [])
+
+            patches, calls, sleeps = self.deny(".cavewii-prepare-", None)
+            again = self.run_patched(patches, lambda: core.prepare(source, root / "prepared2"))
+            self.assertFalse(again["ok"])
+            self.assertEqual(calls["tries"], 8)
+            self.assertEqual(list((root / "prepared2").iterdir()), [])
+
+    def test_other_permission_errors_are_not_retried(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "owned.zip"
+            legacy_zip(source)
+            patches, calls, sleeps = self.deny(".cavewii-prepare-", None, winerror=None)
+            result = self.run_patched(patches, lambda: core.prepare(source, root / "prepared"))
+            self.assertFalse(result["ok"])
+            self.assertEqual(calls["tries"], 1)
+            self.assertEqual(sleeps, [])
+
+
 def client_jar(path, drop=(), replace=None):
     """A synthetic Beta-shaped CLIENT jar: one obfuscated .class plus every
     texture a real b1.7.3.jar ships, each a generated solid PNG at its

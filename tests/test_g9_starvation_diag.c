@@ -687,6 +687,36 @@ static unsigned tick_boost_unit_checks(void) {
 	k = config_read_g9_tick_boost(&empty);
 	bad += k.enabled != defaults.enabled || k.cap_ms != defaults.cap_ms;
 	config_destroy(&empty);
+	/* Commit 10: tick boost is suspended during active portal transfers,
+	 * post-commit A2-W presentation/streaming, and world/death switches. */
+	{
+		static struct server_local probe;
+		memset(&probe, 0, sizeof probe);
+		bad += !server_local_tick_boost_allowed(&probe, true);
+		bad += server_local_tick_boost_allowed(&probe, false);
+		probe.transfer[0].open = true;
+		bad += server_local_tick_boost_allowed(&probe, true);
+		probe.transfer[0].open = false;
+		probe.transfer[1].open = true;
+		bad += server_local_tick_boost_allowed(&probe, true);
+		probe.transfer[1].open = false;
+		probe.world_switch_phase = SERVER_WORLD_SWITCH_PORTAL;
+		bad += server_local_tick_boost_allowed(&probe, true);
+		probe.world_switch_phase = SERVER_WORLD_SWITCH_DEATH;
+		bad += server_local_tick_boost_allowed(&probe, true);
+		probe.world_switch_phase = SERVER_WORLD_SWITCH_IDLE;
+		probe.a2w_host_presentation = true;
+		bad += server_local_tick_boost_allowed(&probe, true);
+		probe.a2w_host_presentation = false;
+		probe.a2w_host_marker_pending = true;
+		bad += server_local_tick_boost_allowed(&probe, true);
+		probe.a2w_host_marker_pending = false;
+		probe.a2w_guest_presentation = true;
+		bad += server_local_tick_boost_allowed(&probe, true);
+		probe.a2w_guest_presentation = false;
+		probe.death_world_evict = true;
+		bad += server_local_tick_boost_allowed(&probe, true);
+	}
 	bad += thread_g9_tick_boost_enabled(); /* the real engine instance defaults OFF */
 	role = MAIN; native_lease_configure(false,8000,500); native_lease_sender(sender);
 	struct g9_tick_boost_stats st; bool boosted;

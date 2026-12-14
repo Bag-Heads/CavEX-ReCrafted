@@ -397,6 +397,13 @@ carve_callback displaylist_carve_observe;
 
 #define GX_NOP 0
 #define DISPLAYLIST_CLL 32
+/* Host test stubs (tests/support/gx_finalize/gccore.h) define only VTXFMT0/4. */
+#ifndef GX_VTXFMT5
+#define GX_VTXFMT5 5
+#endif
+#ifndef GX_VTXFMT6
+#define GX_VTXFMT6 6
+#endif
 
 /* ---- M2 mesh blocks: per-build scratch arena + exact-size generation block ---- */
 /* Sized for INTERLEAVED emission (the mesher fills all 26 lists in one block
@@ -672,6 +679,7 @@ void displaylist_init(struct displaylist* l, size_t vertices,
 	l->block_owned = false;
 	l->scratch_ok = false;
 	l->submitted = false;
+	l->compact_pos = true;
 	l->last_submit = 0;
 	l->backing = NULL;
 	l->tint[0] = l->tint[1] = l->tint[2] = 255; // white = no tint
@@ -769,6 +777,7 @@ void displaylist_destroy(struct displaylist* l) {
 	l->finished = false;
 	l->accounted = false;
 	l->submitted = false;
+	l->compact_pos = false;
 	l->last_submit = 0;
 }
 
@@ -777,6 +786,7 @@ void displaylist_reset(struct displaylist* l) {
 	storage_retire(l);
 	l->index = DISPLAYLIST_CLL + 3;
 	l->truncated = false;
+	l->compact_pos = true;
 }
 
 // Count of display lists whose declared vertex count did not match the bytes
@@ -810,11 +820,33 @@ void displaylist_finalize(struct displaylist* l, uint16_t vtxcnt) {
 		vtxcnt = safe;
 	}
 
+	// T1 GX_S8 vertex compaction (M3): when every emitted position in a
+	// block-mode chunk-mesher list (l->scratch_ok) has integer s16.8 coords
+	// ((x|y|z)&0xFF == 0), compact in-place to GX_S8 frac=0 (GX_VTXFMT5
+	// untinted: 9->6 B/vtx = -33.3%; GX_VTXFMT6 tinted: 12->9 B/vtx = -25%).
+	// Lists with any fractional vertex (water, slabs, torches, displaced
+	// plants) or non-worker lists keep GX_VTXFMT0 / GX_VTXFMT4 byte-exact.
+	bool compacted = false;
+	if(l->compact_pos && l->scratch_ok && vtxcnt > 0) {
+		size_t compact_bytes = displaylist_compact_s8_stream(
+			(uint8_t*)l->data + DISPLAYLIST_CLL + 3, vtxcnt, l->tinted);
+		if(compact_bytes > 0) {
+			l->index = DISPLAYLIST_CLL + 3 + compact_bytes;
+			compacted = true;
+		} else {
+			l->compact_pos = false;
+		}
+	} else {
+		l->compact_pos = false;
+	}
+
 	// Tinted chunk meshes carry a second (direct-RGB) colour channel, so they
-	// are drawn with GX_VTXFMT4 (configured in gfx.c) instead of the plain
-	// indexed-light GX_VTXFMT0 used by everything else.
-	MEM_U8(l->data, DISPLAYLIST_CLL)
-		= GX_QUADS | ((l->tinted ? GX_VTXFMT4 : GX_VTXFMT0) & 7);
+	// are drawn with GX_VTXFMT4/6 (configured in gfx.c) instead of the plain
+	// indexed-light GX_VTXFMT0/5 used by untinted lists.
+	uint8_t vtxfmt = compacted
+		? (l->tinted ? GX_VTXFMT6 : GX_VTXFMT5)
+		: (l->tinted ? GX_VTXFMT4 : GX_VTXFMT0);
+	MEM_U8(l->data, DISPLAYLIST_CLL) = GX_QUADS | (vtxfmt & 7);
 	MEM_U16(l->data, DISPLAYLIST_CLL + 1) = vtxcnt;
 
 	// T1-b (2026-09-03 far-ring frame-drop root cause, mechanism A): flush only
@@ -967,6 +999,9 @@ void displaylist_pos(struct displaylist* l, int16_t x, int16_t y, int16_t z) {
 		g_displaylist_grow_count++;
 	}
 
+	if(!displaylist_pos_is_s8_exact(x, y, z))
+		l->compact_pos = false;
+
 	MEM_U16(l->data, l->index) = x;
 	l->index += 2;
 	MEM_U16(l->data, l->index) = y;
@@ -1046,6 +1081,9 @@ void displaylist_vertex(struct displaylist* l, int16_t x, int16_t y, int16_t z,
 		l->data = grown;
 		g_displaylist_grow_count++;
 	}
+
+	if(!displaylist_pos_is_s8_exact(x, y, z))
+		l->compact_pos = false;
 
 	// `restrict`: the GX byte buffer (l->data, a separate mem2 block) never
 	// overlaps the displaylist control struct, so these stores cannot clobber

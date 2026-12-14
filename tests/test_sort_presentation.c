@@ -239,27 +239,43 @@ static void check_draw(struct window_container* wc,int mode,int controller,int s
     input_prompt_frame(0,&frame);
     const int glyphs[]={0,10,32}; assert(frame.glyphs[IB_GUI_CLICK]==glyphs[controller]);
     check_header_rects(&frame);
-    /* Sort parked 2026-10-25 (maintainer): stale Sort state from any path is
-     * cleared by the first real step, so nothing below can draw Sort. */
+    /* Milestone 2 #66: real D-pad navigation reaches Sort and opens the popup
+     * (state 0 = closed header with Sort button, state 1 = Sort popup open,
+     * state 2 = Sort popup open & blocked by a held cursor stack). Focus lands
+     * on empty storage slot 1 so slot 0 and bag slot 0 remain unobstructed. */
+    sound_count=0;
     if(mode==2) {
-        compact.menu.sort_focus=true; compact.menu.sort_open=state!=0; compact.menu.sort_operation=0;
-        struct container_input idle={0};
-        container_compact_step(&compact,wc,WINDOWC_CHEST,&idle,.016F,send_ok,NULL);
-        assert(!compact.menu.sort_focus && !compact.menu.sort_open);
+        if(state!=0) {
+            assert(container_compact_focus_slot(&compact,1));
+            struct container_input up={.up=true}, idle={0}, pick={.pick=true};
+            container_compact_step(&compact,wc,WINDOWC_CHEST,&up,.016F,send_ok,NULL);
+            assert(compact.menu.sort_focus && !compact.menu.sort_open);
+            container_compact_step(&compact,wc,WINDOWC_CHEST,&idle,.016F,send_ok,NULL);
+            container_compact_step(&compact,wc,WINDOWC_CHEST,&pick,.016F,send_ok,NULL);
+            assert(compact.menu.sort_open && compact.menu.sort_operation==0);
+        } else {
+            struct container_input idle={0};
+            container_compact_step(&compact,wc,WINDOWC_CHEST,&idle,.016F,send_ok,NULL);
+            assert(!compact.menu.sort_focus && !compact.menu.sort_open);
+        }
     }
     /* Full-screen update reads the same real frame path. Feed action levels at
      * the legacy input hardware boundary, then render screen_chest itself. */
-    extern bool fixture_up, fixture_pick;
+    extern bool fixture_up, fixture_right, fixture_pick;
     if(mode!=2) {
-        /* Reset selection starts in player main slots; previous section -> chest. */
-        extern bool fixture_previous;
-        fixture_previous=true;
-        screen_chest.update(&screen_chest,.016F);screen_chest.update(&screen_chest,.016F);
-        fixture_previous=false;
-        fixture_up=true; screen_chest.update(&screen_chest,.016F); fixture_up=false;
-        screen_chest.update(&screen_chest,.016F);
-        /* UP off the top row used to focus the Sort entry; now it is inert. */
-        assert(!screen_chest_sort_open());
+        if(state!=0) {
+            fixture_right=true; screen_chest.update(&screen_chest,.016F); fixture_right=false;
+            screen_chest.update(&screen_chest,.016F);
+            for(int step=0;step<7;step++) {
+                fixture_up=true; screen_chest.update(&screen_chest,.016F); fixture_up=false;
+                screen_chest.update(&screen_chest,.016F);
+            }
+            fixture_pick=true; screen_chest.update(&screen_chest,.016F); fixture_pick=false;
+            assert(screen_chest_sort_open());
+        } else {
+            screen_chest.update(&screen_chest,.016F);
+            assert(!screen_chest_sort_open());
+        }
     }
     wc->sort.status=WINDOW_SORT_IDLE;
     windowc_get_latest(wc)->picked_item=(struct item_data){0};
@@ -294,11 +310,15 @@ static void check_draw(struct window_container* wc,int mode,int controller,int s
      * for hearts in the split view and was red from a032d0c2f on. */
     assert((strstr(calls,"bind icons\n")!=NULL)==(mode!=2));
     assert(strstr(calls,"item 4 7 0 ")==NULL);
-    /* No Sort control is drawn or focusable: the former "open Sort" input
-     * sequence (state 1) leaves a draw list identical to the plain header. */
+    /* Active Sort UI: opening the Sort popup (state 1) renders the modal card
+     * with controller Apply/Back glyphs above the locked container view, so its
+     * draw list differs from the plain header (state 0). */
     static char header_calls[sizeof(calls)]; static size_t header_used;
     if(state==0) { memcpy(header_calls,calls,used); header_used=used; }
-    if(state==1) assert(used==header_used && !memcmp(calls,header_calls,used));
+    if(state==1) {
+        assert(used!=header_used || memcmp(calls,header_calls,used)!=0);
+        assert(strstr(calls,"bind controls\n")!=NULL);
+    }
     windowc_get_latest(wc)->picked_item=(struct item_data){0};
     sound_count=0;
 }
@@ -350,10 +370,13 @@ static void check_machine_draw(void){
  }
  gstate.players[0].windows[WINDOWC_CHEST]=saved;
 }
-bool fixture_up, fixture_pick, fixture_previous;
-bool __wrap_input_held(enum input_button b) { return b==IB_GUI_UP && fixture_up; }
+bool fixture_up, fixture_right, fixture_pick, fixture_previous;
+bool __wrap_input_held(enum input_button b) {
+    return (b==IB_GUI_UP && fixture_up)||(b==IB_GUI_RIGHT && fixture_right);
+}
 bool __wrap_input_pressed(enum input_button b) {
-    return (b==IB_GUI_UP && fixture_up)||(b==IB_GUI_CLICK && fixture_pick)||(b==IB_GUI_PREVIOUS && fixture_previous);
+    return (b==IB_GUI_UP && fixture_up)||(b==IB_GUI_RIGHT && fixture_right)
+        ||(b==IB_GUI_CLICK && fixture_pick)||(b==IB_GUI_PREVIOUS && fixture_previous);
 }
 bool __wrap_input_pointer(float* x,float* y,float* a) { *x=*y=*a=0;return false; }
 int main(void) {

@@ -260,6 +260,11 @@ bool level_archive_create(struct level_archive* la, string_t filename);
  * modified bit is re-set if the job later fails. Off: exactly
  * level_archive_save. Never use it where a durable success is required. */
 bool level_archive_save_background(struct level_archive* la);
+/* Deferred-IO autosave variant that also offloads level_archive_disk_size()'s
+ * SD stat()/opendir() walk onto the background IO worker in strict FIFO order
+ * after all prior region writes, avoiding ~250-340 ms server-thread stalls on
+ * Wii libfat while preserving exact SizeOnDisk parity with synchronous saves. */
+bool level_archive_save_background_disk_size(struct level_archive* la);
 /* Barrier: wait for (and reconcile) a queued background save. */
 void level_archive_settle_pending(struct level_archive* la);
 // Synthesize a brand-new world's level.dat from the bundled Beta template:

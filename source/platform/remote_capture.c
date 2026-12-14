@@ -5,6 +5,9 @@
 #include "gfx.h"
 #include "thread.h"
 #include "wii/net_bringup.h"
+#ifdef __wii__
+#include "../util.h"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <network.h>
@@ -13,7 +16,22 @@
 #include <string.h>
 
 enum { SHOT_IDLE, SHOT_REQUEST, SHOT_CAPTURING, SHOT_READY, SHOT_FAILED };
+#ifdef __wii__
+static const char* capture_path(char* buf,size_t size,const char* file) {
+    snprintf(buf,size,"%s/%s",storage_home(),file);
+    return buf;
+}
+#else
 #define SHOT_PATH "sd:/apps/cavex-recrafted/remote_capture.rgba"
+static const char* capture_path(char* buf,size_t size,const char* file) {
+    if(!strcmp(file,"remote_capture.rgba")) {
+        snprintf(buf,size,"%s",SHOT_PATH);
+        return buf;
+    }
+    snprintf(buf,size,"sd:/apps/cavex-recrafted/%s",file);
+    return buf;
+}
+#endif
 #define LOAD(p) __atomic_load_n(&(p), __ATOMIC_ACQUIRE)
 #define STORE(p,v) __atomic_store_n(&(p),(v),__ATOMIC_RELEASE)
 static unsigned phase;
@@ -21,7 +39,8 @@ static bool stop, done, enabled, started;
 static struct thread worker;
 static char secret[129], build_id[80];
 static void note(const char* stage,int value) {
-    FILE* fp=fopen("sd:/apps/cavex-recrafted/remote_capture_status.txt","a");
+    char path[96];
+    FILE* fp=fopen(capture_path(path,sizeof(path),"remote_capture_status.txt"),"a");
     if(fp) { fprintf(fp,"%s %d\n",stage,value); fclose(fp); }
 }
 static uint64_t now_ms(void) { return ticks_to_millisecs(gettime()); }
@@ -93,7 +112,8 @@ static void serve(int fd) {
         STORE(phase,SHOT_IDLE);
         return;
     }
-    FILE* fp=fopen(SHOT_PATH,"rb");
+    char shot_path[96];
+    FILE* fp=fopen(capture_path(shot_path,sizeof(shot_path),"remote_capture.rgba"),"rb");
     if(fp) {
         if(fseek(fp,0,SEEK_END)==0) {
             long size=ftell(fp);
@@ -126,7 +146,8 @@ static bool failed(const char* stage,int value) {
     failure_stage=stage; failure_value=value; return false;
 }
 static void recovery_note(const char* kind,unsigned count) {
-    FILE* fp=fopen("sd:/apps/cavex-recrafted/remote_capture_status.txt","a");
+    char path[96];
+    FILE* fp=fopen(capture_path(path,sizeof(path),"remote_capture_status.txt"),"a");
     if(fp) {
         fprintf(fp,"%s stage=%s value=%d count=%u total=%llu\n",kind,failure_stage,
                 failure_value,count,(unsigned long long)total_recreate_failures);
@@ -233,15 +254,24 @@ static void* run(void* unused) {
     STORE(done,true);
     return NULL;
 }
+static const char* capture_root_dir(char* buf,size_t size) {
+#ifdef __wii__
+    snprintf(buf,size,"%s/",storage_root());
+#else
+    snprintf(buf,size,"sd:/");
+#endif
+    return buf;
+}
 void remote_capture_init(bool on,const char* build) {
     if(!on) return;
-	struct stat sd;
-	if(stat("sd:/", &sd) != 0 || !S_ISDIR(sd.st_mode))
+	struct stat media;
+	char root_dir[16], path[96];
+	if(stat(capture_root_dir(root_dir,sizeof(root_dir)), &media) != 0 || !S_ISDIR(media.st_mode))
 		return;
-	FILE* status=fopen("sd:/apps/cavex-recrafted/remote_capture_status.txt","w");
+	FILE* status=fopen(capture_path(path,sizeof(path),"remote_capture_status.txt"),"w");
     if(status) { fprintf(status,"build %s enabled %d\n",build,on); fclose(status); }
     if(enabled || started) return;
-    FILE* fp=fopen("sd:/apps/cavex-recrafted/stage_token.txt","rb");
+    FILE* fp=fopen(capture_path(path,sizeof(path),"stage_token.txt"),"rb");
     if(!fp) { note("token_open_failed",errno); return; }
     char token[132]; size_t n=fread(token,1,sizeof(token)-1,fp);
     bool ok=!ferror(fp) && feof(fp); fclose(fp);
@@ -270,7 +300,8 @@ void remote_capture_frame(void) {
     unsigned expected=SHOT_REQUEST;
     if(__atomic_compare_exchange_n(&phase,&expected,SHOT_CAPTURING,false,
                                    __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
-        bool ok=gfx_write_framebuffer_raw(SHOT_PATH);
+        char shot_path[96];
+        bool ok=gfx_write_framebuffer_raw(capture_path(shot_path,sizeof(shot_path),"remote_capture.rgba"));
         STORE(phase,ok ? SHOT_READY : SHOT_FAILED);
     }
 }

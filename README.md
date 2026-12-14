@@ -6,12 +6,10 @@
 
 **[Download](../../releases/latest)** · **[Install](#install-wii)** · **[Update](#updating-from-an-older-version)** · **[New in 0.1.2](docs/whats-new-0.1.2.md)** · **[Controls](#controls-playing)** · **[Texture packs](#texture-packs)** · **[What changed](CHANGES.md)** · **[FAQ](#faq)** · **[Troubleshooting](docs/troubleshooting.md)** · **[Known issues](KNOWN_ISSUES.md)**
 
-Latest release: **0.1.2** (2026-12-01).
+Latest release: **0.1.3** (2026-12-13).
 
-> [!IMPORTANT]
-> **Using the Beta 1.7.3 textures? Import them again to get the holiday looks.**
-> A Beta pack imported before 0.1.2 stays plain on every date. Do this once on the Wii: **Texture Packs** > **Import Beta 1.7.3**, wait for it to finish, then pick the **Beta 1.7.3** pack. Your worlds and the Beta sounds you already have are kept.
-> Earth & Ash and Isabella II have their holiday looks built in and need nothing.
+> [!NOTE]
+> **Holiday looks on the Beta 1.7.3 textures no longer need a re-import.** From 0.1.3, a Beta pack imported on any older version gets the holiday looks on its own.
 
 Not affiliated with, endorsed by or sponsored by Mojang or Nintendo. No Mojang or Nintendo files are included. You need your own Beta 1.7.3 jar for the Beta look and sound.
 

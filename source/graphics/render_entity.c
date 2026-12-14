@@ -695,6 +695,84 @@ static void render_entity_equipped_tint_restore(bool was_on,
         gfx_entity_tint(saved[0], saved[1], saved[2], saved[3]);
 }
 
+/* Beta 1.7.3 Item.isFull3D() [mcb173-retromcp Item.java:32,104,105,221;
+ * ItemTool.java:43; ItemSword.java:31; ItemHoe.java:28; ItemFishingRod.java:10].
+ * Tools, swords, hoes (tool.type != TOOL_TYPE_ANY), sticks, bones, sugar, and
+ * fishing rods are gripped upright by the handle in third-person instead of
+ * carried flat across the palm. Shears extend Item (TOOL_TYPE_ANY) and stay flat. */
+bool render_item_is_full_3d(int item_id) {
+    if(item_id <= 0 || item_id >= ITEMS_MAX || !items[item_id])
+        return false;
+    if(items[item_id]->tool.type != TOOL_TYPE_ANY)
+        return true;
+    return item_id == ITEM_STICK || item_id == ITEM_BONE
+        || item_id == ITEM_SUGAR || item_id == ITEM_FISHING_ROD;
+}
+
+/* Compute the right-arm-local model matrix for a player's third-person held
+ * item in our Y-up right_arm_mv frame, matching Beta 1.7.3
+ * RenderPlayer.renderSpecials [RenderPlayer.java:176-214] +
+ * ItemRenderer.renderItem [ItemRenderer.java:21-56].
+ * Exported for golden unit tests (no GX dependency). */
+void render_player_held_item_local(int held_item, bool is_3d_block,
+                                   bool is_full_3d, mat4 out) {
+    /* Change of basis from Beta's Y-down bipedRightArm.postRender space
+     * (center x=-1/16, z=0, wrist bottom y=+10/16) into our Y-up right_arm_mv
+     * box space (center x=2/16, z=2/16, wrist bottom y=0):
+     *   v2 = T(3/16, 10/16, 2/16) * diag(1, -1, 1) * beta. */
+    glm_translate_make(out, (vec3) {3.0f / 16.0f, 10.0f / 16.0f, 2.0f / 16.0f});
+    glm_scale(out, (vec3) {1.0f, -1.0f, 1.0f});
+    /* RenderPlayer.java:180 shared hand anchor. */
+    glm_translate(out, (vec3) {-1.0f / 16.0f, 7.0f / 16.0f, 1.0f / 16.0f});
+
+    if(is_3d_block) {
+        /* RenderPlayer.java:185-191: 3D block in hand (scale 0.5 * 12/16 = 0.375).
+         * render_item_block draws [0..1]^3; center it to match Beta's
+         * renderBlockOnInventory [-0.5..0.5]^3. */
+        glm_translate(out, (vec3) {0.0f, 3.0f / 16.0f, -5.0f / 16.0f});
+        glm_rotate_x(out, glm_rad(20.0f), out);
+        glm_rotate_y(out, glm_rad(45.0f), out);
+        glm_scale(out, (vec3) {0.375f, -0.375f, 0.375f});
+        glm_translate(out, (vec3) {-0.5f, -0.5f, -0.5f});
+        return;
+    }
+
+    if(is_full_3d) {
+        /* RenderPlayer.java:192-202: weapons/tools/stick/bone/sugar/rod. */
+        if(held_item == ITEM_FISHING_ROD) {
+            /* ItemFishingRod.shouldRotateAroundWhenRendering() == true. */
+            glm_rotate_z(out, glm_rad(180.0f), out);
+            glm_translate(out, (vec3) {0.0f, -2.0f / 16.0f, 0.0f});
+        }
+        glm_translate(out, (vec3) {0.0f, 3.0f / 16.0f, 0.0f});
+        glm_scale(out, (vec3) {10.0f / 16.0f, -10.0f / 16.0f, 10.0f / 16.0f});
+        glm_rotate_x(out, glm_rad(-100.0f), out);
+        glm_rotate_y(out, glm_rad(45.0f), out);
+    } else {
+        /* RenderPlayer.java:203-210: ordinary flat items (apple, bow, ingot). */
+        glm_translate(out, (vec3) {0.25f, 3.0f / 16.0f, -3.0f / 16.0f});
+        glm_scale_uni(out, 6.0f / 16.0f);
+        glm_rotate_z(out, glm_rad(60.0f), out);
+        glm_rotate_x(out, glm_rad(-90.0f), out);
+        glm_rotate_z(out, glm_rad(20.0f), out);
+    }
+
+    /* ItemRenderer.java:43-48: inner 2D-item hand alignment that puts the
+     * bottom-left handle texel at the grip and aims the blade/head forward. */
+    glm_translate(out, (vec3) {0.0f, -0.3f, 0.0f});
+    glm_scale_uni(out, 1.5f);
+    glm_rotate_y(out, glm_rad(50.0f), out);
+    glm_rotate_z(out, glm_rad(335.0f), out);
+    glm_translate(out, (vec3) {-15.0f / 16.0f, -1.0f / 16.0f, 0.0f});
+
+    if(!is_full_3d) {
+        /* Keep determinant positive under MODE_BACK culling: swap the symmetric
+         * z=0 / z=-1/16 faces of the flat sprite without shifting its 3D box. */
+        glm_translate(out, (vec3) {0.0f, 0.0f, -1.0f / 16.0f});
+        glm_scale(out, (vec3) {1.0f, 1.0f, -1.0f});
+    }
+}
+
 static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
                                 float headPitchDeg,
                                 int frame, struct tex_gfx* tex, bool thin,
@@ -737,7 +815,7 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
 
     // Per-mob biped skin from the active pack; fall back to the creeper texture if
     // the pack omits it (documented visual degradation, not a silent stub).
-    gfx_bind_texture(tex->data ? tex : &texture_creeper);
+    gfx_bind_texture((tex && tex->data) ? tex : &texture_creeper);
 
     // Shared Beta neck point rp(0,0,0) -> v2 (8,24,8), px/16 -- [740c583
     // ModelBiped ctor] bipedHead AND bipedBody share this SAME raw
@@ -927,6 +1005,9 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
     };
     const float limbRotZ[4] = {0.0f, 0.0f, pose.right_arm_rot_z, 0.0f};
 
+    const bool has_held_item
+        = held_item > 0 && held_item < ITEMS_MAX && items[held_item];
+
     // Animation-parity pass item 5: captured for the armor overlay pass
     // below (helmet/chest reuse head_mv/body_pose_mv directly; legs/boots
     // need both leg matrices, chest also needs both arm matrices -- only
@@ -954,6 +1035,17 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
         if(limbRotY[i] != 0.0f)
             glm_rotate_y(limb_model, limbRotY[i], limb_model);
         float rotation_x = limbBaseX[i] + limbAnim[i] + limbRotXDelta[i];
+        /* Beta 1.7.3 ModelBiped.setRotationAngles [ModelBiped.java:95-97]:
+         * when a player holds an item (field_1278_i), right-arm walk/riding
+         * pitch halves and raises forward by PI * 0.1F (18 deg; +X in our
+         * Y-up frame) before swing/sneak deltas apply. Mobs (arms_forward)
+         * and empty-handed players stay byte-identical. */
+        if(i == 2 && !arms_forward && has_held_item) {
+            float arm_pre = limbBaseX[2] + limbAnim[2]
+                + (is_riding ? ride.arm_rot_x_delta : 0.0f);
+            rotation_x = arm_pre * 0.5f + (float)M_PI * 0.1f
+                + pose.right_arm_rot_x_delta;
+        }
         if(i >= 2 && windup_degrees != 0.0F)
             rotation_x += glm_rad(windup_degrees);
         glm_rotate_x(limb_model, rotation_x, limb_model);
@@ -999,34 +1091,41 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
      * id like 65535 reads ~253KB past the 2304-entry registry
      * (adversarial-review CRITICAL). Unknown-but-in-range ids fall out on
      * the NULL registry slot and draw nothing. */
-    if(held_item > 0 && held_item < ITEMS_MAX && items[held_item]) {
+    if(has_held_item) {
         struct item_data stack
             = (struct item_data) {.id = held_item, .durability = 0, .count = 1};
         mat4 hand_model, hand_mv;
-        glm_mat4_identity(hand_model);
-        // Hand point: box-centre X/Z, just below the wrist.
-        glm_translate_make(hand_model,
-                           (vec3) {((float)limbW / 2.0f) / 16.0f, 1.0f / 16.0f,
-                                   ((float)limbW / 2.0f) / 16.0f});
-        // Beta Item.isFull3D == the ItemTool/ItemSword/ItemHoe overrides; in
-        // the v2 registry that is exactly "has a tool type".
-        if(items[held_item]->tool.type != TOOL_TYPE_ANY) {
-            // Sword: upright out of the fist, blade tipped 10 forward past
-            // vertical (Beta Rx(-100) = arm's -90 + 10), plane yawed 45.
-            glm_rotate_x(hand_model, glm_rad(-100.0f), hand_model);
-            glm_rotate_y(hand_model, glm_rad(45.0f), hand_model);
-            glm_scale_uni(hand_model, 0.625f);
+        if(!arms_forward) {
+            bool is_3d_block = items[held_item]->renderItem == render_item_block;
+            bool is_full_3d = render_item_is_full_3d(held_item);
+            render_player_held_item_local(held_item, is_3d_block, is_full_3d,
+                                          hand_model);
         } else {
-            // Bow: across the fist -- stood up out of the arm pitch, then
-            // Beta's roll pair (60 + 20) about the blade axis.
-            glm_rotate_x(hand_model, glm_rad(-90.0f), hand_model);
-            glm_rotate_z(hand_model, glm_rad(80.0f), hand_model);
-            glm_scale_uni(hand_model, 0.375f);
+            glm_mat4_identity(hand_model);
+            // Hand point: box-centre X/Z, just below the wrist.
+            glm_translate_make(hand_model,
+                               (vec3) {((float)limbW / 2.0f) / 16.0f, 1.0f / 16.0f,
+                                       ((float)limbW / 2.0f) / 16.0f});
+            // Beta Item.isFull3D == the ItemTool/ItemSword/ItemHoe overrides; in
+            // the v2 registry that is exactly "has a tool type".
+            if(items[held_item]->tool.type != TOOL_TYPE_ANY) {
+                // Sword: upright out of the fist, blade tipped 10 forward past
+                // vertical (Beta Rx(-100) = arm's -90 + 10), plane yawed 45.
+                glm_rotate_x(hand_model, glm_rad(-100.0f), hand_model);
+                glm_rotate_y(hand_model, glm_rad(45.0f), hand_model);
+                glm_scale_uni(hand_model, 0.625f);
+            } else {
+                // Bow: across the fist -- stood up out of the arm pitch, then
+                // Beta's roll pair (60 + 20) about the blade axis.
+                glm_rotate_x(hand_model, glm_rad(-90.0f), hand_model);
+                glm_rotate_z(hand_model, glm_rad(80.0f), hand_model);
+                glm_scale_uni(hand_model, 0.375f);
+            }
+            // Icon anchor: centre the [0..1]^2 icon on the fist, handle corner
+            // overlapping it (Beta anchors the icon corner and offsets; one
+            // centring translate is the v2-frame equivalent).
+            glm_translate(hand_model, (vec3) {-0.5f, -0.15f, -1.0f / 32.0f});
         }
-        // Icon anchor: centre the [0..1]^2 icon on the fist, handle corner
-        // overlapping it (Beta anchors the icon corner and offsets; one
-        // centring translate is the v2-frame equivalent).
-        glm_translate(hand_model, (vec3) {-0.5f, -0.15f, -1.0f / 32.0f});
         glm_mat4_mul(right_arm_mv, hand_model, hand_mv);
         // Not hurt-tinted in Beta (render_entity_equipped_tint_off).
         float held_tint[4];
@@ -1034,6 +1133,39 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
         items[held_item]->renderItem(items[held_item], &stack, hand_mv, false,
                                      R_ITEM_ENV_MOB_HAND);
         render_entity_equipped_tint_restore(held_tint_on, held_tint);
+    }
+
+    /* Beta 1.7.3 ModelBiped.bipedHeadwear [740c583 ModelBiped.java]:
+     * texOffs(32, 0), addBox(-4, -8, -4, 8, 8, 8, f + 0.5F), sharing the
+     * head's rotation point and angles (head_mv). Drawn ONLY for players
+     * (!arms_forward; zombie/skeleton/pigzombie keep byte-identical output
+     * for test_mob_windup_render) and AFTER head/body/limbs so box indices
+     * 0/1 (test_entity_box_uv) and the 6-piece pose slice
+     * (test_biped_render_pose) stay untouched. Skipped when wearing a 3D
+     * block helmet (pumpkin), which completely encloses the head and hat. */
+    if(!arms_forward && tex && tex->data) {
+        int worn = armor_ids ? armor_ids[ARMOR_TYPE_HELMET] : 0;
+        bool has_worn_block = render_worn_block_id_ok(worn) && worn < ITEMS_MAX
+            && items[worn] && items[worn]->renderItem == render_item_block;
+        if(!has_worn_block) {
+            static const UVRect headwearUV[6] = {
+                {48, 0, 8, 8}, {40, 0, 8, 8},
+                {56, 8, 8, 8}, {40, 8, 8, 8},
+                {48, 8, 8, 8}, {32, 8, 8, 8}
+            };
+            const float hat_inflate = 0.5f;
+            gfx_bind_texture(tex);
+            gfx_alpha_test(true);
+            gfx_cull_func(MODE_NONE);
+            displaylist_reset(&dl);
+            gfx_matrix_modelview(head_mv);
+            render_entity_create_cube_float(
+                4.0f - hat_inflate, 24.0f - hat_inflate, 4.0f - hat_inflate,
+                8.0f + 2.0f * hat_inflate, 8.0f + 2.0f * hat_inflate,
+                8.0f + 2.0f * hat_inflate, headwearUV, headDir);
+            displaylist_render_immediate(&dl, 24);
+            gfx_cull_func(MODE_BACK);
+        }
     }
 
     /* Animation-parity pass (2026-09-03) item 5: RenderPlayer's armor-layer
@@ -1151,7 +1283,7 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
         // Restore the skin/mob texture binding: a caller after this one
         // (or the next entity's own first bind) must not inherit the last
         // armor texture left bound here.
-        gfx_bind_texture(tex->data ? tex : &texture_creeper);
+        gfx_bind_texture((tex && tex->data) ? tex : &texture_creeper);
 
         /* PUMPKIN-HEAD-PARITY: Beta RenderPlayer.renderSpecials
          * (RenderPlayer.java:103-117), called from RenderPlayer's own
@@ -1185,7 +1317,7 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
                 worn, RENDER_WORN_BLOCK_METADATA, vertex_light[0], worn_mv);
             render_entity_equipped_tint_restore(worn_tint_on, worn_tint);
             if(worn_drawn)
-                gfx_bind_texture(tex->data ? tex : &texture_creeper);
+                gfx_bind_texture((tex && tex->data) ? tex : &texture_creeper);
         }
     }
     /* SEASONAL-CODE (approved non-Beta ADDITION, render-only): a Halloween
@@ -1208,7 +1340,7 @@ static void render_entity_biped(mat4 view, float headYawDeg, float bodyYawDeg,
         s_seasonal_heads_drawn++;
         render_entity_equipped_tint_restore(worn_tint_on, worn_tint);
         if(worn_drawn)
-            gfx_bind_texture(tex->data ? tex : &texture_creeper);
+            gfx_bind_texture((tex && tex->data) ? tex : &texture_creeper);
     }
 
     gfx_lighting(true);

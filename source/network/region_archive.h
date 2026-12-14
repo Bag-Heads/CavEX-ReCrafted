@@ -20,6 +20,14 @@
 #ifndef REGION_ARCHIVE_H
 #define REGION_ARCHIVE_H
 
+/* Pure-T1 Wii LWP priority for the deferred region I/O worker:
+ * strictly ABOVE SERVER_THREAD_PRIORITY (63) so completed IOS/SDHC waits and
+ * newly queued writes immediately submit the next SDHC DMA to Starlet instead
+ * of starving behind multi-chunk server compression/worldgen bursts; EQUAL to
+ * main/render (64) so libogc's non-timeslicing scheduler never preempts a
+ * running frame (same cooperative rule as hw_telemetry.c's 2026-09-07 fix). */
+#define REGION_IO_THREAD_PRIORITY 64
+
 #include <m-lib/m-i-list.h>
 #include <m-lib/m-string.h>
 #include <stdbool.h>
@@ -403,6 +411,12 @@ struct region_archive {
 	 * handle. Worker RELEASE after payload fsync; server ACQUIRE. */
 	unsigned long rio_read_bytes;
 	unsigned long rio_disk_bytes; /* worker: successful physical write extent */
+	/* Pure-T1 cached read-only handle used by rio_record_file while deferred
+	 * writes are in flight (server-only, unbuffered). Avoids per-chunk fopen/
+	 * fclose libfat directory walks during ckpt_undo and read-back; closed on
+	 * every publish reconcile, wait/sync barrier, quarantine, error, or destroy. */
+	FILE* rio_read_file;
+	unsigned long rio_read_file_bytes;
 	/* Speculation generations (see rebuild_occupied_list): server-owned
 	 * `rio_spec_gen` stamps every op; the worker records in `rio_failed_gen`
 	 * the generation of a publication that failed uncommitted, and fails
@@ -511,6 +525,30 @@ void region_archive_io_stats_reset(void);
 /* out: pooled opens (hits), default-buffer fallbacks, live pooled streams,
  * peak live, slot count. Telemetry: the mem1_holes row's "filebuf". */
 void region_archive_filebuf_counters(uint32_t out[REGION_FILEBUF_COUNTERS]);
+/* F2b: where the 655,360 B of slots live. main's boot calls
+ * region_archive_filebuf_storage_init once, right after mem2_init (before any
+ * thread, archive or display list); a process that did not (PC tests, tools)
+ * takes it on the first open. where: MEM2 (the carve, Wii), HEAP (mem2_alloc's
+ * ordinary-heap fallback = MEM1 on the Wii, today's cost; or PC), UNAVAILABLE
+ * (no block: every open keeps stdio's own buffer, counted as fallback). */
+enum region_filebuf_where {
+	REGION_FILEBUF_WHERE_NONE = 0, /* not taken yet */
+	REGION_FILEBUF_WHERE_MEM2,
+	REGION_FILEBUF_WHERE_HEAP,
+	REGION_FILEBUF_WHERE_UNAVAILABLE,
+};
+struct region_filebuf_boot {
+	uint8_t where;              /* enum region_filebuf_where */
+	bool lazy;                  /* taken by the first open, not by main's boot */
+	void* base;                 /* slot 0, 64-byte aligned; NULL if unavailable */
+	uint32_t align;             /* base % 4096 (64-aligned: a multiple of 64) */
+	size_t bytes;               /* 655,360 */
+	size_t mem2_free_before;    /* carve free bytes before (SIZE_MAX: no carve) */
+	size_t mem2_largest_before; /* largest allocatable carve block before */
+	size_t mem2_largest_after;  /* the same after */
+};
+void region_archive_filebuf_storage_init(void);
+bool region_archive_filebuf_boot_info(struct region_filebuf_boot* out);
 #ifdef CAVEWII_REGION_ARCHIVE_TEST
 /* false = the pre-C27 path (no setvbuf, not counted), for byte-identity. */
 void region_archive_test_filebuf_enable(bool on);
@@ -524,6 +562,13 @@ uint32_t region_archive_test_filebuf_claimed(void);
 /* Called inside region_churn_fclose after fclose returned and before the slot
  * is released: the window in which libc may hand the FILE* to a new open. */
 void region_archive_test_filebuf_after_fclose(void (*hook)(void));
+/* F2b: drop the slot block (nothing leased; the old block is freed through
+ * the release matching its allocator) and take it again now through `alloc`
+ * (NULL = the production allocator, freed with mem2_free; a test allocator's
+ * block is freed with `release`, NULL = left to the process); a NULL result
+ * = UNAVAILABLE. */
+void region_archive_test_filebuf_storage_reset(void* (*alloc)(size_t),
+	void (*release)(void*));
 #endif
 // Durability barrier: fflush + fsync the cached region handle so buffered
 // chunk writes AND the FAT metadata survive a power cut while the LRU keeps
@@ -562,6 +607,7 @@ bool region_archive_sync(struct region_archive* ra);
  * closed with unpublished index deltas. */
 void region_archive_batch_begin(struct region_archive* ra);
 bool region_archive_batch_end(struct region_archive* ra);
+bool region_archive_batch_end_inline(struct region_archive* ra);
 bool region_archive_contains(struct region_archive* ra, w_coord_t x,
 							 w_coord_t z, bool* chunk_exists);
 /* Stream only Level.Blocks into a caller-owned 32 KiB buffer. Decode/parser
@@ -1051,6 +1097,21 @@ void region_archive_checkpoint_release(struct region_io_fence* fence);
  * for an open handle that still has ops queued (false otherwise: stat it).
  * Lets level.dat's SizeOnDisk see exactly what the synchronous path sees. */
 bool region_archive_logical_file_size(const char* path, unsigned long* bytes);
+/* Immutable server-thread snapshot of currently live deferred region handles
+ * and their logical file lengths (s_rio_live[k]->rio_file_bytes). Passed to a
+ * background IO worker job so level_archive_save_background_disk_size() sees
+ * exact parity with synchronous level_archive_disk_size() even while .mcr
+ * handles remain open and fflush()-only inside an active save batch, without
+ * touching server-thread-owned s_rio_live from the worker. Returns false only
+ * on OOM (out_entries=NULL, out_count=0). */
+struct region_logical_size_entry {
+	char* path;
+	unsigned long bytes;
+};
+bool region_archive_snapshot_logical_sizes(
+	struct region_logical_size_entry** out_entries, size_t* out_count);
+void region_archive_free_logical_sizes(
+	struct region_logical_size_entry* entries, size_t count);
 /* A non-region job (the level.dat autosave) queued on the same worker FIFO.
  * NULL when deferred IO is off or the job cannot be queued: the caller then
  * runs `fn` itself, synchronously. `fn` runs on the worker and may touch only

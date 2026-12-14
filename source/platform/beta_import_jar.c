@@ -39,6 +39,7 @@
 #include "png_write.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -219,7 +220,9 @@ enum bi_zip_err bi_zip_open(const char* path, bi_zip** out) {
 		err = BI_ZIP_TOO_BIG;
 		goto fail;
 	}
-	if((long)cd_off + (long)cd_size > z->file_size - 22) {
+	uint64_t file_sz = z->file_size > 0 ? (uint64_t)z->file_size : 0u;
+	if(file_sz < 22u || (uint64_t)cd_off > (uint64_t)LONG_MAX
+	   || (uint64_t)cd_off + (uint64_t)cd_size > file_sz - 22u) {
 		err = BI_ZIP_BAD_CD;
 		goto fail;
 	}
@@ -280,7 +283,7 @@ bool bi_zip_entry_at(const bi_zip* z, size_t i, bi_zip_entry* out) {
 
 enum bi_zip_err bi_zip_extract(bi_zip* z, const bi_zip_entry* e,
 							   bi_zip_sink sink, void* user,
-							   volatile bool* cancel) {
+							   const bool* cancel) {
 	if(e->flags & 1u)
 		return BI_ZIP_ENCRYPTED;
 	if(e->method != 0 && e->method != 8)
@@ -306,21 +309,26 @@ enum bi_zip_err bi_zip_extract(bi_zip* z, const bi_zip_entry* e,
 	 * cap. */
 	if(e->csize > ZIP_MAX_ENTRY)
 		return BI_ZIP_TOO_BIG;
-	if((long)e->csize > z->file_size)
+	uint64_t file_sz = z->file_size > 0 ? (uint64_t)z->file_size : 0u;
+	if((uint64_t)e->csize > file_sz)
 		return BI_ZIP_BAD_LOCAL;
 	if(e->method == 0 && e->csize != e->usize)
 		return BI_ZIP_CORRUPT;
 
+	if((uint64_t)e->local_offset > (uint64_t)LONG_MAX
+	   || (uint64_t)e->local_offset + 30u > file_sz)
+		return BI_ZIP_BAD_LOCAL;
 	uint8_t lfh[30];
 	if(fseek(z->f, (long)e->local_offset, SEEK_SET) != 0
 	   || fread(lfh, 1, 30, z->f) != 30)
 		return BI_ZIP_IO;
 	if(rd32(lfh) != ZIP_LFH_SIG || rd16(lfh + 8) != e->method)
 		return BI_ZIP_BAD_LOCAL;
-	long data = (long)e->local_offset + 30 + rd16(lfh + 26) + rd16(lfh + 28);
-	if(data + (long)e->csize > z->file_size)
+	uint64_t data = (uint64_t)e->local_offset + 30u + (uint64_t)rd16(lfh + 26)
+					+ (uint64_t)rd16(lfh + 28);
+	if(data > (uint64_t)LONG_MAX || data + (uint64_t)e->csize > file_sz)
 		return BI_ZIP_BAD_LOCAL;
-	if(fseek(z->f, data, SEEK_SET) != 0)
+	if(fseek(z->f, (long)data, SEEK_SET) != 0)
 		return BI_ZIP_IO;
 
 	enum bi_zip_err err = BI_ZIP_OK;
@@ -344,7 +352,7 @@ enum bi_zip_err bi_zip_extract(bi_zip* z, const bi_zip_entry* e,
 	uLong crc = crc32(0L, Z_NULL, 0);
 	bool stream_end = e->method == 0;
 	while(remaining > 0 || (e->method == 8 && !stream_end)) {
-		if(cancel && *cancel) {
+		if(cancel && __atomic_load_n(cancel, __ATOMIC_ACQUIRE)) {
 			err = BI_ZIP_CANCELLED;
 			goto done;
 		}

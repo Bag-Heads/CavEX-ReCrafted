@@ -8,6 +8,9 @@
 
 typedef intptr_t net_socket_t;
 #define NET_SOCKET_INVALID ((net_socket_t)-1)
+/* Returned by net_socket_receive_timeout() when no bytes arrived before
+ * timeout_ms elapsed (not fatal; caller may check cancel/deadline and retry). */
+#define NET_SOCKET_WOULDBLOCK (-2)
 
 bool net_socket_platform_init(char* error, size_t error_size);
 void net_socket_platform_cleanup(void);
@@ -16,6 +19,11 @@ net_socket_t net_socket_connect(const char* host, uint16_t port, char* error,
 /* Positive byte count, zero peer-close, negative failure. Wii retains the
  * negative IOS errno (including -ETIMEDOUT); PC currently returns -1. */
 int net_socket_receive(net_socket_t socket, void* data, size_t length);
+/* Bounded-slice receive: returns >0 bytes, 0 on peer close,
+ * NET_SOCKET_WOULDBLOCK (-2) if timeout_ms elapsed with no data, or -1 on
+ * fatal socket error. */
+int net_socket_receive_timeout(net_socket_t socket, void* data, size_t length,
+							   unsigned timeout_ms);
 int net_socket_send(net_socket_t socket, const void* data, size_t length);
 void net_socket_shutdown_write(net_socket_t socket);
 void net_socket_shutdown(net_socket_t socket);

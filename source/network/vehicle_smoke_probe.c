@@ -195,8 +195,10 @@ void vsp_arm(const struct vsp_arm_cfg* cfg) {
 		return;
 	s_cfg.kind = cfg->kind;
 	s_cfg.fixture_request = cfg->transfer_fixture_request;
+	/* Deliberately NOT "unstamped": that literal is build-verify.sh's stale-ID
+	 * sentinel and trips non-LTO wii-dev links (same rule as watchdog.c). */
 	snprintf(s_cfg.build_id, sizeof(s_cfg.build_id), "%s",
-			 cfg->build_id ? cfg->build_id : "unstamped");
+			 cfg->build_id ? cfg->build_id : "no_build_id");
 	s_cfg.t0 = time_get();
 	__atomic_store_n(&svin_vsp_ingress_observer, vsp_ingress_refused,
 					 __ATOMIC_RELEASE);

@@ -65,6 +65,9 @@ bool hw_run_periodic_sd_trace(const struct hw_run_config* cfg) {
 		case HW_RUN_PROFILE_SPLIT_PORTAL_QUIT_4M:
 		case HW_RUN_PROFILE_SPLIT_DIMS_6M:
 		case HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M:
+		case HW_RUN_PROFILE_SPLIT_SEP_OW_6M:
+		case HW_RUN_PROFILE_SPLIT_SEP_NETHER_6M:
+		case HW_RUN_PROFILE_SPLIT_SEP_DUAL_6M:
 		case HW_RUN_PROFILE_HOST_VEHICLE_SMOKE_8M:
 		/* Same strict tel_drop==0 evidence profile as the vehicle smoke: the
 		 * sender must not stall on SD trace writes during the boot burst. */
@@ -165,6 +168,9 @@ const char* hw_run_profile_name(enum hw_run_profile profile) {
 		case HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M: return "split_menus_perf_5m";
 		case HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M: return "split_guest_respawn_3m";
 #endif
+		case HW_RUN_PROFILE_SPLIT_SEP_OW_6M: return "split_sep_ow_6m";
+		case HW_RUN_PROFILE_SPLIT_SEP_NETHER_6M: return "split_sep_nether_6m";
+		case HW_RUN_PROFILE_SPLIT_SEP_DUAL_6M: return "split_sep_dual_6m";
 		default: return "far_idle_2m";
 	}
 }
@@ -182,6 +188,9 @@ bool hw_run_profile_forces_peaceful(enum hw_run_profile profile) {
 	/* split_nether_death_3m: only the scripted lethal call may kill. */
 	return profile == HW_RUN_PROFILE_SPLIT_DIMS_6M
 		|| profile == HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M
+		|| profile == HW_RUN_PROFILE_SPLIT_SEP_OW_6M
+		|| profile == HW_RUN_PROFILE_SPLIT_SEP_NETHER_6M
+		|| profile == HW_RUN_PROFILE_SPLIT_SEP_DUAL_6M
 #if CW_TEST_PROFILES
 		/* GUEST-RESPAWN-PROFILE: the same rule for the guest */
 		|| profile == HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M
@@ -402,6 +411,18 @@ bool hw_run_profile_from_name(const char* name, enum hw_run_profile* out) {
 	}
 	if(strcmp(name, "split_regrow_8m") == 0) {
 		*out = HW_RUN_PROFILE_SPLIT_REGROW_8M;
+		return true;
+	}
+	if(strcmp(name, "split_sep_ow_6m") == 0) {
+		*out = HW_RUN_PROFILE_SPLIT_SEP_OW_6M;
+		return true;
+	}
+	if(strcmp(name, "split_sep_nether_6m") == 0) {
+		*out = HW_RUN_PROFILE_SPLIT_SEP_NETHER_6M;
+		return true;
+	}
+	if(strcmp(name, "split_sep_dual_6m") == 0) {
+		*out = HW_RUN_PROFILE_SPLIT_SEP_DUAL_6M;
 		return true;
 	}
 	return false;
@@ -1106,6 +1127,40 @@ void hw_run_apply_profile(struct hw_run_config* cfg, enum hw_run_profile profile
 			cfg->superflat = true;
 			cfg->force_overworld = true;
 			cfg->save_reload = true;
+			cfg->far_view_distance = -1;
+			if(!cfg->seed_set) {
+				cfg->seed_set = true;
+				cfg->seed_from_profile = true;
+				cfg->seed = 12345;
+			}
+			break;
+		case HW_RUN_PROFILE_SPLIT_SEP_OW_6M:
+			/* Real Overworld (seed 12345, non-superflat): P1 walks +Z and P2
+			 * walks -Z for 240 s on the readiness clock. */
+			cfg->duration_seconds = 240;
+			cfg->autopilot_keepup = true;
+			cfg->split_guest = true;
+			cfg->split_guest_walk = true;
+			cfg->split_guest_yaw_deg = 180;
+			cfg->force_overworld = true;
+			cfg->far_view_distance = -1;
+			if(!cfg->seed_set) {
+				cfg->seed_set = true;
+				cfg->seed_from_profile = true;
+				cfg->seed = 12345;
+			}
+			break;
+		case HW_RUN_PROFILE_SPLIT_SEP_NETHER_6M:
+		case HW_RUN_PROFILE_SPLIT_SEP_DUAL_6M:
+			/* Real terrain (seed 12345, non-superflat): P2 enters the real
+			 * Nether first via the showcase portal (split_sep_nether_6m has P1
+			 * follow into Nether slot 1 then both walk +/-Z; split_sep_dual_6m
+			 * keeps P1 walking -Z in Overworld while P2 walks +Z in Nether). */
+			cfg->duration_seconds = 240;
+			cfg->split_guest = true;
+			cfg->split_guest_walk = true;
+			cfg->split_guest_yaw_deg = 0;
+			cfg->force_overworld = true;
 			cfg->far_view_distance = -1;
 			if(!cfg->seed_set) {
 				cfg->seed_set = true;
@@ -1930,6 +1985,54 @@ bool hw_run_parse_args(struct hw_run_config* cfg, int argc, char** argv,
 			 * profile pin (hw_run_apply_profile's preamble). */
 			cfg->seed_from_profile = false;
 			cfg->enabled = true;
+#if CW_TEST_PROFILES
+		} else if(strcmp(arg, "--cw-ota-auto-apply") == 0) {
+			cfg->ota_auto_apply = true;
+		} else if(strcmp(arg, "--cw-ota-test-key") == 0) {
+			if(!need_value(i, argc, arg, err, err_size))
+				return parse_fail(cfg);
+			const char* hex = argv[++i];
+			if(strlen(hex) != 64u) {
+				if(err && err_size)
+					snprintf(err, err_size,
+							 "invalid --cw-ota-test-key (need 64 hex chars)");
+				return parse_fail(cfg);
+			}
+			uint8_t pk[32];
+			unsigned nonzero = 0;
+			for(size_t b = 0; b < 32u; b++) {
+				unsigned char c0 = (unsigned char)hex[b * 2u];
+				unsigned char c1 = (unsigned char)hex[b * 2u + 1u];
+				unsigned d0 = c0 >= '0' && c0 <= '9' ? (unsigned)(c0 - '0')
+					: c0 >= 'a' && c0 <= 'f' ? (unsigned)(c0 - 'a' + 10)
+					: c0 >= 'A' && c0 <= 'F' ? (unsigned)(c0 - 'A' + 10) : 16u;
+				unsigned d1 = c1 >= '0' && c1 <= '9' ? (unsigned)(c1 - '0')
+					: c1 >= 'a' && c1 <= 'f' ? (unsigned)(c1 - 'a' + 10)
+					: c1 >= 'A' && c1 <= 'F' ? (unsigned)(c1 - 'A' + 10) : 16u;
+				if(d0 >= 16u || d1 >= 16u) {
+					if(err && err_size)
+						snprintf(err, err_size,
+								 "invalid --cw-ota-test-key hex");
+					return parse_fail(cfg);
+				}
+				pk[b] = (uint8_t)((d0 << 4) | d1);
+				nonzero |= pk[b];
+			}
+			static const uint8_t zero_seed_pk[32] = {
+				0x3b, 0x6a, 0x27, 0xbc, 0xce, 0xb6, 0xa4, 0x2d,
+				0x62, 0xa3, 0xa8, 0xd0, 0x2a, 0x6f, 0x0d, 0x73,
+				0x65, 0x32, 0x15, 0x77, 0x1d, 0xe2, 0x43, 0xa6,
+				0x3a, 0xc0, 0x48, 0xa1, 0x8b, 0x59, 0xda, 0x29,
+			};
+			if(nonzero == 0 || memcmp(pk, zero_seed_pk, sizeof(pk)) == 0) {
+				if(err && err_size)
+					snprintf(err, err_size,
+							 "invalid --cw-ota-test-key (unprovisioned key)");
+				return parse_fail(cfg);
+			}
+			memcpy(cfg->ota_test_key, pk, sizeof(pk));
+			cfg->ota_test_key_set = true;
+#endif
 		} else if(strncmp(arg, "--cw-", 5) == 0) {
 			if(err && err_size)
 				snprintf(err, err_size, "unknown hardware-run option '%s'", arg);
@@ -2339,7 +2442,10 @@ bool hw_run_tps_window_end(const struct hw_run_config* cfg, float run_elapsed,
 	 * the same integer millisecond the heartbeat publishes as "anchor_ms". */
 	if(cfg->profile == HW_RUN_PROFILE_SPLIT_PLAY_8M
 	   || cfg->profile == HW_RUN_PROFILE_SPLIT_ACTIONS_6M
-	   || cfg->profile == HW_RUN_PROFILE_SPLIT_DIMS_6M) {
+	   || cfg->profile == HW_RUN_PROFILE_SPLIT_DIMS_6M
+	   || cfg->profile == HW_RUN_PROFILE_SPLIT_SEP_OW_6M
+	   || cfg->profile == HW_RUN_PROFILE_SPLIT_SEP_NETHER_6M
+	   || cfg->profile == HW_RUN_PROFILE_SPLIT_SEP_DUAL_6M) {
 		if(!anchor_measuring || cfg->duration_seconds <= 0)
 			return false;
 		/* The same margin clamp hw_run_tps_duration_end applies, so a
@@ -2384,7 +2490,10 @@ bool hw_run_tps_measuring(struct hw_run_tps_window* window,
 	   || cfg->profile == HW_RUN_PROFILE_SPLIT_PLAY_2M
 	   || cfg->profile == HW_RUN_PROFILE_SPLIT_PLAY_8M
 	   || cfg->profile == HW_RUN_PROFILE_SPLIT_ACTIONS_6M
-	   || cfg->profile == HW_RUN_PROFILE_SPLIT_DIMS_6M) {
+	   || cfg->profile == HW_RUN_PROFILE_SPLIT_DIMS_6M
+	   || cfg->profile == HW_RUN_PROFILE_SPLIT_SEP_OW_6M
+	   || cfg->profile == HW_RUN_PROFILE_SPLIT_SEP_NETHER_6M
+	   || cfg->profile == HW_RUN_PROFILE_SPLIT_SEP_DUAL_6M) {
 		/* Record the answer, exactly like the settle branch below and the
 		 * completion early-out above. main.c's ONE-per-window `tps_window`
 		 * observer record is emitted on the rising edge of THIS field

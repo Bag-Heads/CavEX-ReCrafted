@@ -32,10 +32,12 @@
 #include "../../platform/input_glyph.h"
 #include "../../platform/input_inventory.h"
 #include "../../platform/time.h"
+#include "../../platform/wii_self_restart.h"
 #include "../../network/level_archive.h"
 #include "../game_state.h"
 #include "../seasonal.h" /* SEASONAL-CODE: seasonal splash */
 #include "../seasonal_logo_anim.h" /* SEASONAL-EASTER-LOGOS: logo frames */
+#include "../update_check.h" /* opt-in update-available title notice */
 #include "frontend_presentation.h"
 #include "import_convert_notice.h"
 #include "loading_notice.h"
@@ -104,6 +106,9 @@
 
 #ifndef CW_BUILD_ID
 #define CW_BUILD_ID "unstamped"
+#endif
+#ifndef CW_APP_VERSION
+#define CW_APP_VERSION "0.1.3"
 #endif
 
 enum {
@@ -197,6 +202,25 @@ static uint32_t splash_rng;
 static bool splash_still;
 static uint32_t logo_anim_ms;
 static float logo_anim_frac;
+/* Approved update row + pack-panel popup state (GEMINI-UPDATE-UI-BRIEF):
+ * completely dormant (0 draw calls, 0 focus changes) unless
+ * update_notice_available(). */
+enum {
+	UM_BTN_PRIMARY = 0,
+	UM_BTN_SECONDARY = 1,
+	TB_UPDATE = TB_COUNT,
+};
+static bool s_update_modal_open;
+static int s_update_modal_focus = UM_BTN_SECONDARY;
+static struct gutil_menu_focus s_modal_focus;
+static enum gutil_menu_origin s_modal_origin;
+static bool s_update_notice_focused;
+static uint32_t s_title_clock_ms;
+static float s_title_clock_frac;
+static char s_update_found_version[UPDATE_VERSION_STR_MAX];
+static uint32_t s_update_found_at_ms;
+static uint32_t s_modal_state_ms;
+static enum update_apply_state s_update_last_prog_state;
 
 static bool title_button_enabled(int idx) {
 	/* Every approved row is enabled. Beta's session==null Multiplayer disable
@@ -238,6 +262,16 @@ static int tt_x(const struct title_canvas* c, int v) {
  * 640x480 canvas (TITLE-Q). */
 static struct fep_rect title_row_rect(int width, int height, int idx) {
 	struct title_canvas c = title_canvas_of(width, height);
+#if defined(PLATFORM_PC) || defined(PLATFORM_WII)
+	if(update_notice_available(NULL, 0)) {
+		if(idx == TB_OPTIONS)
+			return fep_rect(tt_x(&c, 160), tt_d(&c, 320), tt_d(&c, 156),
+							tt_d(&c, TT_ROW_H));
+		if(idx == TB_QUIT)
+			return fep_rect(tt_x(&c, 324), tt_d(&c, 320), tt_d(&c, 156),
+							tt_d(&c, TT_ROW_H));
+	}
+#endif
 	return fep_rect(tt_x(&c, TT_ROW_X), tt_d(&c, TT_ROW_Y0 + TT_ROW_PITCH * idx),
 					tt_d(&c, TT_ROW_W), tt_d(&c, TT_ROW_H));
 }
@@ -350,6 +384,11 @@ static void screen_title_reset(struct screen* s, int width, int height) {
 	 * at its loop start (the first frame shown is the static logo). */
 	logo_anim_ms = 0;
 	logo_anim_frac = 0.0F;
+	s_update_modal_open = false;
+	s_update_modal_focus = UM_BTN_SECONDARY;
+	s_modal_focus = (struct gutil_menu_focus) {0};
+	s_modal_origin = GUTIL_MENU_ORIGIN_DEFAULT;
+	s_update_notice_focused = false;
 	title_load_splash();
 }
 
@@ -530,51 +569,932 @@ static int title_pointer_button(void) {
 
 static float menu_motion_time;
 
+#if defined(PLATFORM_PC) || defined(PLATFORM_WII)
+static struct fep_rect title_update_row_rect(int width, int height) {
+	struct title_canvas c = title_canvas_of(width, height);
+	return fep_rect(tt_x(&c, TT_ROW_X), tt_d(&c, 368), tt_d(&c, TT_ROW_W),
+					tt_d(&c, TT_ROW_H));
+}
+
+/* 10x10 download arrow bitmap (2x2 canvas px cells = 20x20), drawn as 6
+ * contiguous spans: shadow pass at (+2, +2) in #202020, then body in (r,g,b).
+ * When `hop` is true, rows 0..6 move down +2 canvas px; the tray (rows 8..9)
+ * stays put. */
+static void title_draw_update_arrow(const struct title_canvas* c, int px,
+									int py, uint8_t r, uint8_t g, uint8_t b,
+									bool hop) {
+	static const struct {
+		int col, row, w, h;
+		bool hops;
+	} spans[6] = {
+		{3, 0, 4, 3, true},
+		{1, 3, 8, 1, true},
+		{2, 4, 6, 1, true},
+		{3, 5, 4, 1, true},
+		{4, 6, 2, 1, true},
+		{0, 8, 10, 2, false},
+	};
+	for(int pass = 0; pass < 2; pass++) {
+		int ox = pass == 0 ? 2 : 0;
+		int oy = pass == 0 ? 2 : 0;
+		uint8_t cr = pass == 0 ? 0x20 : r;
+		uint8_t cg = pass == 0 ? 0x20 : g;
+		uint8_t cb = pass == 0 ? 0x20 : b;
+		for(int i = 0; i < 6; i++) {
+			int dy = (hop && spans[i].hops) ? 2 : 0;
+			int x0 = px + tt_d(c, spans[i].col * 2 + ox);
+			int x1 = px + tt_d(c, (spans[i].col + spans[i].w) * 2 + ox);
+			int y0 = py + tt_d(c, spans[i].row * 2 + dy + oy);
+			int y1 = py + tt_d(c, (spans[i].row + spans[i].h) * 2 + dy + oy);
+			fep_fill(fep_rect(x0, y0, x1 - x0, y1 - y0), cr, cg, cb, 0xFF);
+		}
+	}
+}
+
+/* Word-wrap `src` on ASCII spaces to fit `max_px` at `font`. Writes up to
+ * `cap_lines` lines into `out[i][line_cap]`. Returns total line count needed
+ * (may exceed `cap_lines` so callers can detect overflow before drawing). */
+static int title_wrap_lines(const char* src, int font, int max_px,
+							char out[][96], int cap_lines) {
+	int count = 0;
+	char cur[96] = {0};
+	size_t cur_len = 0;
+	const char* p = src ? src : "";
+	while(*p == ' ')
+		p++;
+	while(*p) {
+		const char* ws = p;
+		while(*p && *p != ' ')
+			p++;
+		size_t wlen = (size_t)(p - ws);
+		while(*p == ' ')
+			p++;
+		if(wlen == 0)
+			continue;
+		if(wlen >= sizeof(cur))
+			wlen = sizeof(cur) - 1u;
+
+		char cand[96];
+		size_t cand_len = 0;
+		if(cur_len > 0) {
+			if(cur_len + 1u + wlen < sizeof(cand)) {
+				memcpy(cand, cur, cur_len);
+				cand[cur_len] = ' ';
+				memcpy(cand + cur_len + 1u, ws, wlen);
+				cand_len = cur_len + 1u + wlen;
+				cand[cand_len] = '\0';
+			} else {
+				cand_len = 0; /* force flush of current line */
+			}
+		} else {
+			memcpy(cand, ws, wlen);
+			cand_len = wlen;
+			cand[cand_len] = '\0';
+		}
+
+		if(cur_len > 0 && cand_len > 0
+		   && gutil_font_width(cand, font) <= max_px) {
+			memcpy(cur, cand, cand_len + 1u);
+			cur_len = cand_len;
+		} else if(cur_len == 0) {
+			memcpy(cur, cand, cand_len + 1u);
+			cur_len = cand_len;
+		} else {
+			if(count < cap_lines)
+				memcpy(out[count], cur, cur_len + 1u);
+			count++;
+			memcpy(cur, ws, wlen);
+			cur[wlen] = '\0';
+			cur_len = wlen;
+		}
+	}
+	if(cur_len > 0) {
+		if(count < cap_lines)
+			memcpy(out[count], cur, cur_len + 1u);
+		count++;
+	}
+	return count;
+}
+
+struct title_modal_info {
+	bool two_btns;
+	bool can_start;
+	bool busy_cancel;
+	bool installing;
+	bool can_close;
+	bool done_dismiss;
+	bool done_restart;
+	bool has_bar;
+	bool left_arrow;
+	const char* left_label;
+	const char* right_label;
+	const char* hint_back_label;
+};
+
+static struct title_modal_info
+title_update_modal_info(const struct update_apply_progress* prog) {
+	struct title_modal_info info;
+	memset(&info, 0, sizeof(info));
+	bool apply_avail = update_apply_available();
+	switch(prog->state) {
+		case UPDATE_APPLY_DOWNLOADING:
+		case UPDATE_APPLY_VERIFYING:
+			info.busy_cancel = true;
+			info.has_bar = true;
+			info.right_label = "Cancel";
+			info.hint_back_label = "Cancel";
+			break;
+		case UPDATE_APPLY_INSTALLING:
+			info.installing = true;
+			info.has_bar = true;
+			info.right_label = "Please wait";
+			info.hint_back_label = NULL;
+			break;
+		case UPDATE_APPLY_DONE_RESTART:
+			info.can_close = true;
+			info.done_dismiss = true;
+			if(wii_self_restart_supported()) {
+				info.done_restart = true;
+				info.right_label = "Restart now";
+				info.hint_back_label = "Later";
+			} else {
+				info.right_label = "OK";
+				info.hint_back_label = "Close";
+			}
+			break;
+		case UPDATE_APPLY_ERR_NET:
+		case UPDATE_APPLY_ERR_HASH:
+		case UPDATE_APPLY_ERR_SIG:
+		case UPDATE_APPLY_ERR_IO:
+			info.can_close = true;
+			if(apply_avail) {
+				info.two_btns = true;
+				info.can_start = true;
+				info.left_arrow = true;
+				info.left_label = "Try again";
+				info.right_label = "Later";
+				info.hint_back_label = "Later";
+			} else {
+				info.right_label = "Close";
+				info.hint_back_label = "Close";
+			}
+			break;
+		case UPDATE_APPLY_ERR_UNAVAILABLE:
+			info.can_close = true;
+			info.right_label = "Close";
+			info.hint_back_label = "Close";
+			break;
+		case UPDATE_APPLY_IDLE:
+		case UPDATE_APPLY_CANCELLED:
+		default:
+			info.can_close = true;
+			if(apply_avail) {
+				info.two_btns = true;
+				info.can_start = true;
+				info.left_arrow = true;
+				info.left_label = "Update now";
+				info.right_label = "Later";
+				info.hint_back_label = "Later";
+			} else {
+				info.right_label = "Close";
+				info.hint_back_label = "Close";
+			}
+			break;
+	}
+	return info;
+}
+
+static struct fep_rect title_update_modal_btn_rect(int width, int height,
+												   bool two_btns, int btn) {
+	struct title_canvas c = title_canvas_of(width, height);
+	if(!two_btns)
+		return fep_rect(tt_x(&c, 208), tt_d(&c, 358), tt_d(&c, 224),
+						tt_d(&c, 40));
+	int x = (btn == UM_BTN_PRIMARY) ? 58 : 358;
+	return fep_rect(tt_x(&c, x), tt_d(&c, 358), tt_d(&c, 224), tt_d(&c, 40));
+}
+
+static void title_update_modal_open_now(void) {
+	s_update_modal_open = true;
+	s_modal_state_ms = 0;
+	/* Always default to safe secondary answer ("Later"/"Close"). */
+	s_update_modal_focus = UM_BTN_SECONDARY;
+	s_modal_origin = GUTIL_MENU_ORIGIN_DEFAULT;
+	s_modal_focus = (struct gutil_menu_focus) {0};
+	if(pointer_available)
+		(void)gutil_menu_pointer_focus(&s_modal_focus, true, pointer_x,
+									   pointer_y, true);
+}
+
+static void title_update_modal_close(bool done_dismiss) {
+	s_update_modal_open = false;
+	s_modal_focus = (struct gutil_menu_focus) {0};
+	s_modal_origin = GUTIL_MENU_ORIGIN_DEFAULT;
+	if(done_dismiss) {
+		update_notice_clear();
+		update_apply_reset_progress();
+		s_update_notice_focused = false;
+		s_update_found_version[0] = '\0';
+		s_update_last_prog_state = UPDATE_APPLY_IDLE;
+		selected = TB_PLAY;
+		title_origin = GUTIL_MENU_ORIGIN_DEFAULT;
+	} else {
+		/* Closing with Later/Close clears terminal error/cancelled status so
+		 * re-opening returns to the release notes, and puts focus back on the
+		 * update row. */
+		struct update_apply_progress prog;
+		update_apply_get_progress(&prog);
+		if(prog.state == UPDATE_APPLY_CANCELLED
+		   || prog.state >= UPDATE_APPLY_ERR_NET) {
+			update_apply_reset_progress();
+			s_update_last_prog_state = UPDATE_APPLY_IDLE;
+		}
+		s_update_notice_focused = true;
+		if(pointer_available)
+			(void)gutil_menu_pointer_focus(&focus, true, pointer_x, pointer_y,
+										   true);
+	}
+}
+
+static void title_update_poll_transitions(void) {
+	struct update_apply_progress prog;
+	update_apply_get_progress(&prog);
+	enum update_apply_state prev = s_update_last_prog_state;
+	if(prog.state != prev) {
+		s_update_last_prog_state = prog.state;
+		s_modal_state_ms = 0;
+		struct title_modal_info info = title_update_modal_info(&prog);
+		if(info.two_btns) {
+			s_update_modal_focus = UM_BTN_SECONDARY;
+			s_modal_origin = GUTIL_MENU_ORIGIN_DEFAULT;
+			s_modal_focus = (struct gutil_menu_focus) {0};
+			if(pointer_available)
+				(void)gutil_menu_pointer_focus(&s_modal_focus, true, pointer_x,
+											   pointer_y, true);
+		}
+		if(prog.state == UPDATE_APPLY_DONE_RESTART) {
+			audio_play_ui(SOUND_MENU_SELECT, 1.0F, 1.0F);
+		} else if(prog.state >= UPDATE_APPLY_ERR_NET
+				  && prev < UPDATE_APPLY_ERR_NET) {
+			audio_play_ui(SOUND_MENU_ATTENTION, 1.0F, 1.0F);
+		}
+	}
+}
+
+static void title_update_modal_step(void) {
+	struct update_apply_progress prog;
+	update_apply_get_progress(&prog);
+	struct title_modal_info info = title_update_modal_info(&prog);
+
+	if(!info.two_btns)
+		s_update_modal_focus = UM_BTN_SECONDARY;
+
+	if(info.installing)
+		return; /* A and B do nothing while installing */
+
+	bool navigating = input_pressed(IB_GUI_LEFT) || input_pressed(IB_GUI_RIGHT)
+		|| input_pressed(IB_GUI_UP) || input_pressed(IB_GUI_DOWN);
+	bool ptr_owner = gutil_menu_pointer_focus(&s_modal_focus, pointer_available,
+											  pointer_x, pointer_y, navigating);
+
+	int hovered = GUTIL_MENU_TARGET_NONE;
+	bool hovered_enabled = false;
+	if(pointer_available) {
+		int gw = gfx_width();
+		int gh = gfx_height();
+		if(info.two_btns
+		   && fep_rect_hit(title_update_modal_btn_rect(gw, gh, true,
+													   UM_BTN_PRIMARY),
+						   pointer_x, pointer_y)) {
+			hovered = UM_BTN_PRIMARY;
+			hovered_enabled = info.can_start;
+		} else if(fep_rect_hit(title_update_modal_btn_rect(gw, gh,
+														   info.two_btns,
+														   UM_BTN_SECONDARY),
+							   pointer_x, pointer_y)) {
+			hovered = UM_BTN_SECONDARY;
+			hovered_enabled = info.can_close || info.busy_cancel;
+		}
+	}
+
+	if(ptr_owner && hovered_enabled) {
+		s_update_modal_focus = hovered;
+		s_modal_origin = GUTIL_MENU_ORIGIN_POINTER;
+	}
+
+	if(navigating) {
+		if(info.two_btns && info.can_close) {
+			s_update_modal_focus = (s_update_modal_focus == UM_BTN_PRIMARY)
+				? UM_BTN_SECONDARY
+				: UM_BTN_PRIMARY;
+		} else {
+			s_update_modal_focus = UM_BTN_SECONDARY;
+		}
+		s_modal_origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
+	}
+
+	bool activate_pressed = input_pressed(IB_GUI_CLICK);
+	bool selected_enabled = (s_update_modal_focus == UM_BTN_PRIMARY)
+		? info.can_start
+		: (info.can_close || info.busy_cancel);
+	struct gutil_menu_decision decision
+		= gutil_menu_activate_decide((struct gutil_menu_activate_state) {
+			.pressed = activate_pressed,
+			.navigated = navigating,
+			.pointer_valid = pointer_available,
+			.selection_origin = s_modal_origin,
+			.hovered = hovered,
+			.hovered_enabled = hovered_enabled,
+			.selected = s_update_modal_focus,
+			.selected_enabled = selected_enabled,
+			.selected_destructive = false,
+		});
+	if(decision.action == GUTIL_MENU_FOCUS_ONLY)
+		s_update_modal_focus = decision.selected;
+	s_modal_origin = decision.selection_origin;
+	if(decision.action == GUTIL_MENU_ACTIVATE) {
+		if(decision.target == UM_BTN_PRIMARY && info.can_start) {
+			audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+			(void)update_apply_request_start();
+			s_update_modal_focus = UM_BTN_SECONDARY;
+			s_modal_origin = GUTIL_MENU_ORIGIN_DEFAULT;
+		} else if(decision.target == UM_BTN_SECONDARY && info.busy_cancel) {
+			audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+			update_apply_request_cancel();
+		} else if(decision.target == UM_BTN_SECONDARY && info.can_close) {
+			audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+			title_update_modal_close(info.done_dismiss);
+			if(info.done_restart) {
+				gstate.restart_after_update = true;
+				gstate.quit = true;
+			}
+		}
+		return;
+	}
+	if(activate_pressed)
+		return; /* R-C: consumed activate must not also trigger Back */
+
+	if(input_pressed(IB_INVENTORY) || input_pressed(IB_HOME)) {
+		if(info.busy_cancel) {
+			audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+			update_apply_request_cancel();
+		} else if(info.can_close) {
+			audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+			title_update_modal_close(info.done_dismiss);
+		}
+	}
+}
+
+static void title_draw_modal_button(const struct title_canvas* c,
+									struct fep_rect r, const char* label,
+									bool enabled, bool focused,
+									bool with_arrow) {
+	fep_widget(r, focused);
+	int border = tt_d(c, 1);
+	fep_outline(r, border > 0 ? border : 1, 0x00, 0x00, 0x00, 0x60);
+	if(focused)
+		fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
+	if(!enabled)
+		fep_fill(r, 0, 0, 0, 0x70);
+
+	int font = tt_d(c, TT_ROW_FONT);
+	if(font < 1)
+		font = 1;
+	uint8_t ir = enabled ? (focused ? 0xFF : 0xF4) : 0xA0;
+	uint8_t ig = enabled ? (focused ? 0xFF : 0xF4) : 0xA0;
+	uint8_t ib = enabled ? (focused ? 0xA0 : 0xED) : 0xA0;
+	int tw = gutil_font_width(label, font);
+	if(with_arrow) {
+		int aw = tt_d(c, 20);
+		int gap = tt_d(c, 10);
+		int gw = aw + gap + tw;
+		int x0 = r.x + (r.w - gw) / 2;
+		title_draw_update_arrow(c, x0, r.y + tt_d(c, 10), 0xFF, 0xFF,
+								focused ? 0xA0 : 0x00, false);
+		gutil_text_rgb(x0 + aw + gap, r.y + (r.h - font) / 2, label, font, true,
+					   ir, ig, ib);
+	} else {
+		gutil_text_rgb(r.x + (r.w - tw) / 2, r.y + (r.h - font) / 2, label,
+					   font, true, ir, ig, ib);
+	}
+}
+
+static void title_draw_update_modal_hints(const struct title_canvas* c,
+										  const struct title_modal_info* info) {
+	if(info->installing || !info->hint_back_label)
+		return;
+	struct input_player_frame prompts;
+	input_prompt_frame(0, &prompts);
+	struct gutil_hint_item items[3];
+	int count = 0;
+	if(info->two_btns) {
+		bool one = prompts.glyphs[IB_GUI_LEFT] == prompts.glyphs[IB_GUI_RIGHT];
+		items[count++] = (struct gutil_hint_item) {
+			{IB_GUI_LEFT, IB_GUI_RIGHT}, one ? 1 : 2, "Move", 3, false};
+	}
+	items[count++] = (struct gutil_hint_item) {
+		{IB_GUI_CLICK}, 1, "Select", 2, false};
+	items[count++] = (struct gutil_hint_item) {
+		{IB_INVENTORY}, 1, info->hint_back_label, 1, true};
+	struct gutil_hint_row row;
+	if(gutil_hint_row_layout(&prompts, tt_x(c, 0), 0, tt_d(c, 640),
+							 tt_d(c, 480), false, GUTIL_HINT_ALIGN_CENTRE,
+							 items, count, &row))
+		gutil_hint_row_draw(&row);
+}
+
+static void title_draw_update_modal(const struct title_canvas* c) {
+	char upd_ver[UPDATE_VERSION_STR_MAX];
+	if(!update_notice_available(upd_ver, sizeof(upd_ver)))
+		return;
+	struct update_manifest manifest;
+	bool has_manifest = update_notice_get_manifest(&manifest);
+	struct update_apply_progress prog;
+	update_apply_get_progress(&prog);
+	struct title_modal_info info = title_update_modal_info(&prog);
+
+	const char* old_ver = CW_APP_VERSION;
+	int font = tt_d(c, TT_ROW_FONT);
+	if(font < 1)
+		font = 1;
+
+	/* Dim whole screen (black, alpha 150) then pack panel (48, 56, 544, 352). */
+	fep_fill(fep_rect(0, 0, gfx_width(), gfx_height()), 0, 0, 0, 150);
+	struct gutil_button_bounds panel = {
+		tt_x(c, 48), tt_d(c, 56), tt_d(c, 544), tt_d(c, 352)};
+	gutil_light_card(&panel);
+
+	/* ---- Title well: (58, 66, 524, 32) ---- */
+	struct gutil_button_bounds title_well = {
+		tt_x(c, 58), tt_d(c, 66), tt_d(c, 524), tt_d(c, 32)};
+	gutil_well(&title_well);
+
+	bool is_err = (prog.state >= UPDATE_APPLY_ERR_NET);
+	bool is_done = (prog.state == UPDATE_APPLY_DONE_RESTART);
+	bool is_busy = info.has_bar;
+	uint8_t ar = is_done ? 0x80 : 0xFF;
+	uint8_t ag = is_err ? 0x80 : 0xFF;
+	uint8_t ab = (is_done || is_err) ? 0x80 : 0x00;
+	bool title_hop = is_busy && (((s_modal_state_ms / 400u) % 2u) != 0u);
+	title_draw_update_arrow(c, tt_x(c, 68), tt_d(c, 72), ar, ag, ab, title_hop);
+
+	char title_str[64];
+	char right_str[64];
+	if(is_done) {
+		snprintf(title_str, sizeof(title_str), "Update installed");
+		snprintf(right_str, sizeof(right_str), "You now have %s", upd_ver);
+	} else if(is_err) {
+		snprintf(title_str, sizeof(title_str), "Update failed");
+		snprintf(right_str, sizeof(right_str), "You have %s", old_ver);
+	} else if(is_busy) {
+		snprintf(title_str, sizeof(title_str), "Updating to %s", upd_ver);
+		snprintf(right_str, sizeof(right_str), "You have %s", old_ver);
+	} else {
+		snprintf(title_str, sizeof(title_str), "Update to %s", upd_ver);
+		snprintf(right_str, sizeof(right_str), "You have %s", old_ver);
+	}
+	gutil_text_rgb(tt_x(c, 98), tt_d(c, 75), title_str, font, true, 0xFF, 0xFF,
+				   0xFF);
+	int rw = gutil_font_width(right_str, font);
+	gutil_text_rgb(tt_x(c, 570) - rw, tt_d(c, 75), right_str, font, true, 0xD6,
+				   0xD6, 0xD6);
+
+	/* ---- Notes well: (58, 104, 524, 164 while bar shows else 186) ---- */
+	int notes_h = is_busy ? 164 : 186;
+	struct gutil_button_bounds notes_well = {
+		tt_x(c, 58), tt_d(c, 104), tt_d(c, 524), tt_d(c, notes_h)};
+	gutil_well(&notes_well);
+
+	bool show_notes = (prog.state == UPDATE_APPLY_IDLE
+					   || prog.state == UPDATE_APPLY_CANCELLED);
+	bool is_waiting = (prog.state == UPDATE_APPLY_DOWNLOADING
+					   && prog.bytes_done == 0
+					   && strstr(prog.message, "Waiting") != NULL);
+	bool is_connecting = (prog.state == UPDATE_APPLY_DOWNLOADING
+						  && prog.bytes_done == 0 && !is_waiting);
+
+	if(show_notes) {
+		int lines_drawn = 0;
+		if(has_manifest && manifest.changelog_count > 0) {
+			int line_y = 104 + 12;
+			int wrap_w = tt_d(c, 478);
+			for(uint8_t i = 0;
+				i < manifest.changelog_count && i < UPDATE_MAX_SUMMARY_LINES;
+				i++) {
+				const char* note = manifest.changelog[i];
+				if(note[0] == '-' && note[1] == ' ')
+					note += 2;
+				char wrapped[7][96];
+				int nlines = title_wrap_lines(note, font, wrap_w, wrapped, 6);
+				if(nlines <= 0)
+					continue;
+				if(lines_drawn + nlines > 6)
+					break; /* Never draw a partial note or "..." mid-list */
+				fep_fill(fep_rect(tt_x(c, 74), tt_d(c, line_y + 7), tt_d(c, 6),
+								  tt_d(c, 6)),
+						 0x40, 0x40, 0x00, 0xFF);
+				fep_fill(fep_rect(tt_x(c, 72), tt_d(c, line_y + 5), tt_d(c, 6),
+								  tt_d(c, 6)),
+						 0xFF, 0xFF, 0x00, 0xFF);
+				for(int l = 0; l < nlines; l++) {
+					char fit[96];
+					fep_text_fit(fit, sizeof(fit), wrapped[l], font, wrap_w);
+					gutil_text_rgb(tt_x(c, 88), tt_d(c, line_y), fit, font,
+								   true, 0xFF, 0xFF, 0xFF);
+					line_y += 24;
+					lines_drawn++;
+				}
+			}
+		}
+		if(lines_drawn == 0) {
+			const char* fallback = "A newer CavEX is ready.";
+			int fw = gutil_font_width(fallback, font);
+			gutil_text_rgb(tt_x(c, 320) - fw / 2, tt_d(c, 104 + 36), fallback,
+						   font, true, 0xFF, 0xFF, 0xFF);
+		}
+	} else {
+		const char* head = "";
+		char body0[128] = {0};
+		const char* body1 = NULL;
+		if(is_waiting || is_connecting) {
+			head = "Getting ready.";
+			snprintf(body0, sizeof(body0),
+					 "Your worlds and settings are not touched.");
+		} else if(prog.state == UPDATE_APPLY_DOWNLOADING) {
+			head = "Step 1 of 3: Download";
+			snprintf(body0, sizeof(body0),
+					 "Your worlds and settings are not touched.");
+			body1 = "You can cancel at any time.";
+		} else if(prog.state == UPDATE_APPLY_VERIFYING) {
+			head = "Step 2 of 3: Check";
+			snprintf(body0, sizeof(body0),
+					 "Making sure the download is the real one.");
+		} else if(prog.state == UPDATE_APPLY_INSTALLING) {
+			head = "Step 3 of 3: Install";
+			snprintf(body0, sizeof(body0),
+					 "Do not turn off the Wii or take out the SD card.");
+		} else if(prog.state == UPDATE_APPLY_DONE_RESTART) {
+			head = "All done!";
+			if(info.done_restart) {
+				snprintf(body0, sizeof(body0),
+						 "Restart now to play the new version.");
+			} else {
+				snprintf(body0, sizeof(body0),
+						 "Quit and start CavEX again to play the new version.");
+			}
+		} else if(prog.state == UPDATE_APPLY_ERR_NET) {
+			head = "Nothing changed.";
+			snprintf(body0, sizeof(body0),
+					 "You are still on %s. Check the Wii's internet and try "
+					 "again.",
+					 old_ver);
+		} else if(prog.state == UPDATE_APPLY_ERR_HASH
+				  || prog.state == UPDATE_APPLY_ERR_SIG) {
+			head = "Nothing changed.";
+			snprintf(body0, sizeof(body0),
+					 "You are still on %s. The file was thrown away. You can "
+					 "try again.",
+					 old_ver);
+		} else if(prog.state == UPDATE_APPLY_ERR_IO) {
+			head = "Nothing changed.";
+			snprintf(body0, sizeof(body0),
+					 "You are still on %s. Check the SD card is not locked or "
+					 "full.",
+					 old_ver);
+		} else {
+			head = "Nothing changed.";
+			snprintf(body0, sizeof(body0), "You are still on %s.", old_ver);
+		}
+		int cy = 104 + 36;
+		if(head[0]) {
+			int hw = gutil_font_width(head, font);
+			gutil_text_rgb(tt_x(c, 320) - hw / 2, tt_d(c, cy), head, font, true,
+						   0xFF, 0xFF, 0xFF);
+			cy += 32;
+		}
+		const char* paras[2] = {body0, body1};
+		int body_max = tt_d(c, 500);
+		for(int p = 0; p < 2; p++) {
+			if(!paras[p] || !paras[p][0])
+				continue;
+			char lines[4][96];
+			int nl = title_wrap_lines(paras[p], font, body_max, lines, 4);
+			if(nl > 4)
+				nl = 4;
+			for(int l = 0; l < nl; l++) {
+				int lw = gutil_font_width(lines[l], font);
+				gutil_text_rgb(tt_x(c, 320) - lw / 2, tt_d(c, cy), lines[l],
+							   font, true, 0xD6, 0xD6, 0xD6);
+				cy += 24;
+			}
+		}
+	}
+
+	/* ---- Status well: (58, 104 + notes_h + 6, 524, 28) ---- */
+	int status_y = 104 + notes_h + 6;
+	struct gutil_button_bounds status_well = {
+		tt_x(c, 58), tt_d(c, status_y), tt_d(c, 524), tt_d(c, 28)};
+	gutil_well(&status_well);
+
+	char status_str[96] = {0};
+	uint8_t sr = 0xFF, sg = 0xFF, sb = 0xFF;
+	if(prog.state == UPDATE_APPLY_IDLE) {
+		sr = sg = sb = 0xC8;
+		if(has_manifest
+		   && (manifest.manual_only || manifest.manual_update_required)) {
+			snprintf(status_str, sizeof(status_str),
+					 "Use a computer to put it on the SD card.");
+		} else if(!update_apply_available()) {
+			snprintf(status_str, sizeof(status_str),
+					 "This copy can't update itself. Use a computer.");
+		} else if(has_manifest && manifest.dol_size > 0) {
+			double mb = (double)manifest.dol_size / 1048576.0;
+			snprintf(status_str, sizeof(status_str),
+					 "%.1f MB. Your worlds stay safe.", mb);
+		} else {
+			snprintf(status_str, sizeof(status_str), "Your worlds stay safe.");
+		}
+	} else if(prog.state == UPDATE_APPLY_CANCELLED) {
+		snprintf(status_str, sizeof(status_str),
+				 "Update cancelled. Nothing changed.");
+	} else if(is_waiting) {
+		snprintf(status_str, sizeof(status_str),
+				 "Waiting for the Wii network...");
+	} else if(is_connecting) {
+		snprintf(status_str, sizeof(status_str),
+				 "Connecting to the update server...");
+	} else if(prog.state == UPDATE_APPLY_DOWNLOADING) {
+		double done_mb = (double)prog.bytes_done / 1048576.0;
+		if(prog.bytes_total > 0) {
+			double tot_mb = (double)prog.bytes_total / 1048576.0;
+			snprintf(status_str, sizeof(status_str),
+					 "Downloading...  %.1f of %.1f MB", done_mb, tot_mb);
+		} else {
+			snprintf(status_str, sizeof(status_str),
+					 "Downloading...  %.1f MB so far", done_mb);
+		}
+	} else if(prog.state == UPDATE_APPLY_VERIFYING) {
+		snprintf(status_str, sizeof(status_str), "Checking the download...");
+	} else if(prog.state == UPDATE_APPLY_INSTALLING) {
+		snprintf(status_str, sizeof(status_str),
+				 "Installing... a few seconds.");
+	} else if(prog.state == UPDATE_APPLY_DONE_RESTART) {
+		sr = 0x80;
+		sg = 0xFF;
+		sb = 0x80;
+		snprintf(status_str, sizeof(status_str), "Installed %s.", upd_ver);
+	} else {
+		sr = 0xFF;
+		sg = 0x80;
+		sb = 0x80;
+		if(prog.state == UPDATE_APPLY_ERR_NET)
+			snprintf(status_str, sizeof(status_str),
+					 "Could not reach the update server.");
+		else if(prog.state == UPDATE_APPLY_ERR_HASH
+				|| prog.state == UPDATE_APPLY_ERR_SIG)
+			snprintf(status_str, sizeof(status_str),
+					 "The download was damaged.");
+		else if(prog.state == UPDATE_APPLY_ERR_IO)
+			snprintf(status_str, sizeof(status_str),
+					 "Could not write to the SD card.");
+		else
+			snprintf(status_str, sizeof(status_str),
+					 "This copy can't update itself. Use a computer.");
+	}
+	char status_fit[96];
+	fep_text_fit(status_fit, sizeof(status_fit), status_str, font,
+				 tt_d(c, 500));
+	int stw = gutil_font_width(status_fit, font);
+	gutil_text_rgb(tt_x(c, 320) - stw / 2, tt_d(c, status_y + 7), status_fit,
+				   font, true, sr, sg, sb);
+
+	/* ---- Progress bar (only while busy): (58, status_y + 34, 524, 14) ---- */
+	if(is_busy) {
+		int bar_y = status_y + 34;
+		fep_fill(fep_rect(tt_x(c, 58), tt_d(c, bar_y), tt_d(c, 524),
+						  tt_d(c, 14)),
+				 0, 0, 0, 0xFF);
+		int tx = tt_x(c, 60);
+		int ty = tt_d(c, bar_y + 2);
+		int tw = tt_d(c, 520);
+		int th = tt_d(c, 10);
+		fep_fill(fep_rect(tx, ty, tw, th), 0x50, 0x50, 0x50, 0xFF);
+		if(prog.state == UPDATE_APPLY_DOWNLOADING && prog.bytes_done > 0
+		   && prog.bytes_total > 0) {
+			uint32_t done = prog.bytes_done;
+			if(done > prog.bytes_total)
+				done = prog.bytes_total;
+			int fill_w = (int)((uint64_t)tw * (uint64_t)done
+							   / (uint64_t)prog.bytes_total);
+			if(fill_w < 1 && tw > 0)
+				fill_w = 1;
+			if(fill_w > 0)
+				fep_fill(fep_rect(tx, ty, fill_w, th), 0x80, 0xFF, 0x80, 0xFF);
+		} else {
+			int blk = tw / 4;
+			if(blk < 1)
+				blk = 1;
+			uint32_t phase = s_modal_state_ms % 1500u;
+			int at = (int)((uint64_t)phase * (uint64_t)(tw + blk) / 1500u)
+				- blk;
+			int a = at < 0 ? 0 : at;
+			int b = (at + blk) > tw ? tw : (at + blk);
+			if(b > a)
+				fep_fill(fep_rect(tx + a, ty, b - a, th), 0x80, 0xFF, 0x80,
+						 0xFF);
+		}
+	}
+
+	/* ---- Buttons: y=358, 224x40 ---- */
+	if(info.two_btns) {
+		struct fep_rect r0
+			= title_update_modal_btn_rect(gfx_width(), gfx_height(), true,
+										  UM_BTN_PRIMARY);
+		struct fep_rect r1
+			= title_update_modal_btn_rect(gfx_width(), gfx_height(), true,
+										  UM_BTN_SECONDARY);
+		title_draw_modal_button(c, r0, info.left_label, true,
+								s_update_modal_focus == UM_BTN_PRIMARY,
+								info.left_arrow);
+		title_draw_modal_button(c, r1, info.right_label, true,
+								s_update_modal_focus == UM_BTN_SECONDARY,
+								false);
+	} else {
+		struct fep_rect r1
+			= title_update_modal_btn_rect(gfx_width(), gfx_height(), false,
+										  UM_BTN_SECONDARY);
+		bool en = !info.installing;
+		title_draw_modal_button(c, r1, info.right_label, en,
+								en && s_update_modal_focus == UM_BTN_SECONDARY,
+								false);
+	}
+
+	title_draw_update_modal_hints(c, &info);
+}
+
+static void title_draw_update_row(const struct title_canvas* c) {
+	char upd_ver[UPDATE_VERSION_STR_MAX];
+	if(!update_notice_available(upd_ver, sizeof(upd_ver)))
+		return;
+	struct fep_rect r = title_update_row_rect(gfx_width(), gfx_height());
+	bool focused = s_update_notice_focused && !s_update_modal_open;
+	fep_widget(r, focused);
+	int border = tt_d(c, 1);
+	fep_outline(r, border > 0 ? border : 1, 0x00, 0x00, 0x00, 0x60);
+	if(focused)
+		fep_outline(r, GFX_GUI_SCALE, 0xFF, 0xFF, 0xA0, 0xFF);
+
+	int font = tt_d(c, TT_ROW_FONT);
+	if(font < 1)
+		font = 1;
+	int aw = tt_d(c, 20);
+	int gap = tt_d(c, 10);
+	char raw[64];
+	snprintf(raw, sizeof(raw), "Update to %s", upd_ver);
+	char text[64];
+	int max_tw = r.w - aw - gap - 2 * GFX_GUI_SCALE;
+	fep_text_fit(text, sizeof(text), raw, font, max_tw > 0 ? max_tw : r.w);
+	int tw = gutil_font_width(text, font);
+	int x0 = r.x + (r.w - (aw + gap + tw)) / 2;
+
+	uint32_t age = s_title_clock_ms - s_update_found_at_ms;
+	bool hop = !focused && age < 3000u && (((age / 500u) % 2u) == 0u);
+	title_draw_update_arrow(c, x0, r.y + tt_d(c, 10), 0xFF, 0xFF,
+							focused ? 0xA0 : 0x00, hop);
+	gutil_text_rgb(x0 + aw + gap, r.y + (r.h - font) / 2, text, font, true,
+				   focused ? 0xFF : 0xF4, focused ? 0xFF : 0xF4,
+				   focused ? 0xA0 : 0xED);
+}
+#endif
+
 static void screen_title_update(struct screen* s, float dt) {
-	if(dt > 0.0F && true) menu_motion_time = fmodf(menu_motion_time + dt, 128.0F);
+	if(dt > 0.0F) {
+		menu_motion_time = fmodf(menu_motion_time + dt, 128.0F);
+		s_title_clock_frac += dt * 1000.0F;
+		if(s_title_clock_frac >= 1.0F) {
+			uint32_t adv = (uint32_t)s_title_clock_frac;
+			s_title_clock_frac -= (float)adv;
+			s_title_clock_ms += adv;
+			s_modal_state_ms += adv;
+		}
+	}
 	seasonal_logo_anim_advance(&logo_anim_ms, &logo_anim_frac, dt,
 							   seasonal_logo_anim_loop_ms(seasonal_current_day_class()));
 	(void)s;
-	(void)dt;
 
 	pointer_available = input_pointer(&pointer_x, &pointer_y, &pointer_angle);
-	bool navigating = input_pressed(IB_GUI_UP) || input_pressed(IB_GUI_DOWN);
+	bool has_upd_notice = false;
+#if defined(PLATFORM_PC) || defined(PLATFORM_WII)
+	{
+		char upd_ver[UPDATE_VERSION_STR_MAX];
+		has_upd_notice = update_notice_available(upd_ver, sizeof(upd_ver));
+		if(!has_upd_notice) {
+			s_update_modal_open = false;
+			s_update_notice_focused = false;
+			s_update_found_version[0] = '\0';
+			s_update_last_prog_state = UPDATE_APPLY_IDLE;
+		} else {
+			if(strcmp(upd_ver, s_update_found_version) != 0) {
+				snprintf(s_update_found_version, sizeof(s_update_found_version),
+						 "%s", upd_ver);
+				s_update_found_at_ms = s_title_clock_ms;
+				audio_play_ui(SOUND_MENU_ATTENTION, 0.65F, 1.0F);
+			}
+			title_update_poll_transitions();
+			if(s_update_modal_open) {
+				title_update_modal_step();
+				return;
+			}
+		}
+	}
+#endif
+
+	bool nav_up = input_pressed(IB_GUI_UP);
+	bool nav_down = input_pressed(IB_GUI_DOWN);
+	bool on_split_row = has_upd_notice && !s_update_notice_focused
+		&& (selected == TB_OPTIONS || selected == TB_QUIT);
+	bool nav_left = on_split_row && input_pressed(IB_GUI_LEFT);
+	bool nav_right = on_split_row && input_pressed(IB_GUI_RIGHT);
+	bool navigating = nav_up || nav_down || nav_left || nav_right;
 	bool pointer_owner = gutil_menu_pointer_focus(&focus, pointer_available,
 												  pointer_x, pointer_y,
 												  navigating);
 	pointer_owns_focus_now = pointer_owner;
-	int hovered = title_pointer_button();
-	bool hovered_enabled = hovered != GUTIL_MENU_TARGET_NONE
-		&& title_button_enabled(hovered);
+	bool hovered_notice = false;
+#if defined(PLATFORM_PC) || defined(PLATFORM_WII)
+	hovered_notice = has_upd_notice && pointer_available
+		&& fep_rect_hit(title_update_row_rect(gfx_width(), gfx_height()),
+						pointer_x, pointer_y);
+#endif
+	int hovered = hovered_notice ? TB_UPDATE : title_pointer_button();
+	bool hovered_enabled = (hovered == TB_UPDATE)
+		? has_upd_notice
+		: (hovered != GUTIL_MENU_TARGET_NONE && title_button_enabled(hovered));
 	/* The highlight FOLLOWS the sprite while the pointer owns focus -- the
 	 * unchanged Options arbitration. A disabled button is not followed onto;
 	 * it is simply never a selection. */
 	if(pointer_owner && hovered_enabled) {
-		selected = hovered;
+		if(hovered == TB_UPDATE) {
+			s_update_notice_focused = true;
+		} else {
+			s_update_notice_focused = false;
+			selected = hovered;
+		}
 		title_origin = GUTIL_MENU_ORIGIN_POINTER;
 	}
 	/* D-pad steps through the ENABLED rows in visual order (a carve-out
 	 * addition -- Beta's menu is mouse-only; keyTyped is an empty override).
-	 * Clamped at both ends: DOWN past Quit game moves nothing. */
+	 * When an update is known, Options & Quit share row 4 (Left/Right swap,
+	 * Up -> Texture Packs, Down -> Update row; Update row Up -> Options,
+	 * Down clamped). When no update is known, 5 rows clamped at both ends. */
 	if(navigating) {
-		int dir = input_pressed(IB_GUI_DOWN) ? 1 : -1;
-		int k = selected;
-		do
-			k += dir;
-		while(k >= 0 && k < TB_COUNT && !title_button_enabled(k));
-		if(k >= 0 && k < TB_COUNT)
-			selected = k;
+		if(has_upd_notice) {
+			if(s_update_notice_focused) {
+				if(nav_up) {
+					s_update_notice_focused = false;
+					selected = TB_OPTIONS;
+				}
+			} else if(selected == TB_OPTIONS || selected == TB_QUIT) {
+				if(nav_right) {
+					selected = TB_QUIT;
+				} else if(nav_left) {
+					selected = TB_OPTIONS;
+				} else if(nav_up) {
+					selected = TB_PACKS;
+				} else if(nav_down) {
+					s_update_notice_focused = true;
+				}
+			} else {
+				if(nav_down) {
+					selected = (selected + 1 < TB_COUNT) ? selected + 1
+														 : selected;
+				} else if(nav_up && selected > 0) {
+					selected--;
+				}
+			}
+		} else {
+			int dir = nav_down ? 1 : -1;
+			int k = selected;
+			do
+				k += dir;
+			while(k >= 0 && k < TB_COUNT && !title_button_enabled(k));
+			if(k >= 0 && k < TB_COUNT)
+				selected = k;
+		}
 		title_origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
 	}
 
 	/* The ONE activation path on this screen (ruling 2 item 1: a caller must
-	 * not fall through to another one). `pressed` is input_pressed, which is
-	 * the RISING EDGE of the merged action mask, latched once per poll
-	 * (source/platform/input.c input_pressed) -- so one hold can produce at
-	 * most one press, and the fresh-press requirement after a FOCUS_ONLY (or
-	 * on modal entry, where the opener's button is still down) needs no extra
-	 * latch: the button has to be released before another edge exists. */
+	 * not fall through to another one). The Update row is target TB_UPDATE so
+	 * D-pad/pointer arbitration, mismatch FOCUS_ONLY, D2, and empty-space
+	 * safety apply identically across all rows. */
 	bool activate_pressed = input_pressed(IB_GUI_CLICK);
+	int row_selected = (has_upd_notice && s_update_notice_focused)
+		? TB_UPDATE
+		: selected;
+	bool row_selected_enabled = (row_selected == TB_UPDATE)
+		? has_upd_notice
+		: title_button_enabled(selected);
 	struct gutil_menu_decision decision
 		= gutil_menu_activate_decide((struct gutil_menu_activate_state) {
 			.pressed = activate_pressed,
@@ -583,16 +1503,18 @@ static void screen_title_update(struct screen* s, float dt) {
 			.selection_origin = title_origin,
 			.hovered = hovered,
 			.hovered_enabled = hovered_enabled,
-			.selected = selected,
-			.selected_enabled = title_button_enabled(selected),
-			/* R-D: this screen's targets open screens, they do not destroy
-			 * anything by themselves. Select World's Delete and Multiplayer's
-			 * Delete open a CONFIRMATION -- the destructive answer lives
-			 * there, and that dialog declares it. */
+			.selected = row_selected,
+			.selected_enabled = row_selected_enabled,
 			.selected_destructive = false,
 		});
-	if(decision.action == GUTIL_MENU_FOCUS_ONLY)
-		selected = decision.selected;
+	if(decision.action == GUTIL_MENU_FOCUS_ONLY) {
+		if(decision.selected == TB_UPDATE) {
+			s_update_notice_focused = true;
+		} else {
+			s_update_notice_focused = false;
+			selected = decision.selected;
+		}
+	}
 	title_origin = decision.selection_origin;
 	title_predict = (struct gutil_menu_activate_state) {
 		.pressed = true, /* the observer asks "IF a press arrived" */
@@ -601,10 +1523,21 @@ static void screen_title_update(struct screen* s, float dt) {
 		.selection_origin = title_origin,
 		.hovered = hovered,
 		.hovered_enabled = hovered_enabled,
-		.selected = selected,
-		.selected_enabled = title_button_enabled(selected),
+		.selected = (has_upd_notice && s_update_notice_focused)
+			? TB_UPDATE
+			: selected,
+		.selected_enabled = (has_upd_notice && s_update_notice_focused)
+			? has_upd_notice
+			: title_button_enabled(selected),
 	};
 	if(decision.action == GUTIL_MENU_ACTIVATE) {
+#if defined(PLATFORM_PC) || defined(PLATFORM_WII)
+		if(decision.target == TB_UPDATE && has_upd_notice) {
+			audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
+			title_update_modal_open_now();
+			return;
+		}
+#endif
 		title_activate(decision.target);
 		return;
 	}
@@ -656,7 +1589,8 @@ static void screen_title_update(struct screen* s, float dt) {
  * GUI_DOWN + re-ask finds this true before its first step, and UP from any
  * lower row walks back onto it. */
 int screen_title_focused_row(void) {
-	if(gstate.players[0].current_screen != &screen_title)
+	if(gstate.players[0].current_screen != &screen_title
+	   || s_update_modal_open || s_update_notice_focused)
 		return SCREEN_TITLE_FOCUS_NONE;
 	switch(selected) {
 		case TB_PLAY: return SCREEN_TITLE_FOCUS_PLAY;
@@ -669,8 +1603,9 @@ int screen_title_focused_row(void) {
 }
 
 bool screen_title_focus_is_play(void) {
-	/* Another screen is live: its own update, not this one, owns the press. */
-	if(gstate.players[0].current_screen != &screen_title)
+	/* Another screen or update overlay is live: it owns the press. */
+	if(gstate.players[0].current_screen != &screen_title
+	   || s_update_modal_open || s_update_notice_focused)
 		return false;
 	/* Not yet re-armed: the activate button is still DOWN from a press whose
 	 * edge has already been consumed, so no fresh edge can arrive. */
@@ -932,7 +1867,12 @@ static void screen_title_render2D(struct screen* s, int width, int height) {
 	for(int k = 0; k < TB_COUNT; k++) {
 		struct fep_rect r = title_row_rect(width, height, k);
 		bool enabled = title_button_enabled(k);
+#if defined(PLATFORM_PC) || defined(PLATFORM_WII)
+		bool focused = enabled && selected == k && !s_update_notice_focused
+			&& !s_update_modal_open;
+#else
 		bool focused = enabled && selected == k;
+#endif
 		fep_widget(r, focused);
 		int border = tt_d(&c, 1);
 		fep_outline(r, border > 0 ? border : 1, 0x00, 0x00, 0x00, 0x60);
@@ -952,11 +1892,24 @@ static void screen_title_render2D(struct screen* s, int width, int height) {
 					   true, ir, ig, ib);
 	}
 
+#if defined(PLATFORM_PC) || defined(PLATFORM_WII)
+	title_draw_update_row(&c);
+	if(!s_update_modal_open)
+		title_draw_footer(&c);
+#else
 	title_draw_footer(&c);
+#endif
+
+	/* Draw the pack-panel update popup & dim backdrop ABOVE the title rows,
+	 * below the debug build stamp and Wii pointer sprite. */
+#if defined(PLATFORM_PC) || defined(PLATFORM_WII)
+	if(s_update_modal_open)
+		title_draw_update_modal(&c);
+#endif
 
 	/* DEBUG-ONLY build stamp (the native oracle's self-identification): only
-	 * with the F3-style overlay on, as an 8 px line at canvas y 470. The
-	 * approved UI has no copyright line. */
+	 * with the F3-style overlay on, as an 8 px line at canvas y 470. Drawn
+	 * above the modal dim so gallery proof stamps stay crisp. */
 	if(gstate.debug_overlay) {
 		char ver[96];
 		snprintf(ver, sizeof(ver), "CavEX Beta 1.7.3 %s", CW_BUILD_ID);

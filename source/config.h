@@ -91,14 +91,18 @@ bool config_read_flag(const struct config* c, const char* key, bool fallback);
 struct config_g9_pacing { int preset, slice_us, sleep_ms, cap_ms; };
 struct config_g9_pacing config_read_g9_pacing(struct config* c);
 bool config_g9_settled_light_reuse(struct config* c);
-/* G9 R19 deferred save IO (T2, opt-in, docs/g9_save_io.md): strict 0|1 knob
- * "experimental.g9_save_io_int", default 0 (every region write on the server
- * thread, as before). */
+/* G9 R19 deferred save IO (docs/g9_save_io.md): strict 0|1 knob
+ * "experimental.g9_save_io_int", default 1 (background IO worker offloads
+ * region SD writes during autosave; live checkpoints take the undo journal
+ * cleanly in both modes; set 0 to force legacy synchronous writes). */
 bool config_g9_save_io(struct config* c);
 /* R22 T2 region-payload codec only: strict integer 1..6, default 6. */
 int config_g9_save_zlib_level(struct config* c);
 /* Opt-in presentation; absent, false and non-boolean values all disable it. */
 bool config_mob_attack_windup_cue(const struct config* c);
+/* Opt-in split-screen far-ring view distance ("split.far_view_distance"):
+ * default 0 (far ring OFF in split-screen). Clamped to [0, max_cap]. */
+int config_read_split_far_view_distance(struct config* c, int max_cap);
 // Set a (dot-path) string key in the in-memory config, then persist the whole
 // config to `filename`. Used to remember an in-game texture-pack choice by
 // writing paths.texturepack to the user config (config.json).

@@ -92,10 +92,12 @@ BUILD		:=	build-dev
 CW_LTO_CFLAG	=
 CW_LTO_LDFLAG	=
 CW_DEV_SUFFIX	:=	-dev
+CW_SHIP_CFLAG	:=
 else
 CW_LTO_CFLAG	=	-flto=auto
 CW_LTO_LDFLAG	=	-flto=$(LTO_JOBS)
 CW_DEV_SUFFIX	:=
+CW_SHIP_CFLAG	:=	-DCW_SHIP_RELEASE=1
 endif
 # CW_ALLOW_STOCK_LIBOGC=1 (sidecar gate above): rename the artifact so a stock-libogc
 # build (CI-artifact/PC-smoke-test only, not hardware-proof) can never collide with, or
@@ -139,7 +141,7 @@ endif
 SOURCES		:=	source source/block source/entity source/graphics source/network source/game source/game/gui source/game/achievements source/game/stats source/platform source/item source/item/items source/worldgen source/cNBT source/lodepng source/parson
 DATA		:=
 TEXTURES	:=	textures
-INCLUDES	:=	source third_party
+INCLUDES	:=	source third_party tools/wii_stage_server/source
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -155,6 +157,37 @@ INCLUDES	:=	source third_party
 # Two different same-day dirty hardware candidates must never share an F3 ID.
 CW_GIT_HASH	:=	$(shell sh tools/worktree-stamp.sh 2>/dev/null || echo nogit)
 CW_BUILD_DATE	:=	$(shell date +%m.%d)
+CW_MAKEFILE_DIR	:=	$(dir $(abspath $(firstword $(MAKEFILE_LIST))))
+CW_SQ		:=	'
+CW_SQ_ESC	:=	'\''
+define CW_NL
+
+
+endef
+# Unexport before validation $(shell ...) calls so GNU Make 4.4+ cannot expand
+# recursive CLI overrides while constructing subprocess envp. Empty env vars
+# are treated as unset by ifndef (fall back to file); empty CLI overrides fail closed.
+unexport CW_APP_VERSION CW_APP_RELEASE_SEQ
+ifndef CW_APP_VERSION
+CW_APP_VERSION		:=	$(shell sh "$(CW_MAKEFILE_DIR)tools/read_release_meta.sh" version "$(CW_MAKEFILE_DIR)VERSION" 2>/dev/null)
+CW_APP_VERSION_VALID	:=	$(if $(CW_APP_VERSION),ok,)
+else
+CW_APP_VERSION_VALID	:=	$(if $(findstring $(CW_NL),$(value CW_APP_VERSION)),,$(shell CW_APP_VERSION='$(subst $(CW_SQ),$(CW_SQ_ESC),$(value CW_APP_VERSION))' sh "$(CW_MAKEFILE_DIR)tools/read_release_meta.sh" --check-env version CW_APP_VERSION 2>/dev/null))
+endif
+ifneq ($(CW_APP_VERSION_VALID),ok)
+$(error CW_APP_VERSION ('$(value CW_APP_VERSION)') must be a valid SemVer from $(CW_MAKEFILE_DIR)VERSION)
+endif
+export CW_APP_VERSION
+ifndef CW_APP_RELEASE_SEQ
+CW_APP_RELEASE_SEQ		:=	$(shell sh "$(CW_MAKEFILE_DIR)tools/read_release_meta.sh" release_seq "$(CW_MAKEFILE_DIR)RELEASE_SEQ" 2>/dev/null)
+CW_APP_RELEASE_SEQ_VALID	:=	$(if $(CW_APP_RELEASE_SEQ),ok,)
+else
+CW_APP_RELEASE_SEQ_VALID	:=	$(if $(findstring $(CW_NL),$(value CW_APP_RELEASE_SEQ)),,$(shell CW_APP_RELEASE_SEQ='$(subst $(CW_SQ),$(CW_SQ_ESC),$(value CW_APP_RELEASE_SEQ))' sh "$(CW_MAKEFILE_DIR)tools/read_release_meta.sh" --check-env release_seq CW_APP_RELEASE_SEQ 2>/dev/null))
+endif
+ifneq ($(CW_APP_RELEASE_SEQ_VALID),ok)
+$(error CW_APP_RELEASE_SEQ ('$(value CW_APP_RELEASE_SEQ)') must be a positive integer <= 9007199254740991 from $(CW_MAKEFILE_DIR)RELEASE_SEQ)
+endif
+export CW_APP_RELEASE_SEQ
 
 # FCAVEX_PROFILE_WII_LOW: the Broadway-sized budgets in profile.h -- 2 explosions/tick,
 # 20 random ticks/chunk, and (the most behavior-visible knob) the
@@ -185,8 +218,9 @@ CW_PREFIX_MAP	=	-ffile-prefix-map=$(CW_BUILD_ROOT)=. -fmacro-prefix-map=$(CW_BUI
 # relocations are identical with and without them. Library tables (libogc,
 # newlib, libgcc) are untouched. Wii Makefile only; PC/CMake unaffected.
 CW_NO_UNWIND	=	-fno-asynchronous-unwind-tables -fno-unwind-tables
-CFLAGS		=	-std=c11 -pedantic -Wextra -Wno-unused-parameter $(CW_LTO_CFLAG) $(CW_NO_UNWIND) -O3 -ffp-contract=off -Wall -DNDEBUG -DPLATFORM_WII -DFCAVEX_PROFILE_WII_LOW -DCW_BUILD_ID=\"$(CW_GIT_HASH)_$(CW_BUILD_DATE)$(CW_DEV_SUFFIX)$(CW_TP_SUFFIX)\" $(CW_TP_DEFS) $(EXTRA_DEFS) $(MACHDEP) $(INCLUDE) $(CW_PREFIX_MAP)
+CFLAGS		=	-std=c11 -pedantic -Wextra -Wno-unused-parameter $(CW_LTO_CFLAG) $(CW_SHIP_CFLAG) $(CW_NO_UNWIND) -O3 -ffp-contract=off -Wall -DNDEBUG -DPLATFORM_WII -DFCAVEX_PROFILE_WII_LOW -DCW_BUILD_ID=\"$(CW_GIT_HASH)_$(CW_BUILD_DATE)$(CW_DEV_SUFFIX)$(CW_TP_SUFFIX)\" -DCW_APP_VERSION=\"$(CW_APP_VERSION)\" -DCW_APP_RELEASE_SEQ=$(CW_APP_RELEASE_SEQ)ULL $(CW_TP_DEFS) $(EXTRA_DEFS) $(MACHDEP) $(INCLUDE) $(CW_PREFIX_MAP)
 CXXFLAGS	=	$(CFLAGS)
+ASFLAGS		=	$(MACHDEP) $(INCLUDE)
 
 # The objects are GIMPLE (CFLAGS -flto=auto), so LTO codegen happens at LINK
 # time and LTRANS parallelism is decided by the LINK invocation -- without a
@@ -206,7 +240,7 @@ CXXFLAGS	=	$(CFLAGS)
 # dev variants (this LDFLAGS line is shared; only CW_LTO_LDFLAG differs
 # between them) since the dev build, though LTO-off today, should not
 # silently regress this guard if that ever changes.
-LTO_JOBS	?=	$(shell nproc 2>/dev/null || echo 4)
+LTO_JOBS	?=	4
 # P04: gate native pathname resolution and reuse the selected FatFs world cwd.
 # Keep public rmdir wrapped too: its SDK-local _rmdir_r branch bypasses --wrap.
 CW_SAVE_PATH_WRAP = -Wl,--wrap=fatInitDefault,--wrap=_open_r,--wrap=_stat_r,--wrap=_unlink_r,--wrap=_rename_r,--wrap=_rmdir_r,--wrap=rmdir,--wrap=mkdir,--wrap=opendir,--wrap=chdir
@@ -235,6 +269,7 @@ ifneq ($(BUILD),$(notdir $(CURDIR)))
 export OUTPUT	:=	$(CURDIR)/$(TARGET)
 
 export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
+					$(CURDIR)/tools/wii_stage_server/source \
 					$(foreach dir,$(DATA),$(CURDIR)/$(dir)) \
 					$(foreach dir,$(TEXTURES),$(CURDIR)/$(dir))
 
@@ -244,10 +279,10 @@ export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 #---------------------------------------------------------------------------------
 # automatically build a list of object files for our project
 #---------------------------------------------------------------------------------
-CFILES		:=	$(filter-out $(CW_TP_EXCLUDE),$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c))))
+CFILES		:=	$(filter-out $(CW_TP_EXCLUDE),$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))) dol_runprep.c dol_launch.c
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 sFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
-SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.S)))
+SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.S))) dol_loader_stub.S
 BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
 SCFFILES	:=	$(foreach dir,$(TEXTURES),$(notdir $(wildcard $(dir)/*.scf)))
 TPLFILES	:=	$(SCFFILES:.scf=.tpl)
@@ -300,7 +335,7 @@ $(BUILD):
 # Fast-iteration Wii build: re-enter this Makefile with CW_DEV=1 (see the
 # variant block at the top). Produces CaveWii_v2-dev.dol from build-dev/.
 dev:
-	@$(MAKE) --no-print-directory CW_DEV=1 $(patsubst build%,build-dev%,$(BUILD))
+	@$(MAKE) --no-print-directory CW_DEV=1 $(if $(filter build-dev%,$(BUILD)),$(BUILD),$(patsubst build%,build-dev%,$(BUILD)))
 
 #---------------------------------------------------------------------------------
 # Removes BOTH variants regardless of which one this invocation selected.
@@ -408,6 +443,30 @@ endif
 endif
 	$(SILENTMSG) output ... $(notdir $@)
 	$(SILENTCMD)elf2dol $< $@
+ifeq ($(CW_TEST_PROFILES),0)
+	@READELF="$(DEVKITPPC)/bin/powerpc-eabi-readelf"; \
+	if [ ! -x "$$READELF" ]; then \
+		echo "ota-rig-gate: FAIL -- readelf not found at $$READELF (cannot certify CW_TEST_PROFILES=0 $(notdir $<))"; \
+		mv -f "$@" "$(OUTPUT)-REFUSED-otarig.dol"; \
+		exit 1; \
+	fi; \
+	SYMS="$$("$$READELF" -sW "$<")" || { \
+		echo "ota-rig-gate: FAIL -- readelf failed on $(notdir $<)"; \
+		mv -f "$@" "$(OUTPUT)-REFUSED-otarig.dol"; \
+		exit 1; \
+	}; \
+	if printf '%s\n' "$$SYMS" | grep -E 'update_check_net_(set|clear)_rig_pubkey|\bs_rig_pubkey(_set)?(\.lto_priv\.[0-9]+)?\b' >/dev/null; then \
+		echo "ota-rig-gate: FAIL -- OTA rig pubkey override symbol linked into CW_TEST_PROFILES=0 shipping $(notdir $<)"; \
+		mv -f "$@" "$(OUTPUT)-REFUSED-otarig.dol"; \
+		exit 1; \
+	fi; \
+	if grep -aFq -- "--cw-ota-test-key" "$@" || grep -aFq -- "--cw-ota-auto-apply" "$@"; then \
+		echo "ota-rig-gate: FAIL -- OTA rig flag string found in CW_TEST_PROFILES=0 shipping $(notdir $@)"; \
+		mv -f "$@" "$(OUTPUT)-REFUSED-otarig.dol"; \
+		exit 1; \
+	fi; \
+	echo "ota-rig-gate: OK -- no OTA rig key override in CW_TEST_PROFILES=0 $(notdir $@)"
+endif
 $(OUTPUT).elf: $(OFILES)
 
 #---------------------------------------------------------------------------------

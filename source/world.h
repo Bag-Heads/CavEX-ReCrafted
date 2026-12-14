@@ -334,6 +334,9 @@ bool world_local_shared_capacity_mem1_need(uint32_t columns, uint32_t* out);
  * ((columns + 1) x COLUMN_HEIGHT shells; 0 for 0 columns). */
 uint32_t world_local_shared_capacity_shells(uint32_t columns);
 uint32_t world_local_shared_capacity_shell_charge(void);
+/* PORTAL-F1: the need's dictionary-index part (always charged: a refilled
+ * world regrows its index); 0 for 0 columns. */
+uint32_t world_local_shared_capacity_index_charge(uint32_t columns);
 bool world_build_full_section(struct world* w, w_coord_t x, w_coord_t z,
 							  const uint8_t* ids, const uint8_t* metadata,
 							  const uint8_t* lighting_sky,
@@ -393,22 +396,27 @@ void world_update_lod(struct world* w);
 // camera stay full-detail; beyond it they render the far-ring surface skin.
 void world_lod_set_near_radius(int chunks);
 int world_lod_near_radius(void);
-/* Split render reach in chunks (0 = off); see world.c s_split_render_reach. */
+/* Split render reach in chunks (0 = off); see world.c s_split_render_reach.
+ * When split.far_view_distance > split.server_view_radius, pass the effective
+ * split far reach here: world_update_lod_views keeps dist <= reach active
+ * (lod=0 within near_radius for full sections, lod=1 for synthetic is_far_lod
+ * sections and outer rings up to reach) and demotes dist > reach to lod=2;
+ * world_anchor_status tracks far rings up to reach without excluding them. */
 void world_set_split_render_reach(int chunks);
 int world_split_render_reach(void);
 /* Effective server load radius mirror (0 = unset -> MAX_VIEW_DISTANCE). */
 void world_set_server_view_radius(int chunks);
 int world_server_view_radius(void);
 
-// S2 far-storage compression (docs/stage2_lod_plan_2026-09-03.md S2). Config
-// "lod.far_storage" ("voxel" default -- byte-identical to pre-S2 behaviour;
-// "skin" -- world_build_far_section skips the per-cell voxel fill and each
-// far chunk shell is allocated via chunk_alloc_far_skin/chunk_init_far_skin
-// instead, see chunk.h's struct far_column_skin design comment). Read once at
-// startup like world_lod_set_near_radius; never touched by the mesher itself.
+// S2/M3 far-storage compression (docs/stage2_lod_plan_2026-09-03.md S2). Config
+// "lod.far_storage" ("skin" default -- world_build_far_section skips the
+// per-cell voxel fill and shares ONE ref-counted MEM2 struct far_column_skin
+// across all cy_lo..cy_hi Y-slices of a column, 0 B MEM1 for skin data;
+// "voxel" -- real 10 KB per-slice block buffers). Read once at startup like
+// world_lod_set_near_radius; never touched by the mesher itself.
 enum world_far_storage {
-	WORLD_FAR_STORAGE_VOXEL = 0, // faithful default: real per-cell block buffers
-	WORLD_FAR_STORAGE_SKIN = 1,  // T2: synthesize cells from the column skin
+	WORLD_FAR_STORAGE_VOXEL = 0, // real per-cell 10 KB block buffers
+	WORLD_FAR_STORAGE_SKIN = 1,  // default: shared MEM2 column skin (byte-exact)
 };
 void world_set_far_storage(enum world_far_storage mode);
 enum world_far_storage world_get_far_storage(void);

@@ -581,6 +581,12 @@ void mp_backing_scratch_stats(size_t* in_use, size_t* peak, size_t* capacity);
 // MAIN THREAD ONLY, same contract as every audio_* call.
 void* mem2_audio_region(size_t want, size_t* out_size);
 
+/* Shutdown-only raw MEM2 carve base/size for post-update DOL chainloading
+ * (wii_self_restart.c). Must ONLY be called after all engine subsystems have
+ * shut down and no thread uses mem2_alloc. Returns false on PC or if the
+ * carve was not initialized. */
+bool mem2_relaunch_buffer(void** out_base, size_t* out_size);
+
 // Every region base is 32-byte aligned: GX texture data and the AESND/DSP DMA
 // both require it, and the audio arena's per-sample alignment is only as good as
 // its base (audio_arena_alloc bumps by 32-aligned SIZES, which preserves an

@@ -99,7 +99,10 @@ static enum storage_rc te_restore_map_kind(const struct te_store* st,
 	/* dest[] is int16_t (the flat archive's plan layout): only the first
 	 * INT16_MAX+1 rows are addressable as restore destinations. */
 	int dest_rows = max < 32768 ? max : 32768;
-	uint8_t* used = calloc((size_t)max, 1);
+	if(!p || max <= 0 || dest_rows <= 0 || incoming_max < 0
+	   || incoming_max > dest_rows || dest_rows > 32768)
+		return STORAGE_IO_ERROR;
+	uint8_t* used = calloc((size_t)dest_rows, 1);
 	if(!used)
 		return STORAGE_IO_ERROR;
 	/* Two passes, so "original index when available" holds for EVERY row:

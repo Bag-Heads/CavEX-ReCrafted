@@ -81,6 +81,9 @@ tps_callback client_tps_observe;
 #endif
 
 #define RPC_INBOX_SIZE 16
+#ifndef MAX_OXYGEN
+#define MAX_OXYGEN 300 /* matches server_local_state.h / Beta Entity.maxAir */
+#endif
 
 /* [740c583 RenderGlobal.java:1396] SFX 2000 emits ten directed smoke
  * particles. Called on the render thread, including by the parity test. */
@@ -354,6 +357,8 @@ static void clin_transfer_hold_apply(const struct client_rpc* call) {
 			? viewed.terrain->dimension : gstate.world.dimension;
 		clin_portal_loading_begin(slot, dimension == WORLD_DIM_NETHER
 			? WORLD_DIM_OVERWORLD : WORLD_DIM_NETHER);
+		if(!gstate.players[slot].hud_message_protected)
+			gstate.players[slot].hud_message[0] = '\0';
 		hold->active_id = id;
 		hold->active = true;
 		hold->restore_end_pending = false;
@@ -565,6 +570,12 @@ bool clin_guest_respawn_handoff(unsigned slot, uint32_t generation,
 	body->world = target_world;
 	if(inserted)
 		dict_entity_erase(clin_entities_of_slot((unsigned)source_slot), body->id);
+	gstate.players[1].oxygen = MAX_OXYGEN;
+	gstate.players[1].in_water = false;
+	gstate.players[1].digging.active = false;
+	body->data.local_player.jump_ticks = 0;
+	minecart_ride_client_state_reset(&gstate.players[1].ride, NULL, false);
+	gstate.players[1].player_sync.state_sneaking = false;
 	return true;
 }
 
@@ -2703,6 +2714,28 @@ bool clin_world_payloads_enabled(void) {
 	return s_world_payloads_enabled;
 }
 
+static bool clin_ptime_is_zero(ptime_t t) {
+	static const ptime_t zero = {0};
+	return memcmp(&t, &zero, sizeof(t)) == 0;
+}
+
+static void clin_seed_slot_clock_from(unsigned dst_slot, unsigned src_slot) {
+	if(dst_slot == src_slot || dst_slot >= CLIENT_CTX_SLOT_COUNT
+	   || src_slot >= CLIENT_CTX_SLOT_COUNT)
+		return;
+	struct clin_clock_ref src = clin_clock_of_slot(src_slot);
+	struct clin_clock_ref dst = clin_clock_of_slot(dst_slot);
+	*dst.world_time = *src.world_time;
+	*dst.world_time_start = clin_ptime_is_zero(*src.world_time_start)
+		? time_get() : *src.world_time_start;
+	*dst.raining = *src.raining;
+	*dst.thundering = *src.thundering;
+	*dst.rain_strength = *src.rain_strength;
+	*dst.thunder_strength = *src.thunder_strength;
+	*dst.prev_rain_strength = *src.prev_rain_strength;
+	*dst.prev_thunder_strength = *src.prev_thunder_strength;
+}
+
 bool clin_world_payloads_set_enabled(bool enabled) {
 	if(enabled == s_world_payloads_enabled)
 		return true;
@@ -2728,6 +2761,18 @@ bool clin_world_payloads_set_enabled(bool enabled) {
 			free(p);
 			return false;
 		}
+		/* Seed the extra slot's clock from the primary clock so a newly
+		 * opened secondary world never interpolates against world_time_start
+		 * == 0 (raw system uptime). */
+		p->clock.world_time = gstate.world_time;
+		p->clock.world_time_start = clin_ptime_is_zero(gstate.world_time_start)
+			? time_get() : gstate.world_time_start;
+		p->clock.raining = gstate.weather_raining;
+		p->clock.thundering = gstate.weather_thundering;
+		p->clock.rain_strength = gstate.weather_rain_strength;
+		p->clock.thunder_strength = gstate.weather_thunder_strength;
+		p->clock.prev_rain_strength = gstate.weather_prev_rain_strength;
+		p->clock.prev_thunder_strength = gstate.weather_prev_thunder_strength;
 		s_extra_payload = p;
 	} else {
 		struct clin_extra_payload* p = s_extra_payload;
@@ -2985,6 +3030,11 @@ static void clin_guest_world_installed(unsigned slot, int dimension) {
 	struct world* terrain = clin_world_of_slot(slot);
 	terrain->dimension = dimension;
 	terrain->lease_owner = clin_lease_owner_for(slot);
+	/* Keep a freshly installed non-primary world in lockstep with the live
+	 * primary day/weather clock until the server's stamped TIME/WEATHER RPCs
+	 * arrive (prevents stale/zero world_time_start jumps across dimension
+	 * hops in split-screen). */
+	clin_seed_slot_clock_from(slot, s_world_payload_slot);
 	s_payload_install_failures[slot] = 0;
 	s_payload_ready[slot] = true;
 }
@@ -3265,6 +3315,9 @@ static void clin_guest_reset_accepted(unsigned slot, uint32_t gen,
 		s_guest_reset_applied.slot = slot;
 		s_guest_reset_applied.gen = gen;
 	}
+	if(clin_transfer_actor_held(1)
+	   && !gstate.players[1].hud_message_protected)
+		gstate.players[1].hud_message[0] = '\0';
 }
 
 static void clin_guest_world_reset(const struct client_rpc* call) {
@@ -3477,8 +3530,15 @@ bool clin_world_payload_memory(unsigned slot,
 	const struct world* w = clin_world_of_slot(slot);
 	out->need_class_mem1 = out->terrain.dict_bytes + out->terrain.chunks
 		* (sizeof(struct chunk) + align + sizeof(void*) + CHUNK_GUARD);
-	for(unsigned v = 0; v < WORLD_RENDER_VIEWS; v++)
+	/* PORTAL-F1: the dictionary data buffer only (world_memory_usage's
+	 * dict_bytes = index + data) and, below, the render lists */
+	out->need_class_tables = w->sections->data
+		? (size_t)w->sections->freelist_cap * sizeof(*w->sections->data) : 0;
+	for(unsigned v = 0; v < WORLD_RENDER_VIEWS; v++) {
 		out->need_class_mem1 += w->render_views[v].capacity * sizeof(struct chunk*);
+		out->need_class_tables
+			+= w->render_views[v].capacity * sizeof(struct chunk*);
+	}
 	return true;
 }
 
@@ -3776,6 +3836,16 @@ static enum clin_guest_install clin_guest_body_install_here(
 	body->orient[0] = body->orient_old[0] = guest->camera.rx;
 	body->orient[1] = body->orient_old[1] = guest->camera.ry;
 	guest->local_player = body;
+	guest->oxygen = call->payload.local_guest.oxygen;
+	if(CW_WORLD->sections->index) {
+		struct block_data eye = world_get_block(
+			CW_WORLD, floorf(guest->camera.x),
+			floorf(guest->camera.y + 0.1F), floorf(guest->camera.z));
+		guest->in_water = eye.type == BLOCK_WATER_FLOW
+			|| eye.type == BLOCK_WATER_STILL;
+	} else {
+		guest->in_water = false;
+	}
 	/* split-dimensions-plan-0924/C2b: a body installed by a RETRIED
 	 * GAMEPLAY_READY (the first install refused above or in
 	 * clin_entity_spawn_alloc) takes the fire state the guest route already
@@ -3983,6 +4053,21 @@ static void clin_host_respawn_status(const struct client_rpc* call) {
 	const int result=call->payload.host_respawn.result;
 	if(call->payload.host_respawn.owner!=0
 	   ||call->payload.host_respawn.generation!=0||!host->local_player)return;
+	if(result==HOST_RESPAWN_HINT) {
+		/* RESPAWN-SPEEDUPS (B): local split-screen only; inert online */
+		if(gstate.remote_session||epoch||host->host_respawn_loading)return;
+		host->respawn_hint_valid=true;
+		host->respawn_hint_x=call->payload.host_respawn.x;
+		host->respawn_hint_z=call->payload.host_respawn.z;
+		host->respawn_hint_world_slot=call->payload.host_respawn.hint_world_slot;
+		host->respawn_hint_world_generation
+			=call->payload.host_respawn.hint_world_generation;
+		host->respawn_hint_dimension=(int8_t)WORLD_DIM_OVERWORLD;
+		/* r3 (Astra r2 #1): bound to the split ownership it arrived under */
+		host->respawn_hint_guest_generation=gstate.players[1].local_generation;
+		host->respawn_hint_guest_ticket=gstate.players[1].local_ticket;
+		return;
+	}
 	if(result==HOST_RESPAWN_RETRY||result==HOST_RESPAWN_TERMINAL) {
 		if(!host->respawn_request_observation_pending
 		   ||host->local_player->health>0
@@ -4009,6 +4094,8 @@ static void clin_host_respawn_status(const struct client_rpc* call) {
 		host->host_respawn_x=call->payload.host_respawn.x;
 		host->host_respawn_y=call->payload.host_respawn.y;
 		host->host_respawn_z=call->payload.host_respawn.z;
+		client_session_respawn_hint_resolve(host,host->host_respawn_x,
+			host->host_respawn_z,true);
 		host->host_respawn_correction_installed=false;
 		host->host_respawn_ack_send_pending=false;
 		host->host_respawn_awaiting_commit=false;
@@ -4042,6 +4129,12 @@ static void clin_host_respawn_status(const struct client_rpc* call) {
 		host->host_respawn_awaiting_commit=false;
 		host->host_respawn_render_camera_frozen=false;
 		host->respawn_failure=RESPAWN_FAILURE_NONE;
+		host->oxygen = MAX_OXYGEN;
+		host->in_water = false;
+		host->digging.active = false;
+		host->local_player->data.local_player.jump_ticks = 0;
+		minecart_ride_client_state_reset(&host->ride, NULL, false);
+		host->player_sync.state_sneaking = false;
 		client_session_respawn_timing_alive(host); /* RESPAWN-TIMING */
 	}
 }
@@ -4490,6 +4583,9 @@ static void clin_process_observed(struct client_rpc* call) {
 			   && call->payload.world_reset.local_entity != 0
 			   && CW_WORLD->dimension != call->payload.world_reset.dimension)
 				clin_portal_loading_begin(0, call->payload.world_reset.dimension);
+			if(!gstate.remote_session && clin_transfer_actor_held(0)
+			   && !gstate.players[0].hud_message_protected)
+				gstate.players[0].hud_message[0] = '\0';
 			/* Only an accepted reset ends the host credit lifetime. A
 			 * superseded reset above leaves every live credit owned. */
 			svin_credit_host_lifetime_bump();
@@ -8376,6 +8472,42 @@ bool clin_rpc_send_local(const struct client_rpc* call, unsigned recipient,
 	}
 	default: return false; /* Pooled pointer payloads must never enter this route. */
 	}
+}
+
+static uint32_t s_rpc_disposable_dropped; /* atomic: read by telemetry/tests */
+uint32_t clin_rpc_disposable_dropped(void) {
+	return __atomic_load_n(&s_rpc_disposable_dropped, __ATOMIC_RELAXED);
+}
+bool clin_rpc_send_disposable(const struct client_rpc* call, unsigned recipient,
+	uint64_t generation) {
+	if(!call)
+		return false;
+	const bool guest_hint = call->type == CRPC_LOCAL_GUEST && recipient == 1
+		&& generation && call->payload.local_guest.owner == 1
+		&& call->payload.local_guest.generation == generation
+		&& call->payload.local_guest.result == LOCAL_GUEST_RESPAWN_HINT;
+	const bool host_hint = call->type == CRPC_HOST_RESPAWN && recipient == 0
+		&& !generation && call->payload.host_respawn.owner == 0
+		&& call->payload.host_respawn.result == HOST_RESPAWN_HINT;
+	if(!guest_hint && !host_hint)
+		return false;
+	struct client_rpc* empty = NULL;
+	/* clin_rpc_headroom flushes what is pending first (order) and is true
+	 * only when nothing is left pending and that many tokens are free */
+	if(clin_server_publication_stopped() || s_rpc_batch_reserved
+	   || !clin_rpc_headroom(CLIN_RPC_DISPOSABLE_MARGIN + 1)
+	   || !tchannel_receive(&clin_empty_msg, (void**)&empty, false)) {
+		__atomic_add_fetch(&s_rpc_disposable_dropped, 1, __ATOMIC_RELAXED);
+		return false;
+	}
+	if(client_settle_observe)
+		clin_settle_rpc(SET_SEND_BEGIN, (struct client_rpc*)call, NULL);
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	if(s_test_rpc_observer)
+		s_test_rpc_observer(call, s_test_rpc_observer_user);
+#endif
+	clin_rpc_deliver(call, generation, empty);
+	return true;
 }
 
 bool clin_try_rpc_send_local(const struct client_rpc* call, unsigned recipient,

@@ -47,6 +47,7 @@
 #include "texture_decode.h"
 #include "png_write.h" /* LODEPNG-ENCODER-SWEEP: the checked PNG encoder */
 #include "texture_mip.h" /* SEASONAL leaf lights: which sampler the atlas gets */
+#include "beta_import_season.h" /* read-only holiday fallback for Beta imports */
 #include "player_skin.h"
 #include "thread.h"
 #include "../game/gui/backdrop_bake.h" /* BACKDROP_BAKE_* recipe/output constants only */
@@ -733,6 +734,56 @@ const char* tex_player_skin_dir(char* buf, size_t cap) {
 #endif
 }
 
+const char* tex_player_skin_extra_dir(char* buf, size_t cap) {
+#ifdef PLATFORM_WII
+	if(buf && cap) {
+		int n = snprintf(buf, cap, "%s/%s", storage_root(),
+						 PLAYER_SKIN_EXTRA_DIR);
+		if(n > 0 && (size_t)n < cap)
+			return buf;
+	}
+	return PLAYER_SKIN_EXTRA_DIR;
+#else
+	(void)buf;
+	(void)cap;
+	return PLAYER_SKIN_EXTRA_DIR;
+#endif
+}
+
+bool tex_player_skin_resolve(const char* file, char* out, size_t cap) {
+	if(!out || !cap || !player_skin_name_ok(file)) {
+		if(out && cap)
+			out[0] = '\0';
+		return false;
+	}
+	char dir[128];
+	const char* primary = tex_player_skin_dir(dir, sizeof(dir));
+	int n = snprintf(out, cap, "%s/%s", primary, file);
+	if(n <= 0 || (size_t)n >= cap) {
+		out[0] = '\0';
+		return false;
+	}
+	struct stat st;
+	if(stat(out, &st) == 0 && S_ISREG(st.st_mode))
+		return true;
+	char extra_dir[128];
+	const char* extra = tex_player_skin_extra_dir(extra_dir, sizeof(extra_dir));
+	if(extra && extra[0] && strcmp(extra, primary) != 0) {
+		char alt[PLAYER_SKIN_NAME_CAP + 128];
+		int m = snprintf(alt, sizeof(alt), "%s/%s", extra, file);
+		if(m > 0 && (size_t)m < sizeof(alt)
+		   && stat(alt, &st) == 0 && S_ISREG(st.st_mode)) {
+			if((size_t)m >= cap) {
+				out[0] = '\0';
+				return false;
+			}
+			memcpy(out, alt, (size_t)m + 1);
+			return true;
+		}
+	}
+	return true;
+}
+
 /* The frame in flight may still sample the slot being replaced: the same
  * GX fence tex_init takes (tex_init_pre), then the fog rebind it ends with. */
 static void skin_fence_end(void) {
@@ -740,14 +791,12 @@ static void skin_fence_end(void) {
 		tex_init_post();
 }
 
-/* One bounded decode of skins/<file> (64x32 RGBA8, caller frees), or NULL. */
+/* One bounded decode of a resolved skin file (64x32 RGBA8, caller frees), or NULL. */
 static uint8_t* skin_decode(const char* file, enum player_skin_status* why) {
 	*why = PLAYER_SKIN_MISSING;
-	if(!player_skin_name_ok(file))
+	char path[PLAYER_SKIN_NAME_CAP + 128];
+	if(!tex_player_skin_resolve(file, path, sizeof(path)))
 		return NULL;
-	char dir[64], path[PLAYER_SKIN_NAME_CAP + 64];
-	snprintf(path, sizeof(path), "%s/%s", tex_player_skin_dir(dir, sizeof(dir)),
-			 file);
 	return player_skin_read(path, why);
 }
 
@@ -1481,17 +1530,11 @@ static void item_needle_view_of(unsigned viewport,
 	out->player = gstate.players[viewport].local_player;
 	out->has_target
 		= game_state_client_entities_active(&gstate) && out->player != NULL;
-	if(viewport == 0) {
-		out->is_nether = gstate.world.dimension == WORLD_DIM_NETHER;
-		if(out->has_target)
-			out->celestial_angle = item_needle_celestial(daytime_get_time());
-		return;
-	}
 	struct clin_view_world scope;
 	if(clin_world_view_enter(viewport, &scope)) {
 		out->is_nether = scope.dimension == WORLD_DIM_NETHER;
-		// R7: the SAME units as viewport 0 -- daytime_get_time()'s fractional
-		// tick expression over this view's clock (clin_frame_daytime returns a
+		// R7: the SAME units as daytime_get_time()'s fractional tick
+		// expression over this view's clock (clin_frame_daytime returns a
 		// day FRACTION, which item_needle_celestial would wrap /24000 again).
 		if(out->has_target)
 			out->celestial_angle = item_needle_celestial(
@@ -1786,6 +1829,19 @@ static uint32_t tex_logo_alpha_hash(const uint8_t* img, size_t w, size_t h) {
 	return x;
 }
 
+/* SEASONAL-OVERLAY-GEN (defined below tex_seasonal_refresh). */
+static uint8_t* tex_seasonal_whole(const char* root, const char* filename,
+								   const char* sub, size_t width, size_t height);
+static bool tex_seasonal_whole_present(const char* root, const char* sub,
+									   size_t width, size_t height);
+static bool tex_seasonal_beta_whole_available(const char* root, const char* sub);
+static bool tex_seasonal_beta_whole_fallback(const char* root,
+											 const char* filename,
+											 const char* sub, uint8_t** img_io,
+											 size_t width, size_t height);
+static void tex_seasonal_tiles(const char* root, const char* sub,
+							   uint8_t* image, size_t width, size_t height);
+
 /* EASTER-TEXTURES r2: does the selected pack ship ANY seasonal mob skin for
  * the snapshot season? Asked once per tex_init (cached until the next
  * tex_seasonal_refresh); read-only fopen probes of the rows' own paths. */
@@ -1810,16 +1866,15 @@ static bool tex_pack_seasonal_mob_set(const char* pack_root) {
 		}
 		string_clear(path);
 	}
+	for(size_t k = 0; dir && k < sizeof mobs / sizeof mobs[0] && !s_pack_mob_set; k++) {
+		const char* sub = NULL;
+		if(seasonal_resource(mobs[k], &sub) != SEASONAL_RES_WHOLE || !sub)
+			continue;
+		if(tex_seasonal_beta_whole_available(pack_root, sub))
+			s_pack_mob_set = 1;
+	}
 	return s_pack_mob_set != 0;
 }
-
-/* SEASONAL-OVERLAY-GEN (defined below tex_seasonal_refresh). */
-static uint8_t* tex_seasonal_whole(const char* root, const char* filename,
-								   const char* sub, size_t width, size_t height);
-static bool tex_seasonal_whole_present(const char* root, const char* sub,
-									   size_t width, size_t height);
-static void tex_seasonal_tiles(const char* root, const char* sub,
-							   uint8_t* image, size_t width, size_t height);
 
 static uint8_t* tex_read_impl(const char* filename, size_t* width,
 								   size_t* height, enum tex_read_kind kind,
@@ -1891,15 +1946,20 @@ static uint8_t* tex_read_impl(const char* filename, size_t* width,
 		 * body under a Beta-pack bow fur). Only a pack with no seasonal mob
 		 * file at all gets the bundled seasonal skins over its bundled
 		 * fallback (the source-root rule, unchanged). Same size check. */
+		bool pack_whole_file = false;
 		const char* seas_root = candidates[k];
 		if(accepted && seas_kind == SEASONAL_RES_WHOLE && !shared_controls
 		   && count > 1 && seasonal_resource_pack_override(filename)
-		   && tex_pack_seasonal_mob_set(candidates[0]))
-			seas_root = tex_seasonal_whole_present(candidates[0], seas_sub, w, h)
+		   && tex_pack_seasonal_mob_set(candidates[0])) {
+			pack_whole_file = tex_seasonal_whole_present(candidates[0], seas_sub, w, h);
+			seas_root = (pack_whole_file
+						 || tex_seasonal_beta_whole_available(candidates[0], seas_sub))
 				? candidates[0] : NULL;
+		} else if(accepted && seas_kind == SEASONAL_RES_WHOLE && seas_root) {
+			pack_whole_file = tex_seasonal_whole_present(seas_root, seas_sub, w, h);
+		}
 		if(accepted && seas_kind == SEASONAL_RES_WHOLE && seas_root
-		   && (seas_root != candidates[k]
-			   || tex_seasonal_whole_present(candidates[k], seas_sub, w, h))) {
+		   && pack_whole_file) {
 			size_t bw = w, bh = h;
 			free(img);
 			img = tex_seasonal_whole(seas_root, filename, seas_sub, bw, bh);
@@ -1914,6 +1974,23 @@ static uint8_t* tex_read_impl(const char* filename, size_t* width,
 			tex_load_service();
 			accepted = img && w == bw && h == bh
 				&& tex_source_dimensions_valid(kind, w, h, type);
+		} else if(accepted && seas_kind == SEASONAL_RES_WHOLE && !shared_controls
+				  && seas_root && tex_seasonal_beta_whole_available(seas_root, seas_sub)) {
+			size_t bw = w, bh = h;
+			if(tex_seasonal_beta_whole_fallback(seas_root, filename, seas_sub,
+												&img, bw, bh)) {
+				if(img) {
+					string_clear(tmp);
+					*width = bw;
+					*height = bh;
+					return img;
+				}
+				img = tex_png_decode32_bounded(
+					string_get_cstr(tmp), 1024, 1024, &w, &h, &decode_status);
+				tex_load_service();
+				accepted = img && w == bw && h == bh
+					&& tex_source_dimensions_valid(kind, w, h, type);
+			}
 		}
 		string_clear(tmp);
 		if(accepted) {
@@ -2165,8 +2242,9 @@ static size_t seas_idat_size(size_t w, size_t h, unsigned bpp, bool adam7) {
  * held would pass the ceiling. A whole image is decoded INSTEAD of its
  * normal file (which was freed first), so its peak is recorded apart
  * (whole_decoder_peak_bytes): it replaces the parent's own decode. */
-static uint8_t* seas_decode_exact(const char* path, size_t w, size_t h,
-								  bool beside, const char** why) {
+static uint8_t* seas_decode_exact_checked(const char* path, size_t w, size_t h,
+										  bool beside, const char* expected_sha256,
+										  const char** why) {
 	uint8_t* enc = NULL;
 	size_t n = 0;
 	size_t cap = seasonal_encoded_cap(w, h);
@@ -2192,6 +2270,11 @@ static uint8_t* seas_decode_exact(const char* path, size_t w, size_t h,
 	}
 	if(beside && s_seas_live + n > s_seas_stats.decoder_peak_bytes)
 		s_seas_stats.decoder_peak_bytes = s_seas_live + n;
+	if(expected_sha256 && !bi_season_fb_sha256_ok(enc, n, expected_sha256)) {
+		free(enc);
+		*why = "not the approved layer";
+		return NULL;
+	}
 	if(!seas_png_screen(enc, n)) {
 		free(enc);
 		*why = "not a plain PNG (bad chunk list, ICC, EXIF or compressed text)";
@@ -2263,6 +2346,393 @@ static uint8_t* seas_decode_exact(const char* path, size_t w, size_t h,
 	}
 	tex_load_service();
 	return img;
+}
+
+static uint8_t* seas_decode_exact(const char* path, size_t w, size_t h,
+								  bool beside, const char** why) {
+	return seas_decode_exact_checked(path, w, h, beside, NULL, why);
+}
+
+/* ---- Read-only holiday fallback for upgraded (0.1.0-0.1.2) & PC Beta packs ----
+ * Combines the pack's own Beta PNGs with our shipped CC0 layers under
+ * <bundled>/seasonal/beta-layers/ in memory (zero disk writes, zero Mojang art,
+ * strictly bounded by SEAS_TRANSIENT_CEILING). Never runs on non-Beta packs or
+ * packs that already ship <root>/seasonal/<season_dir>. */
+static int s_beta_fb_state = -1; /* -1 = unprobed, 0 = no, 1 = yes */
+static char s_beta_fb_root[256];
+static char s_beta_layers_root[256];
+
+static const char* tex_beta_seasonal_layers(const char* root) {
+	if(!root || !root[0] || strcmp(root, TEX_DEFAULT_PACK) == 0)
+		return NULL;
+	if(s_beta_fb_state < 0 || strcmp(s_beta_fb_root, root) != 0) {
+		snprintf(s_beta_fb_root, sizeof(s_beta_fb_root), "%s", root);
+		s_beta_layers_root[0] = '\0';
+		s_beta_fb_state = 0;
+		if(bi_pack_needs_season_fallback(root)) {
+			const char* roots[2];
+			size_t n = tex_bundled_roots(roots, 2);
+			for(size_t k = 0; k < n; k++) {
+				char probe[384];
+				int nw = snprintf(probe, sizeof(probe), "%s/seasonal/beta-layers",
+								  roots[k]);
+				struct stat st;
+				if(nw > 0 && (size_t)nw < sizeof(probe) && stat(probe, &st) == 0
+				   && S_ISDIR(st.st_mode)) {
+					int ns = snprintf(s_beta_layers_root,
+									  sizeof(s_beta_layers_root), "%s/seasonal",
+									  roots[k]);
+					if(ns > 0 && (size_t)ns < sizeof(s_beta_layers_root))
+						s_beta_fb_state = 1;
+					break;
+				}
+			}
+		}
+	}
+	return s_beta_fb_state == 1 ? s_beta_layers_root : NULL;
+}
+
+static bool tex_seasonal_dir_absent(const char* root, const char* dir) {
+	if(!root || !dir)
+		return false;
+	char probe[384];
+	int n = snprintf(probe, sizeof(probe), "%s/seasonal/%s", root, dir);
+	if(n <= 0 || (size_t)n >= sizeof(probe))
+		return false;
+	struct stat st;
+	return stat(probe, &st) != 0;
+}
+
+/* Streaming scanline compositor for 256x256 RGBA8 non-interlaced CC0 art/kz
+ * layers (~782 B encoded): inflates one 1025-byte scanline at a time directly
+ * onto dst_img, holding at most ~40 KiB of zlib state+window beside dst_img
+ * (strictly under the 64 KiB SEAS_TRANSIENT_CEILING). */
+#define SEAS_KZ_ENC_CAP 16384u
+#define SEAS_KZ_ZLIB_BUDGET (44u * 1024u)
+
+struct seas_kz_zbudget {
+	size_t used, limit;
+};
+
+static voidpf seas_kz_zalloc(voidpf opaque, uInt items, uInt size) {
+	struct seas_kz_zbudget* b = opaque;
+	if(!b || size == 0 || items > (b->limit - b->used) / size)
+		return Z_NULL;
+	size_t bytes = (size_t)items * size;
+	void* p = malloc(bytes);
+	if(p)
+		b->used += bytes;
+	return p;
+}
+
+static void seas_kz_zfree(voidpf opaque, voidpf p) {
+	(void)opaque;
+	free(p);
+}
+
+static bool seas_png_unfilter_rgba(uint8_t filter, const uint8_t* raw,
+								   const uint8_t* prev, uint8_t* cur,
+								   size_t row_bytes) {
+	if(filter > 4)
+		return false;
+	for(size_t i = 0; i < row_bytes; i++) {
+		unsigned a = i >= 4 ? cur[i - 4] : 0;
+		unsigned b = prev[i];
+		unsigned c = i >= 4 ? prev[i - 4] : 0;
+		unsigned pred = 0;
+		switch(filter) {
+			case 0: pred = 0; break;
+			case 1: pred = a; break;
+			case 2: pred = b; break;
+			case 3: pred = (a + b) >> 1; break;
+			case 4: {
+				int p = (int)a + (int)b - (int)c;
+				int pa = p >= (int)a ? p - (int)a : (int)a - p;
+				int pb = p >= (int)b ? p - (int)b : (int)b - p;
+				int pc = p >= (int)c ? p - (int)c : (int)c - p;
+				pred = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+				break;
+			}
+		}
+		cur[i] = (uint8_t)((raw[i] + pred) & 0xFFu);
+	}
+	return true;
+}
+
+static bool seas_beta_composite_kz_stream(const char* path,
+										  const char* expected_sha256,
+										  uint8_t* dst_img) {
+	size_t cap = SEAS_KZ_ENC_CAP;
+	size_t room = s_seas_live < SEAS_TRANSIENT_CEILING
+		? SEAS_TRANSIENT_CEILING - s_seas_live : 0;
+	if(cap > room)
+		cap = room;
+	uint8_t* enc = NULL;
+	size_t n = 0;
+	if(seas_read_capped(path, cap, &enc, &n) != SEAS_READ_OK)
+		return false;
+	if((expected_sha256 && !bi_season_fb_sha256_ok(enc, n, expected_sha256))
+	   || !seas_png_screen(enc, n) || n < 33u) {
+		free(enc);
+		return false;
+	}
+	/* IHDR at offset 8 must be 256x256, 8-bit RGBA, non-interlaced. */
+	uint32_t ihdr_len = ((uint32_t)enc[8] << 24) | ((uint32_t)enc[9] << 16)
+		| ((uint32_t)enc[10] << 8) | enc[11];
+	uint32_t pw = ((uint32_t)enc[16] << 24) | ((uint32_t)enc[17] << 16)
+		| ((uint32_t)enc[18] << 8) | enc[19];
+	uint32_t ph = ((uint32_t)enc[20] << 24) | ((uint32_t)enc[21] << 16)
+		| ((uint32_t)enc[22] << 8) | enc[23];
+	if(ihdr_len != 13u || memcmp(enc + 12, "IHDR", 4) != 0 || pw != 256u
+	   || ph != 256u || enc[24] != 8 || enc[25] != 6 || enc[26] != 0
+	   || enc[27] != 0 || enc[28] != 0) {
+		free(enc);
+		return false;
+	}
+	const size_t dec = n + SEAS_KZ_ZLIB_BUDGET;
+	if(s_seas_live + dec > SEAS_TRANSIENT_CEILING) {
+		free(enc);
+		s_seas_stats.ceiling_refusals++;
+		return false;
+	}
+	if(s_seas_live + dec > s_seas_stats.decoder_peak_bytes)
+		s_seas_stats.decoder_peak_bytes = s_seas_live + dec;
+	seas_hold(dec);
+
+	struct seas_kz_zbudget zb = {0, SEAS_KZ_ZLIB_BUDGET};
+	z_stream zs;
+	memset(&zs, 0, sizeof(zs));
+	zs.zalloc = seas_kz_zalloc;
+	zs.zfree = seas_kz_zfree;
+	zs.opaque = &zb;
+	bool ok = inflateInit(&zs) == Z_OK;
+	uint8_t raw_row[1 + 256 * 4];
+	uint8_t prev_row[256 * 4];
+	uint8_t cur_row[256 * 4];
+	memset(prev_row, 0, sizeof(prev_row));
+	zs.next_out = raw_row;
+	zs.avail_out = sizeof(raw_row);
+	unsigned row_y = 0;
+	bool stream_end = false;
+	size_t pos = 8;
+	while(ok && !stream_end && pos + 12 <= n) {
+		uint32_t len = ((uint32_t)enc[pos] << 24) | ((uint32_t)enc[pos + 1] << 16)
+			| ((uint32_t)enc[pos + 2] << 8) | enc[pos + 3];
+		const uint8_t* type = enc + pos + 4;
+		if(len > n - pos - 12) {
+			ok = false;
+			break;
+		}
+		if(memcmp(type, "IDAT", 4) == 0 && len > 0) {
+			zs.next_in = (Bytef*)(enc + pos + 8);
+			zs.avail_in = (uInt)len;
+			while(!stream_end) {
+				int zret = inflate(&zs, Z_NO_FLUSH);
+				if(zret != Z_OK && zret != Z_STREAM_END && zret != Z_BUF_ERROR) {
+					ok = false;
+					break;
+				}
+				if(zs.avail_out == 0) {
+					if(row_y >= 256u
+					   || !seas_png_unfilter_rgba(raw_row[0], raw_row + 1,
+												  prev_row, cur_row, 256u * 4u)) {
+						ok = false;
+						break;
+					}
+					bi_season_fb_over_rgba(dst_img + (size_t)row_y * 256u * 4u,
+										   cur_row, 256u);
+					memcpy(prev_row, cur_row, sizeof(prev_row));
+					row_y++;
+					zs.next_out = raw_row;
+					zs.avail_out = sizeof(raw_row);
+					if(zret == Z_STREAM_END) {
+						stream_end = true;
+						break;
+					}
+					continue;
+				}
+				if(zret == Z_STREAM_END) {
+					stream_end = true;
+					break;
+				}
+				if(zs.avail_in == 0)
+					break;
+			}
+		} else if(memcmp(type, "IEND", 4) == 0) {
+			break;
+		}
+		pos += 12 + (size_t)len;
+	}
+	inflateEnd(&zs);
+	free(enc);
+	seas_drop(dec);
+	tex_load_service();
+	return ok && stream_end && row_y == 256u && zs.avail_out == sizeof(raw_row);
+}
+
+static bool tex_seasonal_beta_whole_available(const char* root, const char* sub) {
+	const char* dir = seasonal_dir_name(seasonal_current());
+	if(!dir || !root || !sub)
+		return false;
+	if(!tex_beta_seasonal_layers(root) || !tex_seasonal_dir_absent(root, dir))
+		return false;
+	struct bi_season_fb_row row;
+	return bi_season_fb_whole_row(dir, sub, &row);
+}
+
+/* Returns true when the fallback acted (replacing or modifying *img_io, or
+ * freeing *img_io to NULL so the caller re-decodes normal). */
+static bool tex_seasonal_beta_whole_fallback(const char* root,
+											 const char* filename,
+											 const char* sub, uint8_t** img_io,
+											 size_t width, size_t height) {
+	const char* dir = seasonal_dir_name(seasonal_current());
+	const char* layers = tex_beta_seasonal_layers(root);
+	if(!dir || !layers || !sub || !img_io || !*img_io
+	   || !tex_seasonal_dir_absent(root, dir))
+		return false;
+	struct bi_season_fb_row row;
+	if(!bi_season_fb_whole_row(dir, sub, &row))
+		return false;
+	if(row.rule == BI_SFB_OWN) {
+		if(!row.layer || width != row.index || height != row.index)
+			return false;
+		string_t path;
+		string_init_printf(path, "%s/%s", layers, row.layer);
+		struct stat st;
+		bool present = stat(string_get_cstr(path), &st) == 0
+			&& S_ISREG(st.st_mode);
+		if(!present) {
+			string_clear(path);
+			return false;
+		}
+		free(*img_io);
+		*img_io = NULL;
+		const char* why = NULL;
+		uint8_t* rep = seas_decode_exact_checked(string_get_cstr(path), width,
+												 height, false, row.sha256,
+												 &why);
+		if(rep) {
+			*img_io = rep;
+			s_seas_stats.whole_applied++;
+			fprintf(stderr, "[seasonal] beta-layers fallback %s replaces %s/%s "
+					"(%zux%zu)\n", string_get_cstr(path), root, filename, width,
+					height);
+		} else if(why) {
+			s_seas_stats.whole_refused++;
+			fprintf(stderr, "[seasonal] beta-layers fallback %s refused (%s): "
+					"normal %s\n", string_get_cstr(path), why, filename);
+		}
+		string_clear(path);
+		return true;
+	}
+	if(row.rule == BI_SFB_CHICK) {
+		if(width != 64u || height != 32u)
+			return false;
+		const size_t scratch = width * height * sizeof(uint32_t);
+		if(s_seas_live + scratch > SEAS_TRANSIENT_CEILING) {
+			s_seas_stats.ceiling_refusals++;
+			return false;
+		}
+		seas_hold(scratch);
+		bool ok = bi_season_fb_apply_chick(*img_io, (unsigned)width,
+										   (unsigned)height);
+		seas_drop(scratch);
+		if(ok) {
+			s_seas_stats.whole_applied++;
+			fprintf(stderr, "[seasonal] beta-layers fallback chick tint on %s/%s\n",
+					root, filename);
+		}
+		return ok;
+	}
+	if(row.rule == BI_SFB_OVER && row.layer) {
+		string_t path;
+		string_init_printf(path, "%s/%s", layers, row.layer);
+		if(width == 64u && height == 32u) {
+			const char* why = NULL;
+			uint8_t* lay = seas_decode_exact_checked(string_get_cstr(path),
+													 width, height, true,
+													 row.sha256, &why);
+			if(lay) {
+				bi_season_fb_over_rgba(*img_io, lay, width * height);
+				free(lay);
+				seas_drop(width * height * 4u);
+				s_seas_stats.whole_applied++;
+				fprintf(stderr, "[seasonal] beta-layers fallback %s over %s/%s\n",
+						string_get_cstr(path), root, filename);
+				string_clear(path);
+				return true;
+			}
+			if(why)
+				s_seas_stats.whole_refused++;
+		} else if(width == 256u && height == 256u
+				  && strcmp(sub, "art/kz.png") == 0) {
+			if(seas_beta_composite_kz_stream(string_get_cstr(path), row.sha256,
+											 *img_io)) {
+				s_seas_stats.whole_applied++;
+				fprintf(stderr, "[seasonal] beta-layers streaming fallback %s "
+						"over %s/%s\n", string_get_cstr(path), root, filename);
+				string_clear(path);
+				return true;
+			}
+		}
+		string_clear(path);
+	}
+	return false;
+}
+
+static void tex_seasonal_beta_tiles_fallback(const char* root, const char* dir,
+											 const char* sub, uint8_t* image,
+											 size_t width, size_t height) {
+	const char* layers = tex_beta_seasonal_layers(root);
+	if(!layers || width != 256u || height != 256u)
+		return;
+	struct bi_season_fb_row rows[32];
+	size_t n = bi_season_fb_tile_rows(dir, sub, rows, 32);
+	if(n == 0)
+		return;
+	unsigned applied = 0, refused = 0;
+	for(size_t i = 0; i < n;) {
+		size_t j = i + 1;
+		if(rows[i].group)
+			while(j < n && rows[j].group == rows[i].group)
+				j++;
+		enum { MAXG = 8 };
+		uint8_t* lay[MAXG] = {0};
+		bool usable = (j - i) <= MAXG;
+		for(size_t k = i; usable && k < j; k++) {
+			if(!rows[k].layer)
+				continue;
+			string_t p;
+			string_init_printf(p, "%s/%s", layers, rows[k].layer);
+			const char* why = NULL;
+			lay[k - i] = seas_decode_exact_checked(string_get_cstr(p), 16, 16,
+												   true, rows[k].sha256, &why);
+			string_clear(p);
+			if(!lay[k - i])
+				usable = false;
+		}
+		for(size_t k = i; k < j; k++) {
+			if(usable
+			   && bi_season_fb_apply_tile(image, width, height, rows[k].index,
+										  rows[k].rule, lay[k - i]))
+				applied++;
+			else
+				refused++;
+		}
+		for(size_t k = 0; k < MAXG; k++) {
+			if(lay[k]) {
+				seas_drop(16u * 16u * 4u);
+				free(lay[k]);
+			}
+		}
+		i = j;
+	}
+	s_seas_stats.tiles_applied += applied;
+	s_seas_stats.tiles_refused += refused;
+	if(applied || refused)
+		fprintf(stderr, "[seasonal] beta-layers fallback %s/%s: %u tile(s) "
+				"applied, %u refused\n", dir, sub, applied, refused);
 }
 
 /* Round 3 (W5): is there a seasonal file to try at all? Only then is the
@@ -2424,7 +2894,8 @@ static const uint8_t s_leaf_tile[TEX_ATLAS_LEAF_LAYERS] = {52, 53, 132, 133, 0};
  * which frees them right after cutting the block atlas -- a few KiB beside
  * the terrain sheet, counted held until the next refresh (conservative). */
 static void tex_seasonal_leaf_layers_load(const char* root, const char* dir,
-										  size_t side) {
+										  size_t side, const uint8_t* sheet,
+										  size_t sw, size_t sh) {
 	struct tex_atlas_leaf_light* list[TEX_ATLAS_LEAF_LAYERS] = {0};
 	size_t count[TEX_ATLAS_LEAF_LAYERS] = {0};
 	size_t held = 0;
@@ -2477,6 +2948,66 @@ static void tex_seasonal_leaf_layers_load(const char* root, const char* dir,
 				skip = true;
 		}
 		string_clear(path);
+	}
+	if(got == 0 && !skip && side == 16u && sheet && sw == 256u && sh == 256u
+	   && tex_seasonal_dir_absent(root, dir)) {
+		const char* layers = tex_beta_seasonal_layers(root);
+		if(layers) {
+			struct bi_season_fb_row rows[8];
+			size_t nrows = bi_season_fb_tile_rows(dir, "terrain-lights", rows, 8);
+			for(size_t k = 0; k < TEX_ATLAS_LEAF_LAYERS && !skip; k++) {
+				if(!seasonal_light_tile_allowed(seasonal_current(), s_leaf_tile[k]))
+					continue;
+				const struct bi_season_fb_row* r = NULL;
+				for(size_t j = 0; j < nrows; j++)
+					if(rows[j].index == (unsigned)s_leaf_tile[k]) {
+						r = &rows[j];
+						break;
+					}
+				if(!r || !r->layer)
+					continue;
+				string_t path;
+				string_init_printf(path, "%s/%s", layers, r->layer);
+				const char* why = NULL;
+				uint8_t* img = seas_decode_exact_checked(string_get_cstr(path),
+														 16, 16, true, r->sha256,
+														 &why);
+				if(img) {
+					uint8_t masked[16 * 16 * 4];
+					const uint8_t* src = img;
+					if(r->rule == BI_SFB_LIGHTS) {
+						(void)bi_season_fb_mask_lights(sheet, sw, sh, r->index,
+													   img, masked);
+						src = masked;
+					}
+					size_t n = 0;
+					for(size_t i = 0; i < 16u * 16u; i++)
+						n += src[i * 4 + 3] >= 128;
+					if(n > 0 && n <= TEX_ATLAS_LEAF_MAX_LIGHTS) {
+						if((list[k] = malloc(n * sizeof(*list[k])))) {
+							seas_hold(n * sizeof(*list[k]));
+							held += n * sizeof(*list[k]);
+							for(size_t i = 0; i < 16u * 16u; i++)
+								if(src[i * 4 + 3] >= 128) {
+									struct tex_atlas_leaf_light* l
+										= &list[k][count[k]++];
+									l->x = (uint8_t)(i % 16u);
+									l->y = (uint8_t)(i / 16u);
+									l->r = src[i * 4 + 0];
+									l->g = src[i * 4 + 1];
+									l->b = src[i * 4 + 2];
+								}
+							got++;
+						}
+					}
+					free(img);
+					seas_drop(16u * 16u * 4u);
+				} else if(why && !strcmp(why, "over the 64 KiB transient ceiling")) {
+					skip = true;
+				}
+				string_clear(path);
+			}
+		}
 	}
 	if(skip) {
 		for(size_t k = 0; k < TEX_ATLAS_LEAF_LAYERS; k++)
@@ -2557,6 +3088,7 @@ static void tex_seasonal_tiles(const char* root, const char* sub,
 		closedir(d);
 	}
 	tex_load_service();
+	unsigned legacy_before = s_seas_stats.legacy_sets_applied;
 	/* The legacy set only where the new layout has no chest file at all. */
 	if(season == SEASON_CHRISTMAS && terrain) {
 		bool any_new = false;
@@ -2597,6 +3129,10 @@ static void tex_seasonal_tiles(const char* root, const char* sub,
 				"other name(s) ignored\n", string_get_cstr(path), applied,
 				refused, ignored);
 	string_clear(path);
+	if(!d && applied == 0 && s_seas_stats.legacy_sets_applied == legacy_before
+	   && width == 256u && height == 256u
+	   && tex_seasonal_dir_absent(root, dir))
+		tex_seasonal_beta_tiles_fallback(root, dir, sub, image, width, height);
 	if((season == SEASON_CHRISTMAS || season == SEASON_EASTER) && terrain) {
 		if(tex_seasonal_terrain_filtered(width, height)) {
 			s_seas_stats.leaf_skipped++;
@@ -2604,7 +3140,7 @@ static void tex_seasonal_tiles(const char* root, const char* sub,
 					"filters the terrain atlas (a light needs the nearest "
 					"sampler); normal leaves\n", root);
 		} else {
-			tex_seasonal_leaf_layers_load(root, dir, side);
+			tex_seasonal_leaf_layers_load(root, dir, side, image, width, height);
 		}
 	}
 }
@@ -2663,6 +3199,9 @@ void tex_seasonal_refresh(void) {
 	s_seas_stats.season = (int)season;
 	s_logo_root[0] = 0;
 	s_pack_mob_set = -1; /* EASTER-TEXTURES r2: asked again in this load */
+	s_beta_fb_state = -1;
+	s_beta_fb_root[0] = '\0';
+	s_beta_layers_root[0] = '\0';
 	fprintf(stderr, "[seasonal] season %d (0 none, 1 halloween, 2 christmas, "
 			"3 holyweek, 4 easter), day class %d\n", (int)season,
 			(int)seasonal_current_day_class());
@@ -2750,6 +3289,8 @@ bool tex_gfx_load_file(struct tex_gfx* tex, const char* filename,
 		return true;
 	}
 
+	/* Beta 1.7.3 (RenderGlobal.java:1322) runs ImageBufferDownload.parseUserSkin
+	 * only on custom/user skins, never on pack mob/char.png. */
 	return tex_gfx_load(tex, img, width, height, type, linear);
 }
 
@@ -3307,12 +3848,19 @@ static bool bd_png_chunk(FILE* f, const char* type, const uint8_t* p, size_t n,
 static enum tex_backdrop_publish_result bd_write_png_serviced(const char* path,
 	const uint8_t* rgba, unsigned width, unsigned height,
 	uint32_t* size, uint64_t* digest) {
+	unsigned raw_len = width * 4 + 1;
+	unsigned strip_rows = raw_len > 0 ? 65535u / raw_len : 0;
+	if(strip_rows == 0) return TEX_BACKDROP_ERR_INPUT;
+	if(strip_rows > height) strip_rows = height > 0 ? height : 1;
+	size_t max_block = (size_t)strip_rows * raw_len;
 	if(!bd_op_ok(TEX_BACKDROP_OP_ALLOC)) return TEX_BACKDROP_ERR_ALLOC;
-	uint8_t* row = malloc(4 * BACKDROP_BAKE_OUT_W + 14);
-	if(!row) return TEX_BACKDROP_ERR_ALLOC;
-	if(!bd_op_ok(TEX_BACKDROP_OP_OPEN)) { free(row); return TEX_BACKDROP_ERR_OPEN; }
+	/* One reusable PNG IDAT chunk buffer: 4 len + 4 "IDAT" + 2 zlib hdr
+	 * + 5 DEFLATE stored hdr + max_block + 4 Adler-32 + 4 CRC-32. */
+	uint8_t* chunk = malloc(max_block + 23);
+	if(!chunk) return TEX_BACKDROP_ERR_ALLOC;
+	if(!bd_op_ok(TEX_BACKDROP_OP_OPEN)) { free(chunk); return TEX_BACKDROP_ERR_OPEN; }
 	FILE* f = fopen(path, "wb");
-	if(!f) { free(row); return TEX_BACKDROP_ERR_OPEN; }
+	if(!f) { free(chunk); return TEX_BACKDROP_ERR_OPEN; }
 	*size = 0;
 	*digest = BD_FNV_INIT;
 	static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
@@ -3323,23 +3871,36 @@ static enum tex_backdrop_publish_result bd_write_png_serviced(const char* path,
 	bool ok = bd_png_part(f, sig, sizeof(sig), size, digest)
 		&& bd_png_chunk(f, "IHDR", ihdr, sizeof(ihdr), size, digest, &alloc_failed);
 	uint32_t a = 1, b = 0;
-	unsigned raw_len = width * 4 + 1;
-	for(unsigned y = 0; y < height && ok; y++) {
-		size_t at = 0;
-		if(y == 0) { row[at++] = 0x78; row[at++] = 0x01; }
-		row[at++] = y + 1 == height ? 1 : 0; /* BFINAL, stored block */
-		row[at++] = (uint8_t)raw_len;
-		row[at++] = (uint8_t)(raw_len >> 8);
-		row[at++] = (uint8_t)~raw_len;
-		row[at++] = (uint8_t)(~raw_len >> 8);
-		size_t raw = at;
-		row[at++] = 0; /* filter: None */
-		memcpy(row + at, rgba + (size_t)y * width * 4, width * 4);
-		at += width * 4;
-		for(size_t k = raw; k < at; k++) { a += row[k]; b += a; }
-		a %= 65521; b %= 65521;
-		if(y + 1 == height) { bd_be32(row + at, (b << 16) | a); at += 4; }
-		ok = bd_png_chunk(f, "IDAT", row, at, size, digest, &alloc_failed);
+	for(unsigned y = 0; y < height && ok; ) {
+		unsigned rows = height - y;
+		if(rows > strip_rows) rows = strip_rows;
+		unsigned y_end = y + rows;
+		uint16_t block_len = (uint16_t)(rows * raw_len);
+		size_t at = 4;
+		memcpy(chunk + at, "IDAT", 4);
+		at += 4;
+		if(y == 0) { chunk[at++] = 0x78; chunk[at++] = 0x01; }
+		chunk[at++] = y_end == height ? 1 : 0; /* BFINAL, stored block */
+		chunk[at++] = (uint8_t)block_len;
+		chunk[at++] = (uint8_t)(block_len >> 8);
+		chunk[at++] = (uint8_t)~block_len;
+		chunk[at++] = (uint8_t)(~block_len >> 8);
+		for(unsigned r = 0; r < rows; r++) {
+			size_t raw = at;
+			chunk[at++] = 0; /* filter: None */
+			memcpy(chunk + at, rgba + (size_t)(y + r) * width * 4, width * 4);
+			at += width * 4;
+			for(size_t k = raw; k < at; k++) { a += chunk[k]; b += a; }
+			a %= 65521; b %= 65521;
+			tex_load_service();
+		}
+		if(y_end == height) { bd_be32(chunk + at, (b << 16) | a); at += 4; }
+		size_t data_len = at - 8;
+		bd_be32(chunk, (uint32_t)data_len);
+		bd_be32(chunk + at, (uint32_t)lodepng_crc32(chunk + 4, data_len + 4));
+		at += 4;
+		ok = bd_png_part(f, chunk, at, size, digest);
+		y = y_end;
 	}
 	if(ok) ok = bd_png_chunk(f, "IEND", NULL, 0, size, digest, &alloc_failed);
 	ok = (fflush(f) == 0) && ok;
@@ -3347,7 +3908,7 @@ static enum tex_backdrop_publish_result bd_write_png_serviced(const char* path,
 	bool closed = bd_op_ok(TEX_BACKDROP_OP_CLOSE);
 	closed = (fclose(f) == 0) && closed;
 	tex_load_service();
-	free(row);
+	free(chunk);
 	return alloc_failed ? TEX_BACKDROP_ERR_ALLOC : !ok ? TEX_BACKDROP_ERR_WRITE
 		: !closed ? TEX_BACKDROP_ERR_CLOSE : TEX_BACKDROP_PUBLISHED;
 }

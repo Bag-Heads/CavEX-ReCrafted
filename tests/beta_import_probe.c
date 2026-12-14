@@ -82,6 +82,30 @@ static DIR* s_fault_dir;
 static int s_fault_left, s_fault_hits;
 static DIR* s_fake_dir; /* IMPORT-SAFE: CW_FAKE_DIRENT_*, see below */
 static struct dirent s_fake_entry;
+
+/* Code Review 2026-12-11 finding 4: cross-thread cancel barrier modes. */
+enum cancel_barrier_mode {
+	CB_NONE = 0,
+	CB_EXTRACT,
+	CB_SOUND,
+	CB_POST_MANIFEST,
+};
+static enum cancel_barrier_mode s_cb_mode;
+static pthread_mutex_t s_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_cb_cond = PTHREAD_COND_INITIALIZER;
+static bool s_cb_hit, s_cb_release;
+
+static void cancel_barrier_hit(void) {
+	pthread_mutex_lock(&s_cb_lock);
+	if(!s_cb_hit) {
+		s_cb_hit = true;
+		pthread_cond_broadcast(&s_cb_cond);
+		while(!s_cb_release)
+			pthread_cond_wait(&s_cb_cond, &s_cb_lock);
+	}
+	pthread_mutex_unlock(&s_cb_lock);
+}
+
 FILE* __real_fopen(const char*, const char*);
 FILE* __wrap_fopen(const char* path, const char* mode) {
 	if(s_fail_carry_read && strstr(path, "texturepacks/Beta-1.7.3/")
@@ -91,7 +115,17 @@ FILE* __wrap_fopen(const char* path, const char* mode) {
 	}
 	if(s_fault_mode && mode[0] == 'w' && strstr(path, BI_STAGING_NAME "/"))
 		s_fault_armed = true;
-	return __real_fopen(path, mode);
+	FILE* f = __real_fopen(path, mode);
+	if(f && mode[0] == 'w') {
+		if(s_cb_mode == CB_EXTRACT && strstr(path, BI_STAGING_NAME "/")
+		   && strstr(path, ".png"))
+			cancel_barrier_hit();
+		else if(s_cb_mode == CB_SOUND
+				&& strstr(path, BI_STAGING_NAME "/sound/")
+				&& strstr(path, ".wav"))
+			cancel_barrier_hit();
+	}
+	return f;
 }
 DIR* __real_opendir(const char*);
 DIR* __wrap_opendir(const char* path) {
@@ -192,6 +226,8 @@ int __wrap_stat(const char* path, void* st) {
 #endif
 int __real_rename(const char*, const char*);
 int __wrap_rename(const char* from, const char* to) {
+	if(s_cb_mode == CB_POST_MANIFEST && !strstr(from, BI_MANIFEST))
+		cancel_barrier_hit();
 	const char* first = getenv("CW_RENAME_FAIL_FROM");
 	if(first && !strstr(from, BI_MANIFEST)) {
 		int n = ++s_rename_seen, a = atoi(first);
@@ -310,6 +346,12 @@ int main(int argc, char** argv) {
 			   s_stat_hits, s_rename_hits);
 		return st == BI_DONE ? 0 : 1;
 	}
+	if(!strcmp(argv[1], "cancel-extract"))
+		s_cb_mode = CB_EXTRACT;
+	else if(!strcmp(argv[1], "cancel-sound"))
+		s_cb_mode = CB_SOUND;
+	else if(!strcmp(argv[1], "cancel-post-manifest"))
+		s_cb_mode = CB_POST_MANIFEST;
 	beta_import_set_selector(record_select);
 	if(!beta_import_available()) {
 		printf("STATE -1 not available\n");
@@ -320,6 +362,36 @@ int main(int argc, char** argv) {
 	if(beta_import_start()) { /* second start while busy must refuse */
 		printf("DOUBLE START accepted\n");
 		return 1;
+	}
+	if(s_cb_mode != CB_NONE) {
+		bool hit = false;
+		bi_progress p;
+		for(int i = 0; i < 60000; i++) {
+			pthread_mutex_lock(&s_cb_lock);
+			hit = s_cb_hit;
+			pthread_mutex_unlock(&s_cb_lock);
+			if(hit)
+				break;
+			beta_import_poll(&p);
+			if(p.state == BI_DONE || p.state == BI_FAILED
+			   || p.state == BI_CANCELLED)
+				break;
+			usleep(1000);
+		}
+		if(!hit) {
+			printf("BARRIER NOT HIT\n");
+			return 1;
+		}
+		beta_import_cancel();
+		pthread_mutex_lock(&s_cb_lock);
+		s_cb_release = true;
+		pthread_cond_broadcast(&s_cb_cond);
+		pthread_mutex_unlock(&s_cb_lock);
+		int st = poll_to_end();
+		printf("BARRIER_HIT 1\n");
+		if(s_cb_mode == CB_POST_MANIFEST)
+			return st == BI_DONE ? 0 : 1;
+		return st == BI_CANCELLED ? 0 : 1;
 	}
 	if(!strcmp(argv[1], "cancel"))
 		beta_import_cancel();

@@ -650,6 +650,23 @@ void container_menu_focus_step(struct container_menu* menu,
 
 }
 
+struct sort_popup_layout {
+	bool locked;
+	int x, y, w, h;
+	int font, glyph_size;
+	int title_x, title_y;
+	unsigned first;
+	int row_y, row_h;
+	int hint_y;
+	struct gutil_button_bounds apply, back;
+};
+
+static bool container_menu_sort_is_minecart(const struct container_menu* menu,
+	const struct window_container* wc, int window);
+static void sort_popup_layout(const struct container_menu* menu,
+	const struct window_container* wc, int ox, int oy, int width, int height,
+	const struct input_player_frame* frame, struct sort_popup_layout* L);
+
 static bool container_menu_step_inner(struct container_menu* menu,
 	const struct container_slot* slots, size_t count, int x, int y,
 	struct window_container* wc, uint8_t window,
@@ -673,6 +690,7 @@ static bool container_menu_step_inner(struct container_menu* menu,
 	menu->suspended = input->suspended;
 	if(input->suspended) {
 		menu->repeat = (struct gutil_menu_repeat){0};
+		menu->sort_settle = (struct gutil_settle){0};
 		menu->close_requested = false;
 		menu->pointer_available = menu->pointer_on_slot = false;
 		menu->pointer_hit = GUTIL_MENU_TARGET_NONE;
@@ -682,6 +700,9 @@ static bool container_menu_step_inner(struct container_menu* menu,
 		menu->sort_open = false;
 		menu->sort_focus = true;
 		menu->repeat = (struct gutil_menu_repeat){0};
+		menu->sort_settle = (struct gutil_settle){0};
+		menu->settle_valid = false;
+		menu->settle_control_valid = false;
 		audio_menu_event(MENU_SOUND_BACK, time_get());
 		return false;
 	}
@@ -694,79 +715,136 @@ static bool container_menu_step_inner(struct container_menu* menu,
 	}
 	if(menu->close_requested)
 		return container_menu_close_step(menu, wc, window, send, user);
-	bool sort_supported = !menu->sort_disabled && container_menu_sort_supported(wc);
-	unsigned first = wc->type == WINDOW_TYPE_INVENTORY ? 2 : 0;
+	bool sort_supported = container_menu_sort_enabled(menu, wc)
+		&& !container_menu_sort_is_minecart(menu, wc, (int)window);
 	bool pointer_owner = sort_supported && gutil_menu_pointer_focus(&menu->focus,
 		input->pointer_valid, input->pointer_x, input->pointer_y,
 		input->up || input->down || input->left || input->right);
-	int panel_width = menu->sort_compact ? 576 : 348;
 	struct gutil_button_bounds entry;
 	container_menu_sort_entry_bounds(menu, wc, 0, 0, &entry);
-	int entry_width=entry.width, entry_x=entry.x, entry_y=entry.y;
-	bool entry_hit = pointer_owner && input->pointer_x >= entry_x
-		&& input->pointer_x < entry_x + entry_width
-		&& input->pointer_y >= entry_y && input->pointer_y < entry_y + 24;
+	bool entry_hit = pointer_owner && gutil_button_hit(&entry, input->pointer_x, input->pointer_y);
 	if(menu->sort_open && sort_supported) {
+		struct input_player_frame prompt_frame;
+		unsigned sort_player = menu->sort_owner == &gstate.players[1] ? 1u : 0u;
+		input_prompt_frame(sort_player, &prompt_frame);
+		struct sort_popup_layout L;
+		sort_popup_layout(menu, wc, 0, 0, 0, 0, &prompt_frame, &L);
+		if(menu->sort_operation < L.first) menu->sort_operation = L.first;
+		if(menu->sort_operation > 3u) menu->sort_operation = 3u;
+		bool ptr_edge = input->pointer_valid != menu->settle_valid;
+		bool ptr_lost = !input->pointer_valid && menu->settle_valid;
+		bool raw_row_hit = input->pointer_valid && input->pointer_x >= L.x + 12
+			&& input->pointer_x < L.x + L.w - 12 && input->pointer_y >= L.row_y
+			&& input->pointer_y < L.row_y + (int)(4u - L.first) * L.row_h;
 		int hit = -1;
-		if(pointer_owner && input->pointer_x >= menu->sort_x + 12
-		   && input->pointer_x < menu->sort_x + panel_width - 12
-		   && input->pointer_y >= menu->sort_y + 32
-		   && input->pointer_y < menu->sort_y + 32 + (4 - first) * 28)
-			hit = first + (int)(input->pointer_y - menu->sort_y - 32) / 28;
-		if(hit >= 0) menu->sort_operation = hit;
-		int step = gutil_menu_repeat_step(&menu->repeat, input->down - input->up, dt);
-		if(step > 0 && menu->sort_operation < 3) menu->sort_operation++;
-		if(step < 0 && menu->sort_operation > first) menu->sort_operation--;
+		if(pointer_owner && raw_row_hit)
+			hit = (int)L.first + (int)(input->pointer_y - L.row_y) / L.row_h;
+		if(hit >= 0) menu->sort_operation = (unsigned)hit;
+		int step = ptr_lost ? 0
+			: gutil_menu_repeat_step(&menu->repeat, input->down - input->up, dt);
+		if(step > 0 && menu->sort_operation < 3u) menu->sort_operation++;
+		if(step < 0 && menu->sort_operation > L.first) menu->sort_operation--;
 		menu->pointer_available = input->pointer_valid;
 		menu->pointer_x = input->pointer_x; menu->pointer_y = input->pointer_y;
 		menu->pointer_angle = input->pointer_angle;
 		/* Pointer chooses a row; Apply (or controller A) invokes the existing
 		 * request. Frozen chest.html:153 does not apply on a choice click. */
-		int footer_y = menu->sort_compact ? menu->sort_y + 191
-			: menu->sort_y + (wc->slot_count == 90 ? 430 : 326);
-		int aw = 36 + gutil_font_width("Apply", 16), bw = 36 + gutil_font_width("Back", 16);
-		int viewport_x = menu->sort_x - (menu->sort_compact ? 32 : 146);
-		int gap = ((menu->sort_compact ? 592 : 616) - aw - bw - 8) / 3;
-		int ax = viewport_x + (menu->sort_compact ? 24 : 12) + gap;
-		int bx = ax + aw + 8 + gap;
-		bool footer_hit = input->pointer_y >= footer_y && input->pointer_y < footer_y + 32;
-		bool apply = !pointer_owner || (footer_hit && input->pointer_x >= ax && input->pointer_x < ax + aw);
-		bool back = pointer_owner && footer_hit && input->pointer_x >= bx && input->pointer_x < bx + bw;
-		if(input->pick && back) {
+		bool dir = input->up || input->down || input->left || input->right;
+		bool apply = false, back = false;
+		if(menu->live_count) {
+			int hovered = GUTIL_SETTLE_NONE;
+			if(input->pointer_valid) {
+				if(gutil_button_hit(&L.apply, input->pointer_x, input->pointer_y))
+					hovered = 4;
+				else if(gutil_button_hit(&L.back, input->pointer_x, input->pointer_y))
+					hovered = 5;
+			}
+			/* Always honor settled-pointer rules whenever the pointer hovers
+			 * Apply/Back or a choice row (chest.html:153), and block both
+			 * arrival and loss edge frames. Allow D-pad A -> Apply only when
+			 * D-pad owns focus and the pointer is off all modal targets. */
+			bool dpad_apply_ok = !pointer_owner && hovered == GUTIL_SETTLE_NONE
+				&& !raw_row_hit && !ptr_edge;
+			int focused = dpad_apply_ok ? 4 : hovered;
+			int act = gutil_settled_activate(&menu->sort_settle,
+				dpad_apply_ok ? false : input->pointer_valid,
+				hovered, &focused, input->pick && !dir && !ptr_edge,
+				input->pick, GUTIL_SETTLE_NONE, 0u);
+			apply = act == 4;
+			back = act == 5;
+		} else {
+			apply = input->pick && !dir && (!pointer_owner
+				|| gutil_button_hit(&L.apply, input->pointer_x, input->pointer_y));
+			back = input->pick && !dir && pointer_owner
+				&& gutil_button_hit(&L.back, input->pointer_x, input->pointer_y);
+		}
+		if(back) {
 			menu->sort_open = false;
 			/* The panel's own Back control is a successful return, not a page
 			 * change: spec's "Back on successful return/resume". Before this
 			 * it fell through to the panel-change cue and aliased category. */
 			menu->sort_back = true;
-		} else if(input->pick && apply && !sorting && menu->sort_owner) {
+			menu->sort_settle = (struct gutil_settle){0};
+			menu->settle_valid = false;
+			menu->settle_control_valid = false;
+		} else if(apply && !sorting && menu->sort_owner) {
 			menu->send_failed = !client_session_sort_request(menu->sort_owner, window,
 				menu->sort_operation, gstate.remote_session,
 				time_get(), send, user);
-			if(!menu->send_failed) { menu->sort_open = false; menu->sort_focus = false; }
+			if(!menu->send_failed) {
+				menu->sort_open = false;
+				menu->sort_focus = false;
+				menu->sort_settle = (struct gutil_settle){0};
+				menu->settle_valid = false;
+				menu->settle_control_valid = false;
+			}
 		}
 		return false;
 	}
 	if(entry_hit) menu->sort_focus = true;
-	else if(pointer_owner && pointer_moved) menu->sort_focus = false;
+	else if((pointer_owner && pointer_moved)
+			|| (!input->pointer_valid && menu->settle_valid))
+		menu->sort_focus = false;
 	if(menu->sort_focus && sort_supported) {
 		menu->pointer_available = input->pointer_valid;
 		menu->pointer_x = input->pointer_x; menu->pointer_y = input->pointer_y;
 		menu->pointer_angle = input->pointer_angle;
-		if(input->down) {
+		int escape_dir = (input->down - input->up) ? (input->down - input->up)
+			: 2 * (input->right - input->left);
+		int escape_step = gutil_menu_repeat_step(&menu->repeat, escape_dir, dt);
+		if(escape_step == 1 || escape_step == 2 || escape_step == -2) {
 			menu->sort_focus = false;
-			menu->repeat = (struct gutil_menu_repeat){0};
+			return false;
 		} else {
-			if(input->pick && (!pointer_owner || entry_hit)) {
-				menu->sort_open = true;
-				menu->sort_operation = slots[menu->selected].slot < wc->slot_count - 36 ? first : 2;
-				menu->repeat = (struct gutil_menu_repeat){0};
+			bool can_open = input->pick
+				&& !input->up && !input->down && !input->left && !input->right;
+			if(menu->live_count) {
+				bool raw_entry_hit = input->pointer_valid
+					&& gutil_button_hit(&entry, input->pointer_x, input->pointer_y);
+				/* Locked views route pointer clicks on Sort through
+				 * container_menu_control_press (settled-pointer rule);
+				 * allow D-pad A when D-pad owns focus (!pointer_owner),
+				 * pointer is not over Sort, and this is neither an arrival
+				 * nor a loss edge frame. */
+				if(pointer_owner || raw_entry_hit
+				   || (input->pointer_valid != menu->settle_valid))
+					can_open = false;
+			} else if(pointer_owner && !entry_hit) {
+				can_open = false;
 			}
+			if(can_open)
+				container_menu_sort_open_panel(menu, slots, count, wc);
 			return false;
 		}
 	} else {
 		size_t before = menu->selected;
+		struct gutil_menu_repeat probe = menu->repeat;
+		int nav_dir = (input->up || input->down) ? input->down - input->up
+			: 2 * (input->right - input->left);
+		int nav_step = gutil_menu_repeat_step(&probe, nav_dir, dt);
 		container_menu_focus_step(menu, slots, count, x, y, input, dt);
-		if(sort_supported && input->up && before == menu->selected
+		if(sort_supported && nav_step == -1 && before == menu->selected
+		   && container_menu_live_index(menu, before) < 0
 		   && container_menu_neighbor(slots, count, before, -1) == before) {
 			menu->sort_focus = true;
 			menu->repeat = (struct gutil_menu_repeat){0};
@@ -913,9 +991,10 @@ bool container_menu_step(struct container_menu* menu,
 	struct window_container* wc, uint8_t window,
 	const struct container_input* input, float dt,
 	container_send_fn send, void* user) {
-	/* Sort parked (2026-10-25): no stale state may open or focus it, and
-	 * clearing it is not a player-visible focus change (no cue). */
-	if(menu->sort_disabled || !container_menu_sort_supported(wc))
+	/* Clear any stale Sort state when this window does not allow Sort
+	 * (disabled, unsupported window type, or local minecart chest). */
+	if(!container_menu_sort_enabled(menu, wc)
+	   || container_menu_sort_is_minecart(menu, wc, (int)window))
 		menu->sort_open = menu->sort_focus = false;
 	size_t selected = menu->selected;
 	bool sort_focus = menu->sort_focus;
@@ -938,7 +1017,8 @@ bool container_menu_step(struct container_menu* menu,
 	menu->sort_back = false;
 	if(wc && count && !input->suspended && !input->close && !closed
 	   && (sort_open != menu->sort_open || sort_focus != menu->sort_focus
-		|| (menu->sort_focus ? operation != menu->sort_operation : selected != menu->selected)))
+		|| ((menu->sort_open || menu->sort_focus) ? operation != menu->sort_operation
+			: selected != menu->selected)))
 		audio_menu_event(sort_back ? MENU_SOUND_BACK
 			: sort_open != menu->sort_open ? MENU_SOUND_SECTION : MENU_SOUND_FOCUS,
 			time_get());
@@ -1223,14 +1303,11 @@ void container_menu_item_name(const struct container_menu* menu, uint8_t window,
 		16 * GFX_GUI_SCALE, label, scale, true);
 }
 
-/* Parked 2026-10-25 (maintainer): Sort is a CavEX addition, not Beta 1.7.3, so
- * no container screen shows or focuses it in release. This predicate is the one
- * gate every Sort path goes through (entry render, open panel, pointer hit,
- * D-pad UP from the top row, Apply), so with it false the header is Beta's.
- * The executor (client_session_sort_*) and planner (inventory_sort.c) stay in
- * the tree; revive as a documented addition by setting this to 1. */
+/* Milestone 2 #66: Inventory & Chest Sort UI unparked as a documented addition
+ * (single & large wooden chests 63/90 and player main inventory 45; hotbar,
+ * armor, crafting grid/output and local minecart chests are excluded). */
 #ifndef CONTAINER_MENU_SORT_UI
-#define CONTAINER_MENU_SORT_UI 0
+#define CONTAINER_MENU_SORT_UI 1
 #endif
 bool container_menu_sort_supported(const struct window_container* wc) {
 #if CONTAINER_MENU_SORT_UI
@@ -1242,10 +1319,48 @@ bool container_menu_sort_supported(const struct window_container* wc) {
 #endif
 }
 
+static bool container_menu_sort_is_minecart(const struct container_menu* menu,
+	const struct window_container* wc, int window) {
+	if(gstate.remote_session || !wc || wc->type != WINDOW_TYPE_CHEST
+	   || wc->slot_count != CHEST_SIZE)
+		return false;
+	if(menu && menu->sort_owner
+	   && menu->sort_owner->windows[WINDOWC_MINECART_CHEST] == wc)
+		return true;
+	return window == WINDOWC_MINECART_CHEST;
+}
+
+bool container_menu_sort_enabled(const struct container_menu* menu,
+	const struct window_container* wc) {
+	return menu && !menu->sort_disabled && container_menu_sort_supported(wc)
+		&& !container_menu_sort_is_minecart(menu, wc, -1);
+}
+
+void container_menu_sort_open_panel(struct container_menu* menu,
+	const struct container_slot* slots, size_t count,
+	const struct window_container* wc) {
+	if(!menu || !wc)
+		return;
+	unsigned first = wc->type == WINDOW_TYPE_INVENTORY ? 2u : 0u;
+	menu->sort_open = true;
+	menu->sort_focus = true;
+	if(slots && count && menu->selected < count
+	   && wc->slot_count >= 36
+	   && slots[menu->selected].slot < wc->slot_count - 36)
+		menu->sort_operation = first;
+	else
+		menu->sort_operation = 2u;
+	menu->repeat = (struct gutil_menu_repeat){0};
+	menu->sort_settle = (struct gutil_settle){0};
+	menu->settle_valid = false;
+	menu->settle_control_valid = false;
+	menu->pointer_on_slot = false;
+}
 
 /* Frozen chest.html CSS: lines 10-15, 19, 23, 25; header/menu:146/148/152.
  * Coordinates are physical pixels in a 640x480 (compact 640x240) viewport.
- * Chest bodies share this frozen panel origin; crafting keeps its own layout. */
+ * Chest bodies share this frozen panel origin; locked views override via
+ * sort_entry_* and sort_panel_*. */
 void container_menu_sort_layout(struct container_menu* menu, int width, int height,
 	const struct window_container* wc) {
 	menu->sort_compact = height < 480;
@@ -1257,10 +1372,221 @@ void container_menu_sort_layout(struct container_menu* menu, int width, int heig
 
 void container_menu_sort_entry_bounds(const struct container_menu* menu,
  const struct window_container* wc, int ox, int oy, struct gutil_button_bounds* out) {
+ if(menu->sort_entry_w > 0 && menu->sort_entry_h > 0) {
+  *out = (struct gutil_button_bounds){ox + menu->sort_entry_x,
+   oy + menu->sort_entry_y, menu->sort_entry_w, menu->sort_entry_h};
+  return;
+ }
  int width=menu->sort_compact?576:348;
  int entry_width=gutil_font_width("Sort",16)+12;
  *out=(struct gutil_button_bounds){ox+menu->sort_x+width-12-entry_width,oy+menu->sort_y+8,entry_width,24};
- if(wc->type==WINDOW_TYPE_INVENTORY&&!menu->sort_compact){out->x+=12;out->y+=20;}
+ if(wc && wc->type==WINDOW_TYPE_INVENTORY&&!menu->sort_compact){out->x+=12;out->y+=20;}
+}
+
+static void sort_popup_layout(const struct container_menu* menu,
+	const struct window_container* wc, int ox, int oy, int width, int height,
+	const struct input_player_frame* frame, struct sort_popup_layout* L) {
+	*L = (struct sort_popup_layout){0};
+	L->first = (wc && wc->type == WINDOW_TYPE_INVENTORY) ? 2u : 0u;
+	if(menu->sort_panel_w > 0 && menu->sort_panel_h > 0) {
+		bool compact = height > 0 ? (height < 480) : menu->sort_compact;
+		unsigned choices = 4u - L->first;
+		L->locked = true;
+		L->x = ox + menu->sort_panel_x;
+		L->y = oy + menu->sort_panel_y;
+		L->w = menu->sort_panel_w;
+		L->h = menu->sort_panel_h;
+		L->font = compact ? 14 : 16;
+		L->glyph_size = compact ? 20 : 24;
+		L->title_x = L->x + (compact ? 12 : 14);
+		L->title_y = L->y + (compact ? 6 : 10);
+		L->row_y = L->y + (compact ? 22 : 34);
+		L->row_h = compact ? 22 : 28;
+		L->hint_y = L->row_y + (int)choices * L->row_h + (compact ? 3 : 8);
+		int btn_h = compact ? 24 : 28;
+		int btn_y = L->hint_y + (compact ? 17 : 26);
+		int ggap = compact ? 4 : 6;
+		int ag = (frame && frame->glyphs[IB_GUI_CLICK] >= 0)
+			? gutil_prompt_glyph_width(frame->glyphs[IB_GUI_CLICK], L->glyph_size) + ggap : 0;
+		int bg = (frame && frame->glyphs[IB_INVENTORY] >= 0)
+			? gutil_prompt_glyph_width(frame->glyphs[IB_INVENTORY], L->glyph_size) + ggap : 0;
+		int aw = ag + gutil_font_width("Apply", L->font) + (compact ? 12 : 16);
+		int bw = bg + gutil_font_width("Back", L->font) + (compact ? 12 : 16);
+		int mid_gap = compact ? 16 : 20;
+		int total = aw + mid_gap + bw;
+		int ax = L->x + (L->w - total) / 2;
+		L->apply = (struct gutil_button_bounds){ax, btn_y, aw, btn_h};
+		L->back = (struct gutil_button_bounds){ax + aw + mid_gap, btn_y, bw, btn_h};
+		return;
+	}
+	/* Legacy chest/inventory fallback (Q7 paged: 320 tall max, never 428). */
+	L->locked = false;
+	L->x = ox + menu->sort_x;
+	L->y = oy + menu->sort_y;
+	L->w = menu->sort_compact ? 576 : 348;
+	L->h = menu->sort_compact ? 188 : 320;
+	L->font = 16;
+	L->glyph_size = 32;
+	L->title_x = L->x + 12;
+	L->title_y = L->y + 8;
+	L->row_y = L->y + 32;
+	L->row_h = 28;
+	L->hint_y = L->y + 40 + (int)(4u - L->first) * 28;
+	int fy = menu->sort_compact ? L->y + 191 : L->y + 326;
+	int aw = 36 + gutil_font_width("Apply", 16), bw = 36 + gutil_font_width("Back", 16);
+	int viewport_x = ox + (width > 0 ? (width - 640) / 2
+		: (menu->sort_x - (menu->sort_compact ? 32 : 146)));
+	int left = viewport_x + (menu->sort_compact ? 24 : 12);
+	int gap = ((menu->sort_compact ? 592 : 616) - aw - bw - 8) / 3;
+	int ax = left + gap, bx = ax + aw + 8 + gap;
+	L->apply = (struct gutil_button_bounds){ax, fy, aw, 32};
+	L->back = (struct gutil_button_bounds){bx, fy, bw, 32};
+}
+
+void container_menu_sort_popup_bounds(const struct container_menu* menu,
+	const struct window_container* wc, int ox, int oy, int width, int height,
+	struct gutil_button_bounds* out) {
+	if(!out) return;
+	*out = (struct gutil_button_bounds){0};
+	if(!menu || !wc) return;
+	struct sort_popup_layout L;
+	sort_popup_layout(menu, wc, ox, oy, width, height, NULL, &L);
+	*out = (struct gutil_button_bounds){L.x, L.y, L.w, L.h};
+}
+
+/* ---- Inventory-Sort helpers for recipe_station (recipe_browser.c) --------
+ * Full screen (L.right = {ox+289, oy+58, 316, 296}):
+ *   Sort button sits right-aligned beside "Crafting" above the 2x2 output
+ *   slot at {ox + 593 - sw, oy + 109, sw, 24} (11 px below title_right,
+ *   38 px right of "Crafting", 29 px above output -- zero overlap).
+ * Split pane (L.right = {ox+289, oy+22, 319, 158}, oy += 12 in upper pane):
+ *   Sort button sits right-aligned in L.right's title row at
+ *   {ox + 601 - sw, oy + 24, sw, 17} (137 px right of "Inventory", 1 px
+ *   above the bag slots -- zero overlap). */
+void container_menu_sort_station_layout(struct container_menu* menu, int width,
+	int height, unsigned pane, const struct window_container* wc) {
+	if(!menu) return;
+	menu->sort_compact = height < 480;
+	if(!container_menu_sort_enabled(menu, wc) || wc->type != WINDOW_TYPE_INVENTORY) {
+		menu->sort_entry_x = menu->sort_entry_y = menu->sort_entry_w = menu->sort_entry_h = 0;
+		menu->sort_panel_x = menu->sort_panel_y = menu->sort_panel_w = menu->sort_panel_h = 0;
+		menu->sort_entry_font = 0;
+		return;
+	}
+	bool full = height >= 480;
+	int ox = (width - 640) / 2;
+	int oy = (height - (full ? 480 : 240)) / 2;
+	if(full) {
+		int sw = gutil_font_width("Sort", 16) + 12;
+		menu->sort_entry_x = ox + 593 - sw;
+		menu->sort_entry_y = oy + 109;
+		menu->sort_entry_w = sw;
+		menu->sort_entry_h = 24;
+		menu->sort_entry_font = 16;
+		menu->sort_panel_x = ox + 146;
+		menu->sort_panel_y = oy + 106;
+		menu->sort_panel_w = 348;
+		menu->sort_panel_h = 168;
+	} else {
+		int pane_dy = pane == 1u ? 12 : 0; /* RECIPE_STATION_R20_UPPER_DY */
+		int sw = gutil_font_width("Sort", 14) + 10;
+		menu->sort_entry_x = ox + 597 - sw;
+		menu->sort_entry_y = oy + pane_dy + 24;
+		menu->sort_entry_w = sw;
+		menu->sort_entry_h = 17;
+		menu->sort_entry_font = 14;
+		int by = oy + (pane == 1u ? 24 : 12);
+		menu->sort_panel_x = ox + 146;
+		menu->sort_panel_y = by + 20;
+		menu->sort_panel_w = 348;
+		menu->sort_panel_h = 124;
+	}
+}
+
+bool container_menu_sort_station_step(struct container_menu* menu,
+	struct client_session* owner, const struct container_slot* slots,
+	size_t count, int width, int height, unsigned pane,
+	struct window_container* wc, uint8_t window,
+	const struct container_input* input, float dt,
+	container_send_fn send, void* user, bool* slots_focus) {
+	if(!menu || !wc || !input || !send)
+		return false;
+	menu->sort_owner = owner;
+	container_menu_sort_station_layout(menu, width, height, pane, wc);
+	if(!container_menu_sort_enabled(menu, wc) || wc->type != WINDOW_TYPE_INVENTORY) {
+		menu->sort_open = menu->sort_focus = false;
+		return false;
+	}
+	bool sorting = wc->sort.status == WINDOW_SORT_RUNNING
+		|| wc->sort.status == WINDOW_SORT_ADMISSION;
+	bool activity = input->suspended || input->close || input->pick
+		|| input->split || input->drop || input->quick_move || input->page
+		|| input->previous || input->page_swap || input->up || input->down
+		|| input->left || input->right;
+	if(sorting && activity)
+		windowc_sort_interrupt(wc);
+
+	if(menu->sort_open) {
+		container_menu_step(menu, slots, count, 0, 0, wc, window, input, dt, send, user);
+		return true;
+	}
+
+	struct gutil_button_bounds entry;
+	container_menu_sort_entry_bounds(menu, wc, 0, 0, &entry);
+	bool ptr = !input->suspended && input->pointer_valid
+		&& input->pointer_x >= 0 && input->pointer_x < width
+		&& input->pointer_y >= 0 && input->pointer_y < height;
+	bool on_entry = ptr && gutil_button_hit(&entry, input->pointer_x, input->pointer_y);
+	int pressed = container_menu_control_press(menu, input,
+		on_entry ? 0 : CONTAINER_CONTROL_NONE);
+	if(pressed == 0 && !input->close && !input->suspended && !menu->close_requested) {
+		if(slots_focus) *slots_focus = true;
+		container_menu_sort_open_panel(menu, slots, count, wc);
+		audio_menu_event(MENU_SOUND_SECTION, time_get());
+		return true;
+	}
+	if(on_entry) {
+		if(!menu->sort_focus) {
+			menu->sort_focus = true;
+			if(slots_focus) *slots_focus = true;
+			audio_menu_event(MENU_SOUND_FOCUS, time_get());
+		}
+		if(input->pick) {
+			/* Unsettled arrival press on Sort: consume so nothing underneath acts. */
+			menu->pointer_available = true;
+			menu->pointer_x = input->pointer_x;
+			menu->pointer_y = input->pointer_y;
+			menu->pointer_angle = input->pointer_angle;
+			return true;
+		}
+	}
+	if(menu->sort_focus) {
+		if(input->close || input->page_swap || input->page != input->previous) {
+			menu->sort_focus = false;
+			return false;
+		}
+		bool ptr_moved = ptr && (!menu->pointer_available
+			|| input->pointer_x != menu->pointer_x
+			|| input->pointer_y != menu->pointer_y);
+		if(!on_entry && (ptr_moved || (!ptr && menu->pointer_available))) {
+			menu->sort_focus = false;
+			return false;
+		}
+		container_menu_step(menu, slots, count, 0, 0, wc, window, input, dt, send, user);
+		return true;
+	}
+	return false;
+}
+
+void container_menu_sort_station_render(const struct container_menu* menu,
+	struct window_container* wc, int width, int height, unsigned pane,
+	const struct input_player_frame* frame) {
+	if(!menu || !wc || !container_menu_sort_enabled(menu, wc)
+	   || wc->type != WINDOW_TYPE_INVENTORY) return;
+	struct container_menu layout = *menu;
+	if(layout.sort_entry_w <= 0 || layout.sort_compact != (height < 480))
+		container_menu_sort_station_layout(&layout, width, height, pane, wc);
+	container_menu_sort_render(&layout, wc, 0, 0, width, height, frame);
 }
 
 /* Frozen chest.html:10-24,146,152. Chest presentation only. */
@@ -1363,29 +1689,94 @@ void container_menu_row(uint8_t window) {
 		kind == CONTAINER_ROW_STORAGE, &frame, 0, 0, gfx_width(), gfx_height());
 }
 
+static void sort_bevel_plate(const struct gutil_button_bounds* r, bool lit) {
+	const struct menu_material* mat = menu_material_get();
+	int e = GFX_GUI_SCALE;
+	const uint8_t* face = lit ? mat->tab_open : mat->panel;
+	gfx_texture(false);
+	gutil_texquad_col(r->x, r->y, 0, 0, 0, 0, r->width, r->height,
+		mat->shadow[0], mat->shadow[1], mat->shadow[2], 255);
+	gutil_texquad_col(r->x + e, r->y + e, 0, 0, 0, 0, r->width - e, r->height - e,
+		mat->light[0], mat->light[1], mat->light[2], 255);
+	gutil_texquad_col(r->x + e, r->y + e, 0, 0, 0, 0, r->width - 2 * e, r->height - 2 * e,
+		face[0], face[1], face[2], 255);
+	gfx_texture(true);
+}
+
+static void sort_draw_action_button(const struct gutil_button_bounds* r,
+	const struct input_player_frame* frame, enum input_button role,
+	const char* label, int font, int glyph_size, bool disabled, bool hovered) {
+	const struct menu_material* mat = menu_material_get();
+	sort_bevel_plate(r, hovered && !disabled);
+	int cell = frame ? frame->glyphs[role] : -1;
+	int ggap = font <= 14 ? 4 : 6;
+	int gw = cell >= 0 ? gutil_prompt_glyph_width(cell, glyph_size) : 0;
+	int lw = gutil_font_width(label, font);
+	int content_w = (gw ? gw + ggap : 0) + lw;
+	int cx = r->x + (r->width - content_w) / 2;
+	if(gw) {
+		int gy = r->y + (r->height - glyph_size) / 2;
+		gutil_prompt_glyph_gray(cx, gy, glyph_size, cell, disabled ? 140 : 255);
+		cx += gw + ggap;
+	}
+	int ty = r->y + (r->height - font) / 2;
+	if(ty < r->y + 1) ty = r->y + 1;
+	if(disabled) {
+		uint8_t dim = mat->ink[0] > 128 ? 160 : 128;
+		gutil_text_rgb(cx, ty, label, font, false, dim, dim, dim);
+	} else {
+		gutil_text_rgb(cx, ty, label, font, false, GUTIL_INK_RGB);
+	}
+	if(hovered && !disabled)
+		gutil_menu_focus_border(r);
+}
+
 void container_menu_sort_render(const struct container_menu* menu, struct window_container* wc,
 	int ox, int oy, int width, int height, const struct input_player_frame* frame) {
-	if(menu->sort_disabled || !container_menu_sort_supported(wc)) return;
+	if(!container_menu_sort_enabled(menu, wc)) return;
 	struct container_menu layout = *menu;
 	container_menu_sort_layout(&layout, width, height, wc);
-	int x = ox + layout.sort_x, y = oy + layout.sort_y;
-	int w = layout.sort_compact ? 576 : 348;
-	int h = layout.sort_compact ? 188 : wc->slot_count == 90 ? 428 : 320;
 	if(!menu->sort_open) {
 		struct gutil_button_bounds bounds;
-		container_menu_sort_entry_bounds(&layout,wc,ox,oy,&bounds);
-		gutil_text_rgb(bounds.x + 6, bounds.y + 4, "Sort", 16, false, GUTIL_INK_RGB);
+		container_menu_sort_entry_bounds(&layout, wc, ox, oy, &bounds);
+		int font = layout.sort_entry_font ? (int)layout.sort_entry_font : 16;
+		int tw;
+		if(layout.sort_entry_w > 0) {
+			sort_bevel_plate(&bounds, menu->sort_focus);
+			tw = layout.sort_entry_w - (font <= 14 ? 10 : 12);
+		} else {
+			tw = gutil_font_width("Sort", font);
+		}
+		int tx = bounds.x + (bounds.width - tw) / 2;
+		int ty = bounds.y + (bounds.height - font) / 2;
+		if(ty < bounds.y + 1) ty = bounds.y + 1;
+		gutil_text_rgb(tx, ty, "Sort", font, false, GUTIL_INK_RGB);
 		if(menu->sort_focus) gutil_menu_focus_border(&bounds);
 		return;
 	}
-	container_chest_panel(x, y, w, h);
-	gutil_text_rgb(x + 12, y + 8, "Sort", 16, false, GUTIL_INK_RGB);
+	struct sort_popup_layout L;
+	sort_popup_layout(&layout, wc, ox, oy, width, height, frame, &L);
+	if(L.locked) {
+		/* Modal scrim over the pane, then kit light card cleanly above the
+		 * locked container view without touching the bottom hint row or HUD. */
+		gfx_blending(MODE_BLEND);
+		gfx_texture(false);
+		gutil_texquad_col(ox, oy, 0, 0, 0, 0, width, height, 0, 0, 0, 110);
+		gfx_texture(true);
+		gfx_blending(MODE_OFF);
+		gutil_light_card(&(struct gutil_button_bounds){L.x, L.y, L.w, L.h});
+		gfx_blending(MODE_BLEND);
+	} else {
+		container_chest_panel(L.x, L.y, L.w, L.h);
+	}
+	gutil_text_rgb(L.title_x, L.title_y, "Sort", L.font, false, GUTIL_INK_RGB);
 	static const char* labels[] = {"Chest: group & stack", "Chest: stack only",
 		"Inventory: group & stack", "Inventory: stack only"};
-	unsigned first = wc->type == WINDOW_TYPE_INVENTORY ? 2 : 0;
-	for(unsigned k = first; k < 4; k++) {
-		struct gutil_button_bounds bounds = {x + 12, y + 32 + (k - first) * 28, w - 24, 28};
-		gutil_text_rgb(bounds.x + 6, bounds.y + 6, labels[k], 16, false, GUTIL_INK_RGB);
+	for(unsigned k = L.first; k < 4u; k++) {
+		struct gutil_button_bounds bounds = {L.x + 12,
+			L.row_y + (int)(k - L.first) * L.row_h, L.w - 24, L.row_h};
+		int ty = bounds.y + (L.row_h - L.font) / 2;
+		gutil_text_rgb(bounds.x + 6, ty, labels[k], L.font, false, GUTIL_INK_RGB);
 		if(menu->sort_operation == k) gutil_menu_focus_border(&bounds);
 	}
 	bool held = inventory_get_picked_item(windowc_get_latest(wc), NULL);
@@ -1398,28 +1789,30 @@ void container_menu_sort_render(const struct container_menu* menu, struct window
 	else if(menu->sort_operation < 2) snprintf(hint, sizeof(hint), "All %u chest slots", (unsigned)wc->slot_count - 36);
 	else snprintf(hint, sizeof(hint), "Hotbar stays put");
 	bool blocked = held || busy || menu->send_failed;
-	gutil_text_rgb(x + 12, y + 40 + (4 - first) * 28, hint, 16, false,
-		blocked ? 124 : 64, blocked ? 37 : 64, blocked ? 37 : 64);
-	int fy = layout.sort_compact ? y + 191 : y + (wc->slot_count == 90 ? 430 : 326);
-	int aw = 36 + gutil_font_width("Apply", 16), bw = 36 + gutil_font_width("Back", 16);
-	int left = ox + (width - 640) / 2 + (layout.sort_compact ? 24 : 12);
-	int gap = ((layout.sort_compact ? 592 : 616) - aw - bw - 8) / 3;
-	int ax = left + gap, bx = ax + aw + 8 + gap;
-	/* chest.html:147 disables only Apply (CSS:5 opacity .4), not choices.
-	 * Match opacity on the glyph/text themselves, without a dark rectangle. */
+	const struct menu_material* mat = menu_material_get();
+	bool dark_card = mat->ink[0] > 128;
+	if(blocked)
+		gutil_text_rgb(L.title_x, L.hint_y, hint, L.font, false,
+			dark_card ? 255 : 124, dark_card ? 160 : 37, dark_card ? 160 : 37);
+	else
+		gutil_text_rgb(L.title_x, L.hint_y, hint, L.font, false, GUTIL_INK_RGB);
+	if(L.locked) {
+		bool ptr = menu->pointer_available;
+		bool hov_apply = ptr && gutil_button_hit(&L.apply, menu->pointer_x + (float)ox, menu->pointer_y + (float)oy);
+		bool hov_back = ptr && gutil_button_hit(&L.back, menu->pointer_x + (float)ox, menu->pointer_y + (float)oy);
+		sort_draw_action_button(&L.apply, frame, IB_GUI_CLICK, "Apply",
+			L.font, L.glyph_size, held || busy, hov_apply);
+		sort_draw_action_button(&L.back, frame, IB_INVENTORY, "Back",
+			L.font, L.glyph_size, false, hov_back);
+		return;
+	}
+	/* Legacy footer hints below the chest panel. */
 	int cell = frame ? frame->glyphs[IB_GUI_CLICK] : -1;
 	if((held || busy) && cell >= 0 && cell < INPUT_GLYPH_CELLS) {
-		struct tex_gfx* sheet = texture_approved_controls.data && cell < 42
-			? &texture_approved_controls : &texture_controls;
-		/* An unloaded sheet would sample whatever is bound (the font). */
-		if(sheet->data) {
-			gfx_bind_texture(sheet);
-			gutil_texquad_col(ax, fy, cell % 8 * 32, cell / 8 * 32, 32, 32,
-				32, 32, 255, 255, 255, 102);
-		}
-		gutil_text_rgba(ax + 36, fy + 8, "Apply", 16, true, 255, 255, 255, 102);
-	} else gutil_menu_hint_owned(frame, ax, fy, IB_GUI_CLICK, "Apply");
-	gutil_menu_hint_owned(frame, bx, fy, IB_INVENTORY, "Back");
+		gutil_prompt_glyph_gray(L.apply.x, L.apply.y, 32, cell, 140);
+		gutil_text_rgb(L.apply.x + 36, L.apply.y + 8, "Apply", 16, true, 160, 160, 160);
+	} else gutil_menu_hint_owned(frame, L.apply.x, L.apply.y, IB_GUI_CLICK, "Apply");
+	gutil_menu_hint_owned(frame, L.back.x, L.back.y, IB_INVENTORY, "Back");
 }
 
 int container_slot_extent(const struct container_menu* menu, const struct container_slot* slot) {

@@ -156,6 +156,8 @@ static void screen_chest_reset(struct screen* s, int width, int height) {
 
 	menu = (struct container_menu) {0};
 	menu.page_count = chest_half_count();
+	menu.sort_disabled = !gstate.remote_session
+		&& chest_container == WINDOWC_MINECART_CHEST;
 
 	chest_fill_slots();
 	chest_focus_hotbar();

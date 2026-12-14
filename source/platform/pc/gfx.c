@@ -661,6 +661,57 @@ void gfx_depth_range(float near, float far) {
 	glDepthRange(near, far);
 }
 
+void gfx_clear_depth(void) {
+	GLboolean prev_depth_mask = GL_TRUE;
+	glGetBooleanv(GL_DEPTH_WRITEMASK, &prev_depth_mask);
+	GLdouble prev_clear_depth = 1.0;
+	glGetDoublev(GL_DEPTH_CLEAR_VALUE, &prev_clear_depth);
+	GLboolean prev_scissor_en = glIsEnabled(GL_SCISSOR_TEST);
+	GLint prev_scissor[4] = {0, 0, 0, 0};
+	if(prev_scissor_en)
+		glGetIntegerv(GL_SCISSOR_BOX, prev_scissor);
+	GLint vp[4] = {0, 0, 0, 0};
+	glGetIntegerv(GL_VIEWPORT, vp);
+
+	int64_t x0 = vp[0];
+	int64_t y0 = vp[1];
+	int64_t x1 = (int64_t)vp[0] + vp[2];
+	int64_t y1 = (int64_t)vp[1] + vp[3];
+	if(prev_scissor_en) {
+		int64_t sx0 = prev_scissor[0];
+		int64_t sy0 = prev_scissor[1];
+		int64_t sx1 = (int64_t)prev_scissor[0] + prev_scissor[2];
+		int64_t sy1 = (int64_t)prev_scissor[1] + prev_scissor[3];
+		if(sx0 > x0) x0 = sx0;
+		if(sy0 > y0) y0 = sy0;
+		if(sx1 < x1) x1 = sx1;
+		if(sy1 < y1) y1 = sy1;
+	}
+	GLint sx = (GLint)x0;
+	GLint sy = (GLint)y0;
+	GLsizei sw = x1 > x0 ? (GLsizei)(x1 - x0) : 0;
+	GLsizei sh = y1 > y0 ? (GLsizei)(y1 - y0) : 0;
+
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(sx, sy, sw, sh);
+	if(!prev_depth_mask)
+		glDepthMask(GL_TRUE);
+	if(prev_clear_depth != 1.0)
+		glClearDepth(1.0);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	if(prev_clear_depth != 1.0)
+		glClearDepth(prev_clear_depth);
+	if(!prev_depth_mask)
+		glDepthMask(GL_FALSE);
+	if(prev_scissor_en) {
+		glScissor(prev_scissor[0], prev_scissor[1], prev_scissor[2],
+				  prev_scissor[3]);
+	} else {
+		glDisable(GL_SCISSOR_TEST);
+	}
+	glDepthRange(0.0, 1.0);
+}
+
 void gfx_depth_func(enum depth_func func) {
 	switch(func) {
 		case MODE_LEQUAL: glDepthFunc(GL_LEQUAL); break;

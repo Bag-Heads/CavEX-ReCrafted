@@ -22,6 +22,7 @@
 #define PLAYER_SKIN_FILE_MAX (64u * 1024u) /* bytes; larger = rejected */
 #define PLAYER_SKIN_NAME_CAP 64 /* file name incl. NUL; longer = skipped */
 #define PLAYER_SKIN_DIR "skins" /* beside texturepacks/ on the card */
+#define PLAYER_SKIN_EXTRA_DIR "CavEX/skins" /* shared root folder (SD or USB) */
 /* Texture slots: one per local profile plus one preview per open picker
  * (UI card 07: two players may have their own picker open at once, each in
  * its own split pane; picker 0 is also the solo picker). */
@@ -61,10 +62,20 @@ struct player_skin_list {
  * PLAYER_SKIN_MAX by case-insensitive name, each header-checked (no pixel
  * decode). A missing folder is an empty list. */
 void player_skin_scan(const char* dir, struct player_skin_list* out);
+/* Scans an additional folder into an already-populated list: skips hidden and
+ * invalid names, deduplicates case-insensitively (entries already in `out`
+ * win on collision), keeps the first PLAYER_SKIN_MAX sorted case-insensitively,
+ * and header-checks only the newly merged entries. A missing folder is a no-op. */
+void player_skin_scan_merge(const char* dir, struct player_skin_list* out);
 /* Size + PNG header check of one file, without decoding pixels. */
 enum player_skin_status player_skin_check(const char* path);
 /* Full bounded decode: 64x32 RGBA8 (caller frees), or NULL and *why. */
 uint8_t* player_skin_read(const char* path, enum player_skin_status* why);
+/* Beta 1.7.3 ImageBufferDownload.parseUserSkin [ImageBufferDownload.java:24-26]:
+ * force base head [0..32,0..16) opaque (func_884_b), clear headwear alpha
+ * [32..64,0..16) if no pixel in [32..64,0..32) has alpha < 128 (func_885_a),
+ * and force legs/body/arms [0..64,16..32) opaque (func_884_b). */
+void player_skin_parse_headwear(uint8_t* rgba, size_t width, size_t height);
 /* A stored file name is usable as a path component (no '/', '\\', ':',
  * no leading '.', non-empty, fits the cap). */
 bool player_skin_name_ok(const char* file);

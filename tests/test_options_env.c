@@ -117,9 +117,9 @@ static void test_pause_button_inventory(void){
 }
 
 static void test_video_control_inventory(void) {
-	static const int ids[] = {5, 200};
-	static const char* const names[] = {"View Bobbing", "Back"};
-	static const bool enabled[] = {true, true};
+	static const int ids[] = {5, 151, 200};
+	static const char* const names[] = {"View Bobbing", "Show Chat", "Back"};
+	static const bool enabled[] = {true, true, true};
 
 	assert(screen_video_settings_test_control_count()
 		   == sizeof(ids) / sizeof(ids[0]));
@@ -148,6 +148,8 @@ static void expect_video_label(int id, bool value, const char* expected) {
 static void test_video_label_composition(void) {
 	expect_video_label(5, true, "View Bobbing: ON");
 	expect_video_label(5, false, "View Bobbing: OFF");
+	expect_video_label(151, true, "Show Chat: ON");
+	expect_video_label(151, false, "Show Chat: OFF");
 	expect_video_label(200, false, "Back");
 	puts("  options: video label composition 1/1");
 }
@@ -841,6 +843,25 @@ static void test_native_screen_interaction(void) {
 	menu_press('B');
 	assert(gstate.players[0].current_screen == &screen_options);
 	assert(config_read_int(&gstate.config_user, "render.view_bobbing", -1) == 1);
+
+	/* Toggle Show Chat through Display, save with B, and re-enable. */
+	screen_set(&screen_video_settings);
+	assert(!gstate.config.hide_chat);
+	menu_press('S'); /* focus Show Chat (target 1) */
+	assert(screen_video_settings_test_focus() == 1);
+	struct gutil_button_bounds chat_btn;
+	assert(screen_video_settings_test_target_rect(1, &chat_btn));
+	assert(chat_btn.x == 476 && chat_btn.y == 238 && chat_btn.width == 108 && chat_btn.height == 44);
+	menu_press(' ');
+	assert(gstate.config.hide_chat);
+	menu_press('B');
+	assert(config_read_int(&gstate.config_user, "ui.show_chat", -1) == 0);
+	screen_set(&screen_video_settings);
+	menu_press('S');
+	menu_press('D'); /* right = ON */
+	assert(!gstate.config.hide_chat);
+	menu_press('B');
+	assert(config_read_int(&gstate.config_user, "ui.show_chat", -1) == 1);
 
 	/* The Display control is the approved toggle, and pause context must
 	 * retain the world in BOTH screens instead of replacing it with scenery. */

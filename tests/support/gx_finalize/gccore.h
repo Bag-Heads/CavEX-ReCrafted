@@ -6,6 +6,8 @@
 #define GX_QUADS 0x80
 #define GX_VTXFMT0 0
 #define GX_VTXFMT4 4
+#define GX_VTXFMT5 5
+#define GX_VTXFMT6 6
 static void* gx_call_ptr;
 static size_t gx_call_bytes, gx_flush_bytes;
 static void* gx_flush_ptr;

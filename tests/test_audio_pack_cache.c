@@ -192,8 +192,8 @@ static uint64_t registry_hash(void) {
 	for(uint16_t id = 0; id < AUDIO_SOUND_COUNT; id++)
 		for(int v = 0; v < audio_registry_variant_count(id); v++) {
 			const struct audio_sample* s = audio_registry_variant(id, v);
-			assert(s && s->pcm);
-			if(!base || (const uint8_t*)s->pcm < base)
+			assert(s);
+			if(s->pcm && (!base || (const uint8_t*)s->pcm < base))
 				base = (const uint8_t*)s->pcm;
 		}
 	uint64_t h = AUDIO_CACHE_FNV_INIT;
@@ -202,11 +202,19 @@ static uint64_t registry_hash(void) {
 		h = audio_cache_fnv(h, &n, sizeof(n));
 		for(int v = 0; v < n; v++) {
 			const struct audio_sample* s = audio_registry_variant(id, v);
-			uint32_t off = (uint32_t)((const uint8_t*)s->pcm - base);
-			h = audio_cache_fnv(h, &s->frames, sizeof(s->frames));
-			h = audio_cache_fnv(h, &s->rate, sizeof(s->rate));
-			h = audio_cache_fnv(h, &off, sizeof(off));
-			h = audio_cache_fnv(h, s->pcm, (size_t)s->frames * 2u);
+			assert(s);
+			if(s->pcm) {
+				uint32_t off = (uint32_t)((const uint8_t*)s->pcm - base);
+				h = audio_cache_fnv(h, &s->frames, sizeof(s->frames));
+				h = audio_cache_fnv(h, &s->rate, sizeof(s->rate));
+				h = audio_cache_fnv(h, &off, sizeof(off));
+				h = audio_cache_fnv(h, s->pcm, (size_t)s->frames * 2u);
+			} else {
+				uint8_t deferred_tag = 0xDD;
+				h = audio_cache_fnv(h, &deferred_tag, 1);
+				h = audio_cache_fnv(h, &s->frames, sizeof(s->frames));
+				h = audio_cache_fnv(h, &s->rate, sizeof(s->rate));
+			}
 		}
 	}
 	return h;
@@ -512,28 +520,21 @@ int main(void) {
 		  "C10 the bundled WAV root bypasses the cache; nothing written");
 	set_pack("pack");
 
-	/* C11: deferred cave bypasses the cache */
+	/* C11: deferred cave uses the cache under its own key (Known Issue #4 fix:
+	 * the resident non-deferred arena is cached and deferred cave slots are
+	 * restored from the pack manifest on cache hit). */
 	assert(config_set_string(&gstate.config_user, "audio.deferred_cave", "on"));
-	long before = file_size(DIR_AUDIO "/commit-a.rec")
-		+ file_size(DIR_AUDIO "/commit-b.rec");
+	uint64_t hd = fresh_hash();
 	audio_registry_reload();
-	check(status_is("off")
-			  && file_size(DIR_AUDIO "/commit-a.rec")
-						 + file_size(DIR_AUDIO "/commit-b.rec")
-					 == before,
-		  "C11 audio.deferred_cave on: the cache is bypassed, nothing written");
-	/* C11b: the DEFAULT (key absent) is deferred ON since 2026-10-21, so it
-	   bypasses the cache too; only the explicit "off" opt-out may use it. */
+	check(status_is("written") && registry_hash() == hd,
+		  "C11 audio.deferred_cave on: writes its own cache generation and matches fresh");
+	/* C11b: the DEFAULT (key absent) is deferred ON, so it HITS the generation
+	   written by C11 with identical resident audio. */
 	json_object_dotremove(json_object(gstate.config_user.root),
 						  "audio.deferred_cave");
-	before = file_size(DIR_AUDIO "/commit-a.rec")
-		+ file_size(DIR_AUDIO "/commit-b.rec");
 	audio_registry_reload();
-	check(status_is("off")
-			  && file_size(DIR_AUDIO "/commit-a.rec")
-						 + file_size(DIR_AUDIO "/commit-b.rec")
-					 == before,
-		  "C11b audio.deferred_cave absent (default on): cache bypassed");
+	check(status_is("hit") && registry_hash() == hd,
+		  "C11b audio.deferred_cave absent (default on): hits deferred cache generation");
 	assert(config_set_string(&gstate.config_user, "audio.deferred_cave", "off"));
 
 	/* C12: async on -- publication at the async completion */

@@ -32,8 +32,9 @@ struct container_glyphs;
 #define RECIPE_CATALOG_CATEGORIES 8
 #define RECIPE_CATALOG_FAMILIES 66
 #define RECIPE_CATALOG_ENTRIES 145
-/* Registrations this build must hold for the catalog above to be complete. */
-#define RECIPE_CATALOG_REGISTRATIONS 151
+/* Registrations this build must hold for the catalog above to be complete.
+ * Non-Beta BLOCK_IRON_CHEST recipe removed (maintainer 2026-12-12): 151 -> 150. */
+#define RECIPE_CATALOG_REGISTRATIONS 150
 /* Entries covered by the catalog, i.e. registrations minus the exclusions. */
 #define RECIPE_CATALOG_REPRESENTED 146
 #define RECIPE_CATALOG_NO_ALT RECIPE_CRAFT_INDEX_NONE
@@ -136,9 +137,11 @@ void recipe_browser_pattern_cells(const struct recipe_browser_entry* entry,unsig
  *
  * Presentation and navigation only: recipes, results, slot ids, window
  * clicks, held-stack return and the one-request craft path are unchanged.
- * Online (gstate.remote_session) one-press crafting is DISABLED (no remote
- * handler for the request): Craft is greyed with a plain note; the grid and
- * the Manual Grid work through ordinary window clicks. */
+ * Online (gstate.remote_session) one-press crafting drives the lockstep
+ * per-click ACK sequencer (client_session_recipe_craft_request /
+ * client_session_recipe_craft_step) over Beta 1.7.3 Packet102WindowClick +
+ * Packet106Transaction with server-correction & partial-craft recovery; the
+ * grid and the Manual Grid continue to work through ordinary window clicks. */
 #define RECIPE_STATION_PAGES (1 + RECIPE_CATALOG_CATEGORIES)
 #define RECIPE_STATION_CAN_MAKE 0
 #define RECIPE_STATION_SLOTS 46 /* 4 armour + 9 grid + output + 27 bag + 9 live, at most */

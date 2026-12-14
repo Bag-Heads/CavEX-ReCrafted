@@ -675,6 +675,30 @@ static void test_memory_accounting(void) {
 	puts("PASS memory accounting: measured per-payload MEM1/MEM2 (B2-MEM lines)");
 }
 
+/* Split-screen clock parity: enabling dual-world payloads and installing a
+ * guest world must seed the secondary slot from the primary clock with a valid
+ * non-zero world_time_start (never zero/raw system uptime). */
+static void test_guest_clock_seed(void) {
+	static const ptime_t zero_t = {0};
+	fresh(true);
+	world_reset(0, 300);
+	clin_process(&(struct client_rpc) {.type = CRPC_TIME_SET,
+		.world_index = 0, .world_generation = 300, .payload.time_set = 6000});
+	weather(true, 0.75F, 0, 300);
+	clin_process(&(struct client_rpc) {.type = CRPC_WORLD_RESET,
+		.payload.world_reset = {.dimension = WORLD_DIM_NETHER,
+			.world_index = 1, .world_generation = 301,
+			.guest_world = true, .guest_view = 1}});
+	struct clin_world_payload_clock c1 = clock_of(1);
+	assert(memcmp(&c1.world_time_start, &zero_t, sizeof(zero_t)) != 0
+		   && "secondary slot world_time_start must never be zero after guest install");
+	assert(c1.world_time == 6000
+		   && "secondary slot seeds primary world_time immediately on guest install");
+	assert(c1.raining && c1.rain_strength == 0.75F
+		   && "secondary slot seeds primary weather immediately on guest install");
+	puts("PASS guest clock seed: secondary slot inherits primary clock and non-zero start");
+}
+
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	blocks_init();
@@ -689,6 +713,7 @@ int main(void) {
 	test_coexist();
 	test_independent_reset();
 	test_world_stores();
+	test_guest_clock_seed();
 	test_resend_marker();
 	test_per_payload_readiness();
 	test_particle_camera();

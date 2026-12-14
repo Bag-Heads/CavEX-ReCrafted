@@ -730,6 +730,18 @@ bool server_remote_ready_census(struct server_remote* remote, int cx, int cz,
 								int radius,
 								struct server_remote_ready_census* out);
 
+/* Reap abandoned MP connect worker handles once they complete (non-blocking),
+ * or block-join any remaining handles on process shutdown. */
+/* Reclaim finished abandoned-connector threads (Wii 64 KB stack + LWP handle).
+ * With blocking_shutdown=true, waits boundedly for in-flight connectors to
+ * finish, joins completed ones, and honestly abandons still-blocked ones so
+ * Wii quit never hangs in LWP_JoinThread. */
+bool server_remote_connector_reap_poll(bool blocking_shutdown);
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+void server_remote_test_park_connector(void* (*entry)(void* user), void* user,
+									   bool wait_until_done);
+#endif
+
 #ifdef CAVEWII_CLIENT_INTERFACE_TEST
 void server_remote_test_set_retained_byte_cap(struct server_remote* remote,
 											 size_t bytes);

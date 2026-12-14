@@ -28,7 +28,7 @@ struct camera;
  * their established paths. */
 struct clin_frame_loading_state {
 	bool payloads, remote, paused, failed;
-	bool host_transfer_episode, host_pending, host_loading_screen;
+	bool host_transfer_episode, host_held, host_pending, host_loading_screen;
 	bool host_ingame_screen, host_death_screen, host_loaded, host_active;
 	bool host_established;
 	bool guest_transfer_episode, guest_held, guest_bound, guest_attached;

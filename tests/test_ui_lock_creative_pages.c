@@ -1481,11 +1481,12 @@ static void section_h(void) {
 			}
 			/* only the visible page's icons, the six tab icons and the worn piece */
 			CHECK(nitems == q->view_count + 6 + 1, "split: %d item icons drawn for %d cells", nitems, q->view_count);
-			/* the name strip: the entry's name and the page; in the box the count */
-			CHECK(q->name[0][0] && !strcmp(q->name[1], "1 of 2"), "split name strip: '%s' | '%s'", q->name[0], q->name[1]);
+			/* the name strip: the entry's name and the page; in the box the count
+			 * (Building Blocks spans 3 split-screen pages after Beta 1.7.3 log/wool/slab variants). */
+			CHECK(q->name[0][0] && !strcmp(q->name[1], "1 of 3"), "split name strip: '%s' | '%s'", q->name[0], q->name[1]);
 			taps(0, 2, IB_GUI_DOWN, 3);
 			render(0);
-			CHECK(!strcmp(q->name[1], "2 of 2"), "split name strip on the second page: '%s'", q->name[1]);
+			CHECK(!strcmp(q->name[1], "2 of 3"), "split name strip on the second page: '%s'", q->name[1]);
 			open_picker(0, H, 0);
 			put(0, INVENTORY_SLOT_MAIN, BLOCK_COBBLESTONE, 64);
 			enter_inventory(0, 2, NULL);

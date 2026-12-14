@@ -31,10 +31,13 @@
 
 #include "support/test_fixture_dir.h"
 #include "support/mob_motion_fixture.h"
+#include "platform/audio.h"
 #include "block/blocks.h"
 #include "entity/combat.h"
 #include "entity/entity.h"
+#include "entity/entity_monster.h"
 #include "entity/monsters_object.h"
+#include "item/items.h"
 #include "network/client_interface.h"
 #include "network/inventory_logic.h" // inventory_logic_player (death-path item drop)
 #include "network/server_interface.h" // MAX_PLAYER_HEALTH
@@ -826,6 +829,284 @@ static void test_slime_contact(void) {
 	printf("  slime contact: 1.5 > medium 0.6*2=1.2 reach -> no hit OK\n");
 }
 
+static struct {
+	int count;
+	uint16_t sound_id;
+	uint8_t world_index;
+	uint32_t world_generation;
+} g_sound_obs;
+
+static void sound_obs_cb(const struct client_rpc* call, void* user) {
+	(void)user;
+	if(!call || call->type != CRPC_SOUND)
+		return;
+	g_sound_obs.count++;
+	g_sound_obs.sound_id = call->payload.sound.sound_id;
+	g_sound_obs.world_index = call->world_index;
+	g_sound_obs.world_generation = call->world_generation;
+}
+
+static void test_split_server_combat_parity(void) {
+	/* 1. 0-damage hit against player [EntityPlayer.attackEntityFrom:380-382]:
+	 * EntityPlayer overrides EntityLiving and rejects damage <= 0 BEFORE
+	 * super.attackEntityFrom, so snowball/egg/bobber/ghast-fireball direct
+	 * 0-damage calls must return survived with accepted == false, zero i-frame
+	 * mutation (fixing the pre-existing hurt_resist_time leak!), zero sound,
+	 * zero knockback, zero armor wear, and leave a same-tick real hit fresh. */
+	s.paused = false;
+	s.input_ack_pending = 0;
+	s.world_switch_phase = SERVER_WORLD_SWITCH_IDLE;
+	s.player.x = 10.5;
+	s.player.y = 70.0 + PLAYER_EYE_HEIGHT;
+	s.player.z = 10.5;
+	s.player.has_pos = true;
+	s.player.finished_loading = true;
+	s.player.health = MAX_PLAYER_HEALTH;
+	s.player.hurt_resist_time = 0;
+	s.player.last_damage = 0;
+	s.player.vel_x = s.player.vel_z = 0.0F;
+	s.player.been_attacked = false;
+	s.player.inventory.items[INVENTORY_SLOT_ARMOR + 0]
+		= (struct item_data) {.id = ITEM_DIAMOND_HELMET, .count = 1, .durability = 0};
+	s.worlds[0].world_index = 0;
+	s.worlds[0].generation = 1;
+	s.player.world_slot = 0;
+
+	memset(&g_sound_obs, 0, sizeof g_sound_obs);
+	clin_test_set_rpc_observer(sound_obs_cb, NULL);
+	bool accepted = true;
+	assert(server_local_damage_actor_result(&s, &s.player, 0, 1.0F, 0.0F, &accepted));
+	clin_test_set_rpc_observer(NULL, NULL);
+	assert(!accepted && "0-damage player hit must be rejected (EntityPlayer:380)");
+	assert(s.player.health == MAX_PLAYER_HEALTH);
+	assert(s.player.hurt_resist_time == 0
+		   && "0-damage player hit must NOT arm i-frames (breaks ghast fireball blast!)");
+	assert(!s.player.been_attacked && "0-damage player hit must not set been_attacked");
+	assert(fabs(s.player.vel_x) < 1e-5 && "0-damage player hit must not knock back");
+	assert(s.player.inventory.items[INVENTORY_SLOT_ARMOR + 0].durability == 0);
+	assert(g_sound_obs.count == 0 && "0-damage player hit must not emit hurt sound");
+
+	/* Follow-up real damage on the same tick must land as a fresh hit. */
+	memset(&g_sound_obs, 0, sizeof g_sound_obs);
+	clin_test_set_rpc_observer(sound_obs_cb, NULL);
+	accepted = false;
+	assert(server_local_damage_actor_result(&s, &s.player, 16, 1.0F, 0.0F, &accepted));
+	clin_test_set_rpc_observer(NULL, NULL);
+	assert(accepted && s.player.hurt_resist_time == PLAYER_HURT_RESIST_TICKS);
+	assert(s.player.been_attacked && s.player.vel_x > 0.1F);
+	assert(g_sound_obs.count == 1 && g_sound_obs.sound_id == SOUND_RANDOM_HURT);
+	s.player.inventory.items[INVENTORY_SLOT_ARMOR + 0] = (struct item_data) {0};
+	s.player.health = MAX_PLAYER_HEALTH;
+	s.player.hurt_resist_time = 0;
+	s.player.last_damage = 0;
+	s.player.vel_x = s.player.vel_z = 0.0F;
+	printf("  0-damage player rejection (EntityPlayer:380) + fresh follow-up OK\n");
+
+	/* 2. Point-blank bow & snowball spawn [EntityArrow.java:35-38,
+	 * EntitySnowball.java:34-37]: spawning at Beta's exact right-hand eye offset
+	 * (posX -= mh_cos(yaw)*0.16, posY -= 0.1, posZ -= mh_sin(yaw)*0.16) prevents
+	 * skipping point-blank targets < 1 block away. Test both rx=0 (+Z) and rx=90 (-X). */
+	s.player.rx = 0.0F; /* facing +Z -> right-hand is -X */
+	s.player.ry = 0.0F;
+	s.player.inventory.items[INVENTORY_SLOT_HOTBAR + 0]
+		= (struct item_data) {.id = ITEM_BOW, .count = 1};
+	s.player.inventory.items[INVENTORY_SLOT_HOTBAR + 1]
+		= (struct item_data) {.id = ITEM_ARROW, .count = 6};
+	inventory_set_hotbar(&s.player.inventory, 0);
+	s.pending_arrow_count = 0;
+	struct server_rpc use_bow = {.type = SRPC_USE_ITEM, .payload.use_item.charge = 1.0F};
+	server_local_test_process_rpc(&s, &use_bow);
+	assert(s.pending_arrow_count == 1);
+	assert(fabsf(s.pending_arrows[0].pos[0] - ((float)s.player.x - 0.16F)) < 0.01F);
+	assert(fabsf(s.pending_arrows[0].pos[1] - ((float)s.player.y - 0.10F)) < 0.01F);
+	assert(fabsf(s.pending_arrows[0].pos[2] - (float)s.player.z) < 0.01F
+		   && "bow arrow spawned too far forward (skips point-blank targets)");
+	s.pending_arrow_count = 0;
+
+	/* Rotated yaw rx=90 deg (facing -X -> right-hand is -Z) */
+	s.player.rx = 90.0F;
+	server_local_test_process_rpc(&s, &use_bow);
+	assert(s.pending_arrow_count == 1);
+	assert(fabsf(s.pending_arrows[0].pos[0] - (float)s.player.x) < 0.01F);
+	assert(fabsf(s.pending_arrows[0].pos[2] - ((float)s.player.z - 0.16F)) < 0.01F);
+	s.pending_arrow_count = 0;
+
+	/* Point-blank snowball spawn [EntitySnowball.java:34-37] at rx=0 */
+	s.player.rx = 0.0F;
+	s.player.inventory.items[INVENTORY_SLOT_HOTBAR + 0]
+		= (struct item_data) {.id = ITEM_SNOW_BALL, .count = 2};
+	struct server_rpc use_sb = {.type = SRPC_USE_ITEM, .payload.use_item.charge = 1.0F};
+	server_local_test_process_rpc(&s, &use_sb);
+	struct entity* sb = NULL;
+	{
+		dict_entity_it_t it;
+		for(dict_entity_it(it, s.entities); !dict_entity_end_p(it); dict_entity_next(it)) {
+			struct entity* e = dict_entity_ref(it)->value;
+			if(e && e->type == ENTITY_SNOWBALL) { sb = e; break; }
+		}
+	}
+	assert(sb && "snowball throw did not spawn ENTITY_SNOWBALL");
+	assert(fabsf(sb->pos[0] - ((float)s.player.x - 0.16F)) < 0.01F);
+	assert(fabsf(sb->pos[1] - ((float)s.player.y - 0.10F)) < 0.01F);
+	assert(fabsf(sb->pos[2] - (float)s.player.z) < 0.01F
+		   && "snowball spawned too far forward (skips point-blank targets)");
+	dict_entity_erase(s.entities, sb->id);
+	free(sb);
+	s.player.inventory.items[INVENTORY_SLOT_HOTBAR + 0]
+		= (struct item_data) {.id = ITEM_BOW, .count = 1};
+
+	/* 3. Cross-dim bow aim-assist: a zombie in a live slot-1 world (Nether) right
+	 * on the player's +Z axis must NOT bend the arrow of a shooter in slot 0
+	 * (Overworld) aiming 5 degrees off +Z; positive control: an Overworld zombie
+	 * at the exact same coordinates DOES bend the arrow onto +Z (vel[0] ~ 0). */
+	string_t nether_level;
+	string_init_set_str(nether_level, TMP_WORLD);
+	server_world_create(&s.worlds[1], nether_level, WORLD_DIM_NETHER, 4242, true);
+	s.worlds[1].session = &s;
+	s.worlds[1].world_index = 1;
+	s.worlds[1].generation = 42;
+	uint32_t ne_mob_id = 77101;
+	struct entity* ne_mob = calloc(1, sizeof(*ne_mob));
+	assert(ne_mob);
+	entity_monster(ne_mob_id, ne_mob, true, &s.worlds[1], MONSTER_ZOMBIE);
+	ne_mob->pos[0] = (float)s.player.x;
+	ne_mob->pos[1] = (float)(s.player.y - PLAYER_EYE_HEIGHT);
+	ne_mob->pos[2] = (float)s.player.z + 5.0F;
+	ne_mob->health = 20;
+	dict_entity_set_at(s.entities, ne_mob_id, ne_mob);
+
+	s.player.rx = -5.0F; /* looking slightly +X of +Z (dir.x > 0.1) */
+	s.player.ry = 0.0F;
+	server_local_test_process_rpc(&s, &use_bow);
+	assert(s.pending_arrow_count == 1);
+	assert(s.pending_arrows[0].vel[0] > 0.10F
+		   && "bow_apply_aim_assist locked onto a zombie in another dimension!");
+	s.pending_arrow_count = 0;
+
+	/* Positive control: identical zombie in Overworld (slot 0) engages assist. */
+	uint32_t ow_mob_id = 77102;
+	struct entity* ow_mob = calloc(1, sizeof(*ow_mob));
+	assert(ow_mob);
+	entity_monster(ow_mob_id, ow_mob, true, &s.worlds[0], MONSTER_ZOMBIE);
+	ow_mob->pos[0] = (float)s.player.x;
+	ow_mob->pos[1] = (float)(s.player.y - PLAYER_EYE_HEIGHT);
+	ow_mob->pos[2] = (float)s.player.z + 5.0F;
+	ow_mob->health = 20;
+	dict_entity_set_at(s.entities, ow_mob_id, ow_mob);
+	server_local_test_process_rpc(&s, &use_bow);
+	assert(s.pending_arrow_count == 1);
+	assert(fabsf(s.pending_arrows[0].vel[0]) < 0.02F
+		   && "positive control failed: Overworld zombie did not engage bow aim-assist");
+	s.pending_arrow_count = 0;
+	dict_entity_erase(s.entities, ow_mob_id);
+	free(ow_mob);
+
+	/* 4. Nether / slot-1 mob hurt sound routing AND retired slot-1 suppression:
+	 * (a) damaging live ne_mob (worlds[1], gen 42) stamps CRPC_SOUND (1, 42);
+	 * (b) slot-1 SRPC_ENTITY_ATTACK dispatch enters block_world(worlds[1]);
+	 * (c) after server_world_destroy(&s.worlds[1]), damaging stale ne_mob MUST
+	 *     NOT leak a sound into Overworld (g_sound_obs.count == 0). */
+	memset(&g_sound_obs, 0, sizeof g_sound_obs);
+	clin_test_set_rpc_observer(sound_obs_cb, NULL);
+	assert(entity_monster_apply_damage(ne_mob, 2, false) == MONSTER_DAMAGE_FRESH);
+	clin_test_set_rpc_observer(NULL, NULL);
+	assert(g_sound_obs.count == 1
+		   && g_sound_obs.world_index == 1
+		   && g_sound_obs.world_generation == 42
+		   && "slot-1 mob hurt sound was stamped with wrong world (slot 0)!");
+
+	/* Slot-1 actor SRPC_ENTITY_ATTACK path (verifies block_world_enter/leave). */
+	double saved_px = s.player.x, saved_py = s.player.y, saved_pz = s.player.z;
+	s.player.x = (double)ne_mob->pos[0];
+	s.player.y = (double)ne_mob->pos[1] + PLAYER_EYE_HEIGHT;
+	s.player.z = (double)ne_mob->pos[2] - 2.0;
+	s.player.world_slot = 1;
+	ne_mob->data.monster.hurt_resist_time = 0;
+	ne_mob->data.monster.motion_d.pos[0] = ne_mob->pos[0];
+	ne_mob->data.monster.motion_d.pos[1] = ne_mob->pos[1];
+	ne_mob->data.monster.motion_d.pos[2] = ne_mob->pos[2];
+	struct server_rpc atk_ne = {
+		.type = SRPC_ENTITY_ATTACK,
+		.payload.entity_attack.entity_id = ne_mob_id,
+	};
+	memset(&g_sound_obs, 0, sizeof g_sound_obs);
+	clin_test_set_rpc_observer(sound_obs_cb, NULL);
+	server_local_test_process_rpc(&s, &atk_ne);
+	clin_test_set_rpc_observer(NULL, NULL);
+	assert(g_sound_obs.count == 1
+		   && g_sound_obs.world_index == 1
+		   && g_sound_obs.world_generation == 42);
+	assert(s.block_world == NULL
+		   && "server_local_process_entity_attack_for leaked block_world scope!");
+	s.player.x = saved_px;
+	s.player.y = saved_py;
+	s.player.z = saved_pz;
+	s.player.world_slot = 0;
+
+	/* Retired slot-1 world: stale mob hurt sound must be suppressed, never OW. */
+	server_world_destroy(&s.worlds[1]);
+	string_clear(nether_level);
+	ne_mob->data.monster.hurt_resist_time = 0;
+	memset(&g_sound_obs, 0, sizeof g_sound_obs);
+	clin_test_set_rpc_observer(sound_obs_cb, NULL);
+	assert(entity_monster_apply_damage(ne_mob, 2, false) == MONSTER_DAMAGE_FRESH);
+	clin_test_set_rpc_observer(NULL, NULL);
+	assert(g_sound_obs.count == 0
+		   && "retired slot-1 mob leaked hurt sound into Overworld!");
+	dict_entity_erase(s.entities, ne_mob_id);
+	free(ne_mob);
+
+	/* 5. PvP falling bonus reads server-integrated motion_y [EntityPlayer.java:491],
+	 * matching mob melee (not client vel_y). */
+	struct server_player guest_sp;
+	memset(&guest_sp, 0, sizeof guest_sp);
+	assert(inventory_create(&guest_sp.inventory, &inventory_logic_player, &s,
+							&guest_sp, INVENTORY_SIZE, 0, 0, 0));
+	guest_sp.active_inventory = &guest_sp.inventory;
+	guest_sp.x = s.player.x;
+	guest_sp.y = s.player.y;
+	guest_sp.z = s.player.z + 2.0;
+	guest_sp.has_pos = true;
+	guest_sp.finished_loading = true;
+	guest_sp.health = MAX_PLAYER_HEALTH;
+	guest_sp.world_slot = 0;
+	s.guest_actor = &guest_sp;
+	s.guest_gameplay = true;
+	s.guest_entity_id = 77202;
+	s.player.inventory.items[INVENTORY_SLOT_HOTBAR + 0] = (struct item_data) {0};
+	s.player.inventory.items[INVENTORY_SLOT_HOTBAR + 1] = (struct item_data) {0};
+
+	/* Falling motion_y < 0 with vel_y == 0 -> fist deals 2 Beta pts = 16 */
+	s.player.vel_y = 0.0F;
+	s.player.motion_y = -0.25;
+	struct server_rpc atk = {
+		.type = SRPC_ENTITY_ATTACK,
+		.payload.entity_attack.entity_id = s.guest_entity_id,
+	};
+	server_local_test_process_rpc(&s, &atk);
+	assert(MAX_PLAYER_HEALTH - guest_sp.health == 2 * (HEALTH_PER_HEART / 2)
+		   && "PvP falling bonus ignored server motion_y < 0");
+
+	/* Grounded motion_y == 0 with stale vel_y < 0 -> fist deals 1 Beta pt = 8 */
+	guest_sp.health = MAX_PLAYER_HEALTH;
+	guest_sp.hurt_resist_time = 0;
+	guest_sp.last_damage = 0;
+	guest_sp.x = s.player.x;
+	guest_sp.y = s.player.y;
+	guest_sp.z = s.player.z + 2.0;
+	s.player.vel_y = -0.5F;
+	s.player.motion_y = 0.0;
+	server_local_test_process_rpc(&s, &atk);
+	assert(MAX_PLAYER_HEALTH - guest_sp.health == 1 * (HEALTH_PER_HEART / 2)
+		   && "PvP falling bonus wrongly triggered on vel_y when motion_y == 0");
+
+	s.guest_actor = NULL;
+	s.guest_gameplay = false;
+	s.guest_entity_id = 0;
+	inventory_destroy(&guest_sp.inventory, &guest_sp);
+	printf("  point-blank bow + cross-dim aim-assist + slot-1 hurt sound + PvP motion_y OK\n");
+}
+
 int main(void) {
 	test_fixture_dir("test_player_combat_env_tmp", s_fixture_TMP_WORLD, sizeof s_fixture_TMP_WORLD);
 	clin_init();
@@ -833,6 +1114,7 @@ int main(void) {
 	struct thread drain;
 	thread_create(&drain, drain_entry, NULL, 64);
 	blocks_init();
+	items_init();
 	MKDIR(TMP_WORLD);
 	MKDIR(test_fixture_join(TMP_WORLD, "/region"));
 	remove(test_fixture_join(TMP_WORLD, "/region/r.0.0.mcr")); // repeatable clean-slate fixture
@@ -875,6 +1157,7 @@ int main(void) {
 	test_personal_bed_respawn_resolution();
 	test_respawn_is_fresh_entity_and_stops_old_hazards();
 	test_slime_contact();
+	test_split_server_combat_parity();
 
 	g_drain_run = 0;
 	thread_join(&drain);

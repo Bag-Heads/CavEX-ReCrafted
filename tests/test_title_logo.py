@@ -221,6 +221,12 @@ def production_harness():
     # without one compiles here and FAILS the "splash drawn" checks.
     splash = (function(title, "title_draw_splash") if "title_draw_splash(" in title
               else "static void title_draw_splash(const struct title_canvas* c) { (void)c; }")
+    update_notice = (
+        "#include \"game/update_check.h\"\n"
+        + "bool update_notice_available(char* out, size_t cap) { (void)out; (void)cap; return false; }\n"
+        + function(title, "title_draw_update_notice")
+        if "title_draw_update_notice(" in title else ""
+    )
     pointer_tex = "" if "texture_pointer" in names else "struct tex_gfx texture_pointer;"
     return PRELUDE + "\n" + "\n".join([
         "struct tex_gfx " + ", ".join(names) + ";",
@@ -236,6 +242,7 @@ def production_harness():
         ROTATION_RECORDER,
         function(title, "title_draw_wordmark"),
         function(title, "title_splash_pulse") if "title_splash_pulse(" in title else "", splash,
+        update_notice,
         function(title, "screen_title_render2D"),
     ]) + MAIN
 

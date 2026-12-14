@@ -466,6 +466,7 @@ void displaylist_init(struct displaylist* l, size_t vertices,
 	l->block_owned = false;
 	l->scratch_ok = false;
 	l->submitted = false;
+	l->compact_pos = false;
 	l->last_submit = 0;
 	l->backing = NULL;
 	l->vbo = 0;
@@ -564,7 +565,7 @@ void displaylist_destroy(struct displaylist* l) {
 	l->data = NULL;
 	l->length = l->index = 0;
 	l->finished = l->accounted = l->block_owned = false;
-	l->scratch_ok = l->submitted = false;
+	l->scratch_ok = l->submitted = l->compact_pos = false;
 	l->last_submit = 0;
 	l->vbo = 0;
 }
@@ -573,6 +574,7 @@ void displaylist_reset(struct displaylist* l) {
 	assert(l && !l->finished);
 	storage_retire(l);
 	l->index = 0;
+	l->compact_pos = false;
 }
 
 void displaylist_finalize(struct displaylist* l, uint16_t vtxcnt) {

@@ -2,6 +2,53 @@
 
 Base: xtreme8000/CavEX, then yyy257/fCavEX, ByteBit, jilleb/fCavEX (fork point 7023e0e). Beta 1.7.3 parity first; additions never change the world's rules. Full history: `git log 7023e0e..HEAD`.
 
+## 0.1.3 (2026-12-13)
+
+Changes since 0.1.2.
+
+### What's new
+- **No more save pauses.** Autosave and statistics now save in the background.
+- **Smoother split-screen portals.** Only the travelling player sees the loading screen; the other player keeps playing.
+- **Player 2 can join from the other dimension** instead of seeing "Server busy".
+- **Sort button** for your inventory and chests.
+- **One-press crafting on Beta 1.7.3 servers** ("Can make now" works online).
+- **Holiday looks without a re-import.** Beta packs imported on an older version get the holiday looks on their own.
+- **All 15 dye colours have their own icons.**
+- **Skins for each split-screen player,** with the hat layer shown.
+- **Play from a USB stick** as well as an SD card.
+- **Optional update check (off by default).** When turned on, the title screen can tell you a new version is out.
+
+### Fixes
+**Split-screen**
+- Player 1's inventory is no longer wiped by a portal trip.
+- Hits between the two players now do Beta's damage.
+- Fixed a flicker at Nether portals and a double flash for the traveller.
+- The camera follows the right world when the two players are in different dimensions.
+- Overworld lighting stays uniform when one player is in the Nether and the other stays in the Overworld.
+- Dimension travel keeps the day clock and weather synced between both players.
+- A trip back to a world the game still holds no longer fails with "Cannot open the other dimension now".
+- Mobs near Player 2 behave correctly; pushing and picking targets stay in each player's own world.
+
+**Creative mode**
+- Hostile mobs and wild/angry wolves no longer attack Creative players or disturb sleep in beds.
+- The Creative menu now includes all Beta 1.7.3 wood, leaf, sapling, wool, dye, slab, tall grass, and coal variants; the non-Beta Iron Chest is no longer obtainable.
+
+**Saves**
+- Safer saving when many areas save at once, and after a power cut during a save.
+- Less memory used by save files, so fewer save failures when memory runs low.
+
+**Looks and menus**
+- The held item draws in front of clouds, like Beta.
+- Third-person players now hold swords, tools, rods, blocks, and flat items with Beta 1.7.3 poses.
+- Minecarts with chests and furnaces now draw their cargo inside the cart.
+- The Select World list is in Beta's order.
+- Skins use Beta's hat-layer rule.
+
+**Online**
+- Multiplayer chat now sits compactly in the bottom-left corner, with a new **Options → Display → Show Chat** toggle.
+- Server list pings no longer leak memory; server descriptions with colour codes read correctly.
+- Leaving a server can no longer hang the game.
+
 ## 0.1.2 (2026-12-01)
 
 Changes since 0.1.1.

@@ -41,6 +41,7 @@
 #include "../../item/item_nbt.h"
 #include "../../item/items.h" // direct include (was transitive via blocks.h pre-split)
 #include "../../lighting.h"
+#include "../../network/client_interface.h"
 #include "../../network/client_world_payload.h"
 #include "../../network/server_interface.h"
 #include "../../network/server_local.h"
@@ -62,6 +63,7 @@
 #include "../mp_arm_swing.h" // card m1: Packet18 arm-swing call sites
 #include "hud_survival_row.h" // Batch J HUD hearts/armor/air row, survival-only (2026-09-03)
 #include "local_pause.h" // review 28 M1: the single-view pause is drawn OVER this HUD
+#include "screen_load_world.h" // Commit 11: immediate P1 loading pane on CRPC_TRANSFER_HOLD
 #include "../dig_start.h" // R1d: Beta clickBlock dig-start dedup + start_seq
 #include "../../platform/hw_telemetry.h" // split PvP: peer-attack observer line
 
@@ -170,8 +172,9 @@ static void screen_ingame_note_peer_attack(unsigned slot, uint32_t target) {
 void screen_ingame_render3D_owned(struct client_session* owner, mat4 view) {
 	
 	if (gstate.world_loaded && owner->camera_hit.entity_hit) {
-    struct entity *e = *dict_entity_get(world_view_entities(),
-                                        owner->camera_hit.entity_id);
+		struct entity** pp = dict_entity_get(world_view_entities(),
+											 owner->camera_hit.entity_id);
+		struct entity* e = pp ? *pp : NULL;
 		if (e) {
 			if (e->type != 0 && e->type != 1){
 			gfx_blending(MODE_BLEND);
@@ -208,9 +211,14 @@ void screen_ingame_render3D_owned(struct client_session* owner, mat4 view) {
 		gfx_blending(MODE_OFF);
 		gfx_alpha_test(true);
 	}
+}
 
-	
-
+/* First-person held item / map / bare hand [Beta EntityRenderer.java:568-569].
+ * Runs AFTER translucent world, weather, and clouds with a viewport-scoped
+ * depth clear so close walls, tall grass, water, rain, and peers never clip
+ * the held hand, while staying in [0.20F, 0.90F] so 3D GUI items ([0.0, 0.2])
+ * drawn afterwards still render cleanly on top. */
+void screen_ingame_render_hand_owned(struct client_session* owner) {
 	float place_lerp = 0.0F;
 	size_t slot = inventory_get_hotbar(
 		windowc_get_latest(owner->windows[WINDOWC_INVENTORY]));
@@ -248,7 +256,19 @@ void screen_ingame_render3D_owned(struct client_session* owner, mat4 view) {
 						  floorf(owner->camera.y), floorf(owner->camera.z));
 	uint8_t light = (in_block.torch_light << 4) | in_block.sky_light;
 
-	gfx_depth_range(0.0F, 0.1F);
+	gfx_fog(false);
+	gfx_write_buffers(true, true, true);
+	gfx_depth_func(MODE_LEQUAL);
+	gfx_cull_func(MODE_BACK);
+	gfx_blending(MODE_OFF);
+	gfx_alpha_test(true);
+	gfx_texture(true);
+	gfx_tint(false);
+	gfx_entity_tint(0.0F, 0.0F, 0.0F, 0.0F);
+	gfx_entity_modulate(1.0F, 1.0F, 1.0F);
+	gfx_matrix_texture(false, NULL);
+	gfx_clear_depth();
+	gfx_depth_range(0.20F, 0.90F);
 
 	mat4 model;
 	struct item_data item;
@@ -282,6 +302,10 @@ void screen_ingame_render3D_owned(struct client_session* owner, mat4 view) {
 			glm_rotate_x(model, glm_rad(-sinf(sqrtLerpPI) * 80.0F), model);
 
 			glm_scale_uni(model, 0.4F);
+			/* Beta 1.7.3 ItemRenderer.java:238-240:
+			 * shouldRotateAroundWhenRendering() is true only for ItemFishingRod. */
+			if(item.id == ITEM_FISHING_ROD)
+				glm_rotate_y(model, glm_rad(180.0F), model);
 			glm_translate(model, (vec3) {-0.5F, -0.5F, -0.5F});
 			render_item_update_light(light);
 			items[item.id]->renderItem(item_get(&item), &item, model, false,
@@ -320,6 +344,7 @@ void screen_ingame_render3D_owned(struct client_session* owner, mat4 view) {
 	}
 
 	gfx_depth_range(0.0F, 1.0F);
+	gfx_lighting(true);
 }
 
 /* S1-b: the in-game ACTION path, owner-routed (Astra call #6 ruling item 7).
@@ -1098,7 +1123,11 @@ static void screen_ingame_update_slot(struct client_session* p, unsigned slot,
 }
 
 static void screen_ingame_update(struct screen* s, float dt) {
+	struct clin_view_world action_world;
+	if(!clin_world_view_enter(0, &action_world))
+		return;
 	screen_ingame_update_slot(&gstate.players[0], 0, NULL, dt);
+	clin_world_view_leave(&action_world);
 }
 
 /* S1-b entry for a NON-host local owner (the split-screen guest, owner 1).
@@ -1211,6 +1240,11 @@ bool screen_ingame_guest_action_frame(struct client_session* owner,
 }
 
 static void screen_ingame_render2D(struct screen* s, int width, int height) {
+	if(!gstate.remote_session && clin_transfer_actor_held(0)
+	   && !gstate.paused && !gstate.world_load_failed) {
+		lworld_render_host_hold(width, height);
+		return;
+	}
 	struct input_player_frame input;
 	input_prompt_frame(0, &input);
 	screen_ingame_render2D_owned(&gstate.players[0], &input, width, height);
@@ -2205,24 +2239,18 @@ void screen_ingame_render2D_owned(struct client_session* owner,
 	int chat_base = height - 74 * GFX_GUI_SCALE;
 	if(gstate.remote_session && screen_ingame_chat_socket_owner(owner_slot))
 		chat_base = chat_hud_clamp_base_y(chat_base, height - 88);
-	/* UI card 16 ("the feed sits clear of the hearts", bD-fable-chat-feed):
-	 * the newest line's lowest mark (its shadow) ends one GUI unit above the
-	 * pane's survival block (hearts / armour / air, screen_ingame_hud_layout)
-	 * in every session. Full screen: 7 px up (bottom 350 -> 343, block from
-	 * 345); a split pane already clears it (110 < 113), so nothing moves
-	 * there. Pure arithmetic on the pane size: no draw when no line shows. */
+	/* Keep the bottom-left chat feed clear of the hearts row on both 4:3 and
+	 * 16:9, and honor Options -> Display -> Show Chat (maintainer 2026-12-12). */
 	{
 		struct screen_ingame_hud_layout feed_hud;
 		screen_ingame_hud_layout(width, height, &feed_hud);
 		chat_base = chat_hud_clamp_base_y(chat_base,
 										  feed_hud.hearts.y - GFX_GUI_SCALE);
 	}
-	/* Wave 2 (DESIGN-LOCK "Chat while playing", bD-fable-chat-feed.png):
-	 * the feed starts inside the safe margin with a band as wide as each
-	 * line (chat_hud.h); Beta's lines, fade and rows are unchanged. */
-	chat_hud_render(&gstate.chat_ring,
-					chat_hud_feed_x(&gstate.chat_ring, width, 10), chat_base,
-					false, 10);
+	if(!gstate.config.hide_chat)
+		chat_hud_render(&gstate.chat_ring,
+						chat_hud_feed_x(&gstate.chat_ring, width, 10),
+						chat_base, false, 10);
 	/* H-C2 chat socket (docs/mp_chat_auth_research_2026-09-11.md decision
 	 * item 4, rebuilt to build spec 15 A.1/A.3/A.4). A remote session shows
 	 * how to open the composer for as long as the session is eligible -- A.4
@@ -3089,7 +3117,7 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
 	gutil_connection_notices(owner == &gstate.players[1] ? 1 : 0,
 							 gstate.players[1].local_player != NULL, 16, 8,
 							 width - 32, height - 8); /* card at the one anchor, 24,16 (maintainer design A, 10-31) */
-	if(owner == &gstate.players[0])
+	if(owner == &gstate.players[0] && !local_pause_active(&owner->pause))
 		screen_controller_recovery_render(width, height);
 	/* Approved owner-local toast/hint. Menus and death freeze presentation;
 	 * the global update still observes binding changes on hidden frames. */
@@ -3143,12 +3171,15 @@ float angle = daytime_celestial_angle(day_ticks / 24000.0f);
 					lines[n - 1].y + lines[n - 1].height - lines[0].y};
 		}
 	}
-	int chat_lines = chat_hud_visible_lines(&gstate.chat_ring, false, 10);
+	int chat_lines = !gstate.config.hide_chat
+		? chat_hud_visible_lines(&gstate.chat_ring, false, 10)
+		: 0;
 	if(chat_lines)
-		occupied[2] = (struct menu_rect) {2 * GFX_GUI_SCALE,
-			chat_base - (chat_lines - 1) * 9 * GFX_GUI_SCALE - GFX_GUI_SCALE,
-			320 * GFX_GUI_SCALE, (chat_lines - 1) * 9 * GFX_GUI_SCALE
-				+ 10 * GFX_GUI_SCALE};
+		occupied[2] = (struct menu_rect) {
+			chat_hud_feed_x(&gstate.chat_ring, width, 10),
+			chat_base - (chat_lines - 1) * CHAT_FEED_LINE_PITCH - 1,
+			320 * CHAT_FEED_FONT_PX / 8 + CHAT_FEED_BAND_PAD,
+			chat_lines * CHAT_FEED_LINE_PITCH + 1};
 	if(gstate.debug_overlay && compact_debug) {
 		snprintf(str, sizeof str, "P%u  %s  %.0f FPS", owner_slot + 1,
 			CW_BUILD_ID, (double)gstate.stats.fps);

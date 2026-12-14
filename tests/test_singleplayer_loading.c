@@ -5,6 +5,7 @@
 #include "network/client_world_payload.h"
 #include "network/level_archive.h"
 #include "graphics/texture_atlas.h"
+#include "platform/gfx.h"
 #include "platform/texture.h"
 #include "game/gui/loading_tips.h"
 #include "item/item_types.h"
@@ -160,6 +161,7 @@ bool level_archive_read(struct level_archive* la,struct level_archive_tag tag,
 }
 void level_archive_discard(struct level_archive* la) { (void)la; archive_discards++; }
 void gfx_texture(bool enable) { (void)enable; }
+void gfx_blending(enum gfx_blend mode) { (void)mode; }
 int gutil_font_width(const char* s,int size) {
 	if(!preview) return (int)strlen(s)*size/2;
 	int width=0;

@@ -281,6 +281,7 @@ void screen_stats_save_render(unsigned owner, const struct input_player_frame* f
 	 * gameplay places (the card ends above them), then the card. A split
 	 * pane gets no hearts / hotbar (SPLITMENU-HUD: hud_menu_draw_owned
 	 * draws nothing there). */
+	gfx_blending(MODE_BLEND);
 	gfx_texture(false);
 	gutil_texquad_col(0, 0, 0, 0, 0, 0, w, h, 0, 0, 0, 180);
 	gfx_texture(true);

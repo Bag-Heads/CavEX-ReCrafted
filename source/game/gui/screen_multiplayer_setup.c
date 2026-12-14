@@ -456,13 +456,16 @@ static bool mps_ping_parse_response(const uint8_t* data, size_t len,
 
 	size_t sep1 = SIZE_MAX, sep2 = SIZE_MAX;
 	size_t dlen = strlen(display);
-	for(size_t i = 0; i < dlen; i++) {
-		if((unsigned char)display[i] != 0xA7)
+	/* Split on the LAST two section-sign markers (PARKING_LOT #95) so Beta
+	 * MOTDs that carry 0xA7 colour codes are preserved intact instead of
+	 * truncating at the first colour escape. */
+	for(size_t i = dlen; i > 0; i--) {
+		if((unsigned char)display[i - 1] != 0xA7)
 			continue;
-		if(sep1 == SIZE_MAX)
-			sep1 = i;
+		if(sep2 == SIZE_MAX)
+			sep2 = i - 1;
 		else {
-			sep2 = i;
+			sep1 = i - 1;
 			break;
 		}
 	}
@@ -551,6 +554,7 @@ static bool mps_persist_servers(void) {
  * mp.username so mpc_begin_connect's unchanged read keeps working, then
  * hands off to the unchanged connect screen. */
 static void mps_note_join_status(const struct config_mp_server* srv);
+static void mps_ping_leave(void);
 static void mps_activate(const struct config_mp_server* srv) {
 	mps_remember_selection();
 	mps_note_join_status(srv);
@@ -580,9 +584,10 @@ static void mps_activate(const struct config_mp_server* srv) {
 	 * mpc_begin_connect (unchanged) still connects with the right values;
 	 * mps_save_failed being sticky is what surfaces the warning "on
 	 * return" (see its own comment). */
-	if(screen_multiplayer_connect)
+	if(screen_multiplayer_connect) {
+		mps_ping_leave();
 		screen_set(screen_multiplayer_connect);
-	else
+	} else
 		fprintf(stderr,
 				"[mp-setup] screen_multiplayer_connect not registered\n");
 }
@@ -670,6 +675,82 @@ static struct thread ping_thread;
 static struct mps_ping_handoff* ping_handoff;
 static bool ping_net_ready; /* PC: always true; Wii: gated on net_bringup */
 
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+static ptime_t s_test_ping_clock_base;
+static int64_t (*s_test_ping_clock_fn)(void* user);
+static void* s_test_ping_clock_user;
+static struct screen_mps_test_socket_ops s_test_sock_ops;
+static bool s_test_sock_ops_active;
+#endif
+
+static ptime_t mps_ping_now(void) {
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	if(s_test_ping_clock_fn) {
+		int64_t ms = s_test_ping_clock_fn(s_test_ping_clock_user);
+		if(ms < 0)
+			ms = 0;
+		return time_add_ms(s_test_ping_clock_base, (unsigned int)ms);
+	}
+#endif
+	return time_get();
+}
+
+static bool mps_sock_init(char* err, size_t err_cap) {
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	if(s_test_sock_ops_active)
+		return true;
+#endif
+	return net_socket_platform_init(err, err_cap);
+}
+
+static void mps_sock_cleanup(void) {
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	if(s_test_sock_ops_active)
+		return;
+#endif
+	net_socket_platform_cleanup();
+}
+
+static net_socket_t mps_sock_connect(const char* host, uint16_t port, char* err,
+									 size_t err_cap) {
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	if(s_test_sock_ops_active && s_test_sock_ops.connect)
+		return (net_socket_t)s_test_sock_ops.connect(host, port, err, err_cap,
+													 s_test_sock_ops.user);
+#endif
+	return net_socket_connect(host, port, err, err_cap);
+}
+
+static int mps_sock_send(net_socket_t sock, const void* data, size_t len) {
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	if(s_test_sock_ops_active && s_test_sock_ops.send)
+		return s_test_sock_ops.send((intptr_t)sock, data, len,
+									s_test_sock_ops.user);
+#endif
+	return net_socket_send(sock, data, len);
+}
+
+static int mps_sock_receive_timeout(net_socket_t sock, void* data, size_t len,
+									unsigned timeout_ms) {
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	if(s_test_sock_ops_active && s_test_sock_ops.receive_timeout)
+		return s_test_sock_ops.receive_timeout((intptr_t)sock, data, len,
+											   timeout_ms,
+											   s_test_sock_ops.user);
+#endif
+	return net_socket_receive_timeout(sock, data, len, timeout_ms);
+}
+
+static void mps_sock_close(net_socket_t sock) {
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	if(s_test_sock_ops_active && s_test_sock_ops.close) {
+		s_test_sock_ops.close((intptr_t)sock, s_test_sock_ops.user);
+		return;
+	}
+#endif
+	net_socket_close(sock);
+}
+
 /* What the list holds for the row being joined (a saved row is passed by its
  * own servers[] slot; Direct connect and the name gate's parked copy are
  * matched by address), else "not measured". Read by the connect card only. */
@@ -694,11 +775,66 @@ static void mps_ping_handoff_unref(struct mps_ping_handoff* h) {
 	}
 }
 
-/* Runs entirely off the render thread. Reuses net_socket_connect/_send/
- * _receive completely UNMODIFIED (see header comment) -- a slow/silent
- * peer can hold THIS thread for as long as those calls' own internal
- * bounds allow; only the screen-side mps_ping_tick() enforces the tighter
- * ~2s/~1.5s per-row budget, by abandoning rather than blocking on it. */
+#define MPS_PING_FRAME_MAX (3u + (MP_TEXT_CAPACITY - 1u) * 2u)
+#define MPS_PING_RECV_SLICE_MS 100u
+
+/* Accumulate a complete 0xFF + string16 status reply across arbitrary TCP
+ * segment boundaries under one shared deadline (MPS_PING_PHASE_B_BUDGET_MS),
+ * exiting promptly if the UI abandons the row or the peer stays silent. */
+static bool mps_ping_read_status_frame(net_socket_t sock,
+									   struct mps_ping_handoff* h,
+									   ptime_t phase_b_start,
+									   struct mps_ping_status* out) {
+	uint8_t buf[256];
+	_Static_assert(sizeof(buf) >= MPS_PING_FRAME_MAX,
+				   "ping status buffer must fit max MP_TEXT_CAPACITY frame");
+	ptime_t deadline = time_add_ms(phase_b_start, MPS_PING_PHASE_B_BUDGET_MS);
+	size_t got = 0;
+	size_t want = 0;
+	bool have_len = false;
+
+	while(!have_len || got < want) {
+		thread_mutex_lock(&h->lock);
+		bool abandoned = h->abandoned;
+		thread_mutex_unlock(&h->lock);
+		if(abandoned)
+			return false;
+
+		ptime_t now = mps_ping_now();
+		if(time_reached(now, deadline))
+			return false;
+		int32_t rem = time_diff_ms(now, deadline);
+		unsigned slice = rem <= 0 ? 1u
+			: (rem > (int32_t)MPS_PING_RECV_SLICE_MS ? MPS_PING_RECV_SLICE_MS
+													 : (unsigned)rem);
+
+		size_t req = have_len ? (want - got) : (sizeof(buf) - got);
+		if(req == 0)
+			return false;
+		int r = mps_sock_receive_timeout(sock, buf + got, req, slice);
+		if(r == NET_SOCKET_WOULDBLOCK)
+			continue;
+		if(r <= 0)
+			return false;
+		got += (size_t)r;
+
+		if(got >= 1 && buf[0] != MP_PACKET_DISCONNECT)
+			return false;
+		if(!have_len && got >= 3) {
+			int16_t raw_units
+				= (int16_t)(((uint16_t)buf[1] << 8) | (uint16_t)buf[2]);
+			if(raw_units < 0 || (size_t)raw_units >= MP_TEXT_CAPACITY)
+				return false;
+			want = 3u + (size_t)raw_units * 2u;
+			have_len = true;
+		}
+	}
+	return have_len && got >= want && mps_ping_parse_response(buf, want, out);
+}
+
+/* Runs entirely off the render thread. Connects via net_socket_connect(), then
+ * reads the optional 0xFE/0xFF status reply via net_socket_receive_timeout()
+ * bounded by the same MPS_PING_PHASE_B_BUDGET_MS deadline as the UI. */
 static void* mps_ping_worker(void* user) {
 	struct mps_ping_handoff* h = user;
 	char host[MP_ADDRESS_HOST_CAPACITY];
@@ -709,13 +845,13 @@ static void* mps_ping_worker(void* user) {
 	thread_mutex_unlock(&h->lock);
 
 	char err[64];
-	bool session = net_socket_platform_init(err, sizeof(err));
-	ptime_t connect_t0 = time_get();
+	bool session = mps_sock_init(err, sizeof(err));
+	ptime_t connect_t0 = mps_ping_now();
 	net_socket_t sock = session
-		? net_socket_connect(host, port, err, sizeof(err))
+		? mps_sock_connect(host, port, err, sizeof(err))
 		: NET_SOCKET_INVALID;
 	bool reachable = sock != NET_SOCKET_INVALID;
-	int32_t latency = reachable ? time_diff_ms(connect_t0, time_get()) : -1;
+	int32_t latency = reachable ? time_diff_ms(connect_t0, mps_ping_now()) : -1;
 
 	bool has_status = false;
 	struct mps_ping_status status;
@@ -723,30 +859,27 @@ static void* mps_ping_worker(void* user) {
 
 	if(reachable) {
 		bool abandoned_now;
+		ptime_t phase_b_start = mps_ping_now();
 		thread_mutex_lock(&h->lock);
 		abandoned_now = h->abandoned;
 		if(!abandoned_now) {
 			h->reachable = true;
 			h->latency_ms = latency;
 			h->phase = 1;
-			h->phase_start = time_get();
+			h->phase_start = phase_b_start;
 		}
 		thread_mutex_unlock(&h->lock);
 
 		if(!abandoned_now) {
 			uint8_t probe = 0xFE;
-			if(net_socket_send(sock, &probe, 1) == 1) {
-				uint8_t buf[256];
-				int n = net_socket_receive(sock, buf, sizeof(buf));
-				if(n > 0)
-					has_status = mps_ping_parse_response(buf, (size_t)n,
-														 &status);
-			}
+			if(mps_sock_send(sock, &probe, 1) == 1)
+				has_status = mps_ping_read_status_frame(sock, h, phase_b_start,
+														&status);
 		}
-		net_socket_close(sock);
+		mps_sock_close(sock);
 	}
 	if(session)
-		net_socket_platform_cleanup();
+		mps_sock_cleanup();
 
 	thread_mutex_lock(&h->lock);
 	if(!h->abandoned) {
@@ -754,17 +887,79 @@ static void* mps_ping_worker(void* user) {
 		h->latency_ms = latency;
 		h->has_status = has_status;
 		h->status = status;
-		h->done = true;
 	}
+	/* Always signal completion so the deferred reaper can join & reclaim
+	 * this worker's 64 KB MEM2 stack + LWP handle on Wii even after timeout. */
+	h->done = true;
 	thread_mutex_unlock(&h->lock);
 	mps_ping_handoff_unref(h);
 	return NULL;
 }
 
-/* Abandons any in-flight probe and clears every row back to IDLE (gray,
- * "not yet pinged"). Called on screen entry, after a saved-list mutation,
- * and by the Refresh button. */
-static void mps_ping_reset_sweep(void) {
+/* Deferred reaper for timed-out/abandoned ping workers (eliminates the
+ * 64 KB MEM2/LWP stack leak per dead server on Wii): parks the thread +
+ * handoff until the worker exits its IOS socket call and sets h->done, then
+ * joins and frees the stack on the main thread without ever blocking. */
+#define MPS_PING_REAP_SLOTS 8
+struct mps_ping_reap_slot {
+	bool active;
+	struct thread thread;
+	struct mps_ping_handoff* handoff;
+};
+static struct mps_ping_reap_slot s_ping_reap[MPS_PING_REAP_SLOTS];
+static uint32_t s_ping_reap_reclaimed;
+static uint32_t s_ping_reap_overflow_leaked;
+
+static size_t mps_ping_reap_active_count(void) {
+	size_t n = 0;
+	for(size_t i = 0; i < MPS_PING_REAP_SLOTS; i++)
+		if(s_ping_reap[i].active)
+			n++;
+	return n;
+}
+
+static void mps_ping_reap_poll(void) {
+	for(size_t i = 0; i < MPS_PING_REAP_SLOTS; i++) {
+		if(!s_ping_reap[i].active)
+			continue;
+		bool done;
+		thread_mutex_lock(&s_ping_reap[i].handoff->lock);
+		done = s_ping_reap[i].handoff->done;
+		thread_mutex_unlock(&s_ping_reap[i].handoff->lock);
+		if(done) {
+			thread_dispose(&s_ping_reap[i].thread, true);
+			mps_ping_handoff_unref(s_ping_reap[i].handoff);
+			s_ping_reap[i].handoff = NULL;
+			s_ping_reap[i].active = false;
+			s_ping_reap_reclaimed++;
+		}
+	}
+}
+
+static void mps_ping_park_for_reap(struct thread* t,
+								   struct mps_ping_handoff* h) {
+	mps_ping_reap_poll();
+	for(size_t i = 0; i < MPS_PING_REAP_SLOTS; i++) {
+		if(!s_ping_reap[i].active) {
+			s_ping_reap[i].active = true;
+			s_ping_reap[i].thread = *t;
+			s_ping_reap[i].handoff = h;
+			memset(t, 0, sizeof(*t));
+			return;
+		}
+	}
+	/* All 8 reaper slots simultaneously blocked in IOS: fall back to the
+	 * bounded disposable abandon rather than ever blocking the UI thread. */
+	thread_dispose(t, false);
+	mps_ping_handoff_unref(h);
+	s_ping_reap_overflow_leaked++;
+}
+
+/* Parks any active in-flight ping worker into the deferred reaper when leaving
+ * the Multiplayer setup screen (Join, tab switch, Back, Delete confirm, or
+ * process shutdown) so leaving the screen never strands an unjoined thread. */
+static void mps_ping_leave(void) {
+	mps_ping_reap_poll();
 	if(ping_in_flight) {
 		bool done;
 		thread_mutex_lock(&ping_handoff->lock);
@@ -772,25 +967,66 @@ static void mps_ping_reset_sweep(void) {
 		if(!done)
 			ping_handoff->abandoned = true;
 		thread_mutex_unlock(&ping_handoff->lock);
-		/* Audit finding 1b: a handoff whose worker already finished
-		 * (done==true) is not genuinely "in flight" any more -- joining
-		 * costs nothing (LWP_JoinThread/pthread_join return promptly, the
-		 * worker is done or a few instructions from it) and avoids leaking
-		 * the LWP bookkeeping + 64KB MEM2 stack for no reason. Only a
-		 * worker that is STILL actually running takes the documented
-		 * abandon-leak path: the worker keeps running to its own bound and
-		 * closes its own socket; Wii keeps the LWP/stack on purpose
-		 * (thread.h's documented disposable-connector leak). This is what
-		 * bounds the leak to real timeouts instead of button-mashing
-		 * Refresh or re-entering this screen mid-sweep (also see finding
-		 * 1a's mps_button_enabled(MPS_BUTTON_REFRESH) gate below, which
-		 * keeps Refresh from even reaching this call while a sweep is
-		 * genuinely in flight). */
-		thread_dispose(&ping_thread, done);
-		mps_ping_handoff_unref(ping_handoff);
+		if(done) {
+			thread_dispose(&ping_thread, true);
+			mps_ping_handoff_unref(ping_handoff);
+		} else {
+			mps_ping_park_for_reap(&ping_thread, ping_handoff);
+		}
 		ping_handoff = NULL;
 		ping_in_flight = false;
 	}
+}
+
+#define MPS_PING_SHUTDOWN_WAIT_MS 150u
+
+bool screen_mps_ping_reap_poll(bool blocking_shutdown) {
+	if(blocking_shutdown) {
+		mps_ping_leave();
+		ptime_t deadline = time_add_ms(time_get(), MPS_PING_SHUTDOWN_WAIT_MS);
+		for(;;) {
+			mps_ping_reap_poll();
+			bool any_active = false;
+			for(size_t i = 0; i < MPS_PING_REAP_SLOTS; i++) {
+				if(s_ping_reap[i].active) {
+					any_active = true;
+					break;
+				}
+			}
+			if(!any_active || time_reached(time_get(), deadline))
+				break;
+			thread_msleep(5);
+		}
+		for(size_t i = 0; i < MPS_PING_REAP_SLOTS; i++) {
+			if(!s_ping_reap[i].active)
+				continue;
+			bool done;
+			thread_mutex_lock(&s_ping_reap[i].handoff->lock);
+			done = s_ping_reap[i].handoff->done;
+			thread_mutex_unlock(&s_ping_reap[i].handoff->lock);
+			/* Audit 2026-12-04 §1.1: never pass completed=true for a ping
+			 * worker still stuck in IOS/DNS at shutdown (hangs LWP_JoinThread
+			 * on Wii). Reclaim finished workers; honestly abandon stuck ones. */
+			thread_dispose(&s_ping_reap[i].thread, done);
+			mps_ping_handoff_unref(s_ping_reap[i].handoff);
+			s_ping_reap[i].handoff = NULL;
+			s_ping_reap[i].active = false;
+			if(done)
+				s_ping_reap_reclaimed++;
+			else
+				s_ping_reap_overflow_leaked++;
+		}
+		return s_ping_reap_overflow_leaked == 0;
+	}
+	mps_ping_reap_poll();
+	return s_ping_reap_overflow_leaked == 0;
+}
+
+/* Abandons any in-flight probe and clears every row back to IDLE (gray,
+ * "not yet pinged"). Called on screen entry, after a saved-list mutation,
+ * and by the Refresh button. */
+static void mps_ping_reset_sweep(void) {
+	mps_ping_leave();
 	for(size_t i = 0; i < CONFIG_MP_SERVER_LIST_MAX; i++) {
 		row_ping[i].state = MPS_PING_IDLE;
 		row_ping[i].latency_ms = -1;
@@ -821,7 +1057,7 @@ static void mps_ping_start_row(size_t idx) {
 	h->port = port;
 	h->refs = 2;
 	h->phase = 0;
-	h->phase_start = time_get();
+	h->phase_start = mps_ping_now();
 
 	/* Priority 32, same "mesher band" thread_spawn_disposable's other
 	 * caller uses (server_remote_transport.c) -- background probe work
@@ -870,12 +1106,12 @@ static void mps_ping_apply_done(bool reachable, int32_t latency,
 }
 
 /* Shared tail of the "abandon a still-live probe past its budget" path
- * (finding 2's revalidated timeout, and the only path that still hits the
- * documented Wii LWP/stack leak). Caller must already hold+release the lock
- * and have set ping_handoff->abandoned = true before calling this. */
+ * (finding 2's revalidated timeout): parks the worker in s_ping_reap[] for
+ * deferred non-blocking join/reclamation once the worker exits its bounded
+ * receive or connect call. Caller must already hold+release the lock and have
+ * set ping_handoff->abandoned = true before calling this. */
 static void mps_ping_apply_abandon(bool reachable, int32_t latency) {
-	thread_dispose(&ping_thread, false);
-	mps_ping_handoff_unref(ping_handoff);
+	mps_ping_park_for_reap(&ping_thread, ping_handoff);
 	ping_handoff = NULL;
 	ping_in_flight = false;
 	if(ping_row_index < server_count) {
@@ -894,6 +1130,7 @@ static void mps_ping_apply_abandon(bool reachable, int32_t latency) {
  * from every view, so a sweep keeps progressing no matter what subview the
  * player is looking at. */
 static void mps_ping_tick(void) {
+	mps_ping_reap_poll();
 	if(ping_in_flight) {
 		bool done, reachable = false, has_status = false;
 		int32_t latency = -1;
@@ -922,7 +1159,7 @@ static void mps_ping_tick(void) {
 		unsigned budget_ms = phase == 0 ? MPS_PING_CONNECT_BUDGET_MS
 										: MPS_PING_PHASE_B_BUDGET_MS;
 		ptime_t deadline = time_add_ms(phase_start, budget_ms);
-		if(time_reached(time_get(), deadline)) {
+		if(time_reached(mps_ping_now(), deadline)) {
 			/* Finding 2 (TOCTOU): re-lock and re-read before acting -- the
 			 * worker may have finished, or advanced phase A -> B (its own
 			 * fresh budget), in the gap between the snapshot above and this
@@ -943,7 +1180,7 @@ static void mps_ping_tick(void) {
 				budget_ms = phase == 0 ? MPS_PING_CONNECT_BUDGET_MS
 										: MPS_PING_PHASE_B_BUDGET_MS;
 				deadline = time_add_ms(phase_start, budget_ms);
-				deadline_now_reached = time_reached(time_get(), deadline);
+				deadline_now_reached = time_reached(mps_ping_now(), deadline);
 			}
 			enum mps_ping_toctou_action action
 				= mps_ping_toctou_decide(done, deadline_now_reached);
@@ -963,6 +1200,12 @@ static void mps_ping_tick(void) {
 	}
 
 	if(!ping_net_ready || ping_cursor >= server_count)
+		return;
+
+	/* Reserve deferred-reap capacity before spawning a new probe so a 16-row
+	 * sweep (or mid-sweep Refresh) can never exhaust s_ping_reap[] and lose a
+	 * Wii stack/LWP join handle. Defers without blocking UI input. */
+	if(mps_ping_reap_active_count() >= MPS_PING_REAP_SLOTS)
 		return;
 
 	mps_ping_start_row(ping_cursor);
@@ -1203,6 +1446,7 @@ static void mps_delete_selected(void) {
 		.cb = mps_delete_confirmed,
 		.destructive = true,
 	});
+	mps_ping_leave();
 	screen_set(&screen_confirm);
 }
 
@@ -1418,8 +1662,8 @@ static void mps_focus_revalidate(void) {
 }
 static void mps_open_tab(enum play_tab tab) {
  mps_remember_selection();play_session_set_tab(tab);
- if(tab==PLAY_TAB_LOAD) screen_set(&screen_select_world);
- else if(tab==PLAY_TAB_CREATE) screen_set(&screen_create_world);
+ if(tab==PLAY_TAB_LOAD) { mps_ping_leave(); screen_set(&screen_select_world); }
+ else if(tab==PLAY_TAB_CREATE) { mps_ping_leave(); screen_set(&screen_create_world); }
 }
 static void mps_activate_button(int button) {
  if(!mps_button_enabled(button)) return;
@@ -1428,7 +1672,7 @@ static void mps_activate_button(int button) {
  switch(button) {
  case MPS_BUTTON_DIRECT: mps_enter_direct_connect();break;
  case MPS_BUTTON_ADD: mps_enter_edit_server(true,0);break;
- case MPS_BUTTON_BACK: screen_set(&screen_title);break;
+ case MPS_BUTTON_BACK: mps_ping_leave();screen_set(&screen_title);break;
  /* Ping every saved server again, here, without leaving the tab. */
  case MPS_BUTTON_REFRESH: mps_ping_reset_sweep();break;
  default:break;
@@ -2468,7 +2712,6 @@ void screen_mps_test_set_row_ping(size_t row,int32_t latency_ms) {
  * result stored through the product's own writer. */
 unsigned screen_mps_test_motd_fits(void);
 unsigned screen_mps_test_motd_fits(void) { return mps_motd_fits; }
-void screen_mps_test_set_row_status(size_t row,int32_t latency_ms,const char* motd,int online,int max);
 void screen_mps_test_set_row_status(size_t row,int32_t latency_ms,const char* motd,int online,int max) {
  struct mps_ping_status st={.online=online,.max=max};
  if(motd)snprintf(st.motd,sizeof(st.motd),"%s",motd);
@@ -2584,6 +2827,199 @@ int screen_mps_test_edit_field(void) { return edit_focus; }
 bool screen_mps_test_osk_writes_address(void) {
 	return osk.edit.buf == edit_addr_buf;
 }
+
+static void mps_test_wait_ms(unsigned ms) {
+	ptime_t until = time_add_ms(time_get(), ms);
+	while(!time_reached(time_get(), until)) {
+		/* Busy-wait avoids pulling thread_msleep into stubbed frontend tests. */
+	}
+}
+
+static void* mps_test_slow_worker(void* user) {
+	struct mps_ping_handoff* h = user;
+	thread_msleep(2);
+	thread_mutex_lock(&h->lock);
+	h->done = true;
+	thread_mutex_unlock(&h->lock);
+	mps_ping_handoff_unref(h);
+	return NULL;
+}
+
+void screen_mps_test_ping_reap_stress(unsigned cycles, uint32_t* out_reclaimed,
+									  uint32_t* out_overflow,
+									  uint32_t* out_active) {
+	/* Drain any prior state cleanly before measuring. */
+	screen_mps_ping_reap_poll(true);
+	uint32_t before_reclaimed = s_ping_reap_reclaimed;
+	uint32_t before_overflow = s_ping_reap_overflow_leaked;
+	for(unsigned i = 0; i < cycles; i++) {
+		/* Audit 2026-12-04 §5: previous busy-wait mps_test_wait_ms(8) starved
+		 * worker scheduling under ctest -j4, causing real ring overflow=2.
+		 * Yield via thread_msleep and wait for a ring slot when half full. */
+		ptime_t slot_deadline = time_add_ms(time_get(), 5000);
+		for(;;) {
+			screen_mps_ping_reap_poll(false);
+			uint32_t cur_active = 0;
+			for(size_t s = 0; s < MPS_PING_REAP_SLOTS; s++)
+				if(s_ping_reap[s].active)
+					cur_active++;
+			if(cur_active < MPS_PING_REAP_SLOTS / 2u
+			   || time_reached(time_get(), slot_deadline))
+				break;
+			thread_msleep(1);
+		}
+		struct mps_ping_handoff* h = calloc(1, sizeof(*h));
+		bool ok = h && thread_mutex_init(&h->lock);
+		assert(ok);
+		h->refs = 2;
+		h->abandoned = true;
+		struct thread t = {0};
+		ok = thread_spawn_disposable(&t, mps_test_slow_worker, h, 32);
+		assert(ok);
+		mps_ping_park_for_reap(&t, h);
+	}
+	ptime_t deadline = time_add_ms(time_get(), 5000);
+	uint32_t active = 0;
+	for(;;) {
+		screen_mps_ping_reap_poll(false);
+		active = 0;
+		for(size_t i = 0; i < MPS_PING_REAP_SLOTS; i++)
+			if(s_ping_reap[i].active)
+				active++;
+		if(active == 0 || time_reached(time_get(), deadline))
+			break;
+		thread_msleep(1);
+	}
+	if(out_reclaimed)
+		*out_reclaimed = s_ping_reap_reclaimed - before_reclaimed;
+	if(out_overflow)
+		*out_overflow = s_ping_reap_overflow_leaked - before_overflow;
+	if(out_active)
+		*out_active = active;
+}
+
+struct mps_test_park_ctx {
+	struct mps_ping_handoff* handoff;
+	void* (*entry)(void* user);
+	void* user;
+};
+
+static void* mps_test_park_trampoline(void* arg) {
+	struct mps_test_park_ctx* ctx = arg;
+	struct mps_ping_handoff* h = ctx->handoff;
+	void* (*entry)(void*) = ctx->entry;
+	void* user = ctx->user;
+	free(ctx);
+	if(entry)
+		entry(user);
+	thread_mutex_lock(&h->lock);
+	h->done = true;
+	thread_mutex_unlock(&h->lock);
+	mps_ping_handoff_unref(h);
+	return NULL;
+}
+
+void screen_mps_test_park_worker(void* (*entry)(void* user), void* user,
+								 bool wait_until_done) {
+	struct mps_ping_handoff* h = calloc(1, sizeof(*h));
+	assert(h && thread_mutex_init(&h->lock));
+	h->refs = 2;
+	h->abandoned = true;
+	struct mps_test_park_ctx* ctx = calloc(1, sizeof(*ctx));
+	assert(ctx);
+	ctx->handoff = h;
+	ctx->entry = entry;
+	ctx->user = user;
+	struct thread t = {0};
+	assert(thread_spawn_disposable(&t, mps_test_park_trampoline, ctx, 32));
+	if(wait_until_done) {
+		ptime_t deadline = time_add_ms(time_get(), 5000);
+		for(;;) {
+			bool done;
+			thread_mutex_lock(&h->lock);
+			done = h->done;
+			thread_mutex_unlock(&h->lock);
+			if(done || time_reached(time_get(), deadline))
+				break;
+			mps_test_wait_ms(1);
+		}
+	}
+	mps_ping_park_for_reap(&t, h);
+}
+
+void screen_mps_test_set_clock_fn(int64_t (*now_ms_fn)(void* user), void* user) {
+	s_test_ping_clock_base = time_get();
+	s_test_ping_clock_fn = now_ms_fn;
+	s_test_ping_clock_user = user;
+}
+
+void screen_mps_test_set_socket_ops(
+	const struct screen_mps_test_socket_ops* ops) {
+	if(ops) {
+		s_test_sock_ops = *ops;
+		s_test_sock_ops_active = true;
+	} else {
+		memset(&s_test_sock_ops, 0, sizeof(s_test_sock_ops));
+		s_test_sock_ops_active = false;
+	}
+}
+
+void screen_mps_test_set_ping_net_ready(bool ready) { ping_net_ready = ready; }
+
+void screen_mps_test_ping_reset_sweep(void) { mps_ping_reset_sweep(); }
+
+void screen_mps_test_ping_tick(void) { mps_ping_tick(); }
+
+void screen_mps_test_ping_reset_counters(void) {
+	s_ping_reap_reclaimed = 0;
+	s_ping_reap_overflow_leaked = 0;
+}
+
+void screen_mps_test_ping_counters(uint32_t* active, uint32_t* reclaimed,
+								   uint32_t* overflow, size_t* cursor,
+								   bool* in_flight) {
+	uint32_t act = 0;
+	for(size_t i = 0; i < MPS_PING_REAP_SLOTS; i++)
+		if(s_ping_reap[i].active)
+			act++;
+	if(active)
+		*active = act;
+	if(reclaimed)
+		*reclaimed = s_ping_reap_reclaimed;
+	if(overflow)
+		*overflow = s_ping_reap_overflow_leaked;
+	if(cursor)
+		*cursor = ping_cursor;
+	if(in_flight)
+		*in_flight = ping_in_flight;
+}
+
+bool screen_mps_test_row_ping(size_t idx, int* state, int32_t* latency_ms,
+							  bool* has_status, char* motd_out, size_t motd_cap,
+							  int32_t* online_out, int32_t* max_out,
+							  char* status_text_out, size_t status_text_cap,
+							  char* motd_fit_out, size_t motd_fit_cap) {
+	if(idx >= server_count)
+		return false;
+	if(state)
+		*state = (int)row_ping[idx].state;
+	if(latency_ms)
+		*latency_ms = row_ping[idx].latency_ms;
+	if(has_status)
+		*has_status = row_ping[idx].has_status;
+	if(motd_out && motd_cap)
+		snprintf(motd_out, motd_cap, "%s",
+				 row_ping[idx].has_status ? row_ping[idx].status.motd : "");
+	if(online_out)
+		*online_out = row_ping[idx].has_status ? row_ping[idx].status.online : -1;
+	if(max_out)
+		*max_out = row_ping[idx].has_status ? row_ping[idx].status.max : -1;
+	if(status_text_out && status_text_cap)
+		snprintf(status_text_out, status_text_cap, "%s", row_status_text[idx]);
+	if(motd_fit_out && motd_fit_cap)
+		snprintf(motd_fit_out, motd_fit_cap, "%s", row_motd_fit[idx]);
+	return true;
+}
 #endif
 
 struct screen screen_multiplayer_setup_impl = {
@@ -2599,6 +3035,10 @@ struct screen screen_multiplayer_setup_impl = {
 /* No MP client on this platform; the symbol exists so main.c's registration
  * line can take its address unconditionally (same shape as
  * screen_multiplayer_connect_impl's own #else half). */
+bool screen_mps_ping_reap_poll(bool blocking_shutdown) {
+	(void)blocking_shutdown;
+	return true;
+}
 struct screen screen_multiplayer_setup_impl = {0};
 
 #endif

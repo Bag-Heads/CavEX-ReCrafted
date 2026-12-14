@@ -592,6 +592,30 @@ static void case_join_cap(int mode) {
 		for(int i = 0; i < 3; i++)
 			pump_handshake(s);
 	}
+	if(mode == 1) {
+		/* P2JOIN B1: a memory refusal keeps the Join waiting inside its one
+		 * budget (it asks again); memory never frees here, so it ends at the
+		 * bound naming the memory. */
+		check(!guest_attached(s) && !s->guest_actor && s->guest_join_cap.pending,
+			  "join_cap_refused: a memory refusal WAITS (no body yet)");
+		check(!strcmp(client_session_local_join_stage(&gstate.players[1]),
+					  "Waiting for memory"),
+			  "join_cap_refused: the card says it waits for memory");
+		int waited = 0;
+		for(; waited <= (int)LOCAL_GUEST_JOIN_DEADLINE_TICKS + 2
+			  && s->guest_join_cap.pending; waited++) {
+			unpaused_tick(s);
+			pump_handshake(s);
+		}
+		printf("join_cap_refused: waited %d updates\n", waited);
+		check(!s->guest_join_cap.pending
+				  /* pending through its budget's last update (the loop
+				   * counts the update that retires it, plus the press) */
+				  && waited >= (int)LOCAL_GUEST_JOIN_DEADLINE_TICKS - 2,
+			  "join_cap_refused: it waited its whole budget, then ended");
+		for(int i = 0; i < 3; i++)
+			pump_handshake(s);
+	}
 	clin_update_drain();
 	const char* tag = mode == 1 ? "join_cap_refused" : "join_cap_timeout";
 	char msg[160];
@@ -603,7 +627,8 @@ static void case_join_cap(int mode) {
 	snprintf(msg, sizeof(msg), "%s: VISIBLY (the failure screen names the contract reason, no HUD toast)", tag);
 	check(strstr(last_hud, "cannot open") == NULL
 			  && !strcmp(client_session_local_admit_failure_reason(&gstate.players[1]),
-						 mode == 1 ? "Server busy" : "Join timed out"), msg);
+						 mode == 1 ? "Not enough memory for P2's world" /* P2JOIN: was "Server busy" */
+								   : "Join timed out"), msg);
 	snprintf(msg, sizeof(msg), "%s: the admitted Nether world is released (slot 1 EMPTY)", tag);
 	check(server_local_world_slot_state(s, 1) == SERVER_WORLD_SLOT_EMPTY, msg);
 	snprintf(msg, sizeof(msg), "%s: the record is byte-identical", tag);

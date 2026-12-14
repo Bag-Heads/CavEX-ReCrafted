@@ -17,7 +17,9 @@ Earth & Ash pack's own files: `terrain.png`, `gui/items.png`,
 `environment/clouds.png`, `gui_2.png` and `gui/iron_chest.png`. Since
 2026-11-22 the terrain and item atlases are the "woodcut storybook" redraw
 the maintainer approved that day (145 of the 155 terrain cells, all 106 item
-cells, plus four armour-slot outlines in `gui/items.png` column 15 rows 0-3;
+cells, plus four armour-slot outlines in `gui/items.png` column 15 rows 0-3
+and, since 2026-12-02, the 15 dye colour icons at column 14 rows 5-11 and
+column 15 rows 4-11;
 original CC0 art drawn from explicit pixel grids by
 `artwork/cc0-pack/woodcut_terrain.py` and `woodcut_items.py`). Since
 2026-11-25, 67 of the terrain cells (ground, rock, ores, logs, leaves and the

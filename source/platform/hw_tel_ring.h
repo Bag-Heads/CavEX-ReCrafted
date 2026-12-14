@@ -150,6 +150,16 @@ static inline bool cw_tel_is_boost_sample(const char* line) {
 		&& cw_tel_line_len(line) < CW_TEL_LINE;
 }
 
+/* FLAKES.md row 17: graded functional-profile observer rows (e.g. pickup_row)
+ * may use the 4th FIFO slot (reserve = 0u; heartbeats have their own lane),
+ * so ordinary/diagnostic bursts such as save_path_io (reserve = 1u) cannot
+ * saturate the ring and drop a graded row while preserving save_path_io's
+ * unpaced drop accounting. */
+static inline bool cw_tel_is_graded_observer(const char* line) {
+	return line && !strncmp(line, "{\"event\":\"pickup_row\",",
+		sizeof("{\"event\":\"pickup_row\",") - 1);
+}
+
 /* Low-priority observer records leave one slot free for the next heartbeat.
  * A full/contended FIFO drops the observer record and increments the same
  * monotonic drop counter; attribution never evicts or delays an admitted
@@ -158,17 +168,23 @@ static inline bool cw_tel_publish_observer(struct cw_tel_ring* q,
 	const char* line) {
 	bool boost = cw_tel_is_boost_sample(line);
 	bool diag = cw_tel_is_memdiag(line) && cw_tel_line_len(line) < CW_TEL_LINE;
+	bool graded = cw_tel_is_graded_observer(line);
 	uint32_t expected = 0;
 	if(!__atomic_compare_exchange_n(&q->producer, &expected, 1, false,
 								   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
 		goto drop;
 	size_t n = cw_tel_line_len(line);
 	/* Boost samples are cumulative and already offered at heartbeat cadence.
-	 * Under pressure, sacrifice this diagnostic before ordinary observers. */
-	uint32_t reserve = (boost || diag) ? CW_TEL_SLOTS - 1u : 1u;
+	 * Under pressure, sacrifice this diagnostic before ordinary observers.
+	 * Graded observers (pickup_row) may use slot 4 ONLY when the heartbeat lane
+	 * is empty (CW_TEL_HB_EMPTY), so any queued (FULL) or active (SENDING)
+	 * heartbeat always keeps its FIFO fallback slot across FULL->SENDING
+	 * consumer transitions (audit 2026-12-07 W13). */
+	uint32_t hb_state = __atomic_load_n(&q->hb_state, __ATOMIC_ACQUIRE);
+	uint32_t reserve = (boost || diag) ? CW_TEL_SLOTS - 1u
+		: (graded && hb_state == CW_TEL_HB_EMPTY) ? 0u : 1u;
 	bool ok = line && n < CW_TEL_LINE
-		&& (!diag
-			|| __atomic_load_n(&q->hb_state, __ATOMIC_ACQUIRE) == CW_TEL_HB_EMPTY)
+		&& (!diag || hb_state == CW_TEL_HB_EMPTY)
 		&& cw_tel_fifo_store(q, line, n, reserve, false);
 	if(ok)
 		cw_tel_note_occupancy(q);

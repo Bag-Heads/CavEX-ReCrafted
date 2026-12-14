@@ -15,6 +15,9 @@
 #include "../item/inventory_sort.h"
 #include "../platform/menu_sound.h"
 #include "../platform/input_owner.h"
+#ifdef PLATFORM_WII
+#include "../platform/mem2.h"
+#endif
 #include "../world.h"
 #include "achievements/game_event.h"
 #include "achievements/achievements.h"
@@ -93,11 +96,23 @@ bool client_session_achievements_warning(struct client_session* session, uint8_t
 }
 
 /* Two simultaneous local players; each plan is 15,264 B on Broadway. Only
- * main-thread callers lease these buffers. No plan enters a stack frame. */
+ * main-thread callers lease these buffers. Allocated lazily off-stack and
+ * off-.bss (MEM2 on Wii, heap on PC) and reused across resets (0 B Wii .bss
+ * and 0 B MEM1; bounded to at most 2 x 15,264 B process-lifetime cache). */
 static struct {
 	struct client_session* owner;
-	struct inventory_sort_plan plan;
+	struct inventory_sort_plan* plan;
 } sort_buffers[CLIENT_LOCAL_PLAYERS];
+
+static struct inventory_sort_plan* sort_plan_alloc(void) {
+#ifdef PLATFORM_WII
+	struct inventory_sort_plan* p = mem2_alloc(sizeof(*p));
+	if(p) memset(p, 0, sizeof(*p));
+	return p;
+#else
+	return calloc(1, sizeof(struct inventory_sort_plan));
+#endif
+}
 static uint32_t sort_admission_ticket;
 static uint32_t recipe_craft_ticket;
 
@@ -185,6 +200,10 @@ bool client_session_sort_request(struct client_session* session, uint8_t window,
 		for(size_t k = 0; k < CLIENT_LOCAL_PLAYERS; k++)
 			if(!sort_buffers[k].owner) { buffer = k; break; }
 	if(buffer == CLIENT_LOCAL_PLAYERS) return false;
+	if(!sort_buffers[buffer].plan) {
+		sort_buffers[buffer].plan = sort_plan_alloc();
+		if(!sort_buffers[buffer].plan) return false;
+	}
 	sort_buffers[buffer].owner = session;
 	bool pinned[INVENTORY_SORT_WINDOW_SLOTS] = {0};
 	uint8_t limits[INVENTORY_SORT_WINDOW_SLOTS] = {0};
@@ -201,7 +220,7 @@ bool client_session_sort_request(struct client_session* session, uint8_t window,
 		.cursor = inv->picked_item, .window = wc->type, .operation = operation,
 		.pinned = pinned, .max_stack = limits, .snapshot_generation = wc->generation,
 		.current_generation = wc->generation};
-	struct inventory_sort_plan* plan = &sort_buffers[buffer].plan;
+	struct inventory_sort_plan* plan = sort_buffers[buffer].plan;
 	enum inventory_sort_result result = inventory_sort_build(&input, plan);
 	if(result == INVENTORY_SORT_UNCHANGED) return true;
 	return result == INVENTORY_SORT_READY && client_session_sort_start(session, window,
@@ -320,9 +339,10 @@ void client_session_clear_windows(struct client_session* session) {
 	session->respawn_failure_epoch=0;
 	session->respawn_request_observation_pending=false;
 	session->local_death_leave_manual=false;
-	/* RESPAWN-TIMING: an unfinished record dies with the session's windows
-	 * (leave, unbind, quit, world reset); a completed one waiting for
-	 * telemetry is kept */
+	/* RESPAWN-PREP (Astra r1 #1): the provisional target and an unfinished
+	 * timing record die with the session's windows (leave, unbind, quit,
+	 * world reset); a completed one waiting for telemetry is kept */
+	session->respawn_hint_valid = false;
 	client_session_respawn_timing_abandon(session);
 	for(size_t k = 0; k < 256; k++) {
 		if(session->windows[k]) {
@@ -356,6 +376,7 @@ void client_session_clear_windows(struct client_session* session) {
 	session->visible_window = session->deferred_reopen_window = -1;
 	/* The window a pending craft named is gone, so its reply can never be
 	 * installed; retire it here rather than leaving the guide blocked. */
+	session->online_craft = (struct online_craft_state){0};
 	session->craft_pending = false;
 	session->craft_reason = RECIPE_CRAFT_INVALID_REQUEST;
 }
@@ -535,6 +556,11 @@ bool client_session_local_join_waiting(const struct client_session* s) {
 
 const char* client_session_local_join_stage(const struct client_session* s) {
 	if(!local_join_waiting(s)) return NULL;
+	/* P2JOIN B1: the server keeps a memory-refused Join waiting and re-asks */
+	if(s->local_phase == CLIENT_GUEST_REQUESTED
+	   && (s->local_join_reason == LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM1
+		   || s->local_join_reason == LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM2))
+		return "Waiting for memory";
 	if(s->local_phase != CLIENT_GUEST_ATTACHED) return "Waiting for server";
 	return s->local_join_reason == LOCAL_GUEST_JOIN_REASON_TERRAIN
 		? "Waiting for terrain" : "Waiting to join";
@@ -797,6 +823,68 @@ void client_session_flush_window_transactions(struct client_session* session) {
 			(void)windowc_expire_unanswered(session->windows[window], now);
 }
 
+static void online_craft_finish(struct client_session* session,
+	struct window_container* wc, enum recipe_craft_reason reason) {
+	if(wc && wc->instance_id == session->online_craft.window_instance_id)
+		wc->online_craft_active = false;
+	session->online_craft = (struct online_craft_state){0};
+	session->craft_pending = false;
+	session->craft_reason = reason;
+	session->craft_reply_serial++;
+}
+
+static void online_craft_on_transaction(struct client_session* session,
+	uint8_t window, uint16_t action_id, bool accepted) {
+	struct online_craft_state* oc = &session->online_craft;
+	if(!session->craft_pending || oc->phase == ONLINE_CRAFT_IDLE
+	   || window != oc->window)
+		return;
+	struct window_container* wc = session->windows[window];
+	if(!wc || wc->instance_id != oc->window_instance_id) return;
+
+	if(oc->in_flight && action_id == oc->in_flight_action_id) {
+		oc->in_flight = false;
+		oc->deadline_armed = false;
+		if(accepted) {
+			oc->ack_received = true;
+			oc->ack_accepted = true;
+		} else {
+			oc->ack_received = false;
+			oc->ack_accepted = false;
+			if(oc->phase == ONLINE_CRAFT_RECOVER_CURSOR
+			   || oc->phase == ONLINE_CRAFT_RECOVER_GRID) {
+				enum recipe_craft_reason reason
+					= oc->abort_reason != RECIPE_CRAFT_OK
+					? oc->abort_reason : RECIPE_CRAFT_NOT_ONE_BATCH;
+				online_craft_finish(session, wc, reason);
+			} else {
+				if(oc->abort_reason == RECIPE_CRAFT_OK)
+					oc->abort_reason = RECIPE_CRAFT_NOT_ONE_BATCH;
+				oc->phase = ONLINE_CRAFT_RESYNC_WAIT;
+			}
+		}
+		return;
+	}
+
+	if(!accepted) {
+		oc->in_flight = false;
+		oc->ack_received = false;
+		oc->ack_accepted = false;
+		oc->deadline_armed = false;
+		if(oc->phase == ONLINE_CRAFT_RECOVER_CURSOR
+		   || oc->phase == ONLINE_CRAFT_RECOVER_GRID) {
+			enum recipe_craft_reason reason
+				= oc->abort_reason != RECIPE_CRAFT_OK
+				? oc->abort_reason : RECIPE_CRAFT_NOT_ONE_BATCH;
+			online_craft_finish(session, wc, reason);
+		} else {
+			if(oc->abort_reason == RECIPE_CRAFT_OK)
+				oc->abort_reason = RECIPE_CRAFT_NOT_ONE_BATCH;
+			oc->phase = ONLINE_CRAFT_RESYNC_WAIT;
+		}
+	}
+}
+
 bool client_session_window_reply(struct client_session* session,
 	const struct client_rpc* call) {
 	if(!session || !call) return false;
@@ -806,6 +894,7 @@ bool client_session_window_reply(struct client_session* session,
 			 * updates precede this reply in the actor's FIFO, so a matching reply
 			 * is the authoritative completion edge lane 4 may present. */
 			if(session->craft_pending
+			   && session->online_craft.phase == ONLINE_CRAFT_IDLE
 			   && call->payload.recipe_craft.ticket == session->craft_pending_ticket
 			   && call->payload.recipe_craft.player == session->craft_pending_player
 			   && call->payload.recipe_craft.window == session->craft_pending_window) {
@@ -927,6 +1016,9 @@ bool client_session_window_reply(struct client_session* session,
 				wc->transaction_reply_action = call->payload.window_transaction.action_id;
 				client_session_flush_window_transactions(session);
 			}
+			online_craft_on_transaction(session, window,
+				call->payload.window_transaction.action_id,
+				call->payload.window_transaction.accepted);
 			break;
 		}
 		case CRPC_WINDOW_PROGRESS: {
@@ -946,9 +1038,226 @@ bool client_session_window_reply(struct client_session* session,
 	return true;
 }
 
+static bool online_craft_stack_eq(struct item_data a, struct item_data b) {
+	return a.id == b.id
+		&& (!a.id || (a.count == b.count && a.durability == b.durability));
+}
+
+static bool online_craft_window_valid(const struct client_session* session,
+	const struct window_container* wc) {
+	uint8_t window = session->online_craft.window;
+	return wc && wc->instance_id == session->online_craft.window_instance_id
+		&& !session->local_reply_failed
+		&& (session->visible_window == (int)window
+			|| (window == WINDOWC_INVENTORY && session->visible_window < 0));
+}
+
+static bool online_craft_send_click(struct client_session* session,
+	struct window_container* wc, size_t slot, bool right, bool quick,
+	ptime_t now, container_send_fn send, void* user, bool* blocked_no_move) {
+	if(blocked_no_move) *blocked_no_move = false;
+	if(!send || !wc || slot >= wc->slot_count) return false;
+	uint16_t action = 0;
+	bool created = quick
+		? windowc_new_quick_action(wc, &action, slot)
+		: windowc_new_action(wc, &action, right, slot);
+	if(!created) return false;
+	struct inventory* latest = windowc_get_latest(wc);
+	struct item_data expected = latest->revision.expected;
+	if(quick && !expected.id) {
+		/* inventory_transfer predicted zero movement (no capacity / empty). */
+		windowc_cancel_unsent(wc, action);
+		if(blocked_no_move) *blocked_no_move = true;
+		return false;
+	}
+	if(!send(user, &(struct server_rpc){
+		.type = SRPC_WINDOW_CLICK,
+		.payload.window_click = {
+			.window = session->online_craft.window,
+			.slot = slot,
+			.action_id = action,
+			.right_click = !quick && right,
+			.quick_move = quick,
+			.expected = expected,
+		}})) {
+		windowc_cancel_unsent(wc, action);
+		return false;
+	}
+	latest->revision.sent = true;
+	session->online_craft.in_flight = true;
+	session->online_craft.in_flight_action_id = action;
+	session->online_craft.ack_received = false;
+	session->online_craft.ack_accepted = false;
+	session->online_craft.step_deadline = time_add_ms(now,
+		CLIENT_ONLINE_CRAFT_ACK_TIMEOUT_MS);
+	session->online_craft.deadline_armed = true;
+	return true;
+}
+
+static void online_craft_begin_recovery(struct client_session* session,
+	struct window_container* wc, ptime_t now, enum recipe_craft_reason reason) {
+	struct online_craft_state* oc = &session->online_craft;
+	if(oc->abort_reason == RECIPE_CRAFT_OK)
+		oc->abort_reason = reason;
+	oc->ack_received = false;
+	oc->ack_accepted = false;
+	oc->step_deadline = time_add_ms(now, CLIENT_ONLINE_CRAFT_ACK_TIMEOUT_MS);
+	oc->deadline_armed = true;
+	if(wc->correction_pending || wc->transaction_reply_pending
+	   || windowc_actions_pending(wc) || wc->quick_pending)
+		oc->phase = ONLINE_CRAFT_RESYNC_WAIT;
+	else
+		oc->phase = ONLINE_CRAFT_RECOVER_CURSOR;
+}
+
+static size_t online_craft_find_cursor_return_slot(const struct inventory* inv,
+	enum window_type type, uint8_t preferred_slot) {
+	if(!inv || !inv->picked_item.id || item_data_pinned(&inv->picked_item))
+		return SIZE_MAX;
+	size_t main = type == WINDOW_TYPE_WORKBENCH ? CRAFTING_SLOT_MAIN
+												: INVENTORY_SLOT_MAIN;
+	size_t hotbar = type == WINDOW_TYPE_WORKBENCH ? CRAFTING_SLOT_HOTBAR
+												  : INVENTORY_SLOT_HOTBAR;
+	if(main + INVENTORY_SIZE_MAIN > inv->capacity
+	   || hotbar + INVENTORY_SIZE_HOTBAR > inv->capacity)
+		return SIZE_MAX;
+	struct item_data held = inv->picked_item;
+	struct item* def = item_get(&held);
+	bool stackable = def && def->max_stack > 1
+		&& !(def->max_damage && held.durability);
+
+	/* 1. Prefer the original source slot if empty or mergeable. */
+	if((preferred_slot >= main && preferred_slot < main + INVENTORY_SIZE_MAIN)
+	   || (preferred_slot >= hotbar
+		   && preferred_slot < hotbar + INVENTORY_SIZE_HOTBAR)) {
+		const struct item_data* s = &inv->items[preferred_slot];
+		if(!s->id) return preferred_slot;
+		if(stackable && !item_data_pinned(s) && s->id == held.id
+		   && s->durability == held.durability
+		   && s->nbt_record == held.nbt_record && s->count < def->max_stack)
+			return preferred_slot;
+	}
+	/* 2. Any empty slot (hotbar ascending, then main ascending). */
+	const size_t begin[2] = {hotbar, main};
+	const size_t count[2] = {INVENTORY_SIZE_HOTBAR, INVENTORY_SIZE_MAIN};
+	for(size_t r = 0; r < 2; r++)
+		for(size_t k = 0; k < count[r]; k++)
+			if(!inv->items[begin[r] + k].id)
+				return begin[r] + k;
+	/* 3. Any compatible partial stack with room. */
+	if(stackable) {
+		for(size_t r = 0; r < 2; r++)
+			for(size_t k = 0; k < count[r]; k++) {
+				const struct item_data* s = &inv->items[begin[r] + k];
+				if(!item_data_pinned(s) && s->id == held.id
+				   && s->durability == held.durability
+				   && s->nbt_record == held.nbt_record
+				   && s->count < def->max_stack)
+					return begin[r] + k;
+			}
+	}
+	return SIZE_MAX;
+}
+
+	/* Pick destination for crafted output on cursor: prefer compatible partial
+	 * stack with room first (hotbar then main), then first empty slot (hotbar
+	 * then main). Used by ONLINE_CRAFT_PLACE_OUTPUT. */
+static size_t online_craft_pick_output_dest(const struct inventory* inv,
+	enum window_type type) {
+	if(!inv || !inv->picked_item.id) return SIZE_MAX;
+	size_t main = type == WINDOW_TYPE_WORKBENCH ? CRAFTING_SLOT_MAIN
+												: INVENTORY_SLOT_MAIN;
+	size_t hotbar = type == WINDOW_TYPE_WORKBENCH ? CRAFTING_SLOT_HOTBAR
+												  : INVENTORY_SLOT_HOTBAR;
+	if(main + INVENTORY_SIZE_MAIN > inv->capacity
+	   || hotbar + INVENTORY_SIZE_HOTBAR > inv->capacity)
+		return SIZE_MAX;
+	struct item_data held = inv->picked_item;
+	struct item* def = item_get(&held);
+	bool stackable = def && def->max_stack > 1
+		&& !(def->max_damage && held.durability);
+	const size_t begin[2] = {hotbar, main};
+	const size_t count[2] = {INVENTORY_SIZE_HOTBAR, INVENTORY_SIZE_MAIN};
+	if(stackable) {
+		for(size_t r = 0; r < 2; r++)
+			for(size_t k = 0; k < count[r]; k++) {
+				const struct item_data* s = &inv->items[begin[r] + k];
+				if(!item_data_pinned(s) && s->id == held.id
+				   && s->durability == held.durability
+				   && s->nbt_record == held.nbt_record
+				   && s->count < def->max_stack)
+					return begin[r] + k;
+			}
+	}
+	for(size_t r = 0; r < 2; r++)
+		for(size_t k = 0; k < count[r]; k++)
+			if(!inv->items[begin[r] + k].id)
+				return begin[r] + k;
+	return SIZE_MAX;
+}
+
+bool client_session_recipe_craft_start_online(struct client_session* session,
+	uint8_t player, uint8_t window, uint16_t recipe_index, ptime_t now,
+	container_send_fn send, void* user) {
+	if(!session || !send || player >= CLIENT_LOCAL_PLAYERS || session->craft_pending
+	   || session->local_reply_failed || !session->windows[window]
+	   || (session->visible_window != (int)window
+		   && !(window == WINDOWC_INVENTORY && session->visible_window < 0)))
+		return false;
+	struct window_container* wc = session->windows[window];
+	if((wc->type != WINDOW_TYPE_WORKBENCH && wc->type != WINDOW_TYPE_INVENTORY)
+	   || wc->sort.status == WINDOW_SORT_RUNNING
+	   || wc->sort.status == WINDOW_SORT_ADMISSION
+	   || windowc_actions_pending(wc) || wc->quick_pending
+	   || wc->correction_pending || wc->transaction_reply_pending
+	   || inventory_get_picked_item(windowc_get_latest(wc), NULL))
+		return false;
+
+	struct inventory_craft_click_plan plan;
+	if(inventory_crafting_plan_one_batch(windowc_get_latest(wc), wc->type,
+		   recipe_index, &plan) != RECIPE_CRAFT_OK
+	   || plan.source_count == 0)
+		return false;
+
+	session->online_craft = (struct online_craft_state){
+		.phase = ONLINE_CRAFT_PLACE,
+		.window_instance_id = wc->instance_id,
+		.step_deadline = time_add_ms(now, CLIENT_ONLINE_CRAFT_ACK_TIMEOUT_MS),
+		.deadline_armed = true,
+		.window = window,
+		.source_idx = 0,
+		.sub_stage = 0,
+		.target_idx = 0,
+		.last_source_slot = plan.sources[0].source_slot,
+		.abort_reason = RECIPE_CRAFT_OK,
+		.plan = plan,
+	};
+	session->craft_pending = true;
+	session->craft_pending_ticket = 0;
+	session->craft_pending_player = player;
+	session->craft_pending_window = window;
+	session->craft_pending_generation = wc->generation;
+	session->craft_deadline = session->online_craft.step_deadline;
+	wc->online_craft_active = true;
+
+	/* Immediately send Click #1 (pick up first source stack); if transport
+	 * refuses before anything hits the wire, roll back cleanly. */
+	if(!online_craft_send_click(session, wc, plan.sources[0].source_slot,
+		   false, false, now, send, user, NULL)) {
+		wc->online_craft_active = false;
+		session->online_craft = (struct online_craft_state){0};
+		session->craft_pending = false;
+		return false;
+	}
+	return true;
+}
+
 bool client_session_recipe_craft_request(struct client_session* session,
 	uint8_t player, uint8_t window, uint16_t recipe_index,
 	container_send_fn send, void* user) {
+	if(gstate.remote_session)
+		return client_session_recipe_craft_start_online(session, player, window,
+			recipe_index, time_get(), send, user);
 	if(!session || !send || player >= CLIENT_LOCAL_PLAYERS || session->craft_pending
 	   || session->local_reply_failed || !session->windows[window]
 	   || (session->visible_window != window
@@ -964,6 +1273,7 @@ bool client_session_recipe_craft_request(struct client_session* session,
 		if(inventory_get_slot(windowc_get_latest(wc), 1 + k, NULL)) return false;
 
 	if(++recipe_craft_ticket == 0) ++recipe_craft_ticket;
+	session->online_craft = (struct online_craft_state){0};
 	session->craft_pending = true;
 	session->craft_pending_ticket = recipe_craft_ticket;
 	session->craft_pending_player = player;
@@ -981,8 +1291,350 @@ bool client_session_recipe_craft_request(struct client_session* session,
 	return false;
 }
 
+void client_session_recipe_craft_step(struct client_session* session,
+	ptime_t now, container_send_fn send, void* user) {
+	if(!session || !session->craft_pending) return;
+	struct online_craft_state* oc = &session->online_craft;
+	if(oc->phase == ONLINE_CRAFT_IDLE) return;
+	struct window_container* wc = session->windows[oc->window];
+	if(!online_craft_window_valid(session, wc)) {
+		online_craft_finish(session, wc, RECIPE_CRAFT_TIMED_OUT);
+		return;
+	}
+	if(!oc->deadline_armed) {
+		oc->step_deadline = time_add_ms(now, CLIENT_ONLINE_CRAFT_ACK_TIMEOUT_MS);
+		oc->deadline_armed = true;
+	}
+	if(time_reached(now, oc->step_deadline)) {
+		online_craft_finish(session, wc, RECIPE_CRAFT_TIMED_OUT);
+		return;
+	}
+	if(oc->in_flight || !send) return;
+
+	for(int hop = 0; hop < 4; hop++) {
+		switch(oc->phase) {
+			case ONLINE_CRAFT_PLACE: {
+				if(oc->ack_received) {
+					oc->ack_received = false;
+					oc->ack_accepted = false;
+					const struct inventory_craft_source_plan* done_src
+						= &oc->plan.sources[oc->source_idx];
+					if(oc->sub_stage == 0) {
+						oc->sub_stage = 1;
+						oc->target_idx = 0;
+					} else if(oc->sub_stage == 1) {
+						oc->target_idx++;
+						if(oc->target_idx >= done_src->target_count) {
+							if(done_src->initial_count > done_src->target_count) {
+								oc->sub_stage = 2;
+							} else {
+								oc->source_idx++;
+								oc->sub_stage = 0;
+								oc->target_idx = 0;
+							}
+						}
+					} else {
+						oc->source_idx++;
+						oc->sub_stage = 0;
+						oc->target_idx = 0;
+					}
+					if(oc->source_idx >= oc->plan.source_count) {
+						oc->phase = ONLINE_CRAFT_TAKE_OUTPUT;
+						continue;
+					}
+				}
+				if(wc->correction_pending || wc->transaction_reply_pending
+				   || windowc_actions_pending(wc) || wc->quick_pending) {
+					online_craft_begin_recovery(session, wc, now,
+						RECIPE_CRAFT_NOT_ONE_BATCH);
+					continue;
+				}
+				const struct inventory* inv = windowc_get_latest(wc);
+				const struct inventory_craft_source_plan* src
+					= &oc->plan.sources[oc->source_idx];
+				if(oc->sub_stage == 0) {
+					if(inv->picked_item.id != 0
+					   || src->source_slot >= inv->capacity
+					   || !online_craft_stack_eq(inv->items[src->source_slot],
+							  src->item)
+					   || item_data_pinned(&inv->items[src->source_slot])) {
+						online_craft_begin_recovery(session, wc, now,
+							RECIPE_CRAFT_NOT_ONE_BATCH);
+						continue;
+					}
+					oc->last_source_slot = src->source_slot;
+					(void)online_craft_send_click(session, wc, src->source_slot,
+						false, false, now, send, user, NULL);
+					return;
+				} else if(oc->sub_stage == 1) {
+					uint8_t k = src->target_count;
+					uint8_t c = src->initial_count;
+					uint8_t g = src->target_slots[oc->target_idx];
+					struct item_data expect_cur = src->item;
+					expect_cur.count = (uint8_t)(c - oc->target_idx);
+					if(!online_craft_stack_eq(inv->picked_item, expect_cur)
+					   || g >= inv->capacity || inv->items[g].id != 0) {
+						online_craft_begin_recovery(session, wc, now,
+							RECIPE_CRAFT_NOT_ONE_BATCH);
+						continue;
+					}
+					bool place_all = ((uint8_t)(oc->target_idx + 1u) == k)
+						&& (c == k);
+					(void)online_craft_send_click(session, wc, g, !place_all,
+						false, now, send, user, NULL);
+					return;
+				} else {
+					uint8_t k = src->target_count;
+					uint8_t c = src->initial_count;
+					struct item_data expect_cur = src->item;
+					expect_cur.count = (uint8_t)(c - k);
+					if(!online_craft_stack_eq(inv->picked_item, expect_cur)
+					   || src->source_slot >= inv->capacity
+					   || inv->items[src->source_slot].id != 0) {
+						online_craft_begin_recovery(session, wc, now,
+							RECIPE_CRAFT_NOT_ONE_BATCH);
+						continue;
+					}
+					(void)online_craft_send_click(session, wc, src->source_slot,
+						false, false, now, send, user, NULL);
+					return;
+				}
+			}
+			case ONLINE_CRAFT_TAKE_OUTPUT: {
+				if(oc->ack_received) {
+					oc->ack_received = false;
+					oc->ack_accepted = false;
+					oc->output_ack_time = now;
+					oc->output_place_clicks = 0;
+					oc->phase = ONLINE_CRAFT_PLACE_OUTPUT;
+					continue;
+				}
+				if(wc->correction_pending || wc->transaction_reply_pending
+				   || windowc_actions_pending(wc) || wc->quick_pending) {
+					online_craft_begin_recovery(session, wc, now,
+						RECIPE_CRAFT_NOT_ONE_BATCH);
+					continue;
+				}
+				const struct inventory* inv = windowc_get_latest(wc);
+				if(inv->picked_item.id != 0
+				   || !online_craft_stack_eq(inv->items[0], oc->plan.result)
+				   || item_data_pinned(&inv->items[0])) {
+					online_craft_begin_recovery(session, wc, now,
+						RECIPE_CRAFT_NOT_ONE_BATCH);
+					continue;
+				}
+				/* Use normal left-click (shift=false) on slot 0 so every Beta
+				 * server (vanilla and mc173) crafts strictly one batch onto the
+				 * cursor and sends an explicit cursor SetSlot(-1,-1) after 0x6A. */
+				(void)online_craft_send_click(session, wc, 0, false, false, now,
+					send, user, NULL);
+				return;
+			}
+			case ONLINE_CRAFT_PLACE_OUTPUT: {
+				if(oc->ack_received) {
+					oc->ack_received = false;
+					oc->ack_accepted = false;
+				}
+				if(wc->correction_pending || wc->transaction_reply_pending
+				   || windowc_actions_pending(wc) || wc->quick_pending) {
+					online_craft_begin_recovery(session, wc, now,
+						RECIPE_CRAFT_NOT_ONE_BATCH);
+					continue;
+				}
+				const struct inventory* inv = windowc_get_latest(wc);
+				if(inv->picked_item.id == 0) {
+					/* On servers (e.g. mc173) that send SetSlot(0, EMPTY) before
+					 * 0x6A and SetSlot(-1,-1, result) right after 0x6A, wait
+					 * briefly for the cursor packet if we haven't placed yet. */
+					if(oc->output_place_clicks == 0
+					   && time_diff_ms(oc->output_ack_time, now) < 400)
+						return;
+					if(oc->output_place_clicks == 0) {
+						online_craft_begin_recovery(session, wc, now,
+							RECIPE_CRAFT_NOT_ONE_BATCH);
+						continue;
+					}
+					oc->phase = ONLINE_CRAFT_CLEAR_CONTAINERS;
+					continue;
+				}
+				if(oc->output_place_clicks >= CLIENT_ONLINE_CRAFT_RECOVER_CURSOR_MAX) {
+					online_craft_begin_recovery(session, wc, now,
+						RECIPE_CRAFT_NO_CAPACITY);
+					continue;
+				}
+				size_t dest = online_craft_pick_output_dest(inv, wc->type);
+				if(dest == SIZE_MAX) {
+					online_craft_begin_recovery(session, wc, now,
+						RECIPE_CRAFT_NO_CAPACITY);
+					continue;
+				}
+				if(online_craft_send_click(session, wc, dest, false, false, now,
+					   send, user, NULL)) {
+					oc->output_place_clicks++;
+					return;
+				}
+				return;
+			}
+			case ONLINE_CRAFT_CLEAR_CONTAINERS: {
+				if(oc->ack_received) {
+					oc->ack_received = false;
+					oc->ack_accepted = false;
+				}
+				if(wc->correction_pending || wc->transaction_reply_pending
+				   || windowc_actions_pending(wc) || wc->quick_pending) {
+					online_craft_begin_recovery(session, wc, now,
+						RECIPE_CRAFT_NOT_ONE_BATCH);
+					continue;
+				}
+				const struct inventory* inv = windowc_get_latest(wc);
+				size_t dirty_slot = 0;
+				for(size_t g = 1; g <= oc->plan.grid_size && g < inv->capacity; g++) {
+					if(inv->items[g].id != 0) {
+						dirty_slot = g;
+						break;
+					}
+				}
+				if(!dirty_slot) {
+					if(inv->picked_item.id != 0) {
+						online_craft_begin_recovery(session, wc, now,
+							RECIPE_CRAFT_NOT_ONE_BATCH);
+						continue;
+					}
+					online_craft_finish(session, wc, RECIPE_CRAFT_OK);
+					return;
+				}
+				if(oc->clear_clicks >= CLIENT_ONLINE_CRAFT_CLEAR_MAX
+				   || inv->picked_item.id != 0) {
+					online_craft_begin_recovery(session, wc, now,
+						RECIPE_CRAFT_NO_CAPACITY);
+					continue;
+				}
+				bool no_move = false;
+				if(online_craft_send_click(session, wc, dirty_slot, false, true,
+					   now, send, user, &no_move)) {
+					oc->clear_clicks++;
+					return;
+				}
+				if(no_move) {
+					online_craft_finish(session, wc, RECIPE_CRAFT_NO_CAPACITY);
+					return;
+				}
+				return;
+			}
+			case ONLINE_CRAFT_RESYNC_WAIT: {
+				if(wc->transaction_reply_pending) {
+					if(send(user, &(struct server_rpc){
+						.type = SRPC_WINDOW_TRANSACTION,
+						.payload.window_transaction = {
+							.window = oc->window,
+							.action_id = wc->transaction_reply_action,
+							.accepted = true,
+						}}))
+						wc->transaction_reply_pending = false;
+				}
+				if(wc->correction_pending || wc->transaction_reply_pending
+				   || windowc_actions_pending(wc) || wc->quick_pending)
+					return;
+				oc->phase = ONLINE_CRAFT_RECOVER_CURSOR;
+				continue;
+			}
+			case ONLINE_CRAFT_RECOVER_CURSOR: {
+				if(oc->ack_received) {
+					oc->ack_received = false;
+					oc->ack_accepted = false;
+				}
+				if(wc->correction_pending || wc->transaction_reply_pending
+				   || windowc_actions_pending(wc) || wc->quick_pending) {
+					oc->phase = ONLINE_CRAFT_RESYNC_WAIT;
+					return;
+				}
+				const struct inventory* inv = windowc_get_latest(wc);
+				if(!inv->picked_item.id) {
+					oc->phase = ONLINE_CRAFT_RECOVER_GRID;
+					continue;
+				}
+				enum recipe_craft_reason fail
+					= oc->abort_reason != RECIPE_CRAFT_OK
+					? oc->abort_reason : RECIPE_CRAFT_NOT_ONE_BATCH;
+				if(oc->recover_cursor_clicks
+				   >= CLIENT_ONLINE_CRAFT_RECOVER_CURSOR_MAX) {
+					online_craft_finish(session, wc, fail);
+					return;
+				}
+				size_t dst = online_craft_find_cursor_return_slot(inv, wc->type,
+					oc->last_source_slot);
+				if(dst == SIZE_MAX) {
+					online_craft_finish(session, wc, fail);
+					return;
+				}
+				if(online_craft_send_click(session, wc, dst, false, false, now,
+					   send, user, NULL))
+					oc->recover_cursor_clicks++;
+				return;
+			}
+			case ONLINE_CRAFT_RECOVER_GRID: {
+				if(oc->ack_received) {
+					oc->ack_received = false;
+					oc->ack_accepted = false;
+				}
+				if(wc->correction_pending || wc->transaction_reply_pending
+				   || windowc_actions_pending(wc) || wc->quick_pending) {
+					oc->phase = ONLINE_CRAFT_RESYNC_WAIT;
+					return;
+				}
+				const struct inventory* inv = windowc_get_latest(wc);
+				size_t dirty_slot = 0;
+				for(size_t g = 1; g <= oc->plan.grid_size && g < inv->capacity; g++) {
+					if(inv->items[g].id != 0) {
+						dirty_slot = g;
+						break;
+					}
+				}
+				enum recipe_craft_reason fail
+					= oc->abort_reason != RECIPE_CRAFT_OK
+					? oc->abort_reason : RECIPE_CRAFT_NOT_ONE_BATCH;
+				if(!dirty_slot
+				   || oc->recover_grid_clicks
+					   >= CLIENT_ONLINE_CRAFT_RECOVER_GRID_MAX) {
+					online_craft_finish(session, wc, fail);
+					return;
+				}
+				bool no_move = false;
+				if(online_craft_send_click(session, wc, dirty_slot, false, true,
+					   now, send, user, &no_move)) {
+					oc->recover_grid_clicks++;
+					return;
+				}
+				if(no_move) {
+					online_craft_finish(session, wc, fail);
+					return;
+				}
+				return;
+			}
+			default:
+				return;
+		}
+	}
+}
+
 void client_session_recipe_craft_tick(struct client_session* session, ptime_t now) {
 	if(!session || !session->craft_pending) return;
+	if(session->online_craft.phase != ONLINE_CRAFT_IDLE) {
+		struct window_container* wc
+			= session->windows[session->online_craft.window];
+		if(!online_craft_window_valid(session, wc)) {
+			online_craft_finish(session, wc, RECIPE_CRAFT_TIMED_OUT);
+			return;
+		}
+		if(!session->online_craft.deadline_armed) {
+			session->online_craft.step_deadline
+				= time_add_ms(now, CLIENT_ONLINE_CRAFT_ACK_TIMEOUT_MS);
+			session->online_craft.deadline_armed = true;
+		}
+		if(time_reached(now, session->online_craft.step_deadline))
+			online_craft_finish(session, wc, RECIPE_CRAFT_TIMED_OUT);
+		return;
+	}
 	struct window_container* wc = session->windows[session->craft_pending_window];
 	/* Same "is this still the window I asked about" predicate the request
 	 * itself used, plus the container IDENTITY: a close/reopen hands back the
@@ -1350,6 +2002,18 @@ void client_session_respawn_timing_alive(struct client_session* s) {
 	t->alive_ms = (uint32_t)(time_diff_s(t->press, time_get()) * 1000.0F);
 	t->alive_frames = respawn_timing_frames_since(t);
 }
+void client_session_respawn_hint_resolve(struct client_session* s, double x,
+	double z, bool same_world) {
+	if(!s) return;
+	struct client_respawn_timing* t = &RT(s);
+	if(t->armed && !t->done && s->respawn_hint_valid)
+		t->hint_matched = same_world
+			&& WCOORD_CHUNK_OFFSET((w_coord_t)floor(x))
+				== WCOORD_CHUNK_OFFSET((w_coord_t)floor(s->respawn_hint_x))
+			&& WCOORD_CHUNK_OFFSET((w_coord_t)floor(z))
+				== WCOORD_CHUNK_OFFSET((w_coord_t)floor(s->respawn_hint_z));
+	s->respawn_hint_valid = false; /* the real target replaces it */
+}
 void client_session_respawn_timing_abandon(struct client_session* s) {
 	if(s && !RT(s).done) RT(s) = (struct client_respawn_timing){0};
 }
@@ -1404,6 +2068,83 @@ bool client_session_respawn_build_focus(const struct world* w,
 	if(host->host_respawn_loading && w == host_world) {
 		*cx = WCOORD_CHUNK_OFFSET((w_coord_t)floor(host->host_respawn_x));
 		*cz = WCOORD_CHUNK_OFFSET((w_coord_t)floor(host->host_respawn_z));
+		return true;
+	}
+	/* RESPAWN-SPEEDUPS (B): no respawn loads, but a dead player has a
+	 * provisional target -- prepare the meshes of the columns this client
+	 * already holds there while the death screen is up. The same focus (its
+	 * first meshes only, turn-shared with the playing pane), never a load.
+	 * Local split-screen only. */
+	if(gstate.remote_session)
+		return false;
+	bool guest_hint = false;
+	w_coord_t gx = 0, gz = 0;
+	if(guest->respawn_hint_valid && !guest->local_respawn_loading
+	   && guest->local_phase == CLIENT_GUEST_ATTACHED && guest->local_player
+	   && guest->local_player->health <= 0) {
+		const struct world* target = &gstate.world;
+		if(clin_world_payloads_enabled()) {
+			unsigned slot = guest->respawn_hint_world_slot;
+			const struct client_world_context* ctx
+				= slot < CLIENT_CTX_SLOT_COUNT
+				? client_ctx_registry_current(clin_world_contexts(), slot)
+				: NULL;
+			struct clin_world_payload p;
+			target = ctx && !ctx->retiring
+				&& guest->respawn_hint_world_generation
+				&& ctx->server_generation
+					== guest->respawn_hint_world_generation
+				&& ctx->dimension == guest->respawn_hint_dimension
+				&& clin_world_payload_ready(slot)
+				&& clin_world_payload_of_slot(slot, &p)
+				? p.terrain : NULL;
+		}
+		if(target && target == w) {
+			guest_hint = true;
+			gx = WCOORD_CHUNK_OFFSET((w_coord_t)floor(guest->respawn_hint_x));
+			gz = WCOORD_CHUNK_OFFSET((w_coord_t)floor(guest->respawn_hint_z));
+		}
+	}
+	/* The host's hint is for one world and one split ownership (Astra r2 #1):
+	 * it applies only to that world, while the same guest session is attached,
+	 * and never after a world reset (cleared there). */
+	bool host_hint = false;
+	if(host->respawn_hint_valid && !host->host_respawn_loading
+	   && host->local_player && host->local_player->health <= 0
+	   && w == host_world && guest->local_phase == CLIENT_GUEST_ATTACHED
+	   && guest->local_bound
+	   && guest->local_generation == host->respawn_hint_guest_generation
+	   && guest->local_ticket == host->respawn_hint_guest_ticket) {
+		const struct world* target = &gstate.world;
+		if(clin_world_payloads_enabled()) {
+			unsigned slot = host->respawn_hint_world_slot;
+			const struct client_world_context* ctx
+				= slot < CLIENT_CTX_SLOT_COUNT
+				? client_ctx_registry_current(clin_world_contexts(), slot)
+				: NULL;
+			struct clin_world_payload p;
+			target = ctx && !ctx->retiring && host->respawn_hint_world_generation
+				&& ctx->server_generation == host->respawn_hint_world_generation
+				&& ctx->dimension == host->respawn_hint_dimension
+				&& clin_world_payload_ready(slot)
+				&& clin_world_payload_of_slot(slot, &p)
+				? p.terrain : NULL;
+		}
+		host_hint = target && target == w;
+	}
+	/* Both dead in the same world (Astra r1 #4): alternate focus selections. */
+	static bool s_hint_turn_host;
+	bool use_host = host_hint && (!guest_hint || s_hint_turn_host);
+	if(guest_hint && host_hint)
+		s_hint_turn_host = !s_hint_turn_host;
+	if(use_host) {
+		*cx = WCOORD_CHUNK_OFFSET((w_coord_t)floor(host->respawn_hint_x));
+		*cz = WCOORD_CHUNK_OFFSET((w_coord_t)floor(host->respawn_hint_z));
+		return true;
+	}
+	if(guest_hint) {
+		*cx = gx;
+		*cz = gz;
 		return true;
 	}
 	return false;
@@ -1483,8 +2224,9 @@ bool client_session_local_gameplay_active(const struct client_session* s) {
 
 void client_session_host_respawn_world_reset(struct client_session* s) {
 	if(!s)return;
-	/* RESPAWN-TIMING: a world reset ends the host's death in that world; an
-	 * unfinished record goes, a completed one waiting for telemetry is kept */
+	/* RESPAWN-PREP (Astra r1 #1): a world reset ends the host's death in
+	 * that world; its provisional target and unfinished timing go too */
+	s->respawn_hint_valid=false;
 	client_session_respawn_timing_abandon(s);
 	if(s->host_respawn_epoch>s->host_respawn_completed_epoch)
 		s->host_respawn_completed_epoch=s->host_respawn_epoch;
@@ -1546,6 +2288,15 @@ void client_session_local_status(struct client_session* session,
 		   || result == LOCAL_GUEST_ATTACHED
 		   || (result == LOCAL_GUEST_GAMEPLAY_READY && !session->local_gameplay_ready)))
 		return;
+	/* P2JOIN B1: progress for an UNBOUND Join (generation 0): the server is
+	 * waiting for client memory and asks again. Only the reason moves (the
+	 * card stage and, should the 30 s client deadline end it, its text). */
+	if(result == LOCAL_GUEST_GAMEPLAY_DENIED && generation == 0
+	   && session->local_phase == CLIENT_GUEST_REQUESTED
+	   && !session->local_join_failed) {
+		session->local_join_reason = call->payload.local_guest.join_reason;
+		return;
+	}
 	if(result == LOCAL_GUEST_OFFER) {
 		if(session->local_phase != CLIENT_GUEST_REQUESTED) return;
 		const ptime_t join_started = session->local_join_started;
@@ -1555,6 +2306,10 @@ void client_session_local_status(struct client_session* session,
 		session->local_join_started = join_started; /* JOIN-BOUND: one clock */
 		session->local_join_clock = join_clock;
 		session->local_join_heard = true;
+		/* P2JOIN B1: a memory wait is over once the body is offered */
+		if(session->local_join_reason == LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM1
+		   || session->local_join_reason == LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM2)
+			session->local_join_reason = LOCAL_GUEST_JOIN_REASON_UNKNOWN;
 		session->local_phase = bound ? CLIENT_GUEST_INSTALLING : CLIENT_GUEST_LEAVING;
 		session->local_pending_action = bound ? LOCAL_GUEST_ACCEPT : LOCAL_GUEST_CANCEL;
 		session->local_pending=true;
@@ -1687,6 +2442,23 @@ void client_session_local_status(struct client_session* session,
 		session->respawn_failure_serial++;
 		return;
 	}
+	if(result == LOCAL_GUEST_RESPAWN_HINT) {
+		/* RESPAWN-SPEEDUPS (B): local split-screen only; inert online */
+		if(gstate.remote_session || call->payload.local_guest.owner != 1
+		   || session->local_phase != CLIENT_GUEST_ATTACHED
+		   || session->local_respawn_loading || epoch)
+			return;
+		session->respawn_hint_valid = true;
+		session->respawn_hint_x = call->payload.local_guest.x;
+		session->respawn_hint_z = call->payload.local_guest.z;
+		session->respawn_hint_world_slot
+			= call->payload.local_guest.respawn_world_slot;
+		session->respawn_hint_world_generation
+			= call->payload.local_guest.respawn_world_generation;
+		session->respawn_hint_dimension
+			= call->payload.local_guest.respawn_dimension;
+		return;
+	}
 	if(result == LOCAL_GUEST_RESPAWN_LOADING) {
 		if(session->local_phase != CLIENT_GUEST_ATTACHED || !session->local_player
 		   || session->local_reply_failed || !epoch
@@ -1712,6 +2484,11 @@ void client_session_local_status(struct client_session* session,
 			= call->payload.local_guest.respawn_world_generation;
 		session->local_respawn_dimension
 			= call->payload.local_guest.respawn_dimension;
+		client_session_respawn_hint_resolve(session, session->local_respawn_x,
+			session->local_respawn_z,
+			session->respawn_hint_world_slot == session->local_respawn_world_slot
+			&& session->respawn_hint_world_generation
+				== session->local_respawn_world_generation);
 		session->local_respawn_correction_installed = false;
 		session->local_respawn_ack_send_pending = false;
 		session->local_respawn_awaiting_commit = false;
@@ -1748,6 +2525,12 @@ void client_session_local_status(struct client_session* session,
 				session->local_gameplay_ready = true;
 				session->local_respawn_render_camera_frozen = false;
 				session->respawn_failure=RESPAWN_FAILURE_NONE;
+				session->oxygen = MAX_OXYGEN;
+				session->in_water = false;
+				session->digging.active = false;
+				session->local_player->data.local_player.jump_ticks = 0;
+				minecart_ride_client_state_reset(&session->ride, NULL, false);
+				session->player_sync.state_sneaking = false;
 				client_session_respawn_timing_alive(session);
 			}
 		} else if(session->local_phase == CLIENT_GUEST_ATTACHED && session->local_player

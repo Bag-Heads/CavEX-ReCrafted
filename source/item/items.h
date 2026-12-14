@@ -43,6 +43,19 @@ bool item_is_block(struct item_data* item);
 // missing from en_US.lang (tile.tallgrass, tile.deadbush, ...) gives "" as
 // in Beta [StringTranslate.java:33-35]. NULL only for an unregistered id.
 const char* item_display_name(const struct item_data* item);
+// DYE-ICON: the items.png cell (16 px grid, 0..15 each way) Beta draws for
+// this stack: Item.getIconIndex(stack) = getIconFromDamage(damage)
+// [Item.java:58-66], decoded as RenderItem does, column = icon % 16, row =
+// icon / 16 [RenderItem.java:86-89, :174]. Only ItemDye overrides it among the
+// non-block items: iconIndex + (damage % 8) * 16 + damage / 8
+// [ItemDye.java:25-29], so colour d sits at column 14 + d / 8, row 4 + d % 8.
+// The other getIconFromDamage overrides (ItemCloth, ItemLog, ItemLeaves,
+// ItemSapling, ItemSlab) are block items and take the block texture path.
+// Damage is Java's signed short. A damage whose icon index leaves the 16x16
+// sheet (index < 0 or > 255; Beta would sample outside items.png) keeps the
+// item's base cell. `item` must be a non-block item (render_data.item).
+void item_icon_cell(const struct item* item, const struct item_data* stack,
+					uint8_t* cell_x, uint8_t* cell_y);
 // M4 S5: does this held item DO something on a right-click into open air (no
 // block, no entity under the crosshair)? The client's open-air IB_ACTION2
 // branch gates SRPC_USE_ITEM on this, and the server dispatches per held id.

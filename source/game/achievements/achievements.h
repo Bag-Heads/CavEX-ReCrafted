@@ -256,8 +256,12 @@ bool achievements_slot_save_failed(uint8_t slot);
 bool achievements_save_error_acknowledged(uint8_t slot);
 void achievements_acknowledge_save_error(uint8_t slot);
 /* Production frame budget: cooperative saves; legacy explicit flush APIs
- * remain synchronous and are reserved for off-frame teardown/tests. */
+ * remain synchronous and are reserved for off-frame teardown/tests.
+ * Async saves offload cooperative stats file I/O (fopen/fsync/rename) onto an
+ * on-demand low-priority worker thread (matching Beta's ThreadStatSyncherSend)
+ * so the 5-minute periodic stats save never hitches the main render thread. */
 void achievements_set_cooperative_saves(bool enabled);
+void achievements_set_async_saves(bool enabled);
 void achievements_request_save(uint8_t slot);
 bool achievements_save_busy(uint8_t slot);
 bool achievements_save_durable(uint8_t slot);

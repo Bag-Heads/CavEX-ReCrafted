@@ -14,7 +14,11 @@
  *   (2) the next frame re-uploads NEITHER (a scribble on each mirror
  *       survives the second call, so the change gate is per viewport);
  *   (3) a real version change on one map re-uploads only that viewport;
- *   (4) the single-player entry point still targets viewport 0. */
+ *   (4) the single-player entry point still targets viewport 0;
+ *   (5) texture-pack reload recreates both surfaces and re-uploads;
+ *   (6) held-hand gfx_clear_depth() on real OpenGL: close world occlusion,
+ *       GUI [0.10, 0.20] survival, split viewport & scissor isolation,
+ *       depth-mask & clear-depth value restore, and depth-range [0, 1] reset. */
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
 #include <assert.h>
@@ -29,6 +33,7 @@
 #include "item/items/item_map.h"
 #include "network/client_interface.h"
 #include "network/map_data.h"
+#include "platform/gfx.h"
 #include "platform/texture.h"
 
 static void fill(uint8_t* colors, uint8_t base) {
@@ -121,8 +126,138 @@ int main(void) {
 	expect_pixels(live[1], map_b);
 
 	for(unsigned v = 0; v < CLIENT_LOCAL_PLAYERS; v++) tex_gfx_clear(live[v]);
+
+	/* (6) Held-hand depth clear (Beta EntityRenderer.java:568-569):
+	 * Prove on real OpenGL that (a) without gfx_clear_depth(), a close world
+	 * quad at z=0.05 clips a held-hand quad in [0.20, 0.28]; (b) with
+	 * gfx_clear_depth(), the held hand in [0.20, 0.90] survives the close
+	 * world quad while GUI 3D items in [0.10, 0.20] stay in front; (c) split-
+	 * screen viewport isolation never clears the partner half; (d) depth-mask
+	 * false still clears & restores; (e) active scissor intersects & restores. */
+	glViewport(0, 0, 32, 32);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_CULL_FACE);
+	glDisable(GL_TEXTURE_2D);
+	glDisable(GL_BLEND);
+	glDepthFunc(GL_LEQUAL);
+	glEnable(GL_DEPTH_TEST);
+	glDepthMask(GL_TRUE);
+	glClearDepth(1.0);
+	glClearColor(0.0F, 0.0F, 1.0F, 1.0F);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+	/* Close world quad (tall grass / wall / peer) at NDC z=-0.90 -> depth=0.05. */
+	gfx_depth_range(0.0F, 1.0F);
+	glColor4ub(0, 255, 0, 255);
+	glBegin(GL_QUADS);
+	glVertex3f(-1.0F, -1.0F, -0.90F);
+	glVertex3f( 1.0F, -1.0F, -0.90F);
+	glVertex3f( 1.0F,  1.0F, -0.90F);
+	glVertex3f(-1.0F,  1.0F, -0.90F);
+	glEnd();
+
+	/* Without clear: held hand in [0.20, 0.28] is clipped by depth=0.05. */
+	gfx_depth_range(0.20F, 0.28F);
+	glColor4ub(255, 0, 0, 255);
+	glBegin(GL_QUADS);
+	glVertex3f(-1.0F, -1.0F, 0.0F);
+	glVertex3f( 1.0F, -1.0F, 0.0F);
+	glVertex3f( 1.0F,  1.0F, 0.0F);
+	glVertex3f(-1.0F,  1.0F, 0.0F);
+	glEnd();
+	uint8_t px[4] = {0};
+	glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	assert(px[0] == 0 && px[1] == 255 && px[2] == 0);
+
+	/* With gfx_clear_depth(): color stays green, depth resets to 1.0, and the
+	 * held hand in [0.20, 0.90] draws cleanly on top without clipping. */
+	gfx_clear_depth();
+	glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	assert(px[0] == 0 && px[1] == 255 && px[2] == 0);
+	float zval = 0.0F;
+	glReadPixels(16, 16, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &zval);
+	assert(zval > 0.99F);
+	gfx_depth_range(0.20F, 0.90F);
+	glColor4ub(255, 0, 0, 255);
+	glBegin(GL_QUADS);
+	glVertex3f(-1.0F, -1.0F, 0.0F);
+	glVertex3f( 1.0F, -1.0F, 0.0F);
+	glVertex3f( 1.0F,  1.0F, 0.0F);
+	glVertex3f(-1.0F,  1.0F, 0.0F);
+	glEnd();
+	glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	assert(px[0] == 255 && px[1] == 0 && px[2] == 0);
+
+	/* GUI 3D item layer [0.10, 0.20] still passes LEQUAL in front of held hand. */
+	gfx_depth_range(0.10F, 0.20F);
+	glColor4ub(255, 255, 0, 255);
+	glBegin(GL_QUADS);
+	glVertex3f(-1.0F, -1.0F, 0.0F);
+	glVertex3f( 1.0F, -1.0F, 0.0F);
+	glVertex3f( 1.0F,  1.0F, 0.0F);
+	glVertex3f(-1.0F,  1.0F, 0.0F);
+	glEnd();
+	glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	assert(px[0] == 255 && px[1] == 255 && px[2] == 0);
+
+	/* Split-screen isolation + depth-mask=false + non-1.0 clear depth + range reset. */
+	glDepthMask(GL_TRUE);
+	glClearDepth(0.05);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glViewport(0, 0, 32, 16); /* bottom half only, scissor off */
+	gfx_depth_range(0.20F, 0.90F);
+	gfx_write_buffers(true, false, true);
+	gfx_clear_depth(); /* must clear to 1.0 even with GL_DEPTH_CLEAR_VALUE==0.05 */
+	GLboolean dm = GL_TRUE;
+	glGetBooleanv(GL_DEPTH_WRITEMASK, &dm);
+	assert(dm == GL_FALSE);
+	GLdouble cd = 0.0;
+	glGetDoublev(GL_DEPTH_CLEAR_VALUE, &cd);
+	assert(cd > 0.04 && cd < 0.06);
+	GLdouble dr[2] = {0.0, 0.0};
+	glGetDoublev(GL_DEPTH_RANGE, dr);
+	assert(dr[0] == 0.0 && dr[1] == 1.0);
+	assert(!glIsEnabled(GL_SCISSOR_TEST));
+	float z_top = 0.0F, z_bot = 0.0F;
+	glReadPixels(16, 24, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z_top);
+	glReadPixels(16, 8, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z_bot);
+	assert(z_top < 0.10F && z_bot > 0.99F);
+
+	/* Active scissor narrower than viewport + disjoint scissor: only intersection clears. */
+	glDepthMask(GL_TRUE);
+	glClearDepth(0.05);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glViewport(0, 0, 32, 32);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(0, 0, 16, 32);
+	gfx_clear_depth();
+	assert(glIsEnabled(GL_SCISSOR_TEST));
+	GLint sb[4] = {0};
+	glGetIntegerv(GL_SCISSOR_BOX, sb);
+	assert(sb[0] == 0 && sb[1] == 0 && sb[2] == 16 && sb[3] == 32);
+	float z_left = 0.0F, z_right = 0.0F;
+	glReadPixels(8, 16, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z_left);
+	glReadPixels(24, 16, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z_right);
+	assert(z_left > 0.99F && z_right < 0.10F);
+
+	/* Disjoint viewport and scissor: empty intersection clears nothing, no GL error. */
+	glClearDepth(0.05);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glViewport(0, 0, 16, 32);
+	glScissor(16, 0, 16, 32);
+	gfx_clear_depth();
+	assert(glGetError() == GL_NO_ERROR);
+	glReadPixels(8, 16, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z_left);
+	glReadPixels(24, 16, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z_right);
+	assert(z_left < 0.10F && z_right < 0.10F);
+	glClearDepth(1.0);
+
 	glfwDestroyWindow(gl);
 	glfwTerminate();
-	puts("PASS held map: one live texture and one change gate per split viewport; reload re-uploads");
+	puts("PASS held map + held-hand depth clear (GL occlusion, GUI layer, split isolation)");
 	return 0;
 }

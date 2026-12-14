@@ -155,6 +155,15 @@ static void region_map_cancel_hash(uint32_t hash);
 static bool (*s_undo_before_write)(struct region_archive* ra, w_coord_t x,
 	w_coord_t z);
 static bool (*s_undo_before_publish)(void);
+/* Pure-T1 1-slot handoff: when region_archive_set_chunk already read the
+ * exact framed record during read-back preservation, region_archive_read_stored
+ * reuses those bytes for ckpt_undo instead of reading the same sector twice. */
+static struct {
+	const struct region_archive* ra;
+	w_coord_t x, z;
+	uint32_t value;
+	struct buffer* buf;
+} s_undo_framed;
 void region_archive_undo_hooks(
 	bool (*before_write)(struct region_archive* ra, w_coord_t x, w_coord_t z),
 	bool (*before_publish)(void)) {
@@ -527,10 +536,103 @@ static void region_path_profile_end(ptime_t start) {
  * An empty pool never fails an open: the stream keeps stdio's default buffer
  * and the miss is counted (fallback). No handle cap is added.
  * REGION_FILEBUF_SLOTS (region_archive.h) is the measured simultaneous
- * high-water plus margin, see there. Static, so it lives in MEM1 like
- * newlib's buffers did, and never touches the heap. */
-static unsigned char s_filebuf[REGION_FILEBUF_SLOTS][REGION_FILEBUF_BYTES]
-	__attribute__((aligned(64)));
+ * high-water plus margin, see there.
+ *
+ * F2b (merge/SPLIT-MEMORY-REPORT-1202.md rank 2): the 20 x 32 KiB = 655,360 B
+ * of slots are no longer a static MEM1 array (every static byte is a byte
+ * Arena1 never has). They are ONE process-lifetime block that main's boot
+ * takes from MEM2 right after mem2_init, before any thread, archive or
+ * display list (region_archive_filebuf_storage_init; so it leaves no MEM2
+ * hole), via mem2_alloc: 32-byte aligned from the carve, rounded up here to
+ * the same 64-byte alignment the static array and newlib's own buffers had.
+ * Same slots, size, mode and alignment, so the bytes read and written are
+ * unchanged; only the address range moves. setvbuf buffers are only ever
+ * memcpy'd by newlib/libfat (libogc's SD driver DMAs through its own
+ * iosAlloc'ed bounce buffer, docs/wii_boot_death_gate.md), and MEM2 is
+ * ordinary cached RAM to the CPU. If the carve cannot take it, mem2_alloc
+ * falls back to the ordinary heap (MEM1) -- exactly today's cost and
+ * behaviour, recorded as where=heap. Only if that fails too is the pool
+ * empty: every open then keeps stdio's own buffer and is counted as a
+ * fallback (the pre-C27 path; never an open failure). A process that never
+ * ran main's boot (PC tests, tools) takes the block on the first open. */
+#define REGION_FILEBUF_TOTAL ((size_t)REGION_FILEBUF_SLOTS * REGION_FILEBUF_BYTES)
+static unsigned char* s_filebuf_base; /* 64-aligned, REGION_FILEBUF_TOTAL */
+static struct region_filebuf_boot s_filebuf_boot;
+#define FILEBUF_SLOT(k) (s_filebuf_base + (size_t)(k) * REGION_FILEBUF_BYTES)
+#ifdef CAVEWII_REGION_ARCHIVE_TEST
+static void* (*s_filebuf_test_alloc)(size_t);
+static void (*s_filebuf_test_release)(void*);
+static void* s_filebuf_raw; /* the allocation itself, for the test reset */
+#endif
+
+static void* region_filebuf_block_alloc(size_t bytes) {
+#ifdef CAVEWII_REGION_ARCHIVE_TEST
+	if(s_filebuf_test_alloc)
+		return s_filebuf_test_alloc(bytes);
+#endif
+	/* MEM2_T_REGION names the block in the carve owner rows */
+	return mem2_alloc_tagged(bytes, MEM2_T_REGION);
+}
+
+/* One-time: boot (single-threaded) or the first open's one-time lock init
+ * (region_filebuf_lock_ready, CAS-serialized). */
+static __attribute__((noinline, optimize("Os"))) void
+region_filebuf_storage_take(bool lazy) {
+	if(s_filebuf_boot.where != REGION_FILEBUF_WHERE_NONE)
+		return;
+	struct region_filebuf_boot b = {.bytes = REGION_FILEBUF_TOTAL, .lazy = lazy};
+#ifdef PLATFORM_WII
+	size_t largest = 0;
+	b.mem2_free_before = mem2_carve_free_bytes();
+	b.mem2_largest_before = mem2_carve_largest_allocatable_bytes(&largest)
+		? largest : SIZE_MAX;
+#else
+	b.mem2_free_before = b.mem2_largest_before = SIZE_MAX; /* no carve */
+#endif
+	void* raw = region_filebuf_block_alloc(REGION_FILEBUF_TOTAL + 64u);
+	if(!raw) {
+		b.where = REGION_FILEBUF_WHERE_UNAVAILABLE;
+		b.mem2_largest_after = b.mem2_largest_before;
+		s_filebuf_boot = b;
+		return;
+	}
+	/* round up to 64 inside the +64 slack: mem2_alloc is 32-aligned on the Wii
+	 * (carve or heap fallback), a PC heap may be 16-aligned (r1 test caught an
+	 * address-dependent 16-byte overrun of the last slot with +32) */
+	unsigned char* base = (unsigned char*)(((uintptr_t)raw + 63u) & ~(uintptr_t)63u);
+	b.base = base;
+	b.align = (uint32_t)((uintptr_t)base & 4095u);
+#ifdef PLATFORM_WII
+	b.where = (uintptr_t)base >= 0x90000000u ? REGION_FILEBUF_WHERE_MEM2
+		: REGION_FILEBUF_WHERE_HEAP;
+	largest = 0;
+	b.mem2_largest_after = mem2_carve_largest_allocatable_bytes(&largest)
+		? largest : SIZE_MAX;
+	/* mem2_alloc's ordinary-heap fallback: MEM1, counted like today's
+	 * static array never was (MEM1_REGION owner bytes, held for life) */
+	if(b.where == REGION_FILEBUF_WHERE_HEAP)
+		mem1_owner_hold(MEM1_REGION, raw, REGION_FILEBUF_TOTAL + 64u);
+#else
+	b.where = REGION_FILEBUF_WHERE_HEAP;
+	b.mem2_largest_after = SIZE_MAX;
+#endif
+#ifdef CAVEWII_REGION_ARCHIVE_TEST
+	s_filebuf_raw = raw;
+#endif
+	s_filebuf_base = base;
+	s_filebuf_boot = b;
+}
+
+void region_archive_filebuf_storage_init(void) {
+	region_filebuf_storage_take(false);
+}
+
+__attribute__((noinline, optimize("Os")))
+bool region_archive_filebuf_boot_info(struct region_filebuf_boot* out) {
+	if(out)
+		*out = s_filebuf_boot;
+	return s_filebuf_boot.where != REGION_FILEBUF_WHERE_NONE;
+}
 /* Guarded by s_filebuf_lock. claim: slot leased (attach..after fclose);
  * file: the open stream using it, NULL while attaching or closing. */
 static bool s_filebuf_claim[REGION_FILEBUF_SLOTS];
@@ -558,6 +660,7 @@ static bool region_filebuf_lock_ready(void) {
 			false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
 		return false;
 	bool ok = thread_mutex_init(&s_filebuf_lock);
+	region_filebuf_storage_take(true); /* F2b: no-op after main's boot */
 	__atomic_store_n(&s_filebuf_lock_state, ok ? 2u : 3u, __ATOMIC_RELEASE);
 	return ok;
 }
@@ -582,7 +685,7 @@ static void region_filebuf_attach(FILE* f) {
 	}
 	int k = -1;
 	thread_mutex_lock(&s_filebuf_lock);
-	for(uint32_t i = 0; i < REGION_FILEBUF_SLOTS; i++)
+	for(uint32_t i = 0; s_filebuf_base && i < REGION_FILEBUF_SLOTS; i++)
 		if(!s_filebuf_claim[i]) {
 			s_filebuf_claim[i] = true; /* leased; not yet mapped to f */
 			s_filebuf_file[i] = NULL;
@@ -596,7 +699,7 @@ static void region_filebuf_attach(FILE* f) {
 		errno = saved_errno;
 		return;
 	}
-	bool ok = setvbuf(f, (char*)s_filebuf[k], _IOFBF, REGION_FILEBUF_BYTES)
+	bool ok = setvbuf(f, (char*)FILEBUF_SLOT(k), _IOFBF, REGION_FILEBUF_BYTES)
 		== 0;
 	thread_mutex_lock(&s_filebuf_lock);
 	if(ok) {
@@ -657,6 +760,15 @@ static FILE* region_churn_fopen(const char* path, const char* mode) {
     mem1_churn_diag_acquire(MEM1_CHURN_REGION_FILE, file, 0);
     return file;
 }
+/* Unbuffered read-only stream for rio_record_file: never leases one of the 20
+ * MEM2 REGION_FILEBUF_SLOTS and calls setvbuf() at most once (no C99 UB). */
+static FILE* region_churn_fopen_unbuffered(const char* path, const char* mode) {
+    FILE* file = fopen(path, mode);
+    if(file)
+        (void)setvbuf(file, NULL, _IONBF, 0);
+    mem1_churn_diag_acquire(MEM1_CHURN_REGION_FILE, file, 0);
+    return file;
+}
 static int region_churn_fclose(FILE* file) {
     /* fclose consumes the handle even when its flush reports failure. */
     int slot = region_filebuf_detach(file); /* unmapped, still claimed */
@@ -690,7 +802,7 @@ const void* region_archive_test_filebuf_of(FILE* f) {
 	thread_mutex_lock(&s_filebuf_lock);
 	for(uint32_t i = 0; i < REGION_FILEBUF_SLOTS; i++)
 		if(s_filebuf_claim[i] && s_filebuf_file[i] == f)
-			b = s_filebuf[i];
+			b = FILEBUF_SLOT(i);
 	thread_mutex_unlock(&s_filebuf_lock);
 	return b;
 }
@@ -703,6 +815,31 @@ uint32_t region_archive_test_filebuf_claimed(void) {
 		n += s_filebuf_claim[i] ? 1u : 0u;
 	thread_mutex_unlock(&s_filebuf_lock);
 	return n;
+}
+/* F2b: drop the block (nothing may be leased) and take it again now through
+ * `alloc` (NULL = the production allocator). The old block is freed through
+ * the release that matches the allocator that made it (mem2_free for the
+ * production one; a test allocator's block through its `release`, NULL =
+ * that test block is left to the process). */
+void region_archive_test_filebuf_storage_reset(void* (*alloc)(size_t),
+	void (*release)(void*)) {
+	if(!region_filebuf_lock_ready())
+		return;
+	thread_mutex_lock(&s_filebuf_lock);
+	for(uint32_t i = 0; i < REGION_FILEBUF_SLOTS; i++)
+		assert(!s_filebuf_claim[i]);
+	void* old = s_filebuf_raw;
+	void (*old_release)(void*) = s_filebuf_test_alloc ? s_filebuf_test_release
+		: mem2_free;
+	s_filebuf_base = NULL;
+	s_filebuf_raw = NULL;
+	s_filebuf_boot = (struct region_filebuf_boot){0};
+	thread_mutex_unlock(&s_filebuf_lock);
+	if(old && old_release)
+		old_release(old);
+	s_filebuf_test_alloc = alloc;
+	s_filebuf_test_release = release;
+	region_filebuf_storage_take(true);
 }
 void region_archive_test_filebuf_after_fclose(void (*hook)(void)) {
 	s_filebuf_after_fclose = hook;
@@ -1205,7 +1342,8 @@ static bool region_archive_flush(FILE* f);
  * the enum comment for why the in-set_chunk sites must not). */
 static bool region_publish_pending_at(struct region_archive* ra, int site,
 									  bool charge);
-static bool region_archive_publish_pending(struct region_archive* ra);
+static bool region_archive_publish_pending(struct region_archive* ra,
+										   bool check_undo);
 static bool region_publish_pending_async(struct region_archive* ra);
 /* S1 completion-ring helpers; defined with region_archive_save_state below. */
 static int region_job_reserve(struct region_archive* ra);
@@ -1457,6 +1595,7 @@ static bool rio_read_lock(struct region_archive* ra);
 static FILE* rio_record_file(struct region_archive* ra, uint32_t offset,
 	size_t bytes);
 static bool rio_record_file_close(struct region_archive* ra, FILE* file);
+static void rio_read_file_close(struct region_archive* ra);
 static void rio_read_unlock(bool locked);
 static bool rio_publish(struct region_archive* ra, int site, bool sticky,
 						bool wait);
@@ -1616,7 +1755,16 @@ static void* region_io_entry(void* arg) {
 			thread_mutex_unlock(&s_io_lock);
 			ptime_t op_start = region_work_start();
 			__atomic_store_n(&s_io_in_publication, true, __ATOMIC_RELEASE);
+			/* Fable s18 A1 / W3: demote CPU-bound RIO_OP_CALL callbacks
+			 * (region_map_run inflate/NBT and level_flush_job_run size-walk/
+			 * NBT/zlib level.dat flush) to priority 48 strictly on the worker
+			 * thread so they never delay main (64) or preempt server (63). */
+			bool demoted_call = (op->kind == RIO_OP_CALL && s_io_started);
+			if(demoted_call)
+				thread_set_priority(&s_io_thread, 48);
 			bool op_ok = rio_execute(op);
+			if(demoted_call)
+				thread_set_priority(&s_io_thread, REGION_IO_THREAD_PRIORITY);
 			__atomic_store_n(&s_io_in_publication, false, __ATOMIC_RELEASE);
 #ifdef PLATFORM_WII
 			if(s_region_profile)
@@ -1714,15 +1862,23 @@ static bool region_io_start(void) {
 		return false;
 	}
 	s_rio_disk_ready = true;
-	/* Priority 48: below main/render (64) and the server thread, so a
-	 * publication can never preempt a tick or a frame; ABOVE the mesher
-	 * workers (32), so a completed IOS wait issues the next SD operation at
-	 * once instead of queuing behind CPU-bound meshing. Same tier as the music
-	 * decode worker (audio_music.c) -- libogc's LWP scheduler does NOT
-	 * timeslice or round-robin equal priorities, so those two never preempt
-	 * one another; whichever is running keeps the core until it blocks (which,
-	 * for both, means an IOS/DSP wait). */
-	if(!thread_create(&s_io_thread, region_io_entry, NULL, 48)) {
+	/* Pure-T1 priority 64 (REGION_IO_THREAD_PRIORITY): strictly ABOVE the
+	 * local server's base priority (SERVER_THREAD_PRIORITY = 63) so once a
+	 * tick's G9 boost (65) ends/caps or during checkpoints/transfers, every
+	 * enqueued op and completed Starlet/SDHC IRQ immediately issues the next
+	 * SD DMA (~50-150 us of fatfs/IPC setup, then blocks in IOS) instead of
+	 * starving behind long save_loop/worldgen CPU bursts (which caused
+	 * 6.35-6.53 s of serialized io_wait_us in real-Wii split_dims_6m). EQUAL
+	 * to main/render (64): libogc/Tuxedo does NOT timeslice equal priorities,
+	 * so the I/O helper never preempts a running render frame (same rule as
+	 * source/platform/hw_telemetry.c and source/network/server_tick_pacing.h).
+	 * CPU-bound RIO_OP_CALL callbacks (region_map_run map inflate/NBT parse
+	 * and level_flush_job_run size-walk/NBT/zlib level.dat flush) temporarily
+	 * drop back to 48 inside region_io_entry() so main's VI wakeup is never
+	 * delayed by background CPU work.
+	 * No bytes, write ordering, durability barriers, or save cadence change. */
+	if(!thread_create(&s_io_thread, region_io_entry, NULL,
+					  REGION_IO_THREAD_PRIORITY)) {
 		s_io_unavailable = true;
 		return false;
 	}
@@ -1915,9 +2071,10 @@ static bool region_io_request(struct region_archive* ra) {
 		s_io_queue[(s_io_head + s_io_count) % REGION_OPEN_TABLE_MAX] = ra;
 		s_io_count++;
 		ra->io_state = RIO_QUEUED;
-		thread_cond_broadcast(&s_io_wake);
 	}
 	thread_mutex_unlock(&s_io_lock);
+	if(room)
+		thread_cond_broadcast(&s_io_wake);
 	return room;
 }
 
@@ -2994,6 +3151,8 @@ static bool region_quarantine_slot_impl(struct region_archive* ra, size_t k,
 	/* The original stream may know a longer extent than a newly opened
 	 * libfat stream. Include synchronous appends as well as the open snapshot.
 	 */
+	if(ra->rio_read_file)
+		rio_read_file_close(ra);
 	unsigned long live_bytes = 0;
 	uint32_t live_sectors;
 	bool size_known
@@ -3864,7 +4023,8 @@ void region_archive_batch_begin(struct region_archive* ra) {
 	rio_reconcile(ra);
 	ra->batch_open = true;
 }
-bool region_archive_batch_end(struct region_archive* ra) {
+static bool region_archive_batch_end_impl(struct region_archive* ra,
+										  bool allow_async) {
 	assert(ra);
 	/* Consume any failure the helper latched on the PREVIOUS batch of this
 	 * handle here: this is the seam that reported an inline publication
@@ -3889,7 +4049,13 @@ bool region_archive_batch_end(struct region_archive* ra) {
 	 * path to the NEW record. region_io_request declines (and we publish
 	 * inline, exactly as before) when the async path is disabled, when the
 	 * helper cannot be created, or when a second handle is open on this file. */
-	if(ra->pending_count && region_io_request(ra)) {
+	/* CKPT-ORDER: s_undo is server-thread-only; flush the undo journal here
+	 * before handing the publication to the helper thread (which passes
+	 * check_undo=false). If flushing fails, fall through to the inline path
+	 * so rollback, job completion, and publish_blocked run identically. */
+	if(allow_async && ra->pending_count
+	   && (!s_undo_before_publish || s_undo_before_publish())
+	   && region_io_request(ra)) {
 		journal_stat(RP_BATCH_END, 1);
 		return prior_ok;
 	}
@@ -3902,6 +4068,12 @@ bool region_archive_batch_end(struct region_archive* ra) {
 	 * function's own REGION_COMMIT window; this seam is never reached from
 	 * there, so there is no double counting. */
 	return region_publish_pending_at(ra, RP_BATCH_END, true) && prior_ok;
+}
+bool region_archive_batch_end(struct region_archive* ra) {
+	return region_archive_batch_end_impl(ra, true);
+}
+bool region_archive_batch_end_inline(struct region_archive* ra) {
+	return region_archive_batch_end_impl(ra, false);
 }
 
 static bool region_archive_create_impl(struct region_archive* ra, string_t world_name,
@@ -4000,6 +4172,8 @@ static bool region_archive_create_impl(struct region_archive* ra, string_t world
 	ra->rio_file_bytes = 0;
 	ra->rio_read_bytes = 0;
 	ra->rio_disk_bytes = 0;
+	ra->rio_read_file = NULL;
+	ra->rio_read_file_bytes = 0;
 	ra->rio_spec_gen = 1;
 	ra->rio_failed_gen = 0;
 	region_io_drain_hash(ra->path_hash);
@@ -4171,6 +4345,7 @@ bool region_archive_destroy(struct region_archive* ra) {
 		if(ra->rio_dead_seen)
 			ok = false;
 	}
+	rio_read_file_close(ra);
 	if(ra->file) {
 		bool close_failed = region_churn_fclose(ra->file) != 0;
 		REGION_TRACE(RT_CLOSE, ra, close_failed, 0);
@@ -4250,6 +4425,7 @@ static bool region_archive_sync_impl(struct region_archive* ra) {
 		bool durable
 			= __atomic_load_n(&op->state, __ATOMIC_ACQUIRE) == RIO_OP_OK;
 		rio_reconcile(ra);
+		rio_read_file_close(ra);
 		return durable && !ra->rio_dead_seen;
 	}
 	/* A durability barrier that left a save batch unpublished would certify
@@ -4408,10 +4584,14 @@ static bool region_read_record(FILE* f, uint32_t offset, uint32_t sectors,
 static nbt_node* region_record_parse(const uint8_t* record, uint32_t length,
 	uint8_t type, w_coord_t x, w_coord_t z, bool retain_root,
 	struct buffer* image, enum region_archive_result* result);
-static nbt_node* region_archive_read_chunk_nbt(
+static nbt_node* region_archive_read_chunk_nbt_ex(
 	struct region_archive* ra, w_coord_t x, w_coord_t z, bool retain_root,
-	struct buffer* image) {
+	struct buffer* image, struct buffer* out_framed, uint32_t* out_value) {
 	assert(ra);
+	if(out_framed)
+		*out_framed = BUFFER_INIT;
+	if(out_value)
+		*out_value = 0;
 	region_archive_assert_owner(ra);
 	region_result(ra, REGION_RESULT_TRANSIENT, "record_io");
 	bool chunk_exists = false;
@@ -4424,8 +4604,11 @@ static nbt_node* region_archive_read_chunk_nbt(
 
 	int rx = x & (REGION_SIZE - 1);
 	int rz = z & (REGION_SIZE - 1);
-	uint32_t offset = ra->offsets[rx + rz * REGION_SIZE] >> 8;
-	uint32_t sectors = ra->offsets[rx + rz * REGION_SIZE] & 0xFF;
+	uint32_t entry_val = ra->offsets[rx + rz * REGION_SIZE];
+	uint32_t offset = entry_val >> 8;
+	uint32_t sectors = entry_val & 0xFF;
+	if(out_value)
+		*out_value = entry_val;
 	if(!ra->file)
 		return NULL;
 
@@ -4505,11 +4688,21 @@ static nbt_node* region_archive_read_chunk_nbt(
 	nbt_node* chunk = region_record_parse(record, length, type, x, z, retain_root, image, &parse_result);
 	int parse_error = errno; /* capture before free/cleanup */
 	mem1_churn_release(MEM1_CHURN_RECORD, record);
+	if(chunk && out_framed && length >= 2 && (size_t)length + 4 <= record_bytes) {
+		*out_framed = (struct buffer){record, (size_t)length + 4, record_bytes, 0};
+		record = NULL;
+	}
 	free(record);
 	if(chunk) region_result(ra, REGION_RESULT_OK, "decoded");
 	else region_result(ra, parse_result, "record_parse");
 	errno = parse_error;
 	return chunk;
+}
+
+static nbt_node* region_archive_read_chunk_nbt(
+	struct region_archive* ra, w_coord_t x, w_coord_t z, bool retain_root,
+	struct buffer* image) {
+	return region_archive_read_chunk_nbt_ex(ra, x, z, retain_root, image, NULL, NULL);
 }
 
 /* The decode half of region_archive_read_chunk_nbt, shared verbatim with the
@@ -5518,7 +5711,8 @@ static void region_canon_publish(struct region_archive* ra, bool committed) {
 	}
 }
 
-static bool region_archive_publish_pending(struct region_archive* ra) {
+static bool region_archive_publish_pending(struct region_archive* ra,
+										   bool check_undo) {
 	assert(ra);
 	if(!ra->pending_count)
 		return true;
@@ -5562,7 +5756,7 @@ static bool region_archive_publish_pending(struct region_archive* ra) {
 	/* CKPT-ORDER: every before-image the undo journal took for this batch is
 	 * on the card before the index may name a new record. Failing here is a
 	 * pure in-memory rollback, exactly like the injected failures above. */
-	if(ok && s_undo_before_publish && !s_undo_before_publish())
+	if(ok && check_undo && s_undo_before_publish && !s_undo_before_publish())
 		ok = false;
 
 	/* The payload barrier for the WHOLE batch. Nothing below writes an index
@@ -5607,6 +5801,7 @@ static bool region_archive_publish_pending(struct region_archive* ra) {
 		if(!region_index_recover(ra, true)) {
 			/* Recovery evidence must survive a failed repair; block this
 			 * handle rather than let a later barrier claim success. */
+			rio_read_file_close(ra);
 			region_churn_fclose(f);
 			ra->file = NULL;
 			f = NULL;
@@ -5660,15 +5855,16 @@ static bool region_archive_publish_pending(struct region_archive* ra) {
  * returns its failure straight to the caller that asked for the write, so it
  * is surfaced by definition and must not block the next attempt. */
 static bool region_publish_epoch_run(struct region_archive* ra, bool charge,
-									 bool sticky, int job_slot) {
+									 bool sticky, int job_slot,
+									 bool check_undo) {
 	uint32_t epoch = __atomic_load_n(&ra->save_epoch, __ATOMIC_ACQUIRE);
 	bool ok;
 	if(!charge) {
-		ok = region_archive_publish_pending(ra);
+		ok = region_archive_publish_pending(ra, check_undo);
 	} else {
 		tps_note(region_tps_observe, TPS_ENTER, TPS_REGION_COMMIT);
 		ptime_t start = region_work_start();
-		ok = region_archive_publish_pending(ra);
+		ok = region_archive_publish_pending(ra, check_undo);
 		region_work_end(4, start);
 		tps_note(region_tps_observe, TPS_LEAVE, TPS_REGION_COMMIT);
 	}
@@ -5711,7 +5907,7 @@ static bool region_publish_pending_async(struct region_archive* ra) {
 		region_job_complete(ra, job_slot, false);
 		return false;
 	}
-	return region_publish_epoch_run(ra, false, true, job_slot);
+	return region_publish_epoch_run(ra, false, true, job_slot, false);
 }
 
 static bool region_publish_pending_at(struct region_archive* ra, int site,
@@ -5731,7 +5927,7 @@ static bool region_publish_pending_at(struct region_archive* ra, int site,
 	 * outcome. */
 	ptime_t inline_start = region_work_start();
 	bool ok = region_publish_epoch_run(ra, charge, site == RP_BATCH_END,
-									   region_job_reserve(ra));
+									   region_job_reserve(ra), true);
 	region_journal_note_us(RJ_INLINE_PUB_US, inline_start);
 	return ok;
 }
@@ -6017,8 +6213,8 @@ static void rio_enqueue(struct region_archive* ra, struct region_io_op* op) {
 	__atomic_store_n(&ra->rio_incomplete, ra->rio_incomplete + 1,
 					 __ATOMIC_RELEASE);
 	rio_stat_peak(9, s_rio_incomplete);
-	thread_cond_broadcast(&s_io_wake);
 	thread_mutex_unlock(&s_io_lock);
+	thread_cond_broadcast(&s_io_wake);
 }
 
 static void rio_wait_note(ptime_t start) {
@@ -6045,8 +6241,10 @@ static ptime_t rio_clock(void) {
 }
 /* Barrier: every op of this handle has completed (not yet retired). */
 static void rio_wait_handle_uw_impl(struct region_archive* ra) {
-	if(!__atomic_load_n(&ra->rio_incomplete, __ATOMIC_ACQUIRE))
+	if(!__atomic_load_n(&ra->rio_incomplete, __ATOMIC_ACQUIRE)) {
+		rio_read_file_close(ra);
 		return;
+	}
 	ptime_t start = rio_clock();
 	uint32_t g9wt = g9_worst_tick_wait_begin();
 	uint64_t so_wait = 0; SERVICE_OBSERVER(so_wait = service_observer_now());
@@ -6059,6 +6257,7 @@ static void rio_wait_handle_uw_impl(struct region_archive* ra) {
 	g9_worst_tick_wait_end(G9WT_W_IO, g9wt);
 	SERVICE_OBSERVER(service_observer_wait(G9WT_W_IO, so_wait, service_observer_now()));
 	rio_wait_note(start);
+	rio_read_file_close(ra);
 }
 
 static void rio_wait_handle(struct region_archive* ra) {
@@ -6122,21 +6321,50 @@ static void rio_read_unlock(bool locked) {
  * use its original stream (without retiring/rolling back the selected index).
  * This is a real IO wait, still included in the existing IO/tick accounting.
  * No publication is added, advanced or acknowledged by a read. */
+static void rio_read_file_close(struct region_archive* ra) {
+	if(!ra || !ra->rio_read_file)
+		return;
+	(void)region_churn_fclose(ra->rio_read_file);
+	ra->rio_read_file = NULL;
+	ra->rio_read_file_bytes = 0;
+}
 static FILE* rio_record_file(struct region_archive* ra, uint32_t offset,
 	size_t bytes) {
 	if(!s_rio_enabled
 	   || !__atomic_load_n(&ra->rio_incomplete, __ATOMIC_ACQUIRE)) {
 		return ra->file;
 	}
+	unsigned long visible = __atomic_load_n(&ra->rio_read_bytes, __ATOMIC_ACQUIRE);
 	uint64_t end = (uint64_t)offset * REGION_SECTOR_SIZE + bytes;
-	if(end > __atomic_load_n(&ra->rio_read_bytes, __ATOMIC_ACQUIRE)) {
+	if(end > visible) {
 		rio_wait_handle(ra);
 		return ra->file;
 	}
-	return region_churn_fopen(string_get_cstr(ra->file_name), "rb");
+	if(ra->rio_read_file && end <= ra->rio_read_file_bytes) {
+		clearerr(ra->rio_read_file);
+		return ra->rio_read_file;
+	}
+	rio_read_file_close(ra);
+	FILE* f = region_churn_fopen_unbuffered(string_get_cstr(ra->file_name), "rb");
+	if(!f)
+		return NULL;
+	ra->rio_read_file = f;
+	ra->rio_read_file_bytes = visible;
+	return f;
 }
 static bool rio_record_file_close(struct region_archive* ra, FILE* file) {
-	return file && (file == ra->file || region_churn_fclose(file) == 0);
+	if(!file)
+		return false;
+	if(file == ra->file)
+		return true;
+	if(file == ra->rio_read_file) {
+		if(ferror(file)) {
+			rio_read_file_close(ra);
+			return false;
+		}
+		return true;
+	}
+	return region_churn_fclose(file) == 0;
 }
 
 /* The newest un-retired payload write of this handle that the in-memory
@@ -6333,6 +6561,7 @@ static void rio_reconcile(struct region_archive* ra) {
 			if(st != RIO_OP_OK)
 				rio_shadow_prune(ra, true);
 			rio_settle_publish(ra, op, st == RIO_OP_OK);
+			rio_read_file_close(ra);
 			changed = true;
 		} else if(op->kind == RIO_OP_WRITE) {
 			assert(s_rio_bytes >= op->data.len);
@@ -6357,6 +6586,8 @@ static void rio_reconcile(struct region_archive* ra) {
 	if(changed)
 		rio_rebuild(ra);
 	if(!ra->rio_head)
+		rio_read_file_close(ra);
+	if(!ra->rio_head && !ra->rio_shadow)
 		rio_live_remove(ra);
 }
 static void rio_reconcile_all(void) {
@@ -6428,6 +6659,24 @@ static bool rio_publish(struct region_archive* ra, int site, bool sticky,
 		return false; /* the previous one failed: surfaced at the barrier */
 	if(!ra->pending_count)
 		return true;
+	/* CKPT-ORDER: every before-image the undo journal took for this batch is
+	 * durable on the card before the worker may publish the new index entry.
+	 * Mirror region_archive_publish_pending's failure rollback so a later
+	 * ckpt_undo_restore() cannot publish un-journaled deltas left in pending. */
+	if(s_undo_before_publish && !s_undo_before_publish()) {
+		region_canon_publish(ra, false);
+		region_pending_rollback(ra);
+		int job_slot = region_job_reserve(ra);
+		__atomic_store_n(&ra->save_epoch,
+						 __atomic_load_n(&ra->save_epoch, __ATOMIC_ACQUIRE) + 1,
+						 __ATOMIC_RELEASE);
+		region_job_complete(ra, job_slot, false);
+		if(sticky)
+			ra->publish_blocked = true;
+		rio_shadow_prune(ra, true);
+		rio_rebuild(ra);
+		return false;
+	}
 	struct region_io_op local;
 	struct region_io_op* op = rio_op_alloc(RIO_OP_PUBLISH);
 	bool inline_run = op == NULL;
@@ -6461,11 +6710,13 @@ static bool rio_publish(struct region_archive* ra, int site, bool sticky,
 		/* Out of memory for the op: drain the handle, then the same
 		 * publication synchronously on this thread. */
 		rio_wait_handle(ra);
+		rio_read_file_close(ra);
 		op->ra = ra;
 		bool ok = rio_execute(op);
 		rio_finish(op, ok);
 		rio_reconcile(ra);
 		rio_settle_publish(ra, op, ok);
+		rio_read_file_close(ra);
 		rio_rebuild(ra);
 		return ok;
 	}
@@ -6502,15 +6753,72 @@ static bool rio_commit_buffer(struct region_archive* ra, w_coord_t x,
 		 * No incomplete worker op means no wait can create capacity. */
 		if(s_rio_bytes + res->len > REGION_IO_BYTES_MAX) return false;
 	}
-	if(ra->pending_count >= REGION_BATCH_MAX
-	   && !rio_publish(ra, RP_OVERFLOW, true, false))
-		return false;
-
 	uint32_t new_data_sectors = (uint32_t)(
 		(res->len + sizeof(uint32_t) + sizeof(uint8_t) + REGION_SECTOR_SIZE - 1)
 		/ REGION_SECTOR_SIZE);
 	if(new_data_sectors == 0 || new_data_sectors > UINT8_MAX)
 		return false;
+
+	if(ra->pending_count >= REGION_BATCH_MAX
+	   && !rio_publish(ra, RP_OVERFLOW, true, false))
+		return false;
+
+	/* Multi-region checkpoint backpressure (Fable s19 B2 + C1: MUST run AND
+	 * rio_op_alloc() MUST complete BEFORE old_data and new_offset are picked
+	 * below, because both rio_publish(best) and rio_op_alloc()->rio_backpressure
+	 * ->rio_reconcile_all() can update or roll back ra->offsets and
+	 * ra->occupied_sorted): across 4+ open region batches, optional read-cache
+	 * shadow entries (ra->rio_shadow) or completed-but-unpublished writes can
+	 * fill REGION_IO_OPS_MAX before any single handle reaches REGION_BATCH_MAX.
+	 * First evict optional shadow cache entries (disk reads still wait safely
+	 * via rio_record_file), then flush the fullest open batch if slots are
+	 * still exhausted. */
+	if(!s_rio_admitting && s_rio_owned >= REGION_IO_OPS_MAX) {
+		rio_reconcile_all();
+		if(s_rio_owned >= REGION_IO_OPS_MAX) {
+			for(size_t k = s_rio_live_n; k-- > 0;) {
+				if(k < s_rio_live_n) {
+					struct region_archive* cand = s_rio_live[k];
+					if(cand && cand->rio_shadow) {
+						rio_shadow_prune(cand, true);
+						if(!cand->rio_head && !cand->rio_shadow)
+							rio_live_remove(cand);
+					}
+				}
+			}
+		}
+		if(s_rio_owned >= REGION_IO_OPS_MAX) {
+			struct region_archive* best = NULL;
+			for(size_t k = 0; k < s_rio_live_n; k++) {
+				struct region_archive* cand = s_rio_live[k];
+				if(cand && cand->pending_count > 0 && !cand->publish_blocked
+				   && !cand->rio_ordered
+				   && (!best || cand->pending_count > best->pending_count))
+					best = cand;
+			}
+			if(best) {
+				bool pub_ok = rio_publish(best, RP_OVERFLOW, true, true);
+				rio_reconcile(best);
+				if(best == ra && !pub_ok)
+					return false;
+			}
+		}
+		if(!ra->file || ra->rio_dead_seen)
+			return false;
+	}
+
+	/* Allocate the write op BEFORE sampling ra->offsets[index] and scanning
+	 * ra->occupied_sorted: rio_op_alloc() calls rio_backpressure(0) ->
+	 * rio_reconcile_all(), which can settle an in-flight async publish failure
+	 * on `ra` and roll ra->offsets / ra->occupied_sorted back to disk state. */
+	struct region_io_op* op = rio_op_alloc(RIO_OP_WRITE);
+	if(!op)
+		return false; /* retryable: nothing joined, nothing written */
+	if(!ra->file || ra->rio_dead_seen) {
+		rio_op_free(op);
+		return false;
+	}
+
 	int rx = x & (REGION_SIZE - 1);
 	int rz = z & (REGION_SIZE - 1);
 	size_t index = (size_t)(rx + rz * REGION_SIZE);
@@ -6538,13 +6846,12 @@ static bool rio_commit_buffer(struct region_archive* ra, w_coord_t x,
 	bool success = new_offset >= 2 && new_offset <= 0xFFFFFFU
 		&& region_sector_range_seekable(new_offset, new_data_sectors)
 		&& new_data_sectors <= 0x1000000U - new_offset;
-	if(!success)
+	if(!success) {
+		rio_op_free(op);
 		return false;
+	}
 	uint32_t new_data = (new_offset << 8) | new_data_sectors;
 
-	struct region_io_op* op = rio_op_alloc(RIO_OP_WRITE);
-	if(!op)
-		return false; /* retryable: nothing joined, nothing written */
 	op->checkpoint_payload = s_rio_admitting;
 	if(steal && steal->data == res->data) {
 		op->data = *steal;
@@ -6823,8 +7130,8 @@ struct region_io_call* region_archive_io_call_submit(bool (*fn)(void* ctx),
 	s_rio_q_tail = &c->op;
 	s_rio_incomplete++;
 	rio_stat_peak(9, s_rio_incomplete);
-	thread_cond_broadcast(&s_io_wake);
 	thread_mutex_unlock(&s_io_lock);
+	thread_cond_broadcast(&s_io_wake);
 	return c;
 }
 bool region_archive_io_call_poll(const struct region_io_call* c, bool* ok) {
@@ -7012,8 +7319,7 @@ static bool region_map_journal_safe(struct region_map_snapshot* s) {
 	if(close(fd)) ok = false;
 	return ok;
 }
-static bool region_map_run(void* ctx) {
-	struct region_map_snapshot* s = ctx;
+static bool region_map_run_body(struct region_map_snapshot* s) {
 	if(s->cold && !s->compressed && s->cold_epoch
 	   != __atomic_load_n(&s_map_cold_epoch, __ATOMIC_ACQUIRE)) return true;
 	memset(&s->reader, 0, sizeof(s->reader));
@@ -7139,6 +7445,11 @@ done:
 	/* Map read errors are query results, not failed save publications. */
 	return true;
 }
+static bool region_map_run(void* ctx) {
+	/* Priority demotion to 48 is handled centrally for all RIO_OP_CALL jobs
+	 * in region_io_entry(). */
+	return region_map_run_body((struct region_map_snapshot*)ctx);
+}
 bool region_archive_map_snapshot_submit(struct region_map_snapshot* s,
 	struct region_archive* ra, const char* path, w_coord_t x, w_coord_t z,
 	const struct buffer* raw_zlib, region_map_snapshot_transform transform,
@@ -7205,8 +7516,10 @@ bool region_archive_map_snapshot_submit(struct region_map_snapshot* s,
 	else s_rio_q_head = &s->op;
 	s_rio_q_tail = &s->op;
 	s_rio_incomplete++;
-	thread_cond_broadcast(&s_io_wake);
 	thread_mutex_release_guard(&s_io_lock, &guard);
+	/* Broadcast strictly AFTER releasing the IRQ-masked guard so waking the
+	 * priority-64 worker cannot enqueue a waiter on s_io_lock inside guard. */
+	thread_cond_broadcast(&s_io_wake);
 	return true;
 refused:
 	if(s->compressed) mem2_free_sized(s->compressed, s->compressed_n);
@@ -7255,6 +7568,42 @@ bool region_archive_logical_file_size(const char* path, unsigned long* bytes) {
 			return true;
 		}
 	return false;
+}
+
+bool region_archive_snapshot_logical_sizes(
+	struct region_logical_size_entry** out_entries, size_t* out_count) {
+	assert(out_entries && out_count);
+	*out_entries = NULL;
+	*out_count = 0;
+	if(!s_rio_enabled || s_rio_live_n == 0)
+		return true;
+	size_t n = s_rio_live_n;
+	struct region_logical_size_entry* arr = calloc(n, sizeof(*arr));
+	if(!arr)
+		return false;
+	for(size_t k = 0; k < n; k++) {
+		const char* p = string_get_cstr(s_rio_live[k]->file_name);
+		size_t plen = strlen(p) + 1;
+		arr[k].path = malloc(plen);
+		if(!arr[k].path) {
+			region_archive_free_logical_sizes(arr, k);
+			return false;
+		}
+		memcpy(arr[k].path, p, plen);
+		arr[k].bytes = s_rio_live[k]->rio_file_bytes;
+	}
+	*out_entries = arr;
+	*out_count = n;
+	return true;
+}
+
+void region_archive_free_logical_sizes(
+	struct region_logical_size_entry* entries, size_t count) {
+	if(!entries)
+		return;
+	for(size_t k = 0; k < count; k++)
+		free(entries[k].path);
+	free(entries);
 }
 
 uint64_t region_archive_chunk_job(const struct region_archive* ra, w_coord_t x,
@@ -7322,15 +7671,17 @@ static bool region_archive_commit_buffer(struct region_archive* ra,
 	assert(ra && res && res->data);
 	region_archive_assert_owner(ra);
 	assert(CHUNK_REGION_COORD(x) == ra->x && CHUNK_REGION_COORD(z) == ra->z);
-	if(s_rio_enabled)
-		return rio_commit_buffer(ra, x, z, res);
 	/* CKPT-ORDER: the checkpoint's undo journal takes the stored record of
-	 * this slot before anything of the new one exists. A refusal writes
-	 * nothing, like any other failed commit. */
+	 * this slot before anything of the new one exists (both sync and
+	 * deferred IO modes). A refusal writes nothing, like any other failed
+	 * commit. */
 	if(s_undo_before_write && !s_undo_before_write(ra, x, z)) {
 		ra->next_write_canonical = false;
+		s_rio_steal_next = NULL;
 		return false;
 	}
+	if(s_rio_enabled && s_overwrite_type == 2)
+		return rio_commit_buffer(ra, x, z, res);
 	/* Consume-once: region_archive_set_chunk arms this immediately before the
 	 * call when the record it built is a canonical one. Every OTHER writer that
 	 * reaches this function -- the legacy migrations, the wall-sign stamp, the
@@ -8368,6 +8719,8 @@ static bool region_archive_set_chunk_body(struct region_archive* ra,
 	/* Disk preflight borrows this decode lease; memo hits borrow rb instead.
 	 * Both sources outlive original and every scope/unchanged check. */
 	struct buffer original_image = BUFFER_INIT;
+	struct buffer readback_framed = BUFFER_INIT;
+	uint32_t readback_value = 0;
 	bool exists = false;
 	bool ready = region_archive_contains(ra,x,z,&exists);
 	if(!ready)
@@ -8408,7 +8761,12 @@ static bool region_archive_set_chunk_body(struct region_archive* ra,
 #endif
 	if(read_back && memo_ok && *memo)
 		original = region_readback_memo(*memo, ra, x, z, canon_index);
-	if(read_back && !original) original=region_archive_read_chunk_nbt(ra,x,z,true,&original_image);
+	if(read_back && !original) {
+		original = region_archive_read_chunk_nbt_ex(
+			ra, x, z, true, &original_image,
+			s_undo_before_write ? &readback_framed : NULL,
+			&readback_value);
+	}
 	/* region_record_is_zero is sector I/O (an fseek/fread of the chunk's own
 	 * record range), not CPU merge/preserve work, so it is resolved BEFORE the
 	 * PRESERVE window opens (round-3 fix round, item 4) -- otherwise the slot
@@ -8674,7 +9032,17 @@ static bool region_archive_set_chunk_body(struct region_archive* ra,
 	 * takes its existing non-stolen path and copies the record to a MEM1
 	 * malloc, where before this save's carve buffer was handed over. */
 	s_rio_steal_next = out_record || nbt_save_reserve_owns(res.data) ? NULL : &res;
+	if(readback_framed.data) {
+		s_undo_framed.ra = ra;
+		s_undo_framed.x = x;
+		s_undo_framed.z = z;
+		s_undo_framed.value = readback_value;
+		s_undo_framed.buf = &readback_framed;
+	}
 	bool success = ready && (skip_unchanged || (res.data && region_archive_commit_buffer(ra,x,z,&res)));
+	s_undo_framed.ra = NULL;
+	s_undo_framed.buf = NULL;
+	buffer_free(&readback_framed);
 	s_rio_steal_next = NULL;
 	ra->next_write_canonical = false;
 	/* A recovery notice claims a real save. Settle this rare replacement via
@@ -8824,20 +9192,58 @@ bool region_archive_read_stored(struct region_archive* ra, w_coord_t x,
 	bool exists = false;
 	/* contains() waits for the helper to leave the handle and answers from
 	 * the index; a coordinate outside this region is a caller error. */
-	if(s_rio_enabled || !ra->file
-	   || !region_archive_contains(ra, x, z, &exists))
+	if(!ra->file || !region_archive_contains(ra, x, z, &exists))
 		return false;
 	if(!exists)
 		return true;
 	uint32_t value = ra->offsets[(x & (REGION_SIZE - 1))
 		+ (z & (REGION_SIZE - 1)) * REGION_SIZE];
+	if(s_undo_framed.ra == ra && s_undo_framed.x == x && s_undo_framed.z == z
+	   && s_undo_framed.value == value && s_undo_framed.buf
+	   && s_undo_framed.buf->data && s_undo_framed.buf->len >= 6) {
+		*out_record = *s_undo_framed.buf;
+		*s_undo_framed.buf = BUFFER_INIT;
+		s_undo_framed.ra = NULL;
+		s_undo_framed.buf = NULL;
+		*kind = REGION_STORED_RAW;
+		return true;
+	}
+	if(s_rio_enabled) {
+		const struct region_io_op* queued = rio_find_write(ra, value);
+		if(queued) {
+			size_t framed = queued->data.len + 5;
+			uint8_t* bytes = malloc(framed);
+			if(!bytes)
+				return false;
+			uint32_t length = (uint32_t)(queued->data.len + 1);
+			bytes[0] = (uint8_t)(length >> 24);
+			bytes[1] = (uint8_t)(length >> 16);
+			bytes[2] = (uint8_t)(length >> 8);
+			bytes[3] = (uint8_t)length;
+			bytes[4] = 2; /* deferred IO writes type 2 (zlib) */
+			memcpy(bytes + 5, queued->data.data, queued->data.len);
+			*out_record = (struct buffer){bytes, framed, framed, 0};
+			*kind = REGION_STORED_RAW;
+			return true;
+		}
+	}
 	uint8_t* bytes = NULL;
 	uint32_t length = 0;
 	uint8_t type = 0;
 	enum region_archive_result result = REGION_RESULT_TRANSIENT;
-	bool ok = region_read_record(ra->file, value >> 8, value & 255, &bytes,
-		&length, &type, &result);
-	clearerr(ra->file);
+	bool ok = false;
+	if(s_rio_enabled) {
+		FILE* file = rio_record_file(ra, value >> 8,
+			(size_t)(value & 255) * REGION_SECTOR_SIZE);
+		ok = file && region_read_record(file, value >> 8, value & 255,
+			&bytes, &length, &type, &result);
+		if(!rio_record_file_close(ra, file))
+			ok = false;
+	} else {
+		ok = region_read_record(ra->file, value >> 8, value & 255, &bytes,
+			&length, &type, &result);
+		clearerr(ra->file);
+	}
 	if(!ok) {
 		free(bytes);
 		if(result != REGION_RESULT_CORRUPT)
@@ -8869,13 +9275,38 @@ bool region_archive_restore_stored(struct region_archive* ra, w_coord_t x,
 	if(len < 6 || !ra->file || (ra->publish_blocked && !ra->batch_open))
 		return false;
 	struct buffer payload = {(unsigned char*)framed + 5, len - 5, len - 5, 0};
-	if(s_rio_enabled) /* deferred IO frames type 2 only */
-		return framed[4] == 2
-			&& region_archive_recommit_record(ra, x, z, &payload);
+	if(s_rio_enabled && framed[4] == 2)
+		return region_archive_recommit_record(ra, x, z, &payload);
+	if(s_rio_enabled) {
+		/* Deferred IO frames type 2 (zlib) only; drain the worker on this
+		 * handle and commit non-type-2 records (e.g. legacy Beta type-1 gzip)
+		 * via the synchronous path, then resync deferred byte tracking. */
+		rio_wait_handle(ra);
+		rio_reconcile(ra);
+		if(!ra->file || ra->rio_dead_seen
+		   || (ra->publish_blocked && !ra->batch_open))
+			return false;
+		rio_shadow_prune(ra, true);
+	}
 	ra->next_write_canonical = false;
 	s_overwrite_type = framed[4];
 	bool ok = region_archive_commit_buffer(ra, x, z, &payload);
 	s_overwrite_type = 2;
+	if(s_rio_enabled && ra->file) {
+		uint32_t file_sectors;
+		unsigned long file_bytes;
+		clearerr(ra->file);
+		if(region_file_sector_count(ra->file, &file_sectors, &file_bytes)) {
+			if(file_bytes > ra->rio_file_bytes)
+				ra->rio_file_bytes = file_bytes;
+			if(file_bytes > ra->rio_disk_bytes)
+				ra->rio_disk_bytes = file_bytes;
+			if(ok && !ra->batch_open)
+				__atomic_store_n(&ra->rio_read_bytes, ra->rio_disk_bytes,
+								 __ATOMIC_RELEASE);
+		}
+		rio_rebuild(ra);
+	}
 	return ok;
 }
 
@@ -8886,12 +9317,13 @@ bool region_archive_remove_chunk(struct region_archive* ra, w_coord_t x,
 	assert(CHUNK_REGION_COORD(x) == ra->x && CHUNK_REGION_COORD(z) == ra->z);
 	(void)region_io_wait(ra, false);
 	rio_reconcile(ra);
-	if(s_rio_enabled || !ra->file || (ra->publish_blocked && !ra->batch_open))
+	if(!ra->file || (ra->publish_blocked && !ra->batch_open))
 		return false;
 	/* Same order as region_archive_commit_buffer: a full batch publishes
 	 * before this delta joins it. */
 	if(ra->pending_count >= REGION_BATCH_MAX
-	   && !region_publish_pending_at(ra, RP_OVERFLOW, false))
+	   && !(s_rio_enabled ? rio_publish(ra, RP_OVERFLOW, false, false)
+						  : region_publish_pending_at(ra, RP_OVERFLOW, false)))
 		return false;
 	FILE* f = ra->file;
 	if(!f)
@@ -8923,6 +9355,12 @@ bool region_archive_remove_chunk(struct region_archive* ra, w_coord_t x,
 	}
 	ra->last_join_job = ra->cur_job;
 	region_offset_store(ra, index, 0);
+	if(s_rio_enabled) {
+		rio_rebuild(ra);
+		if(!ra->batch_open && !rio_publish(ra, RP_IMMEDIATE, false, true))
+			return false;
+		return true;
+	}
 	uint32_t file_sectors;
 	unsigned long file_bytes;
 	bool ok = region_file_sector_count(f, &file_sectors, &file_bytes)

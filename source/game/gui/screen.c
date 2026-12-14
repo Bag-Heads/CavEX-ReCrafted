@@ -90,7 +90,7 @@ void screen_controller_recovery_render(int width,int height) {
   }
  }
  if(!modal)return;
- gfx_texture(false);gutil_texquad_col(0,0,0,0,0,0,width,height,0,0,0,153);gfx_texture(true);
+ gfx_blending(MODE_BLEND);gfx_texture(false);gutil_texquad_col(0,0,0,0,0,0,width,height,0,0,0,153);gfx_texture(true);
  /* The controller card names the player and keeps the hearts and the
   * hotbar on screen (drawn over the dim; the card ends above them). */
  if(screen_ingame.menu_hud)screen_ingame.menu_hud(&gstate.players[0],width,height);

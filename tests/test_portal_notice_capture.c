@@ -20,10 +20,13 @@
 #define CW_BUILD_ID "unstamped"
 #endif
 static bool entering;
+/* PORTAL-NOTICE-PANE: the split captures name one traveller, Player 1 (top)
+ * for "entering" and Player 2 (bottom) for "leaving"; full screen names none. */
+static unsigned travellers;
 static uint32_t finish;
 static void* checkpoint(void* unused) {
 	(void)unused;
-	uint32_t token = portal_notice_begin(entering);
+	uint32_t token = portal_notice_begin_for(entering, travellers);
 	while(!__atomic_load_n(&finish, __ATOMIC_ACQUIRE)) thread_msleep(1);
 	portal_notice_end(token);
 	return NULL;
@@ -41,6 +44,7 @@ int main(int argc, char** argv) {
 	for(unsigned halves = 1; halves <= 2; halves++) {
 		for(unsigned direction = 0; direction < 2; direction++) {
 			entering = direction == 0;
+			travellers = halves == 2 ? PORTAL_NOTICE_PLAYER(direction) : 0;
 			__atomic_store_n(&finish, 0, __ATOMIC_RELEASE);
 			uint32_t late = portal_notice_late_count();
 			struct thread worker;

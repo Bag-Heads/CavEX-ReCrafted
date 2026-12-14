@@ -769,10 +769,12 @@ void world_memory_usage(struct world* w, struct world_memory* out) {
 		align = sizeof(void*);
 	const size_t shell = sizeof(struct chunk) + align + sizeof(void*)
 		+ CHUNK_GUARD;
+	size_t skin_mem2_bytes = 0;
 	dict_wsection_it_t it;
 	for(dict_wsection_it(it, w->sections); !dict_wsection_end_p(it);
 		dict_wsection_next(it)) {
 		struct world_section* s = &dict_wsection_ref(it)->value;
+		const struct far_column_skin* seen_skin = NULL;
 		out->sections++;
 		for(int y = 0; y < COLUMN_HEIGHT; y++) {
 			struct chunk* c = s->column[y];
@@ -787,8 +789,12 @@ void world_memory_usage(struct world* w, struct world_memory* out) {
 				/* Backed by the shared column-view pool (local provider):
 				 * that pool is accounted once, globally, not per world. */
 				out->shared_view_chunks++;
-			} else if(c->far_skin) {
-				out->mem1_bytes += sizeof(struct far_column_skin);
+			} else if(c->far_skin && c->far_skin != seen_skin) {
+				seen_skin = c->far_skin;
+				if(c->far_skin->mem2_backed)
+					skin_mem2_bytes += sizeof(struct far_column_skin);
+				else
+					out->mem1_bytes += sizeof(struct far_column_skin);
 			}
 			if(c->mesh_block) {
 				out->mesh_bytes += displaylist_block_chain_allocation_bytes(c->mesh_block, c->mesh_block_bytes);
@@ -815,7 +821,7 @@ void world_memory_usage(struct world* w, struct world_memory* out) {
 			}
 		}
 	}
-	out->mem2_bytes = out->voxel_bytes + out->mesh_bytes;
+	out->mem2_bytes = out->voxel_bytes + out->mesh_bytes + skin_mem2_bytes;
 	for(unsigned v = 0; v < WORLD_RENDER_VIEWS; v++)
 		out->mem1_bytes += w->render_views[v].capacity * sizeof(struct chunk*);
 	const struct stack* light_stacks[] = {&w->lighting_updates, &w->lighting_flood_queue};
@@ -1254,10 +1260,22 @@ bool world_build_far_section(struct world* w, w_coord_t x, w_coord_t z,
 		}
 	}
 
+	/* M3 shared MEM2 far-skin: allocate ONE ref-counted far_column_skin in MEM2
+	 * for the whole column (0 B MEM1) and share it across cy_lo..cy_hi. */
+	struct far_column_skin* shared_skin = NULL;
+	if(storage == WORLD_FAR_STORAGE_SKIN) {
+		shared_skin = far_column_skin_alloc(skin_heightmap, skin_top_id,
+											(uint8_t)chunk_min);
+		if(!shared_skin) {
+			printf("[world] far skin alloc failed (MEM2 low); section preserved\n");
+			return false;
+		}
+	}
+
 	struct chunk* replacement[COLUMN_HEIGHT] = {0};
 	for(int cy = cy_lo; cy <= cy_hi; cy++) {
 		replacement[cy] = (storage == WORLD_FAR_STORAGE_SKIN)
-			? chunk_alloc_far_skin()
+			? chunk_alloc_far_skin_shared(shared_skin)
 			// aligned: over-aligned struct, malloc under-aligns. The far-ring
 			// variant takes its 10 KB block buffer from the far-column slot
 			// pool (platform/mem2.h) instead of the shared carve heap -- this
@@ -1267,17 +1285,19 @@ bool world_build_far_section(struct world* w, w_coord_t x, w_coord_t z,
 			printf("[world] far chunk alloc failed (MEM1 low); section preserved\n");
 			for(int k = cy_lo; k < cy; k++)
 				chunk_unref(replacement[k]);
+			far_column_skin_unref(shared_skin);
 			return false;
 		}
 		if(storage == WORLD_FAR_STORAGE_SKIN)
-			chunk_init_far_skin(replacement[cy], w, cx * CHUNK_SIZE,
-								cy * CHUNK_SIZE, cz * CHUNK_SIZE, skin_heightmap,
-								skin_top_id, (uint8_t)chunk_min);
+			chunk_init_far_skin_shared(replacement[cy], w, cx * CHUNK_SIZE,
+									   cy * CHUNK_SIZE, cz * CHUNK_SIZE);
 		else
 			chunk_init(replacement[cy], w, cx * CHUNK_SIZE, cy * CHUNK_SIZE,
 					   cz * CHUNK_SIZE);
 		chunk_ref(replacement[cy]);
 	}
+	/* Every spanned Y-slice holds its own ref now; drop the builder's ref. */
+	far_column_skin_unref(shared_skin);
 
 	/* Existing owners reuse their dictionary bucket. A new coordinate preflights
 	 * M-lib's fatal safe_get allocation only after all chunks are owned locally;
@@ -1622,12 +1642,35 @@ void world_local_publication(struct world* w, struct column_light_publication* p
 uint32_t world_local_shared_capacity_shell_charge(void) {
 	size_t align = __alignof__(struct chunk);
 	if(align < sizeof(void*)) align = sizeof(void*);
-	return (uint32_t)(sizeof(struct chunk) + align + sizeof(void*)
-		+ CHUNK_GUARD + 128u);
+	size_t raw = sizeof(struct chunk) + align + sizeof(void*) + CHUNK_GUARD;
+	/* Shells come from fixed-size 32-slot MEM1 slabs (chunk.c, MEM1FIX):
+	 * charge the 32-byte slab stride plus 5 B/shell (160 B / 32 slots for
+	 * per-slab alignment slack + dlmalloc rounding), never 128 B/shell. */
+	size_t stride = (raw + 31u) & ~(size_t)31u;
+	return (uint32_t)(stride + 5u);
 }
 uint32_t world_local_shared_capacity_shells(uint32_t columns) {
 	uint64_t shells = columns ? ((uint64_t)columns + 1u) * COLUMN_HEIGHT : 0;
 	return shells > UINT32_MAX ? 0 : (uint32_t)shells;
+}
+
+/* PORTAL-F1: the dictionary-INDEX part of the need below (old + new index
+ * while it grows, plus the three dictionary allocations' rounding), from the
+ * same expressions. Erasing columns shrinks the index (m-dict.h), so a world
+ * that is refilled regrows it: this part stays charged even when the world's
+ * data buffer and render lists are already resident. */
+static uint64_t wsection_capacity_buckets(uint32_t columns) {
+	uint64_t buckets = 16;
+	uint64_t wanted = 2ull * columns + 2;
+	while(buckets < wanted) buckets *= 2;
+	return buckets;
+}
+uint32_t world_local_shared_capacity_index_charge(uint32_t columns) {
+	if(!columns) return 0;
+	uint64_t buckets = wsection_capacity_buckets(columns);
+	uint64_t index = (2ull * buckets + columns) * sizeof(m_indexhash_t)
+		+ 3u * 128u;
+	return index > UINT32_MAX ? UINT32_MAX : (uint32_t)index;
 }
 
 bool world_local_shared_capacity_mem1_need(uint32_t columns, uint32_t* out) {
@@ -1643,13 +1686,11 @@ bool world_local_shared_capacity_mem1_need(uint32_t columns, uint32_t* out) {
 	 * 128 bytes per allocation as conservative allocator rounding/headroom
 	 * beyond chunk_alloc_shell's exact request (which includes its red zone).
 	 * The separate 4 MiB admission margin protects other runtime allocations. */
-	uint64_t buckets = 16;
-	uint64_t wanted = 2ull * columns + 2;
-	while(buckets < wanted) buckets *= 2;
+	uint64_t buckets = wsection_capacity_buckets(columns);
 	uint64_t shell = world_local_shared_capacity_shell_charge();
 	uint64_t chunks = ((uint64_t)columns + 1u) * COLUMN_HEIGHT * shell;
 	uint64_t dict = 2ull * (buckets + 2) * sizeof(dict_wsection_freelist_ct)
-		+ (2ull * buckets + columns) * sizeof(m_indexhash_t) + 3u * 128u;
+		+ world_local_shared_capacity_index_charge(columns);
 	uint64_t render = 2ull * WORLD_RENDER_VIEWS * columns * COLUMN_HEIGHT
 		* sizeof(struct chunk*) + 2u * WORLD_RENDER_VIEWS * 128u;
 	uint64_t total = chunks + dict + render;
@@ -2533,11 +2574,26 @@ bool world_block_intersection(struct world* w, struct ray* r, w_coord_t x,
 			struct AABB bbox[count];
 			blocks[blk.type]->getBoundingBox(&blk_info, false, bbox);
 
+			bool hit = false;
+			float best_t = 0.0F;
+			enum side best_s = SIDE_BOTTOM;
 			for(size_t k = 0; k < count; k++) {
 				aabb_translate(bbox + k, x, y, z);
 
-				if(aabb_intersection_ray(bbox + k, r, s))
-					return true;
+				enum side cand_s = SIDE_BOTTOM;
+				float cand_t = 0.0F;
+				if(aabb_intersection_ray_t(bbox + k, r, &cand_s, &cand_t)) {
+					if(!hit || cand_t < best_t) {
+						hit = true;
+						best_t = cand_t;
+						best_s = cand_s;
+					}
+				}
+			}
+			if(hit) {
+				if(s)
+					*s = best_s;
+				return true;
 			}
 		}
 	}
@@ -2705,15 +2761,10 @@ int world_lod_near_radius(void) {
 	return s_lod_near_radius;
 }
 
-// S2 far-storage compression (see world.h). Default flipped to SKIN in the
-// far-reach program Wave 1 (docs/far_reach_program_2026-09-03.md W1-a,
-// 2026-09-03) -- proven byte-identical emitted display lists to VOXEL
-// (tests/test_far_storage_equiv.c). main.c reads "lod.far_storage" and calls
-// world_set_far_storage(WORLD_FAR_STORAGE_VOXEL) only when it explicitly
-// reads "voxel"; any caller that skips that config read (tests, tools) now
-// gets the cheaper, still-byte-exact SKIN default too.
-// RESTORE (2026-09-03, maintainer ruling): back to the 2026-09-02 VOXEL default
-// until the skin path re-lands behind a hardware throughput/eyeball gate.
+// S2/M3 far-storage compression (see world.h): default stays VOXEL until
+// real-Wii hardware proof certifies flipping config_wii.json; "skin" uses 1
+// shared ref-counted 520 B MEM2 far_column_skin per column (0 B MEM1,
+// byte-identical display lists to VOXEL per tests/test_far_storage_equiv.c).
 static enum world_far_storage s_far_storage = WORLD_FAR_STORAGE_VOXEL;
 
 void world_set_far_storage(enum world_far_storage mode) {
@@ -3121,25 +3172,33 @@ void world_update_lod_views(struct world* w, struct camera* const* cameras, size
 			// 1-chunk hysteresis band: promote to full within the near radius,
 			// demote to skin only beyond near+1; in between, keep the current
 			// tier so a camera hovering on a boundary doesn't thrash re-meshes.
+			// Synthetic far-LOD sections (s->is_far_lod) only carry a surface
+			// skin, so they always target lod=1 when active (e.g. a split-screen
+			// far ring arriving at dist == near+1 must not stay at chunk_init's
+			// lod=0 and mesh solid filler columns as full cubes).
 			uint8_t desired = c->lod;
-			if(dist <= s_lod_near_radius)
+			if(s->is_far_lod)
+				desired = 1;
+			else if(dist <= s_lod_near_radius)
 				desired = 0;
 			else if(dist > s_lod_near_radius + 1)
 				desired = 1;
 			// Split render reach (two cameras only): STRICTLY beyond the
 			// reach from every camera the chunk goes dormant, within it the
-			// ordinary tiers apply. No hysteresis band on purpose: the first
-			// Wii run with a +1 band kept ring 5 resident (dln 5,859 vs
-			// 6,450 at readiness, carve floor unchanged) -- the reach must be
-			// the reach. A border crossing costs one rebuild, which is rare.
+			// ordinary tiers apply (including lod=1 far-ring columns when
+			// split.far_view_distance > split.server_view_radius). No hysteresis
+			// band on purpose: the first Wii run with a +1 band kept ring 5
+			// resident (dln 5,859 vs 6,450 at readiness, carve floor unchanged)
+			// -- the reach must be the reach. A border crossing costs one
+			// rebuild, which is rare.
 			if(s_split_render_reach && count >= 2) {
 				if(dist > s_split_render_reach)
 					desired = 2;
 				else if(c->lod == 2)
-					desired = dist <= s_lod_near_radius ? 0 : 1;
+					desired = (s->is_far_lod || dist > s_lod_near_radius) ? 1 : 0;
 			} else if(c->lod == 2) {
 				/* Reach switched off (guest left / single camera): restore. */
-				desired = dist <= s_lod_near_radius ? 0 : 1;
+				desired = (s->is_far_lod || dist > s_lod_near_radius) ? 1 : 0;
 			}
 
 			// Re-dirty ONLY on an actual tier change (not while lod != meshed):
@@ -3656,6 +3715,10 @@ static size_t world_render_list(struct world* w, struct camera* c,
 
 	gfx_fog(true);
 	gfx_lighting(true);
+	/* Always bind THIS view's camera matrix before drawing chunks: in
+	 * split-dimension play both views run world_pre_render before either draws
+	 * (result == NULL), so s_chunk_render_view otherwise holds view 1's camera. */
+	chunk_set_render_view(c->view);
 	// Default to untinted: the bulk (9-byte GX_VTXFMT0) chunk lists draw with the
 	// per-vertex CLR1 biome-tint channel + its TEV stage OFF. chunk_render turns
 	// gfx_tint() on only around each chunk's few tinted (12-byte GX_VTXFMT4) lists

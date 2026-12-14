@@ -4,6 +4,7 @@ This proves exact-XFB identity and ordering without claiming real Wii scanout.
 The native capture separately exercises the actual PC backend and drawing.
 """
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,7 +34,26 @@ flip = body(wii, 'void gfx_flip_buffers(float* gpu_wait, float* vsync_wait)')
 assert flip.index('gfx_wait_drawdone_bounded()') < flip.index('gfx_notice_submit(frame)') < flip.index('fb_ring_push(&fb_to_vi, frame)')
 assert 'if(g_gp_reset_count != resets_before)' in flip
 loop = main[main.index('resume_main_loop:'):]
-assert loop.index('portal_notice_frame(portal_views)') < loop.index('SERVICE_OBSERVER(')
+loop_code = re.sub(r'/\*.*?\*/', ' ', loop, flags=re.S)
+loop_code = re.sub(r'//[^\n]*', '', loop_code)
+assert loop_code.index('portal_notice_frame(portal_views)') < loop_code.index('SERVICE_OBSERVER(')
+# Split-screen single-traveller portal checkpoint MUST NOT short-circuit the
+# main loop with a frozen portal_stay snapshot (skipping input/clin_update/
+# physics/camera/audio for the non-travelling partner). Instead, the normal
+# live loop runs via portal_notice_live_split_check / portal_notice_split_decide,
+# suppresses the traveller, draws portal_notice_draw_rect on the traveller's
+# layout rect, places any fullscreen fallback BEFORE the F3/screenshot block,
+# and acknowledges the token via gfx_frame_notice(split_portal_tok) before
+# gfx_finish(true).
+assert 'portal_stay' not in main, (
+    'frozen portal_stay bypass still present in source/main.c (freezes partner during portal checkpoints)'
+)
+assert loop_code.index('portal_notice_live_split_check(') < loop_code.index('if(!split_portal_tok && portal_notice_frame(portal_views))')
+assert loop_code.index('clin_update();') < loop_code.index('portal_notice_split_decide(')
+assert loop_code.index('portal_notice_draw_rect(spf.pane_token[viewport], view_y, view_height);') < loop_code.index('portal_notice_draw(split_portal_tok, portal_views);')
+assert loop_code.index('portal_notice_draw(split_portal_tok, portal_views);') < loop_code.index('input_pressed(IB_SCREENSHOT)')
+assert loop_code.index('portal_notice_draw(split_portal_tok, portal_views);') < loop_code.index('gfx_frame_notice(split_portal_tok);')
+assert loop_code.index('gfx_frame_notice(split_portal_tok);') < loop_code.index('gfx_finish(true);')
 resume = body(loop, 'if(portal_had_frame)')
 assert loop.index('hw_frame_evidence_note(&s_release_frames,') < loop.index('if(portal_had_frame)')
 assert loop.index('if(portal_had_frame)') < loop.index('menu_autopilot_frame_tick()')
@@ -151,4 +171,4 @@ with tempfile.TemporaryDirectory(prefix='portal-receipt-') as folder:
         subprocess.run([sys.argv[1], '-std=c99', '-UNDEBUG', str(c), '-o', str(exe), '-lm'], check=True)
         subprocess.run([str(exe)], check=True)
         print(name + ' production receipt bodies PASS')
-print('Main lock-free entry / copy-fence-enqueue / GPU-abort wiring PASS')
+print('Standalone portal_notice_frame / live split-portal wiring / copy-fence-enqueue / GPU-abort PASS')

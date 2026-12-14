@@ -409,6 +409,52 @@ def test_import(probe: str, tmp: Path) -> None:
     check((root / "texturepacks" / PACK / "terrain.png").read_bytes() == before,
           "cancel: previous pack untouched")
     check(not (root / "texturepacks" / ".beta-import-tmp").exists(), "cancel: staging removed")
+    check("SELECTED " not in out, f"cancel: selector not called ({out.strip()})")
+
+    # Finding 4: deterministic barrier cancellation during JAR extraction,
+    # during sound conversion, and post-manifest (where publication ignores
+    # cancel). Each pre-swap cancel must clean staging and keep prior pack
+    # selected/untouched.
+    broot = make_root(tmp, "cancel-barriers")
+    write_jar(broot / "beta" / "b1.7.3.jar", jar_entries(21), descriptors=False)
+    if SOUND_TOOL:
+        write_resources(broot / "beta" / "resources")
+    prior = broot / "texturepacks" / PACK
+    prior.mkdir(parents=True)
+    (prior / "terrain.png").write_bytes(b"prior-pack-sentinel")
+    (prior / core.MANIFEST_NAME).write_text("{}")
+
+    code, out = run(probe, "cancel-extract", broot)
+    check(code == 0 and "BARRIER_HIT 1" in out and "STATE 7 " in out,
+          f"cancel-extract barrier -> BI_CANCELLED ({out.strip()})")
+    check("SELECTED " not in out,
+          f"cancel-extract: prior pack remains selected (selector not called) ({out.strip()})")
+    check((prior / "terrain.png").read_bytes() == b"prior-pack-sentinel",
+          "cancel-extract: prior pack untouched")
+    check(sorted(p.name for p in (broot / "texturepacks").iterdir()) == [PACK],
+          "cancel-extract: staging directory cleaned up")
+
+    if SOUND_TOOL:
+        code, out = run(probe, "cancel-sound", broot)
+        check(code == 0 and "BARRIER_HIT 1" in out and "STATE 5 " not in out and "STATE 7 " in out,
+              f"cancel-sound barrier -> BI_CANCELLED ({out.strip()})")
+        check("SELECTED " not in out,
+              f"cancel-sound: prior pack remains selected (selector not called) ({out.strip()})")
+        check((prior / "terrain.png").read_bytes() == b"prior-pack-sentinel",
+              "cancel-sound: prior pack untouched")
+        check(sorted(p.name for p in (broot / "texturepacks").iterdir()) == [PACK],
+              "cancel-sound: staging directory cleaned up")
+
+    code, out = run(probe, "cancel-post-manifest", broot)
+    check(code == 0 and "BARRIER_HIT 1" in out and "STATE 5 " in out,
+          f"cancel-post-manifest -> publication ignores cancel, completes BI_DONE ({out.strip()})")
+    check(f"SELECTED texturepacks/{PACK}" in out,
+          f"cancel-post-manifest: new pack selected ({out.strip()})")
+    check((broot / "texturepacks" / PACK / "terrain.png").read_bytes() != b"prior-pack-sentinel",
+          "cancel-post-manifest: new pack published")
+    check((broot / "texturepacks" / "Beta-1.7.3-old-1" / "terrain.png").read_bytes()
+          == b"prior-pack-sentinel",
+          "cancel-post-manifest: prior pack archived cleanly")
 
 
 def test_refusals(probe: str, tmp: Path) -> None:

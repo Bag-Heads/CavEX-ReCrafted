@@ -1618,6 +1618,47 @@ static void parity_record_or_compare(const char* which, const char* path,
 		remove(path);
 }
 
+/* Wait (bounded) for parity_scan's 33x33 read box around the landed body to
+ * finish streaming after COMMIT. For a guest joining an already-live world
+ * (server_transfer.c joins_primary = true), COMMIT guarantees the landing
+ * footprint and pinned portal winner chunks are resident, not every outer
+ * chunk of the 3x3 chunk neighbourhood; under heavy -j4 load (or
+ * COLCAP_PARITY_GEN_BUDGET_MS=1) the 1-2 post-COMMIT echo ticks can leave an
+ * outer corner chunk unstreamed, making parity_scan return false before
+ * counting the portal cells (FLAKES.md row 39). Zero extra ticks when the
+ * 3x3 box is already resident; two_tick keeps checking the column cap. */
+static void parity_wait_scan_box(struct server_local* s,
+								 struct server_world* w,
+								 const struct server_player* g) {
+	if(!g)
+		return;
+	const w_coord_t lx = (w_coord_t)floor(g->x), lz = (w_coord_t)floor(g->z);
+	const uint64_t pose0 = parity_pose(1469598103934665603ull, g);
+	/* The landing chunk itself must already be resident after COMMIT. */
+	check(server_world_chunk_resident(w, WCOORD_CHUNK_OFFSET(lx),
+									  WCOORD_CHUNK_OFFSET(lz)),
+		  "parity: landing chunk resident after COMMIT");
+	const w_coord_t cx0 = WCOORD_CHUNK_OFFSET(lx - 16);
+	const w_coord_t cx1 = WCOORD_CHUNK_OFFSET(lx + 16);
+	const w_coord_t cz0 = WCOORD_CHUNK_OFFSET(lz - 16);
+	const w_coord_t cz1 = WCOORD_CHUNK_OFFSET(lz + 16);
+	bool all_res = false;
+	for(unsigned t = 0; t < COLCAP_TRANSFER_BUDGET; t++) {
+		all_res = true;
+		for(w_coord_t cx = cx0; cx <= cx1 && all_res; cx++)
+			for(w_coord_t cz = cz0; cz <= cz1 && all_res; cz++)
+				if(!server_world_chunk_resident(w, cx, cz))
+					all_res = false;
+		if(all_res)
+			break;
+		two_tick(s);
+	}
+	check(all_res, "parity: 3x3 scan box became resident within budget");
+	check(s->guest_actor == g
+		  && parity_pose(1469598103934665603ull, g) == pose0,
+		  "parity: landed pose unchanged while waiting for 3x3 scan box");
+}
+
 /* Shared tail of the parity cases: mutate (knob), scan, print. */
 static void parity_finish(struct server_local* s, const char* which, bool near,
 						  bool ok, struct server_player* g,
@@ -1625,6 +1666,8 @@ static void parity_finish(struct server_local* s, const char* which, bool near,
 						  bool* ok_out) {
 	struct server_world* w = server_local_world_of(s, g);
 	const bool legacy = parity_legacy();
+	if(ok && w)
+		parity_wait_scan_box(s, w, g);
 	if(near && ok && w)
 		parity_mutate(w, g);
 	const uint64_t pose = parity_pose(1469598103934665603ull, g);

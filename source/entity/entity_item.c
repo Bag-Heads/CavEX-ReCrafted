@@ -742,7 +742,7 @@ static void entity_render(struct entity* e, mat4 view, float tick_delta) {
 			glm_vec3_lerp(e->pos_old, e->pos, tick_delta, pos_lerp);
 		}
 
-		struct block_data in_block;
+		struct block_data in_block = {0};
 		entity_get_block(e, floorf(pos_lerp[0]), floorf(pos_lerp[1]),
 						 floorf(pos_lerp[2]), &in_block);
 		render_item_update_light((in_block.torch_light << 4)

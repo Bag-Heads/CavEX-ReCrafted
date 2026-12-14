@@ -218,7 +218,10 @@ static struct {
 	uint8_t mode;
 } s_route[CW_ACH_SLOT_COUNT];
 static char s_profiles[CW_ACH_SLOT_COUNT][CW_PROFILE_ID_MAX + 1];
-static bool s_profiles_valid, s_cooperative_saves;
+static bool s_profiles_valid, s_cooperative_saves, s_async_saves;
+static struct thread s_async_save_thread[CW_ACH_SLOT_COUNT];
+static bool s_async_save_running[CW_ACH_SLOT_COUNT];
+static bool s_async_save_done[CW_ACH_SLOT_COUNT];
 static unsigned s_control_overflow;
 static bool s_save_requested[CW_ACH_SLOT_COUNT], s_save_error_ack[CW_ACH_SLOT_COUNT];
 static uint32_t s_save_serial[CW_ACH_SLOT_COUNT];
@@ -1902,9 +1905,46 @@ static void save_result(struct ach_slot* s, enum stats_save_status st,
 	thread_mutex_unlock(&s_lock);
 }
 
+static void* async_save_worker(void* arg) {
+	unsigned i = (unsigned)(uintptr_t)arg;
+	struct ach_save* save = &s_blk->save[i];
+	while(!stats_save_step(&save->job)) {}
+	__atomic_store_n(&s_async_save_done[i], true, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void async_save_try_start(unsigned i) {
+	if(!s_async_saves || s_async_save_running[i]) return;
+	__atomic_store_n(&s_async_save_done[i], false, __ATOMIC_RELAXED);
+	/* Priority 48 (below render 64 and server, matching region_archive IO):
+	 * runs fopen/fwrite/fsync/rename off the main render loop. If thread
+	 * creation ever fails under extreme MEM1 pressure, leave running=false
+	 * so save_step(i) falls back cleanly to cooperative main-thread steps. */
+	if(thread_create(&s_async_save_thread[i], async_save_worker,
+					 (void*)(uintptr_t)i, 48)) {
+		s_async_save_running[i] = true;
+	}
+}
+
+static void async_save_join_only(unsigned i) {
+	if(!s_async_save_running[i]) return;
+	thread_join(&s_async_save_thread[i]);
+	s_async_save_running[i] = false;
+	__atomic_store_n(&s_async_save_done[i], false, __ATOMIC_RELAXED);
+}
+
 static void save_step(unsigned i) {
 	struct ach_save* save = &s_blk->save[i];
-	if(!save->active || !stats_save_step(&save->job)) return;
+	if(!save->active) return;
+	if(s_async_save_running[i]) {
+		if(!__atomic_load_n(&s_async_save_done[i], __ATOMIC_ACQUIRE))
+			return;
+		thread_join(&s_async_save_thread[i]);
+		s_async_save_running[i] = false;
+		__atomic_store_n(&s_async_save_done[i], false, __ATOMIC_RELAXED);
+	} else if(!stats_save_step(&save->job)) {
+		return;
+	}
 	save->active = false;
 	if(save->job.rescue) {
 		fprintf(stderr, "[achievements] background survivor profile=%s result=%u\n", save->snapshot.profile_id, save->job.result);
@@ -1919,6 +1959,11 @@ static void flush_slot(struct ach_slot* s) {
 	if(s_in_tick && s_tick_save_attempted[i]) return;
 	if(save->active) {
 		if(s_cooperative_saves) return;
+		if(s_async_save_running[i]) {
+			thread_join(&s_async_save_thread[i]);
+			s_async_save_running[i] = false;
+			__atomic_store_n(&s_async_save_done[i], false, __ATOMIC_RELAXED);
+		}
 		while(save->active) save_step(i);
 		if(save->job.result != STATS_SAVE_OK) return;
 		/* Success may leave later applied facts dirty. Explicit off-frame flush
@@ -1928,6 +1973,7 @@ static void flush_slot(struct ach_slot* s) {
 	thread_mutex_lock(&s_lock);
 	bool go = s->status.dirty;
 	uint32_t seq = s_urgent_seq[i];
+	bool started_coop = false;
 	if(go && s_in_tick) s_tick_save_attempted[i] = true;
 	if(go && s_cooperative_saves) {
 		s_inflight_seq[i] = seq;
@@ -1935,12 +1981,15 @@ static void flush_slot(struct ach_slot* s) {
 		save->snapshot = s->profile;
 		stats_save_begin(&save->job, s_stats_dir, &save->snapshot);
 		save->active = true;
+		started_coop = true;
 	}
 	thread_mutex_unlock(&s_lock);
+	if(started_coop) async_save_try_start(i);
 	if(go && !s_cooperative_saves) save_result(s, stats_profile_save(s_stats_dir, &s->profile), NULL, seq);
 }
 
 void achievements_set_cooperative_saves(bool enabled) { s_cooperative_saves = enabled; }
+void achievements_set_async_saves(bool enabled) { s_async_saves = enabled; }
 bool achievements_save_busy(uint8_t slot) {
 	return s_blk && slot < CW_ACH_SLOT_COUNT && s_blk->save[slot].active && !s_blk->save[slot].job.rescue;
 }
@@ -1975,6 +2024,7 @@ void achievements_request_rescue(uint8_t slot) {
 	s_save_error_ack[slot] = true;
 	struct ach_save* save = &s_blk->save[slot];
 	if(save->active && save->job.rescue) return;
+	async_save_join_only(slot);
 	if(save->active) stats_save_cancel(&save->job);
 	thread_mutex_lock(&s_lock);
 	save->snapshot = s_slot[slot].profile;
@@ -1982,9 +2032,11 @@ void achievements_request_rescue(uint8_t slot) {
 	save->active = true;
 	s_save_requested[slot] = false;
 	thread_mutex_unlock(&s_lock);
+	async_save_try_start(slot);
 }
 bool achievements_rescue_unsaved(uint8_t slot) {
 	if(!s_blk || slot >= CW_ACH_SLOT_COUNT || !s_slot[slot].status.dirty) return true;
+	async_save_join_only(slot);
 	if(s_blk->save[slot].active) {
 		stats_save_cancel(&s_blk->save[slot].job); s_blk->save[slot].active = false;
 	}
@@ -2251,8 +2303,10 @@ bool achievements_flush_all(void) {
 
 void achievements_shutdown_without_save(void) {
 	if(!s_blk) return;
-	for(unsigned i = 0; i < CW_ACH_SLOT_COUNT; i++)
+	for(unsigned i = 0; i < CW_ACH_SLOT_COUNT; i++) {
+		async_save_join_only(i);
 		if(s_blk->save[i].active) stats_save_cancel(&s_blk->save[i].job);
+	}
 	__atomic_store_n(&s_inited, false, __ATOMIC_RELEASE);
 	thread_mutex_lock(&s_lock); block_release();
 	s_ring_count = s_ovf_count = s_control_overflow = 0;

@@ -151,7 +151,9 @@ static struct settle_event key(int32_t x, int32_t z, unsigned far,
 		.stage = (far ? 64 : 0) | (obs.gameplay ? 128 : 0)};
 }
 static struct settle_chunk* chunk(const struct chunk* c, bool create) {
-	unsigned hash = (unsigned)(((uintptr_t)c >> 5) * 2654435761u);
+	/* Divide by compile-time sizeof(*c) instead of >> 5 so consecutive chunk
+	 * shells never alias mod SETTLE_CHUNK_CAP even when sizeof(*c) is even*32. */
+	unsigned hash = (unsigned)(((uintptr_t)c / sizeof(*c)) * 2654435761u);
 	struct settle_chunk* empty = NULL;
 	for(unsigned i = 0; i < SETTLE_CHUNK_PROBES; i++) {
 		struct settle_chunk* s = &obs.chunks[(hash + i) % SETTLE_CHUNK_CAP];

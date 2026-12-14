@@ -53,6 +53,7 @@ struct mob_collide_env entity_monster_collide_env(struct server_local* s);
 #include "../platform/displaylist.h"
 #include "../graphics/render_block.h"
 #include "../graphics/render_entity.h"
+#include "../graphics/render_item.h"
 #include "../network/client_interface.h"
 #include "../network/server_local.h"
 #include "../platform/gfx.h"
@@ -1697,6 +1698,36 @@ void entity_minecart_rail_pose(uint8_t block_type, uint8_t metadata,
     }
 }
 
+uint16_t entity_minecart_cargo_block_id(uint8_t minecart_type) {
+    if(minecart_type == 1)
+        return BLOCK_CHEST;
+    if(minecart_type == 2)
+        return BLOCK_FURNACE;
+    return 0;
+}
+
+uint8_t entity_minecart_cargo_block_meta(uint8_t minecart_type) {
+    /* Align the chest latch (block_chest metadata 0 = SIDE_FRONT / -Z) and
+     * furnace mouth (block_furnace metadata 2 = SIDE_FRONT / -Z) along the
+     * cart's Z-long travel axis. */
+    if(minecart_type == 2)
+        return 2;
+    return 0;
+}
+
+void entity_minecart_cargo_model(mat4 cart_model, mat4 out) {
+    /* Beta 1.7.3 RenderMinecart.func_152_a [RenderMinecart.java:58-60]:
+     * scale 12/16 (0.75) BEFORE translating y +5/16 puts the cargo bottom at
+     * 0.75 * (5/16 - 8/16) = -9/64 relative to Beta's centered cart origin,
+     * i.e. 11/64 above our floor-origin cart mesh (floor slab is 2/16 thick).
+     * render_entity_minecart spans Z [-8/16, +12/16], so its interior center
+     * is at z = +2/16 (+0.125) and its long axis is Z (no 90 deg Y turn). */
+    glm_mat4_copy(cart_model, out);
+    glm_translate(out, (vec3){0.0f, 11.0f / 64.0f, 2.0f / 16.0f});
+    glm_scale_uni(out, 12.0f / 16.0f);
+    glm_translate(out, (vec3){-0.5f, 0.0f, -0.5f});
+}
+
 static void entity_minecart_render(struct entity* e, mat4 view, float tick_delta) {
     vec3 pos_lerp;
     glm_vec3_lerp(e->pos_old, e->pos, tick_delta, pos_lerp);
@@ -1759,6 +1790,24 @@ static void entity_minecart_render(struct entity* e, mat4 view, float tick_delta
                          glm_rad(sinf(shake_f) * shake_f * dmg_f / 10.0f
                                  * (float)e->data.minecart.shake_dir),
                          model);
+    }
+
+    /* Beta 1.7.3 RenderMinecart.func_152_a [RenderMinecart.java:56-71]:
+     * type 1 renders Block.chest, type 2 renders Block.stoneOvenIdle at 12/16
+     * (0.75) scale inside the cart cavity. render_item_block_worn accepts
+     * explicit facing metadata (so furnace shows its front mouth instead of
+     * block_furnace's default_metadata=0 stone box), leaves render_item's
+     * global vertex_light untouched, and restores gfx_lighting(true) (GX FIFO). */
+    uint16_t cargo_id = entity_minecart_cargo_block_id(e->data.minecart.minecart_type);
+    if(cargo_id != 0) {
+        uint8_t cart_light
+            = (uint8_t)((in_block.torch_light << 4) | in_block.sky_light);
+        uint8_t cargo_meta
+            = entity_minecart_cargo_block_meta(e->data.minecart.minecart_type);
+        mat4 cargo_model, cargo_mv;
+        entity_minecart_cargo_model(model, cargo_model);
+        glm_mat4_mul(view, cargo_model, cargo_mv);
+        render_item_block_worn(cargo_id, cargo_meta, cart_light, cargo_mv);
     }
 
     glm_mat4_mul(view, model, mv);

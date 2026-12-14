@@ -26,6 +26,8 @@
 #include "../game/achievements/game_event.h"
 
 #define GUEST_TAG "CaveWiiGuest"
+/* P2JOIN B1: updates between a Join's memory-refused RESERVE and its next ask */
+#define GUEST_JOIN_CAP_RETRY_TICKS 20u
 
 /* Allocate before replacing. Takes ownership of value only on success. */
 static bool guest_set_node(nbt_node* parent, const char* name, nbt_node* value) {
@@ -451,7 +453,7 @@ static bool guest_create(struct server_local* s, struct server_rpc_source* sourc
 	s_guest_create_reason = LOCAL_GUEST_JOIN_REASON_PLAYER_DATA;
 	if(!s || !source) return false;
 	if(s->guest_actor || s->guest_owned) {
-		s_guest_create_reason = LOCAL_GUEST_JOIN_REASON_SERVER_BUSY;
+		s_guest_create_reason = LOCAL_GUEST_JOIN_REASON_GUEST_EXISTS;
 		return false;
 	}
 	if(s->guest_respawn_cap.cleanup_cancel || s->guest_respawn_cap.cleanup_ticket
@@ -1117,6 +1119,9 @@ static void guest_join_cap_clear(struct server_local* s) {
 	s->guest_join_cap.slot = 0;
 	s->guest_join_cap.admitted_world = false;
 	s->guest_join_cap.wait_ticks = 0;
+	s->guest_join_cap.retry_at = 0;
+	s->guest_join_cap.mem_reason = 0;
+	s->guest_join_cap.world_generation = 0;
 }
 
 /* JOIN-BOUND r2: retire the pending capacity Join. `notify` answers it with
@@ -1128,18 +1133,35 @@ static void guest_join_cap_retire(struct server_local* s, const char* why,
 	uint64_t ticket = s->guest_join_cap.join_ticket;
 	uint8_t slot = s->guest_join_cap.slot;
 	bool admitted = s->guest_join_cap.admitted_world;
+	const uint32_t generation = s->guest_join_cap.world_generation;
 	guest_join_cap_clear(s);
 	fprintf(stderr, "[guest_join] client capacity %s: Join %s\n", why,
 		notify ? "refused" : "cancelled");
-	if(admitted && slot < SERVER_LOCAL_WORLD_SLOTS)
+	/* P2JOIN B1: only the world this Join brought up, never a newer one in
+	 * the same slot (a wait can outlive its world) */
+	if(admitted && slot < SERVER_LOCAL_WORLD_SLOTS
+	   && s->worlds[slot].generation == generation)
 		(void)server_local_world_retire(s, &s->worlds[slot]);
 	if(notify)
 		guest_status_reason(s, ticket, 0, LOCAL_GUEST_REJECTED, reason);
 }
-static void guest_join_cap_fail(struct server_local* s, const char* why) {
+/* P2JOIN: the client's capacity answer names the refusal it carries (it
+ * used to read "Server busy" for every one: hands-on 2026-12-02). */
+static uint8_t guest_join_cap_reason(uint8_t result) {
+	switch(result) {
+		case CLIN_CAP_NO_MEM1: return LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM1;
+		case CLIN_CAP_NO_MEM2: return LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM2;
+		case CLIN_CAP_NO_CONTEXT: return LOCAL_GUEST_JOIN_REASON_CAP_NO_CONTEXT;
+		case CLIN_CAP_BAD_SLOT: return LOCAL_GUEST_JOIN_REASON_CAP_BAD_SLOT;
+		case CLIN_CAP_BUSY: return LOCAL_GUEST_JOIN_REASON_CAP_BUSY;
+		default: return LOCAL_GUEST_JOIN_REASON_CAP_UNKNOWN;
+	}
+}
+static void guest_join_cap_fail(struct server_local* s, const char* why,
+	uint8_t result) {
 	/* JOIN-BOUND r2: no uncontracted HUD text; the client card shows the
-	 * reason ("Server busy" for a refused or unsendable request). */
-	guest_join_cap_retire(s, why, LOCAL_GUEST_JOIN_REASON_SERVER_BUSY, true);
+	 * reason (P2JOIN: the capacity refusal's own reason). */
+	guest_join_cap_retire(s, why, guest_join_cap_reason(result), true);
 }
 
 /* JOIN-BOUND (Fable escalation): ONE live capacity request per guest slot.
@@ -1161,6 +1183,13 @@ static void guest_join_cap_send(struct server_local* s) {
 	if(s->guest_join_cap.flight_id || s->guest_join_cap.cleanup_ticket[0]
 	   || s->guest_join_cap.cleanup_ticket[1] || s->transfer_cap_release_n)
 		return;
+	/* P2JOIN B1: after a memory refusal, the next ask waits its cool-down
+	 * (client memory frees as rings drain and pooled shells come back) */
+	if(s->guest_join_cap.retry_at
+	   && s->guest_join_cap.wait_ticks < s->guest_join_cap.retry_at)
+		return;
+	if(s->guest_join_cap.wait_ticks + 1u >= LOCAL_GUEST_JOIN_DEADLINE_TICKS)
+		return; /* no ask on the update the budget ends */
 	const uint32_t serial = s_guest_join_cap_serial;
 	const uint32_t counter = s->guest_join_cap.counter;
 	const uint32_t id = guest_join_cap_next_id(s);
@@ -1175,6 +1204,7 @@ static void guest_join_cap_send(struct server_local* s) {
 	}
 	s->guest_join_cap.request_id = s->guest_join_cap.flight_id = id;
 	s->guest_join_cap.flight_ticks = 0;
+	s->guest_join_cap.retry_at = 0;
 }
 
 /* true = the Join is now waiting on the client (the caller returns); false =
@@ -1196,9 +1226,19 @@ static bool guest_join_begin_capacity(struct server_local* s, uint64_t ticket) {
 	s->guest_join_cap.join_ticket = ticket;
 	s->guest_join_cap.slot = w->world_index;
 	s->guest_join_cap.admitted_world = admitted;
+	s->guest_join_cap.world_generation = w->generation;
 	s->guest_join_cap.pending = true;
 	guest_join_cap_send(s);
 	return true;
+}
+
+/* P2JOIN B1: the pending capacity Join's world is still the one it began
+ * with, and no actor is mid-transfer (a host trip during the wait). */
+static bool guest_join_cap_world_current(struct server_local* s) {
+	const uint8_t slot = s->guest_join_cap.slot;
+	return slot < SERVER_LOCAL_WORLD_SLOTS && !server_transfer_active(s)
+		&& server_local_world_live(&s->worlds[slot])
+		&& s->worlds[slot].generation == s->guest_join_cap.world_generation;
 }
 
 static bool guest_respawn_capacity_reply(struct server_local*, uint32_t,
@@ -1227,14 +1267,52 @@ bool server_local_guest_on_capacity_reply(struct server_local* s,
 		guest_join_cap_send(s);
 		return true;
 	}
+	/* P2JOIN B1: the world changed or a transfer began while the Join
+	 * waited -- whatever the answer: a grant goes back and the Join ends
+	 * naming the world change (checked before any refusal reason). */
+	if(!guest_join_cap_world_current(s)) {
+		if(result == CLIN_CAP_OK)
+			guest_join_release_capacity(s, ticket);
+		guest_join_cap_retire(s, "world changed while waiting",
+			LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE, true);
+		return true;
+	}
 	if(result != CLIN_CAP_OK && result != CLIN_CAP_DISABLED) {
 		static const char* const names[] = {"ok", "disabled", "bad slot", "busy",
 			"no client world context", "no MEM1", "no MEM2"};
 		char why[64];
 		snprintf(why, sizeof(why), "refused (%s)", result < 7 ? names[result] : "?");
-		guest_join_cap_fail(s, why);
+		/* P2JOIN B1 (hands-on 2026-12-02): a memory refusal is not final.
+		 * Client memory frees while the Join waits (the host's old ring
+		 * drains after a split toggle, pooled shells come back), so the
+		 * Join stays pending inside its ONE budget and asks again after a
+		 * cool-down; the client card reads "Waiting for memory". The
+		 * client still grants only what fits (cap_fits): nothing is
+		 * admitted early, nothing is moved. Other refusals end it now. */
+		if(result == CLIN_CAP_NO_MEM1 || result == CLIN_CAP_NO_MEM2) {
+			const uint8_t reason = guest_join_cap_reason(result);
+			const bool first = !s->guest_join_cap.mem_reason;
+			s->guest_join_cap.request_id = 0;
+			s->guest_join_cap.mem_reason = reason;
+			/* a cool-down past the bound just means no further ask: the
+			 * Join stays pending until the bound's expiry names the memory */
+			const unsigned next = s->guest_join_cap.wait_ticks
+				+ GUEST_JOIN_CAP_RETRY_TICKS;
+			s->guest_join_cap.retry_at = (uint16_t)(next < LOCAL_GUEST_JOIN_DEADLINE_TICKS
+				? next : LOCAL_GUEST_JOIN_DEADLINE_TICKS);
+			if(first)
+				fprintf(stderr, "[guest_join] client capacity %s: Join waits "
+					"for memory (asks again every %u updates)\n", why,
+					(unsigned)GUEST_JOIN_CAP_RETRY_TICKS);
+			/* progress only: an unbound REQUESTED Join learns why it waits */
+			guest_status_reason(s, s->guest_join_cap.join_ticket, 0,
+				LOCAL_GUEST_GAMEPLAY_DENIED, reason);
+			return true;
+		}
+		guest_join_cap_fail(s, why, result);
 		return true;
 	}
+
 	uint64_t join_ticket = s->guest_join_cap.join_ticket;
 	uint8_t slot = s->guest_join_cap.slot;
 	bool admitted = s->guest_join_cap.admitted_world;
@@ -1280,13 +1358,26 @@ void server_local_guest_join_capacity_tick(struct server_local* s) {
 			s->guest_join_cap.cleanup_ticket[i] = 0;
 	if(s->guest_join_cap.flight_id && s->guest_join_cap.flight_ticks < UINT16_MAX)
 		s->guest_join_cap.flight_ticks++;
+	/* P2JOIN B1: a host trip (or a changed world) during the wait ends the
+	 * Join; a RESERVE still out stays owned (flight_id) and a late OK goes
+	 * back on its answer. */
+	if(s->guest_join_cap.pending && !guest_join_cap_world_current(s)) {
+		guest_join_cap_retire(s, "world changed while waiting",
+			LOCAL_GUEST_JOIN_REASON_WORLD_CHANGE, true);
+		return;
+	}
 	guest_join_cap_send(s); /* a waiting Join asks once the old answer is in */
 	if(!s->guest_join_cap.pending) return;
 	/* JOIN-BOUND r2: the capacity wait is part of the Join's one budget and
 	 * expires on the update where it reaches LOCAL_GUEST_JOIN_DEADLINE_TICKS.
 	 * Its RESERVE stays owned (flight_id) until answered. */
 	if(++s->guest_join_cap.wait_ticks >= LOCAL_GUEST_JOIN_DEADLINE_TICKS) {
-		if(s->guest_join_cap.request_id) {
+		if(s->guest_join_cap.mem_reason) {
+			/* P2JOIN B1: it waited the whole budget for client memory (a
+			 * retry may still be out: its answer is owned by flight_id) */
+			guest_join_cap_retire(s, "still no memory at the Join's bound",
+				s->guest_join_cap.mem_reason, true);
+		} else if(s->guest_join_cap.request_id) {
 			guest_join_cap_retire(s, "reply timed out",
 				LOCAL_GUEST_JOIN_REASON_UNKNOWN, true);
 		} else {
@@ -2098,7 +2189,7 @@ bool server_local_guest_respawn(struct server_local* s,
 		const int i = server_local_death_drop_order[k];
 		struct item_data item;
 		inventory_get_slot(&p->inventory, i, &item);
-		if(!item.id)
+		if(!item.id || item_data_placeholder(&item))
 			continue;
 		/* A2-T: into the DEATH world. G6: Beta EntityPlayer.onDeath ->
 		 * InventoryPlayer.dropAllItems -- dropAllItems order, Beta spawn
@@ -2112,7 +2203,8 @@ bool server_local_guest_respawn(struct server_local* s,
 		guest_inventory_slot(p, i);
 	}
 	struct item_data picked;
-	if(inventory_get_picked_item(&p->inventory, &picked)) {
+	if(inventory_get_picked_item(&p->inventory, &picked)
+	   && !item_data_placeholder(&picked)) {
 		struct entity* drop = server_local_spawn_item_w(gw, death, &picked, false);
 		if(drop) {
 			drop->data.item.pickup_delay = 40;
@@ -2169,6 +2261,7 @@ static void guest_respawn_publish_poll(struct server_local* s) {
 			.respawn_epoch = s->guest_respawn_publish.epoch,
 			.result = LOCAL_GUEST_GAMEPLAY_READY,
 			.entity_id = s->guest_entity_id, .health = p->health,
+			.oxygen = (int16_t)p->oxygen,
 			.x = p->x, .y = p->y, .z = p->z,
 			.rx = p->rx, .ry = p->ry}};
 	batch[n++] = ready;
@@ -2361,12 +2454,12 @@ void server_local_guest_control(struct server_local* s,
 		if(s->guest_join_cap.pending) {
 			if(ticket != s->guest_join_cap.join_ticket)
 				guest_status_reason(s, ticket,0,LOCAL_GUEST_REJECTED,
-					LOCAL_GUEST_JOIN_REASON_SERVER_BUSY);
+					LOCAL_GUEST_JOIN_REASON_JOIN_PENDING);
 			return;
 		}
 		if(s->guest_join_cap.cleanup_ticket[0] || s->guest_join_cap.cleanup_ticket[1]) {
 			guest_status_reason(s, ticket,0,LOCAL_GUEST_REJECTED,
-				LOCAL_GUEST_JOIN_REASON_SERVER_BUSY); return;
+				LOCAL_GUEST_JOIN_REASON_CLEANUP_PENDING); return;
 		}
 		if(guest_join_begin_capacity(s, ticket))
 			return;
@@ -2464,7 +2557,7 @@ void server_local_guest_control(struct server_local* s,
 		guest_status_call(s, &(struct client_rpc){.type=CRPC_LOCAL_GUEST,
 			.payload.local_guest={.ticket=ticket,.generation=guest.generation,
 				.result=LOCAL_GUEST_GAMEPLAY_READY,.entity_id=s->guest_entity_id,
-				.health=p->health,
+				.health=p->health,.oxygen=(int16_t)p->oxygen,
 				.x=p->x,.y=p->y,.z=p->z,.rx=p->rx,.ry=p->ry,
 				.correction_seq=p->correction_seq,
 				.world_slot=gw?gw->world_index:0,
@@ -2592,7 +2685,8 @@ bool server_local_guest_commit_record(struct server_local* s,
 	 * 100 ms for the display, with no tick in between, and the checkpoint,
 	 * its order, its bytes and its result are unchanged. Cleared on success
 	 * and on failure, before A2 commits or rolls back. */
-	uint32_t notice = portal_notice_begin(dimension == WORLD_DIM_NETHER);
+	uint32_t notice = portal_notice_begin_for(dimension == WORLD_DIM_NETHER,
+		PORTAL_NOTICE_PLAYER(ACTOR_SLOT_GUEST)); /* the guest's own commit */
 	bool ok = server_local_checkpoint_guest_travel(s);
 	portal_notice_end(notice);
 	s_guest_travel_record.s = NULL;
@@ -2703,20 +2797,11 @@ void server_local_guest_portal_tick(struct server_local* s) {
 		/* Opus review A2: request even while the HOST's transaction is open
 		 * -- server_transfer_request serializes opposite actors (a queued
 		 * request answers OK) and answers DUPLICATE for this actor's own open
-		 * one; every refusal is named on the guest's HUD, never dropped. */
-		/* C80 round 2 (Sol R97 P1 #1, maintainer 2026-11-14 "C80 blocks
-		 * travel"): with the deferred save worker on
-		 * (experimental.g9_save_io_int=1) the live-world checkpoint takes no
-		 * undo journal (server_local.c server_local_ckpt_undo_begin), so the
-		 * travel commit could make the source stack's removal durable before
-		 * level.dat holds the guest's inventory: a cut between them loses it.
-		 * In that mode the guest's travel is refused here, before the request
-		 * admits a world or anything is saved or moved, with the existing
-		 * "cannot open" answer. Mode 0 (default) is unchanged. */
-		if(p->health > 0 && region_archive_deferred_io_enabled()) {
-			server_local_actor_hud_message(s, p,
-				"The other dimension cannot open now");
-		} else if(p->health > 0) {
+		 * one; every refusal is named on the guest's HUD, never dropped.
+		 * Live-world checkpoints now take the undo journal in both sync and
+		 * deferred region IO modes, so split-screen travel runs cleanly with
+		 * background autosave enabled. */
+		if(p->health > 0) {
 			enum world_dim dst = w->dimension == WORLD_DIM_NETHER
 				? WORLD_DIM_OVERWORLD : WORLD_DIM_NETHER;
 			uint32_t id = 0;

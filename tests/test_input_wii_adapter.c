@@ -679,39 +679,65 @@ bool inventory_get_slot(struct inventory* inv, size_t slot, struct item_data* it
 bool client_session_sort_request(struct client_session* s, uint8_t w, unsigned op, bool remote, ptime_t t, container_send_fn send, void* user) { assert(false); return false; }
 void client_session_sort_tick(struct client_session* s, uint8_t w, ptime_t t, container_send_fn send, void* user) { assert(false); }
 
-/* Sort parked 2026-10-25 (maintainer: a CavEX addition, not Beta). No device
- * may see a Sort control: it is never supported, never drawn (open or closed,
- * focused or not), on any controller owner. */
-static void render_no_sort(struct container_menu* menu, struct window_container* wc) {
+/* Milestone 2 #66: Sort UI active on single/large wooden chests and player
+ * inventory, drawing each connected Wii controller's own Apply & Back glyphs
+ * (Nunchuk A=0/1=2, Classic A=10/X=12, GameCube A=32/Y=35). Disabled/unsupported
+ * windows draw nothing. */
+static void render_sort_device(struct container_menu* menu,
+	struct window_container* wc, int click_cell, int back_cell) {
 	struct input_player_frame frame;
 	input_prompt_frame(0, &frame);
 	assert(frame.connected);
-	assert(!container_menu_sort_supported(wc));
+	assert(container_menu_sort_supported(wc));
 	container_menu_sort_layout(menu, 640, 480, wc);
-	for(int open = 0; open < 2; open++) {
-		menu->sort_open = open;
-		clear_draw();
-		container_menu_sort_render(menu, wc, 0, 0, 640, 480, &frame);
-		assert(cell_count == 0 && drawn[0] == 0);
+	menu->sort_open = false;
+	clear_draw();
+	container_menu_sort_render(menu, wc, 0, 0, 640, 480, &frame);
+	assert(cell_count == 0 && strstr(drawn, "Sort") != NULL);
+	menu->sort_open = true;
+	clear_draw();
+	container_menu_sort_render(menu, wc, 0, 0, 640, 480, &frame);
+	assert(strstr(drawn, "Sort") != NULL && strstr(drawn, "Apply") != NULL
+		&& strstr(drawn, "Back") != NULL);
+	if(wc->type == WINDOW_TYPE_INVENTORY) {
+		assert(strstr(drawn, "Inventory: group & stack") != NULL);
+		assert(strstr(drawn, "Chest:") == NULL);
+	} else {
+		assert(strstr(drawn, "Chest: group & stack") != NULL);
+		assert(strstr(drawn, "Inventory: group & stack") != NULL);
 	}
+	assert(cell_count == 2 && cells[0] == click_cell && cells[1] == back_cell);
+	menu->sort_disabled = true;
+	clear_draw();
+	container_menu_sort_render(menu, wc, 0, 0, 640, 480, &frame);
+	assert(cell_count == 0 && drawn[0] == 0);
+	menu->sort_disabled = false;
 }
-static void test_sort_parked_every_device(void) {
+static void test_sort_render_every_device(void) {
 	reset();
 	claim_wpad(0, WPAD_EXP_NUNCHUK);
 	struct container_menu menu = {.sort_focus=true, .selected=7};
 	struct window_container chest = {.type=WINDOW_TYPE_CHEST, .slot_count=63};
 	struct window_container large = {.type=WINDOW_TYPE_CHEST, .slot_count=90};
 	struct window_container inv = {.type=WINDOW_TYPE_INVENTORY, .slot_count=45};
+	struct window_container furnace = {.type=WINDOW_TYPE_FURNACE, .slot_count=39};
+	assert(!container_menu_sort_supported(&furnace));
 	tick(1);
-	render_no_sort(&menu, &chest); render_no_sort(&menu, &large); render_no_sort(&menu, &inv);
+	render_sort_device(&menu, &chest, 0, 2);
+	render_sort_device(&menu, &large, 0, 2);
+	render_sort_device(&menu, &inv, 0, 2);
 	wpad[0].type = WPAD_EXP_CLASSIC;
 	enqueue(0, report(WPAD_EXP_CLASSIC, 0)); tick(1);
-	render_no_sort(&menu, &chest); render_no_sort(&menu, &large); render_no_sort(&menu, &inv);
+	render_sort_device(&menu, &chest, 10, 12);
+	render_sort_device(&menu, &large, 10, 12);
+	render_sort_device(&menu, &inv, 10, 12);
 	pad[1].attached = true; tick(1);
 	assert(input_player_bind(0, (struct input_device){INPUT_DEVICE_GAMECUBE, 1}));
 	tick(1);
-	render_no_sort(&menu, &chest); render_no_sort(&menu, &large); render_no_sort(&menu, &inv);
-	puts("PASS Sort parked: no Sort control drawn for chest/large chest/inventory on Nunchuk, Classic or GameCube");
+	render_sort_device(&menu, &chest, 32, 35);
+	render_sort_device(&menu, &large, 32, 35);
+	render_sort_device(&menu, &inv, 32, 35);
+	puts("PASS Sort UI: active Sort entry & popup render with device glyphs on Nunchuk, Classic and GameCube");
 }
 
 /* Requirement: the approved controller events are edge-triggered from real
@@ -4786,7 +4812,7 @@ int main(void) {
 	test_identity_reversal();
 	test_coalesced_edges();
 	test_original_container_bindings();
-	test_sort_parked_every_device();
+	test_sort_render_every_device();
 	test_wii_battery_and_pointer_feed();
 	test_recovery_dialog();
 	test_unbind_rearm();

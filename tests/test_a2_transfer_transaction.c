@@ -83,6 +83,21 @@
  *                     unviewed prepared slot. The guest COMMITs and view 1
  *                     binds it. The return to the host's existing Overworld
  *                     COMMITs into its installed core without another landing.
+ *   f1_return / f1_rejoin  PORTAL-F1 (real Wii 2026-12-01): P2 -> Nether, P1
+ *                     follows, P2 leaves (or leaves and joins again), P1's
+ *                     return to the resident, unviewed Overworld COMMITs at a
+ *                     budget where released 0.1.2 refused no_mem1.
+ *   pvp_overworld_control / pvp_after_transfer  PORTAL-PVP (real Wii
+ *                     2026-12-01: "P1 cannot hit P2 in the Nether"). REAL
+ *                     client + server. Control: both admitted bodies in the
+ *                     Overworld, P1's own crosshair pick names P2 and its
+ *                     SRPC_ENTITY_ATTACK takes Beta's fist damage -- ONE
+ *                     half-heart, HEALTH_PER_HEART/2 engine units -- off P2
+ *                     (and P2 -> P1). After transfer: P2 Overworld -> Nether,
+ *                     P1 follows, then the same two hits in the Nether. Both
+ *                     were RED before the fix in BOTH dimensions: the hit
+ *                     landed but took 1 engine unit (1/8 half-heart), so the
+ *                     hearts never visibly dropped.
  *   same_world_back_to_back  lane C's dwell_host_busy, REAL client: the host
  *                     and then (two ticks later) the guest request the Nether.
  *                     The host COMMITs; the guest joins that already installed
@@ -103,7 +118,14 @@
 #include "cNBT/nbt.h"
 #include "network/client_world_payload.h"
 #include "game/client_world_context.h"
+#include "chunk.h" /* PORTAL-F1: chunk_shell_pool_stats */
 #include "game/gui/screen_load_world.h" /* lworld_failed_heading */
+#include "game/attack_assist.h" /* PORTAL-PVP: the real per-pane pick */
+#include "game/gui/local_menu_host.h" /* SPLIT-HAZARD H1 */
+#include "platform/input_owner.h" /* SPLIT-HAZARD H1 */
+#include "block/furnace_logic.h" /* SPLIT-HAZARD H2 */
+#include "network/server_furnace.h" /* SPLIT-HAZARD H2 */
+#include "chunk_mesher.h" /* SPLIT-HAZARD H4 */
 
 #include <dirent.h>
 #include <inttypes.h>
@@ -306,11 +328,14 @@ static void case_rollback(void) {
 		  "(a) nothing is open and slot 1 stays EMPTY (no partial world exposed)");
 
 	/* (b) failure mid-PREPARE: the portal search/build fails -> ROLLBACK */
+	counters_reset();
 	server_transfer_test_fault(SERVER_TRANSFER_FAULT_TELEPORTER);
 	rc = server_transfer_request(s, &s->player, WORLD_DIM_NETHER, &id);
 	check(rc == SERVER_TRANSFER_OK, "(b) the request is accepted");
 	enum server_transfer_state st = drive(s, id);
 	check(st == SERVER_TRANSFER_ROLLED_BACK, "(b) the transaction ROLLED BACK");
+	check(hud_msgs >= 1 && strstr(last_hud, "Travel cancelled") != NULL,
+		  "(b) unexpected rollback still emits Travel cancelled toast");
 	check(server_transfer_budget_snapshot_get(&snap)
 			  && snap.rollback_id[ACTOR_SLOT_HOST] == id
 			  && snap.rollback_reason[ACTOR_SLOT_HOST]
@@ -1544,11 +1569,12 @@ static void case_landing_stale(void) {
 	teardown(s);
 }
 
-/* M4 (Fable A2T-SERVER-REVIEW): while a transfer is open the player SEES that
- * it is travelling (a HUD notice kept up for the whole wait, not a silent
- * 30-60 s), the legacy respawn path is refused (a fresh Overworld body must
- * never be teleported to the staged Nether pose), and a body that dies
- * mid-transfer rolls the transaction back so the next Respawn press works. */
+/* M4 (updated 2026-12-05, maintainer ruling): while a transfer is open the
+ * travelling player's own Entering/Leaving the Nether loading pane is up
+ * immediately on CRPC_TRANSFER_HOLD, so NO "Travelling..." HUD toast is sent
+ * (keeping toasts for refusal/cancel only). The legacy respawn path is still
+ * refused while a transfer is open, and a body that dies mid-transfer rolls
+ * the transaction back so the next Respawn press works. */
 static void case_travel_gate(void) {
 	struct server_local* s = two_world_fixture();
 	scripted_client_install(); /* the client never answers: a real wait */
@@ -1559,16 +1585,15 @@ static void case_travel_gate(void) {
 	bool was_paused = s->paused;
 	s->paused = false;
 	tick(s);
-	check(hud_msgs >= 1 && strstr(last_hud, "Travelling") != NULL,
-		  "M4: the host is told it is travelling on the first step");
-	/* hold the transaction in a client wait (no reply) for ~10 s: the notice
-	 * must keep being refreshed (the client shows a notice for 3 s) */
-	unsigned before = hud_msgs;
+	check(hud_msgs == 0 && strstr(last_hud, "Travelling") == NULL,
+		  "M4: no Travelling... HUD toast on first transfer step");
+	/* hold the transaction in a client wait (no reply) for ~10 s: still no
+	 * Travelling... HUD toast refreshes during active transfer */
 	for(unsigned i = 0; i < 200 && server_transfer_active(s); i++)
 		tick(s);
 	check(server_transfer_active(s), "fixture: the transaction is still waiting");
-	check(hud_msgs >= before + 3 && strstr(last_hud, "Travelling") != NULL,
-		  "M4: the travelling notice is refreshed through the wait");
+	check(hud_msgs == 0 && strstr(last_hud, "Travelling") == NULL,
+		  "M4: no Travelling... HUD toast emitted across the transfer wait");
 	/* the host dies while travelling */
 	s->player.health = 0;
 	check(!server_local_respawn_request(s),
@@ -1828,7 +1853,12 @@ static void case_slot0_anchor(void) {
 }
 
 /* ---- blocker 3: the real landing (no faked replies) ------------------- */
-static unsigned lr_arms, lr_core_chunks;
+static unsigned lr_arms, lr_core_chunks, lr_core_resends_after_reset;
+static bool lr_reset_seen;
+static uint32_t lr_watch_entity_id;
+static unsigned lr_watch_entity_spawns;
+static int32_t lr_resend_cx[16], lr_resend_cz[16];
+static void (*lr_on_landing_main)(struct server_local*, struct server_transfer_txn*);
 static int32_t lr_arm_x, lr_arm_z; /* the ARM's own core centre */
 static uint8_t lr_arm_radius, lr_arm_slot;
 static int8_t lr_arm_dim;
@@ -1859,11 +1889,38 @@ static void lr_observer(const struct client_rpc* call, void* user) {
 		lr_arm_x = call->payload.landing_arm.x;
 		lr_arm_z = call->payload.landing_arm.z;
 		lr_core_chunks = 0;
+		lr_reset_seen = false;
+		lr_core_resends_after_reset = 0;
 	}
+	if(call->type == CRPC_WORLD_RESET && lr_arm_gen
+	   && call->payload.world_reset.world_index == lr_arm_slot
+	   && call->payload.world_reset.world_generation == lr_arm_gen)
+		lr_reset_seen = true;
 	if(call->type == CRPC_CHUNK && lr_arm_gen
 	   && call->world_index == lr_arm_slot
-	   && call->world_generation == lr_arm_gen)
+	   && call->world_generation == lr_arm_gen) {
 		lr_core_chunks++;
+		if(lr_reset_seen) {
+			int32_t cx = (int32_t)floor((double)call->payload.chunk.x / CHUNK_SIZE);
+			int32_t cz = (int32_t)floor((double)call->payload.chunk.z / CHUNK_SIZE);
+			int32_t acx = (int32_t)floor((double)lr_arm_x / CHUNK_SIZE);
+			int32_t acz = (int32_t)floor((double)lr_arm_z / CHUNK_SIZE);
+			int32_t dx = cx >= acx ? cx - acx : acx - cx;
+			int32_t dz = cz >= acz ? cz - acz : acz - cz;
+			if(dx <= (int32_t)lr_arm_radius && dz <= (int32_t)lr_arm_radius) {
+				if(lr_core_resends_after_reset < 16) {
+					lr_resend_cx[lr_core_resends_after_reset] = cx;
+					lr_resend_cz[lr_core_resends_after_reset] = cz;
+				}
+				lr_core_resends_after_reset++;
+			}
+		}
+	}
+	if(call->type == CRPC_SPAWN_ITEM && lr_watch_entity_id
+	   && call->world_index == lr_arm_slot
+	   && call->world_generation == lr_arm_gen
+	   && call->payload.spawn_item.entity_id == lr_watch_entity_id)
+		lr_watch_entity_spawns++;
 }
 /* every column of the 3x3 core around (x, z) has an installed section in the
  * client payload of `slot` */
@@ -1938,10 +1995,20 @@ static struct lr_trace lr_drive(struct server_local* s, uint32_t id,
 	clin_landing_set_sender(lr_ready_observer);
 	bool was_paused = s->paused;
 	s->paused = false;
+	bool hook_fired = false;
 	for(unsigned i = 0; i < MAX_STEPS; i++) {
 		enum server_transfer_state st = server_transfer_state_of(s, id);
-		if(st == SERVER_TRANSFER_LANDING)
+		if(st == SERVER_TRANSFER_LANDING) {
 			tr.saw_landing = true;
+			/* Main-thread-only hook (consumer_entry is joined between tick()s). */
+			if(lr_on_landing_main && !hook_fired) {
+				struct server_transfer_txn* t = &s->transfer[actor_slot];
+				if(t->open && t->id == id && (t->landing_sent_mask & 1u)) {
+					hook_fired = true;
+					lr_on_landing_main(s, t);
+				}
+			}
+		}
 		if(st == SERVER_TRANSFER_COMMITTED || st == SERVER_TRANSFER_ROLLED_BACK) {
 			tr.final = st;
 			break;
@@ -2209,6 +2276,55 @@ static void case_s4_portal_quit(int target, unsigned delay_updates) {
 	hw_telemetry_shutdown();
 }
 
+static bool lr_host_hook_ran;
+static void lr_host_stage_entity_and_edit(struct server_local* s,
+										  struct server_transfer_txn* t) {
+	if(t->dst_slot < 1 || t->dst_slot >= SERVER_LOCAL_WORLD_SLOTS)
+		return;
+	struct server_world* dst = &s->worlds[t->dst_slot];
+	int32_t acx = (int32_t)floor(floor(t->pose.x) / CHUNK_SIZE);
+	int32_t acz = (int32_t)floor(floor(t->pose.z) / CHUNK_SIZE);
+	/* Stage a pre-existing unpublished entity in the landing center chunk. */
+	struct entity* item = calloc(1, sizeof(*item));
+	assert(item);
+	entity_item(lr_watch_entity_id, item, true, dst,
+				(struct item_data){.id = ITEM_STICK, .count = 1});
+	item->teleport(item, (vec3){(float)(acx * CHUNK_SIZE + 8), 70.0F,
+								(float)(acz * CHUNK_SIZE + 8)});
+	item->client_pub_generation = 0;
+	dict_entity_set_at(s->entities, item->id, item);
+	/* Perform a real non-light block edit on the already-sent corner column
+	 * (dx=-1, dz=-1 -> bit 0): server_chunk_store() must invalidate ONLY this
+	 * column's landing_terrain_clean so it re-streams stage 0 while the other
+	 * 8 unmodified columns skip redundant CRPC_CHUNK sends. */
+	w_coord_t bx = (w_coord_t)((acx - 1) * CHUNK_SIZE + 4);
+	w_coord_t bz = (w_coord_t)((acz - 1) * CHUNK_SIZE + 4);
+	struct block_data cur = {0};
+	(void)server_world_get_block(dst, bx, 64, bz, &cur);
+	uint8_t next_type = cur.type == BLOCK_COBBLESTONE ? BLOCK_NETHERRACK : BLOCK_COBBLESTONE;
+	(void)server_world_set_block(dst, bx, 64, bz, (struct block_data){.type = next_type});
+	lr_host_hook_ran = true;
+}
+
+static bool lr_guest_hook_ran;
+static void lr_guest_stage_entity(struct server_local* s,
+								  struct server_transfer_txn* t) {
+	if(t->dst_slot < 1 || t->dst_slot >= SERVER_LOCAL_WORLD_SLOTS)
+		return;
+	struct server_world* dst = &s->worlds[t->dst_slot];
+	int32_t acx = (int32_t)floor(floor(t->pose.x) / CHUNK_SIZE);
+	int32_t acz = (int32_t)floor(floor(t->pose.z) / CHUNK_SIZE);
+	struct entity* item = calloc(1, sizeof(*item));
+	assert(item);
+	entity_item(lr_watch_entity_id, item, true, dst,
+				(struct item_data){.id = ITEM_STICK, .count = 1});
+	item->teleport(item, (vec3){(float)(acx * CHUNK_SIZE + 8), 70.0F,
+								(float)(acz * CHUNK_SIZE + 8)});
+	item->client_pub_generation = 0;
+	dict_entity_set_at(s->entities, item->id, item);
+	lr_guest_hook_ran = true;
+}
+
 static void case_landing_real(void) {
 	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
 	struct server_local* s = two_world_fixture();
@@ -2216,12 +2332,22 @@ static void case_landing_real(void) {
 	for(unsigned leg = 0; leg < 2; leg++) {
 		enum world_dim to = leg == 0 ? WORLD_DIM_NETHER : WORLD_DIM_OVERWORLD;
 		const char* dir = leg == 0 ? "Overworld -> Nether" : "Nether -> Overworld";
-		char msg[160];
+		char msg[200];
 		uint32_t id = 0;
 		unsigned arms = lr_arms;
+		if(leg == 0) {
+			lr_host_hook_ran = false;
+			lr_watch_entity_id = 0x771234u;
+			lr_watch_entity_spawns = 0;
+			lr_on_landing_main = lr_host_stage_entity_and_edit;
+		} else {
+			lr_on_landing_main = NULL;
+			lr_watch_entity_id = 0;
+		}
 		check(server_transfer_request(s, &s->player, to, &id) == SERVER_TRANSFER_OK,
 			  "host: the request is accepted");
 		struct lr_trace tr = lr_drive(s, id, ACTOR_SLOT_HOST);
+		lr_on_landing_main = NULL;
 		struct server_world* dst = world_of(s, &s->player);
 		snprintf(msg, sizeof(msg), "%s: the host waited in LANDING for its client", dir);
 		check(tr.saw_landing && lr_arms == arms + 1, msg);
@@ -2256,6 +2382,62 @@ static void case_landing_real(void) {
 				  && clin_world_payload_prepared(dst->world_index) == 0
 				  && lr_core_installed(dst->world_index, s->player.x, s->player.z),
 			  msg);
+		/* For a prepared secondary-slot landing (leg 0 -> slot 1):
+		 * (a) the 8 unmodified landing core columns start past stage 0 while
+		 *     the 1 block-edited corner (acx-1, acz-1) was invalidated back to
+		 *     stage 0 so no post-landing edit can desync;
+		 * (b) finishing all 9 core columns (done == 9) re-streams ONLY that 1
+		 *     edited column (0 redundant resends for the 8 clean columns) and
+		 *     announces the pre-existing slot-1 entity exactly once. */
+		if(leg == 0 && dst->world_index >= 1) {
+			check(lr_host_hook_ran, "Overworld -> Nether: main-thread landing hook ran");
+			int32_t acx = (int32_t)floor((double)lr_arm_x / CHUNK_SIZE);
+			int32_t acz = (int32_t)floor((double)lr_arm_z / CHUNK_SIZE);
+			unsigned stage0_unmodified = 0;
+			for(int dz = -1; dz <= 1; dz++)
+				for(int dx = -1; dx <= 1; dx++) {
+					if(dx == -1 && dz == -1)
+						continue;
+					struct server_chunk* sc = dict_server_chunks_get(
+						dst->chunks, S_CHUNK_ID(acx + dx, acz + dz));
+					if(!sc || (!sc->sent && sc->a2w_pub_stage == 0))
+						stage0_unmodified++;
+				}
+			snprintf(msg, sizeof(msg),
+					 "%s: 8 unmodified slot-1 core columns start past stage 0 (stage0=%u)",
+					 dir, stage0_unmodified);
+			check(stage0_unmodified == 0, msg);
+
+			unsigned done = 0;
+			bool p_was_paused = s->paused;
+			s->paused = false;
+			for(unsigned step = 0; step < 30; step++) {
+				done = 0;
+				for(int dz = -1; dz <= 1; dz++)
+					for(int dx = -1; dx <= 1; dx++) {
+						struct server_chunk* sc = dict_server_chunks_get(
+							dst->chunks, S_CHUNK_ID(acx + dx, acz + dz));
+						if(sc && sc->sent && sc->a2w_pub_stage == 3)
+							done++;
+					}
+				if(done == SERVER_TRANSFER_LANDING_CORE_COLUMNS)
+					break;
+				tick(s);
+				clin_update_drain();
+			}
+			s->paused = p_was_paused;
+			bool edited_corner_only = lr_core_resends_after_reset == 1
+				&& lr_resend_cx[0] == acx - 1 && lr_resend_cz[0] == acz - 1;
+			snprintf(msg, sizeof(msg),
+					 "%s: core finished (done=%u/9), only edited corner resent (got=%u at %d,%d vs %d,%d), slot-1 entity announced (spawns=%u)",
+					 dir, done, lr_core_resends_after_reset,
+					 lr_core_resends_after_reset ? (int)lr_resend_cx[0] : 0,
+					 lr_core_resends_after_reset ? (int)lr_resend_cz[0] : 0,
+					 (int)(acx - 1), (int)(acz - 1), lr_watch_entity_spawns);
+			check(done == SERVER_TRANSFER_LANDING_CORE_COLUMNS
+				  && edited_corner_only && lr_watch_entity_spawns == 1, msg);
+			lr_watch_entity_id = 0;
+		}
 		/* the vacated world drains before the next leg */
 		run_ticks(s, 200);
 		clin_update_drain();
@@ -2329,7 +2511,12 @@ static void case_guest_landing_real(void) {
 			s->guest_actor->z, true, s->guest_actor->correction_seq);
 	check(s->guest_actor->x == held_guest_x,
 		  "guest: authoritative position sample cannot move held source body");
+	lr_guest_hook_ran = false;
+	lr_watch_entity_id = 0x771235u;
+	lr_watch_entity_spawns = 0;
+	lr_on_landing_main = lr_guest_stage_entity;
 	struct lr_trace tr = lr_drive(s, id, ACTOR_SLOT_GUEST);
+	lr_on_landing_main = NULL;
 	check(tr.saw_landing && lr_arm_radius == SERVER_TRANSFER_LANDING_CORE_RADIUS
 			  && lr_arm_dim == (int8_t)WORLD_DIM_NETHER && lr_arm_slot == 1,
 		  "guest: the ARM names the Nether's 3x3 core (slot 1)");
@@ -2365,6 +2552,37 @@ static void case_guest_landing_real(void) {
 				&& held_item.delay_destroy == -1
 				&& inventory_hash(s->guest_actor) == guest_inventory,
 			"guest: post-COMMIT item cannot enter unseen inventory");
+		/* Guest prepared-slot landing parity: all 9 unmodified columns finish
+		 * publishing with 0 redundant CRPC_CHUNK resends and announce the
+		 * pre-existing slot-1 entity (checked before the explosion below). */
+		{
+			check(lr_guest_hook_ran, "guest: main-thread landing hook ran");
+			int32_t gcx = (int32_t)floor((double)lr_arm_x / CHUNK_SIZE);
+			int32_t gcz = (int32_t)floor((double)lr_arm_z / CHUNK_SIZE);
+			unsigned gdone = 0;
+			bool g_was_paused = s->paused;
+			s->paused = false;
+			for(unsigned step = 0; step < 30; step++) {
+				gdone = 0;
+				for(int dz = -1; dz <= 1; dz++)
+					for(int dx = -1; dx <= 1; dx++) {
+						struct server_chunk* sc = dict_server_chunks_get(
+							s->worlds[1].chunks, S_CHUNK_ID(gcx + dx, gcz + dz));
+						if(sc && sc->sent && sc->a2w_pub_stage == 3)
+							gdone++;
+					}
+				if(gdone == SERVER_TRANSFER_LANDING_CORE_COLUMNS)
+					break;
+				tick(s);
+				clin_update_drain();
+			}
+			s->paused = g_was_paused;
+			check(gdone == SERVER_TRANSFER_LANDING_CORE_COLUMNS
+				  && lr_core_resends_after_reset == 0
+				  && lr_watch_entity_spawns == 1,
+				  "guest: prepared slot-1 landing skips 9-column CRPC_CHUNK re-stream and announces slot-1 entity");
+			lr_watch_entity_id = 0;
+		}
 		short guest_health = s->guest_actor->health;
 		float guest_vx = s->guest_actor->vel_x;
 		double guest_y = s->guest_actor->y;
@@ -3373,6 +3591,140 @@ static void case_cap_population(void) {
 	check(server_transfer_resident_columns(s) <= SERVER_TRANSFER_RESIDENT_COLUMN_CAP,
 		  "cap: target plus populate neighbours never exceed 176");
 	teardown(s);
+
+	/* Commit 9: source_drain_step MUST batch its up-to-8 chunk evictions
+	 * (zero unbatched batch-of-one journal[8] storms, single batched journal[5]
+	 * flush), MUST defer server_world_light_pinned columns BEFORE clearing or
+	 * unloading them until lighting drains, MUST respect outer-owned batches,
+	 * and MUST honor/arm s->chunk_save_retry_delay on save/publish failure. */
+	{
+		struct server_local* sd = split_fixture();
+		string_set_str(sd->level_name, split_path);
+		sd->player.finished_loading = true;
+		sd->player.x = 0.5; sd->player.y = 65.0; sd->player.z = 0.5;
+		sd->split_enabled = true;
+		sd->split_view_radius = 4;
+		struct server_world* ow = &sd->worlds[0];
+		for(w_coord_t cx = -1; cx <= 1; cx++)
+			for(w_coord_t cz = -1; cz <= 1; cz++) {
+				struct server_chunk* sc = NULL;
+				assert(server_world_load_chunk(ow, cx, cz, &sc) && sc);
+				sc->sent = true;
+			}
+		assert(server_world_save_batch_end(ow));
+		assert(server_world_sync_regions(ow));
+		region_archive_io_async_enable(false);
+		w_coord_t outer[5][2] = {{3, 0}, {3, 1}, {3, 2}, {4, 0}, {4, 1}};
+		for(int k = 0; k < 5; k++) {
+			struct server_chunk* sc = NULL;
+			assert(server_world_load_chunk(ow, outer[k][0], outer[k][1], &sc) && sc);
+			assert(server_world_set_block(ow, outer[k][0] * CHUNK_SIZE + 2, 10,
+				outer[k][1] * CHUNK_SIZE + 2, (struct block_data){.type = BLOCK_STONE}));
+			clin_update_drain();
+		}
+		assert(server_world_light_drain(ow));
+		/* Place light-pinned column at (-4, 2) -- well outside the 3x3
+		 * Chebyshev-1 light-pin halo of all five outer[] columns. */
+		struct server_chunk* pin_sc = NULL;
+		assert(server_world_load_chunk(ow, -4, 2, &pin_sc) && pin_sc);
+		pin_sc->sent = true;
+		assert(server_world_set_block(ow, -4 * CHUNK_SIZE + 4, 12,
+			2 * CHUNK_SIZE + 4, (struct block_data){.type = BLOCK_TORCH, .metadata = 5}));
+		clin_update_drain();
+		bool outer_unpinned = true;
+		for(int k = 0; k < 5; k++)
+			if(server_world_light_pinned(ow, outer[k][0], outer[k][1]))
+				outer_unpinned = false;
+		check(outer_unpinned && server_world_light_pinned(ow, -4, 2),
+			"source_drain fixture: all 5 outer[] unpinned, (-4,2) light-pinned");
+		server_transfer_budget_tick(sd);
+		check(sd->transfer_budget_phase == SERVER_TRANSFER_BUDGET_ENFORCED,
+			"source_drain fixture: budget is ENFORCED");
+		uint32_t tid = 0;
+		check(server_transfer_request(sd, &sd->player, WORLD_DIM_NETHER, &tid)
+				== SERVER_TRANSFER_OK,
+			"source_drain: host Nether transfer accepted");
+		server_transfer_step(sd);
+		clin_update_drain();
+		check(server_transfer_state_of(sd, tid) == SERVER_TRANSFER_SOURCE_DRAINING,
+			"source_drain: transfer enters SOURCE_DRAINING");
+
+		/* Single step must evict ALL 5 unpinned outer[] columns in 1 batched publish. */
+		uint32_t jb[24], ja[24];
+		struct server_world_light_stats lb, la;
+		server_world_light_stats(&lb);
+		region_archive_journal_stats(jb);
+		server_transfer_step(sd);
+		clin_update_drain();
+		region_archive_journal_stats(ja);
+		server_world_light_stats(&la);
+		bool all5_evicted = true;
+		for(int k = 0; k < 5; k++)
+			if(server_world_is_chunk_loaded(ow, outer[k][0], outer[k][1]))
+				all5_evicted = false;
+		check(all5_evicted && ja[8] == jb[8] && ja[5] == jb[5] + 1
+				&& !ow->save_batch_open,
+			"source_drain: 1 step evicts all 5 outer columns in 1 batched publish (zero journal[8])");
+		check(server_world_is_chunk_loaded(ow, -4, 2)
+				&& server_world_is_chunk_sent(ow, -4, 2)
+				&& la.evict_deferred > lb.evict_deferred,
+			"source_drain: light-pinned outer column (-4,2) stays resident & claimed");
+		server_transfer_step(sd);
+		clin_update_drain();
+		check(server_transfer_state_of(sd, tid) == SERVER_TRANSFER_SOURCE_DRAINING,
+			"source_drain: waits in SOURCE_DRAINING while (-4,2) is light-pinned");
+
+		/* Drain light on (-4,2), then verify caller-owned open batch stays open
+		 * without premature publish when draining (-4,2). */
+		assert(server_world_light_drain(ow));
+		server_world_save_batch_begin(ow);
+		region_archive_journal_stats(jb);
+		server_transfer_step(sd);
+		clin_update_drain();
+		region_archive_journal_stats(ja);
+		check(!server_world_is_chunk_loaded(ow, -4, 2) && ow->save_batch_open
+				&& ja[5] == jb[5] && ja[8] == jb[8],
+			"source_drain: caller-owned open batch stays open without premature publish");
+		assert(server_world_save_batch_end(ow));
+		assert(server_world_sync_regions(ow));
+
+		/* Failed batch publish must arm chunk_save_retry_delay=20, bump g_evict_stuck,
+		 * and block immediate retry on the next tick. */
+		struct server_chunk* extra = NULL;
+		assert(server_world_load_chunk(ow, 5, 0, &extra) && extra);
+		assert(server_world_set_block(ow, 5 * CHUNK_SIZE + 2, 10, 2,
+			(struct block_data){.type = BLOCK_STONE}));
+		clin_update_drain();
+		assert(server_world_light_drain(ow));
+		uint32_t stuck0 = g_evict_stuck;
+		region_archive_test_fail_next(REGION_ARCHIVE_TEST_FAIL_INDEX_WRITE);
+		server_transfer_step(sd);
+		clin_update_drain();
+		check(g_evict_stuck == stuck0 + 1 && sd->chunk_save_retry_delay == 20
+				&& server_world_retiring_active(ow) > 0,
+			"source_drain: failed batch publish bumps g_evict_stuck and arms 20-tick retry delay");
+		region_archive_journal_stats(jb);
+		server_transfer_step(sd);
+		clin_update_drain();
+		region_archive_journal_stats(ja);
+		check(ja[5] == jb[5] && ja[8] == jb[8]
+				&& server_transfer_state_of(sd, tid) == SERVER_TRANSFER_SOURCE_DRAINING,
+			"source_drain: honors active chunk_save_retry_delay without retrying immediately");
+		sd->chunk_save_retry_delay = 0;
+		(void)server_world_sync_regions(ow);
+		check(server_world_sync_regions(ow) && server_world_retiring_active(ow) == 0,
+			"source_drain: retained record publishes cleanly on retry");
+		for(unsigned s2 = 0; s2 < 8
+			&& server_transfer_state_of(sd, tid) == SERVER_TRANSFER_SOURCE_DRAINING; s2++) {
+			server_transfer_step(sd);
+			clin_update_drain();
+		}
+		check(!server_world_is_chunk_loaded(ow, -4, 2)
+				&& server_transfer_state_of(sd, tid) != SERVER_TRANSFER_SOURCE_DRAINING,
+			"source_drain: once light drains and retry settles, transfer advances");
+		teardown(sd);
+		region_archive_io_async_enable(true);
+	}
 }
 
 /* The refused call above proves the immediate state is unchanged. Compare a
@@ -4752,6 +5104,1440 @@ static void case_cap_activation(void) {
 /* harness_init with split.world_payloads ON: the switch flips only before
  * any client world context exists (clin_world_payloads_set_enabled), i.e.
  * before the harness's first WORLD_RESET -- main.c's boot order. */
+/* ---- PORTAL-F1 (merge/PORTAL-REFUSAL-1201.md) --------------------------
+ * The 12-01 real-Wii flow end to end with the REAL client and server: P2
+ * Overworld -> Nether, P1 follows, P2 leaves the game (f1_return), or leaves
+ * and joins again (f1_rejoin), then P1 Nether -> Overworld. The Overworld
+ * (slot 0) is still resident on the client with no view on it. The budget is
+ * one byte below what the pre-F1 rule needs with EVERY shell credited from
+ * the pool (so the pool's state cannot decide the case): released 0.1.2
+ * refuses ("Cannot open the other dimension now", rollback); F1 does not
+ * charge the tables the resident Overworld still owns and commits. */
+static void f1_shell_view(struct clin_capacity_shell_view* out) {
+	chunk_shell_pool_stats(&out->pool);
+	out->shell_charge = world_local_shared_capacity_shell_charge();
+	/* a healthy pool with more free slots than any request can use */
+	out->pool.fallback_live = 0;
+	if(!out->pool.slabs)
+		out->pool.slabs = 1;
+	if(!out->pool.slot_stride || out->pool.slot_stride > out->shell_charge)
+		out->pool.slot_stride = out->shell_charge - 100u;
+	out->pool.free_slots += 100000u;
+}
+
+static enum clin_capacity_result f1_probe_res;
+static clin_capacity_ticket f1_probe_ticket;
+static bool f1_probe_reply(uint32_t id, enum clin_capacity_result res,
+						   clin_capacity_ticket t) {
+	(void)id;
+	f1_probe_res = res;
+	f1_probe_ticket = t;
+	return true;
+}
+
+/* What the client holds net of residency right now (held1_net), read from a
+ * throwaway decision's admit_diag record: a NEW request for a generation the
+ * destination slot does not hold, released at once. Identical with and
+ * without F1 (another generation is never credited). */
+static uint64_t f1_held_net(uint32_t need1, uint32_t shells, uint32_t other_gen) {
+	struct hw_admit_diag rec;
+	while(clin_admit_diag_pop(&rec)) {}
+	test_budget_mem1 = test_budget_mem2 = (uint64_t)256u << 20;
+	clin_capacity_set_reply_sender(f1_probe_reply);
+	f1_probe_res = CLIN_CAP_BUSY;
+	f1_probe_ticket = 0;
+	clin_process(&(struct client_rpc) {.type = CRPC_CAPACITY_REQUEST,
+		.world_generation = other_gen,
+		.payload.capacity_request = {.request_id = 0x00F10001u,
+			.op = CLIN_CAP_OP_RESERVE, .slot = 0, .mem1_bytes = need1,
+			.mem2_bytes = 1u << 20, .mem1_shells = shells}});
+	clin_capacity_set_reply_sender(NULL);
+	bool popped = clin_admit_diag_pop(&rec);
+	assert(popped && rec.branch == HW_ADMIT_BRANCH_NEW
+		&& f1_probe_res == CLIN_CAP_OK && f1_probe_ticket);
+	assert(clin_capacity_release(f1_probe_ticket));
+	return rec.held1_net;
+}
+
+static void f1_guest_playable(struct server_local* s, unsigned slot) {
+	check(client_session_request_local_gameplay(&gstate.players[1]),
+		  "f1: the guest's gameplay re-request is accepted");
+	pump_handshake(s);
+	struct clin_world_payload p;
+	check(clin_world_payload_of_slot(slot, &p) && gstate.players[1].local_player
+			  && gstate.players[1].local_player->world == p.terrain
+			  && clin_world_view_slot(1) == (int)slot,
+		  "f1: the guest body is playable in its world's store");
+	if(s->a2w_guest_presentation)
+		guest_sample(s, s->guest_actor->x + 0.1, s->guest_actor->y,
+			s->guest_actor->z, true, s->guest_actor->correction_seq);
+	check(!s->a2w_guest_presentation, "f1: the guest's presentation completed");
+}
+
+static void case_portal_f1_return(bool rejoin) {
+	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(lr_observer, NULL);
+	clin_capacity_set_budget_provider(test_capacity_budget);
+	clin_capacity_set_shell_view_provider(f1_shell_view);
+	test_budget_mem1 = test_budget_mem2 = (uint64_t)256u << 20;
+	struct hw_admit_diag rec;
+	while(clin_admit_diag_pop(&rec)) {}
+
+	/* P2 Overworld -> Nether: a NEW world, admitted (fresh session). */
+	uint32_t id = 0;
+	check(server_transfer_request(s, s->guest_actor, WORLD_DIM_NETHER, &id)
+			  == SERVER_TRANSFER_OK, "f1: P2 Overworld -> Nether accepted");
+	struct lr_trace g = lr_drive(s, id, ACTOR_SLOT_GUEST);
+	clin_update_drain();
+	check(g.final == SERVER_TRANSFER_COMMITTED, "f1: P2 is in the Nether");
+	uint32_t need1 = 0, shells = 0;
+	while(clin_admit_diag_pop(&rec))
+		if(rec.branch == HW_ADMIT_BRANCH_NEW && rec.result == CLIN_CAP_OK) {
+			need1 = rec.req_mem1;
+			shells = rec.need_shells;
+		}
+	check(need1 && shells, "f1: P2's entry was a NEW-branch reserve (need recorded)");
+	f1_guest_playable(s, 1);
+
+	/* P1 follows: joins the world P2 holds. */
+	uint32_t hid = 0;
+	check(server_transfer_request(s, &s->player, WORLD_DIM_NETHER, &hid)
+			  == SERVER_TRANSFER_OK, "f1: P1 Overworld -> Nether accepted");
+	struct lr_trace h = lr_drive(s, hid, ACTOR_SLOT_HOST);
+	clin_update_drain();
+	const struct client_world_context* ow
+		= client_ctx_registry_current(clin_world_contexts(), 0);
+	check(h.final == SERVER_TRANSFER_COMMITTED && clin_world_view_slot(0) == 1
+			  && clin_world_view_slot(1) == 1
+			  && clin_world_payload_primary_slot() == 1,
+		  "f1: P1 followed, both views show the Nether");
+	check(ow && !ow->retiring && !ow->bound_views
+			  && ow->server_generation == s->worlds[0].generation
+			  && clin_world_payload_ready(0),
+		  "f1: the Overworld stays resident on the client with no view on it");
+	run_ticks(s, 20);
+
+	/* P2 leaves the game (and, f1_rejoin, joins again). */
+	guest_release(s);
+	/* The harness release queues no LEFT ack (owner_swap_harness.h), so the
+	 * client half of LEFT is done by hand like the session retirement there:
+	 * a matching LEFT takes view 1 off every context (client_interface.c,
+	 * CRPC_LOCAL_GUEST "its view must leave the old context too"). */
+	for(unsigned slot = 0; slot < CLIENT_CTX_SLOT_COUNT; slot++) {
+		struct client_world_context* c
+			= client_ctx_registry_current(clin_world_contexts(), slot);
+		if(c)
+			(void)client_ctx_unbind_view(c, 1);
+	}
+	check(clin_world_view_slot(1) < 0 && !gstate.players[1].local_player,
+		  "f1: P2 left the game (no view, no body)");
+	if(rejoin) {
+		guest_attach(s);
+		check(client_session_request_local_gameplay(&gstate.players[1]),
+			  "f1: the rejoined P2 asks for gameplay");
+		pump_handshake(s);
+		pump_handshake(s);
+		run_ticks(s, 20);
+		check(s->guest_actor && s->guest_gameplay,
+			  "f1: P2 joined again and is admitted");
+	}
+	run_ticks(s, 5);
+
+	/* The budget: one byte below the pre-F1 line at FULL shell credit. */
+	struct clin_capacity_shell_view v;
+	f1_shell_view(&v);
+	struct clin_world_payload_memory m;
+	check(clin_world_payload_memory(0, &m) && m.terrain.dict_bytes > 0,
+		  "f1: the unviewed Overworld still owns its section dictionary");
+	uint64_t net = f1_held_net(need1, shells, s->worlds[0].generation + 7919u);
+	uint64_t old_charge = (uint64_t)need1 - (uint64_t)shells * v.pool.slot_stride;
+	printf("f1: need %u B, %u shells x stride %u, held net %llu B; pre-F1 "
+		   "charge %llu B; Overworld tables %llu B, chunks %llu\n",
+		(unsigned)need1, (unsigned)shells, (unsigned)v.pool.slot_stride,
+		(unsigned long long)net, (unsigned long long)old_charge,
+		(unsigned long long)m.terrain.dict_bytes,
+		(unsigned long long)m.terrain.chunks);
+	if(!rejoin)
+		check(net == 0, "f1: nothing held after P2 left (the tape's h0.0)");
+	test_budget_mem1 = (uint64_t)CLIN_CAP_MEM1_MARGIN + net + old_charge - 1u;
+	test_budget_mem2 = (uint64_t)256u << 20;
+	while(clin_admit_diag_pop(&rec)) {}
+
+	/* P1 Nether -> Overworld. */
+	uint32_t back = 0;
+	check(server_transfer_request(s, &s->player, WORLD_DIM_OVERWORLD, &back)
+			  == SERVER_TRANSFER_OK, "f1: P1 Nether -> Overworld accepted");
+	struct lr_trace r = lr_drive(s, back, ACTOR_SLOT_HOST);
+	clin_update_drain();
+	bool saw_new = false, refused = false;
+	while(clin_admit_diag_pop(&rec))
+		if(rec.op == CLIN_CAP_OP_RESERVE && rec.slot == 0) {
+			saw_new |= rec.branch == HW_ADMIT_BRANCH_NEW;
+			refused |= rec.result != CLIN_CAP_OK;
+			printf("f1: return decision branch %u result %u arena %llu held "
+				   "net %llu charged %u credit %u B / %u shells guard %u\n",
+				rec.branch, rec.result, (unsigned long long)rec.arena1_free,
+				(unsigned long long)rec.held1_net, rec.charged_mem1,
+				rec.credit_bytes, rec.credit_shells, rec.shell_guard);
+		}
+	check(saw_new, "f1: the return to the unviewed Overworld is a NEW-branch "
+				   "decision (the tape's branch)");
+	check(r.final == SERVER_TRANSFER_COMMITTED && !refused,
+		  rejoin
+		  ? "f1 T5: after P2 left and rejoined, P1's return to the resident "
+			"Overworld COMMITs (RED on d81ec23d7: no_mem1, rolled back)"
+		  : "f1 T4: after P2 left, P1's return to the resident Overworld "
+			"COMMITs (RED on d81ec23d7: no_mem1, rolled back)");
+	const struct client_world_context* home
+		= client_ctx_registry_current(clin_world_contexts(), 0);
+	check(world_of(s, &s->player) == &s->worlds[0] && home
+			  && (home->bound_views & 1u)
+			  && home->server_generation == s->worlds[0].generation
+			  && clin_world_view_slot(0) == 0
+			  && lr_core_installed(0, s->player.x, s->player.z),
+		  "f1: P1 is back in the same Overworld world, its arrival core installed");
+	run_ticks(s, 40);
+	if(s->guest_actor)
+		guest_release(s);
+	run_ticks(s, 40);
+	uint64_t held1 = 0, held2 = 0;
+	unsigned held_n = 0;
+	clin_capacity_held(&held1, &held2, &held_n);
+	printf("f1: after the trip the client holds %llu B MEM1, %llu B MEM2, %u "
+		   "world ticket(s)\n", (unsigned long long)held1,
+		(unsigned long long)held2, held_n);
+	check(held_n <= 1 && held1 <= need1,
+		  "f1: no reservation leaks (at most the returning ticket itself)");
+	clin_capacity_set_shell_view_provider(NULL);
+	clin_capacity_set_budget_provider(NULL);
+	teardown(s);
+}
+
+/* ---- P2JOIN (hands-on 2026-12-02 18:04, merge/p2join1202/PLAN-A.md) ------
+ * P2 is saved in the Nether, P1 plays in the Overworld, nobody holds the
+ * Nether: a Join is a cross-dimension capacity Join into a COLD world. Beta
+ * loads a player where they left (World.java: the saved Dimension picks the
+ * provider), so P2 is never moved. A refusal must name its real reason, not a
+ * generic "Server busy"; a Join that fits must reach P2 playable in the
+ * Nether at its saved position with its inventory. */
+/* main.c's guest frame after a failed Join: release the session through the
+ * authoritative Leave/Cancel; the card's Retry is then a fresh Join on the
+ * SAME client session (no hand reset). */
+static void p2join_release_failed(struct server_local* s) {
+	(void)client_session_request_local_leave(&gstate.players[1]);
+	for(unsigned i = 0; i < 8; i++)
+		pump_handshake(s);
+}
+static void p2join_press(struct server_local* s) {
+	check(client_session_request_local_join(&gstate.players[1]),
+		  "p2join: P2's Join press is accepted by the client");
+	for(unsigned i = 0; i < 8; i++)
+		pump_handshake(s);
+}
+/* The tape's state on a fresh boot: P2's record says the Nether and nobody
+ * has opened the Nether yet (cold on server and client). The admitted
+ * fixture's P2 leaves (its record is checkpointed), then the saved Dimension
+ * is set to -1 exactly as the played level.dat had it (Promo Shoot
+ * CaveWiiGuest.Dimension -1); position, rotation and inventory stay the saved
+ * ones. */
+static void p2join_save_guest_in_nether(struct server_local* s,
+	double* sx, double* sy, double* sz, uint64_t* inv) {
+	s->guest_actor->inventory.items[3] = mark_item;
+	*inv = inventory_hash(s->guest_actor);
+	run_ticks(s, 5);
+	check(server_local_checkpoint_guests(s), "p2join: P2's record checkpoints");
+	guest_release(s);
+	/* the harness release queues no LEFT ack: do the client half of LEFT by
+	 * hand (as case_portal_f1_return), so no view 1 survives P2 */
+	for(unsigned slot = 0; slot < CLIENT_CTX_SLOT_COUNT; slot++) {
+		struct client_world_context* c
+			= client_ctx_registry_current(clin_world_contexts(), slot);
+		if(c)
+			(void)client_ctx_unbind_view(c, 1);
+	}
+	check(clin_world_view_slot(1) < 0, "p2join: no view of P2 is left (fresh-boot state)");
+	nbt_node* d = nbt_find_by_path(s->level.data, ".Data.CaveWiiGuest.Dimension");
+	nbt_node* pos = nbt_find_by_path(s->level.data, ".Data.CaveWiiGuest.Pos");
+	check(d && d->type == TAG_INT && pos && pos->type == TAG_LIST,
+		  "p2join: P2's saved record has a Dimension and a Pos");
+	if(!d || !pos) { fflush(stdout); exit(1); }
+	d->payload.tag_int = -1;
+	double v[3] = {0, 0, 0};
+	unsigned k = 0;
+	struct list_head* it;
+	list_for_each(it, &pos->payload.tag_list->entry) {
+		struct nbt_list* l = list_entry(it, struct nbt_list, entry);
+		if(k < 3 && l->data && l->data->type == TAG_DOUBLE)
+			v[k] = l->data->payload.tag_double;
+		k++;
+	}
+	*sx = v[0]; *sy = v[1]; *sz = v[2];
+	check(k == 3, "p2join: the saved Pos is three doubles");
+	check(!server_local_world_live(&s->worlds[1])
+			  && !client_ctx_registry_current(clin_world_contexts(), 1),
+		  "p2join: nobody has opened the Nether (cold on both sides)");
+	check(world_of(s, &s->player) == &s->worlds[0],
+		  "p2join: P1 is in the Overworld");
+}
+/* Zero shell credit: a pool with no free slot (the late-session Wii case). */
+static void p2join_no_credit_view(struct clin_capacity_shell_view* out) {
+	chunk_shell_pool_stats(&out->pool);
+	out->shell_charge = world_local_shared_capacity_shell_charge();
+	out->pool.fallback_live = 0;
+	out->pool.free_slots = 0;
+}
+/* Pump the real client and server until P2 is admitted or the bound ends. */
+static void p2join_drive_admitted(struct server_local* s) {
+	/* main.c's guest frame: while ATTACHED and not yet playable, keep asking
+	 * for the body (the server denies while its terrain streams). */
+	for(unsigned i = 0; i < 1200 && !s->guest_gameplay
+		&& !gstate.players[1].local_join_failed; i++) {
+		if(gstate.players[1].local_phase == CLIENT_GUEST_ATTACHED
+		   && !gstate.players[1].local_gameplay_ready)
+			(void)client_session_request_local_gameplay(&gstate.players[1]);
+		pump_handshake(s);
+		run_ticks(s, 1);
+	}
+	pump_handshake(s);
+}
+
+static void case_p2join_cold(bool tight) {
+	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(lr_observer, NULL);
+	clin_capacity_set_budget_provider(test_capacity_budget);
+	clin_capacity_set_shell_view_provider(p2join_no_credit_view);
+	test_budget_mem1 = test_budget_mem2 = (uint64_t)256u << 20;
+	double sx, sy, sz;
+	uint64_t inv;
+	p2join_save_guest_in_nether(s, &sx, &sy, &sz, &inv);
+	struct hw_admit_diag rec;
+	while(clin_admit_diag_pop(&rec)) {}
+
+	if(!tight) {
+		/* Part A: the client has no room for a second world at all. */
+		test_budget_mem1 = (uint64_t)CLIN_CAP_MEM1_MARGIN + 1000u;
+		p2join_press(s);
+		bool refused_mem1 = false;
+		while(clin_admit_diag_pop(&rec))
+			if(rec.op == CLIN_CAP_OP_RESERVE && rec.slot == 1)
+				refused_mem1 |= rec.branch == HW_ADMIT_BRANCH_NEW
+					&& rec.result == CLIN_CAP_NO_MEM1;
+		check(refused_mem1, "p2join A: the Join's RESERVE is a NEW-branch no_mem1 "
+							"refusal (the cold Nether does not fit)");
+		/* the card names the cause: a failure reason, else the wait stage */
+		const char* why = client_session_local_admit_failure_reason(&gstate.players[1]);
+		if(!why)
+			why = client_session_local_join_stage(&gstate.players[1]);
+		printf("p2join A: P2's card reads \"%s\"\n", why ? why : "(none)");
+		check(why && strcmp(why, "Server busy") != 0,
+			  "p2join A: the refusal is NOT the generic \"Server busy\" "
+			  "(RED on f961ba124: the hands-on toast)");
+		check(why && (!strcmp(why, "Not enough memory for P2's world")
+					  || !strcmp(why, "Waiting for memory")),
+			  "p2join A: the card names the real cause (client memory)");
+		check(gstate.players[1].local_join_reason == LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM1,
+			  "p2join A: the client holds the memory reason");
+		check(!s->guest_actor && !s->guest_owned,
+			  "p2join A: no body or ownership while memory is short");
+		nbt_node* d = nbt_find_by_path(s->level.data, ".Data.CaveWiiGuest.Dimension");
+		check(d && d->payload.tag_int == -1,
+			  "p2join A: P2's saved record is untouched (still the Nether)");
+		run_ticks(s, 20);
+		uint64_t h1 = 0, h2 = 0;
+		unsigned hn = 0;
+		clin_capacity_held(&h1, &h2, &hn);
+		check(hn == 0 && !s->guest_join_cap.cleanup_ticket[0]
+				  && !s->guest_join_cap.cleanup_ticket[1],
+			  "p2join A: a refused ask holds no reservation");
+		p2join_release_failed(s);
+		test_budget_mem1 = (uint64_t)256u << 20; /* room again: Retry */
+	} else {
+		/* Part B: Arena1 one byte below the f961ba124 line for the full
+		 * radius-4 need with ZERO shell credit (the Wii's late-session case). */
+		uint32_t need1 = 0;
+		check(world_local_shared_capacity_mem1_need(81u, &need1),
+			  "p2join B: the radius-4 need is computable");
+		clin_capacity_set_shell_view_provider(p2join_no_credit_view);
+		test_budget_mem1 = (uint64_t)CLIN_CAP_MEM1_MARGIN + need1 - 1u;
+		/* P2JOIN B1: the Join is refused for memory and WAITS (as on the
+		 * Wii 4 s after the split toggle, before the old ring drained) */
+		p2join_press(s);
+		run_ticks(s, 60);
+		pump_handshake(s);
+		const char* stage = client_session_local_join_stage(&gstate.players[1]);
+		printf("p2join B: after 60 updates P2's card reads \"%s\"\n",
+			stage ? stage : (client_session_local_admit_failure_reason(&gstate.players[1])
+				? client_session_local_admit_failure_reason(&gstate.players[1]) : "(none)"));
+		check(!gstate.players[1].local_join_failed && s->guest_join_cap.pending
+				  && !s->guest_actor,
+			  "p2join B: a memory refusal keeps the Join waiting (RED on the "
+			  "Part A tree: refused at once)");
+		check(stage && !strcmp(stage, "Waiting for memory"),
+			  "p2join B: P2's card says it is waiting for memory");
+		/* the client's memory frees (the old ring drained) */
+		test_budget_mem1 = (uint64_t)256u << 20;
+		while(clin_admit_diag_pop(&rec)) {}
+		p2join_drive_admitted(s);
+		goto admitted;
+	}
+
+	p2join_press(s);
+admitted:;
+	bool ok = false;
+	while(clin_admit_diag_pop(&rec))
+		if(rec.op == CLIN_CAP_OP_RESERVE && rec.slot == 1) {
+			ok |= rec.result == CLIN_CAP_OK;
+			printf("p2join: decision branch %u result %u arena %llu charged %u "
+				   "credit %u B\n", rec.branch, rec.result,
+				(unsigned long long)rec.arena1_free, rec.charged_mem1,
+				rec.credit_bytes);
+		}
+	check(ok, tight ? "p2join B: once memory frees, the waiting Join's next ask "
+					  "is granted"
+					: "p2join A: with room, the Retry's RESERVE is granted");
+	if(!tight)
+		p2join_drive_admitted(s);
+	struct clin_world_payload wp;
+	bool wp_ok = clin_world_payload_of_slot(1, &wp);
+	printf("p2join: gameplay %d local_player %p payload %d (terrain %p, body world %p) "
+		   "view slot %d phase %d confirmed %d actor %p failed %d reason %u wait %u\n",
+		(int)s->guest_gameplay,
+		(void*)gstate.players[1].local_player, (int)wp_ok,
+		wp_ok ? (void*)wp.terrain : NULL,
+		gstate.players[1].local_player ? (void*)gstate.players[1].local_player->world : NULL,
+		clin_world_view_slot(1), (int)gstate.players[1].local_phase,
+		(int)s->guest_confirmed, (void*)s->guest_actor,
+		(int)gstate.players[1].local_join_failed,
+		(unsigned)gstate.players[1].local_join_reason,
+		(unsigned)s->guest_join_wait.reason);
+	check(s->guest_gameplay && gstate.players[1].local_player
+			  && clin_world_payload_of_slot(1, &wp)
+			  && gstate.players[1].local_player->world == wp.terrain
+			  && clin_world_view_slot(1) == 1,
+		  "p2join: P2 is admitted and plays in the Nether's client store");
+	check(s->guest_actor && s->guest_actor->dimension == -1
+			  && world_of(s, s->guest_actor) == &s->worlds[1]
+			  && fabs(s->guest_actor->x - sx) < 1e-6
+			  && fabs(s->guest_actor->y - sy) < 1e-6
+			  && fabs(s->guest_actor->z - sz) < 1e-6,
+		  "p2join: P2 plays in the Nether at its saved position (never moved)");
+	if(!s->guest_actor) { fflush(stdout); exit(1); }
+	check(inventory_hash(s->guest_actor) == inv,
+		  "p2join: P2's inventory is the saved one");
+	check(world_of(s, &s->player) == &s->worlds[0],
+		  "p2join: P1 stays in the Overworld");
+	run_ticks(s, 20);
+	guest_release(s);
+	run_ticks(s, 40);
+	clin_capacity_set_shell_view_provider(NULL);
+	clin_capacity_set_budget_provider(NULL);
+	teardown(s);
+}
+
+/* P2JOIN B1: memory never frees -> the Join ends at its ONE bound naming the
+ * memory, keeping nothing; or P2 cancels during the wait. Either way a fresh
+ * Join with room afterwards joins cleanly. */
+/* mode 0: MEM1 never frees; 1: Cancel during the wait; 2: MEM2 never frees */
+static void case_p2join_mem_end(int mode) {
+	const bool cancel = mode == 1;
+	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(lr_observer, NULL);
+	clin_capacity_set_budget_provider(test_capacity_budget);
+	clin_capacity_set_shell_view_provider(p2join_no_credit_view);
+	test_budget_mem1 = test_budget_mem2 = (uint64_t)256u << 20;
+	double sx, sy, sz;
+	uint64_t inv;
+	p2join_save_guest_in_nether(s, &sx, &sy, &sz, &inv);
+	if(mode == 2)
+		test_budget_mem2 = (uint64_t)CLIN_CAP_MEM2_MARGIN + 1000u;
+	else
+		test_budget_mem1 = (uint64_t)CLIN_CAP_MEM1_MARGIN + 1000u;
+	struct hw_admit_diag rec;
+	while(clin_admit_diag_pop(&rec)) {}
+	p2join_press(s);
+	if(cancel) {
+		run_ticks(s, 100);
+		check(s->guest_join_cap.pending, "p2join C: waiting for memory");
+		(void)client_session_request_local_leave(&gstate.players[1]);
+		for(unsigned i = 0; i < 8; i++)
+			pump_handshake(s);
+		check(!s->guest_join_cap.pending && !s->guest_actor && !s->guest_owned,
+			  "p2join C: Cancel during the wait retires the Join (no body)");
+	} else {
+		/* asks counted as they happen (the diag ring holds 8); the last
+		 * update the Join is still pending on is its budget's last */
+		unsigned asks = 0, last_pending = 0, max_lost = 0;
+		for(unsigned i = 0; i < 700 && !gstate.players[1].local_join_failed; i++) {
+			pump_handshake(s);
+			run_ticks(s, 1);
+			while(clin_admit_diag_pop(&rec)) {
+				asks += rec.op == CLIN_CAP_OP_RESERVE && rec.slot == 1;
+				max_lost = rec.lost > max_lost ? rec.lost : max_lost;
+			}
+			if(s->guest_join_cap.pending)
+				last_pending = s->guest_join_cap.wait_ticks;
+		}
+		pump_handshake(s);
+		printf("p2join M: last pending update %u (bound %u), diag lost %u\n",
+			last_pending, (unsigned)LOCAL_GUEST_JOIN_DEADLINE_TICKS, max_lost);
+		check(last_pending == LOCAL_GUEST_JOIN_DEADLINE_TICKS - 1u && max_lost == 0,
+			  "p2join M: pending through update 599, retired on 600");
+		check(gstate.players[1].local_join_reason
+				  == (mode == 2 ? LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM2
+								: LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM1),
+			  "p2join M: the reason is the memory that was short");
+		const char* why = client_session_local_admit_failure_reason(&gstate.players[1]);
+		printf("p2join M: %u memory asks; P2's card reads \"%s\"\n", asks,
+			why ? why : "(none)");
+		check(gstate.players[1].local_join_failed && why
+				  && !strcmp(why, "Not enough memory for P2's world"),
+			  "p2join M: at the Join's bound the card names the memory");
+		check(asks >= 2 && asks <= LOCAL_GUEST_JOIN_DEADLINE_TICKS / 20u + 1u,
+			  "p2join M: it asked again, at the cool-down rate only");
+		check(!s->guest_join_cap.pending && !s->guest_actor && !s->guest_owned,
+			  "p2join M: no Join, body or ownership left");
+		p2join_release_failed(s);
+	}
+	run_ticks(s, 40);
+	uint64_t h1 = 0, h2 = 0;
+	unsigned hn = 0;
+	clin_capacity_held(&h1, &h2, &hn);
+	check(hn == 0 && !s->guest_join_cap.flight_id
+			  && !s->guest_join_cap.cleanup_ticket[0]
+			  && !s->guest_join_cap.cleanup_ticket[1],
+		  "p2join: no reservation or request left over");
+	nbt_node* d = nbt_find_by_path(s->level.data, ".Data.CaveWiiGuest.Dimension");
+	check(d && d->payload.tag_int == -1, "p2join: P2's record is untouched");
+	/* room again: a fresh Join joins cleanly */
+	test_budget_mem1 = test_budget_mem2 = (uint64_t)256u << 20;
+	p2join_press(s);
+	p2join_drive_admitted(s);
+	check(s->guest_gameplay && s->guest_actor && s->guest_actor->dimension == -1
+			  && fabs(s->guest_actor->x - sx) < 1e-6 && fabs(s->guest_actor->z - sz) < 1e-6
+			  && inventory_hash(s->guest_actor) == inv,
+		  "p2join: the fresh Join plays P2 in the Nether at its saved pose");
+	run_ticks(s, 20);
+	guest_release(s);
+	run_ticks(s, 40);
+	clin_capacity_set_shell_view_provider(NULL);
+	clin_capacity_set_budget_provider(NULL);
+	teardown(s);
+}
+
+/* P2JOIN B1 races (independent review 2026-12-02):
+ *  travel: P1 takes the portal while P2 waits for memory -> the Join ends
+ *          "Host is changing worlds", no body, no grant kept; a fresh Join
+ *          afterwards joins P2 (now in P1's world: no round trip).
+ *  late:   memory frees while a retry's answer is still held by the client
+ *          (the transport refuses it; the client keeps and re-offers it),
+ *          P2 cancels; the late OK arrives -> its grant goes back, no body. */
+static bool p2join_hold_replies;
+static bool p2join_reply_sender(uint32_t id, enum clin_capacity_result r,
+								clin_capacity_ticket ticket) {
+	if(p2join_hold_replies)
+		return false; /* the client keeps it with its grant (lossless) */
+	struct server_rpc rpc = {.type = SRPC_CAPACITY_REPLY,
+		.payload.capacity_reply = {.request_id = id, .result = (uint8_t)r,
+			.ticket = ticket}}; /* = client_admission.c cap_reply_via_svin */
+	return svin_rpc_send(&rpc);
+}
+/* mode 0: late OK after Cancel; 1: travel during the cool-down (tick path);
+ * 2: a held NO_MEM1 answer delivered after travel began (reply path) */
+static void case_p2join_race(int mode) {
+	const bool travel = mode != 0;
+	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(lr_observer, NULL);
+	clin_capacity_set_budget_provider(test_capacity_budget);
+	clin_capacity_set_shell_view_provider(p2join_no_credit_view);
+	test_budget_mem1 = test_budget_mem2 = (uint64_t)256u << 20;
+	double sx, sy, sz;
+	uint64_t inv;
+	p2join_save_guest_in_nether(s, &sx, &sy, &sz, &inv);
+	test_budget_mem1 = (uint64_t)CLIN_CAP_MEM1_MARGIN + 1000u;
+	p2join_press(s);
+	run_ticks(s, 30);
+	pump_handshake(s);
+	check(s->guest_join_cap.pending && s->guest_join_cap.mem_reason
+			  && !s->guest_actor,
+		  "p2join R: P2 waits for memory");
+	if(travel) {
+		if(mode == 2) {
+			/* the next retry's NO_MEM1 answer is held by the client */
+			clin_capacity_set_reply_sender(p2join_reply_sender);
+			p2join_hold_replies = true;
+			for(unsigned i = 0; i < 40 && !s->guest_join_cap.request_id; i++) {
+				pump_handshake(s);
+				run_ticks(s, 1);
+			}
+			pump_handshake(s);
+			check(s->guest_join_cap.request_id
+					  && clin_capacity_join_replies_kept() >= 1,
+				  "p2join R2: a retry's memory refusal is held by the client");
+		}
+		/* P1 heads for the Nether (room for the host's own trip) */
+		test_budget_mem1 = (uint64_t)256u << 20;
+		uint32_t id = 0;
+		check(server_transfer_request(s, &s->player, WORLD_DIM_NETHER, &id)
+				  == SERVER_TRANSFER_OK, "p2join R: P1 Overworld -> Nether accepted");
+		if(mode == 2) {
+			/* deliver the held refusal BEFORE any server update: the reply
+			 * handler (not the tick) must see the transfer first */
+			p2join_hold_replies = false;
+			for(unsigned i = 0; i < 4 && s->guest_join_cap.pending; i++)
+				pump_handshake(s);
+			check(!s->guest_join_cap.pending,
+				  "p2join R2: the reply handler ended the Join on the transfer");
+		}
+		struct lr_trace h = lr_drive(s, id, ACTOR_SLOT_HOST);
+		for(unsigned i = 0; i < 8; i++)
+			pump_handshake(s);
+		check(h.final == SERVER_TRANSFER_COMMITTED, "p2join R: P1 is in the Nether");
+		const char* why = client_session_local_admit_failure_reason(&gstate.players[1]);
+		printf("p2join R: P2's card reads \"%s\"\n", why ? why : "(none)");
+		check(!s->guest_join_cap.pending && !s->guest_actor && !s->guest_owned
+				  && why && !strcmp(why, "Host is changing worlds"),
+			  "p2join R: the host's trip ends the waiting Join truthfully "
+			  "(RED without B1: the Join ended earlier for memory)");
+	} else {
+		/* hold the client's answers, let memory free, wait for a retry */
+		clin_capacity_set_reply_sender(p2join_reply_sender);
+		p2join_hold_replies = true;
+		test_budget_mem1 = (uint64_t)256u << 20;
+		for(unsigned i = 0; i < 40 && !s->guest_join_cap.request_id; i++) {
+			pump_handshake(s);
+			run_ticks(s, 1);
+		}
+		pump_handshake(s);
+		check(s->guest_join_cap.request_id && s->guest_join_cap.flight_id
+				  && clin_capacity_join_replies_kept() >= 1,
+			  "p2join R: a retry went out and its OK is held by the client");
+		(void)client_session_request_local_leave(&gstate.players[1]);
+		for(unsigned i = 0; i < 8; i++)
+			pump_handshake(s);
+		check(!s->guest_join_cap.pending && !s->guest_actor,
+			  "p2join R: Cancel retires the Join while its OK is still out");
+		p2join_hold_replies = false;
+		for(unsigned i = 0; i < 8; i++) {
+			pump_handshake(s);
+			run_ticks(s, 1);
+		}
+		check(!s->guest_join_cap.flight_id && !s->guest_actor && !s->guest_owned,
+			  "p2join R: the late OK arrived and created nothing");
+	}
+	run_ticks(s, 40);
+	uint64_t h1 = 0, h2 = 0;
+	unsigned hn = 0, expect = travel ? 1u : 0u; /* travel: P1's own Nether ticket */
+	clin_capacity_held(&h1, &h2, &hn);
+	printf("p2join R: client holds %u ticket(s)\n", hn);
+	check(hn <= expect && !s->guest_join_cap.cleanup_ticket[0]
+			  && !s->guest_join_cap.cleanup_ticket[1],
+		  "p2join R: no grant of P2's Join is kept");
+	p2join_release_failed(s);
+	test_budget_mem1 = (uint64_t)256u << 20;
+	p2join_press(s);
+	p2join_drive_admitted(s);
+	check(s->guest_gameplay && s->guest_actor && s->guest_actor->dimension == -1
+			  && fabs(s->guest_actor->x - sx) < 1e-6 && fabs(s->guest_actor->z - sz) < 1e-6
+			  && inventory_hash(s->guest_actor) == inv,
+		  "p2join R: a fresh Join plays P2 in the Nether at its saved pose");
+	clin_capacity_set_reply_sender(NULL);
+	run_ticks(s, 20);
+	guest_release(s);
+	run_ticks(s, 40);
+	clin_capacity_set_shell_view_provider(NULL);
+	clin_capacity_set_budget_provider(NULL);
+	teardown(s);
+}
+
+/* P2JOIN hands-on order (clip play_20261202-180431.ts, 0-204 s): P1 loads in
+ * the Nether with split-screen OFF, plays alone, walks out to the Overworld,
+ * turns split-screen ON in Options (live), and ~4 s later P2 -- saved in the
+ * Nether -- presses Join. Unlimited client memory: any refusal here is NOT a
+ * memory shortage. */
+static void p2join_split_set(struct server_local* s, bool on, uint32_t seq) {
+	struct server_rpc call = {.type = SRPC_SPLIT_SET,
+		.payload.split_set = {.enabled = on,
+			.world_generation = s->input_epoch_counter, .request_seq = seq}};
+	check(svin_rpc_send(&call), "p2join: the split switch request is queued");
+	drain_server(s);
+	check(s->split_enabled == on, on ? "p2join: split-screen is ON (live)"
+									 : "p2join: split-screen is OFF");
+}
+static void case_p2join_handson(void) {
+	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(lr_observer, NULL);
+	clin_capacity_set_budget_provider(test_capacity_budget);
+	clin_capacity_set_shell_view_provider(f1_shell_view);
+	test_budget_mem1 = test_budget_mem2 = (uint64_t)256u << 20;
+	double sx, sy, sz;
+	uint64_t inv;
+	p2join_save_guest_in_nether(s, &sx, &sy, &sz, &inv);
+	/* P1 is in the Nether (the session starts there) with split OFF */
+	uint32_t id = 0;
+	check(server_transfer_request(s, &s->player, WORLD_DIM_NETHER, &id)
+			  == SERVER_TRANSFER_OK, "p2join H: P1 Overworld -> Nether accepted");
+	struct lr_trace h = lr_drive(s, id, ACTOR_SLOT_HOST);
+	clin_update_drain();
+	check(h.final == SERVER_TRANSFER_COMMITTED, "p2join H: P1 is in the Nether");
+	p2join_split_set(s, false, 2);
+	run_ticks(s, 100);
+	/* P1 walks out to the Overworld, plays ~30 s */
+	uint32_t back = 0;
+	check(server_transfer_request(s, &s->player, WORLD_DIM_OVERWORLD, &back)
+			  == SERVER_TRANSFER_OK, "p2join H: P1 Nether -> Overworld accepted");
+	struct lr_trace r = lr_drive(s, back, ACTOR_SLOT_HOST);
+	clin_update_drain();
+	check(r.final == SERVER_TRANSFER_COMMITTED
+			  && world_of(s, &s->player) == &s->worlds[0],
+		  "p2join H: P1 is back in the Overworld");
+	run_ticks(s, 600);
+	printf("p2join H: before the toggle: Nether slot state %d, client ctx %p\n",
+		(int)server_local_world_slot_state(s, 1),
+		(void*)client_ctx_registry_current(clin_world_contexts(), 1));
+	/* Options: Split-screen ON (applies immediately), Done; ~4 s later P2 Joins */
+	p2join_split_set(s, true, 3);
+	run_ticks(s, 80);
+	struct hw_admit_diag rec;
+	while(clin_admit_diag_pop(&rec)) {}
+	p2join_press(s);
+	p2join_drive_admitted(s);
+	while(clin_admit_diag_pop(&rec))
+		if(rec.op == CLIN_CAP_OP_RESERVE)
+			printf("p2join H: decision slot %u branch %u result %u arena %llu held1net %llu "
+				   "req %u charged %u credit %u B/%u shells guard %u pool[%u %u %u %u] "
+				   "need %u promised %u holdback %u rings %u\n",
+				rec.slot, rec.branch, rec.result, (unsigned long long)rec.arena1_free,
+				(unsigned long long)rec.held1_net, rec.req_mem1, rec.charged_mem1,
+				rec.credit_bytes, rec.credit_shells, rec.shell_guard, rec.shell_pool[0],
+				rec.shell_pool[1], rec.shell_pool[2], rec.shell_pool[3], rec.need_shells,
+				rec.shell_promised, rec.shell_holdback, rec.ring_outstanding);
+	const char* why = client_session_local_admit_failure_reason(&gstate.players[1]);
+	printf("p2join H: P2's card reads \"%s\"; gameplay %d failed %d reason %u\n",
+		why ? why : "(none)", (int)s->guest_gameplay,
+		(int)gstate.players[1].local_join_failed,
+		(unsigned)gstate.players[1].local_join_reason);
+	struct clin_world_payload hp;
+	check(gstate.players[1].local_gameplay_ready && gstate.players[1].local_player
+			  && clin_world_payload_of_slot(1, &hp)
+			  && gstate.players[1].local_player->world == hp.terrain
+			  && clin_world_view_slot(1) == 1,
+		  "p2join H: the client side is playable too (body in the Nether's store, view slot 1)");
+	check(s->guest_gameplay && s->guest_actor && s->guest_actor->dimension == -1
+			  && world_of(s, s->guest_actor) == &s->worlds[1],
+		  "p2join H: after the live split toggle, P2 (saved in the Nether) "
+		  "joins and plays in the Nether");
+	if(s->guest_actor)
+		check(fabs(s->guest_actor->x - sx) < 1e-6 && fabs(s->guest_actor->z - sz) < 1e-6
+				  && inventory_hash(s->guest_actor) == inv,
+			  "p2join H: at its saved position with its inventory");
+	check(world_of(s, &s->player) == &s->worlds[0], "p2join H: P1 stays in the Overworld");
+	clin_capacity_set_shell_view_provider(NULL);
+	clin_capacity_set_budget_provider(NULL);
+	teardown(s);
+}
+
+/* ---- PORTAL-PVP (merge/PORTAL-REFUSAL-1201.md section 4) ----------------
+ * Beta 1.7.3: a player hit by another player takes the hit
+ * (EntityPlayer.attackTargetEntityWithCurrentItem -> attackEntityFrom; the
+ * local server has no pvp=false). Fist = 1 point of Beta's 20-point health
+ * (InventoryPlayer.getDamageVsEntity:267 "... : 1") = one half-heart =
+ * HEALTH_PER_HEART/2 of the engine's 160-point player health.
+ * One hit = what the real client does for one press: the acting pane's own
+ * crosshair pick over ITS view's entity store (main.c's attack_pick_world
+ * call, peer = the other pane's local body), then SRPC_ENTITY_ATTACK at the
+ * picked id from the acting slot (screen_ingame.c). */
+static void pvp_trace(const struct server_local* s, const char* when) {
+	const struct server_player* h = &s->player;
+	const struct server_player* g = s->guest_actor;
+	printf("pvp[%s]: host slot %u pos %d fin %d hp %d inert %d rz %d (%.2f %.2f %.2f)"
+		   " | guest slot %u pos %d fin %d hp %d inert %d rz %d (%.2f %.2f %.2f)"
+		   " | host_pres %d guest_pres %d marker %d ack %u gid %u\n", when,
+		(unsigned)h->world_slot, (int)h->has_pos, (int)h->finished_loading,
+		(int)h->health, (int)server_transfer_actor_inert(s, h),
+		(int)h->rz.recovering, h->x, h->y, h->z,
+		g ? (unsigned)g->world_slot : 99u, g ? (int)g->has_pos : -1,
+		g ? (int)g->finished_loading : -1, g ? (int)g->health : -1,
+		g ? (int)server_transfer_actor_inert(s, g) : -1,
+		g ? (int)g->rz.recovering : -1, g ? g->x : 0.0, g ? g->y : 0.0,
+		g ? g->z : 0.0, (int)s->a2w_host_presentation,
+		(int)s->a2w_guest_presentation, (int)s->a2w_host_marker_pending,
+		(unsigned)s->input_ack_pending, (unsigned)s->guest_entity_id);
+}
+
+/* The acting pane's real pick with the two client bodies level and 2 blocks
+ * apart (looking along +z or -z). Returns the picked entity id, or
+ * UINT32_MAX for "no entity under the crosshair". */
+static uint32_t pvp_client_pick(unsigned view) {
+	struct client_session* me = &gstate.players[view];
+	struct entity* self = me->local_player;
+	struct entity* peer = gstate.players[1 - view].local_player;
+	if(!self || !peer)
+		return UINT32_MAX;
+	struct clin_view_world vw;
+	if(!clin_world_view_enter(view, &vw))
+		return UINT32_MAX;
+	struct camera cam;
+	memset(&cam, 0, sizeof cam);
+	cam.x = self->pos[0];
+	cam.y = self->pos[1];
+	cam.z = self->pos[2];
+	cam.rx = peer->pos[2] > self->pos[2] ? 0.0F : GLM_PIf;
+	cam.ry = GLM_PI_2f;
+	struct camera_ray_result res;
+	memset(&res, 0, sizeof res);
+	attack_pick_world((dict_entity_t*)vw.entities, self, peer, &cam, vw.terrain,
+		ATTACK_ASSIST_OFF, false, &res);
+	clin_world_view_leave(&vw);
+	return res.entity_hit ? res.entity_id : UINT32_MAX;
+}
+
+/* Stand both bodies face to face in `slot`'s world: 2 blocks apart along z in
+ * a pocket of air on a stone floor (SETUP, the harness's direct-write
+ * convention), server bodies and their client mirrors alike. */
+static void pvp_face_to_face(struct server_local* s, unsigned slot) {
+	struct server_world* w = &s->worlds[slot];
+	struct server_player* h = &s->player;
+	struct server_player* g = s->guest_actor;
+	int bx = (int)floor(g->x), by = (int)floor(g->y), bz = (int)floor(g->z);
+	for(int dz = -1; dz <= 3; dz++)
+		for(int dx = -1; dx <= 1; dx++) {
+			for(int dy = 0; dy <= 2; dy++)
+				(void)server_world_set_block(w, bx + dx, by + dy, bz + dz,
+					(struct block_data) {.type = BLOCK_AIR});
+			(void)server_world_set_block(w, bx + dx, by - 1, bz + dz,
+				(struct block_data) {.type = BLOCK_STONE});
+		}
+	g->x = bx + 0.5; g->y = (double)by; g->z = bz + 0.5;
+	h->x = bx + 0.5; h->y = (double)by; h->z = bz + 2.5;
+	h->vel_y = g->vel_y = 0.0F; /* no falling bonus */
+	h->health = g->health = MAX_PLAYER_HEALTH;
+	h->hurt_resist_time = g->hurt_resist_time = 0;
+	h->last_damage = g->last_damage = 0;
+	memset(h->inventory.items + INVENTORY_SLOT_ARMOR, 0,
+		sizeof(struct item_data) * INVENTORY_SIZE_ARMOR);
+	memset(g->inventory.items + INVENTORY_SLOT_ARMOR, 0,
+		sizeof(struct item_data) * INVENTORY_SIZE_ARMOR);
+	h->inventory.items[inventory_get_hotbar(&h->inventory) + INVENTORY_SLOT_HOTBAR]
+		= (struct item_data) {0};
+	g->inventory.items[inventory_get_hotbar(&g->inventory) + INVENTORY_SLOT_HOTBAR]
+		= (struct item_data) {0};
+	s->creative_mode = false;
+	clin_update_drain();
+	struct entity* hb = gstate.players[0].local_player;
+	struct entity* gb = gstate.players[1].local_player;
+	if(hb && gb) {
+		/* the pick's block ray reads the client terrain: high in the air,
+		 * mid-cell, level (test_split_actions_client's pvp fixture) */
+		hb->pos[0] = gb->pos[0] = bx + 0.5F;
+		hb->pos[1] = gb->pos[1] = 120.5F;
+		gb->pos[2] = bz + 0.5F;
+		hb->pos[2] = bz + 2.5F;
+	}
+}
+
+static void case_pvp(bool nether) {
+	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(lr_observer, NULL);
+	unsigned slot = 0;
+	if(nether) {
+		uint32_t id = 0;
+		check(server_transfer_request(s, s->guest_actor, WORLD_DIM_NETHER, &id)
+				  == SERVER_TRANSFER_OK, "pvp: P2 Overworld -> Nether accepted");
+		struct lr_trace g = lr_drive(s, id, ACTOR_SLOT_GUEST);
+		clin_update_drain();
+		check(g.final == SERVER_TRANSFER_COMMITTED, "pvp: P2 is in the Nether");
+		f1_guest_playable(s, 1);
+		run_ticks(s, 20);
+		uint32_t hid = 0;
+		check(server_transfer_request(s, &s->player, WORLD_DIM_NETHER, &hid)
+				  == SERVER_TRANSFER_OK, "pvp: P1 Overworld -> Nether accepted");
+		struct lr_trace h = lr_drive(s, hid, ACTOR_SLOT_HOST);
+		clin_update_drain();
+		check(h.final == SERVER_TRANSFER_COMMITTED && clin_world_view_slot(0) == 1
+				  && clin_world_view_slot(1) == 1,
+			  "pvp: P1 followed, both views show the Nether");
+		pvp_trace(s, "after P1 COMMIT");
+		/* the tape: both stand in the Nether for ~30 s before the hits */
+		run_ticks(s, 200);
+		slot = 1;
+	}
+	pvp_trace(s, "settled");
+	check(s->guest_actor && world_of(s, &s->player) == &s->worlds[slot]
+			  && world_of(s, s->guest_actor) == &s->worlds[slot],
+		  "pvp: both server bodies are committed to the same live world");
+	struct clin_world_payload pl;
+	check(clin_world_payload_of_slot(slot, &pl)
+			  && gstate.players[0].local_player && gstate.players[1].local_player
+			  && gstate.players[0].local_player->world == pl.terrain
+			  && gstate.players[1].local_player->world == pl.terrain,
+		  "pvp: both client bodies live in that world's store");
+	if(!s->guest_actor || !gstate.players[0].local_player
+	   || !gstate.players[1].local_player) {
+		teardown(s);
+		return;
+	}
+	pvp_face_to_face(s, slot);
+	pvp_trace(s, "face to face");
+	/* Beta points -> the engine's player scale (one half-heart each) */
+	const int fist = player_melee_damage(TOOL_TYPE_ANY, TOOL_TIER_ANY)
+		* (HEALTH_PER_HEART / 2);
+	check(fist == 8 && MAX_PLAYER_HEALTH == 20 * (HEALTH_PER_HEART / 2),
+		  "pvp: a fist is one half-heart of the 20-half-heart player");
+
+	/* P1 -> P2 (the reported hit). */
+	uint32_t picked = pvp_client_pick(0);
+	printf("pvp: P1's pick names id %u (P2's server id %u, client body id %u)\n",
+		(unsigned)picked, (unsigned)s->guest_entity_id,
+		(unsigned)gstate.players[1].local_player->id);
+	check(picked == s->guest_entity_id,
+		  "pvp: P1's crosshair pick names P2's body by the server's id");
+	short before = s->guest_actor->health;
+	struct server_rpc hit = {.type = SRPC_ENTITY_ATTACK,
+		.payload.entity_attack = {.entity_id = picked == UINT32_MAX
+			? s->guest_entity_id : picked}};
+	host_send(s, &hit);
+	pvp_trace(s, "after P1 hit");
+	printf("pvp: P2 health %d -> %d (fist %d)\n", (int)before,
+		(int)s->guest_actor->health, fist);
+	check(before - s->guest_actor->health == fist,
+		  nether ? "pvp: P1's fist takes one half-heart off P2 in the Nether "
+				   "after both transferred"
+				 : "pvp: P1's fist takes one half-heart off P2 (Overworld)");
+
+	/* P2 -> P1. */
+	picked = pvp_client_pick(1);
+	check(picked == SERVER_LOCAL_PLAYER_ENTITY_ID,
+		  "pvp: P2's crosshair pick names P1's body (id 0)");
+	before = s->player.health;
+	hit.payload.entity_attack.entity_id = SERVER_LOCAL_PLAYER_ENTITY_ID;
+	check(guest_send(s, &hit), "pvp: P2's attack is queued on its own route");
+	pvp_trace(s, "after P2 hit");
+	printf("pvp: P1 health %d -> %d (fist %d)\n", (int)before,
+		(int)s->player.health, fist);
+	check(before - s->player.health == fist,
+		  nether ? "pvp: P2's fist takes one half-heart off P1 in the Nether "
+				   "after both transferred"
+				 : "pvp: P2's fist takes one half-heart off P1 (Overworld)");
+
+	/* A weapon scales the same way: ItemSword 4 + 2 * EMERALD(3) = 10 points
+	 * = five hearts (combat.h player_melee_damage). */
+	s->player.inventory.items[inventory_get_hotbar(&s->player.inventory)
+		+ INVENTORY_SLOT_HOTBAR]
+		= (struct item_data) {.id = ITEM_DIAMOND_SWORD, .count = 1};
+	s->guest_actor->health = MAX_PLAYER_HEALTH;
+	s->guest_actor->hurt_resist_time = 0;
+	s->guest_actor->last_damage = 0;
+	s->player.vel_y = 0.0F;
+	/* the first hit knocked P2 back: face to face again, same world */
+	s->guest_actor->x = s->player.x;
+	s->guest_actor->y = s->player.y;
+	s->guest_actor->z = s->player.z - 2.0;
+	hit.payload.entity_attack.entity_id = s->guest_entity_id;
+	host_send(s, &hit);
+	printf("pvp: diamond sword, P2 health %d -> %d\n", (int)MAX_PLAYER_HEALTH,
+		(int)s->guest_actor->health);
+	check(MAX_PLAYER_HEALTH - s->guest_actor->health
+			  == 10 * (HEALTH_PER_HEART / 2),
+		  "pvp: P1's diamond sword takes five hearts off P2");
+	teardown(s);
+}
+
+/* ---- SPLIT HAZARDS H1-H4 (maintainer 2026-12-02, "Extra context that might
+ * help": docs/research/cavex_split_world_ownership.md sections 2-3) --------
+ * PC tests of four split travel hazards against the current code, on the REAL
+ * client + server of this harness (world-bound payloads ON). Tests only: a
+ * hazard that is RED here is registered WILL_FAIL (_cw_a2t_red) for the lead.
+ *
+ *   hazard_menu_p1  H1: P1 (player 0) holds its inventory menu open with a
+ *                   chosen slot while P2 travels Overworld -> Nether. After
+ *                   P2's COMMIT, P1's menu, selected slot, screen, camera and
+ *                   controller routing are byte-identical; P1 closes the menu
+ *                   and moves in the Overworld (server agrees).
+ *   hazard_menu_p2  H1 reversed: P2 holds the menu while P1 travels.
+ *   hazard_furnace_shared  H2: both players in the Nether; ONE server update
+ *                   advances a lit Nether furnace by exactly one Beta tick
+ *                   (TileEntityFurnace.updateEntity, srcorigjava
+ *                   TileEntityFurnace.java:135-177: furnaceBurnTime-- at :141,
+ *                   furnaceCookTime++ at :163 while burning and canSmelt) --
+ *                   a world shown in both panes is ticked once.
+ *   hazard_furnace_split   H2 control: players in different worlds, a lit
+ *                   furnace in each; one update advances each by one tick.
+ *   hazard_stale_removal   H3: P2 Overworld -> Nether -> the SAME Overworld
+ *                   generation; the removal that took P2's body out of the
+ *                   Overworld on its first departure (the gate-1 guest
+ *                   WORLD_RESET, plus any player-id ENTITY_DESTROY) is held
+ *                   and released after the return. Both players must be
+ *                   present exactly once, in their expected worlds, on the
+ *                   client and the server. The transport is one lossless FIFO
+ *                   with no delay hook, so "held" = captured at send
+ *                   (clin_test_set_rpc_observer) and delivered again after the
+ *                   return (clin_process) -- a late copy of that removal.
+ *   hazard_stale_mesh      H4: a REAL mesher job for a chunk of the Nether
+ *                   (slot 1, generation G1) is held in the worker; the Nether
+ *                   retires and slot 1 is reused for a new generation; the
+ *                   job is released: no geometry lands in the new world, the
+ *                   old context is reclaimed, the pinned chunk shell is freed
+ *                   exactly once. */
+
+/* ---- H1 ---------------------------------------------------------------- */
+struct hz_menu_snap {
+	struct local_menu_host host;
+	struct container_compact container;
+	struct recipe_browser recipes;
+	struct camera camera;
+	struct screen* screen;
+	int visible_window;
+	struct input_device dev[2];
+	bool dev_ok[2];
+	struct entity* body;
+};
+static void hz_menu_take(struct hz_menu_snap* out, unsigned player) {
+	memset(out, 0, sizeof *out);
+	struct client_session* c = &gstate.players[player];
+	out->host = c->menu_host;
+	out->container = c->container;
+	out->recipes = c->recipes;
+	out->camera = c->camera;
+	out->screen = c->current_screen;
+	out->visible_window = c->visible_window;
+	out->body = c->local_player;
+	for(unsigned k = 0; k < 2; k++)
+		out->dev_ok[k] = input_player_device(k, &out->dev[k]);
+}
+#define HZ_SELECTED_SLOT 13u
+static void case_hazard_menu(bool p1_menu) {
+	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(lr_observer, NULL);
+	/* PC: player 0 owns the keyboard (the only PC device; a WPAD/GC owner
+	 * cannot be bound on PC, input.c input_player_bind) */
+	(void)input_player_bind(0, (struct input_device) {
+		.kind = INPUT_DEVICE_KEYBOARD, .channel = 0});
+	const unsigned menu_owner = p1_menu ? 0u : 1u;
+	struct client_session* owner = &gstate.players[menu_owner];
+	check(owner->local_player && owner->windows[WINDOWC_INVENTORY],
+		  "H1: the menu owner has its body and inventory window");
+	check(local_menu_host_open(owner, menu_owner, WINDOWC_INVENTORY, 640, 240),
+		  "H1: the owner opens its inventory menu (compact, its own pane)");
+	owner->menu_host.split_owned = true;
+	owner->container.selection[owner->container.view] = HZ_SELECTED_SLOT;
+	struct hz_menu_snap before;
+	hz_menu_take(&before, menu_owner);
+	const int view_before = clin_world_view_slot(menu_owner);
+	printf("H1[%s]: menu mode %u window %u view %u sel %zu screen %p view slot "
+		   "%d dev0 %d/%u\n", p1_menu ? "P1 menu" : "P2 menu",
+		(unsigned)before.host.mode, (unsigned)before.host.window,
+		before.container.view, before.container.selection[before.container.view],
+		(void*)before.screen, view_before, (int)before.dev[0].kind,
+		before.dev[0].channel);
+
+	/* The OTHER player travels Overworld -> Nether and COMMITs. */
+	struct server_player* traveller = p1_menu ? s->guest_actor : &s->player;
+	uint32_t id = 0;
+	check(server_transfer_request(s, traveller, WORLD_DIM_NETHER, &id)
+			  == SERVER_TRANSFER_OK, "H1: the traveller's request is accepted");
+	struct lr_trace tr = lr_drive(s, id,
+		p1_menu ? ACTOR_SLOT_GUEST : ACTOR_SLOT_HOST);
+	clin_update_drain();
+	check(tr.final == SERVER_TRANSFER_COMMITTED
+			  && world_of(s, traveller) == &s->worlds[1],
+		  "H1: the traveller COMMITs into the Nether");
+	if(p1_menu)
+		f1_guest_playable(s, 1);
+	run_ticks(s, 20);
+
+	struct hz_menu_snap after;
+	hz_menu_take(&after, menu_owner);
+	printf("H1[%s]: after COMMIT mode %u window %u sel %zu screen %p view slot "
+		   "%d\n", p1_menu ? "P1 menu" : "P2 menu", (unsigned)after.host.mode,
+		(unsigned)after.host.window,
+		after.container.selection[after.container.view], (void*)after.screen,
+		clin_world_view_slot(menu_owner));
+	check(local_menu_host_active(owner) && after.host.mode == before.host.mode
+			  && after.host.window == before.host.window
+			  && after.host.window_identity == before.host.window_identity
+			  && after.host.split_owned
+			  && owner->windows[WINDOWC_INVENTORY] == before.host.window_identity,
+		  "H1: the stayer still has the same open menu on the same window");
+	check(after.container.selection[after.container.view] == HZ_SELECTED_SLOT
+			  && !memcmp(&after.container, &before.container,
+						 sizeof after.container)
+			  && !memcmp(&after.recipes, &before.recipes, sizeof after.recipes),
+		  "H1: the stayer's selected slot and menu state are unchanged");
+	check(after.screen == before.screen
+			  && after.visible_window == before.visible_window,
+		  "H1: the stayer's screen and visible window are unchanged");
+	check(!memcmp(&after.camera, &before.camera, sizeof after.camera),
+		  "H1: the stayer's camera was not touched");
+	check(after.dev_ok[0] == before.dev_ok[0] && after.dev_ok[1] == before.dev_ok[1]
+			  && input_device_equal(after.dev[0], before.dev[0])
+			  && input_device_equal(after.dev[1], before.dev[1]),
+		  "H1: controller routing of both players is unchanged");
+	struct clin_world_payload ow;
+	check(after.body == before.body && after.body
+			  && clin_world_payload_of_slot(0, &ow)
+			  && after.body->world == ow.terrain
+			  && clin_world_view_slot(menu_owner) == 0,
+		  "H1: the stayer's body and view stay in the Overworld");
+
+	/* Close the menu (the real close sends WINDOW_CLOSE; Beta closes the
+	 * player inventory with Packet101 too) and move in the original world. */
+	struct server_rpc close = {.type = SRPC_WINDOW_CLOSE,
+		.payload.window_close.window = WINDOWC_INVENTORY};
+	struct server_player* stayer = p1_menu ? &s->player : s->guest_actor;
+	if(p1_menu)
+		host_send(s, &close);
+	else
+		check(guest_send(s, &close), "H1: P2's close is queued");
+	local_menu_host_inventory_closed(owner);
+	local_menu_host_reset(owner);
+	check(!local_menu_host_active(owner), "H1: the stayer closed its menu");
+	const double x0 = stayer->x;
+	struct server_rpc step = pose_sample(x0 + 0.2, stayer->y, stayer->z, true,
+		stayer->correction_seq);
+	if(p1_menu)
+		host_send(s, &step);
+	else
+		check(guest_send(s, &step), "H1: P2's step is queued");
+	printf("H1[%s]: stayer x %.3f -> %.3f (asked %.3f)\n",
+		p1_menu ? "P1 menu" : "P2 menu", x0, stayer->x, x0 + 0.2);
+	check(stayer->x == x0 + 0.2 && world_of(s, stayer) == &s->worlds[0],
+		  "H1: the stayer moves in its original world and the server agrees");
+	input_player_unbind(0);
+	teardown(s);
+}
+
+/* ---- H2 ---------------------------------------------------------------- */
+static struct furnace_te* hz_lit_furnace(struct server_world* w,
+										 const struct server_player* near) {
+	int x = (int)floor(near->x) + 2, y = (int)floor(near->y) + 1,
+		z = (int)floor(near->z);
+	if(!server_world_set_block(w, x, y, z,
+		   (struct block_data) {.type = BLOCK_FURNACE_LIT, .metadata = 2}))
+		return NULL;
+	struct furnace_te* f = furnace_te_lookup_w(w, x, y, z);
+	if(!f && furnace_te_register_w(w, x, y, z) >= 0)
+		f = furnace_te_lookup_w(w, x, y, z);
+	if(!f)
+		return NULL;
+	/* lit, mid-smelt: TileEntityFurnace fields (furnaceBurnTime,
+	 * furnaceCookTime, currentItemBurnTime = coal's 1600) */
+	*f = (struct furnace_te) {.burn_time = 1000, .cook_time = 50,
+		.current_item_burn_time = 1600};
+	f->items[FURNACE_SLOT_INPUT_TE]
+		= (struct item_data) {.id = BLOCK_IRON_ORE, .count = 4};
+	return f;
+}
+static void case_hazard_furnace(bool shared) {
+	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(lr_observer, NULL);
+	uint32_t id = 0;
+	check(server_transfer_request(s, s->guest_actor, WORLD_DIM_NETHER, &id)
+			  == SERVER_TRANSFER_OK, "H2: P2 Overworld -> Nether accepted");
+	check(lr_drive(s, id, ACTOR_SLOT_GUEST).final == SERVER_TRANSFER_COMMITTED,
+		  "H2: P2 is in the Nether");
+	clin_update_drain();
+	f1_guest_playable(s, 1);
+	run_ticks(s, 20);
+	if(shared) {
+		uint32_t hid = 0;
+		check(server_transfer_request(s, &s->player, WORLD_DIM_NETHER, &hid)
+				  == SERVER_TRANSFER_OK, "H2: P1 Overworld -> Nether accepted");
+		check(lr_drive(s, hid, ACTOR_SLOT_HOST).final
+				  == SERVER_TRANSFER_COMMITTED,
+			  "H2: P1 followed into the Nether");
+		clin_update_drain();
+		check(clin_world_view_slot(0) == 1 && clin_world_view_slot(1) == 1,
+			  "H2: both panes show the Nether");
+	}
+	run_ticks(s, 40);
+	struct furnace_te* nf = hz_lit_furnace(&s->worlds[1], s->guest_actor);
+	struct furnace_te* of = shared ? NULL
+		: hz_lit_furnace(&s->worlds[0], &s->player);
+	check(nf && (shared || of), "H2: lit mid-smelt furnace(s) placed");
+	if(!nf || (!shared && !of)) {
+		teardown(s);
+		return;
+	}
+	struct server_world_service_stats a0, b0, a1, b1;
+	server_local_world_service_stats(s, 0, &a0);
+	server_local_world_service_stats(s, 1, &b0);
+	const struct furnace_te n0 = *nf;
+	const struct furnace_te o0 = of ? *of : (struct furnace_te) {0};
+	bool was_paused = s->paused;
+	s->paused = false;
+	tick(s); /* ONE server update */
+	s->paused = was_paused;
+	server_local_world_service_stats(s, 0, &a1);
+	server_local_world_service_stats(s, 1, &b1);
+	printf("H2[%s]: nether furnace cook %d -> %d burn %d -> %d | ow furnace cook "
+		   "%d -> %d | world ticks ow +%" PRIu64 " nether +%" PRIu64 "\n",
+		shared ? "shared" : "split", n0.cook_time, nf->cook_time, n0.burn_time,
+		nf->burn_time, o0.cook_time, of ? of->cook_time : -1,
+		a1.world_ticks - a0.world_ticks, b1.world_ticks - b0.world_ticks);
+	check(b1.world_ticks - b0.world_ticks == 1,
+		  "H2: one update ran the Nether world tick exactly once");
+	check(nf->cook_time == n0.cook_time + 1 && nf->burn_time == n0.burn_time - 1,
+		  shared ? "H2: with both panes in the Nether, one update advances the "
+				   "Nether furnace by exactly one tick (Beta :141/:163)"
+				 : "H2 control: one update advances the Nether furnace by "
+				   "exactly one tick");
+	if(of)
+		check(of->cook_time == o0.cook_time + 1
+				  && of->burn_time == o0.burn_time - 1
+				  && a1.world_ticks - a0.world_ticks == 1,
+			  "H2 control: one update advances the Overworld furnace by "
+			  "exactly one tick");
+	teardown(s);
+}
+
+/* ---- H3 ---------------------------------------------------------------- */
+static bool hz_capture_on;
+static unsigned hz_removals_n, hz_destroy_n, hz_unload0_n;
+static struct client_rpc hz_removals[4];
+static uint32_t hz_guest_id;
+static void hz_removal_observer(const struct client_rpc* call, void* user) {
+	(void)user;
+	if(!hz_capture_on)
+		return;
+	/* the gate-1 guest reset IS the client's removal of P2's body from its
+	 * source store (client_interface.c clin_guest_world_reset) */
+	bool removal = call->type == CRPC_WORLD_RESET
+		&& call->payload.world_reset.guest_world
+		&& call->payload.world_reset.guest_view == 1;
+	if(call->type == CRPC_ENTITY_DESTROY
+	   && (call->payload.entity_destroy.entity_id == hz_guest_id
+		   || call->payload.entity_destroy.entity_id
+			  == SERVER_LOCAL_PLAYER_ENTITY_ID)) {
+		removal = true;
+		hz_destroy_n++;
+	}
+	if(call->type == CRPC_UNLOAD_CHUNK && call->world_index == 0)
+		hz_unload0_n++;
+	if(removal && hz_removals_n < 4)
+		hz_removals[hz_removals_n++] = *call;
+}
+/* Stores tracking `body` (exactly this pointer) across every client slot. */
+static unsigned hz_body_stores(const struct entity* body, int* where) {
+	unsigned n = 0;
+	struct dict_entity_s* seen[CLIENT_CTX_SLOT_COUNT] = {0};
+	*where = -1;
+	if(!body)
+		return 0;
+	for(unsigned slot = 0; slot < CLIENT_CTX_SLOT_COUNT; slot++) {
+		struct clin_world_payload p;
+		if(!clin_world_payload_of_slot(slot, &p) || !p.entities)
+			continue;
+		bool dup = false;
+		for(unsigned k = 0; k < slot; k++)
+			dup |= seen[k] == p.entities;
+		seen[slot] = p.entities;
+		if(dup)
+			continue;
+		struct entity** t = dict_entity_get(p.entities, body->id);
+		if(t && *t == body) {
+			n++;
+			*where = (int)slot;
+		}
+	}
+	return n;
+}
+static void case_hazard_stale_removal(void) {
+	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(lr_observer, NULL);
+	const uint32_t ow_gen = s->worlds[0].generation;
+	hz_guest_id = s->guest_entity_id;
+	hz_removals_n = hz_destroy_n = hz_unload0_n = 0;
+	clin_test_set_rpc_observer(hz_removal_observer, NULL);
+
+	/* Leg 1: P2 leaves the Overworld; its removal is captured (held). */
+	hz_capture_on = true;
+	uint32_t id = 0;
+	check(server_transfer_request(s, s->guest_actor, WORLD_DIM_NETHER, &id)
+			  == SERVER_TRANSFER_OK, "H3: P2 Overworld -> Nether accepted");
+	check(lr_drive(s, id, ACTOR_SLOT_GUEST).final == SERVER_TRANSFER_COMMITTED,
+		  "H3: P2 is in the Nether");
+	clin_update_drain();
+	hz_capture_on = false;
+	f1_guest_playable(s, 1);
+	printf("H3: first departure: %u removal(s) held (%u player ENTITY_DESTROY), "
+		   "%u Overworld UNLOAD_CHUNK\n", hz_removals_n, hz_destroy_n,
+		hz_unload0_n);
+	check(hz_removals_n >= 1, "H3: the first departure's removal was captured");
+
+	/* Leg 2 at once: back to the SAME Overworld generation. */
+	uint32_t back = 0;
+	check(server_transfer_request(s, s->guest_actor, WORLD_DIM_OVERWORLD, &back)
+			  == SERVER_TRANSFER_OK, "H3: P2 Nether -> Overworld accepted");
+	check(lr_drive(s, back, ACTOR_SLOT_GUEST).final == SERVER_TRANSFER_COMMITTED,
+		  "H3: P2 returned");
+	clin_update_drain();
+	f1_guest_playable(s, 0);
+	check(s->worlds[0].generation == ow_gen
+			  && world_of(s, s->guest_actor) == &s->worlds[0],
+		  "H3: P2 is back in the SAME Overworld generation");
+
+	/* Release the held removal after the return. */
+	for(unsigned i = 0; i < hz_removals_n; i++) {
+		struct client_rpc late = hz_removals[i];
+		printf("H3: releasing held removal %u: type %u slot %u gen %u "
+			   "bind seq %u (current %u)\n", i, (unsigned)late.type,
+			(unsigned)late.world_index, (unsigned)late.world_generation,
+			late.type == CRPC_WORLD_RESET
+				? (unsigned)late.payload.world_reset.guest_bind_seq : 0u,
+			(unsigned)server_local_guest_bind_seq());
+		clin_process(&late);
+	}
+	clin_update_drain();
+	run_ticks(s, 20);
+	clin_test_set_rpc_observer(NULL, NULL);
+
+	int w0 = -1, w1 = -1;
+	unsigned n0 = hz_body_stores(gstate.players[0].local_player, &w0);
+	unsigned n1 = hz_body_stores(gstate.players[1].local_player, &w1);
+	printf("H3: P1 body %p in %u store(s) (slot %d), P2 body %p in %u store(s) "
+		   "(slot %d); views %d/%d\n", (void*)gstate.players[0].local_player, n0,
+		w0, (void*)gstate.players[1].local_player, n1, w1,
+		clin_world_view_slot(0), clin_world_view_slot(1));
+	check(world_of(s, &s->player) == &s->worlds[0] && s->guest_actor
+			  && world_of(s, s->guest_actor) == &s->worlds[0],
+		  "H3: server: both actors committed to the Overworld");
+	check(n0 == 1 && w0 == 0 && clin_world_view_slot(0) == 0,
+		  "H3: client: P1's body is present exactly once, in the Overworld");
+	check(n1 == 1 && w1 == 0 && clin_world_view_slot(1) == 0
+			  && gstate.players[1].local_gameplay_ready,
+		  "H3: client: P2's body is present exactly once, in the Overworld, "
+		  "after the late removal");
+	teardown(s);
+}
+
+/* ---- H4 ---------------------------------------------------------------- */
+static void hz_guest_to(struct server_local* s, enum world_dim dim,
+						unsigned slot, const char* what) {
+	uint32_t id = 0;
+	check(server_transfer_request(s, s->guest_actor, dim, &id)
+			  == SERVER_TRANSFER_OK, what);
+	check(lr_drive(s, id, ACTOR_SLOT_GUEST).final == SERVER_TRANSFER_COMMITTED,
+		  what);
+	clin_update_drain();
+	f1_guest_playable(s, slot);
+}
+static void case_hazard_stale_mesh(void) {
+	check(clin_world_payloads_enabled(), "fixture: world-bound payloads ON");
+	struct server_local* s = two_world_fixture();
+	clin_test_set_consume_observer(lr_observer, NULL);
+	hz_guest_to(s, WORLD_DIM_NETHER, 1, "H4: P2 Overworld -> Nether (G1)");
+	const uint32_t g1 = s->worlds[1].generation;
+	struct clin_world_payload p1;
+	check(clin_world_payload_of_slot(1, &p1) && p1.terrain,
+		  "H4: slot 1 holds the Nether payload");
+	struct chunk* c = world_find_chunk(p1.terrain,
+		(w_coord_t)floor(s->guest_actor->x), (w_coord_t)floor(s->guest_actor->y),
+		(w_coord_t)floor(s->guest_actor->z));
+	struct client_world_context* old
+		= client_ctx_registry_current(clin_world_contexts(), 1);
+	check(c && old, "H4: a Nether chunk under P2 and its context");
+	if(!c || !old) {
+		teardown(s);
+		return;
+	}
+	const w_coord_t cx = c->x, cy = c->y, cz = c->z;
+	const uint32_t old_gen = old->generation;
+
+	/* One REAL mesher job for that chunk, held in the worker. */
+	check(chunk_mesher_init(), "H4: mesher up");
+	chunk_mesher_test_hold_worker(true);
+	const uint32_t leases0 = old->leases[CLIENT_CTX_LEASE_MESHER];
+	check(chunk_mesher_send(c), "H4: the job is accepted");
+	c->mesh_in_flight = true;
+	ptime_t start = time_get();
+	while(!chunk_mesher_test_worker_held()
+		  && time_diff_s(start, time_get()) < 5)
+		thread_msleep(1);
+	check(chunk_mesher_test_worker_held()
+			  && old->leases[CLIENT_CTX_LEASE_MESHER] == leases0 + 1,
+		  "H4: the held job pins a mesher lease on the G1 context");
+
+	/* Retire the Nether: P2 goes home, slot 1 empties and retires. */
+	hz_guest_to(s, WORLD_DIM_OVERWORLD, 0, "H4: P2 Nether -> Overworld");
+	for(unsigned i = 0; i < 200
+		&& s->world_slot_state[1] != SERVER_WORLD_SLOT_EMPTY; i++)
+		run_ticks(s, 1);
+	if(s->world_slot_state[1] != SERVER_WORLD_SLOT_EMPTY)
+		(void)server_local_world_retire(s, &s->worlds[1]);
+	clin_update_drain();
+	check(s->world_slot_state[1] == SERVER_WORLD_SLOT_EMPTY && old->retiring
+			  && client_ctx_registry_owns(clin_world_contexts(), old),
+		  "H4: the Nether retired; the pinned G1 context stays owned, retiring");
+
+	/* Reuse slot 1 for a NEW generation. */
+	hz_guest_to(s, WORLD_DIM_NETHER, 1, "H4: P2 Overworld -> Nether again (G2)");
+	struct client_world_context* fresh
+		= client_ctx_registry_current(clin_world_contexts(), 1);
+	printf("H4: server gen %u -> %u; client ctx gen %u -> %u; old still owned "
+		   "%d leases %u\n", (unsigned)g1, (unsigned)s->worlds[1].generation,
+		(unsigned)old_gen, fresh ? (unsigned)fresh->generation : 0u,
+		(int)client_ctx_registry_owns(clin_world_contexts(), old),
+		(unsigned)old->leases[CLIENT_CTX_LEASE_MESHER]);
+	check(fresh && fresh != old && fresh->generation != old_gen
+			  && s->worlds[1].generation != g1,
+		  "H4: slot 1 now holds a new generation");
+	struct clin_world_payload p2;
+	check(clin_world_payload_of_slot(1, &p2) && p2.terrain,
+		  "H4: slot 1 payload for G2");
+	struct chunk* nc = p2.terrain ? world_find_chunk(p2.terrain, cx, cy, cz)
+		: NULL;
+
+	/* Release the stale completion. */
+	struct chunk_shell_pool_stats sp0, sp1;
+	chunk_shell_pool_stats(&sp0);
+	const uint32_t discards = __atomic_load_n(&mesh_stale_discards,
+		__ATOMIC_RELAXED);
+	chunk_mesher_test_hold_worker(false);
+	start = time_get();
+	while(chunk_mesher_pending() && time_diff_s(start, time_get()) < 10) {
+		chunk_mesher_receive();
+		thread_msleep(1);
+	}
+	chunk_mesher_receive();
+	(void)client_ctx_registry_poll(clin_world_contexts());
+	chunk_shell_pool_stats(&sp1);
+	bool stale_geometry = false;
+	if(nc) {
+		for(int k = 0; k < CHUNK_MESH_LISTS; k++)
+			stale_geometry |= nc->has_displist[k];
+		stale_geometry |= nc->mesh_block != NULL;
+	}
+	printf("H4: stale discards +%u; new chunk at (%d,%d,%d) %s, stale geometry "
+		   "%d; shells live %u -> %u (fallback %u -> %u); old owned %d\n",
+		(unsigned)(__atomic_load_n(&mesh_stale_discards, __ATOMIC_RELAXED)
+				   - discards), (int)cx, (int)cy, (int)cz,
+		nc ? "resident" : "absent", (int)stale_geometry, sp0.live, sp1.live,
+		sp0.fallback_live, sp1.fallback_live,
+		(int)client_ctx_registry_owns(clin_world_contexts(), old));
+	check(__atomic_load_n(&mesh_stale_discards, __ATOMIC_RELAXED)
+			  == discards + 1,
+		  "H4: the G1 completion was discarded, never published");
+	check(!stale_geometry, "H4: the G2 world received no stale geometry");
+	check(fresh && fresh->leases[CLIENT_CTX_LEASE_MESHER] == 0,
+		  "H4: the stale completion never touched G2's leases");
+	check(!client_ctx_registry_owns(clin_world_contexts(), old)
+			  || old->generation != old_gen,
+		  "H4: the G1 context is reclaimed on its last lease");
+	check((sp0.live + sp0.fallback_live) - (sp1.live + sp1.fallback_live) == 1,
+		  "H4: the pinned G1 chunk shell is freed exactly once on completion");
+	chunk_mesher_shutdown();
+	teardown(s);
+}
+
 static void harness_init_world_payloads(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	blocks_init();
@@ -4786,7 +6572,11 @@ int main(int argc, char** argv) {
 	   || !strcmp(which, "cap_retained_backing")
 	   || !strcmp(which, "cap_teleporter_wait")
 	   || !strcmp(which, "cap_activation") || !strcmp(which, "cap_ready_target")
-	   || !strcmp(which, "cap_radius_on"))
+	   || !strcmp(which, "cap_radius_on")
+	   || !strcmp(which, "f1_return") || !strcmp(which, "f1_rejoin")
+	   || !strncmp(which, "p2join_", 7)
+	   || !strncmp(which, "pvp_", 4)
+	   || !strncmp(which, "hazard_", 7))
 		harness_init_world_payloads();
 	else
 		harness_init();
@@ -4937,6 +6727,44 @@ int main(int argc, char** argv) {
 		case_cap_radius_policy(true);
 	else if(!strcmp(which, "cap_radius_off"))
 		case_cap_radius_policy(false);
+	else if(!strcmp(which, "f1_return"))
+		case_portal_f1_return(false);
+	else if(!strcmp(which, "f1_rejoin"))
+		case_portal_f1_return(true);
+	else if(!strcmp(which, "p2join_cold_reason"))
+		case_p2join_cold(false);
+	else if(!strcmp(which, "p2join_cold_tight"))
+		case_p2join_cold(true);
+	else if(!strcmp(which, "p2join_handson"))
+		case_p2join_handson();
+	else if(!strcmp(which, "p2join_race_travel"))
+		case_p2join_race(1);
+	else if(!strcmp(which, "p2join_race_travel_reply"))
+		case_p2join_race(2);
+	else if(!strcmp(which, "p2join_race_late_ok"))
+		case_p2join_race(0);
+	else if(!strcmp(which, "p2join_mem_never"))
+		case_p2join_mem_end(0);
+	else if(!strcmp(which, "p2join_mem_cancel"))
+		case_p2join_mem_end(1);
+	else if(!strcmp(which, "p2join_mem2_never"))
+		case_p2join_mem_end(2);
+	else if(!strcmp(which, "pvp_overworld_control"))
+		case_pvp(false);
+	else if(!strcmp(which, "pvp_after_transfer"))
+		case_pvp(true);
+	else if(!strcmp(which, "hazard_menu_p1"))
+		case_hazard_menu(true);
+	else if(!strcmp(which, "hazard_menu_p2"))
+		case_hazard_menu(false);
+	else if(!strcmp(which, "hazard_furnace_shared"))
+		case_hazard_furnace(true);
+	else if(!strcmp(which, "hazard_furnace_split"))
+		case_hazard_furnace(false);
+	else if(!strcmp(which, "hazard_stale_removal"))
+		case_hazard_stale_removal();
+	else if(!strcmp(which, "hazard_stale_mesh"))
+		case_hazard_stale_mesh();
 	else {
 		fprintf(stderr, "unknown case %s\n", which);
 		return 2;

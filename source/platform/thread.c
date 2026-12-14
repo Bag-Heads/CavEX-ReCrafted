@@ -584,6 +584,84 @@ static bool drain_owner(void) {
  * small copy on the rare long wait that lands. */
 static unsigned stripe_index(struct thread_mutex* mutex);
 static uint32_t stripe_role(uint32_t id);
+
+/* #77: resolve a mutex's operator-facing name: prefer its registered stripe
+ * name if present, otherwise fall back to m->name set via
+ * thread_mutex_set_name(), else "". */
+static const char* mutex_name_of(struct thread_mutex* m) {
+	if(!m)
+		return "";
+	unsigned idx = stripe_index(m);
+	if(idx < 8 && s_stripes[idx].name)
+		return s_stripes[idx].name;
+	return m->name ? m->name : "";
+}
+
+/* #77: generalized >10 ms mutex contention capture across ALL threads.
+ * Dedicated tiny critical section (IRQ-masked on Wii, raw internal pthread
+ * mutex on PC) so recording never calls thread_mutex_lock, never allocates,
+ * and never prints under lock. */
+static struct thread_mutex_contention s_mutex_contention;
+#ifdef PLATFORM_WII
+typedef PPCIrqState contention_lock_t;
+static contention_lock_t contention_lock(void) { return PPCIrqLockByMsr(); }
+static void contention_unlock(contention_lock_t s) { PPCIrqUnlockByMsr(s); }
+#else
+typedef unsigned contention_lock_t;
+static pthread_mutex_t s_contention_lock = PTHREAD_MUTEX_INITIALIZER;
+static contention_lock_t contention_lock(void) {
+	pthread_mutex_lock(&s_contention_lock);
+	return 0;
+}
+static void contention_unlock(contention_lock_t s) {
+	(void)s;
+	pthread_mutex_unlock(&s_contention_lock);
+}
+#endif
+
+static void mutex_contention_record(uint32_t wait_us, struct thread_mutex* m,
+									uint32_t holder, uint32_t waiter) {
+	if(wait_us < THREAD_DRAIN_WAIT_ATTRIB_US)
+		return;
+	const char* name = mutex_name_of(m);
+	size_t n = strlen(name);
+	if(n >= sizeof s_mutex_contention.mutex_name)
+		n = sizeof s_mutex_contention.mutex_name - 1;
+	uint32_t holder_tag = holder ? stripe_role(holder) : 0;
+	uint32_t waiter_tag = waiter ? stripe_role(waiter) : 0;
+	contention_lock_t lk = contention_lock();
+	if(s_mutex_contention.count < UINT32_MAX)
+		s_mutex_contention.count++;
+	if(wait_us > s_mutex_contention.max_wait_us) {
+		s_mutex_contention.max_wait_us = wait_us;
+		s_mutex_contention.mutex_ptr = (uintptr_t)m;
+		s_mutex_contention.holder_id = holder;
+		s_mutex_contention.holder_tag = holder_tag;
+		s_mutex_contention.waiter_id = waiter;
+		s_mutex_contention.waiter_tag = waiter_tag;
+		memcpy(s_mutex_contention.mutex_name, name, n);
+		s_mutex_contention.mutex_name[n] = '\0';
+	}
+	contention_unlock(lk);
+}
+
+bool thread_mutex_contention_snapshot(struct thread_mutex_contention* out,
+									  bool reset) {
+	contention_lock_t lk = contention_lock();
+	struct thread_mutex_contention snap = s_mutex_contention;
+	if(reset)
+		s_mutex_contention = (struct thread_mutex_contention){0};
+	contention_unlock(lk);
+	if(out)
+		*out = snap;
+	return snap.count > 0;
+}
+
+void thread_mutex_set_name(struct thread_mutex* m, const char* name) {
+	if(m)
+		m->name = name;
+}
+
 static void drain_wait_record(uint32_t wait_us, struct thread_mutex* m,
 							  uint32_t holder) {
 	if(wait_us < THREAD_DRAIN_WAIT_ATTRIB_US || wait_us <= s_drain_waits.wait_us)
@@ -594,7 +672,7 @@ static void drain_wait_record(uint32_t wait_us, struct thread_mutex* m,
 	s_drain_waits.wait_holder_tag = holder ? stripe_role(holder) : 0;
 	unsigned idx = stripe_index(m);
 	s_drain_waits.wait_stripe = idx < 8 ? idx : 0;
-	const char* name = idx < 8 && s_stripes[idx].name ? s_stripes[idx].name : "";
+	const char* name = mutex_name_of(m);
 	size_t n = strlen(name);
 	if(n >= sizeof s_drain_waits.wait_mutex_name)
 		n = sizeof s_drain_waits.wait_mutex_name - 1;
@@ -967,6 +1045,7 @@ static unsigned stripe_index(struct thread_mutex* mutex);
  * read only on the (rare) long-drain-wait path. Call after register; a mutex
  * registered more than once keeps the last name. */
 void thread_stripe_set_name(struct thread_mutex* mutex, const char* name) {
+	if(mutex) mutex->name = name;
 	unsigned i = stripe_index(mutex);
 	if(i < 8) s_stripes[i].name = name;
 }
@@ -1051,9 +1130,7 @@ static __attribute__((noinline)) void main_wait_end(ptime_t start, const char* c
 	if(!main_wait_started(start)) return;
 	uint64_t us = time_diff_us(start, time_get());
 	if(us < 100000u) return;
-	unsigned stripe = mutex ? stripe_index(mutex) : 8;
-	const char* name = stripe < 8 && s_stripes[stripe].name
-		? s_stripes[stripe].name : "";
+	const char* name = mutex ? mutex_name_of(mutex) : "";
  void (*note)(const char*, const void*, const char*, uint32_t, uint32_t) =
   __atomic_load_n(&s_main_wait_note, __ATOMIC_ACQUIRE);
  if(note) note(call, object, name, holder,
@@ -1235,8 +1312,8 @@ static bool stripe_mutex_trylock(struct thread_mutex* mutex) {
 #endif
 	if(locked) {
 		/* ci-1101/37: an uncontended acquire is still a real hold; record the
-		 * owner here so a later drain wait on this mutex can name it. */
-		mutex->owner = stripe_thread_id();
+		 * owner here so a later drain/contention wait on this mutex can name it. */
+		__atomic_store_n(&mutex->owner, stripe_thread_id(), __ATOMIC_RELAXED);
 		lease_lock_held();
 		main_hold(true);
 	}
@@ -1606,8 +1683,34 @@ bool thread_spawn_disposable(struct thread* t, void* (*entry)(void* arg),
 	return true;
 }
 
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+static pthread_mutex_t s_dispose_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+static void (*s_dispose_test_hook)(const struct thread* t, bool completed,
+								   void* user);
+static void* s_dispose_test_user;
+
+void thread_dispose_test_hook_set(void (*hook)(const struct thread* t,
+											   bool completed, void* user),
+								  void* user) {
+	pthread_mutex_lock(&s_dispose_hook_lock);
+	s_dispose_test_hook = hook;
+	s_dispose_test_user = user;
+	pthread_mutex_unlock(&s_dispose_hook_lock);
+}
+#endif
+
 void thread_dispose(struct thread* t, bool completed) {
 	// Detached on PC -- nothing to reclaim either way.
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+	void (*hook)(const struct thread*, bool, void*);
+	void* user;
+	pthread_mutex_lock(&s_dispose_hook_lock);
+	hook = s_dispose_test_hook;
+	user = s_dispose_test_user;
+	pthread_mutex_unlock(&s_dispose_hook_lock);
+	if(hook)
+		hook(t, completed, user);
+#endif
 	(void)t;
 	(void)completed;
 }
@@ -1618,6 +1721,7 @@ bool thread_mutex_init(struct thread_mutex* m) {
 		return false;
 	m->initialized = pthread_mutex_init(&m->native, NULL) == 0;
 	m->owner = 0;
+	m->name = NULL;
 	return m->initialized;
 }
 
@@ -1627,49 +1731,45 @@ void thread_mutex_destroy(struct thread_mutex* m) {
 		pthread_mutex_destroy(&m->native);
 		m->initialized = false;
 		m->owner = 0;
+		m->name = NULL;
 	}
 }
 
 void thread_mutex_lock(struct thread_mutex* m) {
 	assert(m && m->initialized);
-#if CW_TEST_PROFILES
-	/* Only a failed native try-lock needs diagnostic identity/clock work.
-	 * The uncontended telemetry path adds one atomic observer load. */
-	if((s_lease.enabled || __atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
-		&& m && m->initialized && stripe_mutex_trylock(m)) return;
-#else
-#line 1458
-	if(s_lease.enabled && m && m->initialized && stripe_mutex_trylock(m)) return;
-#endif
-#line 1459
+	if(!m || !m->initialized)
+		return;
+	/* #77: uncontended fast path -- native trylock succeeds immediately with
+	 * ZERO time_get() syscalls and zero contention telemetry overhead. */
+	if(stripe_mutex_trylock(m))
+		return;
 	thread_g9_lease_dependency();
-	if(m && m->initialized) {
-		tps_note(thread_tps_observe, TPS_ENTER, TPS_MUTEX_WAIT);
-		bool armed = drain_owner();
-		ptime_t start;
-		if(armed) start = time_get();
-		/* ci-1101/37: sample the holder BEFORE blocking; once we hold the
-		 * lock the owner field is ours, so a post-wait read would name US. */
-		uint32_t holder = m->owner;
+	tps_note(thread_tps_observe, TPS_ENTER, TPS_MUTEX_WAIT);
+	/* ci-1101/37 + #77: sample the holder and start clock ONLY on real
+	 * contention and BEFORE blocking (once we hold the lock, owner is us). */
+	uint32_t holder = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
+	ptime_t start = time_get();
 #if CW_TEST_PROFILES
-		ptime_t wait_start = {0};
-		if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
-			wait_start = main_wait_begin();
+	ptime_t wait_start = {0};
+	if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+		wait_start = main_wait_begin();
 #endif
-#line 1468
-		pthread_mutex_lock(&m->native);
+	pthread_mutex_lock(&m->native);
+	ptime_t end = time_get();
 #if CW_TEST_PROFILES
-		if(main_wait_started(wait_start)) main_wait_end(wait_start, "mutex_lock", m, m, holder);
+	if(main_wait_started(wait_start)) main_wait_end(wait_start, "mutex_lock", m, m, holder);
 #endif
-#line 1469
-		m->owner = stripe_thread_id();
-		if(armed) {
-			uint32_t waited = (uint32_t)time_diff_us(start, time_get());
-			s_drain_waits.lock_us += waited;
-			drain_wait_record(waited, m, holder);
-		}
-		tps_note(thread_tps_observe, TPS_LEAVE, TPS_MUTEX_WAIT);
+	uint32_t self = stripe_thread_id();
+	__atomic_store_n(&m->owner, self, __ATOMIC_RELAXED);
+	uint64_t waited64 = time_diff_us(start, end);
+	uint32_t waited = waited64 > UINT32_MAX ? UINT32_MAX : (uint32_t)waited64;
+	if(waited >= THREAD_DRAIN_WAIT_ATTRIB_US)
+		mutex_contention_record(waited, m, holder, self);
+	if(drain_owner()) {
+		s_drain_waits.lock_us += waited;
+		drain_wait_record(waited, m, holder);
 	}
+	tps_note(thread_tps_observe, TPS_LEAVE, TPS_MUTEX_WAIT);
 	/* The contended wait is over; the lease keeps its depth for the hold
 	 * (released by thread_mutex_unlock), the tick wait depth does not. */
 	tick_wait_leave();
@@ -1679,7 +1779,7 @@ void thread_mutex_lock(struct thread_mutex* m) {
 static void thread_mutex_unlock_native(struct thread_mutex* m) {
 	assert(m && m->initialized);
 	if(m && m->initialized) {
-		m->owner = 0; /* release clears the owner; the next waiter names us until here */
+		__atomic_store_n(&m->owner, 0, __ATOMIC_RELAXED); /* release clears the owner; next waiter names us until here */
 		pthread_mutex_unlock(&m->native);
 	}
 }
@@ -1710,7 +1810,9 @@ void thread_cond_wait(struct thread_cond* c, struct thread_mutex* m) {
 			wait_start = main_wait_begin();
 #endif
 #line 1511
+		__atomic_store_n(&m->owner, 0, __ATOMIC_RELAXED);
 		pthread_cond_wait(&c->native, &m->native);
+		__atomic_store_n(&m->owner, stripe_thread_id(), __ATOMIC_RELAXED);
 #if CW_TEST_PROFILES
 		if(main_wait_started(wait_start)) main_wait_end(wait_start, "cond_wait", c, m, 0);
 #endif
@@ -1742,7 +1844,9 @@ bool thread_cond_timedwait(struct thread_cond* c, struct thread_mutex* m,
 			wait_start = main_wait_begin();
 #endif
 #line 1533
+	__atomic_store_n(&m->owner, 0, __ATOMIC_RELAXED);
 	bool signalled = pthread_cond_timedwait(&c->native, &m->native, &deadline) == 0;
+	__atomic_store_n(&m->owner, stripe_thread_id(), __ATOMIC_RELAXED);
 #if CW_TEST_PROFILES
 	if(main_wait_started(wait_start)) main_wait_end(wait_start, "cond_timedwait", c, m, 0);
 #endif
@@ -2178,6 +2282,7 @@ bool thread_mutex_init(struct thread_mutex* m) {
 	m->native = LWP_MUTEX_NULL;
 	m->initialized = LWP_MutexInit(&m->native, false) == 0;
 	m->owner = 0;
+	m->name = NULL;
 	return m->initialized;
 }
 
@@ -2188,45 +2293,42 @@ void thread_mutex_destroy(struct thread_mutex* m) {
 		m->native = LWP_MUTEX_NULL;
 		m->initialized = false;
 		m->owner = 0;
+		m->name = NULL;
 	}
 }
 
 void thread_mutex_lock(struct thread_mutex* m) {
 	assert(m && m->initialized);
-#if CW_TEST_PROFILES
-	/* Only a failed native try-lock needs diagnostic identity/clock work.
-	 * The uncontended telemetry path adds one atomic observer load. */
-	if((s_lease.enabled || __atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
-		&& m && m->initialized && stripe_mutex_trylock(m)) return;
-#else
-#line 1940
-	if(s_lease.enabled && m && m->initialized && stripe_mutex_trylock(m)) return;
-#endif
-#line 1941
+	if(!m || !m->initialized)
+		return;
+	/* #77: uncontended fast path -- native trylock succeeds immediately with
+	 * ZERO time_get() syscalls and zero contention telemetry overhead. */
+	if(stripe_mutex_trylock(m))
+		return;
 	thread_g9_lease_dependency();
-	if(m && m->initialized) {
-		bool armed = drain_owner();
-		ptime_t start;
-		if(armed) start = time_get();
-		/* ci-1101/37: sample the holder BEFORE blocking; see the PC arm. */
-		uint32_t holder = m->owner;
+	/* ci-1101/37 + #77: sample holder and start clock ONLY on real contention
+	 * and BEFORE blocking; see the PC arm. */
+	uint32_t holder = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
+	ptime_t start = time_get();
 #if CW_TEST_PROFILES
-		ptime_t wait_start = {0};
-		if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
-			wait_start = main_wait_begin();
+	ptime_t wait_start = {0};
+	if(__atomic_load_n(&s_main_wait_note, __ATOMIC_RELAXED))
+		wait_start = main_wait_begin();
 #endif
-#line 1948
-		LWP_MutexLock(m->native);
+	LWP_MutexLock(m->native);
+	ptime_t end = time_get();
 #if CW_TEST_PROFILES
-		if(main_wait_started(wait_start)) main_wait_end(wait_start, "mutex_lock", m, m, holder);
+	if(main_wait_started(wait_start)) main_wait_end(wait_start, "mutex_lock", m, m, holder);
 #endif
-#line 1949
-		m->owner = stripe_thread_id();
-		if(armed) {
-			uint32_t waited = (uint32_t)time_diff_us(start, time_get());
-			s_drain_waits.lock_us += waited;
-			drain_wait_record(waited, m, holder);
-		}
+	uint32_t self = stripe_thread_id();
+	__atomic_store_n(&m->owner, self, __ATOMIC_RELAXED);
+	uint64_t waited64 = time_diff_us(start, end);
+	uint32_t waited = waited64 > UINT32_MAX ? UINT32_MAX : (uint32_t)waited64;
+	if(waited >= THREAD_DRAIN_WAIT_ATTRIB_US)
+		mutex_contention_record(waited, m, holder, self);
+	if(drain_owner()) {
+		s_drain_waits.lock_us += waited;
+		drain_wait_record(waited, m, holder);
 	}
 	/* As the PC arm: the wait is over, the lease depth stays for the hold. */
 	tick_wait_leave();
@@ -2236,7 +2338,7 @@ void thread_mutex_lock(struct thread_mutex* m) {
 static void thread_mutex_unlock_native(struct thread_mutex* m) {
 	assert(m && m->initialized);
 	if(m && m->initialized) {
-		m->owner = 0; /* release clears the owner; see the PC arm */
+		__atomic_store_n(&m->owner, 0, __ATOMIC_RELAXED); /* release clears the owner; see the PC arm */
 		LWP_MutexUnlock(m->native);
 	}
 }
@@ -2271,6 +2373,7 @@ void thread_cond_destroy(struct thread_cond* c) {
 // LWP_GetSelf() so wait/signal/broadcast can be attributed to a thread.
 // Separate SD file so it interleaves cleanly with cw_boot_trace/cw_mp_trace
 // without competing for their budgets.
+#ifdef CAVEWII_S53_HUNT_PROBES
 static void cw_cond_trace(const char* label, u32 who, s32 rc) {
 	// ROUND 10 (Sol/codex static review, coordinator-escalated): NO-OP'd.
 	// thread_cond_wait/signal/broadcast are GENERIC primitives -- every
@@ -2287,16 +2390,19 @@ static void cw_cond_trace(const char* label, u32 who, s32 rc) {
 	(void)who;
 	(void)rc;
 }
+#endif
 
 void thread_cond_wait(struct thread_cond* c, struct thread_mutex* m) {
 	assert(c && c->initialized && m && m->initialized);
 	if(c && c->initialized && m && m->initialized) {
+#ifdef CAVEWII_S53_HUNT_PROBES
 		static unsigned wait_budget = 5;
 		bool trace_this = wait_budget > 0;
 		if(trace_this) {
 			wait_budget--;
 			cw_cond_trace("wait_before", LWP_GetSelf(), 0);
 		}
+#endif
 		thread_g9_lease_dependency();
 #if CW_TEST_PROFILES
 		ptime_t wait_start = {0};
@@ -2304,14 +2410,19 @@ void thread_cond_wait(struct thread_cond* c, struct thread_mutex* m) {
 			wait_start = main_wait_begin();
 #endif
 #line 2026
+		__atomic_store_n(&m->owner, 0, __ATOMIC_RELAXED);
 		s32 rc = LWP_CondWait(c->native, m->native);
+		__atomic_store_n(&m->owner, stripe_thread_id(), __ATOMIC_RELAXED);
+		(void)rc;
 #if CW_TEST_PROFILES
 		if(main_wait_started(wait_start)) main_wait_end(wait_start, "cond_wait", c, m, 0);
 #endif
 #line 2027
 		thread_g9_lease_dependency_done();
+#ifdef CAVEWII_S53_HUNT_PROBES
 		if(trace_this)
 			cw_cond_trace("wait_after", LWP_GetSelf(), rc);
+#endif
 	}
 }
 
@@ -2338,7 +2449,9 @@ bool thread_cond_timedwait(struct thread_cond* c, struct thread_mutex* m,
 			wait_start = main_wait_begin();
 #endif
 #line 2050
+	__atomic_store_n(&m->owner, 0, __ATOMIC_RELAXED);
 	bool signalled = LWP_CondTimedWait(c->native, m->native, &reltime) == 0;
+	__atomic_store_n(&m->owner, stripe_thread_id(), __ATOMIC_RELAXED);
 #if CW_TEST_PROFILES
 	if(main_wait_started(wait_start)) main_wait_end(wait_start, "cond_timedwait", c, m, 0);
 #endif
@@ -2350,30 +2463,40 @@ bool thread_cond_timedwait(struct thread_cond* c, struct thread_mutex* m,
 void thread_cond_signal(struct thread_cond* c) {
 	assert(c && c->initialized);
 	if(c && c->initialized) {
+#ifdef CAVEWII_S53_HUNT_PROBES
 		static unsigned signal_budget = 5;
 		bool trace_this = signal_budget > 0;
 		if(trace_this) {
 			signal_budget--;
 			cw_cond_trace("signal_before", LWP_GetSelf(), 0);
 		}
+#endif
 		s32 rc = LWP_CondSignal(c->native);
+		(void)rc;
+#ifdef CAVEWII_S53_HUNT_PROBES
 		if(trace_this)
 			cw_cond_trace("signal_after", LWP_GetSelf(), rc);
+#endif
 	}
 }
 
 void thread_cond_broadcast(struct thread_cond* c) {
 	assert(c && c->initialized);
 	if(c && c->initialized) {
+#ifdef CAVEWII_S53_HUNT_PROBES
 		static unsigned broadcast_budget = 3;
 		bool trace_this = broadcast_budget > 0;
 		if(trace_this) {
 			broadcast_budget--;
 			cw_cond_trace("broadcast_before", LWP_GetSelf(), 0);
 		}
+#endif
 		s32 rc = LWP_CondBroadcast(c->native);
+		(void)rc;
+#ifdef CAVEWII_S53_HUNT_PROBES
 		if(trace_this)
 			cw_cond_trace("broadcast_after", LWP_GetSelf(), rc);
+#endif
 	}
 }
 
@@ -2399,7 +2522,7 @@ bool thread_mutex_try_guard(struct thread_mutex* m, struct thread_mutex_guard* g
 	if(pthread_mutex_trylock(&m->native) != 0) return false;
 #endif
 	guard->held = true;
-	m->owner = stripe_thread_id(); /* ci-1101/37: guard acquire is a hold too */
+	__atomic_store_n(&m->owner, stripe_thread_id(), __ATOMIC_RELAXED); /* ci-1101/37: guard acquire is a hold too */
 	main_hold(true);
 	return true;
 }

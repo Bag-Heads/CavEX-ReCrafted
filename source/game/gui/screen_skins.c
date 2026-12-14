@@ -257,9 +257,14 @@ static bool picker_open(unsigned k, bool solo, unsigned player, int rows) {
 		.focus = {.initialized = true}};
 	if(screen_skins_available()) {
 		m->list = malloc(sizeof(*m->list));
-		char dir[64];
-		if(m->list)
-			player_skin_scan(tex_player_skin_dir(dir, sizeof(dir)), m->list);
+		char dir[128], extra[128];
+		if(m->list) {
+			const char* primary = tex_player_skin_dir(dir, sizeof(dir));
+			const char* alt = tex_player_skin_extra_dir(extra, sizeof(extra));
+			player_skin_scan(primary, m->list);
+			if(alt && alt[0] && strcmp(alt, primary) != 0)
+				player_skin_scan_merge(alt, m->list);
+		}
 	}
 	picker_worn(m, rows);
 	return true;
@@ -612,7 +617,7 @@ static void picker_render(unsigned k, const struct input_player_frame* f,
 		box_lines(bb(l.row[1].x, l.row[1].y, l.row[1].width,
 					 l.row[l.rows - 1].y + l.row[l.rows - 1].height
 						 - l.row[1].y),
-				  "Copy 64 by 32 PNG skins into the skins folder.");
+				  "Put 64 by 32 PNG skins in skins/ or CavEX/skins/.");
 	if(skin_count(m) > l.rows) { /* scroll bar: not a pointer target */
 		solid(l.bar, 0, 0, 0, 120);
 		int bh = l.bar.height * l.rows / skin_count(m);
@@ -636,10 +641,12 @@ static void picker_render(unsigned k, const struct input_player_frame* f,
 			l.box.y + l.box.height * 50 / 112, 0});
 		glm_scale(view, (vec3) {scale, -scale, 1});
 		glm_translate(view, (vec3) {0, 10, 0});
+		gfx_depth_range(0.1F, 0.2F);
 		gfx_write_buffers(true, true, true);
 		render_model_player(view, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL,
 							tex_player_skin(slot));
 		gfx_write_buffers(true, false, false);
+		gfx_depth_range(0.0F, 1.0F);
 		gfx_matrix_modelview(GLM_MAT4_IDENTITY);
 	}
 #endif

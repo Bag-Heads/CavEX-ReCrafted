@@ -49,6 +49,19 @@ static bool pack_zip_name(const char* name) {
 	return ext && !strcasecmp(ext, ".zip");
 }
 
+/* Hide IMPORT-SAFE archived backups ("Beta-1.7.3-old-<digits>") from the pack
+ * list so players don't see duplicate "Beta 1.7.3" rows after re-importing. */
+static bool pack_is_beta_archive(const char* name) {
+	static const char prefix[] = "Beta-1.7.3-old-";
+	const size_t n = sizeof(prefix) - 1;
+	if(strncasecmp(name, prefix, n) != 0 || !name[n])
+		return false;
+	for(const char* p = name + n; *p; p++)
+		if(*p < '0' || *p > '9')
+			return false;
+	return true;
+}
+
 size_t texturepacks_list(const char* dir, string_t* out, size_t max) {
 	if(!dir || !out || max == 0) return 0;
 	DIR* d = opendir(dir);
@@ -57,7 +70,8 @@ size_t texturepacks_list(const char* dir, string_t* out, size_t max) {
 	bool overflow = false;
 	struct dirent* e;
 	while((e = readdir(d))) {
-		if(e->d_name[0] == '.' || !strcmp(e->d_name, "__MACOSX")) continue;
+		if(e->d_name[0] == '.' || !strcmp(e->d_name, "__MACOSX")
+		   || pack_is_beta_archive(e->d_name)) continue;
 		string_t path, name;
 		string_init_printf(path, "%s/%s", dir, e->d_name);
 		string_init_set_str(name, e->d_name);

@@ -86,7 +86,7 @@ ptime_t time_get() {
 }
 
 ptime_t time_add_ms(ptime_t t, unsigned int ms) {
-	return t + TB_TIMER_CLOCK * ms;
+	return t + (uint64_t)TB_TIMER_CLOCK * (uint64_t)ms;
 }
 
 int32_t time_diff_ms(ptime_t f, ptime_t s) {

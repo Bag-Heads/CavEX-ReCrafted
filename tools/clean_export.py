@@ -9,8 +9,26 @@ JSON: "include"/"exclude" globs, "required" paths, "pins" {path: sha256}. The
 DENY_* lists always win. EXPORT_MANIFEST.json is a candidate inventory only,
 never a final or legally cleared release. Nothing is pushed.
 """
-import argparse, fnmatch, hashlib, json, os, subprocess, sys
+import argparse, fnmatch, hashlib, json, os, subprocess, sys, time
 from pathlib import Path
+
+_RENAME_RETRY_DELAYS_S = (0.05, 0.1, 0.15, 0.2, 0.3, 0.45, 0.6)
+
+
+def _rename_with_retry(src, dst):
+    """Bounded retry on transient Windows Defender/indexer folder-rename denials
+    (PermissionError winerror 5 / 32; FLAKES.md row 27). Matches
+    tools/pack_helper/core.py _replace_with_retry (8 tries total)."""
+    for attempt in range(len(_RENAME_RETRY_DELAYS_S) + 1):
+        try:
+            os.rename(src, dst)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            if attempt >= len(_RENAME_RETRY_DELAYS_S):
+                raise
+            time.sleep(_RENAME_RETRY_DELAYS_S[attempt])
 
 MANIFEST = "EXPORT_MANIFEST.json"
 STATUS = "candidate-not-final-not-legally-cleared"
@@ -113,7 +131,7 @@ def export(a):
         (stage / path).parent.mkdir(parents=True, exist_ok=True)
         (stage / path).write_bytes(data)
     (stage / MANIFEST).write_bytes(json.dumps(manifest, indent=1, sort_keys=True).encode() + b"\n")
-    os.rename(stage, dest)
+    _rename_with_retry(stage, dest)
     print("clean_export: exported %d files from %s to %s" % (len(files), commit, dest))
 
 def verify(a):

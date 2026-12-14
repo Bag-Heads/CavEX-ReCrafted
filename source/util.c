@@ -176,7 +176,10 @@ static const char* const s_storage_files[][2] = {
 const char* storage_choose_root(const char* argv0, bool sd_ready, bool usb_ready) {
 	if(argv0 && strncmp(argv0, "sd:/", 4) == 0)
 		return "sd:";
-	if(argv0 && strncmp(argv0, "usb:/", 5) == 0)
+	if(argv0
+	   && (strncmp(argv0, "usb:/", 5) == 0
+		   || strncmp(argv0, "usb0:/", 6) == 0
+		   || strncmp(argv0, "usb1:/", 6) == 0))
 		return "usb:";
 	return sd_ready ? "sd:" : usb_ready ? "usb:" : NULL;
 }
@@ -212,7 +215,8 @@ bool storage_launch_directory(const char* argv0, char* buf, size_t buf_len) {
 	if(explicit_root) {
 		if(strcmp(explicit_root, storage_root()) != 0)
 			return false;
-		path += strlen(explicit_root);
+		const char* colon = strchr(path, ':');
+		path = colon ? colon + 1 : path + strlen(explicit_root);
 	} else if(path && strchr(path, ':')) {
 		/* Unrecognized device prefixes retain the fallback-root policy. */
 		path = NULL;

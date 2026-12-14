@@ -474,6 +474,17 @@ PROFILES = {
     # regrowth and reports the allocator CPU/lock cost ("pac").
     "split_regrow_8m": {"duration": 360, "min_hb": 300, "expect_dump": False,
                         "scenario": "split_regrow"},
+    # Milestone 3 multi-dimension extreme separation stress profiles (240 s
+    # measured on readiness epoch, real Beta 1.7.3 terrain, seed 12345).
+    # Thresholds tightened per docs/audit_2026-12-04.md §2 & maintainer ruling
+    # 2026-12-05 (matching real-Wii 240 s reach: 929 OW / 298 Nether / 133+168 dual).
+    "split_sep_ow_6m": {"duration": 240, "min_hb": 200, "expect_dump": False,
+                        "scenario": "split_sep_ow", "min_sep_blocks": 800},
+    "split_sep_nether_6m": {"duration": 240, "min_hb": 200, "expect_dump": False,
+                            "scenario": "split_sep_nether", "min_sep_blocks": 250},
+    "split_sep_dual_6m": {"duration": 240, "min_hb": 200, "expect_dump": False,
+                          "scenario": "split_sep_dual",
+                          "min_p0_travel": 100, "min_p1_travel": 120},
 }
 
 
@@ -484,9 +495,13 @@ PROFILES = {
 # Every profile that carries the two-anchor evidence shape. The certifying
 # ones measure six minutes on the readiness epoch; the 2m smoke has its own
 # completion check (AnchorEvidence.complete_error).
+SPLIT_SEP_PROFILES = ("split_sep_ow_6m", "split_sep_nether_6m",
+                      "split_sep_dual_6m")
 SPLIT_PROFILES = ("split_anchor_6m", "split_play_2m", "split_play_8m",
                   "split_actions_6m", "split_recovery_6m",
-                  "split_portal_quit_4m", "split_dims_6m", "split_regrow_8m")
+                  "split_portal_quit_4m", "split_dims_6m", "split_regrow_8m",
+                  "split_sep_ow_6m", "split_sep_nether_6m",
+                  "split_sep_dual_6m")
 # PERF-STALL (2026-11-13): consecutive measured heartbeats (~1 Hz) with a
 # frozen LOCAL server_time before a run FAILs server_time_stalled. PASS tapes
 # top out at 10 (pause-menu save); b41_ps froze for 182. Only heartbeats that
@@ -514,14 +529,17 @@ SPLIT_CERTIFYING = ("split_anchor_6m", "split_play_8m", "split_actions_6m",
 # Guest-body profiles: two REAL bodies, so both anchors must reach installed
 # readiness even though anchor_sep (the synthetic offset) is 0.
 SPLIT_GUEST = ("split_play_2m", "split_play_8m", "split_actions_6m",
-               "split_recovery_6m", "split_portal_quit_4m", "split_dims_6m")
+               "split_recovery_6m", "split_portal_quit_4m", "split_dims_6m",
+               "split_sep_ow_6m", "split_sep_nether_6m", "split_sep_dual_6m")
 # Installed-readiness budget in heartbeats (~1 s each) per profile.
 # split_recovery_6m takes the same 120 s as its guest-body siblings: its P0
 # phase timeout is 90 s from world-loaded (contract section 8) and installed
 # readiness (three settled anchor heartbeats) can only lag that.
 SPLIT_READY_BUDGET = {"split_play_2m": 90, "split_play_8m": 120,
                       "split_actions_6m": 120, "split_recovery_6m": 120,
-                      "split_portal_quit_4m": 120, "split_dims_6m": 120}
+                      "split_portal_quit_4m": 120, "split_dims_6m": 120,
+                      "split_sep_ow_6m": 120, "split_sep_nether_6m": 120,
+                      "split_sep_dual_6m": 120}
 # S1-d (mp-split-0912/68). The ONE profile that judges per-owner AGENCY rather
 # than residency, and the wire order of the two act arrays the device emits.
 SPLIT_ACTION_PROFILE = "split_actions_6m"
@@ -2690,7 +2708,18 @@ class AnchorEvidence:
                 self.error = "anchor fault boundary changed or counters disagree"
             if any(run):
                 self.error = "allocation failure, spill or truncation in measured window"
-            if (hb.get("near_radius"), hb.get("far_view_distance"), hb.get("far_storage")) != (2, 6, 0):
+            if self.profile in SPLIT_SEP_PROFILES:
+                nr = hb.get("near_radius")
+                fd = hb.get("far_view_distance")
+                fs = hb.get("far_storage")
+                if (type(nr) is not int or nr < 2
+                        or type(fd) is not int or fd < 0
+                        or type(fs) is not int or fs not in (0, 1)):
+                    self.error = (
+                        "split_sep hardware protocol requires valid "
+                        "near_radius>=2, far_view_distance>=0, far_storage in {0,1}"
+                    )
+            elif (hb.get("near_radius"), hb.get("far_view_distance"), hb.get("far_storage")) != (2, 6, 0):
                 self.error = "split anchor hardware protocol requires near2/far6 voxel"
             if self.first_tick is None:
                 # A guest-body profile has TWO real bodies even with the
@@ -2795,6 +2824,9 @@ class AnchorEvidence:
             # apply exactly as they do to every other split profile; what
             # certifies the run is RecoveryEvidence.complete_error() below.
             pass
+        elif self.profile in SPLIT_SEP_PROFILES:
+            if self.last.get("anchor_ms", 0) < 240000:
+                return "need at least 240 measured seconds after installed readiness"
         elif self.last.get("anchor_ms", 0) < 360000:
             return "need six measured minutes after installed readiness"
         # Completion is checked on unresolved debt at the end, including
@@ -2865,6 +2897,136 @@ class AnchorEvidence:
                                   if self.profile == SPLIT_ACTION_PROFILE
                                   else None),
                 "last_death_cause": self.last.get("anchor_death_cause")}
+
+
+class SplitSepEvidence:
+    """Milestone 3 multi-dimension extreme separation stress evidence."""
+
+    def __init__(self, profile: str):
+        self.profile = profile
+        self.beats = 0
+        self.max_sep_blocks = -1
+        self.max_p0_travel = 0
+        self.max_p1_travel = 0
+        self.max_p0_travel_ow = 0
+        self.max_p1_travel_nether = 0
+        self.both_ow_seen = False
+        self.both_nether_seen = False
+        self.dual_dim_seen = False
+        self.cap_waits = 0
+        self.carve_min: int | None = None
+        self.mem1_min: int | None = None
+        self.max_oom = 0
+        self.fps_values: list[float] = []
+        self.tps_values: list[float] = []
+        self.last_p0_dim: int | None = None
+        self.last_p1_dim: int | None = None
+
+    def note_heartbeat(self, hb: dict) -> None:
+        if "sep_blocks" not in hb:
+            return
+        self.beats += 1
+        sep = hb.get("sep_blocks")
+        p0_dim = hb.get("p0_dim")
+        p1_dim = hb.get("p1_dim")
+        p0_tr = hb.get("p0_travel")
+        p1_tr = hb.get("p1_travel")
+        sep_dim_ok = (
+            (self.profile == "split_sep_ow_6m" and p0_dim == 0 and p1_dim == 0)
+            or (self.profile == "split_sep_nether_6m" and p0_dim == -1 and p1_dim == -1)
+            or (self.profile not in ("split_sep_ow_6m", "split_sep_nether_6m"))
+        )
+        if sep_dim_ok and type(sep) is int and sep > self.max_sep_blocks:
+            self.max_sep_blocks = sep
+        if type(p0_dim) is int:
+            self.last_p0_dim = p0_dim
+        if type(p1_dim) is int:
+            self.last_p1_dim = p1_dim
+        if type(p0_tr) is int and p0_tr > self.max_p0_travel:
+            self.max_p0_travel = p0_tr
+        if type(p1_tr) is int and p1_tr > self.max_p1_travel:
+            self.max_p1_travel = p1_tr
+        if p0_dim == 0 and p1_dim == 0:
+            self.both_ow_seen = True
+        if p0_dim == -1 and p1_dim == -1:
+            self.both_nether_seen = True
+        if p0_dim == 0 and p1_dim == -1:
+            self.dual_dim_seen = True
+            if type(p0_tr) is int and p0_tr > self.max_p0_travel_ow:
+                self.max_p0_travel_ow = p0_tr
+            if type(p1_tr) is int and p1_tr > self.max_p1_travel_nether:
+                self.max_p1_travel_nether = p1_tr
+        waits = hb.get("budget_waits")
+        if type(waits) is int and waits > self.cap_waits:
+            self.cap_waits = waits
+        carve = hb.get("mem2_carve_free_kb")
+        if type(carve) is int and carve >= 0:
+            self.carve_min = carve if self.carve_min is None else min(self.carve_min, carve)
+        mem1 = hb.get("mem1_free_kb")
+        if type(mem1) is int and mem1 >= 0:
+            self.mem1_min = mem1 if self.mem1_min is None else min(self.mem1_min, mem1)
+        oom = hb.get("oom")
+        if type(oom) is int and oom > self.max_oom:
+            self.max_oom = oom
+        fps = hb.get("wf", hb.get("fps"))
+        if isinstance(fps, (int, float)) and fps > 0:
+            self.fps_values.append(float(fps))
+        tps = hb.get("actual_tps")
+        if isinstance(tps, (int, float)) and tps > 0:
+            self.tps_values.append(float(tps))
+
+    def complete_error(self) -> str | None:
+        if self.beats == 0:
+            return "no separation telemetry received (sep_blocks missing)"
+        if self.max_oom > 0:
+            return f"OOM observed during separation stress (oom={self.max_oom})"
+        if self.profile == "split_sep_ow_6m":
+            if not self.both_ow_seen:
+                return "Overworld two-player views never observed together"
+            need = int(PROFILES["split_sep_ow_6m"].get("min_sep_blocks", 800))
+            if self.max_sep_blocks < need:
+                return (f"max_sep_blocks {self.max_sep_blocks} < {need} required "
+                        f"(p0_travel={self.max_p0_travel}, p1_travel={self.max_p1_travel})")
+        elif self.profile == "split_sep_nether_6m":
+            if not self.both_nether_seen:
+                return (f"both players never observed in Nether together "
+                        f"(last dims p0={self.last_p0_dim}, p1={self.last_p1_dim})")
+            need = int(PROFILES["split_sep_nether_6m"].get("min_sep_blocks", 250))
+            if self.max_sep_blocks < need:
+                return (f"Nether max_sep_blocks {self.max_sep_blocks} < {need} required "
+                        f"(p0_travel={self.max_p0_travel}, p1_travel={self.max_p1_travel})")
+        elif self.profile == "split_sep_dual_6m":
+            if not self.dual_dim_seen:
+                return (f"dual-dimension (P0 OW, P1 Nether) never observed "
+                        f"(last dims p0={self.last_p0_dim}, p1={self.last_p1_dim})")
+            need_p0 = int(PROFILES["split_sep_dual_6m"].get("min_p0_travel", 100))
+            need_p1 = int(PROFILES["split_sep_dual_6m"].get("min_p1_travel", 120))
+            if self.max_p0_travel_ow < need_p0:
+                return f"Overworld p0_travel {self.max_p0_travel_ow} < {need_p0} required"
+            if self.max_p1_travel_nether < need_p1:
+                return f"Nether p1_travel {self.max_p1_travel_nether} < {need_p1} required"
+        return None
+
+    def summary(self) -> dict:
+        return {
+            "beats": self.beats,
+            "max_sep_blocks": self.max_sep_blocks,
+            "p0_travel": self.max_p0_travel,
+            "p1_travel": self.max_p1_travel,
+            "p0_travel_ow": self.max_p0_travel_ow,
+            "p1_travel_nether": self.max_p1_travel_nether,
+            "both_ow_seen": self.both_ow_seen,
+            "both_nether_seen": self.both_nether_seen,
+            "dual_dim_seen": self.dual_dim_seen,
+            "cap_waits": self.cap_waits,
+            "carve_min": self.carve_min,
+            "mem1_min": self.mem1_min,
+            "max_oom": self.max_oom,
+            "fps_min": round(min(self.fps_values), 2) if self.fps_values else None,
+            "fps_mean": round(sum(self.fps_values) / len(self.fps_values), 2) if self.fps_values else None,
+            "tps_min": round(min(self.tps_values), 2) if self.tps_values else None,
+            "tps_mean": round(sum(self.tps_values) / len(self.tps_values), 2) if self.tps_values else None,
+        }
 
 
 PORTAL_QUIT_PROFILE = "split_portal_quit_4m"
@@ -9685,9 +9847,420 @@ class CollectorWriter:
                 self._error(TimeoutError("collector writer drain timed out"))
 
 
+def _nearest_rank_percentile(values: list[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, min(len(ordered), math.ceil((pct / 100.0) * len(ordered))))
+    return round(ordered[rank - 1], 2)
+
+
+# Non-world scenarios exempt from the fail-fast world_loaded engagement guard.
+_STRESS_NON_WORLD_SCENARIOS = frozenset({
+    "world_copy_convert", "menus", "save_migrate", "pool_selftest",
+})
+
+
+class StressHealthTracker:
+    """Player-experience & memory-health scorecard for every Wii test run.
+
+    Tracks the metrics players actually feel (MEM1/MEM2 headroom, largest
+    contiguous free block for fragmentation detection, longest freeze, post-10s
+    frame time p95/p99, connected play ratio, save failures, OOMs, and
+    split-dimension admission refusals) without altering any existing verdict
+    unless the caller explicitly arms the opt-in stress threshold CLI flags.
+    """
+
+    def __init__(self) -> None:
+        self.mem1_free_min_kb: int | None = None
+        self.mem1_largest_free_min_kb: int | None = None
+        self.arena1_free_min_kb: int | None = None
+        self.mem2_carve_free_min_kb: int | None = None
+        self.mem2_carve_largest_min_kb: int | None = None
+        self.longest_freeze_ms: float | None = None
+        self.longest_freeze_source: str | None = None
+        self.first_hb_up_ms: int | None = None
+        self.last_hb_up_ms: int | None = None
+        self.first_world_loaded_up_ms: int | None = None
+        self.first_world_loaded_beat: int | None = None
+        self.total_beats: int = 0
+        self.world_loaded_beats: int = 0
+        self.post_load_beats: int = 0
+        self.post_load_connected_beats: int = 0
+        self._prev_perf_frames: int | None = None
+        self._prev_perf_duration_us: int | None = None
+        self._prev_perf_max_us: int | None = None
+        self.post_load_frame_ms: list[float] = []
+        self.post_load_frame_max_ms: float | None = None
+        self.admit_diag_count: int = 0
+        self.admit_refusal_count: int = 0
+        self.first_admit_refusal: dict | None = None
+        self.shell_fallback_max: int = 0
+        self.split_dims_activity_seen: bool = False
+        self.worst_tick_count: int = 0
+        self.worst_tick: dict | None = None
+
+    def _note_freeze(self, ms: float | None, source: str) -> None:
+        if ms is None or not math.isfinite(ms) or ms < 0:
+            return
+        ms_r = round(float(ms), 2)
+        if self.longest_freeze_ms is None or ms_r > self.longest_freeze_ms:
+            self.longest_freeze_ms = ms_r
+            self.longest_freeze_source = source
+
+    @staticmethod
+    def _nonneg_int(val) -> int | None:
+        if type(val) is int and val >= 0:
+            return val
+        return None
+
+    def note_mem1_holes(self, event: dict) -> None:
+        shell = event.get("shell")
+        if isinstance(shell, list) and len(shell) >= 4:
+            fb = self._nonneg_int(shell[3])
+            if fb is not None:
+                self.shell_fallback_max = max(self.shell_fallback_max, fb)
+        valid = event.get("valid")
+        if valid not in (1, True):
+            return
+        candidates: list[int] = []
+        top = event.get("top")
+        if isinstance(top, list) and len(top) >= 2:
+            tb = self._nonneg_int(top[1])
+            if tb is not None:
+                candidates.append(tb)
+        big = event.get("big")
+        if isinstance(big, list):
+            for entry in big:
+                if isinstance(entry, list) and len(entry) >= 2:
+                    bb = self._nonneg_int(entry[1])
+                    if bb is not None:
+                        candidates.append(bb)
+        if candidates:
+            largest_kb = max(candidates) // 1024
+            self.mem1_largest_free_min_kb = (
+                largest_kb if self.mem1_largest_free_min_kb is None
+                else min(self.mem1_largest_free_min_kb, largest_kb))
+
+    def note_admit_diag(self, event: dict) -> None:
+        self.admit_diag_count += 1
+        self.split_dims_activity_seen = True
+        a1 = self._nonneg_int(event.get("arena1_free_bytes"))
+        if a1 is not None:
+            a1_kb = a1 // 1024
+            self.arena1_free_min_kb = (
+                a1_kb if self.arena1_free_min_kb is None
+                else min(self.arena1_free_min_kb, a1_kb))
+        pool = event.get("shell_pool")
+        if isinstance(pool, list) and len(pool) >= 4:
+            fb = self._nonneg_int(pool[3])
+            if fb is not None:
+                self.shell_fallback_max = max(self.shell_fallback_max, fb)
+        res = event.get("result")
+        if isinstance(res, str) and res and res != "ok":
+            self.admit_refusal_count += 1
+            if self.first_admit_refusal is None:
+                self.first_admit_refusal = {
+                    k: event.get(k) for k in (
+                        "seq", "up_ms", "op", "actor", "from_dim", "to_dim",
+                        "branch", "result", "arena1_free_bytes",
+                        "requested_bytes", "charged_mem1_bytes")
+                }
+
+    def note_worst_tick(self, event: dict) -> None:
+        self.worst_tick_count += 1
+        tick_us = self._nonneg_int(event.get("tick_us"))
+        wt_us = self._nonneg_int(event.get("wt_us"))
+        score = tick_us if tick_us is not None else wt_us
+        if score is None:
+            return
+        if isinstance(self.worst_tick, dict):
+            prev_t = self._nonneg_int(self.worst_tick.get("tick_us"))
+            prev_w = self._nonneg_int(self.worst_tick.get("wt_us"))
+            prev_score = prev_t if prev_t is not None else (prev_w if prev_w is not None else -1)
+        else:
+            prev_score = -1
+        if score >= prev_score:
+            self.worst_tick = {
+                k: event.get(k) for k in (
+                    "seq", "tick", "dim", "flags", "tick_us", "rt_us", "wt_us",
+                    "drain", "trial", "ckpt", "io_wait", "send_wait", "disk_wait")
+                if k in event
+            }
+
+    def note_heartbeat(self, event: dict, hb_count: int, gap: dict | None) -> None:
+        self.total_beats += 1
+        up_ms = self._nonneg_int(event.get("up_ms"))
+        if up_ms is not None:
+            if self.first_hb_up_ms is None:
+                self.first_hb_up_ms = up_ms
+            self.last_hb_up_ms = up_ms
+
+        mem1_kb = self._nonneg_int(event.get("mem1_free_kb"))
+        if mem1_kb is not None:
+            self.mem1_free_min_kb = (
+                mem1_kb if self.mem1_free_min_kb is None
+                else min(self.mem1_free_min_kb, mem1_kb))
+
+        mem2_kb = self._nonneg_int(event.get("mem2_carve_free_kb"))
+        if mem2_kb is not None:
+            self.mem2_carve_free_min_kb = (
+                mem2_kb if self.mem2_carve_free_min_kb is None
+                else min(self.mem2_carve_free_min_kb, mem2_kb))
+
+        if event.get("mem2_carve_largest_valid") is True:
+            largest_b = self._nonneg_int(
+                event.get("mem2_carve_largest_allocatable_bytes"))
+            if largest_b is not None:
+                largest_kb = largest_b // 1024
+                self.mem2_carve_largest_min_kb = (
+                    largest_kb if self.mem2_carve_largest_min_kb is None
+                    else min(self.mem2_carve_largest_min_kb, largest_kb))
+
+        # Track split-dimension activity even if admit_diag arrived later or was dropped.
+        if (event.get("dims_active") is True
+                or (self._nonneg_int(event.get("dims_active")) or 0) > 1):
+            self.split_dims_activity_seen = True
+        elif (self._nonneg_int(event.get("host_commits")) or 0) > 0:
+            self.split_dims_activity_seen = True
+        elif (self._nonneg_int(event.get("guest_commits")) or 0) > 0:
+            self.split_dims_activity_seen = True
+        elif event.get("srv_dim_host") == -1 or event.get("srv_dim_guest") == -1:
+            self.split_dims_activity_seen = True
+
+        # Track longest freeze from device watchdog max gap and missing-beat gaps.
+        wd_gap = self._nonneg_int(event.get("wd_hb_gap_max_ms"))
+        if wd_gap is not None and wd_gap > 0:
+            self._note_freeze(float(wd_gap), "wd_hb_gap_max_ms")
+        if gap is not None:
+            missing = gap.get("missing_ticks")
+            if isinstance(missing, list) and missing:
+                self._note_freeze(float(len(missing) * 1000), "telemetry_gap")
+
+        loaded = bool(event.get("world_loaded"))
+        mp_end = str(event.get("mp_end_reason") or "")
+        if loaded:
+            self.world_loaded_beats += 1
+            if self.first_world_loaded_beat is None:
+                self.first_world_loaded_beat = hb_count
+                self.first_world_loaded_up_ms = up_ms
+        if self.first_world_loaded_beat is not None:
+            self.post_load_beats += 1
+            if loaded and not mp_end:
+                self.post_load_connected_beats += 1
+
+        # Post-10s frame-time stats (skip first 10 s after initial world load,
+        # honoring the 2026-10-31 ruling so initial chunk burst does not skew
+        # steady gameplay feel).
+        post_10s = False
+        if self.first_world_loaded_beat is not None:
+            if (self.first_world_loaded_up_ms is not None
+                    and up_ms is not None
+                    and up_ms >= self.first_world_loaded_up_ms):
+                post_10s = (up_ms - self.first_world_loaded_up_ms) >= 10000
+            else:
+                post_10s = (hb_count - self.first_world_loaded_beat) >= 10
+
+        pf = self._nonneg_int(event.get("perf_frames"))
+        pd = self._nonneg_int(event.get("perf_duration_us"))
+        pm = self._nonneg_int(event.get("perf_max_us"))
+        interval_avg_ms: float | None = None
+        if pf is not None and pd is not None:
+            if (self._prev_perf_frames is not None
+                    and self._prev_perf_duration_us is not None
+                    and pf > self._prev_perf_frames
+                    and pd > self._prev_perf_duration_us):
+                df = pf - self._prev_perf_frames
+                dd = pd - self._prev_perf_duration_us
+                interval_avg_ms = (dd / df) / 1000.0
+            self._prev_perf_frames = pf
+            self._prev_perf_duration_us = pd
+        if interval_avg_ms is None:
+            fps = event.get("fps")
+            if type(fps) in (int, float) and math.isfinite(fps) and fps > 0:
+                interval_avg_ms = 1000.0 / float(fps)
+
+        if post_10s and loaded:
+            if interval_avg_ms is not None and math.isfinite(interval_avg_ms):
+                self.post_load_frame_ms.append(interval_avg_ms)
+            if pm is not None and pm > 0:
+                # Only attribute perf_max_us to post-10s when it increased after
+                # the 10 s warmup (perf_max_us is cumulative from boot).
+                if self._prev_perf_max_us is None or pm > self._prev_perf_max_us:
+                    pm_ms = round(pm / 1000.0, 2)
+                    if (self.post_load_frame_max_ms is None
+                            or pm_ms > self.post_load_frame_max_ms):
+                        self.post_load_frame_max_ms = pm_ms
+                    self._note_freeze(pm_ms, "perf_max_us")
+            elif interval_avg_ms is not None:
+                im_ms = round(interval_avg_ms, 2)
+                if (self.post_load_frame_max_ms is None
+                        or im_ms > self.post_load_frame_max_ms):
+                    self.post_load_frame_max_ms = im_ms
+        if pm is not None:
+            self._prev_perf_max_us = (
+                pm if self._prev_perf_max_us is None
+                else max(self._prev_perf_max_us, pm))
+
+    def connected_ratio(self) -> float | None:
+        if self.post_load_beats > 0:
+            return round(self.post_load_connected_beats / self.post_load_beats, 4)
+        if self.total_beats > 0:
+            return 0.0
+        return None
+
+    def engage_error(self, args: argparse.Namespace, profile_name: str,
+                     profile_cfg: dict, world_loaded_seen: bool,
+                     hb_count: int, live_elapsed_s: float) -> tuple[str, str] | None:
+        limit_s = int(getattr(args, "fail_fast_engage_s", 0) or 0)
+        if limit_s <= 0 or hb_count <= 0:
+            return None
+        if profile_cfg.get("expect_dump"):
+            return None
+        scenario = profile_cfg.get("scenario")
+        if scenario is None or scenario in _STRESS_NON_WORLD_SCENARIOS:
+            return None
+        if (self.first_hb_up_ms is not None and self.last_hb_up_ms is not None
+                and self.last_hb_up_ms >= self.first_hb_up_ms):
+            elapsed = max(live_elapsed_s,
+                          (self.last_hb_up_ms - self.first_hb_up_ms) / 1000.0)
+        else:
+            elapsed = max(live_elapsed_s, float(hb_count))
+        if elapsed < float(limit_s):
+            return None
+        if profile_name == "split_dims_6m":
+            if not self.split_dims_activity_seen:
+                return (
+                    f"fail-fast: split_dims_6m saw no admit_diag or dimension "
+                    f"transfer activity within {limit_s}s ({hb_count} heartbeats; "
+                    f"broken route/setup -- aborting early)",
+                    "setup_not_engaged",
+                )
+            return None
+        if not world_loaded_seen:
+            return (
+                f"fail-fast: world never loaded within {limit_s}s of first "
+                f"heartbeat ({hb_count} heartbeats; broken setup/autoload/server "
+                f"-- aborting early)",
+                "setup_not_engaged",
+            )
+        return None
+
+    def threshold_error(self, args: argparse.Namespace,
+                        save_fail_seen: int | None) -> tuple[str, str] | None:
+        # Audit 2026-12-04 §1.3: every armed stress gate fails closed when its
+        # telemetry metric is absent (None) instead of silently passing.
+        min_m1 = int(getattr(args, "min_mem1_free_kb", 0) or 0)
+        if min_m1 > 0:
+            if self.mem1_free_min_kb is None:
+                return (
+                    f"stress gate: MEM1 free metric missing from telemetry "
+                    f"(minimum required {min_m1} KB)",
+                    "stress_mem1_missing",
+                )
+            if self.mem1_free_min_kb < min_m1:
+                return (
+                    f"stress gate: MEM1 free dropped to {self.mem1_free_min_kb} KB "
+                    f"(minimum required {min_m1} KB)",
+                    "stress_mem1_low",
+                )
+        min_m2_lg = int(getattr(args, "min_mem2_largest_kb", 0) or 0)
+        if min_m2_lg > 0:
+            if self.mem2_carve_largest_min_kb is None:
+                return (
+                    f"stress gate: MEM2 largest free block metric missing from "
+                    f"telemetry (minimum required {min_m2_lg} KB)",
+                    "stress_mem2_missing",
+                )
+            if self.mem2_carve_largest_min_kb < min_m2_lg:
+                return (
+                    f"stress gate: MEM2 largest free block dropped to "
+                    f"{self.mem2_carve_largest_min_kb} KB (minimum required "
+                    f"{min_m2_lg} KB; heap fragmentation collapse)",
+                    "stress_mem2_fragmented",
+                )
+        max_frz = int(getattr(args, "max_freeze_ms", 0) or 0)
+        if max_frz > 0:
+            if self.longest_freeze_ms is None:
+                return (
+                    f"stress gate: longest freeze metric missing from telemetry "
+                    f"(limit {max_frz} ms)",
+                    "stress_freeze_missing",
+                )
+            if self.longest_freeze_ms > max_frz:
+                return (
+                    f"stress gate: longest freeze reached {self.longest_freeze_ms} ms "
+                    f"(source={self.longest_freeze_source}, limit {max_frz} ms)",
+                    "stress_freeze_exceeded",
+                )
+        raw_sf = getattr(args, "max_save_fails", -1)
+        max_sf = -1 if raw_sf is None else int(raw_sf)
+        if max_sf >= 0:
+            if save_fail_seen is None:
+                return (
+                    f"stress gate: chunk save failure metric (save_fail_n) "
+                    f"missing from telemetry (limit {max_sf})",
+                    "stress_save_fail_missing",
+                )
+            if save_fail_seen > max_sf:
+                return (
+                    f"stress gate: chunk save failures reached {save_fail_seen} "
+                    f"(limit {max_sf})",
+                    "stress_save_failed",
+                )
+        min_conn = float(getattr(args, "min_connected_ratio", 0.0) or 0.0)
+        ratio = self.connected_ratio()
+        if min_conn > 0.0:
+            if ratio is None:
+                return (
+                    f"stress gate: connected ratio metric missing from telemetry "
+                    f"(minimum required {min_conn:.4f})",
+                    "stress_connected_missing",
+                )
+            if ratio < min_conn:
+                return (
+                    f"stress gate: connected world-loaded ratio {ratio:.4f} "
+                    f"({self.post_load_connected_beats}/{self.post_load_beats} post-load "
+                    f"beats) below minimum {min_conn:.4f}",
+                    "stress_connected_ratio_low",
+                )
+        return None
+
+    def summary(self, max_oom: int, max_trunc: int, save_fail_seen: int,
+                telemetry_gaps: list[dict]) -> dict:
+        return {
+            "mem1_free_min_kb": self.mem1_free_min_kb,
+            "mem1_largest_free_min_kb": self.mem1_largest_free_min_kb,
+            "arena1_free_min_kb": self.arena1_free_min_kb,
+            "mem2_carve_free_min_kb": self.mem2_carve_free_min_kb,
+            "mem2_carve_largest_min_kb": self.mem2_carve_largest_min_kb,
+            "longest_freeze_ms": self.longest_freeze_ms,
+            "longest_freeze_source": self.longest_freeze_source,
+            "post_load_frame_p95_ms": _nearest_rank_percentile(self.post_load_frame_ms, 95.0),
+            "post_load_frame_p99_ms": _nearest_rank_percentile(self.post_load_frame_ms, 99.0),
+            "post_load_frame_max_ms": self.post_load_frame_max_ms,
+            "post_load_samples": len(self.post_load_frame_ms),
+            "connected_ratio": self.connected_ratio(),
+            "world_loaded_beats": self.world_loaded_beats,
+            "total_beats": self.total_beats,
+            "oom_max": max_oom,
+            "mesh_trunc_max": max_trunc,
+            "save_fail_max": save_fail_seen,
+            "shell_fallback_max": self.shell_fallback_max,
+            "admit_diag_count": self.admit_diag_count,
+            "admit_refusal_count": self.admit_refusal_count,
+            "first_admit_refusal": self.first_admit_refusal,
+            "split_dims_activity_seen": self.split_dims_activity_seen,
+            "worst_tick_count": self.worst_tick_count,
+            "worst_tick": self.worst_tick,
+            "telemetry_gap_count": len(telemetry_gaps),
+        }
+
+
 class Collector:
     def __init__(self, args: argparse.Namespace):
         self.args = args
+        self.stress_health = StressHealthTracker()
         self.vehicle_pc_replay = bool(getattr(args, "vehicle_pc_replay", False))
         self.vehicle_pc_source_path = None
         self.vehicle_pc_source_sha256 = None
@@ -9737,6 +10310,7 @@ class Collector:
         # H5 (Opus H4 nit): the counter counts from BOOT, so it starts at 0
         # here and a failure before the first heartbeat warns on that beat.
         self.save_fail_seen = 0
+        self.save_fail_metric_seen = False
         self.save_fail_warnings: list[str] = []
         # world_copy_convert (T16a): the wcc_* observer lines, as received.
         self.wcc_rows: list[dict] = []
@@ -10103,6 +10677,7 @@ class Collector:
             if _pk_cut and _pk_res else None)
         self.new_player = NewPlayerEvidence(args.run_id, getattr(args, "cw_npj", None))
         self.regrow = RegrowEvidence()
+        self.split_sep = SplitSepEvidence(self.args.profile)
         # mp_chat_login_3m's marker stream + server receipt (the B1c contract).
         # Constructed for every profile for the same reason as `recovery` above
         # -- write_result/_finish_normal never have to guard on its existence;
@@ -10321,10 +10896,11 @@ class Collector:
 
     def note_save_failures(self, hb: dict) -> None:
         """Warn (never fail) when the heartbeat's chunk-save failure counter rises."""
-        try:
-            n = int(hb.get("save_fail_n"))
-        except (TypeError, ValueError):
+        raw = hb.get("save_fail_n")
+        if type(raw) is not int or raw < 0:
             return
+        n = raw
+        self.save_fail_metric_seen = True
         if n > self.save_fail_seen:
             line = (f"save_fail_n rose {self.save_fail_seen}->{n} at tick "
                     f"{hb.get('tick')} (stage={hb.get('save_fail_stage')} "
@@ -10332,7 +10908,7 @@ class Collector:
                     "warning only; a chunk save failed during this run")
             self.save_fail_warnings.append(line)
             self.log(f"[WARN] {line}", flush=True)
-        self.save_fail_seen = n
+            self.save_fail_seen = n
 
     def _note_tnt_evidence(self, beat: dict) -> str | None:
         keys = ("tnt_valid", "tnt_st", "tnt_bits", "tnt_primed_left",
@@ -11000,6 +11576,7 @@ class Collector:
         if kind == "map_overbudget":
             return  # Journaled above; diagnostic only, no grading or liveness.
         if kind == "mem1_holes":
+            self.stress_health.note_mem1_holes(event)
             return  # MEM1HOLES: journaled above; diagnostic only, never graded.
         if kind == "travel_present":
             # TRAVEL-FIX: journaled above; the verdict copy is diagnostic only,
@@ -11009,6 +11586,8 @@ class Collector:
             return
         if kind in ("admit_diag", "screen_diag", "ride_refuse", "vehicle_diag",
                     "travel_checkpoint", "main_wait", "respawn_timing"):
+            if kind == "admit_diag":
+                self.stress_health.note_admit_diag(event)
             # RESPAWN-TIMING: respawn_timing (press -> READY -> alive) too.
             # C42: admission decisions / open screens; journaled above,
             # diagnostic only: never graded, never refreshes liveness.
@@ -11104,6 +11683,9 @@ class Collector:
             return
         if kind == "service_observer":
             self.note_service_observer(event)
+            return
+        if kind == "g9_worst_tick":
+            self.stress_health.note_worst_tick(event)
             return
         if kind == "g9_cpu":
             self.g9_cpu.note(event)
@@ -11393,6 +11975,8 @@ class Collector:
                 self.anchor.note(event)
             if self.args.profile == REGROW_PROFILE:
                 self.regrow.note_heartbeat(event)
+            if self.args.profile in SPLIT_SEP_PROFILES:
+                self.split_sep.note_heartbeat(event)
             # Retro 1 corrective action (2026-09-13): five real-Wii
             # mp_lan_walk_10m runs graded PASS while the player died at spawn
             # behind the loading screen (player_health 160 -> 0 by tick 12);
@@ -11694,6 +12278,14 @@ class Collector:
                     self.walk_max_x = x if self.walk_max_x is None else max(self.walk_max_x, x)
                     self.walk_min_z = z if self.walk_min_z is None else min(self.walk_min_z, z)
                     self.walk_max_z = z if self.walk_max_z is None else max(self.walk_max_z, z)
+            self.stress_health.note_heartbeat(event, self.hb_count, gap)
+            engage_err = self.stress_health.engage_error(
+                self.args, self.args.profile, self.profile,
+                self.world_loaded_seen, self.hb_count,
+                (now - self.first_hb) if self.first_hb is not None else 0.0)
+            if engage_err:
+                self.fail(*engage_err)
+                return
             self.log(
                 f"[hb {self.hb_count:04d}] fps={event.get('fps')} "
                 f"rt={event.get('srv_rt_us')}us wt={event.get('srv_wt_us')}us "
@@ -12022,6 +12614,14 @@ class Collector:
                 cls,
             )
             return
+        if self.first_hb is not None:
+            engage_err = self.stress_health.engage_error(
+                self.args, self.args.profile, self.profile,
+                self.world_loaded_seen, self.hb_count,
+                now - self.first_hb)
+            if engage_err:
+                self.fail(*engage_err)
+                return
         if self.profile["expect_dump"]:
             # watchdog_inject wedges the main thread ON PURPOSE, so a stale
             # heartbeat is the expected prelude to the dump (watchdog fires at
@@ -12498,6 +13098,11 @@ class Collector:
             problem = self.regrow.complete_error()
             if problem:
                 self.fail("split regrow: " + problem, "split_regrow_failed")
+                return
+        if scenario in ("split_sep_ow", "split_sep_nether", "split_sep_dual"):
+            problem = self.split_sep.complete_error()
+            if problem:
+                self.fail("split separation: " + problem, "split_sep_failed")
                 return
         if scenario == "new_player_journey":
             problem = self.new_player.complete_error()
@@ -12994,6 +13599,12 @@ class Collector:
                 return
             reason = (f"{reason} -- remote pause held {MP_PAUSE_MENU_HOLD_MS} ms on one live "
                       "session, advanced ticks and fall, held forward suppressed")
+        stress_err = self.stress_health.threshold_error(
+            self.args,
+            self.save_fail_seen if self.save_fail_metric_seen else None)
+        if stress_err:
+            self.fail(*stress_err)
+            return
         self.pass_(reason)
 
     def note_bad_line(self, exc: Exception) -> bool:
@@ -13706,6 +14317,9 @@ class Collector:
             "tel_quiesced_seen": self.tel_quiesced_seen,
             "max_frame_counter": self.max_frame_counter,
             "min_mem2_carve_free_kb": self.min_mem2_carve_free_kb,
+            "stress_health": self.stress_health.summary(
+                self.max_oom, self.max_trunc, self.save_fail_seen,
+                self.telemetry_gaps),
             # Fix round brief finding #3 (2026-09-07): recorded on every run,
             # PASS or FAIL, same treatment as max_tel_fail above -- see the
             # __init__ comment for why both stay 0 without --cw-carve-census.
@@ -13749,6 +14363,8 @@ class Collector:
             "anchor": self.anchor.summary() if self.args.profile in ANCHOR_PROFILES else None,
             "regrow": (self.regrow.summary()
                        if self.args.profile == REGROW_PROFILE else None),
+            "split_sep": (self.split_sep.summary()
+                          if self.args.profile in SPLIT_SEP_PROFILES else None),
             "save_reload": (self.save_reload.summary()
                             if self.args.profile == SAVE_RELOAD_PROFILE else None),
             "nether_death": (self.nether_death.summary()
@@ -14776,6 +15392,24 @@ def residency_gate_tape(path: str, negatives: bool, profile: str = "far_idle_2m"
     return 0
 
 
+def render_stress_health(sh: dict | None) -> str:
+    if not isinstance(sh, dict):
+        return ""
+    return (
+        f"- Stress health: MEM1 min={sh.get('mem1_free_min_kb')}KB "
+        f"(largest={sh.get('mem1_largest_free_min_kb')}KB), "
+        f"MEM2 carve min={sh.get('mem2_carve_free_min_kb')}KB "
+        f"(largest={sh.get('mem2_carve_largest_min_kb')}KB), "
+        f"longest freeze={sh.get('longest_freeze_ms')}ms "
+        f"({sh.get('longest_freeze_source')}), "
+        f"post-10s frame p95/p99/max={sh.get('post_load_frame_p95_ms')}/"
+        f"{sh.get('post_load_frame_p99_ms')}/{sh.get('post_load_frame_max_ms')}ms, "
+        f"connected={sh.get('connected_ratio')}, "
+        f"save_fails={sh.get('save_fail_max')}, "
+        f"admit_refusals={sh.get('admit_refusal_count')}\n"
+    )
+
+
 def render_summary(result: dict) -> str:
     trace_text = "".join(
         f"\nTelemetry trace ({t['path']}; "
@@ -14837,6 +15471,7 @@ def render_summary(result: dict) -> str:
         f"- Heartbeats: {result.get('heartbeats')}\n"
         f"- Max server rt/wt: {result.get('max_rt_us')}us / {result.get('max_wt_us')}us\n"
         f"- Max OOM/trunc: {result.get('max_oom')} / {result.get('max_trunc')}\n"
+        f"{render_stress_health(result.get('stress_health'))}"
         f"{coverage_line}"
         f"{anchor_warnings}"
         f"{render_storage(result.get('storage'))}"
@@ -15558,6 +16193,12 @@ def replay_run_dir(args: argparse.Namespace) -> int:
             vehicle_manifest=getattr(args, "vehicle_manifest", ""),
             soak_minutes=getattr(args, "soak_minutes", 0),
             soak_fly=getattr(args, "soak_fly", False),
+            fail_fast_engage_s=getattr(args, "fail_fast_engage_s", 0),
+            min_mem1_free_kb=getattr(args, "min_mem1_free_kb", 0),
+            min_mem2_largest_kb=getattr(args, "min_mem2_largest_kb", 0),
+            max_freeze_ms=getattr(args, "max_freeze_ms", 0),
+            max_save_fails=getattr(args, "max_save_fails", -1),
+            min_connected_ratio=getattr(args, "min_connected_ratio", 0.0),
             duration=args.duration if getattr(args, "soak_minutes", 0) else 0))
         stack.enter_context(collector.collect_writes())
         if profile == VEHICLE_SMOKE_PROFILE and not pc_replay:
@@ -19150,6 +19791,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--profile-override", default="", choices=[""] + sorted(PROFILES),
                     help="with --replay: grade the tape as this profile "
                          "instead of the one its PASS/FAIL artifact recorded")
+    # Stress-test robot upgrades (2026-12-02): opt-in fail-fast engagement and
+    # player-experience / fragmentation threshold gates (all off by default so
+    # existing profiles and historical tape replays keep exact compatibility).
+    ap.add_argument("--fail-fast-engage-s", type=int, default=0,
+                    help="abort early as setup_not_engaged if world_loaded (or "
+                         "split_dims_6m admit/transfer activity) is not seen "
+                         "within N seconds of the first heartbeat (0=off)")
+    ap.add_argument("--min-mem1-free-kb", type=int, default=0,
+                    help="FAIL as stress_mem1_low if heartbeat mem1_free_kb "
+                         "drops below N KB (0=off)")
+    ap.add_argument("--min-mem2-largest-kb", type=int, default=0,
+                    help="FAIL as stress_mem2_fragmented if MEM2 largest "
+                         "contiguous free block drops below N KB (0=off)")
+    ap.add_argument("--max-freeze-ms", type=int, default=0,
+                    help="FAIL as stress_freeze_exceeded if longest_freeze_ms "
+                         "exceeds N ms (0=off)")
+    ap.add_argument("--max-save-fails", type=int, default=-1,
+                    help="FAIL as stress_save_failed if save_fail_n exceeds N "
+                         "(-1=off; 0=zero save failures allowed)")
+    ap.add_argument("--min-connected-ratio", type=float, default=0.0,
+                    help="FAIL as stress_connected_ratio_low if post-load "
+                         "connected beat ratio drops below F (0.0=off)")
     return ap
 
 

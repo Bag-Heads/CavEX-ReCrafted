@@ -5464,6 +5464,85 @@ static void test_cancel_during_connect_bounded(void) {
 	puts("  cancel-during-connect bounded (finding 2)");
 }
 
+struct shutdown_reap_gate {
+	struct thread_mutex lock;
+	struct thread_cond cv;
+	bool release;
+	bool exited;
+};
+
+struct shutdown_reap_obs {
+	unsigned joined;
+	unsigned abandoned;
+};
+
+static void shutdown_reap_dispose_hook(const struct thread* t, bool completed,
+									   void* user) {
+	(void)t;
+	struct shutdown_reap_obs* obs = user;
+	if(completed)
+		obs->joined++;
+	else
+		obs->abandoned++;
+}
+
+static void* shutdown_reap_blocked_fn(void* user) {
+	struct shutdown_reap_gate* gate = user;
+	thread_mutex_lock(&gate->lock);
+	while(!gate->release)
+		thread_cond_wait(&gate->cv, &gate->lock);
+	gate->exited = true;
+	thread_cond_broadcast(&gate->cv);
+	thread_mutex_unlock(&gate->lock);
+	return NULL;
+}
+
+static void* shutdown_reap_quick_fn(void* user) {
+	(void)user;
+	return NULL;
+}
+
+/* Audit 2026-12-04 §1.1: server_remote_connector_reap_poll(true) runs at
+ * process shutdown. If an abandoned connector is still stuck in DNS/connect
+ * (done == false), calling thread_dispose(..., true) hangs LWP_JoinThread
+ * forever on Wii. Shutdown must join completed connectors (completed=true)
+ * and after a bounded wait pass completed=false for still-blocked ones. */
+static void test_shutdown_reap_does_not_join_blocked_connector(void) {
+	/* Drain any leftover connector parked by prior cancel tests first. */
+	server_remote_connector_reap_poll(true);
+
+	struct shutdown_reap_gate gate = {0};
+	assert(thread_mutex_init(&gate.lock));
+	assert(thread_cond_init(&gate.cv));
+
+	/* Park blocked FIRST so parking quick (which polls before inserting)
+	 * does not prematurely reap quick before shutdown runs. */
+	server_remote_test_park_connector(shutdown_reap_blocked_fn, &gate, false);
+	server_remote_test_park_connector(shutdown_reap_quick_fn, NULL, true);
+
+	struct shutdown_reap_obs obs = {0};
+	thread_dispose_test_hook_set(shutdown_reap_dispose_hook, &obs);
+	ptime_t t0 = time_get();
+	server_remote_connector_reap_poll(true);
+	int32_t elapsed = time_diff_ms(t0, time_get());
+	thread_dispose_test_hook_set(NULL, NULL);
+
+	thread_mutex_lock(&gate.lock);
+	gate.release = true;
+	thread_cond_broadcast(&gate.cv);
+	while(!gate.exited)
+		thread_cond_wait(&gate.cv, &gate.lock);
+	thread_mutex_unlock(&gate.lock);
+	thread_cond_destroy(&gate.cv);
+	thread_mutex_destroy(&gate.lock);
+
+	assert(elapsed < 2000);
+	assert(obs.joined == 1);
+	assert(obs.abandoned == 1);
+	puts("  shutdown connector reap joins done worker and abandons blocked "
+		 "worker (no Wii LWP_JoinThread hang)");
+}
+
 /* M6 / finding 6: a rejected start used to return false with NO reason and
  * NO generation bump, so the connect screen spun "Connecting..." forever.
  * Port 0 is parse-legal (assert_address("example.com:0", ...) above pins
@@ -13184,6 +13263,7 @@ int main(int argc, char** argv) {
 	test_s3_entity_metadata_decode_kill();
 	test_entity_look_forward();
 	test_cancel_during_connect_bounded();
+	test_shutdown_reap_does_not_join_blocked_connector();
 	test_start_rejection_reports_reason();
 	test_cancel_pending_connect();
 	test_s1_world_stream();

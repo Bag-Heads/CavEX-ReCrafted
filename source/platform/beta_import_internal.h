@@ -48,7 +48,10 @@ struct bi_paths {
 struct bi_ctx {
 	void* lock; /* struct thread_mutex*, NULL = single-threaded (tests) */
 	bi_progress p;
-	volatile bool cancel;
+	/* Cross-thread cancel flag: read/written exclusively with lock-free
+	 * __atomic_load_n(..., __ATOMIC_ACQUIRE) / __atomic_store_n(..., __ATOMIC_RELEASE)
+	 * via bi_cancel_requested(), bi_cancel_set(), and bi_zip_extract(). */
+	bool cancel;
 	const char* assets_dir; /* bundled assets root (bi_paths.assets_dir) */
 	/* Test-only: simulate a power cut. The swap stops dead (no cleanup) after
 	 * step N (1-based) when > 0; see bi_swap_into_place. */
@@ -150,12 +153,15 @@ enum bi_zip_err bi_zip_open(const char* path, bi_zip** out);
 void bi_zip_close(bi_zip* z);
 size_t bi_zip_count(const bi_zip* z);
 bool bi_zip_entry_at(const bi_zip* z, size_t i, bi_zip_entry* out);
+/* Atomic cross-thread cancellation setter (paired with bi_cancel_requested). */
+void bi_cancel_set(bi_ctx* ctx);
+
 /* Streams one entry through `sink` in bounded chunks, verifying the CRC and
  * uncompressed size from the central directory (so data-descriptor entries
- * work). `cancel` may be NULL. */
+ * work). `cancel` may be NULL; when non-NULL it is read atomically. */
 enum bi_zip_err bi_zip_extract(bi_zip* z, const bi_zip_entry* e,
 							   bi_zip_sink sink, void* user,
-							   volatile bool* cancel);
+							   const bool* cancel);
 const char* bi_zip_err_str(enum bi_zip_err e);
 
 /* The 57 textures a b1.7.3 client jar supplies (helper

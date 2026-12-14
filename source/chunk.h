@@ -121,10 +121,16 @@ struct far_column_skin {
 	// vertex counts for a tree LOG hull in test_far_storage_equiv.c's CASE A
 	// before this field was added -- kept here as the finding, not just the fix.
 	uint8_t floor_y;
+	/* M3 shared MEM2 far-skin: true when allocated in MEM2 via
+	 * far_column_skin_alloc (1 per column, shared across all cy_lo..cy_hi
+	 * Y-slices, 0 B MEM1); false for legacy private MEM1 mallocs from
+	 * chunk_alloc_far_skin(). */
+	bool mem2_backed;
+	/* Atomic 32-bit refcount (native lwarx/stwcx. on Broadway, no libatomic). */
+	uint32_t refcount;
 };
 
 struct chunk {
-	mat4 model_view;
 	w_coord_t x, y, z;
 	uint8_t* blocks; // allocated only by OWNED_VOXEL
 	// S2 far-storage compression: this chunk's private column-skin copy (see
@@ -153,93 +159,30 @@ struct chunk {
 	struct chunk* mesh_diag_next;
 	struct chunk** mesh_diag_prev;
 	uint32_t mesh_installed_generation;
-	bool mesh_diag_world_gone;
-	bool rebuild_displist;
 	uint32_t dirty_generation;
-	// B2 first-mesh gate. A freshly-streamed chunk meshed before its 4 horizontal
-	// neighbours arrive samples the missing-neighbour placeholder at its border ring
-	// (chunk_lookup_block -> opaque below WORLD_HEIGHT -> border leaf/terrain faces
-	// culled: the "leaves not generating"/"odd chunk borders" look) and then gets
-	// re-meshed up to 4x as each neighbour lands. We hold the FIRST mesh until the 4
-	// neighbours are resident, bounded by neighbour_wait frames so an edge-of-view
-	// chunk (outer neighbour never streams) still meshes. first_meshed is set once the
-	// first build is dispatched; afterwards re-dirties (a real neighbour arrival, via
-	// chunk_set_block's neighbour trigger) mesh immediately to stay correct. Pure
-	// scheduling -- the mesh OUTPUT once neighbours are present is identical.
-	bool first_meshed;
-	uint8_t neighbour_wait;
-	// LOD tier (M1 far-ring draw distance). The DESIRED tier from the camera
-	// distance, refreshed each frame by world_update_lod; on a tier *change* the
-	// chunk is re-dirtied (rebuild_displist) so the worker re-meshes at the new
-	// tier, and the value is snapshotted into the mesher request at send time.
-	// 0 = full detail, 1 = surface-only "skin" (top faces only) for the far ring
-	// -- a sanctioned better-than-Beta render LOD; the near field stays full-detail
-	// + faithful. Trigger on change (not lod!=meshed) so an in-flight mesh is never
-	// re-dirtied every frame (which would stale every result -> infinite re-send).
-	// 2 = DORMANT (split RENDER-REACH, 2026-09-10, T2): beyond the split-screen
-	// render reach of every camera; the chunk stays resident and simulated
-	// (server residency untouched) but owns no display lists and is never
-	// offered to the mesher. Fog is pulled to the reach so nothing pops. Only
-	// set by world_update_lod_views when two cameras are active.
-	uint8_t lod;
-	// Foliage distance band (0=full, 1=small plants culled + leaf silhouette, 2=+grass),
-	// set by world_update_lod from camera distance, snapshotted into the mesher request.
-	// Re-dirtied on a band change like lod, so distant foliage detail sheds/restores as
-	// the camera moves. Render-only -- the underlying blocks never change.
-	uint8_t foliage_lod;
-	// T2 SPIKE (opt-in, PC-measured only -- docs/far_ring_geomip_design_2026-08-26.md):
-	// this chunk's approx camera distance in BLOCKS, set by world_update_lod alongside
-	// lod/foliage_lod above, snapshotted into the mesher request the same way. Only
-	// meaningful (read) when the "lod.geomip" spike is enabled; otherwise dead data,
-	// never touched by any existing render path. A single per-chunk value stands in for
-	// every patch's true distance -- at far-ring range (>=3 chunks = 48+ blocks) the
-	// within-chunk distance variance (<=16 blocks) is a small fraction of the total, an
-	// approximation de Boer's own per-patch bounding-sphere distance also makes.
-	uint16_t lod_dist_blocks;
-	// In-flight guard. True between a successful chunk_mesher_send and the matching
-	// chunk_mesher_receive for this chunk. While set, chunk_check_built will NOT issue
-	// a second concurrent build for the chunk: under streaming churn a chunk gets
-	// re-dirtied (lighting-flood stream, neighbour installs, lod/foliage band crossings)
-	// while a build is still in flight; without this guard each re-dirty fired another
-	// send, and the worker burned its scarce throughput on meshes that came back
-	// stale-discarded (dirty_generation mismatch). Now at most ONE build per chunk is in
-	// flight; a re-dirty just leaves rebuild_displist set and re-sends once the in-flight
-	// result lands. Pure scheduling -- the final mesh for a given (blocks, generation,
-	// lod) is byte-identical; only the wasted intermediate builds are removed.
-	bool mesh_in_flight;
-	// Consecutive current-generation display-list OOMs and the remaining eligibility
-	// checks before another attempt. The receive side sets an 8/16/32/64-check
-	// backoff; chunk_check_built consumes it without blocking unrelated chunks.
-	uint8_t mesh_oom_streak;
-	uint8_t mesh_retry_skip_checks;
-	// H-2 band-0 priority (2026-09-03 maintainer ruling, responsiveness lane):
-	// set on the player-edit chunk + its lateral neighbours
-	// (chunk_trigger_neighbour_update, BLOCK edits only -- not light-only
-	// updates) and on a just-installed section's lateral neighbours
-	// (world_build_far_section / world_build_full_section). world_build_chunks
-	// walks w->render for mesh_urgent chunks FIRST, ahead of the ordinary
-	// near/far passes, so an edit-opened hole or a newly-installed section's
-	// neighbour never waits behind an unrelated backlog. Cleared once the
-	// chunk is fully settled (!rebuild_displist && !mesh_in_flight) -- pure
-	// scheduling priority, never a content change (the final mesh is
-	// identical regardless of when it was dispatched relative to other
-	// chunks). mesh_urgent_since_frame records world->build_frame at the
-	// moment this was FIRST set (not re-stamped by a later mark while still
-	// urgent), letting world_build_chunks report the max frames an urgent
-	// chunk waited (H-3's edit_to_visible_frames).
-	bool mesh_urgent;
 	uint32_t mesh_urgent_since_frame;
 	struct world* world;
-	uint8_t reachable[6];
 	size_t reference_count;
+	uint16_t lod_dist_blocks;
+	uint8_t reachable[6];
+	uint8_t neighbour_wait;
+	uint8_t lod;
+	uint8_t foliage_lod;
+	uint8_t mesh_oom_streak;
+	uint8_t mesh_retry_skip_checks;
+	bool mesh_diag_world_gone;
+	bool rebuild_displist;
+	bool first_meshed;
+	bool mesh_in_flight;
+	bool mesh_urgent;
 	bool has_fog;
 	struct chunk_step {
 		// "visited this render-BFS frame" iff this == world->bfs_epoch (see
 		// world.h). Replaces a bool that needed a per-frame O(loaded) reset.
 		uint32_t visited_epoch;
 		enum side from;
-		uint8_t used_exit_sides;
 		int steps;
+		uint8_t used_exit_sides;
 	} tmp_data;
 	ILIST_INTERFACE(ilist_chunks, struct chunk);
 	ILIST_INTERFACE(ilist_chunks2, struct chunk);
@@ -290,7 +233,15 @@ void chunk_retain_backing(struct chunk* c, struct column_backing* backing);
 // mesh[CHUNK_MESH_LISTS] alone is 520 of those 704 bytes, so an index a few elements past the
 // end lands tens to a couple hundred bytes beyond the struct and is a point write, not a
 // sweep. 256 covers that reach; a 64-byte guard would save 180 KiB and miss it.
+// Width of that red zone, in bytes after the struct. Kept at 256 in dev/test
+// builds (test_chunk_guard + wii-dev diagnostics) and compiled out (0) in
+// shipping Wii releases (CW_SHIP_RELEASE) to reclaim ~244 KiB/world (~348 KiB
+// in split-screen) of scarce 24 MiB MEM1.
+#if defined(CW_SHIP_RELEASE) && !defined(CAVEWII_TESTING) && !defined(CAVEWII_CHUNK_SHELL_POOL_TEST)
+#define CHUNK_GUARD 0
+#else
 #define CHUNK_GUARD 256
+#endif
 
 // MEM1 red-zone diagnostics for struct chunk, the allocation whose embedded intrusive-list
 // nodes were smashed in the 2026-07-27 hang. Same mechanism, width and fill byte as the MEM2
@@ -319,11 +270,23 @@ void chunk_init_shared(struct chunk* c, struct world* world, w_coord_t x,
 	w_coord_t y, w_coord_t z, struct column_view* view, struct column_backing* backing);
 // S2 far-storage compression pair, mirroring chunk_alloc/chunk_init exactly
 // (alloc can fail and returns NULL; init cannot fail) but producing a shell
-// with blocks==NULL and a private far_skin copy instead of a 10 KB MEM2
-// buffer -- see struct far_column_skin's design comment above. Never call
+// with blocks==NULL and a far_skin instead of a 10 KB MEM2 buffer -- see
+// struct far_column_skin's design comment above. Never call
 // chunk_set_block/_raw/_light on the result: it is synthesized, read-only
 // (asserted in chunk.c).
 struct chunk* chunk_alloc_far_skin(void);
+/* M3 shared 1-per-column MEM2 far-skin API: allocates a single ref-counted
+ * struct far_column_skin in MEM2 (zero MEM1 bytes for skin data) shared across
+ * all cy_lo..cy_hi Y-slices of a far column. Released automatically when the
+ * last referencing chunk_destroy (or caller) unrefs it to 0. */
+struct far_column_skin* far_column_skin_alloc(const uint8_t* heightmap,
+											  const uint8_t* top_id,
+											  uint8_t floor_y);
+void far_column_skin_ref(const struct far_column_skin* skin);
+void far_column_skin_unref(const struct far_column_skin* skin);
+struct chunk* chunk_alloc_far_skin_shared(const struct far_column_skin* skin);
+void chunk_init_far_skin_shared(struct chunk* c, struct world* world,
+								w_coord_t x, w_coord_t y, w_coord_t z);
 // Far-ring VOXEL storage ("lod.far_storage":"voxel", the default): identical to
 // chunk_alloc in every observable way, but its 10 KB block buffer comes from the
 // far-column slot pool (platform/mem2.h) rather than the shared carve heap.
@@ -393,6 +356,7 @@ void chunk_mark_urgent(struct chunk* c);
 void chunk_set_light(struct chunk* c, c_coord_t x, c_coord_t y, c_coord_t z,
 					 uint8_t light);
 void chunk_render(struct chunk* c, bool pass, float x, float y, float z);
+void chunk_set_render_view(mat4 view);
 void chunk_pre_render(struct chunk* c, mat4 view, bool has_fog);
 
 #endif

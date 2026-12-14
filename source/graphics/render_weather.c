@@ -359,14 +359,22 @@ void render_rain_snow(float partial) {
 }
 
 void render_rain_snow_owned(float partial, const struct entity* player, mat4 view) {
+	render_rain_snow_viewport(partial, player, view,
+		daytime_brightness(precip_current_daytime_frac()),
+		gstate.weather_prev_rain_strength,
+		gstate.weather_rain_strength,
+		gstate.weather_thunder_strength);
+}
+
+void render_rain_snow_viewport(float partial, const struct entity* player,
+							   mat4 view, float sun_brightness,
+							   float prev_rain, float rain, float thunder) {
 	// Gate: strength = world.getRainStrength(partial); if (strength <= 0)
 	// return. [740c583: World.getRainStrength] prev/cur interpolated by the
 	// render's own partial-tick fraction -- see the weather_prev_rain_strength
 	// citation in game_state.h for why the client shadows a prev value at
 	// all (the wire only ever carries the current per-tick value).
-	float strength = gstate.weather_prev_rain_strength
-		+ (gstate.weather_rain_strength - gstate.weather_prev_rain_strength)
-			* partial;
+	float strength = prev_rain + (rain - prev_rain) * partial;
 	if(!precip_strength_active(strength))
 		return;
 	if(!player || !gstate.world_loaded)
@@ -414,14 +422,13 @@ void render_rain_snow_owned(float partial, const struct entity* player, mat4 vie
 		(vec3){player->pos[0], player->pos[1], player->pos[2]}, partial, cam_origin);
 	int32_t interp_floor_y = (int32_t)floorf(cam_origin[1]);
 
-	float sun_brightness = daytime_brightness(precip_current_daytime_frac());
 	// The block-light lookup below goes through World.skylightSubtracted, which
 	// Beta recomputes once per TICK at partial == 1.0F -- so it uses the CURRENT
 	// strengths, deliberately NOT the `strength` lerp above (that one is the
 	// curtain ALPHA, which Beta really does interpolate per frame). Two different
 	// Beta quantities; see daytime.h. [740c583: World.java:1763]
-	float light_rain = gstate.weather_rain_strength;
-	float light_thunder = gstate.weather_thunder_strength;
+	float light_rain = rain;
+	float light_thunder = thunder;
 
 	static enum biome biome_box[PRECIP_BOX_CELLS];
 	precip_fill_biome_box(world_view_current(), px, pz, r, biome_box);
@@ -563,24 +570,28 @@ void render_rain_snow_owned(float partial, const struct entity* player, mat4 vie
 	gfx_matrix_modelview(view);
 }
 
-void client_add_rain_particles(void) {
+void client_rain_particles_tick_advance(void) {
 	// [740c583: EntityRenderer.updateRenderer] ++rendererUpdateCount happens
 	// BEFORE addRainParticles is called, in the SAME per-tick call -- this
 	// tick's particle seed already sees the incremented value.
 	gstate.precip_tick_count++;
+}
 
+void client_add_rain_particles_for_player(const struct entity* player,
+										  const struct camera* cam,
+										  struct world* world,
+										  float rain_strength) {
 	// [740c583: EntityRenderer.addRainParticles] strength = getRainStrength
 	// (1.0F), which collapses to the CURRENT value exactly (prev + (cur-prev)
-	// * 1 == cur) -- gstate.weather_rain_strength IS that current value.
-	float strength = gstate.weather_rain_strength;
+	// * 1 == cur).
+	float strength = rain_strength;
 	if(!gstate.fancy_graphics)
 		strength /= 2.0f;
-	if(strength == 0.0f)
+	if(strength <= 0.0f)
 		return;
-	if(!gstate.players[0].local_player || !gstate.world_loaded)
+	if(!player || !cam || !world || !gstate.world_loaded)
 		return;
 
-	struct entity* player = gstate.players[0].local_player;
 	struct java_random rng;
 	jrand_set_seed(&rng,
 				   (int64_t)gstate.precip_tick_count * 312987231LL);
@@ -599,15 +610,15 @@ void client_add_rain_particles(void) {
 			- jrand_next_int_bound(&rng, spread);
 		int32_t z = pz + jrand_next_int_bound(&rng, spread)
 			- jrand_next_int_bound(&rng, spread);
-		int32_t top = (int32_t)world_get_height(world_view_current(), x, z);
+		int32_t top = (int32_t)world_get_height(world, x, z);
 		struct block_data below
-			= world_get_block(world_view_current(), x, top - 1, z);
+			= world_get_block(world, x, top - 1, z);
 
 		if(top > py + spread || top < py - spread)
 			continue;
 
 		uint8_t gi, gj;
-		enum biome b = world_get_section_tint_at(world_view_current(), x, z, &gi,
+		enum biome b = world_get_section_tint_at(world, x, z, &gi,
 												  &gj)
 			? precip_biome_from_tint(gi, gj)
 			: BIOME_PLAINS;
@@ -680,14 +691,24 @@ void client_add_rain_particles(void) {
 		// was registered 2026-08-31 (audio_sound_table.h); the RNG/counter
 		// above were already byte-exact.
 		vec3 sp = {(float)sound_x, (float)sound_y, (float)sound_z};
-		bool above = sound_y > gstate.players[0].camera.y + 1.0
-			&& (double)world_get_height(world_view_current(),
-					(w_coord_t)floor(gstate.players[0].camera.x),
-					(w_coord_t)floor(gstate.players[0].camera.z))
-				> floor(gstate.players[0].camera.y);
+		bool above = sound_y > cam->y + 1.0
+			&& (double)world_get_height(world,
+					(w_coord_t)floor(cam->x),
+					(w_coord_t)floor(cam->z))
+				> floor(cam->y);
 		if(above)
 			audio_play3d(SOUND_AMBIENT_WEATHER_RAIN, sp, 0.1F, 0.5F);
 		else
 			audio_play3d(SOUND_AMBIENT_WEATHER_RAIN, sp, 0.2F, 1.0F);
 	}
+}
+
+void client_add_rain_particles(void) {
+	client_rain_particles_tick_advance();
+	struct world* w = world_view_current();
+	if(!w || w->dimension != WORLD_DIM_OVERWORLD)
+		return;
+	client_add_rain_particles_for_player(gstate.players[0].local_player,
+										 &gstate.players[0].camera, w,
+										 gstate.weather_rain_strength);
 }

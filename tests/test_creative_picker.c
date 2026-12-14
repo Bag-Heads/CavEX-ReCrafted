@@ -34,22 +34,39 @@ static void test_list_contract(void) {
 	 * count is the item's max_stack. No (id, durability) pair repeats. */
 	static bool seen[ITEMS_MAX][16];
 	memset(seen, 0, sizeof(seen));
-	size_t dye_variants = 0;
+	size_t dye_variants = 0, log_variants = 0, leaf_variants = 0;
+	size_t sapling_variants = 0, wool_variants = 0, slab_variants = 0;
+	size_t tallgrass_variants = 0, coal_variants = 0;
 	for(size_t k = 0; k < n; k++) {
 		struct item_data it;
 		assert(creative_picker_entry(k, &it));
 		assert(it.id > 0 && it.id < ITEMS_MAX);
+		assert(it.id != BLOCK_IRON_CHEST
+			   && "non-Beta BLOCK_IRON_CHEST must never appear in Creative picker");
 		assert(items[it.id] && items[it.id]->renderItem);
 		assert(it.count == items[it.id]->max_stack);
-		size_t dmg = it.id == ITEM_DYE ? it.durability : 0;
+		size_t dmg = it.durability;
 		assert(dmg < 16);
 		assert(!seen[it.id][dmg]);
 		seen[it.id][dmg] = true;
-		if(it.id == ITEM_DYE)
-			dye_variants++;
+		if(it.id == ITEM_DYE) dye_variants++;
+		else if(it.id == BLOCK_LOG) log_variants++;
+		else if(it.id == BLOCK_LEAVES) leaf_variants++;
+		else if(it.id == BLOCK_SAPLING) sapling_variants++;
+		else if(it.id == BLOCK_WOOL) wool_variants++;
+		else if(it.id == BLOCK_SLAB) slab_variants++;
+		else if(it.id == BLOCK_TALL_GRASS) tallgrass_variants++;
+		else if(it.id == ITEM_COAL) coal_variants++;
 	}
-	/* All 16 dye colors are offered (2 featured + 14 in the sweep). */
+	/* All Beta 1.7.3 metadata variants are offered. */
 	assert(dye_variants == 16);
+	assert(log_variants == 3 && seen[BLOCK_LOG][0] && seen[BLOCK_LOG][1] && seen[BLOCK_LOG][2]);
+	assert(leaf_variants == 3 && seen[BLOCK_LEAVES][0] && seen[BLOCK_LEAVES][1] && seen[BLOCK_LEAVES][2]);
+	assert(sapling_variants == 3 && seen[BLOCK_SAPLING][0] && seen[BLOCK_SAPLING][1] && seen[BLOCK_SAPLING][2]);
+	assert(wool_variants == 16);
+	assert(slab_variants == 4);
+	assert(tallgrass_variants == 2 && seen[BLOCK_TALL_GRASS][1] && seen[BLOCK_TALL_GRASS][2]);
+	assert(coal_variants == 2 && seen[ITEM_COAL][0] && seen[ITEM_COAL][1]);
 
 	/* Featured-first: the first entries are the hand-curated build blocks in
 	 * their table order (amahpour UX borrow, re-implemented). */
@@ -104,6 +121,17 @@ static void test_give_handler(void) {
 	bogus.payload.creative_give.id = 255; /* no Beta block/item at 255 */
 	if(!items[255]) {
 		server_creative_handle_give(&server, &bogus);
+		struct item_data cur;
+		assert(!inventory_get_slot(&server.player.inventory,
+								   INVENTORY_SLOT_HOTBAR + 1, &cur)
+			   || !item_get(&cur));
+	}
+
+	/* Gate 3b: non-Beta BLOCK_IRON_CHEST -> refused even in creative mode. */
+	{
+		struct server_rpc iron_chest = give;
+		iron_chest.payload.creative_give.id = BLOCK_IRON_CHEST;
+		server_creative_handle_give(&server, &iron_chest);
 		struct item_data cur;
 		assert(!inventory_get_slot(&server.player.inventory,
 								   INVENTORY_SLOT_HOTBAR + 1, &cur)

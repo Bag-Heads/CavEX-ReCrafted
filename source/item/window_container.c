@@ -25,6 +25,12 @@
 
 static void* (*s_windowc_alloc)(size_t) = malloc;
 static uint32_t s_window_generation;
+static uint32_t s_window_instance_id;
+
+static uint32_t windowc_next_instance_id(void) {
+	if(++s_window_instance_id == 0) ++s_window_instance_id;
+	return s_window_instance_id;
+}
 
 void windowc_sort_interrupt(struct window_container* wc) {
 	if(wc && (wc->sort.status == WINDOW_SORT_RUNNING
@@ -44,6 +50,7 @@ bool windowc_create(struct window_container* wc, enum window_type type,
 
 	ilist_inventory_init(wc->invs);
 	wc->generation = ++s_window_generation;
+	wc->instance_id = windowc_next_instance_id();
 	wc->sort = (struct window_sort_session){0};
 
 	wc->slot_count = slot_count;
@@ -60,6 +67,7 @@ bool windowc_create(struct window_container* wc, enum window_type type,
 	wc->rejection_serial = 0;
 	wc->accept_serial = 0;
 	wc->reply_deadline_armed = false;
+	wc->online_craft_active = false;
 
 	uint16_t unused;
 	// no action performed because new inventory is empty
@@ -169,6 +177,12 @@ void windowc_commit_pending(struct window_container* wc) {
 
 bool windowc_expire_unanswered(struct window_container* wc, ptime_t now) {
 	assert(wc);
+	/* Online one-press crafting owns its own stricter per-click ACK timeout
+	 * and must never silently commit an unanswered click. */
+	if(wc->online_craft_active) {
+		wc->reply_deadline_armed = false;
+		return false;
+	}
 	/* Only our own unanswered clicks age out. A rejection's correction
 	 * (correction_pending) is never guessed past: Beta's server sends
 	 * Packet104 + Packet103(-1,-1) right behind the reject on the same stream
@@ -388,6 +402,8 @@ void windowc_discard_pending_actions(struct window_container* wc) {
 	assert(wc && !ilist_inventory_empty_p(wc->invs));
 	windowc_sort_interrupt(wc);
 	wc->generation = ++s_window_generation;
+	wc->instance_id = windowc_next_instance_id();
+	wc->online_craft_active = false;
 	wc->quick_pending = false;
 	wc->correction_pending = wc->transaction_reply_pending = false;
 	ilist_inventory_it_t it;

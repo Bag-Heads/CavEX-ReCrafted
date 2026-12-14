@@ -246,6 +246,84 @@ static void begin(void) {
 	resets = 0;
 }
 
+static void check_player_held_item_poses(void) {
+	/* Minimal item stubs to verify render_item_is_full_3d() against Beta 1.7.3
+	 * Item.isFull3D() (ItemTool, ItemSword, ItemHoe, stick, bone, sugar, rod). */
+	struct item stub_sword = {.tool.type = TOOL_TYPE_SWORD};
+	struct item stub_pick  = {.tool.type = TOOL_TYPE_PICKAXE};
+	struct item stub_flat  = {.tool.type = TOOL_TYPE_ANY};
+	items[ITEM_DIAMOND_SWORD] = &stub_sword;
+	items[ITEM_DIAMOND_PICKAXE] = &stub_pick;
+	items[ITEM_STICK] = &stub_flat;
+	items[ITEM_BONE] = &stub_flat;
+	items[ITEM_SUGAR] = &stub_flat;
+	items[ITEM_FISHING_ROD] = &stub_flat;
+	items[ITEM_APPLE] = &stub_flat;
+	items[ITEM_BOW] = &stub_flat;
+	items[ITEM_SHEARS] = &stub_flat;
+
+	CHECK(render_item_is_full_3d(ITEM_DIAMOND_SWORD), "diamond sword isFull3D");
+	CHECK(render_item_is_full_3d(ITEM_DIAMOND_PICKAXE), "diamond pickaxe isFull3D");
+	CHECK(render_item_is_full_3d(ITEM_STICK), "stick isFull3D");
+	CHECK(render_item_is_full_3d(ITEM_BONE), "bone isFull3D");
+	CHECK(render_item_is_full_3d(ITEM_SUGAR), "sugar isFull3D");
+	CHECK(render_item_is_full_3d(ITEM_FISHING_ROD), "fishing rod isFull3D");
+	CHECK(!render_item_is_full_3d(ITEM_APPLE), "apple is NOT isFull3D");
+	CHECK(!render_item_is_full_3d(ITEM_BOW), "bow is NOT isFull3D");
+	CHECK(!render_item_is_full_3d(ITEM_SHEARS), "shears is NOT isFull3D");
+	CHECK(!render_item_is_full_3d(0), "id 0 is NOT isFull3D");
+	CHECK(!render_item_is_full_3d(ITEMS_MAX), "out-of-range id is NOT isFull3D");
+
+	mat4 m_tool, m_rod, m_flat, m_blk;
+	render_player_held_item_local(ITEM_DIAMOND_SWORD, false, true, m_tool);
+	render_player_held_item_local(ITEM_FISHING_ROD, false, true, m_rod);
+	render_player_held_item_local(ITEM_APPLE, false, false, m_flat);
+	render_player_held_item_local(1, true, false, m_blk);
+
+	/* Positive determinant keeps outward faces unculled under MODE_BACK. */
+	CHECK(glm_mat4_det(m_tool) > 0.5f, "tool held matrix det > 0 (got %.4f)", glm_mat4_det(m_tool));
+	CHECK(glm_mat4_det(m_rod) > 0.5f, "rod held matrix det > 0 (got %.4f)", glm_mat4_det(m_rod));
+	CHECK(glm_mat4_det(m_flat) > 0.1f, "flat held matrix det > 0 (got %.4f)", glm_mat4_det(m_flat));
+	CHECK(glm_mat4_det(m_blk) > 0.04f, "block held matrix det > 0 (got %.4f)", glm_mat4_det(m_blk));
+
+	/* Sword/tool: handle (1,0,0) anchored at arm X center (2/16 = 0.125);
+	 * tip (0,1,0) extends strongly forward (-Z) and slightly upward (+Y). */
+	vec3 h_tool, t_tool, h_rod, t_rod, h_flat, t_flat, c_blk;
+	glm_mat4_mulv3(m_tool, (vec3){1.0f, 0.0f, 0.0f}, 1.0f, h_tool);
+	glm_mat4_mulv3(m_tool, (vec3){0.0f, 1.0f, 0.0f}, 1.0f, t_tool);
+	CHECK(fabsf(h_tool[0] - 0.125f) < 0.02f, "sword handle X near fist center 0.125 (got %.3f)", h_tool[0]);
+	CHECK(t_tool[2] - h_tool[2] < -1.0f, "sword tip points forward along -Z (dz=%.3f)", t_tool[2] - h_tool[2]);
+	CHECK(t_tool[1] - h_tool[1] > 0.15f, "sword tip angles upward (dy=%.3f)", t_tool[1] - h_tool[1]);
+
+	/* Fishing rod rotates 180 deg about Z (shouldRotateAroundWhenRendering). */
+	glm_mat4_mulv3(m_rod, (vec3){1.0f, 0.0f, 0.0f}, 1.0f, h_rod);
+	glm_mat4_mulv3(m_rod, (vec3){0.0f, 1.0f, 0.0f}, 1.0f, t_rod);
+	CHECK(t_rod[1] - h_rod[1] < -0.15f, "fishing rod flips vertically relative to sword (dy=%.3f)", t_rod[1] - h_rod[1]);
+
+	/* Ordinary flat item uses Beta's smaller 6/16 palm pose, distinct from tools. */
+	glm_mat4_mulv3(m_flat, (vec3){1.0f, 0.0f, 0.0f}, 1.0f, h_flat);
+	glm_mat4_mulv3(m_flat, (vec3){0.0f, 1.0f, 0.0f}, 1.0f, t_flat);
+	float len_tool = glm_vec3_distance(h_tool, t_tool);
+	float len_flat = glm_vec3_distance(h_flat, t_flat);
+	CHECK(len_tool > len_flat * 1.4f, "tool held scale (%.3f) > flat item scale (%.3f)", len_tool, len_flat);
+
+	/* 3D block center (0.5,0.5,0.5) sits in front of the right fist (-Z). */
+	glm_mat4_mulv3(m_blk, (vec3){0.5f, 0.5f, 0.5f}, 1.0f, c_blk);
+	CHECK(fabsf(c_blk[0] - 0.125f) < 0.05f && c_blk[2] < 0.0f,
+		  "3D block held in front of right fist (got %.3f,%.3f,%.3f)", c_blk[0], c_blk[1], c_blk[2]);
+
+	/* Clean up stubs so subsequent checks see clean registry. */
+	items[ITEM_DIAMOND_SWORD] = NULL;
+	items[ITEM_DIAMOND_PICKAXE] = NULL;
+	items[ITEM_STICK] = NULL;
+	items[ITEM_BONE] = NULL;
+	items[ITEM_SUGAR] = NULL;
+	items[ITEM_FISHING_ROD] = NULL;
+	items[ITEM_APPLE] = NULL;
+	items[ITEM_BOW] = NULL;
+	items[ITEM_SHEARS] = NULL;
+}
+
 int main(void) {
 	mat4 view;
 	glm_mat4_identity(view);
@@ -272,6 +350,28 @@ int main(void) {
 		&texture_mob_char);
 	check_cube("biped head (player)", 0, 0, 8, 8, 8);
 	check_cube_at("biped body (player)", 1, 16, 16, 8, 12, 4);
+	/* Missing player skin (data == NULL -> opaque creeper fallback) must NOT
+	 * emit the inflated bipedHeadwear box (6 boxes = 144 verts). */
+	CHECK(nverts == 6 * 24,
+		  "player without skin data must skip bipedHeadwear on creeper fallback (got %zu verts)",
+		  nverts);
+	{
+		static uint8_t skin_px[4] = {255, 255, 255, 255};
+		texture_mob_char.data = skin_px;
+		begin();
+		render_entity_player(view, 0.0f, 0.0f, 0.0f, 0, 0, false, 0.0f, false, NULL,
+			&texture_mob_char);
+		CHECK(nverts == 7 * 24,
+			  "player with real skin data must emit bipedHeadwear (7 boxes = 168 verts, got %zu)",
+			  nverts);
+		/* Verify box 6 (headwear) samples strictly within the [32..64, 0..16] hat UV region
+		 * (u8 displaylist coords: u in [128..255] = [32..64]/64, v in [0..128] = [0..16]/32). */
+		for(size_t i = 6 * 24; i < 7 * 24 && i < nverts; i++)
+			CHECK(recorded[i].has_uv && recorded[i].u >= 128 && recorded[i].v <= 128,
+				  "biped headwear vertex %zu UV (%d,%d) out of [128..255,0..128]",
+				  i, recorded[i].u, recorded[i].v);
+		texture_mob_char.data = NULL;
+	}
 
 	/* ModelCreeper.java:18-19  head = ModelRenderer(0,0); addBox(-4,-8,-4, 8,8,8) */
 	begin();
@@ -287,6 +387,8 @@ int main(void) {
 	begin();
 	render_entity_spider(view, 0.0f, 0.0f, 0);
 	check_cube("spider head", 32, 4, 8, 8, 8);
+
+	check_player_held_item_poses();
 
 	if(failures) {
 		printf("FAIL test_entity_box_uv: %d mismatches\n", failures);

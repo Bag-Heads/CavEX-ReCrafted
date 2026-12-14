@@ -38,6 +38,8 @@ void aabb_setsize(struct AABB* a, float sx, float sy, float sz);
 void aabb_setsize_centered(struct AABB* a, float sx, float sy, float sz);
 void aabb_translate(struct AABB* a, float x, float y, float z);
 bool aabb_intersection_ray(struct AABB* a, struct ray* r, enum side* s);
+bool aabb_intersection_ray_t(struct AABB* a, struct ray* r, enum side* s,
+							 float* out_t);
 bool aabb_intersection(struct AABB* a, struct AABB* b);
 // Beta AxisAlignedBB.intersectsWith: STRICT (>/<) -- two boxes sharing only a
 // face/edge do NOT intersect. aabb_intersection above is INCLUSIVE (<=), so an

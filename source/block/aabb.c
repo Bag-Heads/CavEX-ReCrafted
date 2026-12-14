@@ -81,7 +81,8 @@ void aabb_translate(struct AABB* a, float x, float y, float z) {
 }
 
 // see: https://tavianator.com/2011/ray_box.html
-bool aabb_intersection_ray(struct AABB* a, struct ray* r, enum side* s) {
+bool aabb_intersection_ray_t(struct AABB* a, struct ray* r, enum side* s,
+							 float* out_t) {
 	assert(a && r);
 
 	float inv_x = 1.0F / r->dx;
@@ -134,7 +135,14 @@ bool aabb_intersection_ray(struct AABB* a, struct ray* r, enum side* s) {
 		}
 	}
 
-	return tmax > fmax(tmin, 0.0F);
+	float t_hit = fmaxf(tmin, 0.0F);
+	if(out_t)
+		*out_t = t_hit;
+	return tmax > t_hit;
+}
+
+bool aabb_intersection_ray(struct AABB* a, struct ray* r, enum side* s) {
+	return aabb_intersection_ray_t(a, r, s, NULL);
 }
 
 bool aabb_intersection(struct AABB* a, struct AABB* b) {

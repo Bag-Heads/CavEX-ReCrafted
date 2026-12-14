@@ -1179,7 +1179,9 @@ static unsigned s_deferred_oversize;
 static unsigned s_deferred_unavailable;
 static unsigned s_deferred_scratch_bytes;
 static unsigned s_deferred_decoder_bytes;
+static uint32_t s_deferred_scratch_off; /* arena offset of scratch when active */
 static bool s_deferred_scan_pending; /* the scan record is owed to telemetry */
+static bool s_scan_deferred_wanted; /* audio.deferred_cave of the current/last scan */
 
 static bool audio_deferred_wanted(void) {
 	return strcmp(config_read_string(&gstate.config_user,
@@ -1246,17 +1248,22 @@ static int audio_deferred_probe_root(int id, const char* root, const char* rel,
 	return n;
 }
 
-/* Runs once per scan, between pass B and pass C. */
-static void audio_deferred_setup(const char* pack) {
+static void audio_deferred_reset_state(void) {
 	s_deferred_active = false;
 	s_deferred_discovered = 0;
 	s_deferred_oversize = 0;
 	s_deferred_unavailable = 0;
 	s_deferred_scratch_bytes = 0;
 	s_deferred_decoder_bytes = 0;
+	s_deferred_scratch_off = 0;
 	/* Cleared WITH the counters (hostile review 06 #6): a record still owed
 	   from an earlier opt-in scan must not be emitted with this scan's zeros. */
 	s_deferred_scan_pending = false;
+}
+
+/* Runs once per scan, between pass B and pass C. */
+static void audio_deferred_setup(const char* pack) {
+	audio_deferred_reset_state();
 	if(!audio_deferred_wanted())
 		return;
 	s_deferred_scan_pending = true;
@@ -1312,13 +1319,81 @@ static void audio_deferred_setup(const char* pack) {
 				s_names[id]);
 		return;
 	}
+	memset(scratch, 0, cap);
+	if(decoder)
+		memset(decoder, 0, decoder_cap);
 	audio_deferred_set_decoder_memory(decoder, decoder_cap);
 	s_variant_count[id] = n;
+	s_deferred_scratch_off = (uint32_t)((const uint8_t*)scratch - s_arena);
 	s_deferred_scratch_bytes = (unsigned)cap;
 	s_deferred_decoder_bytes = (unsigned)decoder_cap;
 	s_deferred_active = true;
 	if(fell_back)
 		s_keys_fallback++;
+}
+
+/* Cache-hit companion to audio_deferred_setup: re-probe SOUND_AMBIENT_CAVE
+   (metadata only, no decode) and attach the deferred loader to the reserved
+   scratch/decoder slice inside the restored arena. False forces a cache miss
+   and a full fresh scan. */
+static bool audio_deferred_restore_from_cache(const char* pack,
+											  uint32_t scratch_off,
+											  uint32_t scratch_cap,
+											  uint32_t decoder_cap,
+											  uint32_t arena_used) {
+	audio_deferred_reset_state();
+	if(scratch_cap == 0 || (scratch_off & (AUDIO_DEFERRED_ALIGN - 1u)) != 0
+	   || (scratch_cap & (AUDIO_DEFERRED_ALIGN - 1u)) != 0
+	   || (decoder_cap & (AUDIO_DEFERRED_ALIGN - 1u)) != 0
+	   || (uint64_t)scratch_off + (uint64_t)scratch_cap + (uint64_t)decoder_cap
+		   > (uint64_t)arena_used)
+		return false;
+
+	const int id = SOUND_AMBIENT_CAVE;
+	char rel[128];
+	audio_sound_table_subpath(s_names[id], rel, sizeof(rel));
+	uint32_t max_frames = 0;
+	size_t max_decoder = 0;
+	int n = audio_deferred_probe_root(id, pack, rel, &max_frames, &max_decoder);
+	if(n == 0 && strcmp(pack, AUDIO_DEFAULT_PACK) != 0) {
+		s_ctr_root = AUDIO_CTR_DEFAULT;
+		n = audio_deferred_probe_root(id, AUDIO_DEFAULT_PACK, rel, &max_frames,
+									  &max_decoder);
+		s_ctr_root = AUDIO_CTR_PACK;
+	}
+	if(n == 0) {
+		s_variant_count[id] = 0;
+		memset(s_variants[id], 0, sizeof(s_variants[id]));
+		audio_deferred_reset_state();
+		return false;
+	}
+	size_t need_cap = ((size_t)max_frames * 2u + (AUDIO_DEFERRED_ALIGN - 1u))
+		& ~(size_t)(AUDIO_DEFERRED_ALIGN - 1u);
+	size_t need_decoder = (max_decoder + (AUDIO_DEFERRED_ALIGN - 1u))
+		& ~(size_t)(AUDIO_DEFERRED_ALIGN - 1u);
+	if(need_cap > scratch_cap || need_decoder > decoder_cap) {
+		s_variant_count[id] = 0;
+		memset(s_variants[id], 0, sizeof(s_variants[id]));
+		audio_deferred_reset_state();
+		return false;
+	}
+	int16_t* scratch = (int16_t*)(s_arena + scratch_off);
+	void* decoder = decoder_cap ? (void*)(s_arena + scratch_off + scratch_cap)
+								: NULL;
+	if(!audio_deferred_attach(scratch, scratch_cap)) {
+		s_variant_count[id] = 0;
+		memset(s_variants[id], 0, sizeof(s_variants[id]));
+		audio_deferred_reset_state();
+		return false;
+	}
+	audio_deferred_set_decoder_memory(decoder, decoder_cap);
+	s_variant_count[id] = n;
+	s_deferred_scratch_off = scratch_off;
+	s_deferred_scratch_bytes = scratch_cap;
+	s_deferred_decoder_bytes = decoder_cap;
+	s_deferred_active = true;
+	s_deferred_scan_pending = true;
+	return true;
 }
 
 /* Resolve ONE key of the current scan: record the visit order, skip the
@@ -1444,12 +1519,11 @@ static void audio_scan_epilogue(bool flush) {
    source hash otherwise; WAV-only roots bypass the cache (status "bypass"
    + the reason).
 
-   audio.deferred_cave ON (the DEFAULT since 2026-10-21) is not cached in
-   this slice (its variants live outside the arena as file references): the
-   cache is bypassed -- neither read nor written -- exactly as if pack.cache
-   were off. Only the explicit opt-out ("off") can use the cache; the key
-   therefore always encodes "off" (the only mode that ever reads or writes an
-   image), so an image can never be applied under the wrong mode. */
+   audio.deferred_cave ON (the DEFAULT since 2026-10-21) is cached under its
+   own key bit (separate from "off"). Its resident arena slice is cached and
+   restored verbatim while the deferred cave key (SOUND_AMBIENT_CAVE) stores
+   its reserved arena scratch/decoder range in the table entry and is re-probed
+   (metadata only, no decode) on restore. */
 
 #define AUDIO_CACHE_DEFERRED_POLICY_VERSION 1u
 
@@ -1517,7 +1591,8 @@ static uint64_t audio_cache_hash_file(uint64_t h, int root_tag,
 
 static uint64_t audio_cache_key_compute(const char* pack, uint32_t target,
 										size_t arena_cap,
-										const struct pack_manifest* manifest) {
+										const struct pack_manifest* manifest,
+										bool deferred_cave) {
 	bool own_index = s_dir_idx == NULL;
 	if(own_index)
 		audio_dir_index_begin();
@@ -1535,7 +1610,7 @@ static uint64_t audio_cache_key_compute(const char* pack, uint32_t target,
 	h = audio_cache_fnv_u32(h, AUDIO_SOUND_COUNT);
 	h = audio_cache_fnv_u32(h, AUDIO_MAX_VARIANTS);
 	h = audio_cache_fnv_u32(h, AUDIO_PASS_COUNT);
-	h = audio_cache_fnv_u32(h, 0u); /* audio.deferred_cave: off (the only cached mode; on, the default, bypasses) */
+	h = audio_cache_fnv_u32(h, deferred_cave ? 1u : 0u);
 	h = audio_cache_fnv_u32(h, AUDIO_CACHE_DEFERRED_POLICY_VERSION);
 	bool is_default = strcmp(pack, AUDIO_DEFAULT_PACK) == 0;
 	h = audio_cache_fnv_u32(h, is_default ? 1u : 0u);
@@ -1576,9 +1651,12 @@ static uint64_t audio_cache_key_compute(const char* pack, uint32_t target,
 }
 
 /* The completed registry as a cache image (offsets, never pointers). False
-   when it cannot be represented (a deferred/NULL variant). */
+   when it cannot be represented (a non-deferred NULL variant, or an active
+   deferred loader writing to the arena scratch). */
 static bool audio_cache_image_build(struct audio_cache_image* img,
 									uint64_t key, uint32_t target) {
+	if(s_deferred_active && !audio_deferred_service_idle())
+		return false;
 	memset(img, 0, sizeof(*img));
 	img->key = key;
 	img->target = target;
@@ -1588,6 +1666,16 @@ static bool audio_cache_image_build(struct audio_cache_image* img,
 	img->protected_short = s_protected_short;
 	img->arena_rejects = s_arena_rejects;
 	for(int id = 0; id < AUDIO_SOUND_COUNT; id++) {
+		if(s_deferred_active && id == SOUND_AMBIENT_CAVE) {
+			/* Deferred cave key: counts[id]=0 skips variant bounds checks in
+			   audio_cache_read while v[id][0] carries the reserved arena
+			   scratch/decoder range for audio_deferred_restore_from_cache. */
+			img->counts[id] = 0;
+			img->v[id][0].offset = s_deferred_scratch_off;
+			img->v[id][0].frames = s_deferred_scratch_bytes;
+			img->v[id][0].rate = s_deferred_decoder_bytes;
+			continue;
+		}
 		img->counts[id] = (uint8_t)s_variant_count[id];
 		for(int v = 0; v < s_variant_count[id]; v++) {
 			const struct audio_sample* smp = &s_variants[id][v];
@@ -1684,7 +1772,7 @@ const char* audio_registry_cache_bypass_reason(void) {
 }
 
 /* Scan prologue with the cache ON: true = restored (the scan is complete). */
-static bool audio_cache_try_restore(const char* pack) {
+static bool audio_cache_try_restore(const char* pack, bool deferred_cave) {
 	audio_cache_dir_for(pack, s_cache_dir, sizeof(s_cache_dir));
 	const struct pack_manifest* manifest;
 	const char* bypass = audio_cache_policy(pack, &manifest);
@@ -1695,7 +1783,8 @@ static bool audio_cache_try_restore(const char* pack) {
 	}
 	ptime_t t0 = time_get();
 	s_cache_key = audio_cache_key_compute(pack, AUDIO_CACHE_HOST_TARGET,
-										  s_arena_size, manifest);
+										  s_arena_size, manifest,
+										  deferred_cave);
 	ptime_t t1 = time_get();
 	s_cache_key_us = (unsigned)(time_diff_s(t0, t1) * 1.0e6f);
 	const char* reason = "";
@@ -1709,9 +1798,27 @@ static bool audio_cache_try_restore(const char* pack) {
 		s_cache_write_pending = true; /* publish once this scan completes */
 		return false;
 	}
+	bool had_deferred_slice = deferred_cave
+		&& s_cache_img.counts[SOUND_AMBIENT_CAVE] == 0
+		&& s_cache_img.v[SOUND_AMBIENT_CAVE][0].frames > 0;
+	if(had_deferred_slice) {
+		if(!audio_deferred_restore_from_cache(
+			   pack, s_cache_img.v[SOUND_AMBIENT_CAVE][0].offset,
+			   s_cache_img.v[SOUND_AMBIENT_CAVE][0].frames,
+			   s_cache_img.v[SOUND_AMBIENT_CAVE][0].rate,
+			   s_cache_img.arena_used)) {
+			s_arena_used = 0;
+			s_cache_state = "miss";
+			s_cache_reason = "deferred cave mismatch";
+			s_cache_write_pending = true;
+			return false;
+		}
+	}
 	/* Validated in full by audio_cache_read: publish. */
 	s_arena_used = s_cache_img.arena_used;
 	for(int id = 0; id < AUDIO_SOUND_COUNT; id++) {
+		if(had_deferred_slice && id == SOUND_AMBIENT_CAVE)
+			continue;
 		s_variant_count[id] = s_cache_img.counts[id];
 		for(int v = 0; v < AUDIO_MAX_VARIANTS; v++) {
 			if(v < s_variant_count[id]) {
@@ -1760,8 +1867,7 @@ const char* audio_registry_cache_reason(void) {
 
 bool audio_registry_cache_publish_target(uint32_t target, char* dir_out,
 										 size_t dir_size) {
-	if(!s_registry_loaded || !s_arena || audio_registry_async_pending()
-	   || s_deferred_active)
+	if(!s_registry_loaded || !s_arena || audio_registry_async_pending())
 		return false;
 	char pack[320];
 	snprintf(pack, sizeof(pack), "%s", s_effective_root);
@@ -1772,7 +1878,8 @@ bool audio_registry_cache_publish_target(uint32_t target, char* dir_out,
 	const struct pack_manifest* manifest;
 	if(audio_cache_policy(pack, &manifest))
 		return false; /* bypassed pack: nothing to publish (see the policy) */
-	uint64_t key = audio_cache_key_compute(pack, target, s_arena_size, manifest);
+	uint64_t key = audio_cache_key_compute(pack, target, s_arena_size, manifest,
+										   s_scan_deferred_wanted);
 	return audio_cache_image_build(&s_cache_img, key, target)
 		&& audio_cache_write(dir, &s_cache_img, s_arena);
 }
@@ -1791,6 +1898,8 @@ static void audio_registry_scan(const char* pack) {
 	s_keys_fallback = 0;
 	s_protected_silent = 0;
 	s_protected_short = 0;
+	audio_deferred_reset_state();
+	s_scan_deferred_wanted = audio_deferred_wanted();
 	audio_ctr_reset();
 	audio_dir_index_begin();
 #ifdef CAVEWII_TESTING
@@ -1801,8 +1910,8 @@ static void audio_registry_scan(const char* pack) {
 	s_cache_state = NULL;
 	s_cache_reason = "";
 	s_cache_key_us = s_cache_read_us = s_cache_write_us = 0;
-	if(audio_pack_cache_wanted() && !audio_deferred_wanted()
-	   && audio_cache_try_restore(pack)) {
+	if(audio_pack_cache_wanted()
+	   && audio_cache_try_restore(pack, s_scan_deferred_wanted)) {
 		audio_scan_epilogue(true); /* frees the index, flushes for the DSP */
 		return;
 	}

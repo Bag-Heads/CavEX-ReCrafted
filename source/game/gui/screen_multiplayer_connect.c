@@ -118,6 +118,10 @@ void screen_multiplayer_connect_show_disconnected(const char* reason,
 	screen_set(&screen_multiplayer_connect_impl);
 }
 
+const char* screen_multiplayer_connect_error(void) {
+	return (mpc_state == MPC_ERROR && mpc_error[0]) ? mpc_error : NULL;
+}
+
 /* The approved 640x480 composition; one geometry drives ink and hit tests. */
 static int mpc_px(int v) { return v * gfx_height() / 480; }
 static struct fep_rect mpc_rect(int x, int y, int w, int h) {
@@ -179,6 +183,8 @@ static bool mpc_target_enabled(int target) {
 	return target == 0 || (target == 1 && mpc_state == MPC_ERROR);
 }
 static void mpc_return_to_join(void) {
+	mpc_error[0] = '\0';
+	mpc_state = MPC_BRINGUP;
 	(void)play_session_set_tab(PLAY_TAB_JOIN);
 	screen_set(screen_multiplayer_setup ? screen_multiplayer_setup : &screen_title);
 }
@@ -871,5 +877,9 @@ struct screen screen_multiplayer_connect_impl = {
 /* No MP client on this platform; the symbol exists so main.c's
  * registration line can take its address unconditionally. */
 struct screen screen_multiplayer_connect_impl = {0};
+
+const char* screen_multiplayer_connect_error(void) {
+	return NULL;
+}
 
 #endif

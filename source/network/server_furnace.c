@@ -132,8 +132,7 @@ void furnace_te_free(struct server_local* s, w_coord_t x, w_coord_t y,
 
 // Push furnace_te.items[0..2] into an open furnace window at this pos + send diffs,
 // so live smelting (output appearing, fuel/input shrinking) is visible.
-static void furnace_push_window(struct server_local* s,
-								struct server_player* body,
+static void furnace_push_window(struct server_player* body,
 								struct server_world* w, w_coord_t x,
 								w_coord_t y, w_coord_t z,
 								const struct furnace_te* f) {
@@ -188,11 +187,10 @@ static void furnace_push_open_window(struct server_local* s,
 									 struct server_world* w, w_coord_t x,
 									 w_coord_t y, w_coord_t z,
 									 const struct furnace_te* f) {
-	(void)s;
 	for(unsigned i = 0; i < 2; i++) {
 		struct server_player* body = server_local_damage_candidate(s, i);
 		if(body)
-			furnace_push_window(s, body, w, x, y, z, f);
+			furnace_push_window(body, w, x, y, z, f);
 	}
 }
 
@@ -222,8 +220,7 @@ void furnace_server_load_fixup_w(struct server_world* w, w_coord_t cx,
 	for(int i = 0; i < st.max_furnace; i++) {
 		if(!te_store_row_owned(&st, TE_KIND_FURNACE, i))
 			continue;
-		w_coord_t x = st.furnace_pos[i].x, y = st.furnace_pos[i].y,
-				  z = st.furnace_pos[i].z;
+		w_coord_t x = st.furnace_pos[i].x, z = st.furnace_pos[i].z;
 		if(furnace_chunk_of(x) != cx || furnace_chunk_of(z) != cz)
 			continue;
 		struct furnace_te* f = &st.furnaces[i];
@@ -246,6 +243,7 @@ void furnace_server_load_fixup_w(struct server_world* w, w_coord_t cx,
 
 #ifdef CAVEWII_SERVER_LOCAL_TEST
 		if(furnace_test_force_block_fixup()) {
+			w_coord_t y = st.furnace_pos[i].y;
 			struct block_data blk;
 			if(server_world_get_block(w, x, y, z, &blk)
 			   && (blk.type == BLOCK_FURNACE || blk.type == BLOCK_FURNACE_LIT)) {

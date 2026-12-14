@@ -97,6 +97,71 @@ uint8_t render_item_flat_uv(uint8_t origin, int cell, int k) {
 	return (uint8_t)(v > 255 ? 255 : v);
 }
 
+/* DYE-ICON: does cell (cx,cy) of the loaded items.png hold any art? Answers
+ * are kept per cell until the sheet changes (new pixels or a pack reload, the
+ * container_armour_ghost key). A sheet that cannot be sampled (not loaded,
+ * not a 256-grid square) counts as having art: the Beta cell is drawn. */
+/* Cold (STACK-0121 size: the testprof .dol was 128 B over its bss-end
+ * ceiling): the scan runs once per cell per items.png generation, then the
+ * bits answer. Out of line and size-optimized; same C, same answers. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define ITEMS_CELL_COLD __attribute__((noinline, optimize("Os", "no-unroll-loops", "no-peel-loops")))
+#else
+#define ITEMS_CELL_COLD
+#endif
+static ITEMS_CELL_COLD bool items_cell_has_art(unsigned cx, unsigned cy) {
+	static const uint8_t* seen_data;
+	static uint32_t seen_generation;
+	static uint8_t known[32], art[32];
+	struct tex_gfx* sheet = &texture_items;
+	if(!sheet->data || sheet->width < 256 || sheet->width != sheet->height
+	   || sheet->width % 256 != 0)
+		return true;
+#ifdef PLATFORM_WII
+	/* tex_gfx_lookup decodes RGB5A3 / I8 / IA4 only; items.png is RGB5A3 */
+	if(sheet->fmt != TEX_FMT_RGBA16)
+		return true;
+#endif
+	uint32_t generation = tex_map_live_generation();
+	if(seen_data != sheet->data || seen_generation != generation) {
+		seen_data = sheet->data;
+		seen_generation = generation;
+		memset(known, 0, sizeof(known));
+	}
+	unsigned cell = cy * 16 + cx;
+	uint8_t bit = (uint8_t)(1u << (cell % 8));
+	if(!(known[cell / 8] & bit)) {
+		int size = (int)(sheet->width / 16);
+		bool any = false;
+		for(int v = 0; v < size && !any; v++)
+			for(int u = 0; u < size && !any; u++) {
+				uint8_t c[4];
+				tex_gfx_lookup(sheet, (int)cx * size + u, (int)cy * size + v, c);
+				any = c[3] >= 128;
+			}
+		known[cell / 8] |= bit;
+		art[cell / 8] = (uint8_t)(any ? art[cell / 8] | bit
+									  : art[cell / 8] & ~bit);
+	}
+	return (art[cell / 8] & bit) != 0;
+}
+
+/* noinline: keeps render_item_flat's code as it was before DYE-ICON's
+ * cold scan moved out of line (one call per flat item, as before). */
+__attribute__((noinline)) void render_item_icon_cell(const struct item* item,
+						   const struct item_data* stack, uint8_t* cell_x,
+						   uint8_t* cell_y) {
+	assert(item && stack && cell_x && cell_y);
+	item_icon_cell(item, stack, cell_x, cell_y);
+	uint8_t base_x = item->render_data.item.texture_x;
+	uint8_t base_y = item->render_data.item.texture_y;
+	if((*cell_x != base_x || *cell_y != base_y)
+	   && !items_cell_has_art(*cell_x, *cell_y)) {
+		*cell_x = base_x;
+		*cell_y = base_y;
+	}
+}
+
 void render_item_flat(struct item* item, struct item_data* stack, mat4 view,
 					  bool fullbright, enum render_item_env env) {
 	assert(item && stack && view);
@@ -131,8 +196,12 @@ void render_item_flat(struct item* item, struct item_data* stack, mat4 view,
 
 		gfx_bind_texture(b->transparent ? &texture_anim : &texture_terrain);
 	} else {
-		s = item->render_data.item.texture_x * 16;
-		t = item->render_data.item.texture_y * 16;
+		/* DYE-ICON: the stack's own cell (dye colours), not the item's base
+		 * cell [Item.getIconIndex, ItemDye.java:25-29]. */
+		uint8_t cell_x, cell_y;
+		render_item_icon_cell(item, stack, &cell_x, &cell_y);
+		s = cell_x * 16;
+		t = cell_y * 16;
 
 		/* ci-1101/31: in split viewport 1 the compass/clock come from THAT
 		 * player's private 16x16 needle texture (texture.h), drawn whole,

@@ -345,7 +345,9 @@ static float pointer_x, pointer_y, pointer_angle;
 /* Screen-only sub-focus the model has no row for: the tab strip (-1 = the
  * ring is on the form, else 0 Load / 1 Create / 2 Join). */
 static int tab_focus;
+extern bool screen_sworld_last_create_spawn_failed(void);
 static bool create_failed; /* the last create attempt failed */
+static bool create_spawn_failed; /* failure came from spawn-point search */
 static struct gutil_menu_focus pointer_focus;
 /* THE POINTER RULE's memory (widget_osk.h osk_pointer_rest_step). */
 static struct osk_pointer_rest pointer_rest;
@@ -573,6 +575,7 @@ static void screen_cworld_reset(struct screen* s, int width, int height) {
 	tab_focus = -1;
 	create_latch = false;
 	create_failed = false;
+	create_spawn_failed = false;
 	pointer_available = false;
 	pointer_focus = (struct gutil_menu_focus) {0};
 	pointer_rest = (struct osk_pointer_rest) {false, -1};
@@ -623,10 +626,12 @@ static void cworld_try_create(void) {
 		input_text_enable(false);
 		play_session_clear_draft();
 		create_failed = false;
+		create_spawn_failed = false;
 	} else {
 		fprintf(stderr, "[cworld] create failed for '%s'\n", folder_base);
 		create_latch = false; /* stay on the form, retryable */
 		create_failed = true; /* and SAY so on the card */
+		create_spawn_failed = screen_sworld_last_create_spawn_failed();
 	}
 }
 
@@ -816,7 +821,9 @@ static const char* cworld_a_label(int focus) {
 static bool cworld_info_lines(const char* line[2]) {
 	line[1] = "You can change mode until you create the world.";
 	if(create_failed) {
-		line[0] = "Couldn't create that world - try another name.";
+		line[0] = create_spawn_failed
+			? "Couldn't find a spawn point - try another seed."
+			: "Couldn't create that world - try another name.";
 		return true;
 	}
 	int focus = cworld_focus_target();

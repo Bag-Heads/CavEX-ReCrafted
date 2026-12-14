@@ -40,7 +40,7 @@
  * Frames that never reach the loop tail (main.c's portal-notice frames, which
  * do no RPC or world work) are not counted. */
 struct client_respawn_timing {
-	bool armed, frame_set, ready_seen, done;
+	bool armed, frame_set, ready_seen, done, hint_had, hint_matched;
 	ptime_t press;
 	uint32_t press_frame;
 	uint32_t ready_ms, ready_frames, alive_ms, alive_frames;

@@ -894,6 +894,20 @@ void* mem2_audio_region(size_t want, size_t* out_size) {
 	return mem2_audio_granted ? mem2_audio_base : NULL;
 }
 
+bool mem2_relaunch_buffer(void** out_base, size_t* out_size) {
+	if(out_base)
+		*out_base = NULL;
+	if(out_size)
+		*out_size = 0;
+	if(!mem2_ready || !mem2_base || mem2_carve_size == 0)
+		return false;
+	if(out_base)
+		*out_base = mem2_base;
+	if(out_size)
+		*out_size = mem2_carve_size;
+	return true;
+}
+
 size_t mem2_stat_carve_size(void) { return mem2_carve_size; }
 size_t mem2_stat_audio_region_size(void) { return mem2_audio_reserved; }
 
@@ -1728,6 +1742,14 @@ static void mp_backing_region_release(void* region, size_t bytes) {
 // malloc/free. (The Wii texel path needs 32-byte alignment, but on PC textures
 // go through pc/texture.c's own malloc, not mem2_alloc.)
 void mem2_init(void) {}
+
+bool mem2_relaunch_buffer(void** out_base, size_t* out_size) {
+	if(out_base)
+		*out_base = NULL;
+	if(out_size)
+		*out_size = 0;
+	return false;
+}
 
 // PC has no regions to carve, so the audio region stays a LAZY plain malloc --
 // exactly where and when the arena was claimed before this seam existed. Keeping

@@ -280,7 +280,7 @@ static void test_zip(const char* dir) {
 	CHECK(bi_zip_open(path, &z) == BI_ZIP_OK);
 	bi_zip_entry e;
 	bi_zip_entry_at(z, 0, &e);
-	volatile bool cancel = true;
+	bool cancel = true;
 	CHECK(bi_zip_extract(z, &e, mem_sink, &m, &cancel) == BI_ZIP_CANCELLED);
 	bi_zip_close(z);
 

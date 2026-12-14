@@ -9,7 +9,7 @@
 	(at your option) any later version.
 */
 
-/* Native Display menu: only the live View Bobbing setting is exposed.
+/* Native Display menu: exposes the live View Bobbing and Show Chat settings.
  * Uncertified detail/reach presets and screen-safe-area adjustment stay in
  * the release backlog (docs/ui_design/native_rework_2026-09-04.md).
  * No simulation, lighting values or render-quality defaults change here. */
@@ -33,11 +33,13 @@
 
 enum video_id {
 	VIDEO_VIEW_BOBBING = 5, /* EnumOptions ordinal [740c583 EnumOptions]. */
+	VIDEO_SHOW_CHAT = 151,  /* ui.show_chat -- closed HUD chat visibility toggle (maintainer 2026-12-12). */
 	VIDEO_DONE = 200,
 };
 
 enum video_control_index {
 	VC_VIEW_BOBBING = 0,
+	VC_SHOW_CHAT,
 	VC_DONE,
 	VC_COUNT,
 };
@@ -50,6 +52,7 @@ struct video_control {
 
 static const struct video_control controls[VC_COUNT] = {
 	{VIDEO_VIEW_BOBBING, "View Bobbing", true},
+	{VIDEO_SHOW_CHAT, "Show Chat", true},
 	{VIDEO_DONE, "Back", true},
 };
 
@@ -59,6 +62,7 @@ static struct gutil_menu_repeat repeat;
 static bool pointer_available;
 static float pointer_x, pointer_y, pointer_angle;
 static bool view_bobbing_value = true;
+static bool show_chat_value = true;
 static bool save_failed;
 static enum gutil_menu_origin origin;
 static char labels[VC_COUNT][64];
@@ -68,14 +72,18 @@ static void video_format_label(int id, bool value, char* out,
 							   size_t out_size) {
 	if(id == VIDEO_VIEW_BOBBING)
 		snprintf(out, out_size, "View Bobbing: %s", value ? "ON" : "OFF");
+	else if(id == VIDEO_SHOW_CHAT)
+		snprintf(out, out_size, "Show Chat: %s", value ? "ON" : "OFF");
 	else
 		snprintf(out, out_size, "Back");
 }
 
 static void video_refresh_labels(void) {
-	for(size_t k = 0; k < VC_COUNT; k++)
-		video_format_label(controls[k].id, view_bobbing_value, labels[k],
-						   sizeof(labels[k]));
+	for(size_t k = 0; k < VC_COUNT; k++) {
+		bool val = (controls[k].id == VIDEO_SHOW_CHAT) ? show_chat_value
+													   : view_bobbing_value;
+		video_format_label(controls[k].id, val, labels[k], sizeof(labels[k]));
+	}
 }
 
 /* Approved studio.js geometry, scaled from its 640 x 480 canvas. */
@@ -124,29 +132,38 @@ static void opt_button(struct fep_rect r, const char* text, bool enabled, bool f
 }
 static struct fep_rect video_target_rect(int target) {
 	if(target == VC_VIEW_BOBBING) return opt_rect(476, 132, 108, 44);
+	if(target == VC_SHOW_CHAT) return opt_rect(476, 238, 108, 44);
 	if(target == VC_DONE) return opt_footer(false);
 	return fep_rect(0, 0, 0, 0);
 }
 
 static bool video_commit(void) {
-	int old_value
+	int old_bobbing
 		= config_read_int(&gstate.config_user, "render.view_bobbing", 1);
-	int new_value = view_bobbing_value ? 1 : 0;
+	int old_chat
+		= config_read_int(&gstate.config_user, "ui.show_chat", 1);
+	int new_bobbing = view_bobbing_value ? 1 : 0;
+	int new_chat = show_chat_value ? 1 : 0;
 
 	/* The texture-pack transaction precedent (options_commit): set -> apply
-	 * -> save; on failure restore the old key, re-apply, re-save. */
+	 * -> save; on failure restore old keys, re-apply, re-save. */
 	bool applied
-		= config_set_int(&gstate.config_user, "render.view_bobbing", new_value)
+		= config_set_int(&gstate.config_user, "render.view_bobbing", new_bobbing)
+		&& config_set_int(&gstate.config_user, "ui.show_chat", new_chat)
 		&& config_save(&gstate.config_user, "config.json");
 	if(applied) {
 		gstate.config.view_bobbing = view_bobbing_value;
+		gstate.config.hide_chat = !show_chat_value;
 		return true;
 	}
 
-	if(config_set_int(&gstate.config_user, "render.view_bobbing", old_value))
+	if(config_set_int(&gstate.config_user, "render.view_bobbing", old_bobbing)
+	   && config_set_int(&gstate.config_user, "ui.show_chat", old_chat))
 		(void)config_save(&gstate.config_user, "config.json");
-	view_bobbing_value = old_value != 0;
+	view_bobbing_value = old_bobbing != 0;
+	show_chat_value = old_chat != 0;
 	gstate.config.view_bobbing = view_bobbing_value;
+	gstate.config.hide_chat = !show_chat_value;
 	video_refresh_labels();
 	return false;
 }
@@ -185,6 +202,13 @@ static void video_toggle_bobbing(void) {
 	video_refresh_labels();
 }
 
+static void video_toggle_chat(void) {
+	show_chat_value = !show_chat_value;
+	gstate.config.hide_chat = !show_chat_value;
+	save_failed = false;
+	video_refresh_labels();
+}
+
 static void screen_video_settings_reset(struct screen* s, int width,
 										int height) {
 	s->render_world = screen_options_from_pause();
@@ -200,6 +224,7 @@ static void screen_video_settings_reset(struct screen* s, int width,
 	pointer_available = false;
 	save_failed = false;
 	view_bobbing_value = gstate.config.view_bobbing;
+	show_chat_value = !gstate.config.hide_chat;
 	video_refresh_labels();
 }
 
@@ -223,10 +248,16 @@ static void screen_video_settings_update(struct screen* s, float dt) {
 	int step = gutil_menu_repeat_step(&repeat, down - up, dt);
 	if(navigating) origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;
 	if(step) video_step_selection(step);
-	if(!up && !down && selected == VC_VIEW_BOBBING && left != right
+	if(!up && !down && (selected == VC_VIEW_BOBBING || selected == VC_SHOW_CHAT)
+	   && left != right
 	   && (input_pressed(IB_GUI_LEFT) || input_pressed(IB_GUI_RIGHT))) {
-		view_bobbing_value = right;
-		gstate.config.view_bobbing = view_bobbing_value;
+		if(selected == VC_VIEW_BOBBING) {
+			view_bobbing_value = right;
+			gstate.config.view_bobbing = view_bobbing_value;
+		} else {
+			show_chat_value = right;
+			gstate.config.hide_chat = !show_chat_value;
+		}
 		save_failed = false;
 		video_refresh_labels();
 		audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
@@ -241,6 +272,7 @@ static void screen_video_settings_update(struct screen* s, float dt) {
 	if(d.action == GUTIL_MENU_ACTIVATE) {
 		audio_play_ui(SOUND_RANDOM_CLICK, 1.0F, 1.0F);
 		if(d.target == VC_VIEW_BOBBING) video_toggle_bobbing();
+		else if(d.target == VC_SHOW_CHAT) video_toggle_chat();
 		else if(d.target == VC_DONE) video_leave();
 	}
 	if(click) return;
@@ -255,15 +287,20 @@ static void screen_video_settings_render2D(struct screen* s, int width, int heig
 	if(screen_options_from_pause()) fep_fill(fep_rect(0, 0, width, height), 0, 0, 0, 180);
 	else if(!fep_backdrop(width, height, FEP_BACKDROP_WASH_MENU)) gutil_bg();
 	opt_text(32, 22, 28, 576, "Display", false);
-	struct fep_rect panel = opt_rect(32, 100, 576, 188);
+	struct fep_rect panel = opt_rect(32, 100, 576, 256);
 	fep_paper(panel); fep_bevel(panel);
 	opt_text(60, 143, 20, 336, "View bobbing", true);
 	opt_button(video_target_rect(VC_VIEW_BOBBING), view_bobbing_value ? "On" : "Off", true, selected == VC_VIEW_BOBBING);
 	if(view_bobbing_value && selected != VC_VIEW_BOBBING)
 		fep_outline(video_target_rect(VC_VIEW_BOBBING), opt_px(2), 48, 48, 48, 255);
-	opt_text(60, 221, 16, 500, "Moves the view while walking.", true);
+	opt_text(60, 194, 16, 500, "Moves the view while walking.", true);
+	opt_text(60, 249, 20, 336, "Show chat", true);
+	opt_button(video_target_rect(VC_SHOW_CHAT), show_chat_value ? "On" : "Off", true, selected == VC_SHOW_CHAT);
+	if(show_chat_value && selected != VC_SHOW_CHAT)
+		fep_outline(video_target_rect(VC_SHOW_CHAT), opt_px(2), 48, 48, 48, 255);
+	opt_text(60, 300, 16, 500, "Shows multiplayer chat messages while playing.", true);
 	if(save_failed)
-		opt_text(60, 304, 16, 520,
+		opt_text(60, 368, 16, 520,
 			"Could not save. Press Back again to leave without saving", false);
 	struct fep_rect back = opt_footer(true);
 	if(selected == VC_DONE) fep_outline(back, opt_px(3), 255, 255, 255, 255);

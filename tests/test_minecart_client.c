@@ -32,6 +32,7 @@
 
 #include "block/blocks.h"
 #include "block/blocks_data.h"
+#include "graphics/render_item.h"
 #include "entity/entity.h"
 #include "entity/entity_minecart.h"
 #include "entity/entity_local_player.h" /* D1 ride-action frame hook */
@@ -2043,6 +2044,35 @@ static void test_fly_soak_straight_with_walker(void) {
 	clear_transport();
 }
 
+/* Verify chest/furnace minecarts map to Beta's cargo blocks, explicit
+ * front-facing metadata (chest latch=0, furnace mouth=2), and 0.75-scale
+ * cavity-centered transform (RenderMinecart.java:56-71). */
+static void test_minecart_cargo_render(uint32_t id_cart) {
+	(void)id_cart;
+	assert(entity_minecart_cargo_block_id(0) == 0
+		   && "rideable minecart draws no cargo block");
+	assert(entity_minecart_cargo_block_id(1) == BLOCK_CHEST
+		   && entity_minecart_cargo_block_meta(1) == 0
+		   && "chest minecart maps to BLOCK_CHEST front-facing meta 0");
+	assert(entity_minecart_cargo_block_id(2) == BLOCK_FURNACE
+		   && entity_minecart_cargo_block_meta(2) == 2
+		   && "furnace minecart maps to BLOCK_FURNACE front-facing meta 2");
+
+	mat4 cart_m = GLM_MAT4_IDENTITY_INIT, cargo_m;
+	entity_minecart_cargo_model(cart_m, cargo_m);
+	assert(fabsf(glm_mat4_det(cargo_m) - (0.75f * 0.75f * 0.75f)) < 1e-4f
+		   && "cargo block scale is 12/16 (0.75) with positive determinant");
+	vec3 bot, top;
+	glm_mat4_mulv3(cargo_m, (vec3){0.5f, 0.0f, 0.5f}, 1.0f, bot);
+	glm_mat4_mulv3(cargo_m, (vec3){0.5f, 1.0f, 0.5f}, 1.0f, top);
+	assert(fabsf(bot[0]) < 1e-4f && fabsf(bot[2] - 2.0f / 16.0f) < 1e-4f
+		   && fabsf(bot[1] - 11.0f / 64.0f) < 1e-4f
+		   && "cargo bottom sits centered in cart cavity at (0, 11/64, 2/16)");
+	assert(fabsf(top[0]) < 1e-4f && fabsf(top[2] - 2.0f / 16.0f) < 1e-4f
+		   && fabsf(top[1] - 59.0f / 64.0f) < 1e-4f
+		   && "cargo top rises 12/16 above bottom (59/64 total)");
+}
+
 int main(void) {
 	static char env[] = "CAVEWII_AGENT=1";
 	putenv(env);
@@ -2156,6 +2186,9 @@ int main(void) {
 
 	printf("== Test 14 (C61): guest JUMP get-off frame-to-tick latch ==\n");
 	test_c61_guest_jump_latch();
+
+	printf("== Test 15: Chest/furnace minecart cargo rendering ==\n");
+	test_minecart_cargo_render(1294);
 
 	printf("== Test 10: Ride lifecycle resets ==\n");
 	test_ride_lifecycle_resets(1100);

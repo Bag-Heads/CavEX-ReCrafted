@@ -71,12 +71,17 @@ static void ticks(struct server_local* s, unsigned n) {
  * is (far op, far-class result) or (lethal op, lethal-class result). */
 #define PAIR_OP_FAR (SGR_OP_FAR | 0x202u)
 #define PAIR_OP_LETHAL 0x202u
-static uint32_t pair_stop, pair_reads, pair_far_reads, pair_lethal_reads;
+static uint32_t pair_ready, pair_go, pair_stop, pair_reads, pair_far_reads,
+	pair_lethal_reads;
 static uint32_t pair_lethal_result_far_op, pair_far_result_lethal_op,
 	pair_other;
 static void* pair_reader(void* unused) {
 	(void)unused;
 	uint32_t reads = 0, fr = 0, lr = 0, a = 0, b = 0, other = 0;
+	__atomic_store_n(&pair_ready, 1u, __ATOMIC_RELEASE);
+	while(!__atomic_load_n(&pair_go, __ATOMIC_ACQUIRE)
+		  && !__atomic_load_n(&pair_stop, __ATOMIC_ACQUIRE))
+		;
 	while(!__atomic_load_n(&pair_stop, __ATOMIC_ACQUIRE)) {
 		uint32_t op = 0;
 		const enum sgr_lethal_result r = server_local_guest_death_result(&op);
@@ -330,16 +335,31 @@ int main(int argc, char** argv) {
 			  && op == SGR_OP_MAX,
 			  "pair: the largest op and the largest result round-trip");
 		server_local_guest_death_publish(PAIR_OP_LETHAL, SGR_LETHAL_APPLIED);
+		__atomic_store_n(&pair_ready, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&pair_go, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&pair_stop, 0u, __ATOMIC_RELEASE);
 		struct thread reader;
-		check(thread_create(&reader, pair_reader, NULL, 64),
-			  "pair: reader thread started");
+		bool reader_started = thread_create(&reader, pair_reader, NULL, 64);
+		check(reader_started, "pair: reader thread started");
+		if(reader_started) {
+			bool reader_ready = false;
+			for(unsigned w = 0; w < 5000u && !reader_ready; w++) {
+				reader_ready
+					= __atomic_load_n(&pair_ready, __ATOMIC_ACQUIRE) != 0u;
+				if(!reader_ready)
+					thread_msleep(1);
+			}
+			check(reader_ready, "pair: reader thread reached start gate");
+		}
+		__atomic_store_n(&pair_go, 1u, __ATOMIC_RELEASE);
 		for(unsigned i = 0; i < 3000000u; i++) {
 			server_local_guest_death_publish(PAIR_OP_FAR, SGR_FAR_ARMED);
 			server_local_guest_death_publish(PAIR_OP_LETHAL,
 											 SGR_LETHAL_APPLIED);
 		}
 		__atomic_store_n(&pair_stop, 1u, __ATOMIC_RELEASE);
-		thread_join(&reader);
+		if(reader_started)
+			thread_join(&reader);
 		printf("pair: %u reads (%u far, %u lethal); lethal result with far "
 			   "op %u, far result with lethal op %u, other %u\n",
 			   (unsigned)pair_reads, (unsigned)pair_far_reads,

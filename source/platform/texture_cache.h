@@ -63,7 +63,9 @@ struct tex_gfx;
    non-default pack; author art or the verified generated backdrop only. */
 /* 5: raw-jar packs (tex_beta_compose.h) -- gui/container.png chest, composed
    gui_2.png/anim.png; a cached pre-5 load of such a pack holds E&A sheets. */
-#define TEX_CACHE_POLICY_VERSION 5u
+/* 6: Beta ImageBufferDownload.parseUserSkin headwear alpha normalization on
+   mob/char.png (zeroes [width/2..width, 0..h_end/2) when fully opaque). */
+#define TEX_CACHE_POLICY_VERSION 6u
 
 enum tex_cache_target {
 	TEX_CACHE_TARGET_PC = 1, /* RGBA8 images (GL uploads) */

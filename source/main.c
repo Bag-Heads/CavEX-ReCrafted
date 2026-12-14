@@ -50,6 +50,7 @@
 #include <unistd.h>
 #include <wiiuse/wpad.h>
 #include "platform/wii/net_bringup.h" // C1: net_bringup_shutdown() at process teardown
+#include "platform/wii_self_restart.h"
 #endif
 
 #include "platform/remote_capture.h"
@@ -118,6 +119,7 @@
 // the REMOTE gate and its cumulative counter live here -- see that header's
 // top comment for why the two are split.
 #include "game/gui/screen_load_world.h"
+extern bool screen_mps_ping_reap_poll(bool blocking_shutdown);
 #include "game/gui/loading_indicator.h" /* r20 join-split: the joining pane */
 #include "platform/input_inventory.h" /* r20 join-split: the Cancel intent */
 #include "carve_observer.h"
@@ -132,8 +134,14 @@
 #include "network/client_interface.h"
 #include "network/client_frame_worlds.h"
 #include "network/ride_refuse_diag.h"
+#include "network/update_check_net.h"
+#ifndef CW_APP_VERSION
+#define CW_APP_VERSION "0.1.3"
+#endif
 #include "network/far_lod_mode.h"
 #include "network/mp_session.h"
+#include "network/ckpt_undo.h"
+#include "network/complex_block_archive.h"
 #include "network/entity_archive.h" // chunk_entities_preserve_index_fallbacks (heartbeat save_idx_fb)
 #include "network/region_archive.h"
 #include "network/server_interface.h"
@@ -236,8 +244,10 @@ static void power_quit_frame(bool remote_provider, bool local_owned) {
 		screen_pause_quit_report(POWER_QUIT_PENDING);
 	bi_progress import;
 	beta_import_poll(&import); /* terminal polling also joins the importer */
+	update_apply_poll();
 	struct power_quit_input in = {
-		.importing = import.state >= BI_SCANNING && import.state <= BI_SWAPPING,
+		.importing = (import.state >= BI_SCANNING && import.state <= BI_SWAPPING)
+			|| !update_apply_is_idle(),
 		.remote = remote_provider || gstate.remote_session,
 		.loading = (gstate.world_switch_pending && (local_owned || gstate.world_loaded))
 			|| gstate.players[0].current_screen == &screen_load_world
@@ -248,8 +258,10 @@ static void power_quit_frame(bool remote_provider, bool local_owned) {
 	};
 	uint64_t now = cw_mob_cost_now_ns() / UINT64_C(1000000);
 	enum power_quit_action action = power_quit_step(&s_power_quit, now, &in);
-	if(action == POWER_QUIT_CANCEL_IMPORT)
+	if(action == POWER_QUIT_CANCEL_IMPORT) {
 		beta_import_cancel();
+		update_apply_cancel();
+	}
 	else if(action == POWER_QUIT_BEGIN_EXIT)
 		screen_pause_power_quit();
 	else if(action == POWER_QUIT_READY)
@@ -386,19 +398,31 @@ void main_client_guest_tick_dispatch(const struct input_player_frame* guest_fram
 	if(!clin_transfer_actor_held(1)
 	   && clin_local_tick_begin(1)) {
 		struct entity* gb = gstate.players[1].local_player;
+		void* gb_world = gb ? gb->world : NULL;
 		/* The guest uses the owned walk directly, so apply the same Beta
-		 * blockExists boundary that the host's entity tick applies. */
-		if(gb && local_player_column_present(gb->world,
+		 * blockExists boundary that the host's entity tick applies, and enter
+		 * view 1's world scope (matching gb_world) so entity-push / pistons /
+		 * particles query the guest's own dimension. */
+		bool walked = false;
+		if(gb && local_player_column_present(gb_world,
 			(w_coord_t)floorf(gb->pos[0]), (w_coord_t)floorf(gb->pos[2]))) {
+			struct clin_view_world gw;
+			if(clin_world_view_enter(1, &gw)) {
+				if(gw.terrain == gb_world) {
 #ifndef CAVEWII_F1_DISPATCH_ONLY
-			/* Recorded at the actual consumer: credited, column present. */
-			SERVICE_OBSERVER(if(s_guest_observe_input) {
-				struct input_device d; if(input_player_device(1, &d)) service_observer_device(1, 2, &d);
-			});
+					/* Recorded at the actual consumer: credited, column present. */
+					SERVICE_OBSERVER(if(s_guest_observe_input) {
+						struct input_device d; if(input_player_device(1, &d)) service_observer_device(1, 2, &d);
+					});
 #endif
-			(void)entity_local_player_walk_owned(gb, &gstate.players[1], guest_frame);
+					(void)entity_local_player_walk_owned(gb, &gstate.players[1],
+														 guest_frame);
+					walked = true;
+				}
+				clin_world_view_leave(&gw);
+			}
 		}
-		else if(gb) {
+		if(gb && !walked) {
 			glm_vec3_copy(gb->pos, gb->pos_old);
 			glm_vec2_copy(gb->orient, gb->orient_old);
 			glm_vec3_zero(gb->vel);
@@ -624,14 +648,31 @@ static uint32_t s_cw_set_n_applied;
  * second camera goes away. */
 static float s_single_render_distance, s_single_fog_distance;
 static bool s_split_fog_applied;
+/* Opt-in split-screen far-ring view distance (config "split.far_view_distance",
+ * default 0 = far ring OFF in split-screen). */
+static int s_split_far_view_distance;
 /* GUEST_WALK_UNSTICK (harness only): quarter turns added to the forced guest
  * heading each time the walker stops making progress (stg32: 146 blocks, then
  * 316 s still against something the 12-tick hop cannot clear). */
 static int s_guest_heading_extra_deg;
+static struct autopilot_keepup_state s_guest_keepup;
 static struct autopilot_soak_input s_guest_soak_input;
+/* Multi-dimension extreme separation stress state (Milestone 3):
+ * 0 = off, 1 = split_sep_ow_6m, 2 = split_sep_nether_6m, 3 = split_sep_dual_6m. */
+static int s_split_sep_mode;
+static bool s_split_sep_walk_active;
+static int s_split_sep_guest_yaw_deg;
+static bool s_sep_origin_valid[2];
+static int s_sep_origin_dim[2];
+static float s_sep_origin_x[2], s_sep_origin_z[2];
 
 static void split_render_reach_apply(bool two_cameras) {
 	int reach = world_split_render_reach();
+	if(two_cameras && reach > 0 && s_split_far_view_distance > reach) {
+		reach = s_split_far_view_distance;
+		world_set_split_render_reach(reach);
+		server_local_set_split_reach(reach);
+	}
 	bool want = two_cameras && reach > 0;
 	if(want == s_split_fog_applied)
 		return;
@@ -723,6 +764,10 @@ static float s_split_dims_frame_x;
 static enum split_dims_phase s_split_dims_phase;
 /* hw_run is main()'s local: set once from it after the run is parsed. */
 static bool s_split_dims_armed;
+/* Emit the full split_dims heartbeat block only for split_dims_6m /
+ * split_nether_death_3m (split_sep_nether/dual reuse the portal-entry steps
+ * internally and publish the compact sep block instead). */
+static bool s_split_dims_emit;
 /* split_nether_death_3m: the order-1 legs ended with both bodies in the
  * Nether; split_nether_death_script.c owns the run from here. */
 static bool s_snd_handoff;
@@ -1647,9 +1692,11 @@ _Static_assert(HW_PAC_FIELDS == MEM2_COST_FIELDS,
 	"heartbeat pac must carry every mem2 cost field");
 
 static void split_dims_fill(struct hw_split_dims_evidence* out) {
-	out->enabled = s_split_dims_armed;
-	if(!out->enabled)
+	if(!s_split_dims_armed) {
+		out->enabled = false;
 		return;
+	}
+	out->enabled = s_split_dims_emit;
 	struct clin_world_payload p;
 	out->dim_v0 = clin_world_payload_of_view(0, &p) && p.terrain
 		? p.terrain->dimension : gstate.world.dimension;
@@ -1693,6 +1740,98 @@ static void split_dims_fill(struct hw_split_dims_evidence* out) {
 	out->transfer_held = budget.held;
 	out->transfer_source_draining = budget.source_draining;
 	out->transfer_restoring = budget.restoring;
+}
+
+/* Milestone 3: decoupled wrapper around split_dims_portal_step so the
+ * extracted split_dims_* functions stay untouched for test_residency_gate. */
+static void split_sep_portal_step(ptime_t now) {
+	if(s_split_sep_walk_active)
+		return;
+	if(s_split_sep_mode == 3 && s_split_dims_armed) {
+		struct hw_split_dims_evidence d;
+		split_dims_fill(&d);
+		if(s_split_dims_leg == HW_SPLIT_DIMS_LEG_GUEST_CROSS && d.dims_active) {
+			s_split_sep_walk_active = true;
+			s_split_dims_guest_steer = s_split_dims_guest_forward = false;
+			s_split_sep_guest_yaw_deg = 0; /* +Z away from arrival portal */
+			autopilot_keepup_reset(&s_guest_keepup, true);
+			autopilot_script_walk(true, 180); /* host walks -Z away from portal */
+			autopilot_keepup_reset(&gstate.autopilot.keepup, true);
+			fprintf(stderr, "[split_sep] dual-dimension active (v0 %d, v1 %d): "
+							"P1 walking -Z in OW, P2 walking +Z in Nether\n",
+					d.dim_v0, d.dim_v1);
+			return;
+		}
+	}
+	split_dims_portal_step(now);
+	if(s_split_sep_mode == 2 && s_split_dims_armed && !s_split_sep_walk_active) {
+		struct hw_split_dims_evidence d;
+		split_dims_fill(&d);
+		if(s_split_dims_leg >= HW_SPLIT_DIMS_LEG_GUEST_RETURN
+		   && d.dim_v0 == WORLD_DIM_NETHER && d.dim_v1 == WORLD_DIM_NETHER) {
+			s_split_sep_walk_active = true;
+			s_split_dims_guest_steer = s_split_dims_guest_forward = false;
+			s_split_dims_guest_reentry = false;
+			autopilot_script_walk(false, 0);
+			gstate.autopilot.active = true;
+			gstate.autopilot.mode = 2;
+			autopilot_keepup_reset(&gstate.autopilot.keepup, true);
+			s_split_sep_guest_yaw_deg = 180;
+			autopilot_keepup_reset(&s_guest_keepup, true);
+			fprintf(stderr, "[split_sep] both bodies in Nether (v0 %d, v1 %d): "
+							"P1 walking +Z, P2 walking -Z\n",
+					d.dim_v0, d.dim_v1);
+		}
+	}
+}
+
+static void split_sep_fill(struct hw_split_sep_evidence* out) {
+	if(!out)
+		return;
+	out->enabled = !s_split_dims_emit && (s_split_sep_mode != 0 || s_anchor.guest);
+	if(!out->enabled)
+		return;
+	struct clin_world_payload p;
+	const struct entity* p0 = gstate.players[0].local_player;
+	const struct client_session* guest = &gstate.players[1];
+	const struct entity* p1 = (guest->local_player && guest->local_gameplay_ready)
+		? guest->local_player : NULL;
+	out->p0_dim = p0 ? (clin_world_payload_of_view(0, &p) && p.terrain
+		? (int32_t)p.terrain->dimension : (int32_t)gstate.world.dimension)
+		: SPLIT_DIMS_NO_VIEW;
+	out->p1_dim = p1 ? (clin_world_payload_of_view(1, &p) && p.terrain
+		? (int32_t)p.terrain->dimension : out->p0_dim)
+		: SPLIT_DIMS_NO_VIEW;
+	if(p0) {
+		if(!s_sep_origin_valid[0] || s_sep_origin_dim[0] != out->p0_dim) {
+			s_sep_origin_valid[0] = true;
+			s_sep_origin_dim[0] = out->p0_dim;
+			s_sep_origin_x[0] = p0->pos[0];
+			s_sep_origin_z[0] = p0->pos[2];
+		}
+		out->p0_travel = (uint32_t)lroundf(
+			hypotf(p0->pos[0] - s_sep_origin_x[0], p0->pos[2] - s_sep_origin_z[0]));
+	} else {
+		out->p0_travel = 0;
+	}
+	if(p1) {
+		if(!s_sep_origin_valid[1] || s_sep_origin_dim[1] != out->p1_dim) {
+			s_sep_origin_valid[1] = true;
+			s_sep_origin_dim[1] = out->p1_dim;
+			s_sep_origin_x[1] = p1->pos[0];
+			s_sep_origin_z[1] = p1->pos[2];
+		}
+		out->p1_travel = (uint32_t)lroundf(
+			hypotf(p1->pos[0] - s_sep_origin_x[1], p1->pos[2] - s_sep_origin_z[1]));
+	} else {
+		out->p1_travel = 0;
+	}
+	if(p0 && p1 && out->p0_dim == out->p1_dim) {
+		out->sep_blocks = (int32_t)lroundf(
+			hypotf(p0->pos[0] - p1->pos[0], p0->pos[2] - p1->pos[2]));
+	} else {
+		out->sep_blocks = -1;
+	}
 }
 
 /* A2-W: the terrain view `v` shows (player 0's world for view 0, the guest's
@@ -1740,6 +1879,42 @@ static uint64_t c42_up_ms(void) {
 	return time_diff_us(epoch, time_get()) / 1000u;
 }
 
+/* F2b: one ungraded "filebuf_boot" row (where the region file buffers
+ * landed, MEM2 headroom around it, alignment, fallbacks so far) through the
+ * admit_diag mailbox, only when no admit_diag row waits (those keep their
+ * order and bytes). One-shot once delivered: a refused stage is retried on a
+ * later drain. One stderr line when telemetry is off. */
+static bool s_filebuf_boot_sent;
+static __attribute__((noinline, optimize("Os"))) void
+c42_filebuf_boot_offer(char* line, size_t cap) {
+	struct region_filebuf_boot b;
+	if(s_filebuf_boot_sent || !region_archive_filebuf_boot_info(&b))
+		return;
+	static const char* const where[] = {"none", "mem2", "heap", "unavailable"};
+	uint32_t c[REGION_FILEBUF_COUNTERS];
+	region_archive_filebuf_counters(c);
+	int n = snprintf(line, cap, "{\"event\":\"filebuf_boot\",\"v\":1,"
+		"\"up_ms\":%llu,\"where\":\"%s\",\"lazy\":%s,\"bytes\":%lu,"
+		"\"base\":\"%p\",\"align_4k\":%u,\"mem2_free_before\":%lld,"
+		"\"mem2_largest_before\":%lld,\"mem2_largest_after\":%lld,"
+		"\"hits\":%u,\"fallback\":%u}",
+		(unsigned long long)c42_up_ms(), b.where < 4 ? where[b.where] : "other",
+		b.lazy ? "true" : "false", (unsigned long)b.bytes, b.base,
+		(unsigned)b.align,
+		b.mem2_free_before == SIZE_MAX ? -1ll : (long long)b.mem2_free_before,
+		b.mem2_largest_before == SIZE_MAX ? -1ll : (long long)b.mem2_largest_before,
+		b.mem2_largest_after == SIZE_MAX ? -1ll : (long long)b.mem2_largest_after,
+		c[0], c[1]);
+	if(n <= 0 || (size_t)n >= cap)
+		return;
+	if(hw_telemetry_active())
+		s_filebuf_boot_sent = hw_telemetry_diag_stage(HW_DIAG_ADMIT, line);
+	else {
+		fprintf(stderr, "%s\n", line);
+		s_filebuf_boot_sent = true;
+	}
+}
+
 static void c42_admit_diag_offer(void) {
 	/* C47 v4 r2: the saturated row is 1198 B (C45 v3: 830 B). Static, not on
 	 * main's stack. Every later hop takes it: the observer gate admits
@@ -1747,11 +1922,17 @@ static void c42_admit_diag_offer(void) {
 	 * the run_id suffix, a sender ring slot is CW_TEL_LINE (13995 B) and the
 	 * collector splits on newlines. */
 	static char line[1280];
-	if(!hw_telemetry_active() || hw_telemetry_diag_pending(HW_DIAG_ADMIT))
+	if(!hw_telemetry_active()) {
+		c42_filebuf_boot_offer(line, sizeof line); /* F2b: stderr, once */
+		return;
+	}
+	if(hw_telemetry_diag_pending(HW_DIAG_ADMIT))
 		return;
 	struct hw_admit_diag d;
-	if(!clin_admit_diag_pop(&d))
+	if(!clin_admit_diag_pop(&d)) {
+		c42_filebuf_boot_offer(line, sizeof line); /* F2b, once delivered */
 		return;
+	}
 	d.up_ms = c42_up_ms(); /* offer time: the decision is at or before it */
 	size_t n = hw_telemetry_format_admit_diag(line, sizeof line, &d);
 	if(n < sizeof line)
@@ -2604,6 +2785,13 @@ static void emit_hw_heartbeat(uint32_t tick, int far_view_distance, int far_effe
 				snprintf(hb.mp_end_reason, sizeof(hb.mp_end_reason), "%.*s",
 						 (int)(sizeof(hb.mp_end_reason) - 1),
 						 mp_status.reason);
+			else if(!gstate.world_loaded
+					&& gstate.players[0].current_screen
+						== &screen_multiplayer_connect_impl
+					&& screen_multiplayer_connect_error())
+				snprintf(hb.mp_end_reason, sizeof(hb.mp_end_reason), "%.*s",
+						 (int)(sizeof(hb.mp_end_reason) - 1),
+						 screen_multiplayer_connect_error());
 			else
 				hb.mp_end_reason[0] = '\0';
 			hb.mp_dec_phase = mp_status.dec_phase;
@@ -3138,6 +3326,7 @@ static void emit_hw_heartbeat(uint32_t tick, int far_view_distance, int far_effe
 	SERVICE_OBSERVER(service_observer_decode_underruns(hb.music_underruns));
 	SERVICE_OBSERVER(service_observer_request(false));
 	split_dims_fill(&hb.dims);
+	split_sep_fill(&hb.sep);
 	anchor_pool_fill(&hb.pool, &hb.dims);
 	hw_telemetry_memdiag_flush();
 	memdiag_pool_emit();
@@ -4400,6 +4589,14 @@ static bool storage_register_usb_alias(void) {
 	return registered;
 }
 
+static bool storage_install_complete(void) {
+	char defaults[256];
+	struct stat st;
+	const char* path = path_from_root("config_wii.json", defaults, sizeof(defaults));
+	return path && stat(path, &st) == 0 && S_ISREG(st.st_mode)
+		&& storage_device_ready(storage_file(STORAGE_ASSETS));
+}
+
 #include "platform/storage_migrate_screen.h"
 static void* s_storage_screen_fb;
 /* UI card 17: the same XFB as the upgrade screen draws on it (YUYV, padded
@@ -4523,14 +4720,16 @@ static bool storage_console_setup(void) {
 	/* Migration teardown detaches the console and blacks VI. Reusing its XFB
 	 * must restore both states before ANY remaining input-wait screen prints. */
 	/* console_init clears only its inset text rectangle. Unwritten XFB lines
-	 * (especially the bottom border) otherwise retain allocator/old pixels. */
+	 * (especially the bottom border / padded stride bytes) otherwise retain
+	 * allocator/old pixels and show pink/green YUYV garbage. */
+	size_t fb_stride = (size_t)VIDEO_PadFramebufferWidth(mode->fbWidth) * VI_DISPLAY_PIX_SZ;
+	size_t words = fb_stride * mode->xfbHeight / sizeof(uint32_t);
 	uint32_t* pixels = framebuffer;
-	size_t words = (size_t)mode->fbWidth * VI_DISPLAY_PIX_SZ * mode->xfbHeight / sizeof(*pixels);
 	for(size_t i = 0; i < words; i++) pixels[i] = UINT32_C(0x10801080);
 	console_init(framebuffer, 20, 20, mode->fbWidth - 40,
-		mode->xfbHeight - 40, mode->fbWidth * VI_DISPLAY_PIX_SZ);
+		mode->xfbHeight - 40, (int)fb_stride);
 	s_storage_screen = (struct storage_migrate_screen_fb) {framebuffer, mode->fbWidth,
-		mode->xfbHeight, VIDEO_PadFramebufferWidth(mode->fbWidth) * VI_DISPLAY_PIX_SZ};
+		mode->xfbHeight, (uint16_t)fb_stride};
 	VIDEO_Configure(mode);
 	VIDEO_SetNextFramebuffer(framebuffer);
 	VIDEO_SetBlack(false);
@@ -4694,6 +4893,7 @@ static struct clin_frame_loading_policy local_frame_loading_policy(void) {
   .remote=gstate.remote_session,.paused=gstate.paused,
   .failed=gstate.world_load_failed,
   .host_transfer_episode=clin_host_transfer_pane_active(),
+  .host_held=clin_transfer_actor_held(0),
   .host_pending=gstate.world_switch_pending,
   .host_loading_screen=host->current_screen==&screen_load_world,
   .host_ingame_screen=host->current_screen==&screen_ingame,
@@ -4798,8 +4998,14 @@ static bool local_death_view(const struct client_session* owner,unsigned player,
 static bool local_death_arbitrate(struct client_session* owner,unsigned player,
  const struct input_player_frame* frame,struct split_layout_rect rect,
  bool death_view,bool* pointer) {
- if(death_view&&local_menu_host_recovery_frame(owner,player,frame,0,rect.y,
-    gfx_width(),240)) {
+ int vh=240,vy=rect.y+(rect.height>vh?(rect.height-vh)/2:0);
+ struct input_player_frame recovery_frame;
+ const struct input_player_frame* rframe=frame;
+ if(rframe && rect.height < vh) {
+  recovery_frame=*rframe;recovery_frame.pointer_valid=false;rframe=&recovery_frame;
+ }
+ if(death_view&&local_menu_host_recovery_frame(owner,player,rframe,0,vy,
+    gfx_width(),vh)) {
   if(owner->local_player)owner->local_player->data.local_player.capture_input=false;
   *pointer=true;return true;
  }
@@ -5183,7 +5389,8 @@ static void g9_handoff_audio_service(void) {
 		 * credit is given for this ordinary escape, even on inactive audio. */
 		audio_update((vec3){gstate.players[0].camera.x, gstate.players[0].camera.y,
 			gstate.players[0].camera.z}, glm_deg(gstate.players[0].camera.rx));
-		audio_music_update();
+		if(!portal_notice_active())
+			audio_music_update();
 	}
 }
 static void g9_frame_input_poll(bool split_experimental) {
@@ -5216,7 +5423,8 @@ static void g9_lease_main_service(struct g9_lease_token token, ptime_t start,
 			audio_update((vec3){gstate.players[0].camera.x,
 				gstate.players[0].camera.y, gstate.players[0].camera.z},
 				glm_deg(gstate.players[0].camera.rx));
-			audio_music_update();
+			if(!portal_notice_active())
+				audio_music_update();
 			g9_capture_main(12, false, 1);
 		} else complete = false;
 	}
@@ -7134,6 +7342,18 @@ static void smp_frame(unsigned view_count, float draw_ms, float screen_ms,
 }
 #endif /* CW_TEST_PROFILES */
 
+static bool hw_run_has_any_args(const struct hw_run_config* cfg) {
+	if(!cfg)
+		return false;
+	if(cfg->enabled || cfg->cw_set_n > 0)
+		return true;
+#if CW_TEST_PROFILES
+	if(cfg->ota_auto_apply || cfg->ota_test_key_set)
+		return true;
+#endif
+	return false;
+}
+
 int main(int argc, char** argv) {
 	achievement_notice_init();
 	// daytime is only (re)computed on unpaused frames (the world-time formula in
@@ -7158,7 +7378,7 @@ int main(int argc, char** argv) {
 	// fatInitDefault() below; that read is deferred to just after the mount
 	// (an absolute sd:/ path) because a pre-mount CWD-relative open could never
 	// find the staged file -- the HBC-launch CWD is the device root sd:/.
-	if(!hw_run.enabled
+	if(!hw_run_has_any_args(&hw_run)
 	   && !hw_run_parse_file(&hw_run, "cw_run_args.txt", hw_run_err,
 							 sizeof(hw_run_err))) {
 		fprintf(stderr, "[hw-run] %s\n", hw_run_err);
@@ -7176,6 +7396,7 @@ int main(int argc, char** argv) {
 	// Beta default: viewBobbing = true [740c583 GameSettings:21]. The user
 	// override is read after config_user loads (next to the audio keys).
 	gstate.config.view_bobbing = true;
+	gstate.config.hide_chat = false;
 	// Scale fog + far plane to the loaded view (MAX_VIEW_DISTANCE chunks): fog
 	// sits at the load edge so chunks fade instead of popping, and the far
 	// plane sits just beyond so the fog hides the clip. PC loads 10 chunks
@@ -7227,6 +7448,12 @@ int main(int argc, char** argv) {
 	// thread or archive load; mem2_alloc_tagged falls back to the ordinary heap
 	// only if the carve is missing, so the table always exists.
 	item_nbt_storage_init(mem2_alloc_tagged(item_nbt_storage_bytes(), MEM2_T_NBT));
+	// F2b (SPLIT-MEMORY-REPORT-1202 rank 2): the 20 x 32 KiB region-file stdio
+	// buffers (655,360 B, formerly static MEM1 bss) as one MEM2 block, taken
+	// here for the same reasons (before any thread, archive or display list;
+	// mem2_alloc's ordinary-heap fallback = today's MEM1 cost). The one-shot
+	// "filebuf_boot" row records where it landed.
+	region_archive_filebuf_storage_init();
 	// RCA 2026-08-25: fatInitDefault was called ONCE with its return DISCARDED,
 	// while the stage server -- which survives every launch context this call
 	// died in five times today -- retries its own identical mount 10x/1s
@@ -7238,6 +7465,40 @@ int main(int argc, char** argv) {
 	int fat_attempts = 0;
 	bool fat_ok = false;
 	const char* launch = argc > 0 && argv ? argv[0] : NULL;
+	char launch_norm[256];
+	if(launch) {
+		/* Normalize case-insensitive SD:/, USB:/, USB0:/, USB1:/ launch
+		 * prefixes (forwarders/loaders may pass uppercase or numbered USB)
+		 * while keeping util.c's exact contract. */
+		const char* prefix = NULL;
+		size_t skip = 0;
+		if((launch[0] == 's' || launch[0] == 'S')
+		   && (launch[1] == 'd' || launch[1] == 'D')
+		   && launch[2] == ':' && launch[3] == '/') {
+			prefix = "sd:";
+			skip = 3;
+		} else if((launch[0] == 'u' || launch[0] == 'U')
+				  && (launch[1] == 's' || launch[1] == 'S')
+				  && (launch[2] == 'b' || launch[2] == 'B')) {
+			if(launch[3] == ':' && launch[4] == '/') {
+				prefix = "usb:";
+				skip = 4;
+			} else if((launch[3] == '0' || launch[3] == '1')
+					  && launch[4] == ':' && launch[5] == '/') {
+				prefix = "usb:";
+				skip = 5;
+			}
+		}
+		if(prefix) {
+			int n = snprintf(launch_norm, sizeof(launch_norm), "%s%s", prefix,
+							 launch + skip);
+			if(n > 0 && (size_t)n < sizeof(launch_norm))
+				launch = launch_norm;
+			else
+				launch = (prefix[0] == 'u') ? "usb:/" : "sd:/";
+		}
+	}
+	const char* explicit_launch = storage_choose_root(launch, false, false);
 	bool staged_args_checked = false;
 	/* dvmInit probes BOTH devices and replaces existing devoptabs without
 	 * unmounting. Call it exactly once; Retry must preserve mounted volumes. */
@@ -7245,11 +7506,21 @@ int main(int argc, char** argv) {
 	for(;;) {
 		for(int attempt = 0; attempt < 10; attempt++) {
 			fat_attempts++;
+			bool pretend_usb = storage_pretend_usb_armed(&hw_run);
 			if(fat_attempts > 1) {
+				bool sd_mounted = GetDeviceOpTab("sd:/") != NULL;
+				bool usb_mounted = GetDeviceOpTab("usb:/") != NULL;
 				unsigned mounts = storage_retry_mounts(
-					launch, GetDeviceOpTab("sd:/") != NULL,
-					GetDeviceOpTab("usb:/") != NULL,
-					storage_pretend_usb_armed(&hw_run));
+					launch, sd_mounted, usb_mounted, pretend_usb);
+				/* Without an explicit launch prefix, keep retrying any
+				 * unmounted device (e.g. slow USB alongside an SD card
+				 * that has no CavEX install) without remounting live ones. */
+				if(!explicit_launch && !pretend_usb) {
+					if(!sd_mounted)
+						mounts |= STORAGE_MOUNT_SD;
+					if(!usb_mounted)
+						mounts |= STORAGE_MOUNT_USB;
+				}
 				if(mounts & STORAGE_MOUNT_SD)
 					s_storage_diag.sd.mount = fatMountSimple("sd", &__io_wiisd);
 				if(mounts & STORAGE_MOUNT_USB)
@@ -7264,16 +7535,17 @@ int main(int argc, char** argv) {
 			if(!staged_args_checked && sd_ready && choice
 			   && strcmp(choice, "sd:") == 0) {
 				staged_args_checked = true;
-				if(!hw_run.enabled) {
+				if(!hw_run_has_any_args(&hw_run)) {
 					hw_run_parse_file(&hw_run, "sd:/apps/cavex-recrafted/cw_run_args.txt",
 									  hw_run_err, sizeof(hw_run_err));
-					if(!hw_run.enabled)
+					if(!hw_run_has_any_args(&hw_run))
 						hw_run_parse_file(&hw_run, "sd:/cw_run_args.txt",
 										  hw_run_err, sizeof(hw_run_err));
 				}
 			}
 			g_cw_sd_trace_off = !hw_run.enabled;
-			if(storage_pretend_usb_armed(&hw_run)) {
+			pretend_usb = storage_pretend_usb_armed(&hw_run);
+			if(pretend_usb) {
 				if(sd_ready) {
 					if(!storage_register_usb_alias()) {
 						fprintf(stderr, "[storage] pretend USB refuses a real USB "
@@ -7286,32 +7558,70 @@ int main(int argc, char** argv) {
 					usb_ready = false;
 				}
 			}
-			fat_ok = storage_select(launch, sd_ready, usb_ready);
+			bool device_ok = storage_select(launch, sd_ready, usb_ready);
+			/* libfat preserves a valid HBC application CWD. Verify full
+			 * install readiness (chdir + config_wii.json + assets) inside
+			 * the retry loop so a bare launch keeps retrying slow USB when
+			 * SD has no valid (or partial/empty) install. */
+			s_storage_enter_error = 0;
+			fat_ok = false;
+			if(device_ok) {
+				bool entered = storage_enter_launch_directory(launch, chdir);
+				if(!entered)
+					s_storage_enter_error = errno;
+				fat_ok = entered && storage_install_complete();
+				/* Bare/non-explicit launch: if SD had a partial or empty
+				 * apps/cavex-recrafted folder, fall back to a complete USB
+				 * install when USB is ready. */
+				if(!fat_ok && !explicit_launch && !pretend_usb && usb_ready
+				   && strcmp(storage_root(), "sd:") == 0) {
+					if(storage_select("usb:/", sd_ready, usb_ready)
+					   && chdir(storage_home()) == 0
+					   && storage_install_complete()) {
+						s_storage_enter_error = 0;
+						fat_ok = true;
+					} else {
+						storage_select(launch, sd_ready, usb_ready);
+						if(entered)
+							(void)chdir(storage_home());
+					}
+				}
+			}
 			if(fat_ok)
+				break;
+			/* If every relevant device is already mounted and ready (explicit
+			 * target ready, or both SD and USB ready for a bare launch), no
+			 * further mount retry inside this pass can make missing files
+			 * appear: break to the diagnostic Retry screen immediately. */
+			if((explicit_launch && device_ok)
+			   || (!explicit_launch && !pretend_usb && sd_ready && usb_ready))
 				break;
 			boot_phase_paint(BOOT_PAINT_RED, 2);
 			if(attempt < 9)
 				usleep(1000 * 1000);
 		}
-		/* libfat preserves a valid HBC application CWD. Establish it
-		 * explicitly too, covering delayed mounts and the rig alias. */
-		s_storage_enter_error = 0;
-		if(fat_ok) {
-			fat_ok = storage_enter_launch_directory(launch, chdir);
-			if(!fat_ok) s_storage_enter_error = errno;
-		}
-        if(fat_ok) {
-            char defaults[256];
-            struct stat st;
-            const char* path = path_from_root("config_wii.json", defaults, sizeof(defaults));
-            fat_ok = path && stat(path, &st) == 0 && S_ISREG(st.st_mode)
-                && storage_device_ready(storage_file(STORAGE_ASSETS));
-        }
 		if(fat_ok)
 			break;
 		if(!storage_mount_retry_screen())
 			return EXIT_FAILURE;
 	}
+#if CW_TEST_PROFILES
+	/* Unified home cw_run_args.txt read (e.g. physical USB / WAD boots where
+	 * SD had no args): runs right after storage_home() is frozen and BEFORE
+	 * migration, telemetry, config, and --cw-set application so every flag
+	 * honors the full boot initialization order. */
+	if(!hw_run_has_any_args(&hw_run)) {
+		char home_args[512];
+		int n = snprintf(home_args, sizeof(home_args), "%s/cw_run_args.txt",
+						 storage_home());
+		if(n > 0 && (size_t)n < sizeof(home_args)
+		   && !hw_run_parse_file(&hw_run, home_args, hw_run_err,
+								 sizeof(hw_run_err))) {
+			fprintf(stderr, "[hw-run] %s: %s\n", home_args, hw_run_err);
+		}
+		g_cw_sd_trace_off = !hw_run.enabled;
+	}
+#endif
     /* Canonical CWD is established; migration precedes all config/archive workers. */
     if(!storage_console_setup()) return EXIT_FAILURE;
     printf("\x1b[2J\x1b[HCavEX: ReCrafted\n%s\nBuild: %s\nChecking verified legacy data; originals are kept.\n", storage_home(), CW_BUILD_ID);
@@ -7378,10 +7688,20 @@ int main(int argc, char** argv) {
 	}
 	/* Selection and all diagnostic filenames are now frozen. */
 	watchdog_install_fault_handler();
-	if(hw_run.enabled && strcmp(storage_root(), "sd:") == 0
-	   && storage_device_ready("sd:/")) {
-		remove("sd:/apps/cavex-recrafted/cw_run_args.txt");
-		remove("sd:/cw_run_args.txt");
+	if(hw_run_has_any_args(&hw_run)) {
+		if(strcmp(storage_root(), "sd:") == 0 && storage_device_ready("sd:/")) {
+			remove("sd:/apps/cavex-recrafted/cw_run_args.txt");
+			remove("sd:/cw_run_args.txt");
+		}
+#if CW_TEST_PROFILES
+		else {
+			char home_args[512];
+			int n = snprintf(home_args, sizeof(home_args), "%s/cw_run_args.txt",
+							 storage_home());
+			if(n > 0 && (size_t)n < sizeof(home_args))
+				(void)remove(home_args);
+		}
+#endif
 	}
 	char fat_detail[512];
 	char storage_cwd[256];
@@ -7580,6 +7900,7 @@ int main(int argc, char** argv) {
 	char achievement_profiles[2][CONFIG_PROFILE_ID_CAP];
 	bool achievement_ready = achievements_init(".");
 	achievements_set_cooperative_saves(true);
+	achievements_set_async_saves(true);
 	bool achievement_keys = config_read_profiles(&gstate.config_user,
 		achievement_profiles) == CONFIG_PROFILES_OK;
 	if(achievement_ready)
@@ -7870,8 +8191,12 @@ int main(int argc, char** argv) {
 			hw_run_config_set_string(&gstate.config_user, "debug.superflat", "off");
 		/* split_menus_perf_5m (test-profile builds): -Set debug.smp_terrain=1
 		 * asks for ordinary terrain (the profile's seed) instead of its
-		 * superflat floor. */
+		 * superflat floor. split_dims_6m: -Set debug.split_dims_real_terrain=1
+		 * runs the full dimension-hopping flow on real Beta 1.7.3 terrain. */
 		else if(hw_run.superflat
+				&& !(hw_run.profile == HW_RUN_PROFILE_SPLIT_DIMS_6M
+					 && config_read_int(&gstate.config_user,
+										"debug.split_dims_real_terrain", 0) != 0)
 #if CW_TEST_PROFILES
 				&& !(hw_run.profile == HW_RUN_PROFILE_SPLIT_MENUS_PERF_5M
 					 && config_read_int(&gstate.config_user,
@@ -7879,14 +8204,34 @@ int main(int argc, char** argv) {
 #endif
 				)
 			hw_run_config_set_string(&gstate.config_user, "debug.superflat", "on");
+		/* Multi-dimension extreme separation stress profiles (Milestone 3). */
+		s_split_sep_mode = 0;
+		s_split_sep_walk_active = false;
+		s_split_sep_guest_yaw_deg = hw_run.split_guest_yaw_deg;
+		memset(s_sep_origin_valid, 0, sizeof(s_sep_origin_valid));
+		if(hw_run.profile == HW_RUN_PROFILE_SPLIT_SEP_OW_6M) {
+			s_split_sep_mode = 1;
+			s_split_sep_walk_active = true;
+			s_split_sep_guest_yaw_deg = 180;
+			hw_run_config_set_string(&gstate.config_user,
+									 "split.world_payloads", "on");
+		} else if(hw_run.profile == HW_RUN_PROFILE_SPLIT_SEP_NETHER_6M) {
+			s_split_sep_mode = 2;
+			s_split_sep_guest_yaw_deg = 0;
+		} else if(hw_run.profile == HW_RUN_PROFILE_SPLIT_SEP_DUAL_6M) {
+			s_split_sep_mode = 3;
+			s_split_sep_guest_yaw_deg = 0;
+		}
 		/* split_dims_6m: the production showcase pane (lit, five blocks
 		 * ahead of the standing host, none through the host) is the
 		 * guest's portal -- see split_dims_portal_step. */
-		s_split_dims_armed = hw_run.enabled
+		s_split_dims_emit = hw_run.enabled
 			&& (hw_run.profile == HW_RUN_PROFILE_SPLIT_DIMS_6M
 				/* NETHER-DEATH-PROFILE: the same portal legs, guest first,
 				 * stopped at the follow (split_dims_guest_first_step) */
 				|| hw_run.profile == HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M);
+		s_split_dims_armed = s_split_dims_emit
+			|| (hw_run.enabled && (s_split_sep_mode == 2 || s_split_sep_mode == 3));
 		if(s_split_dims_armed) {
 			/* host switch first, then the guest crossing */
 			hw_run_config_set_string(&gstate.config_user, "debug.portal_demo",
@@ -7894,9 +8239,9 @@ int main(int argc, char** argv) {
 			/* each view renders its own world (split.world_payloads) */
 			hw_run_config_set_string(&gstate.config_user,
 									 "split.world_payloads", "on");
-			s_split_dims_order = hw_run.profile
-					== HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M
-				? 1 /* guest first: both end in the Nether */
+			s_split_dims_order = (hw_run.profile == HW_RUN_PROFILE_SPLIT_NETHER_DEATH_3M
+					|| s_split_sep_mode == 2 || s_split_sep_mode == 3)
+				? 1 /* guest first: both end in the Nether (or dual handoff) */
 				: hw_run_split_dims_order(config_read_int(
 					&gstate.config_user, "debug.split_dims_order", 0));
 			s_split_dims_leg = hw_run_split_dims_first_leg(s_split_dims_order);
@@ -8239,10 +8584,10 @@ int main(int argc, char** argv) {
 	// at startup like world_lod_set_near_radius above -- never touched by the
 	// mesher worker itself.
 	const char* far_storage_str
-		= config_read_string(&gstate.config_user, "lod.far_storage", "voxel"); // RESTORE 2026-09-03: 2026-09-02 default (skin re-lands behind a hardware gate)
-	enum world_far_storage far_storage = strcmp(far_storage_str, "voxel") == 0
-		? WORLD_FAR_STORAGE_VOXEL
-		: WORLD_FAR_STORAGE_SKIN;
+		= config_read_string(&gstate.config_user, "lod.far_storage", "voxel");
+	enum world_far_storage far_storage = strcmp(far_storage_str, "skin") == 0
+		? WORLD_FAR_STORAGE_SKIN
+		: WORLD_FAR_STORAGE_VOXEL;
 	// --cw-far-storage override (S2 measurement, docs/stage2_lod_plan_2026-09-03.md):
 	// HW_RUN_FAR_STORAGE_UNSET (default) leaves the config value above in
 	// control; an armed hw_run profile can force VOXEL/SKIN to measure a
@@ -8490,6 +8835,8 @@ int main(int argc, char** argv) {
 	// faithful row set, and View Bobbing lives in GuiVideoSettings).
 	gstate.config.view_bobbing
 		= config_read_int(&gstate.config_user, "render.view_bobbing", 1) != 0;
+	gstate.config.hide_chat
+		= config_read_int(&gstate.config_user, "ui.show_chat", 1) == 0;
 	// Beta TextureCompassFX.onTick / TextureWatchFX.onTick always animate.
 	// gfx.item_needle_anim=0 is the explicit visual/performance opt-out.
 	gstate.config.item_needle_anim
@@ -8553,6 +8900,16 @@ int main(int argc, char** argv) {
 	 * backdrop_bake_selftest.png to the working directory). Off by default. */
 	bake_host_register(config_read_int(&gstate.config_user,
 		"debug.backdrop_bake_selftest", 0) == 1);
+#ifdef PLATFORM_WII
+	update_cleanup_stale_temps(storage_home());
+#endif
+#if CW_TEST_PROFILES
+	if(hw_run.ota_test_key_set) {
+		if(!update_check_net_set_rig_pubkey(hw_run.ota_test_key))
+			fprintf(stderr, "[ota-rig] rejected invalid --cw-ota-test-key\n");
+	}
+#endif
+	update_check_net_start(&gstate.config_user, CW_APP_VERSION);
 
 	for(size_t k = 0; k < 256; k++)
 		gstate.players[0].windows[k] = NULL;
@@ -8739,6 +9096,7 @@ int main(int argc, char** argv) {
 	// armed exactly when mode==2 (ap_keepup), mirroring the unstick reset
 	// above. Every other mode leaves this a dead struct.
 	autopilot_keepup_reset(&gstate.autopilot.keepup, ap_keepup);
+	autopilot_keepup_reset(&s_guest_keepup, hw_run.enabled && s_split_sep_mode != 0);
 	autopilot_soak_reset();
 	if(!s_autoload_failure && hw_run.soak_route[0]
 	   && !autopilot_soak_load_players(hw_run.soak_route, CW_BUILD_ID,
@@ -8809,6 +9167,7 @@ int main(int argc, char** argv) {
 	}
 	server_local_perf_guard_configure(&server, perf_guard_requested,
 		perf_guard_local, perf_guard_root);
+	server.split_sep_hold_health = hw_run.enabled && s_split_sep_mode != 0;
 	/* R6: freeze the comparison input BEFORE the first server tick. This is
 	 * a profile instrument, never a config/play-mode setting. Loading,
 	 * lighting and meshing keep draining through their ordinary paths. */
@@ -8867,6 +9226,9 @@ int main(int argc, char** argv) {
 		"split.server_view_radius", 4);
 	if(server.split_view_radius > MAX_VIEW_DISTANCE)
 		server.split_view_radius = MAX_VIEW_DISTANCE;
+	server.split_far_view_distance = config_read_split_far_view_distance(
+		&gstate.config_user, MAX_FAR_VIEW_DISTANCE_CAP);
+	s_split_far_view_distance = server.split_far_view_distance;
 	/* MP ADMISSION RADIUS ("mp.install_radius", W1 /
 	 * docs/mp_admission_budget_design_2026-09-13.md section 2.1): how far
 	 * from the server-authoritative player column a REMOTE server's columns
@@ -8905,8 +9267,23 @@ int main(int argc, char** argv) {
 		mp_install_radius = server.split_view_radius;
 	/* SPLIT_REACH_CAPPED_TO_RADIUS (Astra round 7): a render reach beyond the
 	 * server radius draws nothing (nothing past the radius is loaded) and would
-	 * make the far-ring diagnostic count terrain the server never streams. */
-	if(server.split_view_radius > 0 && world_split_render_reach() > server.split_view_radius) {
+	 * make the far-ring diagnostic count terrain the server never streams.
+	 * When opt-in split.far_view_distance > split.server_view_radius, extend the
+	 * split render reach to split.far_view_distance while keeping the near ring
+	 * at split.server_view_radius. */
+	if(server.split_view_radius > 0
+	   && server.split_far_view_distance > server.split_view_radius) {
+		if(world_split_render_reach() < server.split_far_view_distance) {
+			world_set_split_render_reach(server.split_far_view_distance);
+			server_local_set_split_reach(world_split_render_reach());
+		}
+		fprintf(stderr,
+				"[config] split.far_view_distance = %d (split.server_view_radius = %d, "
+				"split.render_reach = %d)\n",
+				server.split_far_view_distance, server.split_view_radius,
+				world_split_render_reach());
+	} else if(server.split_view_radius > 0
+			  && world_split_render_reach() > server.split_view_radius) {
 		fprintf(stderr,
 				"[config] split.render_reach %d is beyond split.server_view_radius %d; "
 				"using %d\n",
@@ -8979,7 +9356,10 @@ int main(int argc, char** argv) {
 			/* split_dims_6m (C1) is an anchor + guest-body certifying
 			 * profile: hw_run.c's measured window and the collector's
 			 * ANCHOR_PROFILES both expect this observer's readiness latch. */
-			|| hw_run.profile == HW_RUN_PROFILE_SPLIT_DIMS_6M);
+			|| hw_run.profile == HW_RUN_PROFILE_SPLIT_DIMS_6M
+			|| hw_run.profile == HW_RUN_PROFILE_SPLIT_SEP_OW_6M
+			|| hw_run.profile == HW_RUN_PROFILE_SPLIT_SEP_NETHER_6M
+			|| hw_run.profile == HW_RUN_PROFILE_SPLIT_SEP_DUAL_6M);
 	s_anchor.separation = hw_run.anchor_sep;
 	/* A guest-body profile has two real anchors at synthetic separation 0
 	 * (Astra ruling 2026-09-10): the readiness latch must wait for both. */
@@ -9447,9 +9827,61 @@ int main(int argc, char** argv) {
 	unsigned portal_views = 1; /* main-owned last presented layout */
 	bool portal_had_frame = false;
 	ptime_t portal_frame_time = last_frame;
-	portal_notice_enable(true);
+	float weather_prev_rain_slot[2] = {0.0F, 0.0F};
+	bool weather_prev_rain_init[2] = {false, false};
+	/* Keep a single continuous "Entering/Leaving the Nether" pane on the
+	 * travelling player's half across the brief CAPACITY/LANDING bridge between
+	 * step_prepare's checkpoint and step_commit's checkpoint (while
+	 * clin_transfer_actor_held stays true), eliminating the double-flash back
+	 * to the old world while the staying player runs live 60 fps gameplay. */
+	uint32_t portal_transfer_bridge[2] = {0, 0};
+#if CW_TEST_PROFILES
+	bool rig_ota_started = false;
+	bool rig_ota_err_logged = false;
+#endif
 resume_main_loop:
+	portal_notice_enable(true);
 	while(!gstate.quit) {
+		/* Non-blocking drain of any parked MP setup ping workers and abandoned
+		 * MP connect workers even after leaving MP screens (reclaims 64 KB Wii
+		 * MEM2 stacks). */
+		screen_mps_ping_reap_poll(false);
+		server_remote_connector_reap_poll(false);
+		update_check_net_poll();
+#if CW_TEST_PROFILES
+		/* Committed B2 OTA rig driver (compiled OUT when CW_TEST_PROFILES=0):
+		 * exercises the exact production update_apply_request_start() and
+		 * restart_after_update -> wii_self_restart_exec() path hands-free. */
+		if(hw_run.ota_auto_apply && !gstate.world_loaded && !gstate.quit) {
+			struct update_apply_progress ota_prog;
+			update_apply_get_progress(&ota_prog);
+			if(!rig_ota_started && ota_prog.state == UPDATE_APPLY_IDLE
+			   && update_notice_available(NULL, 0) && update_apply_available()) {
+				rig_ota_started = update_apply_request_start();
+			} else if(ota_prog.state == UPDATE_APPLY_DONE_RESTART) {
+#ifdef PLATFORM_WII
+				/* Clear any one-shot args files before self-restart so the
+				 * freshly installed boot.dol boots cleanly once. */
+				char home_args[512];
+				int n = snprintf(home_args, sizeof(home_args),
+								 "%s/cw_run_args.txt", storage_home());
+				if(n > 0 && (size_t)n < sizeof(home_args))
+					(void)remove(home_args);
+				if(strcmp(storage_root(), "sd:") == 0
+				   && storage_device_ready("sd:/"))
+					(void)remove("sd:/cw_run_args.txt");
+#endif
+				gstate.restart_after_update = true;
+				gstate.quit = true;
+			} else if(!rig_ota_err_logged
+					  && (ota_prog.state >= UPDATE_APPLY_ERR_NET
+						  || ota_prog.state == UPDATE_APPLY_CANCELLED)) {
+				rig_ota_err_logged = true;
+				fprintf(stderr, "[ota-rig] apply terminal state=%d msg=%s\n",
+						(int)ota_prog.state, ota_prog.message);
+			}
+		}
+#endif
 		/* Accept is armed here. Retry a refused terminal record next frame. */
 		if(s_autoload_failure && !hw_profile_done_sent
 		   && hw_telemetry_try_emit_profile_done(s_autoload_failure)) {
@@ -9460,16 +9892,37 @@ resume_main_loop:
 			hw_telemetry_quiesce();
 		}
 		power_quit_consume_requests();
-		/* No server/world/RPC access before this branch. The server may be
-		 * waiting in place at its destination checkpoint. Keep GX on main;
-		 * repeated notice frames also prevent a queued gameplay-frame flash.
-		 * Existing world GPU pins stay retained: no new world draw or client
-		 * teardown occurs here. Normal render completion retires them later. */
-		if(portal_notice_frame(portal_views)) {
+		/* Standalone notices (solo / both travelling / paused / non-world)
+		 * paint directly via portal_notice_frame before SERVICE_OBSERVER.
+		 * In 2-player split-screen with a SINGLE traveller while the world is
+		 * live and unpaused, let the normal live main loop run (input,
+		 * clin_update, physics, camera, HUD) for the staying partner, suppress
+		 * the traveller's input/menus/3D render, paint portal_notice_draw_rect
+		 * on the traveller's layout rect, and acknowledge via
+		 * gfx_frame_notice(split_portal_tok) right before gfx_finish(true). */
+		uint32_t split_portal_tok = 0;
+		unsigned split_portal_trav = 0;
+		bool split_portal_pane_drawn = false;
+		{
+			uint32_t ptok = portal_notice_active();
+			if(portal_notice_live_split_check(
+				   ptok, ptok ? portal_notice_travellers(ptok) : 0u,
+				   portal_views, gstate.world_loaded, gstate.paused,
+				   &split_portal_trav)) {
+				split_portal_tok = ptok;
+#if CW_TEST_PROFILES
+				portal_notice_pump();
+#endif
+			}
+		}
+		if(!split_portal_tok && portal_notice_frame(portal_views)) {
 			portal_frame_time = time_get();
 			portal_had_frame = true;
 			previous_frame_playable = false;
+			hw_frame_counter++;
+			if(hw_run.enabled) hw_telemetry_note_frame(hw_frame_counter);
 			watchdog_heartbeat();
+			wait_heartbeat_service();
 			watchdog_phase_main(WDM_IDLE);
 			continue;
 		}
@@ -9603,7 +10056,8 @@ resume_main_loop:
 			   || hw_run.profile == HW_RUN_PROFILE_SPLIT_REGROW_8M
 			   || hw_run.profile == HW_RUN_PROFILE_SPLIT_PLAY_2M
 			   || hw_run.profile == HW_RUN_PROFILE_SPLIT_PLAY_8M
-			   || hw_run.profile == HW_RUN_PROFILE_SPLIT_ACTIONS_6M) /* S1-d */
+			   || hw_run.profile == HW_RUN_PROFILE_SPLIT_ACTIONS_6M
+			   || hw_run.profile == HW_RUN_PROFILE_SPLIT_SEP_OW_6M) /* S1-d */
 				gstate.autopilot.active = s_anchor.measuring;
 			/* R5 item 3: split_regrow_8m's separate/reunite/separate route. */
 			if(hw_run.anchor_cycle && s_anchor.measuring)
@@ -10113,12 +10567,15 @@ resume_main_loop:
 #else
 		power_quit_frame(false, server.player.has_pos);
 #endif
+		/* tests/test_npj_telemetry_main.py slices this if(s_power_quit.ready)
+		 * block verbatim and compiles it standalone without main()'s locals. */
 		if(s_power_quit.ready) {
 			if(new_player_journey.armed) {
 				new_player_frame(&hw_run, &server);
 			}
 			/* Keep rendering until the terminal journey event is admitted. */
-			if(!new_player_journey.armed || s_npj.reported) break;
+			if(!new_player_journey.armed || s_npj.reported)
+				break;
 			/* power_quit_frame set this bit; defer it only for the journey tail. */
 			gstate.quit = false;
 		}
@@ -10268,8 +10725,12 @@ resume_main_loop:
 			|| !flight_owner || flight_owner->connected;
 		flight_host.pressed[IB_JUMP] = input_pressed(IB_JUMP);
 		ptime_t flight_now = time_get();
-		entity_local_player_flight_input(0, &flight_host, flight_now);
-		entity_local_player_flight_input(1, input_player_frame(1), flight_now);
+		if(!clin_transfer_actor_held(0)
+		   && !(split_portal_tok != 0 && split_portal_trav == 0))
+			entity_local_player_flight_input(0, &flight_host, flight_now);
+		if(!clin_transfer_actor_held(1)
+		   && !(split_portal_tok != 0 && split_portal_trav == 1))
+			entity_local_player_flight_input(1, input_player_frame(1), flight_now);
 		int catch_up = 0;
 		ptime_t t_tick = time_get();
 		uint32_t tks_us[TKS_PARTS] = {0};
@@ -10394,8 +10855,18 @@ resume_main_loop:
 						&& (gstate.autopilot.terrain_safe || hw_run_soak_seconds()))
 						autopilot_tick();
 					tks_t = tks_lap(tks_t, &tks_us[TKS_PRE]);
+					bool (*saved_host_tick)(struct entity*) = NULL;
+					bool suppress_host_tick = (split_portal_tok != 0
+						&& split_portal_trav == 0
+						&& gstate.players[0].local_player != NULL);
+					if(suppress_host_tick) {
+						saved_host_tick = gstate.players[0].local_player->tick_client;
+						gstate.players[0].local_player->tick_client = NULL;
+					}
 					main_client_host_tick_dispatch(tick_slots, tick_n,
 						host_entities_active, guest_only_active, guest_tick_slot);
+					if(suppress_host_tick && gstate.players[0].local_player)
+						gstate.players[0].local_player->tick_client = saved_host_tick;
 					tks_t = tks_lap(tks_t, &tks_us[TKS_HOST]);
 					/* Experimental local split-screen: the guest body is
 					 * deliberately NOT given entity_local_player's tick_client
@@ -10437,14 +10908,15 @@ resume_main_loop:
 							 * the drop) but only WALKS during its separation
 							 * step. Every other caller sets split_guest_walk,
 							 * for which this is the unchanged expression. */
-							split_dims_portal_step(time_get());
+							split_sep_portal_step(time_get());
 							if(s_split_dims_guest_steer) {
 								/* P2FIRST: the guest re-enters a pane by plain
 								 * forward input on the steered heading (the
 								 * camera yaw below); no hop, no unstick turn. */
 								guest_frame.down[IB_FORWARD]
 									= s_split_dims_guest_forward;
-							} else if((hw_run.split_guest_walk && !split_dims_walk_released())
+							} else if((hw_run.split_guest_walk
+									   && (s_split_sep_walk_active || !split_dims_walk_released()))
 							   || s_split_recovery_act.drive_guest_walk) {
 							guest_frame.down[IB_FORWARD] = true;
 							/* GUEST_WALK_JUMP_PULSE: the primary autopilot's rule
@@ -10474,15 +10946,30 @@ resume_main_loop:
 									(w_coord_t)floorf(gb->pos[0]),
 									(w_coord_t)floorf(gfeet + 0.5F),
 									(w_coord_t)floorf(gb->pos[2]));
+								struct block_data gfa = world_get_block(view_terrain(1),
+									(w_coord_t)floorf(gb->pos[0]),
+									(w_coord_t)floorf(gfeet + 0.1F),
+									(w_coord_t)floorf(gb->pos[2]));
 								if(gfb.type == BLOCK_WATER_FLOW
-								   || gfb.type == BLOCK_WATER_STILL)
+								   || gfb.type == BLOCK_WATER_STILL
+								   || gfb.type == BLOCK_LAVA_FLOW
+								   || gfb.type == BLOCK_LAVA_STILL
+								   || gfa.type == BLOCK_LAVA_FLOW
+								   || gfa.type == BLOCK_LAVA_STILL)
 									guest_frame.down[IB_JUMP] = true;
 							}
-							/* GUEST_WALK_UNSTICK: no progress for 40 walk ticks (2 s)
-							 * -> a quarter turn on the forced heading and jump held
-							 * for 20 ticks; a wall becomes a wall-follow, a pit an
-							 * exit. */
-							{
+							/* GUEST_WALK_UNSTICK: for split_sep_* runs, use the full
+							 * 8-rung autopilot_keepup escape ladder so the guest clears
+							 * real Nether cliffs/overhangs and returns to its base
+							 * heading; legacy profiles keep their exact quarter-turn. */
+							if(s_split_sep_mode != 0 && s_split_sep_walk_active) {
+								float gwx = gstate.players[1].camera.x;
+								float gwz = gstate.players[1].camera.z;
+								autopilot_keepup_tick(&s_guest_keepup,
+									(int)s_guest_walk_tick, gwx, gwz);
+								if(s_guest_keepup.jump_hold)
+									guest_frame.down[IB_JUMP] = true;
+							} else {
 								static float s_gw_x, s_gw_z;
 								static uint32_t s_gw_still, s_gw_jump_hold;
 								float gwx = gstate.players[1].camera.x;
@@ -10561,9 +11048,35 @@ resume_main_loop:
 					// render-slice (RENDER_DISPATCH.md): [740c583:
 					// EntityRenderer.addRainParticles], called once per 20 Hz
 					// client tick from Beta's own updateRenderer (see
-					// render_weather.h) -- same gate as the other
-					// local_player-dependent per-tick calls above.
-					if(host_entities_active)client_add_rain_particles();
+					// render_weather.h). Gated per active Overworld player using
+					// each player's bound world slot & clock so Nether players
+					// never get rain splashes/sound and P2 in Overworld gets them.
+					client_rain_particles_tick_advance();
+					for(unsigned rp = 0; rp < 2; rp++) {
+						struct client_session* rowner = &gstate.players[rp];
+						bool ractive = (rp == 0)
+							? (host_entities_active && rowner->local_player != NULL)
+							: (rowner->local_bound && rowner->local_gameplay_ready
+							   && rowner->local_player != NULL);
+						if(!ractive)
+							continue;
+						int rslot = clin_world_view_slot(rp);
+						if(rslot < 0)
+							continue;
+						struct clin_view_world rts;
+						if(!clin_world_slot_enter((unsigned)rslot, &rts))
+							continue;
+						if(rts.slot < 2) {
+							weather_prev_rain_slot[rts.slot] = rts.clock.rain_strength;
+							weather_prev_rain_init[rts.slot] = true;
+						}
+						if(rts.dimension == WORLD_DIM_OVERWORLD && rts.terrain
+						   && rts.clock.rain_strength > 0.0F)
+							client_add_rain_particles_for_player(
+								rowner->local_player, &rowner->camera,
+								rts.terrain, rts.clock.rain_strength);
+						clin_world_view_leave(&rts);
+					}
 					/* Online Packet71 bolts: Minecraft.runTick's
 					 * --field_27172_i then the weather-effect onUpdate
 					 * (render_lightning.h). No-op with no bolt/flash. */
@@ -10666,7 +11179,10 @@ resume_main_loop:
 				|| hw_run.profile == HW_RUN_PROFILE_SPLIT_ACTIONS_6M
 				/* C1: six measured minutes on the readiness epoch
 				 * (hw_run.c duration 360, collector split_dims_6m). */
-				|| hw_run.profile == HW_RUN_PROFILE_SPLIT_DIMS_6M;
+				|| hw_run.profile == HW_RUN_PROFILE_SPLIT_DIMS_6M
+				|| hw_run.profile == HW_RUN_PROFILE_SPLIT_SEP_OW_6M
+				|| hw_run.profile == HW_RUN_PROFILE_SPLIT_SEP_NETHER_6M
+				|| hw_run.profile == HW_RUN_PROFILE_SPLIT_SEP_DUAL_6M;
 			if(anchor_clock)
 				elapsed = s_anchor.measuring ?
 					time_diff_s(s_anchor_started, now) :
@@ -11352,6 +11868,19 @@ resume_main_loop:
 		struct clin_frame_loading_policy loading=local_frame_loading_policy();
 		bool host_loading_pane=view_count==2&&!loading.draw_view[0];
 		bool guest_loading_pane=view_count==2&&loading.guest_transfer_loading;
+		if(split_portal_tok != 0 && view_count == 2 && gstate.world_loaded
+		   && !gstate.paused && clin_transfer_actor_held(split_portal_trav))
+			portal_transfer_bridge[split_portal_trav] = split_portal_tok;
+		for(unsigned bp = 0; bp < 2; bp++) {
+			if(view_count != 2 || !gstate.world_loaded || gstate.paused
+			   || !clin_transfer_actor_held(bp))
+				portal_transfer_bridge[bp] = 0;
+		}
+		struct portal_notice_split_frame spf = portal_notice_split_decide(
+			split_portal_tok, split_portal_trav, view_count, true,
+			host_loading_pane, guest_loading_pane,
+			clin_transfer_actor_held(0), clin_transfer_actor_held(1),
+			portal_transfer_bridge[0], portal_transfer_bridge[1]);
 		static float guest_loading_elapsed=0.0F;
 		guest_loading_elapsed=guest_loading_pane
 			?guest_loading_elapsed+gstate.stats.dt:0.0F;
@@ -11427,7 +11956,8 @@ resume_main_loop:
 			lod_cameras[1] = &hidden_respawn_camera[1];
 			lod_view_count = 2;
 		}
-		if(client_session_host_gameplay_active(&gstate.players[0]))
+		if(client_session_host_gameplay_active(&gstate.players[0])
+		   && !spf.suppress_player[0])
 			camera_attach(&gstate.players[0].camera, gstate.players[0].local_player, tick_delta,
 							gstate.stats.dt);
 		// update particle‐system with current camera pos for spawn‐culling
@@ -11444,8 +11974,8 @@ resume_main_loop:
 		(void)clin_frame_prepare_respawn(&fw, &gstate.players[1],
 			&hidden_respawn_camera[1]);
 
-		fw.draw_view[0]=loading.draw_view[0];
-		fw.draw_view[1]=loading.draw_view[1];
+		fw.draw_view[0]=loading.draw_view[0]&&spf.draw_world[0];
+		fw.draw_view[1]=loading.draw_view[1]&&spf.draw_world[1];
 		render_world
 			= (gstate.players[0].current_screen->render_world && gstate.world_loaded)
 			  ||host_loading_guest_active;
@@ -11491,9 +12021,14 @@ resume_main_loop:
 				input_player_look(1, gstate.stats.dt, &guest_dx, &guest_dy);
 			guest_yaw -= guest_dx * 2.0F;
 			guest_pitch -= guest_dy * 2.0F;
-			if(hw_run.enabled && hw_run.split_guest_walk)
-				guest_yaw = glm_rad((float)(hw_run.split_guest_yaw_deg
-										   + s_guest_heading_extra_deg)); /* GUEST_WALK_UNSTICK */
+			if(hw_run.enabled && hw_run.split_guest_walk) {
+				if(s_split_sep_mode != 0)
+					guest_yaw = glm_rad((float)s_split_sep_guest_yaw_deg)
+						+ (s_split_sep_walk_active ? s_guest_keepup.yaw_offset : 0.0F);
+				else
+					guest_yaw = glm_rad((float)(hw_run.split_guest_yaw_deg
+											   + s_guest_heading_extra_deg)); /* GUEST_WALK_UNSTICK */
+			}
 			if(s_split_dims_guest_steer) /* P2FIRST pane re-entry heading */
 				guest_yaw = glm_rad((float)s_split_dims_guest_heading);
 			if(hw_run_soak_seconds()
@@ -11559,7 +12094,8 @@ resume_main_loop:
 		// (nothing in SoundManager checks isGamePaused); only the TIMER
 		// that picks a NEW track (audio_music_tick, client_display_tick.c)
 		// is paused-gated, matching PlayerControllerSP.updateController.
-		audio_music_update();
+		if(!split_portal_tok)
+			audio_music_update();
 		}
 		g9_capture_main(12, false, 1);
 		g9_lease_audio_publish(audio_turn.generation && audio_complete
@@ -11597,9 +12133,13 @@ resume_main_loop:
 				/* Local split only: the other pane's body is a melee target
 				 * and occluder (Beta excludes only the viewer). NULL on a
 				 * remote session (no local peer exists there). */
-				const struct entity* peer
+				const struct entity* ent
 					= (!gstate.remote_session && v < 2)
 					? gstate.players[1 - v].local_player : NULL;
+				const struct entity* peer
+					= (ent && fw.view_terrain[v]
+					   && ent->world == fw.view_terrain[v])
+					? ent : NULL;
 				attack_pick_world((dict_entity_t*)fw.view_entities[v],
 								  owner->local_player, peer, render_cameras[v],
 								  fw.view_terrain[v],
@@ -11749,12 +12289,12 @@ resume_main_loop:
    for(unsigned p=0;p<2;p++) {
     struct client_session* owner=&gstate.players[p];const struct input_player_frame* frame=input_player_frame(p);
     if(stats_modal[p]) continue;
-    if(host_loading_pane&&p==0) {
+    if((host_loading_pane||spf.suppress_player[0])&&p==0) {
      if(owner->local_player)owner->local_player->data.local_player.capture_input=false;
      menu_consumed[p]=true;
      continue;
     }
-    if(guest_loading_pane&&p==1) {
+    if((guest_loading_pane||spf.suppress_player[1])&&p==1) {
      if(owner->local_player)owner->local_player->data.local_player.capture_input=false;
      menu_consumed[p]=true;
      continue;
@@ -12158,11 +12698,16 @@ resume_main_loop:
 				/* ci-1101/31: item draws in this pass pick this player's
 				 * compass/clock needle (render_item_flat). */
 				render_item_set_viewport(viewport);
-				bool render_view=render_world&&fw.draw_view[viewport];
+				bool bridge_pane = (spf.pane_token[viewport] != 0);
+				bool render_view=render_world&&fw.draw_view[viewport]&&!bridge_pane;
 				struct camera* render_camera=render_cameras[viewport];
 				int view_y = view_rect[viewport].y;
 				int view_height = view_rect[viewport].height;
-				if(view_height <= 0) continue;
+				if(view_height <= 0) {
+					if(spf.pane_active[viewport])
+						split_portal_pane_drawn = true;
+					continue;
+				}
 				/* Split-dims B2 H11-H13: this view's world -- terrain,
 				 * entities, selected particle/sign/piston stores, clock,
 				 * dimension. Flag OFF: gstate.world / gstate.entities / the
@@ -12192,6 +12737,11 @@ resume_main_loop:
 											 vtop, vbottom, vatmos);
 					gfx_fog_color(vatmos[0], vatmos[1], vatmos[2]);
 				}
+				float vprev_rain = !venv.sky ? 0.0F
+					: (vscope.slot == 0) ? gstate.weather_prev_rain_strength
+					: ((vscope.slot < 2 && weather_prev_rain_init[vscope.slot])
+					   ? weather_prev_rain_slot[vscope.slot]
+					   : venv.rain_strength);
 				// Own the viewport even for one full-screen player: a centered
 				// menu may have left a 240px viewport on the preceding frame.
 				gfx_set_viewport(0, view_y, gfx_width(), view_height);
@@ -12216,6 +12766,11 @@ resume_main_loop:
 					gfx_fog(false);
 				}
 				gfx_mode_world();
+				gfx_cull_func(MODE_BACK);
+				gfx_depth_range(0, 1);
+				gfx_tint(false);
+				gfx_entity_tint(0, 0, 0, 0);
+				gfx_matrix_texture(false, NULL);
 				gfx_matrix_projection(render_camera->projection, true);
 
 
@@ -12239,8 +12794,9 @@ resume_main_loop:
 									 world_dimension_light(vscope.terrain));
 
 					if(venv.sky)
-						gutil_sky_box_owned(render_camera->view,
-										daytime_celestial_angle(venv.daytime), vtop,
+						gutil_sky_box_owned_time(render_camera->view,
+										daytime_celestial_angle(venv.daytime),
+										venv.daytime * 24000.0F, vtop,
 										vbottom, render_camera);
 
 					watchdog_phase_main(WDM_RENDER);
@@ -12270,7 +12826,7 @@ resume_main_loop:
 
 				/* A retained transfer pane has no gameplay screen while its
 				 * body is being rebound; its loading UI is drawn below. */
-				if(owner->current_screen && owner->current_screen->render3D) {
+				if(owner->current_screen && owner->current_screen->render3D && render_view) {
 					gfx_fog(false);
 					watchdog_draw_breadcrumb(WDB_SCREEN3D, 0, 0);
 					if(view_count == 1)
@@ -12288,11 +12844,9 @@ resume_main_loop:
 						tick_delta);
 					// ENTITY-PASS PRECONDITION (GX-wedge audit 2026-06-11): the
 					// per-mob display lists emit GX_Color1x8 and REQUIRE
-					// CLR0=INDEX8. render3D (held item / bare hand) exits with
-					// CLR0=DIRECT, and until now the precondition was healed only
-					// by particle_render HAPPENING to end with gfx_lighting(true)
-					// -- an accidental convention, the exact class this hang
-					// lives in. Own it explicitly here instead.
+					// CLR0=INDEX8. Selection/particle draws above can leave
+					// CLR0=DIRECT; own the precondition explicitly here rather
+					// than relying on whatever ran immediately before.
 					gfx_lighting(true);
 					entities_client_render(vscope.entities,render_camera,tick_delta);
 					if(view_count==2 && fw.shared)
@@ -12341,8 +12895,12 @@ resume_main_loop:
 							(vec3){render_camera->x, render_camera->y,
 								   render_camera->z},
 							(int32_t)venv.dimension);
-						render_rain_snow_owned(tick_delta, owner->local_player,
-								render_camera->view);
+						render_rain_snow_viewport(tick_delta, owner->local_player,
+								render_camera->view,
+								daytime_brightness_dimension(venv.daytime,
+															 WORLD_DIM_OVERWORLD),
+								vprev_rain, venv.rain_strength,
+								venv.thunder_strength);
 					}
 
 					#ifdef GFX_CLOUDS
@@ -12352,6 +12910,18 @@ resume_main_loop:
 						else gutil_clouds_owned(render_camera->view,daytime_brightness_dimension(venv.daytime, venv.dimension),render_camera,tick_delta);
 					}
 					#endif
+
+					/* Beta EntityRenderer.java:568-569: clear depth and draw
+					 * the first-person held hand AFTER translucent world,
+					 * weather, and clouds so close grass/water/rain/peers never
+					 * clip it while GUI 3D items ([0.0, 0.2]) remain in front. */
+					if(owner->current_screen
+					   && owner->current_screen->render3D == screen_ingame.render3D
+					   && (view_count == 1
+						   || local_session_gameplay_active(owner, viewport))) {
+						watchdog_draw_breadcrumb(WDB_SCREEN3D, 1, 0);
+						screen_ingame_render_hand_owned(owner);
+					}
 				}
 
 				watchdog_draw_breadcrumb(WDB_GUI, 0, 0);
@@ -12399,22 +12969,36 @@ resume_main_loop:
 				if(render_view&&owner->local_player&&owner->windows[WINDOWC_INVENTORY])
 					pumpkin_blur_draw(windowc_get_latest(owner->windows[WINDOWC_INVENTORY]), gfx_width(), view_height);
 
+				/* Travelling pane notice: draw inside the exact layout rect
+				 * (handles sliding strips < 240 px, normal 240 px halves, and
+				 * 480 px expanded panes when the partner is collapsed). */
+				if(bridge_pane) {
+					portal_notice_draw_rect(spf.pane_token[viewport], view_y, view_height);
+					if(spf.pane_active[viewport])
+						split_portal_pane_drawn = true;
+					clin_world_view_leave(&vscope);
+					continue;
+				}
 				/* Never squeeze menu text into an arriving/departing strip. */
 				if(view_height < 240) {
 					clin_world_view_leave(&vscope);
 					continue;
 				}
-				if(local_menu_host_active(owner)
+				int orig_view_height = view_height;
+				if(!(host_loading_pane && viewport == 0)
+				   && !(guest_loading_pane && viewport == 1)
+				   && (local_menu_host_active(owner)
 				   /* SPLITMENU-HUD-2 (NB2): a full-height pane (the survivor
 				    * of a collapsed split) keeps the full-screen Pause */
 				   || (split_layout_pause_strip(view_height, gfx_height())
 				       && local_pause_active(&owner->pause))
-				   || (view_count > 1 && owner->menu_host.recovery.phase != CONTROLLER_RECOVERY_NONE)) {
+				   || (view_count > 1 && owner->menu_host.recovery.phase != CONTROLLER_RECOVERY_NONE))) {
 					int menu_y = view_y + (view_height - 240)/2;
 					gfx_set_viewport(0, menu_y, gfx_width(), 240);
 					view_height = 240;
 					gfx_mode_gui_viewport(gfx_width(), view_height);
 				}
+				(void)orig_view_height;
 				if(host_loading_pane&&viewport==0) {
 					if(owner->current_screen->render2D)
 						owner->current_screen->render2D(owner->current_screen,gfx_width(),view_height);
@@ -12490,9 +13074,11 @@ resume_main_loop:
 					gutil_text(16, 16, notice, 14, true);
 				}
 			}
-		} else if(gstate.players[0].current_screen->render2D)
-			gstate.players[0].current_screen->render2D(gstate.players[0].current_screen,
-				gfx_width(), gfx_height());
+		} else {
+			if(gstate.players[0].current_screen->render2D)
+				gstate.players[0].current_screen->render2D(gstate.players[0].current_screen,
+					gfx_width(), gfx_height());
+		}
 		gstate.render_frame_serial++; /* UI card 11: one per 2D frame */
 		boot_gate_draw(); /* BOOT-CREDITS-1028: the cards cover the frame */
 		if(s_autoload_failure && gstate.players[0].current_screen == &screen_title) {
@@ -12521,6 +13107,9 @@ resume_main_loop:
 			gutil_text(8, gfx_height() - 28,
 				"Shutdown stopped: saving or loading has not finished", 14, true);
 		}
+		if(split_portal_tok != 0
+		   && (!draw_viewports || !split_portal_pane_drawn || spf.fallback_fullscreen))
+			portal_notice_draw(split_portal_tok, portal_views);
 		g9_probe_main_mark(10, false, gstate.stats.chunks_rendered, 0, 0);
 		clin_g9_handoff_poll(false); /* COMPLETE draw batch; no mesh retirement. */
 		if(hw_run.enabled) frame_draw_ms = time_diff_s(profile_draw, time_get()) * 1000.0f;
@@ -12630,14 +13219,15 @@ resume_main_loop:
 			if((auto_ss_frame++ % (unsigned)auto_ss_period) == 0
 			   && (auto_ss_max == 0 || capture_seq < (unsigned)auto_ss_max)) {
 #ifdef PLATFORM_WII
-				/* Banded raw dump under sd:/apps/ (the stage server's fetch
-				 * allow-list; the SD root, the game's CWD, is not reachable
-				 * over the wire) -- no 1.2 MB transients, no lodepng on the
-				 * console (2026-09-11, see gfx_write_framebuffer_raw). */
-				char ssname[64];
+				/* Banded raw dump under app home (the stage server's fetch
+				 * allow-list; the device root is not reachable over the wire)
+				 * -- no 1.2 MB transients, no lodepng on the console
+				 * (2026-09-11, see gfx_write_framebuffer_raw). */
+				char ssname[96], ssroot[16];
+				snprintf(ssroot, sizeof(ssroot), "%s/", storage_root());
 				snprintf(ssname, sizeof(ssname),
-						 "sd:/apps/cavex-recrafted/ss_%06u.rgba", capture_seq++);
-				if(hw_run.enabled && storage_device_ready("sd:/"))
+						 "%s/ss_%06u.rgba", storage_home(), capture_seq++);
+				if(hw_run.enabled && storage_device_ready(ssroot))
 					gfx_write_framebuffer_raw(ssname);
 #else
 				size_t width, height;
@@ -12681,10 +13271,11 @@ resume_main_loop:
 			watchdog_expect_stall_ms(SPLIT_RECOVERY_SHOT_WRITE_MAX_MS);
 			ptime_t shot_start = time_get();
 #ifdef PLATFORM_WII
-			char ssname[64];
-			snprintf(ssname, sizeof(ssname), "sd:/apps/cavex-recrafted/%s.rgba",
-					 stem ? stem : "");
-			written = stem && hw_run.enabled && storage_device_ready("sd:/")
+			char ssname[96], ssroot[16];
+			snprintf(ssroot, sizeof(ssroot), "%s/", storage_root());
+			snprintf(ssname, sizeof(ssname), "%s/%s.rgba",
+					 storage_home(), stem ? stem : "");
+			written = stem && hw_run.enabled && storage_device_ready(ssroot)
 				&& gfx_write_framebuffer_raw(ssname);
 			/* A refused write must not leave a short file under a claim's
 			 * name for someone to pull. Best effort. */
@@ -12741,6 +13332,8 @@ resume_main_loop:
 		if(hw_run.pool_selftest) /* after every pass of this frame */
 			pool_selftest_frame_end((uint32_t)time_diff_ms(hw_started, time_get()));
 		g9_probe_main_mark(8, true, 0, 0, 0);
+		if(split_portal_tok != 0)
+			gfx_frame_notice(split_portal_tok);
 		gfx_finish(true);
 #ifdef PLATFORM_PC
 		SERVICE_OBSERVER(service_observer_proxy());
@@ -12762,6 +13355,10 @@ resume_main_loop:
 		 * ordinary/probe emission (including frame-end gfx/input hooks). */
 		hw_telemetry_diag_frame_end();
 	}
+	/* Disable portal notices on main-loop exit so any server thread waiting
+	 * inside portal_notice_begin_for() unblocks immediately without racing or
+	 * forging a display receipt (re-enabled at resume_main_loop on cancel). */
+	portal_notice_enable(false);
 	SERVICE_OBSERVER(service_observer_state(SO_SHUTDOWN));
 
 #ifdef CAVEWII_MP_CLIENT
@@ -12812,6 +13409,7 @@ resume_main_loop:
   power_quit_cancel(&s_power_quit);
   fprintf(stderr, "[achievements] quit canceled; retained progress; returning to title\n");
   gstate.quit = false;
+  gstate.restart_after_update = false;
 #ifdef CAVEWII_MP_CLIENT
   mp_session_init(); /* title may connect again after the canceled quit */
 #endif
@@ -12826,7 +13424,18 @@ resume_main_loop:
   last_frame = time_get();
   goto resume_main_loop;
  }
-	hw_boot_trace_write("shutdown_server_done", &hw_run, "", false);
+	{
+		uint32_t ubuf[2] = {0}, cbuf[4] = {0};
+		char buf_note[128];
+		ckpt_undo_buf_stats(ubuf);
+		complex_block_archive_buf_stats(cbuf);
+		snprintf(buf_note, sizeof(buf_note),
+				 "undo_buf=%u/%u chest_buf=%u/%u sign_buf=%u/%u",
+				 (unsigned)ubuf[0], (unsigned)ubuf[1],
+				 (unsigned)cbuf[0], (unsigned)cbuf[1],
+				 (unsigned)cbuf[2], (unsigned)cbuf[3]);
+		hw_boot_trace_write("shutdown_server_done", &hw_run, buf_note, false);
+	}
 	// C1 (candidate, hardware-unconfirmed, 2026-09-02): the chunk mesher worker
 	// had no stop API and ran forever past this point. It consumes chunk data
 	// the world owns, so it is stopped HERE -- right after the server, before
@@ -12891,6 +13500,18 @@ resume_main_loop:
 	audio_shutdown();
 	SERVICE_OBSERVER(service_observer_request(true));
 	achievement_notice_shutdown();
+	bool mps_ping_clean = screen_mps_ping_reap_poll(true);
+	bool remote_conn_clean = server_remote_connector_reap_poll(true);
+	/* W2: update_apply_shutdown() may wait up to 15 s for an in-flight
+	 * boot.dol swap/fsync to finish cleanly; grant watchdog grace across that
+	 * wait so the prio-100 watchdog never fires a false 3 s HANG panic or
+	 * writes sd:/hang_report.txt concurrently with boot.dol rename. */
+	watchdog_expect_stall_ms(16000u);
+	bool update_net_clean = update_check_net_shutdown();
+	watchdog_heartbeat();
+	(void)mps_ping_clean;
+	(void)remote_conn_clean;
+	(void)update_net_clean;
 	hw_boot_trace_write("shutdown_audio_done", &hw_run, "", false);
 #ifdef PLATFORM_WII
 	// C1 (candidate, hardware-unconfirmed): the background network bring-up
@@ -12902,7 +13523,7 @@ resume_main_loop:
 	// the mesher above; a stall here still reports under WDM_SHUTDOWN_AUDIO's
 	// neighborhood rather than the silent no-coverage this call site had
 	// before this commit.
-	net_bringup_shutdown();
+	bool net_bringup_clean = net_bringup_shutdown();
 	hw_boot_trace_write("shutdown_net_bringup_done", &hw_run, "", false);
 #endif
 	watchdog_phase_main(WDM_SHUTDOWN_TELEMETRY);
@@ -12964,6 +13585,17 @@ resume_main_loop:
 		power_quit_consume_requests();
 		if(s_power_quit.destination == POWER_QUIT_OFF)
 			SYS_ResetSystem(SYS_POWEROFF, 0, 0);
+	} else if(gstate.restart_after_update) {
+		if(net_bringup_clean && mps_ping_clean && remote_conn_clean
+		   && update_net_clean) {
+			hw_boot_trace_write("self_restart_begin", &hw_run, "", false);
+			(void)wii_self_restart_exec(storage_home());
+			hw_boot_trace_write("self_restart_fallback_hbc", &hw_run, "",
+								false);
+		} else {
+			hw_boot_trace_write("self_restart_skip_net_dirty", &hw_run, "",
+								false);
+		}
 	}
 #endif
 	return tps_evidence_ok ? EXIT_SUCCESS : EXIT_FAILURE;

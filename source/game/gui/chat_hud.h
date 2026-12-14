@@ -21,6 +21,7 @@
 #define CHAT_HUD_H
 
 #include <stdbool.h>
+#include "../../graphics/gfx_settings.h"
 
 struct chat_ring_state;
 
@@ -36,24 +37,17 @@ struct chat_ring_state;
 void chat_hud_render(const struct chat_ring_state* ring, int x, int base_y,
 					 bool open, int max_lines);
 
-/* The CLOSED feed while playing (DESIGN-LOCK "Chat while playing",
- * bD-fable-chat-feed.png; wave 2 of DESIGN-BUILD 11-22). Beta's lines, ages,
- * fade, 9-unit pitch and band height are unchanged; only the horizontal
- * place is the picture's:
- *   - the block starts CHAT_FEED_X px into the 640 design frame (inside the
- *     32 px safe margin) instead of Beta's 4 px;
- *   - each line's band is as wide as ITS line: text + CHAT_FEED_BAND_PAD,
- *     at least CHAT_FEED_BAND_MIN (Beta: one fixed 640 px strip);
- *   - the text starts CHAT_FEED_TEXT_DX px inside the band.
- * chat_hud_render draws this for open == false with `x` = the band's left
- * edge; the open composer band (open == true) keeps Beta's fixed strip.
- * chat_hud_feed_x gives that left edge for a view `width` px wide: frame
- * offset + CHAT_FEED_X, moved left only as far as the longest visible line
- * needs to end on screen (a stored line is never cut or rewrapped; a line of
- * Beta's full 320-unit wrap width lands where Beta draws it, x = 4). */
-#define CHAT_FEED_X 34
-#define CHAT_FEED_BAND_MIN 330
-#define CHAT_FEED_BAND_PAD 10
+/* Closed in-game chat feed layout (maintainer hands-on ruling 2026-12-12):
+ * anchored at the bottom-left edge of the viewport (not offset into the
+ * centred 640-px frame, which placed chat across the middle of a 16:9 TV),
+ * with compact 6*GFX_GUI_SCALE (12-px at 2x) glyphs and 13-px line pitch so
+ * 10 lines stay cleanly in the lower-left corner clear of the centre crosshair.
+ * Beta's lines, ages, quadratic fade and open-composer strip are preserved. */
+#define CHAT_FEED_X 12
+#define CHAT_FEED_FONT_PX (6 * GFX_GUI_SCALE)
+#define CHAT_FEED_LINE_PITCH (CHAT_FEED_FONT_PX + 1)
+#define CHAT_FEED_BAND_MIN 220
+#define CHAT_FEED_BAND_PAD 8
 #define CHAT_FEED_TEXT_DX 4
 int chat_hud_feed_x(const struct chat_ring_state* ring, int width,
 					int max_lines);

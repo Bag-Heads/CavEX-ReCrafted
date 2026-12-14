@@ -41,6 +41,11 @@
 // `partial` is this frame's client-tick interpolation fraction (main.c's
 // `tick_delta`, Beta's `partialTicks`).
 struct entity;
+struct camera;
+struct world;
+void render_rain_snow_viewport(float partial, const struct entity* player,
+							   mat4 view, float sun_brightness,
+							   float prev_rain, float rain, float thunder);
 void render_rain_snow_owned(float partial, const struct entity* player, mat4 view);
 void render_rain_snow(float partial);
 
@@ -50,6 +55,11 @@ void render_rain_snow(float partial);
 // from updateRenderer(), itself a per-tick (not per-frame) call: its
 // rendererUpdateCount increment and fogColor exponential-smoothing step only
 // make sense at a fixed tick rate.
+void client_rain_particles_tick_advance(void);
+void client_add_rain_particles_for_player(const struct entity* player,
+										  const struct camera* cam,
+										  struct world* world,
+										  float rain_strength);
 void client_add_rain_particles(void);
 
 // -------------------------------------------------------------------------

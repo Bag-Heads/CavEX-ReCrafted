@@ -231,6 +231,16 @@ static void test_join_bound_client_server_failure(void) {
 		{LOCAL_GUEST_JOIN_REASON_PLAYER_DATA, "Player data unavailable"},
 		{LOCAL_GUEST_JOIN_REASON_INVALID_POSITION, "Invalid player position"},
 		{LOCAL_GUEST_JOIN_REASON_TERRAIN, "Terrain did not arrive"},
+		/* P2JOIN: every refusal names its own cause */
+		{LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM1, "Not enough memory for P2's world"},
+		{LOCAL_GUEST_JOIN_REASON_CAP_NO_MEM2, "Not enough memory for P2's world"},
+		{LOCAL_GUEST_JOIN_REASON_CAP_NO_CONTEXT, "No room for another world"},
+		{LOCAL_GUEST_JOIN_REASON_CAP_BAD_SLOT, "Bad world slot for P2"},
+		{LOCAL_GUEST_JOIN_REASON_CAP_BUSY, "P2 world reservation busy"},
+		{LOCAL_GUEST_JOIN_REASON_CAP_UNKNOWN, "Unexpected world reply"},
+		{LOCAL_GUEST_JOIN_REASON_GUEST_EXISTS, "Player 2 is already in the game"},
+		{LOCAL_GUEST_JOIN_REASON_JOIN_PENDING, "Another join is in progress"},
+		{LOCAL_GUEST_JOIN_REASON_CLEANUP_PENDING, "Last join still cleaning up"},
 	};
 	for(unsigned k = 0; k < sizeof(reasons) / sizeof(reasons[0]); k++) {
 		struct client_session s = {0};

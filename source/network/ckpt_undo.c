@@ -43,6 +43,7 @@ struct undo_key {
 };
 static struct {
 	FILE* f;
+	char* buf; /* pure-T1 32 KiB stdio write buffer; freed after fclose */
 	bool active, dirty, broken, hooked;
 	struct undo_key* keys;
 	size_t count, cap;
@@ -207,15 +208,30 @@ static bool undo_before_publish(void) {
 	return true;
 }
 
+static uint32_t s_undo_buf_granted;
+static uint32_t s_undo_buf_fallback;
+
 bool ckpt_undo_capturing(void) { return s_undo.active; }
 uint32_t ckpt_undo_captured(void) { return (uint32_t)s_undo.count; }
+void ckpt_undo_buf_stats(uint32_t out[2]) {
+	if(!out)
+		return;
+	out[0] = __atomic_load_n(&s_undo_buf_granted, __ATOMIC_RELAXED);
+	out[1] = __atomic_load_n(&s_undo_buf_fallback, __ATOMIC_RELAXED);
+}
 
 void ckpt_undo_suspend(void) {
 	s_undo.active = false;
+	if(s_undo.hooked) {
+		region_archive_undo_hooks(NULL, NULL);
+		s_undo.hooked = false;
+	}
 	if(s_undo.f) {
 		fclose(s_undo.f);
 		s_undo.f = NULL;
 	}
+	free(s_undo.buf);
+	s_undo.buf = NULL;
 	free(s_undo.keys);
 	s_undo.keys = NULL;
 	s_undo.cap = 0;
@@ -226,10 +242,6 @@ bool ckpt_undo_begin(string_t world_dir, uint32_t level_crc) {
 	ckpt_undo_suspend();
 	s_undo.count = 0;
 	s_undo.broken = false;
-	if(!s_undo.hooked) {
-		region_archive_undo_hooks(undo_before_write, undo_before_publish);
-		s_undo.hooked = true;
-	}
 	string_t path;
 	undo_path(path, world_dir);
 	uint8_t head[UNDO_HEAD];
@@ -237,18 +249,38 @@ bool ckpt_undo_begin(string_t world_dir, uint32_t level_crc) {
 	put_u32(head + 8, level_crc);
 	put_u32(head + 12, (uint32_t)crc32(0, head, 12));
 	FILE* f = fopen(string_get_cstr(path), "wb");
+	char* buf = NULL;
+	if(f) {
+		buf = malloc(32768u);
+		if(buf && setvbuf(f, buf, _IOFBF, 32768u) != 0) {
+			free(buf);
+			buf = NULL;
+		}
+		if(buf) {
+			if(__atomic_add_fetch(&s_undo_buf_granted, 1u, __ATOMIC_RELAXED) == 1u)
+				fprintf(stderr, "[ckpt_undo] 32 KiB write buffer granted\n");
+		} else {
+			uint32_t fb = __atomic_add_fetch(&s_undo_buf_fallback, 1u, __ATOMIC_RELAXED);
+			fprintf(stderr, "[ckpt_undo] 32 KiB write buffer fallback #%u (default stdio)\n",
+					(unsigned)fb);
+		}
+	}
 	bool ok = f && fwrite(head, 1, sizeof(head), f) == sizeof(head)
 		&& undo_durable(f);
 	if(!ok) {
 		if(f)
 			fclose(f);
+		free(buf);
 		undo_remove(string_get_cstr(path));
 		string_clear(path);
 		return false;
 	}
 	string_clear(path);
 	s_undo.f = f;
+	s_undo.buf = buf;
 	s_undo.active = true;
+	region_archive_undo_hooks(undo_before_write, undo_before_publish);
+	s_undo.hooked = true;
 	return true;
 }
 
@@ -258,6 +290,99 @@ void ckpt_undo_commit(string_t world_dir) {
 	undo_path(path, world_dir);
 	undo_remove(string_get_cstr(path));
 	string_clear(path);
+}
+
+enum undo_scan_result {
+	UNDO_SCAN_OK = 0,
+	UNDO_SCAN_CORRUPT = -1,
+	UNDO_SCAN_IO_ERR = -2,
+};
+
+static bool undo_kind_len_valid(uint32_t kind, uint32_t len) {
+	if(kind > (uint32_t)REGION_STORED_OPAQUE || len > UNDO_RECORD_MAX)
+		return false;
+	if(kind == (uint32_t)REGION_STORED_RAW)
+		return len >= 6u;
+	return len == 0u;
+}
+
+/* Validate the entire journal from offset UNDO_HEAD to EOF before replaying
+ * any entry. Only clean EOF or a demonstrably incomplete final append (short
+ * header with valid prefix or short payload at EOF) succeeds; bad magic,
+ * invalid kind/length, or any complete entry with a bad CRC fails closed so
+ * mid-file or ambiguous damage never triggers a partial rollback or removes
+ * the journal. */
+static enum undo_scan_result undo_validate_journal(FILE* f,
+												   uint32_t* out_count) {
+	static const uint8_t magic_bytes[4] = {'C', 'K', 'U', 'E'};
+	uint8_t chunk[1024];
+	uint32_t count = 0;
+	for(;;) {
+		uint8_t eh[UNDO_ENTRY_HEAD];
+		size_t hn = fread(eh, 1, sizeof(eh), f);
+		if(ferror(f))
+			return UNDO_SCAN_IO_ERR;
+		if(hn == 0) {
+			*out_count = count;
+			return UNDO_SCAN_OK;
+		}
+		if(hn < sizeof(eh)) {
+			size_t mcheck = hn < 4u ? hn : 4u;
+			if(memcmp(eh, magic_bytes, mcheck) != 0)
+				return UNDO_SCAN_CORRUPT;
+			if(hn >= 20u && get_u32(eh + 16) > (uint32_t)REGION_STORED_OPAQUE)
+				return UNDO_SCAN_CORRUPT;
+			if(hn >= 24u
+			   && !undo_kind_len_valid(get_u32(eh + 16), get_u32(eh + 20)))
+				return UNDO_SCAN_CORRUPT;
+			*out_count = count;
+			return UNDO_SCAN_OK; /* demonstrably incomplete final entry header */
+		}
+		if(get_u32(eh) != UNDO_ENTRY_MAGIC)
+			return UNDO_SCAN_CORRUPT;
+		uint32_t kind = get_u32(eh + 16), len = get_u32(eh + 20);
+		if(!undo_kind_len_valid(kind, len))
+			return UNDO_SCAN_CORRUPT;
+		uint32_t sum = (uint32_t)crc32(0, eh, 24);
+		uint32_t left = len;
+		uint8_t first4[4];
+		uint32_t first4_have = 0;
+		bool raw_framed_checked = (kind != (uint32_t)REGION_STORED_RAW);
+		while(left > 0) {
+			size_t want = left < sizeof(chunk) ? left : sizeof(chunk);
+			size_t got = fread(chunk, 1, want, f);
+			if(ferror(f))
+				return UNDO_SCAN_IO_ERR;
+			if(got > 0) {
+				if(!raw_framed_checked) {
+					size_t take = 4u - first4_have;
+					if(take > got)
+						take = got;
+					memcpy(first4 + first4_have, chunk, take);
+					first4_have += (uint32_t)take;
+					if(first4_have == 4u) {
+						uint32_t framed_len = get_u32(first4);
+						if(framed_len < 2u
+						   || framed_len > UNDO_RECORD_MAX - 4u
+						   || framed_len + 4u != len)
+							return UNDO_SCAN_CORRUPT;
+						raw_framed_checked = true;
+					}
+				}
+				sum = (uint32_t)crc32(sum, chunk, (uInt)got);
+				left -= (uint32_t)got;
+			}
+			if(got < want) {
+				*out_count = count;
+				return UNDO_SCAN_OK; /* demonstrably incomplete final payload */
+			}
+		}
+		if(sum != get_u32(eh + 24))
+			return UNDO_SCAN_CORRUPT;
+		if(count == UINT32_MAX)
+			return UNDO_SCAN_IO_ERR;
+		count++;
+	}
 }
 
 int ckpt_undo_restore(string_t world_dir, const char* level_file,
@@ -276,15 +401,27 @@ int ckpt_undo_restore(string_t world_dir, const char* level_file,
 		return absent ? 0 : -1;
 	}
 	uint8_t head[UNDO_HEAD];
-	/* The header was fsynced before the first capture, so a file that does
-	 * not validate never had a published write behind it. */
-	bool alive = fread(head, 1, sizeof(head), f) == sizeof(head)
-		&& !memcmp(head, "CVXUNDO1", 8)
-		&& get_u32(head + 12) == (uint32_t)crc32(0, head, 12);
+	/* The header was fsynced before the first capture, so a <=16-byte file
+	 * whose header does not validate never had a published write behind it.
+	 * Any bytes after an invalid 16-byte header are ambiguous corruption. */
+	size_t hn = fread(head, 1, sizeof(head), f);
 	if(ferror(f)) {
 		fclose(f);
 		string_clear(path);
 		return -1;
+	}
+	bool alive = hn == sizeof(head)
+		&& !memcmp(head, "CVXUNDO1", 8)
+		&& get_u32(head + 12) == (uint32_t)crc32(0, head, 12);
+	if(!alive && hn == sizeof(head)) {
+		int extra = fgetc(f);
+		if(ferror(f) || extra != EOF) {
+			fprintf(stderr, "[ckpt_undo] corrupt header with trailing data: "
+							"kept, nothing restored\n");
+			fclose(f);
+			string_clear(path);
+			return -1;
+		}
 	}
 	int rc = 0;
 	if(alive) {
@@ -298,15 +435,36 @@ int ckpt_undo_restore(string_t world_dir, const char* level_file,
 		}
 		alive = now == get_u32(head + 8);
 	}
+	uint32_t valid_count = 0;
+	if(alive) {
+		enum undo_scan_result scan = undo_validate_journal(f, &valid_count);
+		if(scan != UNDO_SCAN_OK) {
+			fprintf(stderr, "[ckpt_undo] journal validation failed (%s): "
+							"kept, nothing restored\n",
+					scan == UNDO_SCAN_CORRUPT ? "corrupt" : "io_error");
+			fclose(f);
+			string_clear(path);
+			return -1;
+		}
+		if(fseek(f, UNDO_HEAD, SEEK_SET) != 0) {
+			fclose(f);
+			string_clear(path);
+			return -1;
+		}
+	}
 	uint32_t restored = 0;
-	while(alive && rc == 0) {
+	for(uint32_t idx = 0; alive && rc == 0 && idx < valid_count; idx++) {
 		uint8_t eh[UNDO_ENTRY_HEAD];
 		if(fread(eh, 1, sizeof(eh), f) != sizeof(eh)
-		   || get_u32(eh) != UNDO_ENTRY_MAGIC)
-			break; /* end, or a torn tail: that chunk was never published */
-		uint32_t kind = get_u32(eh + 16), len = get_u32(eh + 20);
-		if(len > UNDO_RECORD_MAX || kind > (uint32_t)REGION_STORED_OPAQUE)
+		   || get_u32(eh) != UNDO_ENTRY_MAGIC) {
+			rc = -1;
 			break;
+		}
+		uint32_t kind = get_u32(eh + 16), len = get_u32(eh + 20);
+		if(!undo_kind_len_valid(kind, len)) {
+			rc = -1;
+			break;
+		}
 		uint8_t* data = len ? malloc(len) : NULL;
 		if(len && !data) {
 			rc = -1;
@@ -314,13 +472,24 @@ int ckpt_undo_restore(string_t world_dir, const char* level_file,
 		}
 		if(len && fread(data, 1, len, f) != len) {
 			free(data);
+			rc = -1;
 			break;
+		}
+		if(kind == (uint32_t)REGION_STORED_RAW) {
+			uint32_t framed_len = get_u32(data);
+			if(framed_len < 2u || framed_len > UNDO_RECORD_MAX - 4u
+			   || framed_len + 4u != len) {
+				free(data);
+				rc = -1;
+				break;
+			}
 		}
 		uint32_t sum = (uint32_t)crc32(0, eh, 24);
 		if(len)
 			sum = (uint32_t)crc32(sum, data, (uInt)len);
 		if(sum != get_u32(eh + 24)) {
 			free(data);
+			rc = -1;
 			break;
 		}
 		enum world_dim dim = (enum world_dim)get_u32(eh + 4);

@@ -59,6 +59,58 @@ enum player_skin_status player_skin_check(const char* path) {
 													 : PLAYER_SKIN_WRONG_SIZE;
 }
 
+/* Beta 1.7.3 ImageBufferDownload.parseUserSkin [ImageBufferDownload.java:24-26,
+ * 56-87]:
+ *   1. func_884_b(0, 0, 32, 16);   // force base head [0..x0, 0..y_hat) opaque
+ *   2. func_885_a(32, 0, 64, 32);  // if no pixel in [x0..width, 0..h_end) has
+ *                                  // alpha < 128, clear alpha in [x0..width, 0..h_end)
+ *   3. func_884_b(0, 16, 64, 32);  // force legs/body/arms [0..width, y_hat..h_end)
+ *                                  // opaque (also restores lower-right after step 2)
+ * Applied ONLY to custom/user skins (Beta RenderGlobal.java:1322), never to
+ * pack mob/char.png. */
+void player_skin_parse_headwear(uint8_t* rgba, size_t width, size_t height) {
+	if(!rgba || width < 2u || height < 2u || (width % 2u) != 0
+	   || (height % 2u) != 0)
+		return;
+	if(width == height && (height % 4u) != 0)
+		return;
+	if(width > SIZE_MAX / 4u || height > (SIZE_MAX / 4u) / width)
+		return;
+	size_t x0 = width / 2u;
+	size_t h_end = (width == height) ? (height / 2u) : height;
+	size_t y_hat = h_end / 2u;
+
+	/* Step 1: func_884_b(0, 0, 32, 16) — base head forced opaque. */
+	for(size_t y = 0; y < y_hat; y++) {
+		for(size_t x = 0; x < x0; x++)
+			rgba[(y * width + x) * 4u + 3u] = 255u;
+	}
+
+	/* Step 2: func_885_a(32, 0, 64, 32) — clear right-half alpha if no pixel
+	 * in [x0..width, 0..h_end) has alpha < 128. */
+	bool has_alpha = false;
+	for(size_t y = 0; y < h_end && !has_alpha; y++) {
+		for(size_t x = x0; x < width; x++) {
+			if(rgba[(y * width + x) * 4u + 3u] < 128u) {
+				has_alpha = true;
+				break;
+			}
+		}
+	}
+	if(!has_alpha) {
+		for(size_t y = 0; y < y_hat; y++) {
+			for(size_t x = x0; x < width; x++)
+				rgba[(y * width + x) * 4u + 3u] = 0u;
+		}
+	}
+
+	/* Step 3: func_884_b(0, 16, 64, 32) — legs/body/arms forced opaque. */
+	for(size_t y = y_hat; y < h_end; y++) {
+		for(size_t x = 0; x < width; x++)
+			rgba[(y * width + x) * 4u + 3u] = 255u;
+	}
+}
+
 uint8_t* player_skin_read(const char* path, enum player_skin_status* why) {
 	enum player_skin_status s = player_skin_check(path);
 	uint8_t* img = NULL;
@@ -71,7 +123,9 @@ uint8_t* player_skin_read(const char* path, enum player_skin_status* why) {
 			free(img);
 			img = NULL;
 		}
-		if(!img)
+		if(img)
+			player_skin_parse_headwear(img, w, h);
+		else
 			s = PLAYER_SKIN_BROKEN;
 	}
 	if(why)
@@ -113,6 +167,60 @@ void player_skin_scan(const char* dir, struct player_skin_list* out) {
 	}
 	closedir(d);
 	for(unsigned k = 0; k < out->count; k++) {
+		char path[PLAYER_SKIN_NAME_CAP + 256];
+		snprintf(path, sizeof(path), "%s/%s", dir, out->e[k].file);
+		out->e[k].status = (uint8_t)player_skin_check(path);
+		if(out->e[k].status)
+			fprintf(stderr, "[skin] %s: not usable (reason %d)\n", path,
+					out->e[k].status);
+	}
+}
+
+void player_skin_scan_merge(const char* dir, struct player_skin_list* out) {
+	if(!out || !dir || !dir[0])
+		return;
+	if(out->count > PLAYER_SKIN_MAX)
+		out->count = PLAYER_SKIN_MAX;
+	DIR* d = opendir(dir);
+	if(!d)
+		return;
+	bool from_extra[PLAYER_SKIN_MAX] = {false};
+	struct dirent* de;
+	while((de = readdir(d))) {
+		const char* name = de->d_name;
+		if(!skin_png_name(name) || !player_skin_name_ok(name))
+			continue;
+		/* Primary directory entries win on case-insensitive collision. */
+		bool dup = false;
+		for(unsigned k = 0; k < out->count; k++) {
+			if(!strcasecmp(out->e[k].file, name)) {
+				dup = true;
+				break;
+			}
+		}
+		if(dup)
+			continue;
+		unsigned at = out->count;
+		if(at == PLAYER_SKIN_MAX) {
+			at = PLAYER_SKIN_MAX - 1;
+			if(skin_name_cmp(name, out->e[at].file) >= 0)
+				continue;
+		} else {
+			out->count++;
+		}
+		while(at > 0 && skin_name_cmp(out->e[at - 1].file, name) > 0) {
+			out->e[at] = out->e[at - 1];
+			from_extra[at] = from_extra[at - 1];
+			at--;
+		}
+		snprintf(out->e[at].file, PLAYER_SKIN_NAME_CAP, "%s", name);
+		out->e[at].status = PLAYER_SKIN_OK;
+		from_extra[at] = true;
+	}
+	closedir(d);
+	for(unsigned k = 0; k < out->count; k++) {
+		if(!from_extra[k])
+			continue;
 		char path[PLAYER_SKIN_NAME_CAP + 256];
 		snprintf(path, sizeof(path), "%s/%s", dir, out->e[k].file);
 		out->e[k].status = (uint8_t)player_skin_check(path);

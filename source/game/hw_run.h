@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "test_profiles.h"
+
 // --cw-far-view-distance override bounds (Stage-2 LOD reach gate,
 // docs/stage2_lod_plan_2026-09-03.md 3, 2026-09-03). Mirrored, NOT shared --
 // hw_run.h/.c are deliberately dependency-light (see CMakeLists.txt's
@@ -299,6 +301,16 @@ enum hw_run_profile {
 	 * Appended. */
 	HW_RUN_PROFILE_SPLIT_GUEST_RESPAWN_3M,
 #endif
+	/* Multi-dimension extreme separation stress profiles (Milestone 3):
+	 * real Beta 1.7.3 terrain (seed 12345, non-superflat), 240 s measured
+	 * window on the readiness epoch, stress-only health hold + Peaceful:
+	 *   split_sep_ow_6m     : P1 (+Z) & P2 (-Z) walk apart in Overworld (slot 0)
+	 *   split_sep_nether_6m : both enter real Nether (slot 1), then walk +/-Z
+	 *   split_sep_dual_6m   : P1 walks -Z in Overworld while P2 walks +Z in Nether
+	 * Appended: every earlier ordinal stays stable. */
+	HW_RUN_PROFILE_SPLIT_SEP_OW_6M,
+	HW_RUN_PROFILE_SPLIT_SEP_NETHER_6M,
+	HW_RUN_PROFILE_SPLIT_SEP_DUAL_6M,
 };
 
 /* host_vehicle_smoke_8m's run kind. NONE = not given (a parse error for that
@@ -676,6 +688,16 @@ struct hw_run_config {
 	} cw_set[HW_RUN_CW_SET_MAX];
 	int cw_set_n;			// successfully parsed/applied overrides (0..HW_RUN_CW_SET_MAX)
 	int cw_set_malformed;	// malformed or over-cap --cw-set occurrences, ignored+counted
+#if CW_TEST_PROFILES
+	/* Committed B2 OTA hardware-rig driver flags (compiled OUT when
+	 * CW_TEST_PROFILES=0): argv / cw_run_args.txt ONLY, never config.json.
+	 * ota_test_key overrides the verifier pubkey for rig runs using a
+	 * dedicated non-release test key; ota_auto_apply drives the production
+	 * update_apply_request_start() + restart_after_update path on Title. */
+	bool ota_auto_apply;
+	bool ota_test_key_set;
+	uint8_t ota_test_key[32];
+#endif
 };
 
 /* Post-world_loaded settle: tools/wii_telemetry_server.py PROFILES.

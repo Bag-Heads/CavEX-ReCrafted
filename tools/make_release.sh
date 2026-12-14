@@ -428,13 +428,32 @@ run_tls_and_marker_gates() {
 		return 1
 	fi
 	echo "[make-release] TLS gate PASSED: no .tdata/.tbss sections, no TLS-typed symbols"
-	if "$READELF" -sW "$ELF_PATH" | grep -q cavewii_test_engine_marker; then
+	SYMS="$("$READELF" -sW "$ELF_PATH")" || {
+		echo "[make-release] FAIL: readelf -sW failed on $ELF_PATH" >&2
+		return 1
+	}
+	if printf '%s\n' "$SYMS" | grep -F 'cavewii_test_engine_marker' >/dev/null; then
 		echo "[make-release] FAIL: test-marker gate: test-instrumented engine objects linked into $(basename "$ELF_PATH")" >&2
 		return 1
 	fi
 	echo "[make-release] test-marker gate PASSED: no test-instrumented objects"
+	if printf '%s\n' "$SYMS" | grep -E 'update_check_net_(set|clear)_rig_pubkey|\bs_rig_pubkey(_set)?(\.lto_priv\.[0-9]+)?\b' >/dev/null; then
+		echo "[make-release] FAIL: ota-rig gate: OTA rig pubkey override symbol linked into $(basename "$ELF_PATH") (rebuild with CW_TEST_PROFILES=0)" >&2
+		return 1
+	fi
+	echo "[make-release] ota-rig ELF gate PASSED: no OTA rig pubkey override symbol"
 	return 0
 }
+
+# R1 (audit 2026-12-07 §10): refuse to package any .dol carrying test-only OTA
+# rig key-override flags (--cw-ota-test-key / --cw-ota-auto-apply). Enforced
+# unconditionally on $DOL (even with --skip-objdump-gate-for-tests) so public
+# releases can only package a CW_TEST_PROFILES=0 binary.
+if grep -aFq -- "--cw-ota-test-key" "$DOL" || grep -aFq -- "--cw-ota-auto-apply" "$DOL"; then
+	echo "[make-release] FAIL: ota-rig gate: $DOL contains --cw-ota-test-key or --cw-ota-auto-apply (rebuild public .dol with CW_TEST_PROFILES=0)" >&2
+	exit 4
+fi
+echo "[make-release] ota-rig DOL gate PASSED: no --cw-ota-test-key/--cw-ota-auto-apply strings"
 
 if [ "$SKIP_GATE_FOR_TESTS" = "1" ]; then
 	echo "[make-release] WARNING: --skip-objdump-gate-for-tests set -- KERNEL_HEAP/TLS/test-marker" >&2

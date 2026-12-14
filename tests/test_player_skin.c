@@ -41,18 +41,27 @@ static const char* at(const char* name) {
 	return path;
 }
 
-static void write_png(const char* name, unsigned w, unsigned h, uint8_t seed) {
+static void write_png_at(const char* path, unsigned w, unsigned h,
+						 uint8_t seed) {
 	uint8_t* px = malloc((size_t)w * h * 4);
 	assert(px);
 	for(size_t i = 0; i < (size_t)w * h * 4; i++)
 		px[i] = (uint8_t)(seed + i * 7);
-	assert(lodepng_encode32_file(at(name), px, w, h) == 0);
+	assert(lodepng_encode32_file(path, px, w, h) == 0);
 	free(px);
 }
 
-static void write_bytes(const char* name, const void* p, size_t n) {
-	FILE* f = fopen(at(name), "wb");
+static void write_png(const char* name, unsigned w, unsigned h, uint8_t seed) {
+	write_png_at(at(name), w, h, seed);
+}
+
+static void write_bytes_at(const char* path, const void* p, size_t n) {
+	FILE* f = fopen(path, "wb");
 	assert(f && fwrite(p, 1, n, f) == n && fclose(f) == 0);
+}
+
+static void write_bytes(const char* name, const void* p, size_t n) {
+	write_bytes_at(at(name), p, n);
 }
 
 static enum player_skin_status read_status(const char* name) {
@@ -102,12 +111,25 @@ static void test_rejections(void) {
 	assert(player_skin_check(at("broken.png")) == PLAYER_SKIN_OK);
 	assert(read_status("broken.png") == PLAYER_SKIN_BROKEN);
 	assert(player_skin_read(NULL, NULL) == NULL);
-	/* The decoded pixels are the file's own (RGBA8, 64x32). */
+	/* Decoded pixels match the file (RGBA8, 64x32), with Beta 1.7.3
+	 * ImageBufferDownload.parseUserSkin [ImageBufferDownload.java:24-26]
+	 * forcing base head [0..32,0..16) and body/limbs [0..64,16..32) opaque
+	 * while preserving headwear [32..64,0..16) alpha (since good.png has
+	 * alpha < 128 in the right half). */
 	enum player_skin_status why;
 	uint8_t* img = player_skin_read(at("good.png"), &why);
 	assert(img && why == PLAYER_SKIN_OK);
-	for(size_t i = 0; i < 64 * 32 * 4; i++)
-		assert(img[i] == (uint8_t)(3 + i * 7));
+	for(size_t y = 0; y < 32; y++) {
+		for(size_t x = 0; x < 64; x++) {
+			for(size_t c = 0; c < 4; c++) {
+				size_t idx = (y * 64 + x) * 4 + c;
+				uint8_t exp = (uint8_t)(3 + idx * 7);
+				if(c == 3 && (y >= 16 || x < 32))
+					exp = 255;
+				assert(img[idx] == exp);
+			}
+		}
+	}
 	free(img);
 	puts("PASS skins: every rejection reason, good file decodes");
 }
@@ -209,6 +231,229 @@ static void test_config_round_trip(void) {
 	puts("PASS skins: per-profile choice survives a config reload");
 }
 
+static void test_scan_merge(void) {
+	char primary[640], extra_root[640], extra_cavex[700], extra[700],
+		p[1024];
+	snprintf(primary, sizeof(primary), "%s/merge_primary", root);
+	snprintf(extra_root, sizeof(extra_root), "%s/merge_extra", root);
+	snprintf(extra_cavex, sizeof(extra_cavex), "%s/CavEX", extra_root);
+	snprintf(extra, sizeof(extra), "%s/%s", extra_root, PLAYER_SKIN_EXTRA_DIR);
+	assert(SKIN_MKDIR(primary) == 0);
+	assert(SKIN_MKDIR(extra_root) == 0);
+	assert(SKIN_MKDIR(extra_cavex) == 0);
+	assert(SKIN_MKDIR(extra) == 0);
+
+	/* Primary: Alpha, Shared (good 64x32), Zebra. */
+	snprintf(p, sizeof(p), "%s/Alpha.png", primary);
+	write_png_at(p, 64, 32, 10);
+	snprintf(p, sizeof(p), "%s/Shared.png", primary);
+	write_png_at(p, 64, 32, 20);
+	snprintf(p, sizeof(p), "%s/Zebra.png", primary);
+	write_png_at(p, 64, 32, 30);
+
+	/* Extra (CavEX/skins): case-insensitive duplicate shared.png (bad 64x64 --
+	 * primary MUST win and keep Shared.png + PLAYER_SKIN_OK), Beta_Two (good),
+	 * BadExtra (64x64), hidden + non-PNG (skipped). */
+	snprintf(p, sizeof(p), "%s/shared.png", extra);
+	write_png_at(p, 64, 64, 21);
+	snprintf(p, sizeof(p), "%s/Beta_Two.png", extra);
+	write_png_at(p, 64, 32, 40);
+	snprintf(p, sizeof(p), "%s/BadExtra.png", extra);
+	write_png_at(p, 64, 64, 50);
+	snprintf(p, sizeof(p), "%s/.hidden_extra.png", extra);
+	write_png_at(p, 64, 32, 60);
+	snprintf(p, sizeof(p), "%s/notes.txt", extra);
+	write_bytes_at(p, "ignore", 6);
+
+	struct player_skin_list* l = malloc(sizeof(*l));
+	assert(l);
+	player_skin_scan(primary, l);
+	player_skin_scan_merge(extra, l);
+	assert(l->count == 5);
+	const char* want[] = {"Alpha.png", "BadExtra.png", "Beta_Two.png",
+		"Shared.png", "Zebra.png"};
+	const uint8_t want_status[] = {PLAYER_SKIN_OK, PLAYER_SKIN_WRONG_SIZE,
+		PLAYER_SKIN_OK, PLAYER_SKIN_OK, PLAYER_SKIN_OK};
+	for(unsigned k = 0; k < 5; k++) {
+		assert(!strcmp(l->e[k].file, want[k]));
+		assert(l->e[k].status == want_status[k]);
+	}
+
+	/* Missing/NULL/empty extra folder is a no-op. */
+	player_skin_scan_merge(at("no_such_extra"), l);
+	player_skin_scan_merge(NULL, l);
+	player_skin_scan_merge("", l);
+	assert(l->count == 5 && !strcmp(l->e[3].file, "Shared.png"));
+
+	/* Missing primary + populated extra still discovers extra skins. */
+	player_skin_scan(at("no_such_primary"), l);
+	assert(l->count == 0);
+	player_skin_scan_merge(extra, l);
+	assert(l->count == 3);
+	assert(!strcmp(l->e[0].file, "BadExtra.png")
+		   && l->e[0].status == PLAYER_SKIN_WRONG_SIZE);
+	assert(!strcmp(l->e[1].file, "Beta_Two.png")
+		   && l->e[1].status == PLAYER_SKIN_OK);
+	assert(!strcmp(l->e[2].file, "shared.png")
+		   && l->e[2].status == PLAYER_SKIN_WRONG_SIZE);
+
+	/* PLAYER_SKIN_MAX (32) cap across primary + extra, sorted case-insensitively. */
+	char cap_p[640], cap_e[640];
+	snprintf(cap_p, sizeof(cap_p), "%s/cap_primary", root);
+	snprintf(cap_e, sizeof(cap_e), "%s/cap_extra", root);
+	assert(SKIN_MKDIR(cap_p) == 0 && SKIN_MKDIR(cap_e) == 0);
+	for(unsigned k = 0; k < 25; k++) {
+		snprintf(p, sizeof(p), "%s/m%02u.png", cap_p, k);
+		write_png_at(p, 64, 32, (uint8_t)k);
+	}
+	for(unsigned k = 0; k < 15; k++) {
+		snprintf(p, sizeof(p), "%s/a%02u.png", cap_e, k);
+		write_png_at(p, 64, 32, (uint8_t)(k + 100));
+	}
+	/* Duplicate m05.png in extra with bad size must not override primary's OK. */
+	snprintf(p, sizeof(p), "%s/M05.png", cap_e);
+	write_png_at(p, 64, 64, 99);
+
+	player_skin_scan(cap_p, l);
+	assert(l->count == 25);
+	player_skin_scan_merge(cap_e, l);
+	assert(l->count == PLAYER_SKIN_MAX);
+	char expected[32];
+	for(unsigned k = 0; k < 15; k++) {
+		snprintf(expected, sizeof(expected), "a%02u.png", k);
+		assert(!strcmp(l->e[k].file, expected));
+		assert(l->e[k].status == PLAYER_SKIN_OK);
+	}
+	for(unsigned k = 15; k < PLAYER_SKIN_MAX; k++) {
+		snprintf(expected, sizeof(expected), "m%02u.png", k - 15);
+		assert(!strcmp(l->e[k].file, expected));
+		assert(l->e[k].status == PLAYER_SKIN_OK);
+	}
+
+	/* Extra entries sorting after a full 32-entry primary list are ignored. */
+	char full_p[640], tail_e[640];
+	snprintf(full_p, sizeof(full_p), "%s/full_primary", root);
+	snprintf(tail_e, sizeof(tail_e), "%s/tail_extra", root);
+	assert(SKIN_MKDIR(full_p) == 0 && SKIN_MKDIR(tail_e) == 0);
+	for(unsigned k = 0; k < PLAYER_SKIN_MAX; k++) {
+		snprintf(p, sizeof(p), "%s/a%02u.png", full_p, k);
+		write_png_at(p, 64, 32, (uint8_t)k);
+	}
+	snprintf(p, sizeof(p), "%s/z99.png", tail_e);
+	write_png_at(p, 64, 32, 77);
+	player_skin_scan(full_p, l);
+	player_skin_scan_merge(tail_e, l);
+	assert(l->count == PLAYER_SKIN_MAX);
+	assert(!strcmp(l->e[PLAYER_SKIN_MAX - 1].file, "a31.png"));
+
+	free(l);
+	puts("PASS skins: scan_merge merges CavEX/skins, primary wins on collision, respects 32 cap");
+}
+
+static void test_headwear_alpha(void) {
+	/* Beta 1.7.3 ImageBufferDownload.parseUserSkin [ImageBufferDownload.java:24-26,
+	 * 56-87]: if NO pixel in [32..64, 0..32) has alpha < 128, zero alpha ONLY
+	 * in the headwear quadrant [32..64, 0..16) so opaque RGB / alpha-255 skins
+	 * never render a solid headwear cube over the head while arms [40..56, 16..32),
+	 * torso back [32..40, 20..32), and first-person hands stay opaque (alpha 255). */
+	uint8_t px[64 * 32 * 4];
+	/* 1. Fully opaque (alpha = 255 everywhere) -> ONLY [32..64, 0..16) zeroed. */
+	for(size_t i = 0; i < 64 * 32; i++) {
+		px[i * 4 + 0] = 0x40;
+		px[i * 4 + 1] = 0x80;
+		px[i * 4 + 2] = 0xC0;
+		px[i * 4 + 3] = 255;
+	}
+	assert(lodepng_encode32_file(at("opaque_rgb.png"), px, 64, 32) == 0);
+	enum player_skin_status why = PLAYER_SKIN_MISSING;
+	uint8_t* img = player_skin_read(at("opaque_rgb.png"), &why);
+	assert(img && why == PLAYER_SKIN_OK);
+	for(unsigned y = 0; y < 32; y++) {
+		for(unsigned x = 0; x < 64; x++) {
+			uint8_t a = img[(y * 64 + x) * 4 + 3];
+			if(x >= 32 && y < 16)
+				assert(a == 0);
+			else
+				assert(a == 255); /* head, legs, torso back, AND arms stay opaque! */
+		}
+	}
+	free(img);
+
+	/* 2. Boundary: alpha == 128 in [32..64, 0..32) is NOT < 128 -> hat zeroed, arms opaque. */
+	px[(8 * 64 + 40) * 4 + 3] = 128;
+	assert(lodepng_encode32_file(at("alpha128.png"), px, 64, 32) == 0);
+	img = player_skin_read(at("alpha128.png"), &why);
+	assert(img && why == PLAYER_SKIN_OK);
+	assert(img[(8 * 64 + 40) * 4 + 3] == 0);
+	assert(img[(0 * 64 + 32) * 4 + 3] == 0);
+	assert(img[(20 * 64 + 44) * 4 + 3] == 255); /* arm/first-person hand stays opaque */
+	assert(img[(20 * 64 + 32) * 4 + 3] == 255); /* torso back stays opaque */
+	free(img);
+
+	/* 3. Boundary: alpha == 127 (< 128) in headwear [32..64, 0..16) -> hat preserved. */
+	px[(8 * 64 + 40) * 4 + 3] = 127;
+	px[(8 * 64 + 41) * 4 + 3] = 255;
+	assert(lodepng_encode32_file(at("hat_alpha.png"), px, 64, 32) == 0);
+	img = player_skin_read(at("hat_alpha.png"), &why);
+	assert(img && why == PLAYER_SKIN_OK);
+	assert(img[(8 * 64 + 40) * 4 + 3] == 127);
+	assert(img[(8 * 64 + 41) * 4 + 3] == 255);
+	free(img);
+
+	/* 4. Boundary: alpha < 128 ONLY in [32..64, 16..32) (Beta func_886_c(32,0,64,32)
+	 *    scans down to y=32) -> hat preserved, AND func_884_b forces base head
+	 *    [0..32,0..16) and legs/body/arms [0..64,16..32) opaque (255). */
+	for(size_t i = 0; i < 64 * 32; i++)
+		px[i * 4 + 3] = 255;
+	px[(8 * 64 + 8) * 4 + 3] = 0;   /* transparent pixel in base head */
+	px[(20 * 64 + 4) * 4 + 3] = 0;  /* transparent pixel in leg */
+	px[(20 * 64 + 58) * 4 + 3] = 0; /* unused right-edge pixel in [32..64, 16..32) */
+	player_skin_parse_headwear(px, 64, 32);
+	assert(px[(8 * 64 + 40) * 4 + 3] == 255);
+	assert(px[(8 * 64 + 8) * 4 + 3] == 255);
+	assert(px[(20 * 64 + 4) * 4 + 3] == 255);
+	assert(px[(20 * 64 + 58) * 4 + 3] == 255);
+
+	/* 4b. Transparent headwear [32..64,0..16) MUST still run func_884_b on
+	 *     base head [0..32,0..16) and body/arms [0..64,16..32). */
+	for(size_t i = 0; i < 64 * 32; i++)
+		px[i * 4 + 3] = 255;
+	px[(8 * 64 + 8) * 4 + 3] = 0;
+	px[(8 * 64 + 40) * 4 + 3] = 0;
+	px[(8 * 64 + 41) * 4 + 3] = 200;
+	px[(20 * 64 + 44) * 4 + 3] = 0;
+	player_skin_parse_headwear(px, 64, 32);
+	assert(px[(8 * 64 + 8) * 4 + 3] == 255);
+	assert(px[(20 * 64 + 44) * 4 + 3] == 255);
+	assert(px[(8 * 64 + 40) * 4 + 3] == 0);
+	assert(px[(8 * 64 + 41) * 4 + 3] == 200);
+
+	/* 5. Non-64x32 scaled sheet dimensions: 32x16, 128x64, and 64x64. */
+	static const struct { size_t w, h, x0, y_hat; } dims[] = {
+		{32, 16, 16, 8},
+		{128, 64, 64, 32},
+		{64, 64, 32, 16},
+	};
+	for(size_t d = 0; d < sizeof(dims) / sizeof(dims[0]); d++) {
+		size_t w = dims[d].w, h = dims[d].h;
+		uint8_t* buf = malloc(w * h * 4);
+		assert(buf);
+		memset(buf, 255, w * h * 4);
+		player_skin_parse_headwear(buf, w, h);
+		for(size_t y = 0; y < h; y++) {
+			for(size_t x = 0; x < w; x++) {
+				uint8_t a = buf[(y * w + x) * 4 + 3];
+				if(x >= dims[d].x0 && y < dims[d].y_hat)
+					assert(a == 0);
+				else
+					assert(a == 255);
+			}
+		}
+		free(buf);
+	}
+	puts("PASS skins: Beta ImageBufferDownload parseUserSkin headwear alpha normalization");
+}
+
 static void test_body_slots(void) {
 	assert(player_skin_body_slot(false, 0) == PLAYER_SKIN_SLOT_PACK);
 	assert(player_skin_body_slot(false, 1) == PLAYER_SKIN_SLOT_PACK);
@@ -223,8 +468,10 @@ int main(void) {
 	assert(SKIN_MKDIR(root) == 0);
 	test_rejections();
 	test_scan();
+	test_scan_merge();
 	test_names();
 	test_config_round_trip();
+	test_headwear_alpha();
 	test_body_slots();
 	test_fixture_dir_cleanup(root);
 	return 0;

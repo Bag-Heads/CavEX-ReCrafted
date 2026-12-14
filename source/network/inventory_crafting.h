@@ -40,4 +40,34 @@ enum recipe_craft_reason inventory_crafting_one_batch_preflight(
  * `recipe_index`. Exposed for the guide and for tests that sweep every recipe. */
 size_t inventory_crafting_recipe_count(void);
 
+#define INVENTORY_CRAFT_MAX_SOURCES 9
+
+/* One player-inventory source slot feeding 1..9 crafting-grid cells in a
+ * single batch. Stack-safe fixed size for Wii. */
+struct inventory_craft_source_plan {
+	uint8_t source_slot;     /* window slot index of the source stack */
+	uint8_t initial_count;   /* source stack count before this batch */
+	uint8_t target_count;    /* 1..9 grid cells fed from this source slot */
+	uint8_t target_slots[9]; /* window slot indices (1..4 or 1..9) */
+	struct item_data item;   /* full stack in source_slot before this batch */
+};
+
+/* Compact read-only placement plan for one batch of a recipe, grouped by
+ * unique source slot using the exact same two-pass (exact before wildcard),
+ * hotbar-ascending-then-main-ascending, skip-pinned selection rules as
+ * inventory_crafting_one_batch(). */
+struct inventory_craft_click_plan {
+	struct inventory_craft_source_plan sources[INVENTORY_CRAFT_MAX_SOURCES];
+	uint8_t source_count;    /* unique source slots (1..9) */
+	uint8_t grid_size;       /* 4 for 2x2 inventory, 9 for 3x3 workbench */
+	struct item_data result; /* expected output stack in slot 0 */
+};
+
+/* Read-only placement planner for one batch of `recipe_index` in `inv`.
+ * Preflights via the same rules as inventory_crafting_one_batch_preflight().
+ * On RECIPE_CRAFT_OK, fills `*out`; zero heap allocations, `inv` untouched. */
+enum recipe_craft_reason inventory_crafting_plan_one_batch(
+	const struct inventory* inv, enum window_type type, uint16_t recipe_index,
+	struct inventory_craft_click_plan* out);
+
 #endif

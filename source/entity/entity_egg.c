@@ -413,7 +413,7 @@ static bool entity_server_tick(struct entity* e, struct server_local* s) {
 					/* Beta EntityMob.attackEntityFrom retaliates on any
 					 * true-returning hit, 0-damage included; passives never
 					 * do (the arrow-path precedent). */
-					if(!monster_is_passive(mob->data.monster.id)) {
+					if(!s->creative_mode && !monster_is_passive(mob->data.monster.id)) {
 						mob->data.monster.aggro_time
 							= MOB_TARGET_RETENTION_TICKS;
 						mob->data.monster.target_actor

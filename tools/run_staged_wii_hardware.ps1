@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)]
     [string]$WiiHost,
-    [ValidateSet("none","heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m")]
+    [ValidateSet("none","heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m","split_sep_ow_6m","split_sep_nether_6m","split_sep_dual_6m")]
     [string]$Profile = "heartbeat_selftest",
     [switch]$ServiceDiagnostic,
     [ValidateRange(0,180)]
@@ -145,7 +145,13 @@ param(
     [ValidateSet('run','snapshot','restore')]
     [string]$JourneyCardStep = 'run',
     [string]$JourneySavesPath = '',
-    [switch]$RemoteSaves
+    [switch]$RemoteSaves,
+    [int]$FailFastEngageSeconds = 0,
+    [int]$MinMem1FreeKb = 0,
+    [int]$MinMem2LargestKb = 0,
+    [int]$MaxFreezeMs = 0,
+    [int]$MaxSaveFails = -1,
+    [double]$MinConnectedRatio = 0.0
 )
 
 $ErrorActionPreference = "Stop"
@@ -250,7 +256,8 @@ $profilePinnedSeedProfiles = @(
     "far_walk_6m", "keepup_walk_6m", "split_anchor_6m",
     "far_idle_2m", "perf_stress_5m", "split_play_8m", "redstone_clock_2m",
     "split_recovery_6m", "split_portal_quit_4m", "split_dims_6m", "mob_motion_2m", "host_vehicle_smoke_8m",
-    "pool_selftest_3m", "split_regrow_8m", "split_offer_piston_2m", "save_reload_3m", "split_menus_perf_5m"
+    "pool_selftest_3m", "split_regrow_8m", "split_offer_piston_2m", "save_reload_3m", "split_menus_perf_5m",
+    "split_sep_ow_6m", "split_sep_nether_6m", "split_sep_dual_6m"
 )
 $hasSeed = -not [string]::IsNullOrWhiteSpace($Seed)
 if($Profile -in $measurementProfiles -and -not $hasSeed -and -not $AllowUnseeded) {
@@ -528,6 +535,40 @@ function Collect-StageMailbox {
                 if($LASTEXITCODE -ne 0) { Write-Warning "previous telemetry trace filing exited $LASTEXITCODE" }
             } catch {
                 Write-Warning "previous telemetry trace filing failed: $_"
+            }
+        }
+        # Audit 2026-12-07 S4: if a fetched hang_report*.txt came from an
+        # already-collected watchdog_inject run (depth-1 sibling dir whose
+        # PASS.json proves profile=="watchdog_inject" and whose
+        # watchdog_dump.txt carries the same boot=<hex>), clear it from the SD
+        # card via cw_saves_common (honoring tools\.stage_token, timeouts, and
+        # PASS verification) and rename the local copy ONLY on confirmed delete.
+        if((Split-Path -Leaf $outFile) -like "previous_hang_report*.txt") {
+            $delClient = $null
+            try {
+                . (Join-Path $RepoRoot "tools\cw_saves_common.ps1")
+                $rawHang = Get-Content -Raw -LiteralPath $outFile
+                $hangBoot = Test-CwWatchdogInjectHangReport -HangText $rawHang -RunsParent (Split-Path -Parent $OutRoot)
+                if($hangBoot) {
+                    Write-Host "[stage-mailbox] $remote matches watchdog_inject boot=$hangBoot; clearing from card"
+                    $token = Get-CwStageToken -Explicit $StageToken -RepoRoot $RepoRoot
+                    $delClient = Connect-CwStage -RemoteHost $WiiHost -RemotePort $StagePort -TimeoutSeconds $StageMailboxConnectTimeoutSeconds
+                    $st = $delClient.GetStream()
+                    $st.ReadTimeout = 10000
+                    $st.WriteTimeout = 10000
+                    $null = Invoke-CwHandshake -Stream $st -RequireCapabilities @('delete') -Token $token
+                    $delRes = Invoke-CwStageDelete -Stream $st -Mode 'file' -RemotePath $remote
+                    Write-Host "[stage-mailbox] delete $remote -> $($delRes.Line)"
+                    if($null -ne $delRes.Reply -and $delRes.Reply.status -eq 'PASS') {
+                        Move-Item -Force -LiteralPath $outFile -Destination ($outFile + ".watchdog_inject")
+                    } else {
+                        Write-Warning "[stage-mailbox] refused to rename ${outFile}: CWDELETE1 did not return PASS ($($delRes.Line))"
+                    }
+                }
+            } catch {
+                Write-Warning "watchdog_inject hang_report cleanup failed for ${remote}: $_"
+            } finally {
+                if($delClient) { $delClient.Close() }
             }
         }
         $fetched++
@@ -840,6 +881,12 @@ if(-not [string]::IsNullOrWhiteSpace($ExpectedBuild)) {
 }
 
 if($StageToken) { $collectArgs += @("-StageToken", $StageToken) }
+if($FailFastEngageSeconds -gt 0) { $collectArgs += @("-FailFastEngageSeconds", "$FailFastEngageSeconds") }
+if($MinMem1FreeKb -gt 0) { $collectArgs += @("-MinMem1FreeKb", "$MinMem1FreeKb") }
+if($MinMem2LargestKb -gt 0) { $collectArgs += @("-MinMem2LargestKb", "$MinMem2LargestKb") }
+if($MaxFreezeMs -gt 0) { $collectArgs += @("-MaxFreezeMs", "$MaxFreezeMs") }
+if($MaxSaveFails -ge 0) { $collectArgs += @("-MaxSaveFails", "$MaxSaveFails") }
+if($MinConnectedRatio -gt 0.0) { $collectArgs += @("-MinConnectedRatio", "$MinConnectedRatio") }
 & (Get-Command powershell, pwsh -ErrorAction SilentlyContinue | Select-Object -First 1) @collectArgs
 $collectExit = $LASTEXITCODE
 if($PowerCycleOnFailure -and $collectExit -ne 0) {

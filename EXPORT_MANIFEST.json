@@ -1,5 +1,5 @@
 {
- "allowlist_sha256": "c2ca879d235a6e93e4f6baf753815cc5dec647ee9968e6a40f627d49f2ac52af",
+ "allowlist_sha256": "787ea5e53437c23058dfff6ed5a61907adbc860062495730800fb56025d5e218",
  "files": [
   {
    "path": ".clang-format",
@@ -53,163 +53,8 @@
   },
   {
    "path": "ASSET_ATTRIBUTION.md",
-   "sha256": "706f59f88f6b5d561d2b10ac788b313b148bd8bf2f40a4331bbd473ff2e1dc07",
-   "size": 8525
-  },
-  {
-   "path": "CHANGES.md",
-   "sha256": "6b1a76aa1768cfe4989c3c413b891b85cbec52ba773f5c9cb256bccbfd25638a",
-   "size": 9882
-  },
-  {
-   "path": "CMakeLists.txt",
-   "sha256": "9e9ee2b460f28bddcf6bd78b32c3d0868b64df8ec5c243813ff6f5e79e014067",
-   "size": 1160549
-  },
-  {
-   "path": "CMakePresets.json",
-   "sha256": "2a8cec3d0fad9c71c239455277d217c30ac28a50d11e92240091e7c0591fcd13",
-   "size": 1927
-  },
-  {
-   "path": "CONTRIBUTING.md",
-   "sha256": "85afa237af10e91e55218dc7ca4d1fa8f819dae0006e7fc3dd0d7163dd2320c2",
-   "size": 3588
-  },
-  {
-   "path": "DEPENDENCIES.md",
-   "sha256": "ff0b225cca917a915e6ca1c064bf00c6dceebe59e84ffd6bfd0a3aaf5378e182",
-   "size": 8142
-  },
-  {
-   "path": "KNOWN_ISSUES.md",
-   "sha256": "2f6745a0f34804fe254de7b9c04d7c19052d80957dd1ad31b16256aaf294b40c",
-   "size": 1548
-  },
-  {
-   "path": "LICENSE",
-   "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
-   "size": 35149
-  },
-  {
-   "path": "LICENSES/GCC-exception-3.1.txt",
-   "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
-   "size": 3324
-  },
-  {
-   "path": "LICENSES/GPL-2.0.txt",
-   "sha256": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6",
-   "size": 17984
-  },
-  {
-   "path": "LICENSES/Isabella-II/About Isabella.txt",
-   "sha256": "25451e3c90ea25dba86b0ffd6990665d8a3bbb813147e6612fe8691580a8f420",
-   "size": 1641
-  },
-  {
-   "path": "LICENSES/Isabella-II/LICENSE.txt",
-   "sha256": "7ba611db85c49e06eaf369d29d9189165a0683867ba1305d2f2c1488e4b6939e",
-   "size": 17201
-  },
-  {
-   "path": "LICENSES/cNBT.txt",
-   "sha256": "40e33884a8288b6e2d793e9b37b68b2609570cbdfb47c665fc718558dffadaa3",
-   "size": 1052
-  },
-  {
-   "path": "LICENSES/cglm.txt",
-   "sha256": "431610a1607c117bc161f37d99a321da977deb27e4f1df367365a9ca422d9c1e",
-   "size": 1096
-  },
-  {
-   "path": "LICENSES/greatest.txt",
-   "sha256": "98a91cee50890ad55ea369d00932a0aecf31610ad6ae07468d451508e54f3553",
-   "size": 754
-  },
-  {
-   "path": "LICENSES/libbte.txt",
-   "sha256": "1ec754f1824578961661a603b270deb04f3fe3318d900d5e8b5cd6f05f8a0798",
-   "size": 3503
-  },
-  {
-   "path": "LICENSES/libfat.txt",
-   "sha256": "6062b44c91af3c480f02fe5354e6807b817b7d4782d69902eae66be8bd3519a2",
-   "size": 3830
-  },
-  {
-   "path": "LICENSES/libogc.txt",
-   "sha256": "386b57f32d87ed0c3a04ef54ad8a43c8b307d6a72ce5339fdce1c2957640c29c",
-   "size": 2550
-  },
-  {
-   "path": "LICENSES/lodepng.txt",
-   "sha256": "bdafa318b8e637d600ca1b60545e894881977a16a16b74809c95e805701621e3",
-   "size": 886
-  },
-  {
-   "path": "LICENSES/m-lib.txt",
-   "sha256": "267856fe9ad2c7167733a598f93cbb2d230880864182cf600ac4bfbd3fd6ada0",
-   "size": 1327
-  },
-  {
-   "path": "LICENSES/miniaudio.txt",
-   "sha256": "ee807a2d30bcacbbb455233ccded7e716d58b37066c439878065a7b4245e862c",
-   "size": 2885
-  },
-  {
-   "path": "LICENSES/newlib.txt",
-   "sha256": "f3afe48e4bc6ed8466a42e9dacb6be1d8f9cbf5aac15cb8e474a5ccde8b40ef6",
-   "size": 78388
-  },
-  {
-   "path": "LICENSES/parson.txt",
-   "sha256": "1654be3a1c88c6ae90f1c25ec880ef80076d05910199688dd9853f27d1e894cf",
-   "size": 1079
-  },
-  {
-   "path": "LICENSES/stb-vorbis.txt",
-   "sha256": "06b3539eed155d551991d9c0a5a60d9acf272b4e176079ec4f91798897778035",
-   "size": 3054
-  },
-  {
-   "path": "LICENSES/wiiuse.txt",
-   "sha256": "6bbd4837fe3fd232883e27c606cce94f17aa4fd23a9f981c68149e4ec4c7cae1",
-   "size": 33495
-  },
-  {
-   "path": "LICENSES/zlib.txt",
-   "sha256": "5601de5c89a5cbd59ba84ee10b06fa9af15052cddb97b6b8ed2f413eb93ce104",
-   "size": 1108
-  },
-  {
-   "path": "Makefile",
-   "sha256": "b8c3b1e0c18312db04d769235efd2af321c309798a51e947d2a107c7ddeca268",
-   "size": 24720
-  },
-  {
-   "path": "NOTICE",
-   "sha256": "cd0954c9d3cbf4185ec3cd6d6b238d0567eed2abebc6a3cc3f931b58e3f4bfbc",
-   "size": 21311
-  },
-  {
-   "path": "README.md",
-   "sha256": "8aebee0136c7adc80643530799864eba4322a8979e680f59e6a1bdce5fbd5110",
-   "size": 17723
-  },
-  {
-   "path": "VERSION",
-   "sha256": "297b50f08386d3521f8fdaf2f78eb8d9d0acdf452d2e61596905fba37208c792",
-   "size": 6
-  },
-  {
-   "path": "assets/CC0-1.0.txt",
-   "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
-   "size": 7048
-  },
-  {
-   "path": "assets/README.md",
-   "sha256": "22a4b459b1db154db95cade9e48b4fc4b6d6d2a0f1a53288d630e7846b5441c4",
-   "size": 20768
+   "sha256": "c009e5372a13d18294776fe88fefcc80a6f9a9e6e3d0e670016c77c245f4c743",
+   "size": 8817
   },
   {
    "path": "assets/anim.png",
@@ -277,14 +122,19 @@
    "size": 111518
   },
   {
+   "path": "assets/CC0-1.0.txt",
+   "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+   "size": 7048
+  },
+  {
    "path": "assets/controls.png",
    "sha256": "0a31e73a34d588c043a65677f1f5742fdf9fa4adf91f1040a7763e74627c19f8",
    "size": 17513
   },
   {
    "path": "assets/earth-and-ash-manifest.json",
-   "sha256": "a8f30d735ba1dbf8324115988218d778676e10be0c9bec2869e06e340471acae",
-   "size": 76049
+   "sha256": "6f0e9037761d7ae8a653bbec3dc60eee0f4d85a6c8f4a37c4488e1aabaeb17ee",
+   "size": 76182
   },
   {
    "path": "assets/environment/clouds.png",
@@ -358,8 +208,8 @@
   },
   {
    "path": "assets/gui/items.png",
-   "sha256": "75177c8c68c866638131f2c0270f19a8fd4a13b87802ff4736f5935481ac54a4",
-   "size": 8179
+   "sha256": "17f644671f1b39549aa756ffce2e3e231e79a00434e0a3ea8e271b9dcbdd00a6",
+   "size": 9463
   },
   {
    "path": "assets/gui/menu-background.md",
@@ -602,6 +452,11 @@
    "size": 1733
   },
   {
+   "path": "assets/README.md",
+   "sha256": "d9f288a6aac7dfd879459f0cd9fb9ebc4d337f602fb8143aba1fa11c8a76ea1e",
+   "size": 20862
+  },
+  {
    "path": "assets/seasonal/beta-layers/christmas/art_kz_santa_hats.png",
    "sha256": "f44beeda0c3cf53eddceec08ff2b68129988cb3133cb7afea5cc3566a49cd88d",
    "size": 782
@@ -837,16 +692,6 @@
    "size": 382
   },
   {
-   "path": "assets/seasonal/christmas/terrain-lights/132.png",
-   "sha256": "f1083f41a93630dd396c7cfc29492ca1621f78e0d19531dac50c47bddd583770",
-   "size": 110
-  },
-  {
-   "path": "assets/seasonal/christmas/terrain-lights/52.png",
-   "sha256": "f730f2ceeea08d80754bed4426ec11c3490b1d316004d97dddd809be88702bff",
-   "size": 107
-  },
-  {
    "path": "assets/seasonal/christmas/terrain/12.png",
    "sha256": "4c2a2eb066801b8a425835e9a0b70dca5e5a52d5f30776607b0059f3079c754e",
    "size": 201
@@ -972,6 +817,16 @@
    "size": 253
   },
   {
+   "path": "assets/seasonal/christmas/terrain-lights/132.png",
+   "sha256": "f1083f41a93630dd396c7cfc29492ca1621f78e0d19531dac50c47bddd583770",
+   "size": 110
+  },
+  {
+   "path": "assets/seasonal/christmas/terrain-lights/52.png",
+   "sha256": "f730f2ceeea08d80754bed4426ec11c3490b1d316004d97dddd809be88702bff",
+   "size": 107
+  },
+  {
    "path": "assets/seasonal/christmas/title-logo.png",
    "sha256": "2c37f4fce06dae6c0a026be5205f50e33d416c11e14bf3b5760f011df9ec48f9",
    "size": 5936
@@ -1015,16 +870,6 @@
    "path": "assets/seasonal/easter/sun.png",
    "sha256": "072238458ac05931dd4d0f86a3422a8c0b5ee3645891fd94fa4fbdf1345c4ecc",
    "size": 237
-  },
-  {
-   "path": "assets/seasonal/easter/terrain-lights/0.png",
-   "sha256": "f34c9d82aaeeb85d5287389eb897de55e07d13c25ff5a0479e579c2b239a09e0",
-   "size": 108
-  },
-  {
-   "path": "assets/seasonal/easter/terrain-lights/52.png",
-   "sha256": "42e54e9aa847f8c47833327d364be15a32e8c7b8c6e195dcd29c9abbcb3d485a",
-   "size": 131
   },
   {
    "path": "assets/seasonal/easter/terrain/12.png",
@@ -1080,6 +925,16 @@
    "path": "assets/seasonal/easter/terrain/81.png",
    "sha256": "8944ab22d713571444c6df70f764a17cc3215385ae6a0214ec416c80b835e082",
    "size": 437
+  },
+  {
+   "path": "assets/seasonal/easter/terrain-lights/0.png",
+   "sha256": "f34c9d82aaeeb85d5287389eb897de55e07d13c25ff5a0479e579c2b239a09e0",
+   "size": 108
+  },
+  {
+   "path": "assets/seasonal/easter/terrain-lights/52.png",
+   "sha256": "42e54e9aa847f8c47833327d364be15a32e8c7b8c6e195dcd29c9abbcb3d485a",
+   "size": 131
   },
   {
    "path": "assets/seasonal/easter/title-logo.png",
@@ -1197,11 +1052,6 @@
    "size": 17684
   },
   {
-   "path": "assets/sound/menu/README.md",
-   "sha256": "b96473597ddae3067129d35e996816fdb6bcfe424e8a00e2216f0be09c3c521d",
-   "size": 5254
-  },
-  {
    "path": "assets/sound/menu/achievement.wav",
    "sha256": "1f5affdb33e1804a04895053cd027a5f0e5b6c6b367810bdd085965b8c7f8ea0",
    "size": 73004
@@ -1230,6 +1080,11 @@
    "path": "assets/sound/menu/item.wav",
    "sha256": "c9773d76ae9db8c2fcdfe48a7552808fb97218e287728cd2eb3ade5111ae41f8",
    "size": 11564
+  },
+  {
+   "path": "assets/sound/menu/README.md",
+   "sha256": "b96473597ddae3067129d35e996816fdb6bcfe424e8a00e2216f0be09c3c521d",
+   "size": 5254
   },
   {
    "path": "assets/sound/menu/scroll.wav",
@@ -1527,11 +1382,6 @@
    "size": 5336
   },
   {
-   "path": "assets/terrain.png",
-   "sha256": "2beeb780f127898ed1a69f0276896780ba1514af5cb21dae3564ea58bf38b973",
-   "size": 24689
-  },
-  {
    "path": "assets/terrain/moon.png",
    "sha256": "8caa0b94f8c44a6d3e1836c49ceb56720ad656a5bd7a137fcf6da10f7a5b2f74",
    "size": 236
@@ -1542,14 +1392,19 @@
    "size": 215
   },
   {
+   "path": "assets/terrain.png",
+   "sha256": "2beeb780f127898ed1a69f0276896780ba1514af5cb21dae3564ea58bf38b973",
+   "size": 24689
+  },
+  {
    "path": "assets/title/splashes.txt",
    "sha256": "62fdb1602c1b53ec21461ee3175594b9228f89f2f80a639ed89a4befe1bc86d7",
    "size": 426
   },
   {
-   "path": "cmake/PublicTestInputs.cmake",
-   "sha256": "1882fff8ca834f57afcbf3c1228e0cf0375e9c4b9edeecf20d33c272047d498b",
-   "size": 5510
+   "path": "CHANGES.md",
+   "sha256": "515d66c82f99dd9ed6508717b9d572d4360ea5c92854ae54bdc289b64f81f3bd",
+   "size": 12503
   },
   {
    "path": "cmake/check_column_dedup_goldens.cmake",
@@ -1562,6 +1417,31 @@
    "size": 980
   },
   {
+   "path": "cmake/expected_test_inventory.cmake",
+   "sha256": "1ff7de0b936be074ad2543e86fe828a6a78868eb65453c627ed85a64f6a95b83",
+   "size": 69004
+  },
+  {
+   "path": "cmake/PublicTestInputs.cmake",
+   "sha256": "1882fff8ca834f57afcbf3c1228e0cf0375e9c4b9edeecf20d33c272047d498b",
+   "size": 5510
+  },
+  {
+   "path": "cmake/read_release_meta.cmake",
+   "sha256": "49a4f189811876fe9e5c27082cda15ed4f27c4f7c61a849e6e330e429c5823e5",
+   "size": 2569
+  },
+  {
+   "path": "CMakeLists.txt",
+   "sha256": "c3e7f6719762198dec4d679ac9b4d0787c2aa2029f8159e81fded8696d63b692",
+   "size": 1202776
+  },
+  {
+   "path": "CMakePresets.json",
+   "sha256": "1932a2faa0fe9e9f144dc62fcafacaf5a763d053e1257b1eb8bb5b05855c1e87",
+   "size": 1947
+  },
+  {
    "path": "config_pc.json",
    "sha256": "6007cf7d438aee8646adac46a9d24ac93aa1bd749a24f213bda08b15a2b0e950",
    "size": 1512
@@ -1572,9 +1452,19 @@
    "size": 1899
   },
   {
+   "path": "CONTRIBUTING.md",
+   "sha256": "85afa237af10e91e55218dc7ca4d1fa8f819dae0006e7fc3dd0d7163dd2320c2",
+   "size": 3588
+  },
+  {
    "path": "controls.md",
    "sha256": "67f7d584881501d7cd025b0e82381907dbbebc016fb7918ad9a313492e8581db",
    "size": 1670
+  },
+  {
+   "path": "DEPENDENCIES.md",
+   "sha256": "ff0b225cca917a915e6ca1c064bf00c6dceebe59e84ffd6bfd0a3aaf5378e182",
+   "size": 8142
   },
   {
    "path": "docs/beta_sounds_help.md",
@@ -1702,6 +1592,11 @@
    "size": 5664
   },
   {
+   "path": "KNOWN_ISSUES.md",
+   "sha256": "b2e78f28dd8c4512fdf708e0761768539f4ac85110db540ee99c2021a5a859b2",
+   "size": 1894
+  },
+  {
    "path": "launchers/PLAY_IN_DOLPHIN_DEV.cmd",
    "sha256": "0436d3b578b7a84e8baf91b3321c51ecc065a0e47e5728f90f2a871fc3c0008f",
    "size": 72
@@ -1727,14 +1622,114 @@
    "size": 2442
   },
   {
+   "path": "LICENSE",
+   "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+   "size": 35149
+  },
+  {
+   "path": "LICENSES/cglm.txt",
+   "sha256": "431610a1607c117bc161f37d99a321da977deb27e4f1df367365a9ca422d9c1e",
+   "size": 1096
+  },
+  {
+   "path": "LICENSES/cNBT.txt",
+   "sha256": "40e33884a8288b6e2d793e9b37b68b2609570cbdfb47c665fc718558dffadaa3",
+   "size": 1052
+  },
+  {
+   "path": "LICENSES/GCC-exception-3.1.txt",
+   "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
+   "size": 3324
+  },
+  {
+   "path": "LICENSES/GPL-2.0.txt",
+   "sha256": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6",
+   "size": 17984
+  },
+  {
+   "path": "LICENSES/greatest.txt",
+   "sha256": "98a91cee50890ad55ea369d00932a0aecf31610ad6ae07468d451508e54f3553",
+   "size": 754
+  },
+  {
+   "path": "LICENSES/Isabella-II/About Isabella.txt",
+   "sha256": "25451e3c90ea25dba86b0ffd6990665d8a3bbb813147e6612fe8691580a8f420",
+   "size": 1641
+  },
+  {
+   "path": "LICENSES/Isabella-II/LICENSE.txt",
+   "sha256": "7ba611db85c49e06eaf369d29d9189165a0683867ba1305d2f2c1488e4b6939e",
+   "size": 17201
+  },
+  {
+   "path": "LICENSES/libbte.txt",
+   "sha256": "1ec754f1824578961661a603b270deb04f3fe3318d900d5e8b5cd6f05f8a0798",
+   "size": 3503
+  },
+  {
+   "path": "LICENSES/libfat.txt",
+   "sha256": "6062b44c91af3c480f02fe5354e6807b817b7d4782d69902eae66be8bd3519a2",
+   "size": 3830
+  },
+  {
+   "path": "LICENSES/libogc.txt",
+   "sha256": "386b57f32d87ed0c3a04ef54ad8a43c8b307d6a72ce5339fdce1c2957640c29c",
+   "size": 2550
+  },
+  {
+   "path": "LICENSES/lodepng.txt",
+   "sha256": "bdafa318b8e637d600ca1b60545e894881977a16a16b74809c95e805701621e3",
+   "size": 886
+  },
+  {
+   "path": "LICENSES/m-lib.txt",
+   "sha256": "267856fe9ad2c7167733a598f93cbb2d230880864182cf600ac4bfbd3fd6ada0",
+   "size": 1327
+  },
+  {
+   "path": "LICENSES/miniaudio.txt",
+   "sha256": "ee807a2d30bcacbbb455233ccded7e716d58b37066c439878065a7b4245e862c",
+   "size": 2885
+  },
+  {
+   "path": "LICENSES/newlib.txt",
+   "sha256": "f3afe48e4bc6ed8466a42e9dacb6be1d8f9cbf5aac15cb8e474a5ccde8b40ef6",
+   "size": 78388
+  },
+  {
+   "path": "LICENSES/parson.txt",
+   "sha256": "1654be3a1c88c6ae90f1c25ec880ef80076d05910199688dd9853f27d1e894cf",
+   "size": 1079
+  },
+  {
+   "path": "LICENSES/stb-vorbis.txt",
+   "sha256": "06b3539eed155d551991d9c0a5a60d9acf272b4e176079ec4f91798897778035",
+   "size": 3054
+  },
+  {
+   "path": "LICENSES/wiiuse.txt",
+   "sha256": "6bbd4837fe3fd232883e27c606cce94f17aa4fd23a9f981c68149e4ec4c7cae1",
+   "size": 33495
+  },
+  {
+   "path": "LICENSES/zlib.txt",
+   "sha256": "5601de5c89a5cbd59ba84ee10b06fa9af15052cddb97b6b8ed2f413eb93ce104",
+   "size": 1108
+  },
+  {
+   "path": "Makefile",
+   "sha256": "2dffc3ea8b800bf956ca43f7c4305acdacfd940d4a184eeb10a1d0aab12e27c7",
+   "size": 27957
+  },
+  {
    "path": "meta.xml",
-   "sha256": "cc055cf3a13983105eaa18427d0ee0e8b2429af79d675df4f2c3746dc3f3227b",
+   "sha256": "6e3026cfb9d817908c5dbf8961b1dd0de2f101b324a26fe21192966c09676fd9",
    "size": 771
   },
   {
-   "path": "packs/beta-base/README.txt",
-   "sha256": "39aebea0ad419121b0a4056e9c35cad63281c3237b877d619fc6fb94ab0c1884",
-   "size": 1810
+   "path": "NOTICE",
+   "sha256": "cd0954c9d3cbf4185ec3cd6d6b238d0567eed2abebc6a3cc3f931b58e3f4bfbc",
+   "size": 21311
   },
   {
    "path": "packs/beta-base/anim.png",
@@ -1747,6 +1742,11 @@
    "size": 1733
   },
   {
+   "path": "packs/beta-base/README.txt",
+   "sha256": "39aebea0ad419121b0a4056e9c35cad63281c3237b877d619fc6fb94ab0c1884",
+   "size": 1810
+  },
+  {
    "path": "packs/isabella-ii/.cavewii-pack.json",
    "sha256": "20e814f7ef322c7dbd5f77f23e77d8e0d786668c7ad5c03a807d5c7407250eab",
    "size": 28
@@ -1755,16 +1755,6 @@
    "path": "packs/isabella-ii/About Isabella.txt",
    "sha256": "25451e3c90ea25dba86b0ffd6990665d8a3bbb813147e6612fe8691580a8f420",
    "size": 1641
-  },
-  {
-   "path": "packs/isabella-ii/LICENSE.txt",
-   "sha256": "7ba611db85c49e06eaf369d29d9189165a0683867ba1305d2f2c1488e4b6939e",
-   "size": 17201
-  },
-  {
-   "path": "packs/isabella-ii/README.txt",
-   "sha256": "3b104f6b6f75269f79d438f345b7c7c0711d0a74ac0629591e7b69d92cb23bbc",
-   "size": 4802
   },
   {
    "path": "packs/isabella-ii/anim.png",
@@ -1832,6 +1822,11 @@
    "size": 918
   },
   {
+   "path": "packs/isabella-ii/LICENSE.txt",
+   "sha256": "7ba611db85c49e06eaf369d29d9189165a0683867ba1305d2f2c1488e4b6939e",
+   "size": 17201
+  },
+  {
    "path": "packs/isabella-ii/misc/pumpkinblur.png",
    "sha256": "8bae7c6e727abab67bbf5ce6d1558df8068d478c5ad9d401c07f5139d1e81872",
    "size": 3068
@@ -1852,6 +1847,11 @@
    "size": 521
   },
   {
+   "path": "packs/isabella-ii/README.txt",
+   "sha256": "3b104f6b6f75269f79d438f345b7c7c0711d0a74ac0629591e7b69d92cb23bbc",
+   "size": 4802
+  },
+  {
    "path": "packs/isabella-ii/seasonal/christmas/items/151.png",
    "sha256": "92cfc878043db4e406c3add7032a6e6d13d9fd21a15861a0fe5ea33af956800f",
    "size": 528
@@ -1860,26 +1860,6 @@
    "path": "packs/isabella-ii/seasonal/christmas/items/41.png",
    "sha256": "9c45fa63ebf296c6e5a9422351f058ff19653104461a18abcc0fcd3c104166b5",
    "size": 343
-  },
-  {
-   "path": "packs/isabella-ii/seasonal/christmas/terrain-lights/132.png",
-   "sha256": "21e292b7e48194404bb95bc5ca074ab9e09291d30eed4589b657239836d9dec3",
-   "size": 127
-  },
-  {
-   "path": "packs/isabella-ii/seasonal/christmas/terrain-lights/133.png",
-   "sha256": "a3e6e13d361e609b2c0806c04a7a496eaef720b52c166d47d8f229eb537e0c4f",
-   "size": 121
-  },
-  {
-   "path": "packs/isabella-ii/seasonal/christmas/terrain-lights/52.png",
-   "sha256": "168bb4be332da8d34bcb83a6a4393033ade26433523448458d2e8a024ead570e",
-   "size": 121
-  },
-  {
-   "path": "packs/isabella-ii/seasonal/christmas/terrain-lights/53.png",
-   "sha256": "0cce437c9124301496198fa72fc61f5798613817c2a2e3592df6124c1ac99b34",
-   "size": 124
   },
   {
    "path": "packs/isabella-ii/seasonal/christmas/terrain/12.png",
@@ -2007,6 +1987,26 @@
    "size": 409
   },
   {
+   "path": "packs/isabella-ii/seasonal/christmas/terrain-lights/132.png",
+   "sha256": "21e292b7e48194404bb95bc5ca074ab9e09291d30eed4589b657239836d9dec3",
+   "size": 127
+  },
+  {
+   "path": "packs/isabella-ii/seasonal/christmas/terrain-lights/133.png",
+   "sha256": "a3e6e13d361e609b2c0806c04a7a496eaef720b52c166d47d8f229eb537e0c4f",
+   "size": 121
+  },
+  {
+   "path": "packs/isabella-ii/seasonal/christmas/terrain-lights/52.png",
+   "sha256": "168bb4be332da8d34bcb83a6a4393033ade26433523448458d2e8a024ead570e",
+   "size": 121
+  },
+  {
+   "path": "packs/isabella-ii/seasonal/christmas/terrain-lights/53.png",
+   "sha256": "0cce437c9124301496198fa72fc61f5798613817c2a2e3592df6124c1ac99b34",
+   "size": 124
+  },
+  {
    "path": "packs/isabella-ii/seasonal/easter/items/12.png",
    "sha256": "6d2a8b79c82e18d15dd2f873d685e19b08f6134a230610b09ceec4f050d51e28",
    "size": 352
@@ -2035,16 +2035,6 @@
    "path": "packs/isabella-ii/seasonal/easter/sun.png",
    "sha256": "ac580d34237bfaa9eabcfc4c4163b9e6d8b632bcad3070c70d42178e1b828b20",
    "size": 464
-  },
-  {
-   "path": "packs/isabella-ii/seasonal/easter/terrain-lights/0.png",
-   "sha256": "2ec3ea33df404e28a927a9aa1dfc1d3b8448b6a6929c3a64a2c1279a49fbda51",
-   "size": 109
-  },
-  {
-   "path": "packs/isabella-ii/seasonal/easter/terrain-lights/52.png",
-   "sha256": "55b291bfb4f1fb20611a2860926fec9f3fa9a82fcd8c68de209d88d40706f855",
-   "size": 175
   },
   {
    "path": "packs/isabella-ii/seasonal/easter/terrain/12.png",
@@ -2102,6 +2092,16 @@
    "size": 651
   },
   {
+   "path": "packs/isabella-ii/seasonal/easter/terrain-lights/0.png",
+   "sha256": "2ec3ea33df404e28a927a9aa1dfc1d3b8448b6a6929c3a64a2c1279a49fbda51",
+   "size": 109
+  },
+  {
+   "path": "packs/isabella-ii/seasonal/easter/terrain-lights/52.png",
+   "sha256": "55b291bfb4f1fb20611a2860926fec9f3fa9a82fcd8c68de209d88d40706f855",
+   "size": 175
+  },
+  {
    "path": "packs/isabella-ii/seasonal/halloween/moon.png",
    "sha256": "4a7c952eb63e9b39ce5521396dec1c2edf32da176022b2e674e4d252ba020a46",
    "size": 964
@@ -2122,11 +2122,6 @@
    "size": 42774
   },
   {
-   "path": "packs/isabella-ii/terrain.png",
-   "sha256": "1ba8c48e10a37fd2ba072291b13cd40db1061592d1f0b768b3d79d8a377bc033",
-   "size": 87698
-  },
-  {
    "path": "packs/isabella-ii/terrain/moon.png",
    "sha256": "7407dc530214595e0d7e74d5fc2a2d9679992f15a7569e470cc58c25839e6fa7",
    "size": 1295
@@ -2135,6 +2130,21 @@
    "path": "packs/isabella-ii/terrain/sun.png",
    "sha256": "992ac82bdfb53c1f83ffa664d24f30fb05aaef262f372cbedb601121d4b678c8",
    "size": 951
+  },
+  {
+   "path": "packs/isabella-ii/terrain.png",
+   "sha256": "1ba8c48e10a37fd2ba072291b13cd40db1061592d1f0b768b3d79d8a377bc033",
+   "size": 87698
+  },
+  {
+   "path": "README.md",
+   "sha256": "d7c062c05196a65c170342da4344fb83f10a8ecd2fed1eabcfb7aee2b45538ab",
+   "size": 17471
+  },
+  {
+   "path": "RELEASE_SEQ",
+   "sha256": "53c234e5e8472b6ac51c1ae1cab3fe06fad053beb8ebfd8977b010655bfdd3c3",
+   "size": 2
   },
   {
    "path": "resources/cavex.ico",
@@ -2173,13 +2183,13 @@
   },
   {
    "path": "source/block/aabb.c",
-   "sha256": "2e378b95403e5b630be22b6d94e0bfff854784e107b2c9c0e18777f66f354ee0",
-   "size": 6970
+   "sha256": "28371f4df82bcfdf249f1f41787a4233d7807fb2b7edaba2f03b6654a1218148",
+   "size": 7171
   },
   {
    "path": "source/block/aabb.h",
-   "sha256": "22dbb8a1b52db8f1032acfd6ec3400c992d71aacb28de06b98cd22bd3a0af0dd",
-   "size": 3118
+   "sha256": "b872ad63764b07022cf78bcdbf07668e2a2455ca757ef281f71c6743414ebded",
+   "size": 3215
   },
   {
    "path": "source/block/bed_meta.h",
@@ -2728,8 +2738,8 @@
   },
   {
    "path": "source/block/redstone_piston_server.c",
-   "sha256": "f46375f53bd0d7b6ec5ff5c634527af6cc0ed612e796f7253cfda76c7d54faa2",
-   "size": 58265
+   "sha256": "868c5af340b55cca1673ef60dd6abe5c4884cd2c124c0c7f54fa0c4412de6881",
+   "size": 58259
   },
   {
    "path": "source/block/redstone_piston_server.h",
@@ -2777,61 +2787,6 @@
    "size": 1552
   },
   {
-   "path": "source/cNBT/README",
-   "sha256": "449706615fe683ce18e2e96acf4a93c1eec5eb3e67b01f604c97326a7437167d",
-   "size": 562
-  },
-  {
-   "path": "source/cNBT/README.md",
-   "sha256": "6e4d5390eea929c9f29289c3bfaded952137ce88fe6749385eab3db2bc6e9ccc",
-   "size": 175
-  },
-  {
-   "path": "source/cNBT/buffer.c",
-   "sha256": "e102be8da59dd156ccf5bc23a5d96f3509b17c8792b4b7a493bd534c89112e92",
-   "size": 18250
-  },
-  {
-   "path": "source/cNBT/buffer.h",
-   "sha256": "6875097dbfc3b1023a4268c0beff6d4b6ce81d2da750fa5174bbed5042c7f138",
-   "size": 6610
-  },
-  {
-   "path": "source/cNBT/list.h",
-   "sha256": "0add2147fb7d607312644531011f5834e22647002c127666f0ed7ce1e81c8cfa",
-   "size": 3443
-  },
-  {
-   "path": "source/cNBT/nbt.h",
-   "sha256": "7914627ce8e293344ff1bdff19d9eac8ee13b5f6b9195dca2e6a9ea9a7e87e6d",
-   "size": 17387
-  },
-  {
-   "path": "source/cNBT/nbt_loading.c",
-   "sha256": "7602f0af365e21b40cb38b06846118fdc07e1cdb2e6198c0e63c85e9b1fd6038",
-   "size": 20302
-  },
-  {
-   "path": "source/cNBT/nbt_parsing.c",
-   "sha256": "90febee575002bfd2b95b6d2439b81e6fb1d1464d40ddd34287bdf8ca5249687",
-   "size": 32259
-  },
-  {
-   "path": "source/cNBT/nbt_pool.h",
-   "sha256": "b7b64dc530b250d97c95af562888a29cafd3428f9d48d2337e57687b9f623c4d",
-   "size": 915
-  },
-  {
-   "path": "source/cNBT/nbt_treeops.c",
-   "sha256": "12efabe9e4b5a94ab15eb6e233ca4bfc2a9bbde51a22a8bd209fc732aaece3f4",
-   "size": 21703
-  },
-  {
-   "path": "source/cNBT/nbt_util.c",
-   "sha256": "302e72d8f061fd18a21dfdc27d16d96c3a2021decf4e5331d0d74c1202f71ac3",
-   "size": 4877
-  },
-  {
    "path": "source/carve_observer.c",
    "sha256": "9da6aade21a9c8cfb4c071b2c6158878e989b7fa2c8faa5bbcda312415606c9e",
    "size": 56764
@@ -2840,16 +2795,6 @@
    "path": "source/carve_observer.h",
    "sha256": "bcba60a964d80bc24b31d41f01dd3f4d7627a8e66e636743d4984298772be0fd",
    "size": 13721
-  },
-  {
-   "path": "source/cglm/LICENSE.cglm",
-   "sha256": "431610a1607c117bc161f37d99a321da977deb27e4f1df367365a9ca422d9c1e",
-   "size": 1096
-  },
-  {
-   "path": "source/cglm/README.md",
-   "sha256": "56f54d370333e4a43a63ade775f9cc5c590f0a4049df13e078c3ac9e5a151150",
-   "size": 240
   },
   {
    "path": "source/cglm/aabb2d.h",
@@ -2900,11 +2845,6 @@
    "path": "source/cglm/box.h",
    "sha256": "f1814fc3bfd8b5f3f70de9802b16d8961cdbb7b21bd77040a899118a51162bd6",
    "size": 7024
-  },
-  {
-   "path": "source/cglm/call.h",
-   "sha256": "a7d4b193516087a99abf534b5eef96351dc7c86d028a4905d575261c0f100a23",
-   "size": 1071
   },
   {
    "path": "source/cglm/call/aabb2d.h",
@@ -3137,6 +3077,11 @@
    "size": 5490
   },
   {
+   "path": "source/cglm/call.h",
+   "sha256": "a7d4b193516087a99abf534b5eef96351dc7c86d028a4905d575261c0f100a23",
+   "size": 1071
+  },
+  {
    "path": "source/cglm/cam.h",
    "sha256": "8f677ef4555a7ddf6fda35ee6e5b8d0de2b1e2cbcda8dca2707561588621314b",
    "size": 21719
@@ -3292,6 +3237,11 @@
    "size": 14296
   },
   {
+   "path": "source/cglm/LICENSE.cglm",
+   "sha256": "431610a1607c117bc161f37d99a321da977deb27e4f1df367365a9ca422d9c1e",
+   "size": 1096
+  },
+  {
    "path": "source/cglm/mat2.h",
    "sha256": "cb04c64b37ac8496956f148511919c3fb3f301211e9b3bfd8a9b376d00eea155",
    "size": 8697
@@ -3362,6 +3312,11 @@
    "size": 4568
   },
   {
+   "path": "source/cglm/README.md",
+   "sha256": "56f54d370333e4a43a63ade775f9cc5c590f0a4049df13e078c3ac9e5a151150",
+   "size": 240
+  },
+  {
    "path": "source/cglm/simd/arm.h",
    "sha256": "9b625cf8a00abdd799dd5760a9d777c20f917cf74f3d3ad60b745c9217f9867b",
    "size": 5321
@@ -3427,11 +3382,6 @@
    "size": 1241
   },
   {
-   "path": "source/cglm/simd/wasm.h",
-   "sha256": "762c3185f08535cf3d328186f7a8ca940355aab0f761034af4e5920801e8f741",
-   "size": 5013
-  },
-  {
    "path": "source/cglm/simd/wasm/affine.h",
    "sha256": "2dcae90a5cbfafe36979082ae9a5205120a2b4560b0a89c15b08c1042fe21f3c",
    "size": 3380
@@ -3457,6 +3407,11 @@
    "size": 1366
   },
   {
+   "path": "source/cglm/simd/wasm.h",
+   "sha256": "762c3185f08535cf3d328186f7a8ca940355aab0f761034af4e5920801e8f741",
+   "size": 5013
+  },
+  {
    "path": "source/cglm/simd/x86.h",
    "sha256": "a8eec2f4b00f625760a9abcd66c5b3aead61145d184d439eda5fde579e9eb15a",
    "size": 8960
@@ -3465,11 +3420,6 @@
    "path": "source/cglm/sphere.h",
    "sha256": "bc76162f1a610d813cf1f65e6d561d4b5e230b87a06299391a582158af6e4fce",
    "size": 1990
-  },
-  {
-   "path": "source/cglm/struct.h",
-   "sha256": "9588335d82ef6b9e055957781e59e1df667919f837bda776e80df6a62baf87e7",
-   "size": 1117
   },
   {
    "path": "source/cglm/struct/aabb2d.h",
@@ -3737,6 +3687,11 @@
    "size": 22172
   },
   {
+   "path": "source/cglm/struct.h",
+   "sha256": "9588335d82ef6b9e055957781e59e1df667919f837bda776e80df6a62baf87e7",
+   "size": 1117
+  },
+  {
    "path": "source/cglm/types-struct.h",
    "sha256": "9d1740b33cfecf77a9cce03ab109d55c5a74c9dcecc51bb1e469ebe56049d2a3",
    "size": 5992
@@ -3788,13 +3743,13 @@
   },
   {
    "path": "source/chunk.c",
-   "sha256": "26434156cd2d2c33c00870ad59f0d1bd0fb4c96ff9c29330a4984427d424e8b1",
-   "size": 49690
+   "sha256": "db128eb26f7aa216b3e122d326af8e33385c5adf75aeb200c74f51f79c0be7ff",
+   "size": 51699
   },
   {
    "path": "source/chunk.h",
-   "sha256": "4bbd49b04431911e6fcd132cdc7ec87a2e641c9a1b2b9701936b0e62428f9df5",
-   "size": 22566
+   "sha256": "57e3778b1ea1ed2aaf44fa6dc97969b4ff59f9b00661bdf6fbb4f01edb19b98c",
+   "size": 19166
   },
   {
    "path": "source/chunk_defs.h",
@@ -3813,13 +3768,68 @@
   },
   {
    "path": "source/chunk_mesher.c",
-   "sha256": "3c4c1c08774cc5816d1919d199c9ebcc884cdc52a527e3970a560bca82fd8b0f",
-   "size": 110927
+   "sha256": "e67e2624d7f6cd61c156522c6c5cdd18019ac955368b86d257f568ab47c603fd",
+   "size": 113096
   },
   {
    "path": "source/chunk_mesher.h",
    "sha256": "94cbc481429f6bc4b0fa61a54f886ad6d4864c35f0105b40aea8fd837b4870b6",
    "size": 12260
+  },
+  {
+   "path": "source/cNBT/buffer.c",
+   "sha256": "e102be8da59dd156ccf5bc23a5d96f3509b17c8792b4b7a493bd534c89112e92",
+   "size": 18250
+  },
+  {
+   "path": "source/cNBT/buffer.h",
+   "sha256": "6875097dbfc3b1023a4268c0beff6d4b6ce81d2da750fa5174bbed5042c7f138",
+   "size": 6610
+  },
+  {
+   "path": "source/cNBT/list.h",
+   "sha256": "0add2147fb7d607312644531011f5834e22647002c127666f0ed7ce1e81c8cfa",
+   "size": 3443
+  },
+  {
+   "path": "source/cNBT/nbt.h",
+   "sha256": "7914627ce8e293344ff1bdff19d9eac8ee13b5f6b9195dca2e6a9ea9a7e87e6d",
+   "size": 17387
+  },
+  {
+   "path": "source/cNBT/nbt_loading.c",
+   "sha256": "7602f0af365e21b40cb38b06846118fdc07e1cdb2e6198c0e63c85e9b1fd6038",
+   "size": 20302
+  },
+  {
+   "path": "source/cNBT/nbt_parsing.c",
+   "sha256": "90febee575002bfd2b95b6d2439b81e6fb1d1464d40ddd34287bdf8ca5249687",
+   "size": 32259
+  },
+  {
+   "path": "source/cNBT/nbt_pool.h",
+   "sha256": "b7b64dc530b250d97c95af562888a29cafd3428f9d48d2337e57687b9f623c4d",
+   "size": 915
+  },
+  {
+   "path": "source/cNBT/nbt_treeops.c",
+   "sha256": "12efabe9e4b5a94ab15eb6e233ca4bfc2a9bbde51a22a8bd209fc732aaece3f4",
+   "size": 21703
+  },
+  {
+   "path": "source/cNBT/nbt_util.c",
+   "sha256": "302e72d8f061fd18a21dfdc27d16d96c3a2021decf4e5331d0d74c1202f71ac3",
+   "size": 4877
+  },
+  {
+   "path": "source/cNBT/README",
+   "sha256": "449706615fe683ce18e2e96acf4a93c1eec5eb3e67b01f604c97326a7437167d",
+   "size": 562
+  },
+  {
+   "path": "source/cNBT/README.md",
+   "sha256": "6e4d5390eea929c9f29289c3bfaded952137ce88fe6749385eab3db2bc6e9ccc",
+   "size": 175
   },
   {
    "path": "source/column_observer.c",
@@ -3843,13 +3853,13 @@
   },
   {
    "path": "source/config.c",
-   "sha256": "855e32c1c14c9a9603bfcfa1a7e22aa9bda29ab5bab9dd8d249a5dfedd35e6d9",
-   "size": 26779
+   "sha256": "c82940d481f156204dfbcaf6318f19a57ac3c94708478c31f17db55133090784",
+   "size": 27031
   },
   {
    "path": "source/config.h",
-   "sha256": "84dd96e5b3ff26c302a141e7bd7d078584e3a7232d7f0c9f3b93ab15fe1f1560",
-   "size": 10989
+   "sha256": "1d848d45b3c72279d012a9acb44e35382df830aae2be222a80ebed291746cc3c",
+   "size": 11316
   },
   {
    "path": "source/daytime.c",
@@ -3903,8 +3913,8 @@
   },
   {
    "path": "source/entity/entity_arrow.c",
-   "sha256": "46d01ddc87c0c8fe2eb471fb1768bf9ec271d0f37f37598dd66a24b24552602e",
-   "size": 58018
+   "sha256": "7576e58993cbde52407b6053902a0e5fd1554458a5470cb3b38e221eac4abc7c",
+   "size": 58039
   },
   {
    "path": "source/entity/entity_boat.c",
@@ -3918,8 +3928,8 @@
   },
   {
    "path": "source/entity/entity_egg.c",
-   "sha256": "3748a391c3db218408e4e9715a96382144b83c40c36f172246122f8ddd932e6e",
-   "size": 20880
+   "sha256": "6052cd89a869eeec5a87f86f79bbc57070ad56c0dc4abe8f78cc71ef09336e91",
+   "size": 20901
   },
   {
    "path": "source/entity/entity_falling_sand.c",
@@ -3938,8 +3948,8 @@
   },
   {
    "path": "source/entity/entity_fish.c",
-   "sha256": "8c9b6fc7067317f9f1ad42aba619d4cd14303a63ef598177f716df0eca721d92",
-   "size": 35920
+   "sha256": "77dc17dddbca86ac589f202179eb3a56144a9775ac166d63c017a2739878b919",
+   "size": 35941
   },
   {
    "path": "source/entity/entity_fish.h",
@@ -3948,13 +3958,13 @@
   },
   {
    "path": "source/entity/entity_item.c",
-   "sha256": "5a165da0203fc28ef7c9e8d73368bc22f04a0f3d6af63018d7660ee7702c028a",
-   "size": 38688
+   "sha256": "6e0186da6d430bd3782a2f5083d884c7fe6efa42a0f29a454c7fdf1bb6a609cd",
+   "size": 38694
   },
   {
    "path": "source/entity/entity_local_player.c",
-   "sha256": "b2a05c29cb43cf8d2750f6eeaabb81c7e7b90c038219a861a513770b5b73d31a",
-   "size": 111937
+   "sha256": "81374d0fb1c92d447e2f2dbf6f464c72c1b78f9c85c7675d8ae5abaaf008f472",
+   "size": 112231
   },
   {
    "path": "source/entity/entity_local_player.h",
@@ -3963,18 +3973,18 @@
   },
   {
    "path": "source/entity/entity_minecart.c",
-   "sha256": "68745264b0599175a14b0f8d13137edabac09ce603af25775196cbbb2ca7c216",
-   "size": 97158
+   "sha256": "4ce29085c163641c51771019f174c5b26d1d116d34ab45d3c11130c47f7bd4b4",
+   "size": 99439
   },
   {
    "path": "source/entity/entity_minecart.h",
-   "sha256": "a029914d2731f1a88e2c7ee8cf1ce9340f345bdf6121e0a6105b96e12bb6736c",
-   "size": 3724
+   "sha256": "1367e498c21bbecf98a29c342777e99031c5fc261737dd2202f9fe7de53e3cb7",
+   "size": 3914
   },
   {
    "path": "source/entity/entity_monster.c",
-   "sha256": "7d805bf73bf9c4bd7e3308dfe74a13df767e0305e268cd824fcbc740a001e50b",
-   "size": 281892
+   "sha256": "d60f3d93f243d0a00f07054952e705db4d5f48bc9c168a5db97c07db5100abca",
+   "size": 287993
   },
   {
    "path": "source/entity/entity_monster.h",
@@ -4008,13 +4018,13 @@
   },
   {
    "path": "source/entity/entity_remote_player.c",
-   "sha256": "75daeced32b88706bc2f84ed86e7b7c2071a252674063d6e360e542d4b6c1d50",
-   "size": 25739
+   "sha256": "bea544d5595dc494d9cb37b86b6210091dd8ae8537cb0e8e5724952c10f3b561",
+   "size": 26776
   },
   {
    "path": "source/entity/entity_wolf.c",
-   "sha256": "362f7d420a631f762fb6c421286036b9dd6328e16a0bf126f711547e435646f4",
-   "size": 20791
+   "sha256": "2f4c90d7adc4d24bd89ea887dfc8eaf0e2f4a76d7945731379d7647e1208e48c",
+   "size": 21161
   },
   {
    "path": "source/entity/entity_wolf.h",
@@ -4078,13 +4088,13 @@
   },
   {
    "path": "source/game/achievements/achievements.c",
-   "sha256": "11d115b480854469e1c60c1c733d4e11849b2c3f2944c37590b6fee3fa077267",
-   "size": 92721
+   "sha256": "98d717bcc6f3184ca9e98cf913285bdd744ee1300f64dcf759626ab89d2094ec",
+   "size": 94721
   },
   {
    "path": "source/game/achievements/achievements.h",
-   "sha256": "685c16d3f3dbd44a03c03cfb04e7e38a615b480b8c1da62587702bdccbc2f1ea",
-   "size": 22493
+   "sha256": "1eb211f243d809a01d461ba8a6c2fb40c10cf7e23ed40181dba05b785fe2bde4",
+   "size": 22778
   },
   {
    "path": "source/game/achievements/achievements_api.c",
@@ -4138,8 +4148,8 @@
   },
   {
    "path": "source/game/attack_assist.c",
-   "sha256": "e0026090a987b04d9d8eb93328a1bfe443163adf929b608e1ac26ecd2d20d261",
-   "size": 23005
+   "sha256": "35635bf6bba68aa9913bd5731e61b2c7a2beea77c98001e67783801b16d136b3",
+   "size": 23124
   },
   {
    "path": "source/game/attack_assist.h",
@@ -4208,13 +4218,13 @@
   },
   {
    "path": "source/game/client_session.c",
-   "sha256": "c1bf25fb95a7aa9941bf5d5f071bfc7d4f4ad334a7cb1666a9d5f373ddbaa238",
-   "size": 84397
+   "sha256": "adf0f266fa82883ef62cc31c8375774cd6c83dd14a465ff5a556f28e5a39f8b2",
+   "size": 113210
   },
   {
    "path": "source/game/client_session.h",
-   "sha256": "6d37f9011e094feef9f3f3ca732a82596247e388e5c0ecbf24f0cd9c9669602c",
-   "size": 29078
+   "sha256": "68de650be16b77c79554930e0183cc3d9bc68edd9b8cbd30e250af483146e37d",
+   "size": 32753
   },
   {
    "path": "source/game/client_spawner.c",
@@ -4258,8 +4268,8 @@
   },
   {
    "path": "source/game/game_state.h",
-   "sha256": "1764b66e5a4e4b777bf6a03cd96dcee5c356ff8644ea248f2f9a8ed1595509c8",
-   "size": 20748
+   "sha256": "0b74b5ecc60fc91e8d27420d9fd6b68ac4cfabc8c7af08cf9cdd0df41c25f138",
+   "size": 21166
   },
   {
    "path": "source/game/gui/achievement_notice.c",
@@ -4303,13 +4313,13 @@
   },
   {
    "path": "source/game/gui/chat_hud.c",
-   "sha256": "e9c187786a1d1bc8601177576cd263774879222a24405da1b2e7b653b3bbe27c",
-   "size": 7721
+   "sha256": "18d12b8985471125cf9ee0aa0329668e229520bd63b09f12cf124789bb890a36",
+   "size": 7121
   },
   {
    "path": "source/game/gui/chat_hud.h",
-   "sha256": "1a2d64850a0f53417a7f4f539fdd5f731b5c0f7d54324a15ce7bce00198d7f2a",
-   "size": 5154
+   "sha256": "8d30122d3de38f80036ca8d78d58c3be128f2c455d259370c0e656ce1d8d5539",
+   "size": 4731
   },
   {
    "path": "source/game/gui/chest_layout.c",
@@ -4323,28 +4333,28 @@
   },
   {
    "path": "source/game/gui/container_compact.c",
-   "sha256": "ed258bfadcfe8483cb45e1b3d1cbba39dc03c6b78b2629731ec6de63d5bf695b",
-   "size": 89701
+   "sha256": "11ab2389761cf531a482fb2d7f774fa75132e59d12a2ea576c0f215e082f3e32",
+   "size": 93565
   },
   {
    "path": "source/game/gui/container_compact.h",
-   "sha256": "cfa79c6f05974258cf9a0d39760b7c19e90e3328e36cef48632144809171da11",
-   "size": 15285
+   "sha256": "c120bc3bf62761a532fed24f1f9c66f129706374400dddeb73fefee129306b22",
+   "size": 15431
   },
   {
    "path": "source/game/gui/container_menu.c",
-   "sha256": "a7a6233d017c33397dcdb1ce231fd46a642f93df633950617b1a3da0583f4571",
-   "size": 64205
+   "sha256": "d688cc90ebbe1580abbaeccfe83b1b1bcc27c63625ded577bdef5ecf42d4acec",
+   "size": 79507
   },
   {
    "path": "source/game/gui/container_menu.h",
-   "sha256": "76298c1e70080951d7f71d1a9d2aebe4a5433f126c18e0196f73d7c590a7955d",
-   "size": 22840
+   "sha256": "6fdf8988948465be61d5ce54a0574f07a8c2247db43b4e1778a9d61f9ca9e125",
+   "size": 24992
   },
   {
    "path": "source/game/gui/creative_picker_list.c",
-   "sha256": "a5a2c0208b14e10e1263b0cb4d5335385b5d8ea1485087881b24a6b5ff4bedeb",
-   "size": 10445
+   "sha256": "bf278c9f957f7bf7b3039dce4a91c5ff75d75ab401cf3dd6cc93b296dbf02aee",
+   "size": 10890
   },
   {
    "path": "source/game/gui/creative_picker_list.h",
@@ -4363,8 +4373,8 @@
   },
   {
    "path": "source/game/gui/frontend_presentation.h",
-   "sha256": "52d583e85fcf916375b335807281bf466a4770f905335d4864df1367888cd80e",
-   "size": 15856
+   "sha256": "8ee35e960f6748e6743889242eaf910af842e40d3a8d8b8db3f3e855bf9bd025",
+   "size": 15898
   },
   {
    "path": "source/game/gui/hud_survival_row.c",
@@ -4408,8 +4418,8 @@
   },
   {
    "path": "source/game/gui/local_menu_host.c",
-   "sha256": "fed99edd7c3709a9cda5640a90c8ff1dd71240d911abfd96c4cfb70d9c893ada",
-   "size": 20883
+   "sha256": "97263f1efa0ac5b8a7972eaadd886669437f2a761c95314d31432910e4b5ddd8",
+   "size": 20910
   },
   {
    "path": "source/game/gui/local_menu_host.h",
@@ -4418,8 +4428,8 @@
   },
   {
    "path": "source/game/gui/local_pause.c",
-   "sha256": "e229bb6efe8d087835c3ebf7e902062f023bd53369fdb147ef54325d0c6bab7f",
-   "size": 39892
+   "sha256": "9415344fd73013936d4d798d84dc0bf6144958a3dc5731955a88f7441e08359f",
+   "size": 39992
   },
   {
    "path": "source/game/gui/local_pause.h",
@@ -4448,18 +4458,18 @@
   },
   {
    "path": "source/game/gui/portal_notice.c",
-   "sha256": "775cc710311455ec72c77fe3239e34081650bc56bcb56aab3aedad5f328a278f",
-   "size": 7979
+   "sha256": "cded6488004b1bbab7a3c634404ddb9b29466574bb6e62b01be8674d0167be5f",
+   "size": 9025
   },
   {
    "path": "source/game/gui/portal_notice.h",
-   "sha256": "2cad1c6691d92cc2a51c60d96fb372fb275472e14fe67e98b320bdc918bc20d6",
-   "size": 1793
+   "sha256": "729c770e819cfa7c901b12ece3dfb2eaeb062c3fbbf54fc6d6832187fd81a86b",
+   "size": 5195
   },
   {
    "path": "source/game/gui/portal_notice_draw.c",
-   "sha256": "cea17408e4d756e6d12bc1781d42f8bbd27740b153228cbce6c763c63709d65a",
-   "size": 2978
+   "sha256": "3b6cb4ac47ae2d677d27b2e95a947fc018e0a378ab55a6d82373754b05ea4531",
+   "size": 5560
   },
   {
    "path": "source/game/gui/portrait_look.h",
@@ -4473,28 +4483,28 @@
   },
   {
    "path": "source/game/gui/recipe_browser.c",
-   "sha256": "2d9da6c0a41c7b529b71c069f802df353ab3a8d914e4a35fc8ffc263474a486d",
-   "size": 111117
+   "sha256": "502b81bc7ab91d817ec4870c89159f129b66aba8dff2625fbb01f0793cf48b09",
+   "size": 112074
   },
   {
    "path": "source/game/gui/recipe_browser.h",
-   "sha256": "583dd3d1ed1c0f570a3e472384758b8a3e2316406cd175b92213ba32c834af71",
-   "size": 25503
+   "sha256": "fcd7924874346f48602b4209b25fff99430a365a6036e9585cd38138e5c407e3",
+   "size": 25744
   },
   {
    "path": "source/game/gui/screen.c",
-   "sha256": "69ceab34cf76887d2e9eb8368ea2423b11f8096caee3ad51cf593a0c7197ac8d",
-   "size": 16985
+   "sha256": "29cb2b9069cea889b2ea1bac076ed25161726e46860b58d8f5a5e95435282638",
+   "size": 17010
   },
   {
    "path": "source/game/gui/screen.h",
-   "sha256": "e57391f645371a80f2752e95d631b0e6fc9d4c4fed64364c92b3ce43627c76a0",
-   "size": 71173
+   "sha256": "ff96aa5059775a8a92761a78a51a91c44bd8385cf43974050aeb7fcc8ec46b92",
+   "size": 73329
   },
   {
    "path": "source/game/gui/screen_achievements.c",
-   "sha256": "49fa35704562e81b8241fc086f0f4eaa4012c069113e618586b5c2cf211b79e1",
-   "size": 47836
+   "sha256": "76ff6cca238a59b217d1212da507777e6ee485d5464e48fe6b5c664b20cd79c3",
+   "size": 47876
   },
   {
    "path": "source/game/gui/screen_achievements.h",
@@ -4503,8 +4513,8 @@
   },
   {
    "path": "source/game/gui/screen_beta_import.c",
-   "sha256": "f0406107766bace70b467ea1aa28a0b984509c379d5060b9a2b2770a9c034e29",
-   "size": 21278
+   "sha256": "ba94f6ce4230327b1a150f4be5e6f0b90196ed710973137eabf4874b257a2fc3",
+   "size": 21438
   },
   {
    "path": "source/game/gui/screen_beta_import.h",
@@ -4518,8 +4528,8 @@
   },
   {
    "path": "source/game/gui/screen_chest.c",
-   "sha256": "cf5874fd768f17e9cb01b94abf4389170ba390ae6596d2f907bbff33413ddde0",
-   "size": 9955
+   "sha256": "6ccd3e49be2d5a357b79d2a3a8747527b5bd3459acb03dc5dc80d535f5ed27ad",
+   "size": 10048
   },
   {
    "path": "source/game/gui/screen_confirm.c",
@@ -4543,8 +4553,8 @@
   },
   {
    "path": "source/game/gui/screen_create_world.c",
-   "sha256": "6239082a5ed20770fa650d9736bcc6f20e6aa31d1791785b334af66fe9538f49",
-   "size": 41260
+   "sha256": "c180c4ae14722ac42fdbbd89e14c81643288d3917d8aa1cd9c871b402726073f",
+   "size": 41601
   },
   {
    "path": "source/game/gui/screen_creative_picker.c",
@@ -4558,8 +4568,8 @@
   },
   {
    "path": "source/game/gui/screen_death.c",
-   "sha256": "af9e3ddbadcabec3b6706165b9db83baec11eedc1c27bf2bd88292211baa3230",
-   "size": 29047
+   "sha256": "d7c82831d08c642b15a5b3560e6cb30b99a36d955029b7c423d706fa016cbc04",
+   "size": 30504
   },
   {
    "path": "source/game/gui/screen_death.h",
@@ -4578,8 +4588,8 @@
   },
   {
    "path": "source/game/gui/screen_ingame.c",
-   "sha256": "b152e73659d3648398b328e013fb2c90f98fb88611ce38a7e8962e83eb1a002d",
-   "size": 156359
+   "sha256": "ee778fc5fbb84c5c4b8974ec641cbf1e8bc0b092f9aad40d2de738af4b8dc9e3",
+   "size": 157433
   },
   {
    "path": "source/game/gui/screen_inventory.c",
@@ -4593,23 +4603,23 @@
   },
   {
    "path": "source/game/gui/screen_load_world.c",
-   "sha256": "92e01940976421f57963816bf42de011fcd175eebdf40b261a4393c38dfa043e",
-   "size": 70859
+   "sha256": "67f8e44e5af1490ae9eb7e1488a30f6e668ff48476db2bd574a81e0d2df35069",
+   "size": 72169
   },
   {
    "path": "source/game/gui/screen_load_world.h",
-   "sha256": "e82640aa7af9d62eb06078089c8a2f668ca952bf7dc3c875d795abb41d5becc7",
-   "size": 17485
+   "sha256": "ee9a85567e01e6f5640fe7f14831a415dc2dfa8575060a10c9ddda32a03e67c5",
+   "size": 17697
   },
   {
    "path": "source/game/gui/screen_multiplayer_connect.c",
-   "sha256": "fa64055cfcaf682f9eea68e49f9e06f308614515a8c436b724fa166ca7b95d26",
-   "size": 38393
+   "sha256": "ae31b03c5512a845afcf476cf7722541786ad6e8b29f065bc9b02433de03773b",
+   "size": 38636
   },
   {
    "path": "source/game/gui/screen_multiplayer_setup.c",
-   "sha256": "7704a4e8584e2207be0a65f2158c615592f3e4980b7fabb441635a99f2356838",
-   "size": 113529
+   "sha256": "03a310bbe55438aa02e0e75076677db87a69d41cdc929a6ba58224b3713342ba",
+   "size": 126733
   },
   {
    "path": "source/game/gui/screen_options.c",
@@ -4628,8 +4638,8 @@
   },
   {
    "path": "source/game/gui/screen_select_world.c",
-   "sha256": "d82d68167a0b53a92700c77669a7590f915d1f6ec2330dfd661a01579ae72fb2",
-   "size": 137337
+   "sha256": "e92ced75b5c56d6b6a91a3961fcca6227b55d45a50d5064bc98b5cc7215f4c78",
+   "size": 139187
   },
   {
    "path": "source/game/gui/screen_sign.c",
@@ -4638,8 +4648,8 @@
   },
   {
    "path": "source/game/gui/screen_skins.c",
-   "sha256": "3da49888354767f5fce64c65b0bc9b6ee34a3c48181bbcdd547a7a1584026e40",
-   "size": 32870
+   "sha256": "a49161c1c26303f7c870535cd0c304d75ab73458ca0619f26dc1d93e38ad6e7a",
+   "size": 33150
   },
   {
    "path": "source/game/gui/screen_statistics.c",
@@ -4653,8 +4663,8 @@
   },
   {
    "path": "source/game/gui/screen_stats_save.c",
-   "sha256": "1703d5eb8a6f687145ca96ad8bd6c2b9300c2ee2e24f7e2780f6ad850a33bfce",
-   "size": 18036
+   "sha256": "c21c2b844339a89ca6ae9553c8de395e12051058cead57e697ee73822acf0ffd",
+   "size": 18063
   },
   {
    "path": "source/game/gui/screen_stats_save.h",
@@ -4663,18 +4673,18 @@
   },
   {
    "path": "source/game/gui/screen_texturepacks.c",
-   "sha256": "3fb551908177f53be9c93fe9dcdf783f01816f2449c4b037458dd6dcb73f34f5",
-   "size": 140345
+   "sha256": "4726daa94533627cb18d2683e4a11979666f97fccd495dcfd99ebac2ea280166",
+   "size": 140580
   },
   {
    "path": "source/game/gui/screen_title.c",
-   "sha256": "61ddb424babd4bbb056638575a5a58b3704bc23186bcd97821e5a973b5b39b9e",
-   "size": 42289
+   "sha256": "b397ceb6d93cce44c140e43a02f913686fc73035b1ba5f15527ba3f52a1c7420",
+   "size": 73586
   },
   {
    "path": "source/game/gui/screen_video_settings.c",
-   "sha256": "de80060ad038b138c65b4f60df08aeb38b6045dd773cb4860697fe927331a629",
-   "size": 11148
+   "sha256": "1e4d05ea1c245484829433ff54b1f782d4c5d04df6a5a7a6b1e2b16e0aa45909",
+   "size": 12785
   },
   {
    "path": "source/game/gui/screen_world_editor.h",
@@ -4748,13 +4758,13 @@
   },
   {
    "path": "source/game/hw_run.c",
-   "sha256": "c17264eb328078adec734cebe1c5d9affe0e4eb1500b66160ee6e0da21da4ebc",
-   "size": 101011
+   "sha256": "1dee2ff6077a385d7a06132aa135d163124ef5e36ac384beb134dd9b0931afcd",
+   "size": 105121
   },
   {
    "path": "source/game/hw_run.h",
-   "sha256": "80cdfe5af5415203815cb3b38b9203207f43a208fbcacc3bdd89eb7f3cea788a",
-   "size": 48833
+   "sha256": "f77d4e90b2bd443d08dded39e5316449c9599d176f3f640ad921606369d4a3cf",
+   "size": 49923
   },
   {
    "path": "source/game/menu_autopilot.c",
@@ -4883,8 +4893,8 @@
   },
   {
    "path": "source/game/respawn_timing_record.h",
-   "sha256": "444703d67fde349b412c91a24898c0f3dc5217583c0d45d04d7208b7755b6d8a",
-   "size": 2797
+   "sha256": "f9f29222e62afc9fa463990841441e380a659b7ce93a128867327e10ea1d60f5",
+   "size": 2821
   },
   {
    "path": "source/game/save_reload_script.c",
@@ -5067,6 +5077,26 @@
    "size": 2160
   },
   {
+   "path": "source/game/update_check.c",
+   "sha256": "dcf259363379cffdf0aa1d321abbf0f66f591066f1f82bf50bbcc07bdedfed5c",
+   "size": 38280
+  },
+  {
+   "path": "source/game/update_check.h",
+   "sha256": "a19ca8cbff559f3abd170ce96f4fdd564c5a80bf706b097eb868911e5fdec47b",
+   "size": 8650
+  },
+  {
+   "path": "source/game/update_crypto.c",
+   "sha256": "a6169b15e19304691b99ce84f1b5dd0f6a73347996f6c926e9381468431d59e9",
+   "size": 27845
+  },
+  {
+   "path": "source/game/update_crypto.h",
+   "sha256": "d7f04e65935a72504e8a677ae3e7d74ebf5db798197c8bcf9e9db4ce99dad02c",
+   "size": 5399
+  },
+  {
    "path": "source/game/vehicle_smoke_script.c",
    "sha256": "878a4a99536365f02df829761f8f56e58c22fb79f76a63fa7d349cb5beaa5877",
    "size": 173523
@@ -5138,13 +5168,13 @@
   },
   {
    "path": "source/graphics/gfx_util.c",
-   "sha256": "224bbc1cf1e62fddbf4c72a237c9fd02aaf1149cd30c0f026186f363c7634609",
-   "size": 24026
+   "sha256": "f7e5993f74761702ec1c4e98447914f08d550a9d8a67fb37ab25f7f971532b5c",
+   "size": 24273
   },
   {
    "path": "source/graphics/gfx_util.h",
-   "sha256": "2e9197ac23925117bdf0158fbc602535e10730b0d6fc9358367f6581aa762e7c",
-   "size": 1616
+   "sha256": "393be9e0f1aa8c452fd1d0f90bd1fe5ec65876bf00389696b534b85809c079ba",
+   "size": 1772
   },
   {
    "path": "source/graphics/gui_util.c",
@@ -5223,13 +5253,13 @@
   },
   {
    "path": "source/graphics/render_entity.c",
-   "sha256": "54b7a99569890b1b18bd197e1ecf4d0728bcb03a9fb0dabd6a734ff957698219",
-   "size": 127007
+   "sha256": "f76609c24fe952d4a732780c23e4a77e866d35d64fa6d1e19a539c6667d6c422",
+   "size": 133743
   },
   {
    "path": "source/graphics/render_entity.h",
-   "sha256": "c404701088a7bc2fb98eeef04b59eead25701f21161cb9275552bdced8dae873",
-   "size": 6908
+   "sha256": "30586f6ee25fc1dd24fcedeecb49c1c0dc1fc131f4cec72b26057ab6270f8fd9",
+   "size": 7081
   },
   {
    "path": "source/graphics/render_entity_anchor.h",
@@ -5248,13 +5278,13 @@
   },
   {
    "path": "source/graphics/render_item.c",
-   "sha256": "cefe2439a28fc98bef68fc89776967fd9dab267887d08e74cf9d32de33ed0c30",
-   "size": 43251
+   "sha256": "f01eb16a8346caa878792177e6fe19e19844f46b4d504abc913b1f3be67c7fce",
+   "size": 45979
   },
   {
    "path": "source/graphics/render_item.h",
-   "sha256": "1cefa192879dbbffedd6945c918b61f3c0a3b4c449acb33666c2d44eb434518c",
-   "size": 4532
+   "sha256": "1da5fe07e8c01a15dd8d08e9d717dea829e0e54d0b63bd75b1518b6df340841c",
+   "size": 5179
   },
   {
    "path": "source/graphics/render_lightning.c",
@@ -5328,13 +5358,13 @@
   },
   {
    "path": "source/graphics/render_weather.c",
-   "sha256": "87434b8a14148820d9b2e19d55469b40029dc28f0038ba3827d3613396182b43",
-   "size": 29456
+   "sha256": "c2b930704ef49cd0ba9516d6b9481f5dc4924e008c7e1642bdb896f5f923b0e3",
+   "size": 29889
   },
   {
    "path": "source/graphics/render_weather.h",
-   "sha256": "ad55b24c5f1eab13e37aca0bf7e93160e95cc0e2a3a42a0db84d4b2d8009c077",
-   "size": 10268
+   "sha256": "206db5a5efd36deae73fe2a7d2b13d785aa607e7ea3665cf89691047cb6cf5c9",
+   "size": 10693
   },
   {
    "path": "source/graphics/render_worn_block.h",
@@ -5425,16 +5455,6 @@
    "path": "source/item/item_types.h",
    "sha256": "df80a1e1b7cf91f657749e2e576193505df438dc43598698983664bcb7b10fd7",
    "size": 17508
-  },
-  {
-   "path": "source/item/items.c",
-   "sha256": "f4d611cfd9349978e8412d3155e52f9ce3ee802bee5551fa79ffb6e90ccaee75",
-   "size": 11870
-  },
-  {
-   "path": "source/item/items.h",
-   "sha256": "afa8ce8e2d52c78e00425a628615be35cc15b3982a2f9f44c5ec5fb323ef5c5d",
-   "size": 6459
   },
   {
    "path": "source/item/items/item_apple.c",
@@ -5617,14 +5637,24 @@
    "size": 1831
   },
   {
+   "path": "source/item/items.c",
+   "sha256": "61f23e9d7a27a6d2c4f1442740c6743223b1b1a77272c45ec4eaada1ee588a96",
+   "size": 12434
+  },
+  {
+   "path": "source/item/items.h",
+   "sha256": "cfaa3db9e661983cbc53efd70b63315a57f438bdd93db61c1e7640e2b9a0d25e",
+   "size": 7393
+  },
+  {
    "path": "source/item/items_object.h",
    "sha256": "392e107b0936c190058189dcb605bebf5ed105a5ee84334bd3b80d6ece433466",
    "size": 41273
   },
   {
    "path": "source/item/recipe.c",
-   "sha256": "907895be1dce366d58df95f0dfebed2537a8761d9dadd8ad9ea9e6d33301d244",
-   "size": 42196
+   "sha256": "b7007a8ffefc4c2f12e79251082b04b6bbf35b16a4dba2097eb5b3724383d96f",
+   "size": 42063
   },
   {
    "path": "source/item/recipe.h",
@@ -5643,13 +5673,13 @@
   },
   {
    "path": "source/item/window_container.c",
-   "sha256": "4131b59e53cd9786a5dc9fe94651723cc38ded674fd6f02866f10c928a8654eb",
-   "size": 16922
+   "sha256": "f72fb06f6e3171d48044ffbb7add5772926bdd5a79ec2223be49ae25aef58ebc",
+   "size": 17480
   },
   {
    "path": "source/item/window_container.h",
-   "sha256": "78d1aed04e2a3be228acb03cf05009d0a3f70069557f60c620ea2097e5f23758",
-   "size": 8016
+   "sha256": "ba52071e093fd88843e3ea2d6877ccfd7bf52dfad3f89eb3bdb85c32fafc07c4",
+   "size": 8635
   },
   {
    "path": "source/light_brightness.c",
@@ -5677,11 +5707,6 @@
    "size": 886
   },
   {
-   "path": "source/lodepng/README.md",
-   "sha256": "b493eb8c61c89e39bd7da8654fc0b7f6667231142268ff5fab98ccbf921bd4d3",
-   "size": 263
-  },
-  {
    "path": "source/lodepng/lodepng.c",
    "sha256": "41cd5226b9765395d09913deb4b8c39b13ad2a5e31af6a6ac0f99afef3bdc579",
    "size": 311758
@@ -5692,9 +5717,14 @@
    "size": 108843
   },
   {
+   "path": "source/lodepng/README.md",
+   "sha256": "b493eb8c61c89e39bd7da8654fc0b7f6667231142268ff5fab98ccbf921bd4d3",
+   "size": 263
+  },
+  {
    "path": "source/main.c",
-   "sha256": "533ac34292feb9e5bb8180b1b444d602961adf1601374ab88fb4557e6d4d1ec7",
-   "size": 614354
+   "sha256": "d369a25c3571d79b7d363dbc4239294fee88f10b8381141cb138f7312e76cd84",
+   "size": 640469
   },
   {
    "path": "source/main_frame_yield.h",
@@ -5713,18 +5743,18 @@
   },
   {
    "path": "source/network/ckpt_undo.c",
-   "sha256": "c711e681cad82819c2bbbed2fb45813800bdfe6d7bed4c21b4de8fff2f7eb4c5",
-   "size": 12115
+   "sha256": "eb627d193626378e95baea9133d0510b1ee322a69f0966296ee9cc4cd6de109f",
+   "size": 17072
   },
   {
    "path": "source/network/ckpt_undo.h",
-   "sha256": "be25c82139a71bc347a77578e2e1ca8f0619e980caefadb19c84599cdeb5b70e",
-   "size": 4440
+   "sha256": "c53a1b83f6c00d73bcb46be494b6a793465c0db6113caf85431c5f8aca45e4bf",
+   "size": 4566
   },
   {
    "path": "source/network/client_admission.c",
-   "sha256": "6710b300136da7e53fd19d247da18ad19f4848fd8b88873323041193abfaf107",
-   "size": 37908
+   "sha256": "de9b39e741005bed4433e657fa228ba4aef36c932c3e01eda570d25e5970389a",
+   "size": 41682
   },
   {
    "path": "source/network/client_admission.h",
@@ -5733,38 +5763,38 @@
   },
   {
    "path": "source/network/client_frame_worlds.c",
-   "sha256": "5c49e6ba4c7388b84591f10676bd88ee5530bdb06c1e736d1ef1f7e5ce15359a",
-   "size": 12968
+   "sha256": "8c3ae8e452b0531bc0f80827bd2e426720177a8dc7ab22c408ee4858192fb3b6",
+   "size": 13319
   },
   {
    "path": "source/network/client_frame_worlds.h",
-   "sha256": "186c28182b6cc4299a06cf6e0b308abb5fab40cd64bf86fd5068a9fa75efcf82",
-   "size": 6332
+   "sha256": "f14d8706e68944b09c6e6e215bc248faedc455b8123f23769cd1168f5b26eb3a",
+   "size": 6343
   },
   {
    "path": "source/network/client_interface.c",
-   "sha256": "0b83e45c1a705ef40a98bf1b87cb1e9099c241457750b362e3c31885795a9a7d",
-   "size": 402061
+   "sha256": "0755c360da23c3a887aa38c8283632ab935a1cc6d90f53db62a352b642edea81",
+   "size": 408025
   },
   {
    "path": "source/network/client_interface.h",
-   "sha256": "c26571194a05a77b8341485ef7de68181bc1b4c6befd0aafc4ac713e729218e7",
-   "size": 90296
+   "sha256": "a1430edbca5e56a3930aa402773b4ea044d26151f5f9f4100e2df8d4403346f0",
+   "size": 91514
   },
   {
    "path": "source/network/client_world_payload.h",
-   "sha256": "a112cc1b05608a5d8a1e0b3357811474665a7494d502cf8e0d74a1a3f851becc",
-   "size": 14966
+   "sha256": "c172f3c43e97ce4baee1d7d8a0769fa08c5cf95828eac15ee55ee348c4e58e2b",
+   "size": 15349
   },
   {
    "path": "source/network/complex_block_archive.c",
-   "sha256": "5c0e383cc439e7937c924de2724b3f9b710b6787bda61eacfff98b634d76a39e",
-   "size": 25749
+   "sha256": "9bcc9c1454e9c17f3b832800fa54315581b06e1e1aee6eda3cfa8d9abcbbf7ad",
+   "size": 26558
   },
   {
    "path": "source/network/complex_block_archive.h",
-   "sha256": "be1251f28ee0c2bd199760cb47922e7b4802e9a3ad6965a4133e49c6561d7100",
-   "size": 5191
+   "sha256": "f616fd6c54be29da8c6df3c85eca5fde60c79fd19d16150e4689eb6cdb26c4fb",
+   "size": 5363
   },
   {
    "path": "source/network/death_drop_journal.c",
@@ -5838,13 +5868,13 @@
   },
   {
    "path": "source/network/inventory_crafting.c",
-   "sha256": "4a998a40dbef5a66f6058eb2babc2d6bcf551db699b164f5844a479e2310f345",
-   "size": 28362
+   "sha256": "272afc760baede756e22500f3d6be52631618a1b0b08dc16d367725a3b8e272c",
+   "size": 31145
   },
   {
    "path": "source/network/inventory_crafting.h",
-   "sha256": "d1c266deee81323eb3889a25c3017d0a8888aca6329286cbfb7b5b7274811f70",
-   "size": 2074
+   "sha256": "6f441399956965060561aa09395e7bf88a57b41be73f47288abb3cafd68a5644",
+   "size": 3616
   },
   {
    "path": "source/network/inventory_dispenser.c",
@@ -5898,13 +5928,13 @@
   },
   {
    "path": "source/network/level_archive.c",
-   "sha256": "3d7a9d91866b631e697ec38aacd1449fd58f5d6882d4146d01f3eacb58e8aa7d",
-   "size": 84894
+   "sha256": "c088d6f86cf4cb28cd48ba95955b54a32a95bf0c388255315663892cc6c72fe4",
+   "size": 90525
   },
   {
    "path": "source/network/level_archive.h",
-   "sha256": "a92bf62ef549e587a0679bd3cfe32c59d7b330d26d98d981f1268a6ca12064d6",
-   "size": 28920
+   "sha256": "deeeefef62ba08e99f964395a5f63748bb3a87724e8fff3aa85b0c0a5c69ea0a",
+   "size": 29311
   },
   {
    "path": "source/network/level_template.h",
@@ -6003,13 +6033,13 @@
   },
   {
    "path": "source/network/region_archive.c",
-   "sha256": "b4ec6d44532fbf9f2bf3ac8e306d857613439a21af56c59b25deaf1aa57258ab",
-   "size": 436162
+   "sha256": "c88c2f1d34711d4bc6cf4ba7bc4e28eab982da47262c2d8510f6a9a184ac7c5d",
+   "size": 452582
   },
   {
    "path": "source/network/region_archive.h",
-   "sha256": "424ff8550ec491f737bc0a2ed846bf5b9a471b2ab7dfc7b792519556c2992f55",
-   "size": 67617
+   "sha256": "d96bb976d77dfe9ac144076e071dacfca074513b5a91cd12aaeddfe964eb065f",
+   "size": 71090
   },
   {
    "path": "source/network/region_pool.c",
@@ -6063,8 +6093,8 @@
   },
   {
    "path": "source/network/server_creative.c",
-   "sha256": "b5280ba15d371585d0a37d8b2ab82040334b41f310f5bd42543650eb6398834b",
-   "size": 2913
+   "sha256": "89e9dcb98b3709aed4b795f0358af0bc7f245ab9e5d2bb8b65847331f81824ae",
+   "size": 2993
   },
   {
    "path": "source/network/server_creative.h",
@@ -6083,8 +6113,8 @@
   },
   {
    "path": "source/network/server_furnace.c",
-   "sha256": "cab37a6ffa7518b9a55ad881d1912e6ce51620846822e1077f53eace8ea09679",
-   "size": 13165
+   "sha256": "f87cae7989c3dd7570a828d8c295d2a385e1eb29943125f9a0e9c85576dc4b4f",
+   "size": 13127
   },
   {
    "path": "source/network/server_furnace.h",
@@ -6098,8 +6128,8 @@
   },
   {
    "path": "source/network/server_interface.h",
-   "sha256": "5c19d9f5ccdc0fed58901bdb74bdf24f334836d37a06e26e1573264a9dd37214",
-   "size": 40294
+   "sha256": "bb5673c80d82fb2b0de344ff004fe7af1de07f4a4eb79dea0dec4a4244dd5c96",
+   "size": 42318
   },
   {
    "path": "source/network/server_jukebox.c",
@@ -6118,18 +6148,18 @@
   },
   {
    "path": "source/network/server_local.c",
-   "sha256": "2237b9df3d82a84813042bddae0687295af61bc156a21228a62acc96a7949e22",
-   "size": 1715548
+   "sha256": "ea708282297ffa289ff2e85a3bff4d11fda5dc54e2d44d90b727da1a65a0021f",
+   "size": 1732313
   },
   {
    "path": "source/network/server_local.h",
-   "sha256": "901686e088904d63829981e6c98b43f8d3c208413ae3418e3ac5be31bf64a7c2",
-   "size": 123676
+   "sha256": "8f72a6c582ea43befc7f788b4ca10e076965a71e8690c5e7aab24432c024fc9c",
+   "size": 124255
   },
   {
    "path": "source/network/server_local_guest.c",
-   "sha256": "375f581ddd839127f4525cf17afdb3fa09db9fa2bbae9f86be5f5776fb4cc863",
-   "size": 133447
+   "sha256": "e714bb39c3d916f328f091517fc633c8ce8d9f49b9aa7b8f73888b6f67e70841",
+   "size": 137625
   },
   {
    "path": "source/network/server_local_guest.h",
@@ -6138,8 +6168,8 @@
   },
   {
    "path": "source/network/server_local_state.h",
-   "sha256": "992d41f203f86fc2263bb7957c0b08fd2ba80a0dbf60922fce5789bac7caae66",
-   "size": 136206
+   "sha256": "75ae4965686e77d3893ba7908e43cb474bf9afb637142b8f55d83502a3d4eca8",
+   "size": 138216
   },
   {
    "path": "source/network/server_noteblock.c",
@@ -6158,8 +6188,8 @@
   },
   {
    "path": "source/network/server_remote.h",
-   "sha256": "f7b39b30fd49ca3e3420bf299cc5d12607f60df093bb4e952e371bddd6f7231a",
-   "size": 42849
+   "sha256": "74420e49fe225714e1ec69a435a29fa37bf4bdcc7fc9cefb3250b35cda1846c2",
+   "size": 43493
   },
   {
    "path": "source/network/server_remote_chunks.c",
@@ -6168,8 +6198,8 @@
   },
   {
    "path": "source/network/server_remote_entities.c",
-   "sha256": "0c913e80f989d62b6d0746a958bcdafe9a90dc7d97a8ad3dd2ad578585164093",
-   "size": 15098
+   "sha256": "dbd005ddc894be70b4140b2148544976667cfb3216e32002496ef4d1a6f83ef1",
+   "size": 15123
   },
   {
    "path": "source/network/server_remote_internal.h",
@@ -6178,13 +6208,13 @@
   },
   {
    "path": "source/network/server_remote_protocol.c",
-   "sha256": "793e446f20bc5b244b3b7cf0134a9809e9cbfd0272ce9d8f2cc147e32b0455b0",
-   "size": 147345
+   "sha256": "55f7003d1be6da77edaedb22ca1d73a0b4613b40ebd4efb7c7370f4e35899647",
+   "size": 145956
   },
   {
    "path": "source/network/server_remote_transport.c",
-   "sha256": "455660d7b5c733dcaaebd1b8e69073ee4e71cf6c8f54c370c4d3a1e7662cb3b4",
-   "size": 89966
+   "sha256": "9aae9d5b4d34554bab367c2d378a4993198318c7b42f107fe103db353b8f8865",
+   "size": 95062
   },
   {
    "path": "source/network/server_spawner.c",
@@ -6203,13 +6233,13 @@
   },
   {
    "path": "source/network/server_transfer.c",
-   "sha256": "f9f68efeaaa07784709afc1980a779ad6e304c7ee1a4b21b4a5d43199edb7131",
-   "size": 112235
+   "sha256": "557974887d88e44c1807a925fd82c8b988489d8769e695a19910f5c36244dd08",
+   "size": 124112
   },
   {
    "path": "source/network/server_transfer.h",
-   "sha256": "b12dc3c588e6735efaf12001c67f0cce8298aa1682a384b6ab7827847a3751f1",
-   "size": 30576
+   "sha256": "f9d26c59ca1d07e4a5a6f025aa8ce8bc7a05f7283b8564d09a620fd14694a53b",
+   "size": 33133
   },
   {
    "path": "source/network/server_weather.c",
@@ -6228,13 +6258,13 @@
   },
   {
    "path": "source/network/server_world.c",
-   "sha256": "3301516d75bcb393a32c7943fc3f0bbad97418fd813259d92066f1ad4e944deb",
-   "size": 528374
+   "sha256": "eb8e7d26b780380e3c8a8aee91e82e49708e5e7bb4d228b420688b9124250a2f",
+   "size": 530390
   },
   {
    "path": "source/network/server_world.h",
-   "sha256": "547999058d1c23c002a4699cdee17885b3a4a6fbd75f0899d2d5b22ec81ae4d1",
-   "size": 119963
+   "sha256": "5d5ca974dff65e43c56cd9da97c96ebd6bc649ae04f82a3538bc404131dde411",
+   "size": 120354
   },
   {
    "path": "source/network/server_world_block_filter.c",
@@ -6303,13 +6333,23 @@
   },
   {
    "path": "source/network/tile_restore_plan.c",
-   "sha256": "3911d9e15d376af2f2249ac6b28fe5436048f03129b47168d39463ce6ed091cd",
-   "size": 8958
+   "sha256": "9b1c78d13793690d9676a0895b41e33973eb6a9e783a3548250b4100cf80e019",
+   "size": 9102
+  },
+  {
+   "path": "source/network/update_check_net.c",
+   "sha256": "7466d54a0b7df77c6a77cd0d4aa7430a6ada3b4f9728c20708eea173617abef4",
+   "size": 53134
+  },
+  {
+   "path": "source/network/update_check_net.h",
+   "sha256": "99734006ae3fbc89470d5ca00b2f56a181a3007500f2676ddb098e338b71d123",
+   "size": 6007
   },
   {
    "path": "source/network/vehicle_smoke_probe.c",
-   "sha256": "fbcda0c156e0a924dd7c22cc0e318cec011427a6657278d5450b8029a4e9fde8",
-   "size": 118216
+   "sha256": "a52a82cf904cf3d1a9ce57d470d137ca2784be1f4ae18b8a3bdcb4b625bbe0e0",
+   "size": 118370
   },
   {
    "path": "source/network/vehicle_smoke_probe.h",
@@ -6342,11 +6382,6 @@
    "size": 1079
   },
   {
-   "path": "source/parson/README.md",
-   "sha256": "9298a1b75d17979aa30995cb1e5d3ca7d55ba46385be49fd1efdb983076a705a",
-   "size": 157
-  },
-  {
    "path": "source/parson/parson.c",
    "sha256": "57fbbb83f4d3240adf2c3950ee12b6ca71fec412040566a8986c2889b41a9220",
    "size": 83289
@@ -6355,6 +6390,11 @@
    "path": "source/parson/parson.h",
    "sha256": "3eeb8e83f595d559175d50e1544ef22801044bec700d7502070a949e136b330c",
    "size": 14216
+  },
+  {
+   "path": "source/parson/README.md",
+   "sha256": "9298a1b75d17979aa30995cb1e5d3ca7d55ba46385be49fd1efdb983076a705a",
+   "size": 157
   },
   {
    "path": "source/particle.c",
@@ -6438,8 +6478,8 @@
   },
   {
    "path": "source/platform/audio_registry.c",
-   "sha256": "8a0042f949f7aeaf68fd5bf094d71de0758525f18a3e833dd11b8701e43ae56b",
-   "size": 127298
+   "sha256": "6ad9e421acdaa5c8b17b09c376babf69e86cf0b5a5f9521e386348f1af63ef8b",
+   "size": 131388
   },
   {
    "path": "source/platform/audio_resample.h",
@@ -6463,8 +6503,8 @@
   },
   {
    "path": "source/platform/beta_import.c",
-   "sha256": "0c738f421c60a9ab1839af4d0cf4672b3aa26bb39fe60730de5f873379c904d0",
-   "size": 61119
+   "sha256": "080971982c1273b63c75d8e1ef665db28f06576cedc2655ca81fd5f40587b9bf",
+   "size": 61602
   },
   {
    "path": "source/platform/beta_import.h",
@@ -6473,23 +6513,28 @@
   },
   {
    "path": "source/platform/beta_import_assets.inc",
-   "sha256": "c7484a44450c72c7fdf601bb4cb0b52adf96596b16474d4a035a21ac3488fdee",
-   "size": 12354
+   "sha256": "e3610c8b5b0b199d3a6710b8762032e12eb4a2f7428681b00d3dd7e92e1156f4",
+   "size": 13686
   },
   {
    "path": "source/platform/beta_import_internal.h",
-   "sha256": "3ac8fe2e0b84508cafb05084935922c6268915f650c6945b43cc3f869ea36649",
-   "size": 10636
+   "sha256": "b2ca7f2cdfce66e5b7c5ec6f4783b9f0b2469f81d0e318afc843842e6a4573ca",
+   "size": 11004
   },
   {
    "path": "source/platform/beta_import_jar.c",
-   "sha256": "9d1ad0380a4d4523b38d380528e0b31b516862876b590b17b025dff182a62999",
-   "size": 31116
+   "sha256": "d979e6729c53d514b65ec6c57caf0581b0df69a9ef4080e79dd2d0c7bea57a9b",
+   "size": 31564
   },
   {
    "path": "source/platform/beta_import_season.c",
-   "sha256": "0289bd005b01281cec8b8e19f3d2d196b325bc5b16829a18ed3669d91ad49f30",
-   "size": 30425
+   "sha256": "0d5e861b8e1e8279286c73636f17fde458bdb987b836aed13792588725d34fa8",
+   "size": 40508
+  },
+  {
+   "path": "source/platform/beta_import_season.h",
+   "sha256": "5ceaa298a90684e6b16a3e23380c231df1643dd4a1b149da4b1c1d58d08ba40d",
+   "size": 5177
   },
   {
    "path": "source/platform/beta_import_sound.c",
@@ -6508,8 +6553,8 @@
   },
   {
    "path": "source/platform/cw_canary.h",
-   "sha256": "9fad1af97df81883f26b426b5275d45060c40c76d2207516112f0f9c4df41fdf",
-   "size": 8025
+   "sha256": "0457e50761b5f0ea00a6d7a43567f7472da2118b97aedd147a3613f94a7d5f81",
+   "size": 8238
   },
   {
    "path": "source/platform/displaylist.c",
@@ -6518,8 +6563,8 @@
   },
   {
    "path": "source/platform/displaylist.h",
-   "sha256": "164164347f7759e616494272290ff7ab3bc33dde1e861000b18d5b44304fa537",
-   "size": 14491
+   "sha256": "52f478040e1d4c36caa5c0a896b7a455fd77c603e2db3fb2f98f0da87348ff73",
+   "size": 16764
   },
   {
    "path": "source/platform/displaylist_ladder.h",
@@ -6588,8 +6633,8 @@
   },
   {
    "path": "source/platform/gfx.h",
-   "sha256": "e18221a2d303c93f4dd30bc1e7f1a48a5869764e15996a46cb2d3e84b54c5352",
-   "size": 10182
+   "sha256": "0c2daee00b810a7b25eec3557a76403f2328b52f27487174183461286d4eeaf2",
+   "size": 10601
   },
   {
    "path": "source/platform/guard_scan.h",
@@ -6603,8 +6648,8 @@
   },
   {
    "path": "source/platform/hw_tel_ring.h",
-   "sha256": "e811a7b672a5b8d5a99a29d01a8aee3fa0b344072f1cc4d76fe2ed6a4795149e",
-   "size": 13342
+   "sha256": "3c03ceeec30ea677ba456512a2efd8b031f0994b03c2f08e4ccaf46b828a7b6e",
+   "size": 14250
   },
   {
    "path": "source/platform/hw_tel_stop.h",
@@ -6623,13 +6668,13 @@
   },
   {
    "path": "source/platform/hw_telemetry.c",
-   "sha256": "7ff503a782f821231800b7d57c51abb26d6b162aa5d325f803842754953fac95",
-   "size": 308703
+   "sha256": "a63fe589220489e412cea42bee73a18406c8d08e864ff24e2ba5238097278a98",
+   "size": 309002
   },
   {
    "path": "source/platform/hw_telemetry.h",
-   "sha256": "0045859f010deafcccbc3a2c27690dd349d337096a5282eef8f32941ea52d61e",
-   "size": 132752
+   "sha256": "201278cfa8ecc6bb54547343891ef8cbcebbde3511bbc9c1af2eba202fc4ee98",
+   "size": 133326
   },
   {
    "path": "source/platform/input.c",
@@ -6688,13 +6733,13 @@
   },
   {
    "path": "source/platform/mem2.c",
-   "sha256": "ffc3a7db0fa5bce6551e70ac25447d8f8646b79a616f28cf4da1cb7ca334046e",
-   "size": 113660
+   "sha256": "88ac5624197a0c2f4ec06db629e21d65b3a8eea88fa01ea91fc3104a6918faa6",
+   "size": 114106
   },
   {
    "path": "source/platform/mem2.h",
-   "sha256": "281e8d153ece593a367152baa1492cda4cbf2b430b8ff527e4314104c6590a47",
-   "size": 51460
+   "sha256": "3e57350eca2785e1d3d974350c632c2128be616a23e8e806b7af9600d7f7f7fa",
+   "size": 51783
   },
   {
    "path": "source/platform/mem2_memdiag.h",
@@ -6728,8 +6773,8 @@
   },
   {
    "path": "source/platform/net_socket.h",
-   "sha256": "6a6d2976f2f5a10b6abdf4fc041449282ecf64067f2d008ddc6764ab031d2fb5",
-   "size": 1749
+   "sha256": "7c013b8946e614c41a2fbb9039f2a430aea7df9da131efdb8827ee499fe5fd26",
+   "size": 2212
   },
   {
    "path": "source/platform/pack_cache.c",
@@ -6763,13 +6808,13 @@
   },
   {
    "path": "source/platform/pc/displaylist.c",
-   "sha256": "79896bcf88a6cbfd780b64ff386db8bd8cc665fa8351bc9f268eaa14bb686a2c",
-   "size": 33871
+   "sha256": "da18b7823ff8bc068fa28309a38a5af9a4e328343982e17892aff8eee5f2eedc",
+   "size": 33938
   },
   {
    "path": "source/platform/pc/gfx.c",
-   "sha256": "059fb72cdd7015b6e9c44c87201e56abbd2d4b66a26518ee44e63e99c5969853",
-   "size": 27593
+   "sha256": "6d9611472c0b6982ca62a7040f669f806e267b3b39888e6e055727fa61e0ba0c",
+   "size": 29080
   },
   {
    "path": "source/platform/pc/heap_stats.h",
@@ -6778,8 +6823,8 @@
   },
   {
    "path": "source/platform/pc/net_socket.c",
-   "sha256": "407c55c68946ec0cdd1a83ea13eb730f1c1ead0ab5a3976aeb08668c99cf8a17",
-   "size": 9446
+   "sha256": "8cb3982f02929d3b404bdf20a77dae50378a2c7d462fab2aeb4a3f13c37eedad",
+   "size": 10635
   },
   {
    "path": "source/platform/pc/texture.c",
@@ -6788,13 +6833,13 @@
   },
   {
    "path": "source/platform/player_skin.c",
-   "sha256": "2a2bb6854fbd6fd6e37ebd84aa9520e0c8b54d0cc381382a7d2b6e1729399949",
-   "size": 4179
+   "sha256": "a0bbd173eb3799ae6e10f0dee9f96a76fba780ae486e0c41b50949515b828a07",
+   "size": 7607
   },
   {
    "path": "source/platform/player_skin.h",
-   "sha256": "ea55b7d5440a53ee9c20b238db95968fdb93b1ece748137c00364ca5d3204fea",
-   "size": 3827
+   "sha256": "96952161fc57e376618b924a15a0de0c8b79bbd9316a45bddcb02804a52eeb41",
+   "size": 4683
   },
   {
    "path": "source/platform/png_write.c",
@@ -6818,8 +6863,8 @@
   },
   {
    "path": "source/platform/remote_capture.c",
-   "sha256": "4a10cef3bf4cc1fbbef9ec7351929ecf45e393bdc7546b20bd51ef183ad7cc1e",
-   "size": 12049
+   "sha256": "a6e7e0ba8fa2da19c86e66e0ea2a49a025451a9d393b8206fd44b2e9a6c7e773",
+   "size": 13015
   },
   {
    "path": "source/platform/remote_capture.h",
@@ -6853,8 +6898,8 @@
   },
   {
    "path": "source/platform/storage_migrate.c",
-   "sha256": "f4b54ace7de58c10997a81b8f5978f6667f82d51571416902a6d0690df6deff1",
-   "size": 123157
+   "sha256": "7a9cbfa13d9499f770b27de4213f676a3f01dc26956606559a04a900b0d2805b",
+   "size": 126229
   },
   {
    "path": "source/platform/storage_migrate.h",
@@ -6898,23 +6943,23 @@
   },
   {
    "path": "source/platform/texture.c",
-   "sha256": "45ac74075054ebeabd59f2389c92b732d66afa63ecf6c8151c9381c96630642c",
-   "size": 152594
+   "sha256": "c602cf329494c420ae3df96c78612b22ea92404be15fe23439af02e2bdd804ba",
+   "size": 170772
   },
   {
    "path": "source/platform/texture.h",
-   "sha256": "a0e4297a4bfe43ec0a8a97e31c5faae265a4d9beddbb7f7f0f6267e432973905",
-   "size": 31547
+   "sha256": "96ce6a87def7217f343644c5a9ac6a2711814b0941ed0e1b2d62fb032aa4faed",
+   "size": 31986
   },
   {
    "path": "source/platform/texture_cache.c",
-   "sha256": "1575aef039b0bc975935f15c211db77a0879a8ade1efd2785196429cca298a27",
-   "size": 28229
+   "sha256": "bb05a6eac4ca914a2e9e3153d5e5f582946c6c8a99fccdb0f3405ce2170e5cbe",
+   "size": 28473
   },
   {
    "path": "source/platform/texture_cache.h",
-   "sha256": "6b90dc80b0ff5e80eb2ab6e58224a4f669b9f163893be6eb6e8a2663f5211225",
-   "size": 5921
+   "sha256": "a85d378a4d809667381a96be0cb74f05196b8092c7883c07dc7b115de668d728",
+   "size": 6074
   },
   {
    "path": "source/platform/texture_decode.c",
@@ -6938,18 +6983,18 @@
   },
   {
    "path": "source/platform/thread.c",
-   "sha256": "f5996a083aab8947bf0712829de3d907d10ecb5c73ea567bcd43fa8e7004078e",
-   "size": 92142
+   "sha256": "ab7049ada4cad11972d8bb6886d4dc4e14e2130c4536506f57920cbac0a35171",
+   "size": 96585
   },
   {
    "path": "source/platform/thread.h",
-   "sha256": "eede7d321cb67991235a69696cc2770e076b4eb89b6ed135c6482d514e391c65",
-   "size": 23708
+   "sha256": "b164b58f3004df2fc05c733b95c9f53fc8c04d50d90e0543773fdbb4a59709b2",
+   "size": 25755
   },
   {
    "path": "source/platform/time.c",
-   "sha256": "51f4c84d14f3a530dc7e06fe7d6c2d8eff017eca76ce4ccbe962bc21ef053618",
-   "size": 3168
+   "sha256": "2ec0dbc319eff8a6ff2cadebcd0624e5a3fa3893a8ddbdf2505b328212b3770f",
+   "size": 3188
   },
   {
    "path": "source/platform/time.h",
@@ -6973,13 +7018,13 @@
   },
   {
    "path": "source/platform/wii/displaylist.c",
-   "sha256": "51a5682640bec7f0bc7f66b3596e0115a03e9c7962c95a2d1068676908fa9988",
-   "size": 50245
+   "sha256": "de2bfea97328657afef606454a5cc5174805896b88338705c5ba5e5d0be52b75",
+   "size": 51528
   },
   {
    "path": "source/platform/wii/gfx.c",
-   "sha256": "a65dea76f2b9dd2f2f9197ca45c633ab62f6b29eb04bf66427e54d02ca34d8b0",
-   "size": 67136
+   "sha256": "9e77944a7b17bffb24a4b3afd460cc3f67dc64668e88a1e40bd17969ab6222b5",
+   "size": 72333
   },
   {
    "path": "source/platform/wii/mem2_heap_validate.h",
@@ -7003,8 +7048,13 @@
   },
   {
    "path": "source/platform/wii/net_socket.c",
-   "sha256": "4ec543cdf131c85163b5dad9c4602484a7073528532dfbcfe101b18e461cb336",
-   "size": 15094
+   "sha256": "ec95fd7f1c3e0a1c0179446cf9285c14f13ef0488bca16393a2d4dd91d2eba43",
+   "size": 15908
+  },
+  {
+   "path": "source/platform/wii/net_socket_trace.h",
+   "sha256": "07fd92b13bd46924a3db30e16028e4b6b49eb16104403bb1688b9697209bb031",
+   "size": 2816
   },
   {
    "path": "source/platform/wii/panic.c",
@@ -7027,14 +7077,24 @@
    "size": 592
   },
   {
+   "path": "source/platform/wii_self_restart.c",
+   "sha256": "c94a589f0fd3d840c84ebae5cc62b965ef8e90f6885ced131e8eb53a767d963c",
+   "size": 19710
+  },
+  {
+   "path": "source/platform/wii_self_restart.h",
+   "sha256": "d687109b1f1ee034f9d23664bf30ac5bd5f77371b253f3f3e686c7139551490f",
+   "size": 4963
+  },
+  {
    "path": "source/profile.h",
    "sha256": "057f1897f7a86bed4da6d1f63bce517e404e8b42a2e5335b48056e68d9217e37",
    "size": 3022
   },
   {
    "path": "source/settle_observer.c",
-   "sha256": "a9f61a4f3c0e8fac1b9eff9384c54f4ffee4373e81aa27f8d41a1b26ffe04893",
-   "size": 44399
+   "sha256": "5bb556408f537c91d32d4de7456495e4ed7c71f50fefef0399e54f317f91a1ab",
+   "size": 44562
   },
   {
    "path": "source/settle_observer.h",
@@ -7053,8 +7113,8 @@
   },
   {
    "path": "source/texturepacks.c",
-   "sha256": "4499296a959f85963da0cc3a4c56f81095e38227c432e909fc3eb422c7df5cbf",
-   "size": 22927
+   "sha256": "66b8568112e286a5b53960028a680335974f2e9ac4832756cf9fff9729e97f44",
+   "size": 23434
   },
   {
    "path": "source/texturepacks.h",
@@ -7073,8 +7133,8 @@
   },
   {
    "path": "source/util.c",
-   "sha256": "b14166ef309dc0a6f595df3ef55e46fd7310e58b81a494c1ebe1403c1823c242",
-   "size": 17520
+   "sha256": "de7a2410a5d65cfaa2a93f6ab41def445e99fb9d190ea9b3160d6272841781c6",
+   "size": 17675
   },
   {
    "path": "source/util.h",
@@ -7083,13 +7143,13 @@
   },
   {
    "path": "source/world.c",
-   "sha256": "3daa522c8246abab68ec828427dfd24e63178e565645c2cd490d71f8e3d4fefb",
-   "size": 157990
+   "sha256": "3559c154f311627c5c3c0fea20bc88cd7a52971eee46e9df5b1a6e8452572b65",
+   "size": 160562
   },
   {
    "path": "source/world.h",
-   "sha256": "87ad88562c5d1677aae593596cad0238d7e5985644e91f0d3a5b76c2d2719815",
-   "size": 37567
+   "sha256": "1c88c4587db515e940f9b5aa85b143a2366eda628ac53a1b60953bdba1cdcbb6",
+   "size": 38120
   },
   {
    "path": "source/world_redraw.c",
@@ -7288,8 +7348,8 @@
   },
   {
    "path": "tests/beta_import_probe.c",
-   "sha256": "f00353fc243d2d5e3e41958c002a57674b05dc63779d809c17210898ac7935d8",
-   "size": 12099
+   "sha256": "21e0781b1622251312dbcf6a5ad88460cc22e8799a361457a525428cc480ed4c",
+   "size": 14057
   },
   {
    "path": "tests/beta_import_thread_pc.c",
@@ -7347,11 +7407,6 @@
    "size": 73004
   },
   {
-   "path": "tests/fixtures/audio_deferred/README.md",
-   "sha256": "e66b78ed28f0f3949519115ed7180b01ca2e4be75e0379d741d0afd2e34973aa",
-   "size": 1272
-  },
-  {
    "path": "tests/fixtures/audio_deferred/cave_mono.ogg",
    "sha256": "96fc79a18b909075d1d3e1d0228340cab119c0e669312717cd298dd6a97dadf2",
    "size": 4458
@@ -7362,9 +7417,9 @@
    "size": 5903
   },
   {
-   "path": "tests/fixtures/beta_import/README.md",
-   "sha256": "88d1e60cdc965693f6a3008e438bb701664a24fc27e999b93e800024ae9d8b82",
-   "size": 3187
+   "path": "tests/fixtures/audio_deferred/README.md",
+   "sha256": "e66b78ed28f0f3949519115ed7180b01ca2e4be75e0379d741d0afd2e34973aa",
+   "size": 1272
   },
   {
    "path": "tests/fixtures/beta_import/east-light.bin",
@@ -7380,6 +7435,11 @@
    "path": "tests/fixtures/beta_import/provenance.json",
    "sha256": "0a7227c9de6287764a2210a8e540f63dee80d76e3387cfd1d0c608c5c811129c",
    "size": 4932
+  },
+  {
+   "path": "tests/fixtures/beta_import/README.md",
+   "sha256": "88d1e60cdc965693f6a3008e438bb701664a24fc27e999b93e800024ae9d8b82",
+   "size": 3187
   },
   {
    "path": "tests/fixtures/beta_import/stored-light.bin",
@@ -7537,11 +7597,6 @@
    "size": 187704
   },
   {
-   "path": "tests/fixtures/mp_walk/README.md",
-   "sha256": "5de7fedd3b7d10f990c1484f55cb85de504837e1ccf18d8d7a16b6d4243bc245",
-   "size": 5923
-  },
-  {
    "path": "tests/fixtures/mp_walk/body_changes.py",
    "sha256": "63a2d10445ef1a9999f3ccc695057df6977a1e183928a8020a138be0fa23d5cd",
    "size": 3578
@@ -7562,6 +7617,11 @@
    "size": 6179
   },
   {
+   "path": "tests/fixtures/mp_walk/README.md",
+   "sha256": "5de7fedd3b7d10f990c1484f55cb85de504837e1ccf18d8d7a16b6d4243bc245",
+   "size": 5923
+  },
+  {
    "path": "tests/fixtures/mp_walk/replay_chain.py",
    "sha256": "edabe313f80075a6207ff4a3c78e3127df82517835c23c25ac88b173a6e10eb0",
    "size": 3072
@@ -7577,14 +7637,14 @@
    "size": 336615
   },
   {
-   "path": "tests/fixtures/mp_walk_fresh/README.md",
-   "sha256": "a9ebb16476bd3b214c922b5e1fe90f3e26c58a4cb345b17db4e17722963eb9e0",
-   "size": 3513
-  },
-  {
    "path": "tests/fixtures/mp_walk_fresh/control.bin",
    "sha256": "33bc1c95f189433b3b366cbca357baab930f7dc274ae59ceadd8dcef8ac10cc2",
    "size": 1905110
+  },
+  {
+   "path": "tests/fixtures/mp_walk_fresh/README.md",
+   "sha256": "a9ebb16476bd3b214c922b5e1fe90f3e26c58a4cb345b17db4e17722963eb9e0",
+   "size": 3513
   },
   {
    "path": "tests/fixtures/mp_walk_fresh/stream.bin",
@@ -7592,14 +7652,14 @@
    "size": 750820
   },
   {
-   "path": "tests/fixtures/music_readahead/README.md",
-   "sha256": "cfb67ef058c9ba439ec3528147cb8f8be447af3755899b61d4bfc6f16ae7ff42",
-   "size": 1714
-  },
-  {
    "path": "tests/fixtures/music_readahead/empty_stereo.ogg",
    "sha256": "1e556552fa7983cd23ec006c2cc6a2b17ead67cd005e407fb002b91af89de589",
    "size": 4029
+  },
+  {
+   "path": "tests/fixtures/music_readahead/README.md",
+   "sha256": "cfb67ef058c9ba439ec3528147cb8f8be447af3755899b61d4bfc6f16ae7ff42",
+   "size": 1714
   },
   {
    "path": "tests/fixtures/music_readahead/stream_stereo_12s.ogg",
@@ -7615,11 +7675,6 @@
    "path": "tests/fixtures/p03_wii_save_bytes.h",
    "sha256": "b5782ab2c6dda1739e82a8946636ed33ad3df3793a6929b43eb045b7a81d3e9b",
    "size": 347706
-  },
-  {
-   "path": "tests/fixtures/pickup_reload/README.md",
-   "sha256": "9566a806a464ad5355999b8e2e8b2c60e700a6feecd9563d4255c84d2e5c485c",
-   "size": 2481
   },
   {
    "path": "tests/fixtures/pickup_reload/cut_dirty.ndjson",
@@ -7657,6 +7712,11 @@
    "size": 5191
   },
   {
+   "path": "tests/fixtures/pickup_reload/README.md",
+   "sha256": "9566a806a464ad5355999b8e2e8b2c60e700a6feecd9563d4255c84d2e5c485c",
+   "size": 2481
+  },
+  {
    "path": "tests/fixtures/pickup_reload/reload_dup.ndjson",
    "sha256": "492a78e29e7fc36bd74be30357c1c6a1696b324793bacdf5220e267716547c51",
    "size": 2221
@@ -7680,6 +7740,11 @@
    "path": "tests/fixtures/pickup_reload/reload_wrong_world.ndjson",
    "sha256": "6869d81ba3574828cff39ed3087077277dcb975f7a45ca568c4c97943150c809",
    "size": 2220
+  },
+  {
+   "path": "tests/fixtures/portal_return/r5_b16_gap_dims1.thin.ndjson",
+   "sha256": "b4fde9550fa4b732d6ca65f7ee0173d05a46b24c03395ab4dcd0f76ba4c65229",
+   "size": 171548
   },
   {
    "path": "tests/fixtures/ref_heartbeat_de7dd71_tick200.h",
@@ -8017,21 +8082,6 @@
    "size": 24238
   },
   {
-   "path": "tests/fixtures/robotfix_b4/B4-BINARY.json",
-   "sha256": "0dd644a1c2d7742cb55b299afe3f991eb354a633641fc0f82c3a6771d7da6ef9",
-   "size": 458
-  },
-  {
-   "path": "tests/fixtures/robotfix_b4/PROVENANCE.json",
-   "sha256": "7192063c6d3478512d977bcb67c045482e25cdb375456bfdc66092759e25a11f",
-   "size": 24522
-  },
-  {
-   "path": "tests/fixtures/robotfix_b4/README.md",
-   "sha256": "13dd79436c6b03039b51e0aaffccc710e398cb0af1147a751d9da97f6c795372",
-   "size": 3159
-  },
-  {
    "path": "tests/fixtures/robotfix_b4/arguments/s2-tps0.args",
    "sha256": "2309424ba7fa6db318d785a89893d69bb2141c7957ae6c7d367bf17b8ba8a738",
    "size": 431
@@ -8050,6 +8100,11 @@
    "path": "tests/fixtures/robotfix_b4/arguments/s3-tps1.args",
    "sha256": "591fc75f73da5d00000a34cfada88a2635bdb662e1774b9c2113e4619f85ec6b",
    "size": 474
+  },
+  {
+   "path": "tests/fixtures/robotfix_b4/B4-BINARY.json",
+   "sha256": "0dd644a1c2d7742cb55b299afe3f991eb354a633641fc0f82c3a6771d7da6ef9",
+   "size": 458
   },
   {
    "path": "tests/fixtures/robotfix_b4/b4_r7-run.log",
@@ -8092,11 +8147,6 @@
    "size": 334556
   },
   {
-   "path": "tests/fixtures/robotfix_b4/b4_s4_actions2-run.log",
-   "sha256": "6179cdc626e6b7f3aecc83f3a08467d3a5fd7847d7e132da56ac8cc444569036",
-   "size": 67156
-  },
-  {
    "path": "tests/fixtures/robotfix_b4/b4_s4_actions2/FAIL.json",
    "sha256": "10392a30622bed4a322fe6b36d9cdfe82b4bbf4d836fc5f148d09a704d1c800b",
    "size": 291794
@@ -8115,6 +8165,11 @@
    "path": "tests/fixtures/robotfix_b4/b4_s4_actions2/telemetry.ndjson.gz",
    "sha256": "e1833710561c49f604723a4a1ae9db95688555baee2a7c0a53507a73b294ccfd",
    "size": 338407
+  },
+  {
+   "path": "tests/fixtures/robotfix_b4/b4_s4_actions2-run.log",
+   "sha256": "6179cdc626e6b7f3aecc83f3a08467d3a5fd7847d7e132da56ac8cc444569036",
+   "size": 67156
   },
   {
    "path": "tests/fixtures/robotfix_b4/b4_s4_n0/FAIL.json",
@@ -8232,6 +8287,11 @@
    "size": 1661
   },
   {
+   "path": "tests/fixtures/robotfix_b4/PROVENANCE.json",
+   "sha256": "7192063c6d3478512d977bcb67c045482e25cdb375456bfdc66092759e25a11f",
+   "size": 24522
+  },
+  {
    "path": "tests/fixtures/robotfix_b4/r7/fixture.json",
    "sha256": "4cd54ff9d30cc5e6d10e7195f5af55d7b62126ec376a828b532951595bf68bc4",
    "size": 2167
@@ -8265,6 +8325,11 @@
    "path": "tests/fixtures/robotfix_b4/r7/source/region/r.0.0.mcr",
    "sha256": "f22cf26abf903fa14d7d416e27fff60d316eedecdcb87417d0a24d83145c8d0d",
    "size": 24576
+  },
+  {
+   "path": "tests/fixtures/robotfix_b4/README.md",
+   "sha256": "13dd79436c6b03039b51e0aaffccc710e398cb0af1147a751d9da97f6c795372",
+   "size": 3159
   },
   {
    "path": "tests/fixtures/robotfix_b4/rebind-current.json",
@@ -8302,11 +8367,6 @@
    "size": 4893
   },
   {
-   "path": "tests/fixtures/soakdim/README.json",
-   "sha256": "f1ee7a85c43d3c51fce1a1eaf0f1ef7b3bcc1dd48906a8e1ee39f712557b5a88",
-   "size": 986
-  },
-  {
    "path": "tests/fixtures/soakdim/b39_s3_beats.ndjson",
    "sha256": "becf267c2514acd6f3325b44469ad759879c7e61cf098ebc60dd7e5c901e6a7d",
    "size": 397666
@@ -8322,9 +8382,9 @@
    "size": 396347
   },
   {
-   "path": "tests/fixtures/sort2_native/README.md",
-   "sha256": "4552e11da1a27a6739793c00537e0fd8430b108a854100fd1125d86363cddf27",
-   "size": 3102
+   "path": "tests/fixtures/soakdim/README.json",
+   "sha256": "f1ee7a85c43d3c51fce1a1eaf0f1ef7b3bcc1dd48906a8e1ee39f712557b5a88",
+   "size": 986
   },
   {
    "path": "tests/fixtures/sort2_native/edited/level.dat",
@@ -8355,6 +8415,11 @@
    "path": "tests/fixtures/sort2_native/generate.c",
    "sha256": "a0e7e07c74bf8537ec2ad8d39525de71707ef2406d5ac1535da9c3a99fddacf6",
    "size": 3762
+  },
+  {
+   "path": "tests/fixtures/sort2_native/README.md",
+   "sha256": "4552e11da1a27a6739793c00537e0fd8430b108a854100fd1125d86363cddf27",
+   "size": 3102
   },
   {
    "path": "tests/fixtures/sort2_native/world/level.dat",
@@ -8407,14 +8472,14 @@
    "size": 9534
   },
   {
-   "path": "tests/fixtures/split_portal_quit/README.md",
-   "sha256": "2cf862916cf26c58ed795f32e3e6ed84a67b93592cd171b8f42ea9a8b53e3bf3",
-   "size": 422
-  },
-  {
    "path": "tests/fixtures/split_portal_quit/p6_s4b-markers.ndjson",
    "sha256": "e59e6219f2213e76066beec597116ced54f08433daa8f458b8326933bb015cb6",
    "size": 2681
+  },
+  {
+   "path": "tests/fixtures/split_portal_quit/README.md",
+   "sha256": "2cf862916cf26c58ed795f32e3e6ed84a67b93592cd171b8f42ea9a8b53e3bf3",
+   "size": 422
   },
   {
    "path": "tests/fixtures/startup_credits/card1-text.png",
@@ -8597,144 +8662,144 @@
    "size": 1064938
   },
   {
+   "path": "tests/golden/sort_container/compact-classic-blocked.txt",
+   "sha256": "c20b1a66810c66cb41a596b3af9308351b05a8f4c2e45a8f44e658973dd74c5e",
+   "size": 49696
+  },
+  {
+   "path": "tests/golden/sort_container/compact-classic-header.txt",
+   "sha256": "1b3903f566cb41e4b5d65a84629ec9c828a55a3cf5b6218cf83b36aa9399504c",
+   "size": 26190
+  },
+  {
+   "path": "tests/golden/sort_container/compact-classic-menu.txt",
+   "sha256": "58dfc27ba444a4d42734e6cfe435569951bc92dab6591faeed0a89ae654daccb",
+   "size": 44849
+  },
+  {
+   "path": "tests/golden/sort_container/compact-gamecube-blocked.txt",
+   "sha256": "585b69aa0a47dc75a87ca749e0fbbf589cf613f7287e54d5655c077faa252aa5",
+   "size": 49720
+  },
+  {
+   "path": "tests/golden/sort_container/compact-gamecube-header.txt",
+   "sha256": "40c10e656c5be30bdba3cf354753d8294fe24b0cadd71c9c8521e933a20e8b5d",
+   "size": 26198
+  },
+  {
+   "path": "tests/golden/sort_container/compact-gamecube-menu.txt",
+   "sha256": "69d983e5fd061b0dfb6e0c63355d0ba6d00370e42aa901a6149d79b818394083",
+   "size": 44861
+  },
+  {
+   "path": "tests/golden/sort_container/compact-wiimote-blocked.txt",
+   "sha256": "96267cf1d6a30e5d348edb68fb519a1688ca73d3c247771d1ce931e009caed6c",
+   "size": 49662
+  },
+  {
+   "path": "tests/golden/sort_container/compact-wiimote-header.txt",
+   "sha256": "c18c9d668d2eb9914b6ccbf5a633e1e590d6cae9080cfec183009a7c7a97eed1",
+   "size": 26158
+  },
+  {
+   "path": "tests/golden/sort_container/compact-wiimote-menu.txt",
+   "sha256": "94b0a0f4b679080a77f99b769f874c56f164b9b15149ffdf1f7aefad1d8f9946",
+   "size": 44807
+  },
+  {
+   "path": "tests/golden/sort_container/large-classic-blocked.txt",
+   "sha256": "a389efa21f24164c3412bf8fc66b22e77aaea74341a801c9e451c83dcd9d5141",
+   "size": 53455
+  },
+  {
+   "path": "tests/golden/sort_container/large-classic-header.txt",
+   "sha256": "07086387fc5d70eb4474bba7c05d7e85c342204c747ff3ae9c58a5c38371e19e",
+   "size": 33008
+  },
+  {
+   "path": "tests/golden/sort_container/large-classic-menu.txt",
+   "sha256": "08a4bd8d2f27755164b579b40bf6e069fc80c93364b0608f598be32800f2c2ef",
+   "size": 51875
+  },
+  {
+   "path": "tests/golden/sort_container/large-gamecube-blocked.txt",
+   "sha256": "cf17fee69782bac526f71d1f17508c1cd6f6e0e31d6839fa8b60a68a2a6481db",
+   "size": 53495
+  },
+  {
+   "path": "tests/golden/sort_container/large-gamecube-header.txt",
+   "sha256": "daabb74bf7effe1adce529e4a428d8a68d6fd63d33d8947659dee11c131b1de2",
+   "size": 33032
+  },
+  {
+   "path": "tests/golden/sort_container/large-gamecube-menu.txt",
+   "sha256": "1d61822d964f9037dec5c674fc0c2bf3dc19b01b63b564284b87389e45f5c7a6",
+   "size": 51903
+  },
+  {
+   "path": "tests/golden/sort_container/large-wiimote-blocked.txt",
+   "sha256": "d305c70eb343659cb5a5615418375625aae1dfdd2c4cdeb83ca78dcf72f0b42a",
+   "size": 53413
+  },
+  {
+   "path": "tests/golden/sort_container/large-wiimote-header.txt",
+   "sha256": "6aa19bcc06f7f06bef084c0ebde9d63599b03c6d88bc72ab89bf0438351221d2",
+   "size": 32968
+  },
+  {
+   "path": "tests/golden/sort_container/large-wiimote-menu.txt",
+   "sha256": "78c0904ec0a7997dae71e7cdebee1b6d28a2fdaf26ed04026e1ba5ca13c7db50",
+   "size": 51825
+  },
+  {
    "path": "tests/golden/sort_container/README.md",
    "sha256": "8f451e19396e513490e4442ac2434ebe012ab35be43bd052c2a946f546e61754",
    "size": 1476
   },
   {
-   "path": "tests/golden/sort_container/compact-classic-blocked.txt",
-   "sha256": "8da1f9850c2919be46ad717692221deff8ecb38bac20969e81af91045b0d1b56",
-   "size": 29371
-  },
-  {
-   "path": "tests/golden/sort_container/compact-classic-header.txt",
-   "sha256": "435200fceebfa6f587694a80838b1c3b819b9e080c6d0fb59f344a30cddc1229",
-   "size": 25222
-  },
-  {
-   "path": "tests/golden/sort_container/compact-classic-menu.txt",
-   "sha256": "435200fceebfa6f587694a80838b1c3b819b9e080c6d0fb59f344a30cddc1229",
-   "size": 25222
-  },
-  {
-   "path": "tests/golden/sort_container/compact-gamecube-blocked.txt",
-   "sha256": "b28cee7a1f293ced7f0a07dad7efd5be8eea8b6b6d883198fcf6d516e0b97a51",
-   "size": 29391
-  },
-  {
-   "path": "tests/golden/sort_container/compact-gamecube-header.txt",
-   "sha256": "164229ed85d47d1a45d9f5a9d5aea48e20020772442d64a12157022240d2068b",
-   "size": 25230
-  },
-  {
-   "path": "tests/golden/sort_container/compact-gamecube-menu.txt",
-   "sha256": "164229ed85d47d1a45d9f5a9d5aea48e20020772442d64a12157022240d2068b",
-   "size": 25230
-  },
-  {
-   "path": "tests/golden/sort_container/compact-wiimote-blocked.txt",
-   "sha256": "893bd1278a600387c5d14b4670238e024781a4c5b36b4bde8f3d0db6385fd0c2",
-   "size": 29347
-  },
-  {
-   "path": "tests/golden/sort_container/compact-wiimote-header.txt",
-   "sha256": "c980998e030dceaf0555e041d3705e9495ad7af62694baa737955f37dc1b2970",
-   "size": 25190
-  },
-  {
-   "path": "tests/golden/sort_container/compact-wiimote-menu.txt",
-   "sha256": "c980998e030dceaf0555e041d3705e9495ad7af62694baa737955f37dc1b2970",
-   "size": 25190
-  },
-  {
-   "path": "tests/golden/sort_container/large-classic-blocked.txt",
-   "sha256": "8235cd5510d69e80386b466011e5049afc5bb2ba80a3acd7d1f75f4b823805ca",
-   "size": 32917
-  },
-  {
-   "path": "tests/golden/sort_container/large-classic-header.txt",
-   "sha256": "8b41cdbe17a9abff5b705a0352ef19f6959d4a70ea9dbf727ecc22832c568cc1",
-   "size": 32040
-  },
-  {
-   "path": "tests/golden/sort_container/large-classic-menu.txt",
-   "sha256": "8b41cdbe17a9abff5b705a0352ef19f6959d4a70ea9dbf727ecc22832c568cc1",
-   "size": 32040
-  },
-  {
-   "path": "tests/golden/sort_container/large-gamecube-blocked.txt",
-   "sha256": "b66c110caed2c4b98cfcaecbc753bd3f8e00d8bac171a550028b86f325cd9999",
-   "size": 32953
-  },
-  {
-   "path": "tests/golden/sort_container/large-gamecube-header.txt",
-   "sha256": "ad59e249d9255566740af8d4f490992d3381a5d041c3e9319c50d7d8d3a76cb7",
-   "size": 32064
-  },
-  {
-   "path": "tests/golden/sort_container/large-gamecube-menu.txt",
-   "sha256": "ad59e249d9255566740af8d4f490992d3381a5d041c3e9319c50d7d8d3a76cb7",
-   "size": 32064
-  },
-  {
-   "path": "tests/golden/sort_container/large-wiimote-blocked.txt",
-   "sha256": "e90aece2b4a8afc1cfafe6df08448bc6a41e07d30d375f7ea383a84b53e39924",
-   "size": 32885
-  },
-  {
-   "path": "tests/golden/sort_container/large-wiimote-header.txt",
-   "sha256": "3eb5f9e0fb32a8c8be644e363c73b280b10cb38b8aa49724bc6ac2dd5e10bb9b",
-   "size": 32000
-  },
-  {
-   "path": "tests/golden/sort_container/large-wiimote-menu.txt",
-   "sha256": "3eb5f9e0fb32a8c8be644e363c73b280b10cb38b8aa49724bc6ac2dd5e10bb9b",
-   "size": 32000
-  },
-  {
    "path": "tests/golden/sort_container/single-classic-blocked.txt",
-   "sha256": "06d30f02fc337e325076f1531e037d633f48cff6986aa987f9157a307b062629",
-   "size": 26085
+   "sha256": "44f52d8e49bfca4b1806c1a98b51331db5d5591396b74af6df103f7ff1ff0b67",
+   "size": 46623
   },
   {
    "path": "tests/golden/sort_container/single-classic-header.txt",
-   "sha256": "2d3435a5e79d7011c5f300bc4afb91176ca91da9bc524ba49c3a39879a5a48b9",
-   "size": 25764
+   "sha256": "286a72a56000734df572beda322d35d799d691f137c0c25d85bc6a053726f815",
+   "size": 26732
   },
   {
    "path": "tests/golden/sort_container/single-classic-menu.txt",
-   "sha256": "2d3435a5e79d7011c5f300bc4afb91176ca91da9bc524ba49c3a39879a5a48b9",
-   "size": 25764
+   "sha256": "3476fb33acfac822617abbb7e6dd8dade2598d05ce04e1c1e97ad7a9890414c9",
+   "size": 45603
   },
   {
    "path": "tests/golden/sort_container/single-gamecube-blocked.txt",
-   "sha256": "8eb548109470d143363e9614b9d84a4f0cbd406431b87ecf52e92202ee3e4295",
-   "size": 26109
+   "sha256": "ff41aa22f2443afdbf4f832eeb53e95a4b49c6fc38b2d31331ed18b5211a8b6e",
+   "size": 46651
   },
   {
    "path": "tests/golden/sort_container/single-gamecube-header.txt",
-   "sha256": "6f96ec5ba080956daed9be3747a7f12309815bc77d9bfa9f37698d29d9be577b",
-   "size": 25776
+   "sha256": "f744e1e8c11281474dd093d8d0c962ce53c9000bd38dc837f03ef0181fa93267",
+   "size": 26744
   },
   {
    "path": "tests/golden/sort_container/single-gamecube-menu.txt",
-   "sha256": "6f96ec5ba080956daed9be3747a7f12309815bc77d9bfa9f37698d29d9be577b",
-   "size": 25776
+   "sha256": "373222112bb6f10d00807a2c98336e6f65d1bbcb21ef9cfe08d20a2bf3b70200",
+   "size": 45619
   },
   {
    "path": "tests/golden/sort_container/single-wiimote-blocked.txt",
-   "sha256": "bbd0f7766ad28545b4f7192dda946efe9507155c063874dcc97f72df9e745a03",
-   "size": 26053
+   "sha256": "a3a89bce7d539a7a834f23d2c3a01d620f2b9841e635b737d4ba9ce4d693a330",
+   "size": 46581
   },
   {
    "path": "tests/golden/sort_container/single-wiimote-header.txt",
-   "sha256": "d3f8a41ea267214e7c58c7ce930882dcfda122650ac95a85ac4ef9fd022a5578",
-   "size": 25724
+   "sha256": "15e935f62ae392cb4f15fce4f4f69702cca3c78dc045f53530f52d4c75ae07c7",
+   "size": 26692
   },
   {
    "path": "tests/golden/sort_container/single-wiimote-menu.txt",
-   "sha256": "d3f8a41ea267214e7c58c7ce930882dcfda122650ac95a85ac4ef9fd022a5578",
-   "size": 25724
+   "sha256": "e125ee13c680c556fadce440933db96219555a040e374285c0c31487fa3c96b6",
+   "size": 45553
   },
   {
    "path": "tests/mp_fill_attribution.inc",
@@ -8928,8 +8993,8 @@
   },
   {
    "path": "tests/support/frontend_screen_rig.h",
-   "sha256": "88b8bb0e540a9a1c7cd9ec636b5f860ec5bcdbc842730252f5fe404d1cd0e25e",
-   "size": 38224
+   "sha256": "573b95f9749f112a060050ccc4491862dec5a1c66b88b0b7d988cf7831840f55",
+   "size": 38471
   },
   {
    "path": "tests/support/g9_frozen_flood.h",
@@ -8943,8 +9008,8 @@
   },
   {
    "path": "tests/support/gx_finalize/gccore.h",
-   "sha256": "53e6b1e466ba80bcdfdbe8f254bd94a58f2ddd0fbcb574e37c4df4951d1243ba",
-   "size": 979
+   "sha256": "8c27661a6415c82cb18080a6c087c23b28029758a1cf2bd45bd960be253927bd",
+   "size": 1021
   },
   {
    "path": "tests/support/gx_finalize/wii_names.h",
@@ -8958,18 +9023,8 @@
   },
   {
    "path": "tests/support/level_archive_io_stub.c",
-   "sha256": "c079927c023766369d7a46e2a0abc8fc001c85c5aee2f7f6f973d54f28da8ba0",
-   "size": 1045
-  },
-  {
-   "path": "tests/support/libogc_heap/LICENSE",
-   "sha256": "386b57f32d87ed0c3a04ef54ad8a43c8b307d6a72ce5339fdce1c2957640c29c",
-   "size": 2550
-  },
-  {
-   "path": "tests/support/libogc_heap/README.md",
-   "sha256": "79b16de857edf0e0fa8906ae6df9af421e9024dcd84fa7d585574405067d7597",
-   "size": 10000
+   "sha256": "0b03d3c67be1789054d2390fa6475c67c4c70ccf95b330d18164c5f28c6538ac",
+   "size": 1414
   },
   {
    "path": "tests/support/libogc_heap/churn.h",
@@ -8987,9 +9042,19 @@
    "size": 2416
   },
   {
+   "path": "tests/support/libogc_heap/LICENSE",
+   "sha256": "386b57f32d87ed0c3a04ef54ad8a43c8b307d6a72ce5339fdce1c2957640c29c",
+   "size": 2550
+  },
+  {
    "path": "tests/support/libogc_heap/lwp_heap.c.inc",
    "sha256": "482f517a564e559710dc070825722035cd80999edb5bbd14708c4339157b66ff",
    "size": 5108
+  },
+  {
+   "path": "tests/support/libogc_heap/README.md",
+   "sha256": "79b16de857edf0e0fa8906ae6df9af421e9024dcd84fa7d585574405067d7597",
+   "size": 10000
   },
   {
    "path": "tests/support/libogc_heap/series.h",
@@ -9063,8 +9128,8 @@
   },
   {
    "path": "tests/support/owner_swap_harness.h",
-   "sha256": "4dc5860b9774743e7ec3e31e21d2c9debd46f09c657432bd8f5269ab0deb6d09",
-   "size": 13473
+   "sha256": "8f695b9f5688b6bf39704503d7ad929e4a49758d8717e99c7c551b5422e63268",
+   "size": 13772
   },
   {
    "path": "tests/support/p04_sdk/dirent.h",
@@ -9263,8 +9328,8 @@
   },
   {
    "path": "tests/test_a2_guest_adapter.c",
-   "sha256": "87c62979ca90118b82cd3bc39037ebe5c4a76048ab690502e14cb79e9c380948",
-   "size": 35586
+   "sha256": "a7ee19ba25f4ff737274bd83d5643471f8409cea528ec492e387d9837ad43d33",
+   "size": 36712
   },
   {
    "path": "tests/test_a2_journal_refusal.c",
@@ -9308,8 +9373,8 @@
   },
   {
    "path": "tests/test_a2_transfer_transaction.c",
-   "sha256": "b4341463114fd81b8a309d5d3562d2b850875d1eaac25f6f9e5a93e2102df4ce",
-   "size": 236516
+   "sha256": "5351db2db9143719b816687f24be000404c529cac6beb61d500e34edb8ed257f",
+   "size": 319790
   },
   {
    "path": "tests/test_a2e_entity_generation.c",
@@ -9345,6 +9410,11 @@
    "path": "tests/test_achievements_api.c",
    "sha256": "f20dfcb211f52318d2e46d4388dc8bab4f6c21d9286c362121413240f89ced49",
    "size": 21879
+  },
+  {
+   "path": "tests/test_achievements_async_save.c",
+   "sha256": "bafe0f095eb5aecfc5407728d4b2d9ff1c791f50d853effaee05e7312f8b17f1",
+   "size": 4737
   },
   {
    "path": "tests/test_achievements_ckpt_background.c",
@@ -9428,8 +9498,8 @@
   },
   {
    "path": "tests/test_analyze_tps_walk.py",
-   "sha256": "bf9ab37316dc36feabda0fc5dcc85e9fe84a3012235d24b9bbe1230085c885a2",
-   "size": 19062
+   "sha256": "e4ab9c364a43c5c5db4360a23e9d640036db71f7d50501666feb1a9643300bfc",
+   "size": 19149
   },
   {
    "path": "tests/test_anchor_measurement_clock.py",
@@ -9563,13 +9633,28 @@
   },
   {
    "path": "tests/test_audio_pack_cache.c",
-   "sha256": "e6ea0b8d6f9c7259778cc119c57a84cf80cb0a39ef1425badf3aafabd0071ab6",
-   "size": 23554
+   "sha256": "e31a796a87c122b057268d4f46787d18e82bc855977c3c7cec15455a0e070554",
+   "size": 23655
   },
   {
    "path": "tests/test_audio_registry_priority.c",
    "sha256": "c3843c91de74adfc9a04d14a069dbb98c127d721e1abee30aeba241bd4acbd76",
    "size": 25621
+  },
+  {
+   "path": "tests/test_audit_1207_fixes.c",
+   "sha256": "53cebcc08b3692cd5b1fcbc899426fc969bab2141847d1bf5bf851d6680a4c17",
+   "size": 18955
+  },
+  {
+   "path": "tests/test_audit_1207_tools.py",
+   "sha256": "9884540abd048f1ffdb8c6100f66203f52be53c08c4edf24b1991f79c325393f",
+   "size": 8357
+  },
+  {
+   "path": "tests/test_audit_1207_transfer_drain.c",
+   "sha256": "e3ef5e2afc8ef1c401e02ff1e5a89e6e6268da75cdf874a1363ccbc4bb510bff",
+   "size": 3733
   },
   {
    "path": "tests/test_autoload_sentinel_env.c",
@@ -9648,8 +9733,8 @@
   },
   {
    "path": "tests/test_b2_a2t_admission.c",
-   "sha256": "2a190590e4bad97ca6a73a430f71e8924f88f90b4cdb179ece4b63952a3685cb",
-   "size": 61175
+   "sha256": "752008c31dc8dac241a0713950b34634f3ccf9085a5c1e900d2b383ca4110028",
+   "size": 72513
   },
   {
    "path": "tests/test_b2_a2t_client.c",
@@ -9658,8 +9743,8 @@
   },
   {
    "path": "tests/test_b2_frame_worlds.c",
-   "sha256": "031b922fcce2bef9413983784368e7fcfcd7b9ff861a1abf2c2ae538149185db",
-   "size": 32012
+   "sha256": "fb7cc0761a7c55bedeb643ceb00dbcef4ba6bc361a281e195fb8669512c0cdde",
+   "size": 38444
   },
   {
    "path": "tests/test_b2_gates.c",
@@ -9678,8 +9763,8 @@
   },
   {
    "path": "tests/test_b2_world_payloads.c",
-   "sha256": "c2ec30719ea9b597ef18383fe1e4f4366cff8218c842107eb4f0dd78ccd2d9a3",
-   "size": 30329
+   "sha256": "9801c874824a6e66d44477dfd960649de7b058e6391c8d4790ff5db1196e6b08",
+   "size": 31592
   },
   {
    "path": "tests/test_backdrop_bake.c",
@@ -9718,13 +9803,13 @@
   },
   {
    "path": "tests/test_beta_import.c",
-   "sha256": "476a4d9e8e794ad60efc2b2bdef10e87962f2fd53841a4497a036e7d8ba0a355",
-   "size": 26759
+   "sha256": "a1ffb2c0095453200cbf183c6de9ee704728ca9c6f597e8be7a265a3d85b6656",
+   "size": 26750
   },
   {
    "path": "tests/test_beta_import.py",
-   "sha256": "cba34909b4f6d7d391f937c71fa9527bc984ab703e305319a6c780276b82209e",
-   "size": 23264
+   "sha256": "48cf0f6d07378385b015238ba01e329ba22c69f79d9ccfbb53cf606e342ce680",
+   "size": 25910
   },
   {
    "path": "tests/test_beta_import_jar_blur.c",
@@ -9753,7 +9838,7 @@
   },
   {
    "path": "tests/test_beta_import_season.c",
-   "sha256": "800f2cbb7922dc7991c5c2eb21ab9ee6405e31b8975b59a4b3a5c9fa05f79c1d",
+   "sha256": "2051cef13f9710285b4371bd717825b1592d4fd6fa3ebf421b90c0f790bbde79",
    "size": 61580
   },
   {
@@ -9793,8 +9878,8 @@
   },
   {
    "path": "tests/test_biped_render_pose.py",
-   "sha256": "a5ce5d43e320e5f55ef9bd558c9f9799fcfab8fdc50a917bd4e9a135681250cd",
-   "size": 5655
+   "sha256": "09a59ec95fc7d0ad35c3d8b3b2edb2a78f8b0c2674a319d5f73234e27b34e972",
+   "size": 5709
   },
   {
    "path": "tests/test_block_behavior_parity.c",
@@ -9875,6 +9960,11 @@
    "path": "tests/test_bucket_liquid_local.c",
    "sha256": "1056a95415a33ed80b23af0d3b4da4479d4bff165f41b4f9ad511f9ce63ebbab",
    "size": 13978
+  },
+  {
+   "path": "tests/test_bugfixes_1206.c",
+   "sha256": "43c24bb4b548f442d41352847f2dcc3aa758dddb8bcfe2358d7242ede3d3036a",
+   "size": 8502
   },
   {
    "path": "tests/test_build_gate_deps.py",
@@ -9988,13 +10078,13 @@
   },
   {
    "path": "tests/test_checkpoint_order.c",
-   "sha256": "71924cbd3c6c96c969ae6d8e3c152e12eaaa259941a257f27d16500575e1e339",
-   "size": 178723
+   "sha256": "dd24778ff57c184a0f8d8eab5db1a41249e4bc03954fe2bf101822dd5b45a0ca",
+   "size": 185351
   },
   {
    "path": "tests/test_chest_back_sound.c",
-   "sha256": "eddaf236842bf035aaafc7d9349a12b8f8ddab5569ae947ce29a850127478416",
-   "size": 8205
+   "sha256": "70a9d7a896b3587fbb38a508669b101efd0b196b393bcffd14d1e6ccea118fea",
+   "size": 9074
   },
   {
    "path": "tests/test_chest_break_scatter.c",
@@ -10077,6 +10167,11 @@
    "size": 7654
   },
   {
+   "path": "tests/test_clean_export_retry.py",
+   "sha256": "8434a06e01ee434f79218f1572583be85cd1e8daa4dbbf1fe08db39d123fbbd4",
+   "size": 6297
+  },
+  {
    "path": "tests/test_client_context_route.c",
    "sha256": "39b3ca7c98de283509e28819d01eb580a36ff2b3574e9921ff43edab043cda2d",
    "size": 2917
@@ -10122,6 +10217,11 @@
    "size": 9690
   },
   {
+   "path": "tests/test_cmake_test_inventory.py",
+   "sha256": "2b611daee9beaa7c4cb04a57f70becafb6a7dceca2536845ede4e270a9b6a7bb",
+   "size": 26232
+  },
+  {
    "path": "tests/test_cnbt_arrays.c",
    "sha256": "ec931945b93e31abf9fb14ee8be4c1a36c2e022e3791b0885f857755a700a229",
    "size": 4188
@@ -10140,6 +10240,11 @@
    "path": "tests/test_collect_staged_validator.py",
    "sha256": "8d930d0d4fcb3a6023d54bfa8883eaec2eeba768e08f0274ea6cb5e9fac212af",
    "size": 9155
+  },
+  {
+   "path": "tests/test_collector_honesty.py",
+   "sha256": "3c9279fbf78cd1217a63cb9811617143e3a747f6378901b1dacefc18811a1854",
+   "size": 9364
   },
   {
    "path": "tests/test_column_dedup_lifetime.c",
@@ -10278,8 +10383,8 @@
   },
   {
    "path": "tests/test_creative_mode_env.c",
-   "sha256": "4f0b023148b13dfbbeb139716fb1144cee3ce46e50b717a6cff0c441dbb98099",
-   "size": 7220
+   "sha256": "5f5bf41637abd8155496570eb9d07bf239d314bbc8420e25e997352246e04892",
+   "size": 26561
   },
   {
    "path": "tests/test_creative_no_drops.c",
@@ -10288,8 +10393,8 @@
   },
   {
    "path": "tests/test_creative_picker.c",
-   "sha256": "032b21bfd445f6c0f526993e30f55d17af8c278fa89ed73bda3377c81d2bed3f",
-   "size": 26207
+   "sha256": "1fd9f0f759d186b1e85c94b543a3bc66efd58081c4dec4986d074d5857f6ae08",
+   "size": 27698
   },
   {
    "path": "tests/test_creeper_charged_explosion.c",
@@ -10452,6 +10557,11 @@
    "size": 22907
   },
   {
+   "path": "tests/test_displaylist_s8_equiv.c",
+   "sha256": "c3d8125c6a3888a4885d573a2c8baaf17c8bc7ee33699243db9e409bbe97aacf",
+   "size": 15405
+  },
+  {
    "path": "tests/test_displaylist_spill_exact.c",
    "sha256": "3d52cffa9d42f775c56000e31c61ef1e253a70ea57e5af95e552f02b6866ebe2",
    "size": 13528
@@ -10522,6 +10632,11 @@
    "size": 7833
   },
   {
+   "path": "tests/test_dye_icon_capture.c",
+   "sha256": "5246d61505bba77e5d62703d78304e1a114e5cc11f0db082d0175a7eb1d2a2f0",
+   "size": 2247
+  },
+  {
    "path": "tests/test_dying_red_tint.c",
    "sha256": "483d122a848c2c88c311f6ece237111ab112809c59acc1e8d8a3670c060cbd59",
    "size": 5517
@@ -10543,8 +10658,8 @@
   },
   {
    "path": "tests/test_ea_woodcut_pack.py",
-   "sha256": "dc6352701fb14083113b507a522a893446c63439687ad2ccf5bf06fb4765c35c",
-   "size": 36867
+   "sha256": "2790d750f2af855542bb9f8053323856b985106f7832ff0675bff4fd5c02e03c",
+   "size": 37849
   },
   {
    "path": "tests/test_egg_zombie_item.c",
@@ -10568,8 +10683,8 @@
   },
   {
    "path": "tests/test_entity_box_uv.c",
-   "sha256": "04e9eb7cd18a40a89843b4e377bb278aa096a2e30f51b6088cea447ab99e4787",
-   "size": 13105
+   "sha256": "ba0e4766ad0055b8aa2264b55125d293898895de0f791be9f67894590c4e9418",
+   "size": 18461
   },
   {
    "path": "tests/test_entity_direct_colour_bracket.c",
@@ -10743,8 +10858,8 @@
   },
   {
    "path": "tests/test_far_storage_equiv.c",
-   "sha256": "665a9ae6816bce91306213d9c57bd151acc0cbcffddcdbd4e261f8c8ab5c90ee",
-   "size": 22999
+   "sha256": "2e51afdca978ad554f1659e03b1064dc95f2f48e4987e71d27a6c371deff58c6",
+   "size": 29421
   },
   {
    "path": "tests/test_far_water_surface.c",
@@ -10760,6 +10875,11 @@
    "path": "tests/test_fb_ring_equiv.c",
    "sha256": "405adab1f3c7912d648245ee5d40443cc51f0f756de8a0baf572baabbf9a6915",
    "size": 8114
+  },
+  {
+   "path": "tests/test_feature_stress_and_leaks.c",
+   "sha256": "80890a2bf051fba7c6b7d9d8fe030814bd6f11bde44129c879b3d384194a2986",
+   "size": 44787
   },
   {
    "path": "tests/test_fetch_wii_stage_file_sha_mismatch.py",
@@ -10978,8 +11098,8 @@
   },
   {
    "path": "tests/test_g9_starvation_diag.c",
-   "sha256": "ad23e79f37cc454ee40f3627fa27541b3a876a42efeed6c18d5ed1f7684733df",
-   "size": 43231
+   "sha256": "2275363caa13e75ddda77c418cffd7f9d8120d2d9ec11c6e9b8004babab9cae7",
+   "size": 44588
   },
   {
    "path": "tests/test_g9_trial_kernel_equiv.c",
@@ -11053,8 +11173,8 @@
   },
   {
    "path": "tests/test_guest_death_hook.c",
-   "sha256": "f3d2855987ae0083f947ae2d3e2d8676cd9be59dcaa9aee25a1a370a597d3776",
-   "size": 20308
+   "sha256": "8c1274679dcbef63ec2278bfa917a24918a1e933ad36099843e6c54d7af5295b",
+   "size": 21074
   },
   {
    "path": "tests/test_guest_respawn_collector.py",
@@ -11148,8 +11268,8 @@
   },
   {
    "path": "tests/test_hw_run_args_parse.c",
-   "sha256": "35db6b8b5b4fac2fa8481c0b9d15eb6ef25f438a2428b2dd91f86bd77b08682e",
-   "size": 110108
+   "sha256": "30129a195fde23bc3a2cb133a3cc8a1c4ad337d19c88d1c1488fd0ab0887355d",
+   "size": 110457
   },
   {
    "path": "tests/test_hw_tel_sender.h",
@@ -11218,8 +11338,8 @@
   },
   {
    "path": "tests/test_input_wii_adapter.c",
-   "sha256": "fe7d48eb0a671121dcfa1106372cab45d4e978f028c767b3b2aefa5a3ab189e0",
-   "size": 202439
+   "sha256": "cf77f432d725d309d58a0c6c1da7eba2880ba1dbc90a5491fc34d774351dee3a",
+   "size": 203483
   },
   {
    "path": "tests/test_inventory_drop.c",
@@ -11238,8 +11358,8 @@
   },
   {
    "path": "tests/test_inventory_page_hold.c",
-   "sha256": "82194ce57fdc9f721a21a7f469cd0b3c5abb87955f735d6473303ea757d76b9a",
-   "size": 6613
+   "sha256": "ac444c8d5c349b9f5316add1a4e11d500dacecba7dc13bc9c1901315c71e44be",
+   "size": 6612
   },
   {
    "path": "tests/test_inventory_sort_golden.c",
@@ -11255,6 +11375,11 @@
    "path": "tests/test_iron_chest_migrate.c",
    "sha256": "72cfacf33029de3c5873913b50e7562f0ca403aeb500861794d7da22283f9b44",
    "size": 9359
+  },
+  {
+   "path": "tests/test_item_dye_icon.c",
+   "sha256": "56d34fdb0f2241637d08c08f83ea9df4645ed1319a9c7eedf0805e7c0d074934",
+   "size": 9025
   },
   {
    "path": "tests/test_item_entity_parity.c",
@@ -11377,6 +11502,11 @@
    "size": 20332
   },
   {
+   "path": "tests/test_level_bg_disk_size.c",
+   "sha256": "555a5023cb8ced2c1109bbfd90e13c084456c6659bb9812833bd85155e826e9a",
+   "size": 6691
+  },
+  {
    "path": "tests/test_lever_place_golden.c",
    "sha256": "fb3dbc8da261d0e05812595ef6ed2e0179f48dc40b6eee53cc04cb693aa73945",
    "size": 6501
@@ -11478,13 +11608,13 @@
   },
   {
    "path": "tests/test_local_guest.c",
-   "sha256": "f06942a00aa74cf6a6831abfed113005b696fad67b437a38ee7b886081b3abe2",
-   "size": 513896
+   "sha256": "10e0da5c3c7f04be0eabc2580fe01ee026e49740bdf1fed8ef152b8eef4c33f1",
+   "size": 513962
   },
   {
    "path": "tests/test_local_join_failure.c",
-   "sha256": "e0e17a216438844b147a4d96fa326f7455d803e09de00045043adb2d0a753bf2",
-   "size": 17246
+   "sha256": "880bf96d64a8df1b005312adac372975901c443681c62fd84f779380544fe151",
+   "size": 17950
   },
   {
    "path": "tests/test_local_join_ready.c",
@@ -11577,6 +11707,11 @@
    "size": 3204
   },
   {
+   "path": "tests/test_makefile_dev_target.py",
+   "sha256": "ee32611fa64529f39ac05ab2d34257ba59917b0a9ef8acc8eee5d62d138689cc",
+   "size": 3138
+  },
+  {
    "path": "tests/test_map_demo_option.c",
    "sha256": "3f17ec5819f758cd872f1e39e9960ee044c8b7b5089a169eda9555490c38e477",
    "size": 3689
@@ -11608,8 +11743,8 @@
   },
   {
    "path": "tests/test_map_live_per_viewport.c",
-   "sha256": "47cc1a1aa03ff5ea22b4f04f71a306c3354e953a84af3b8fcd4c7ce78a5bd85b",
-   "size": 4845
+   "sha256": "01961216d43cede7a15314cd0743024806662439b5badbbf6dfbc3641ea10460",
+   "size": 9985
   },
   {
    "path": "tests/test_map_marker_backpressure.c",
@@ -11838,8 +11973,8 @@
   },
   {
    "path": "tests/test_minecart_client.c",
-   "sha256": "b70393b12b57dc6525780b757133877cf22a87961736af9a354cbba1020f3984",
-   "size": 89310
+   "sha256": "1c14eab71710c860d54c4bb40434065612afe437d423bfb542ef3e6f7e2d2fcf",
+   "size": 90930
   },
   {
    "path": "tests/test_minecart_curve_traversal.c",
@@ -12067,6 +12202,11 @@
    "size": 37468
   },
   {
+   "path": "tests/test_mp_connect_error_reason.c",
+   "sha256": "9045a2ad08f3d6571a34355bb90f256186034c103528c8a8a0acc86739873335",
+   "size": 3278
+  },
+  {
    "path": "tests/test_mp_container_wire.c",
    "sha256": "d44a0daa4aaeae025767fbfe266f1ba7f1387b9b4b39ea3592daabf2c5769c18",
    "size": 42717
@@ -12102,6 +12242,11 @@
    "size": 19842
   },
   {
+   "path": "tests/test_mp_online_craft.c",
+   "sha256": "28688912d9adc2926485ae3753c3176e262e61b16d7a76dfe445ee069dd8585b",
+   "size": 57850
+  },
+  {
    "path": "tests/test_mp_pause_menu_core.c",
    "sha256": "4251231b18128e2fefff206585ba67e8cbdf0c1dd22ad91a483f41eedfe6bd97",
    "size": 23400
@@ -12110,11 +12255,6 @@
    "path": "tests/test_mp_pause_parity.c",
    "sha256": "3528d65c84e663ed8543f1bbbde401aa75f6541d71b40226284a707b3d21068a",
    "size": 20613
-  },
-  {
-   "path": "tests/test_mp_ping_timeout.py",
-   "sha256": "9471ac6714f935bcda7478ac92609447cf7c4a2b9bc17341c55c653769956293",
-   "size": 2076
   },
   {
    "path": "tests/test_mp_play_core.c",
@@ -12148,8 +12288,8 @@
   },
   {
    "path": "tests/test_mp_s0_env.c",
-   "sha256": "2d738d52e42daa8db473cb7a7000a15bb9cb47e9e3c03eba8b467bf3a0a86c38",
-   "size": 566133
+   "sha256": "5fbda684cad1fe268e5542b704f7d4f067ff37fbce4d3fff689d9d817cf44687",
+   "size": 568646
   },
   {
    "path": "tests/test_mp_session_gate_collector.py",
@@ -12158,8 +12298,8 @@
   },
   {
    "path": "tests/test_mp_setup_screen.c",
-   "sha256": "73a0d6e1927a44ded4ac601ba3733516be531da76265c3469a220a29c05e0c69",
-   "size": 28493
+   "sha256": "c6937eca5845f968a3a32ec92c16f22bebb1a528a7b4bdce4c719bb5d614598c",
+   "size": 58367
   },
   {
    "path": "tests/test_mp_visual_parity_pose.c",
@@ -12185,6 +12325,11 @@
    "path": "tests/test_music_readahead_equiv.c",
    "sha256": "7c884244383be20f65600c5251b9d0ffc1eaefcac0668d2c8b8fc87a788246c4",
    "size": 33788
+  },
+  {
+   "path": "tests/test_mutex_contention.c",
+   "sha256": "fd42e080f6e9bc772d27a733900d0332456b5090213bf0d132730d164c558647",
+   "size": 4769
   },
   {
    "path": "tests/test_name_tag_draw_pass.c",
@@ -12333,8 +12478,8 @@
   },
   {
    "path": "tests/test_options_env.c",
-   "sha256": "6b976c905dfca0923c1675f4c44ff0f8a01e1106aa44656c6aa0c511aed749e4",
-   "size": 53527
+   "sha256": "affcef43fc69c655d15665c2c3ade7a3b7887831e3f04a2b589cec1e6eb55773",
+   "size": 54451
   },
   {
    "path": "tests/test_ores.c",
@@ -12350,6 +12495,11 @@
    "path": "tests/test_osk_frontend.c",
    "sha256": "a8bfc2e13a1841e4ee88c37437f495dfe66862afd975473c06c04e7d16098a81",
    "size": 18056
+  },
+  {
+   "path": "tests/test_ota_rig_driver.c",
+   "sha256": "25bfbf2dad81e70e3b4f8793227a82e993ccef96c61c9599a337b8b2054b3778",
+   "size": 8484
   },
   {
    "path": "tests/test_owner_swap_bed_sleep_wake_spawn.c",
@@ -12423,13 +12573,13 @@
   },
   {
    "path": "tests/test_pack_helper_conversion.py",
-   "sha256": "30ede32457351c9578375d97e6f5ea5ad0e5304c3f83cac0b8821dd528b44c95",
+   "sha256": "9d6d04d11bdbb7e146158447584916312b4e1e5889ab1a01442aaf96f7eab13f",
    "size": 25238
   },
   {
    "path": "tests/test_pack_helper_core.py",
-   "sha256": "a32788977f6d14b94195136d123b394daf9b0f05afb36afc6f0d983986548aa3",
-   "size": 80831
+   "sha256": "6f3d572700300af543a16a746800c6e52a1b02ba9abfdee6a78bf5e5fdb20249",
+   "size": 91932
   },
   {
    "path": "tests/test_pack_helper_desktop.py",
@@ -12532,6 +12682,11 @@
    "size": 9495
   },
   {
+   "path": "tests/test_perf_stress_peaceful.c",
+   "sha256": "cd40b5db524d03388e8f27ede9bcea58a660250e166e4ae3dbacaf6380b567a7",
+   "size": 2090
+  },
+  {
    "path": "tests/test_perf_stress_survival_guard.c",
    "sha256": "9135e9a5f85757894987fc35e83665d66425af86fdf3988398f05bd9f3ec81a2",
    "size": 29987
@@ -12547,14 +12702,19 @@
    "size": 56249
   },
   {
+   "path": "tests/test_pig_fall_online.c",
+   "sha256": "7e36115e65c0bccf7958fbee1728506b9de4b73abad9a73eaa020aca95e60804",
+   "size": 9386
+  },
+  {
    "path": "tests/test_pig_saddle_env.c",
    "sha256": "b84bee56843cccc34ac4dbedf213817382eac989272d399b395a1a81330c785b",
    "size": 25841
   },
   {
    "path": "tests/test_pig_zombie_pack_anger.c",
-   "sha256": "37123d006fd0cf4cbc9b73cef30362a89af94e0c512c20248c834d395e7f4453",
-   "size": 37769
+   "sha256": "d8b28f75829d8bca7f69f61953dd2843e59f401bca824a1b5f55a4bcabc45886",
+   "size": 38453
   },
   {
    "path": "tests/test_piston_chunk_mesh_env.c",
@@ -12633,8 +12793,8 @@
   },
   {
    "path": "tests/test_player_combat_env.c",
-   "sha256": "808ae227c762dc40b5898c8b60a7d477a7884206422aaa42b5ac7bfab8c0ce7a",
-   "size": 36893
+   "sha256": "d487a3ffd02c905aa6b3cce74bcf134f37dd34b95318fee551e9bc357a345b6b",
+   "size": 49310
   },
   {
    "path": "tests/test_player_drop_rng_golden.c",
@@ -12683,8 +12843,8 @@
   },
   {
    "path": "tests/test_player_residency_admission.c",
-   "sha256": "1785ed95945df70e74c514044e36a3526721d69652e0e4f4ea99eb6e13ef2ec1",
-   "size": 241056
+   "sha256": "3d2bd5aae65c6a2c8bfb0f4c69351ed675a9b5d78a985ca9fd40a21976115545",
+   "size": 242892
   },
   {
    "path": "tests/test_player_residency_scan_char.c",
@@ -12693,13 +12853,13 @@
   },
   {
    "path": "tests/test_player_skin.c",
-   "sha256": "be80c4f6e61aaea23a81021b7d18b66e1d43e1607328f51289497f67b8d8884b",
-   "size": 8606
+   "sha256": "58021125cf3fe7188ea4df728229f7124583fafe986d311843949b3854ca10da",
+   "size": 18153
   },
   {
    "path": "tests/test_player_skin_gl.c",
-   "sha256": "b46f6815768354e8b489cefafb9af91da83ea1c7b82326c4eafcd8986ac28a95",
-   "size": 4887
+   "sha256": "97c617b620e45737c3cb9108e7532dd6a80ca8f5f8defdbd88d15205863d06e0",
+   "size": 9346
   },
   {
    "path": "tests/test_player_sneak_env.c",
@@ -12753,23 +12913,28 @@
   },
   {
    "path": "tests/test_portal_notice_backend.py",
-   "sha256": "4fe03bf691aa88bd313f23ba8373ef979850314bfb2394986c386a2ae03306a5",
-   "size": 6982
+   "sha256": "9d8d4d9a43ebcd030a825efb499b52a055b6eafbbc5314c1eac30c01063d7ce2",
+   "size": 8604
   },
   {
    "path": "tests/test_portal_notice_capture.c",
-   "sha256": "781a6592c1f1e1ffb6d41911e7eeafaf83a77465b9780a504fe10eff988dd30b",
-   "size": 2828
+   "sha256": "2f21379a5f8283116a6706ae1461f9ff5ee95a3f44c1db2ebc8df7e7f941df59",
+   "size": 3098
+  },
+  {
+   "path": "tests/test_portal_notice_panes.c",
+   "sha256": "de906b6cae6523a4dfb539621739597cd84ea9e721f7607c1837828b21b9104a",
+   "size": 15973
   },
   {
    "path": "tests/test_portal_notice_transfer.c",
-   "sha256": "738d3c20838a706890eb54a0629e2de66d79d1ac7633238ec7bfac95a2f51733",
-   "size": 7185
+   "sha256": "2db08ecf7379fd0e85a7fa2eea6101ca21a080901ee0539fb93ccf67c60a41e0",
+   "size": 7701
   },
   {
    "path": "tests/test_portal_travel.c",
-   "sha256": "c672e540c3e70e48de598c34bda44af0fb804b27114f12e4616b15e617aa275a",
-   "size": 270825
+   "sha256": "2d478a10b48c49cc0219de27769a8cd41936d232f496d3c55d20db66292f3a4b",
+   "size": 271653
   },
   {
    "path": "tests/test_power_quit.c",
@@ -12805,6 +12970,11 @@
    "path": "tests/test_profile_registration.py",
    "sha256": "0a7e1644b3e09cca811ee7ffab8b4b9582f8369ead67f4c08b041429b477e13a",
    "size": 13205
+  },
+  {
+   "path": "tests/test_public_ota_gate.py",
+   "sha256": "d035f64bf2f048567a4067c9a10931bb3a6cc8d4088193744b3a48468e11d008",
+   "size": 12668
   },
   {
    "path": "tests/test_pumpkin_head.c",
@@ -12888,8 +13058,8 @@
   },
   {
    "path": "tests/test_recipe_ui.c",
-   "sha256": "3727bbf741c9e4b31e56d62bd932cebc0ecd417a9259045ceb7ee4ca942527fa",
-   "size": 82702
+   "sha256": "36a2e124d1b934ac1ed1a7793889c1471568d47298c67daa88c030af33e6f8f6",
+   "size": 82764
   },
   {
    "path": "tests/test_redstone_button_door_env.c",
@@ -13078,13 +13248,18 @@
   },
   {
    "path": "tests/test_region_filebuf_pool.c",
-   "sha256": "b8ad6c2e8a4cf5426b088bed5761d8878f1448c5d870a6cfcf131107681a4496",
-   "size": 18015
+   "sha256": "7411e5a489378548f7cee8374cc8dad89de659d80b6876c3ee084e3afb1ed104",
+   "size": 24579
   },
   {
    "path": "tests/test_region_index_journal_equiv.c",
    "sha256": "6c40f210662ef5bb1640845815a8a0d247f05923a1133b569becd5aeb346be7c",
    "size": 123495
+  },
+  {
+   "path": "tests/test_region_io_priority_equiv.c",
+   "sha256": "c90c1ae735e79bfb8a4f4a3ea6fdae20483f42658148cc77e6570f9a2db5a36f",
+   "size": 7749
   },
   {
    "path": "tests/test_region_load_stat_lru.c",
@@ -13227,6 +13402,11 @@
    "size": 4003
   },
   {
+   "path": "tests/test_robot_stress_upgrade.py",
+   "sha256": "ccb7f957218b5660b6194ad95a7048612053ea06190ce7f796827f74c6614055",
+   "size": 17988
+  },
+  {
    "path": "tests/test_robotfix_b4.py",
    "sha256": "c3f82d0a58d4f65dd8e1bededd4687ad75116b21e130e97187ace62617748072",
    "size": 39364
@@ -13280,6 +13460,11 @@
    "path": "tests/test_run_wii_power_cycle.py",
    "sha256": "c51ab20e9d054654c1b5f5aeadb4cd84ba6d77e4e0dcb424326850311137bf7a",
    "size": 7940
+  },
+  {
+   "path": "tests/test_s19_a1_b2_b3.c",
+   "sha256": "e86de78db8724fcfdf836b17b0959113bb99e5dda84a766f07b19eede445a5d5",
+   "size": 24855
   },
   {
    "path": "tests/test_s2lq_client_worlds.c",
@@ -13392,14 +13577,19 @@
    "size": 13704
   },
   {
+   "path": "tests/test_script_safety_nets.py",
+   "sha256": "05a0e3f0ac06f39d283a4a675f091f9f6395d31c5a8a030e1bcfca67463c0833",
+   "size": 6717
+  },
+  {
    "path": "tests/test_sd_trace_gate.py",
    "sha256": "54c16dc8d5ad1180a1661c9ab971e5adafe0e3bd7a7ff5cc22d697f182b88d78",
    "size": 5311
   },
   {
    "path": "tests/test_seasonal_beta_pack_e2e.c",
-   "sha256": "639b7f119d642daa14cf7779aefb7a6322ff435ec163b33aa9370c4873990b54",
-   "size": 12630
+   "sha256": "bd2cda5543f5695d2e1c15861f86d9e44d213e2fede7eddf003abd1ea5018887",
+   "size": 14416
   },
   {
    "path": "tests/test_seasonal_chest_pack.c",
@@ -13512,6 +13702,11 @@
    "size": 30503
   },
   {
+   "path": "tests/test_secondary_world_save_batch.c",
+   "sha256": "0a7515c74fc6d659dab043fbba0a95b96d9fe8de7e22717aa411df74ef5e0e3d",
+   "size": 7781
+  },
+  {
    "path": "tests/test_server_replay_record.c",
    "sha256": "b7e4a6dab37a5dd91c43ca955f4e7de46534b3c01ad90fed7426aafd4c0e6151",
    "size": 9167
@@ -13558,8 +13753,8 @@
   },
   {
    "path": "tests/test_shapeless_recipes.c",
-   "sha256": "b43b9afad852be3c700333b5c368cf9f404c09ca416574512f881d571dbb6779",
-   "size": 19395
+   "sha256": "bbb07b8ab792c9d95f96c18cbe8b5730c68c31cc2affe9182e1724f56d1f0068",
+   "size": 19330
   },
   {
    "path": "tests/test_shared_controller_textures.c",
@@ -13602,6 +13797,11 @@
    "size": 1920
   },
   {
+   "path": "tests/test_sign_release_seq_file.py",
+   "sha256": "5eb5649f862f361ee127dd18d0ae6477864eb69b224e5bb43320871c64e9211c",
+   "size": 26972
+  },
+  {
    "path": "tests/test_sign_set_env.c",
    "sha256": "5e696a0a706bb1da6681a25202c4339c1d98d2628786c149a9c49e8fdb0d2c5e",
    "size": 11896
@@ -13622,6 +13822,11 @@
    "size": 14926
   },
   {
+   "path": "tests/test_sign_update_manifest.py",
+   "sha256": "7cd021cab454f76c5b7731dc68aac5ef5d5330540ba54fd09d55eca85b810fe7",
+   "size": 21457
+  },
+  {
    "path": "tests/test_sign_world_publication.c",
    "sha256": "10ef734a6c97f0f66c3863b3c2bda24be20d7201067f8dd0b1d5a4086ed9a1d9",
    "size": 6253
@@ -13633,8 +13838,8 @@
   },
   {
    "path": "tests/test_singleplayer_loading.c",
-   "sha256": "1a02a1cc5e5888a9224f433af6fe81bb2c6f15885923d6088fb93109019e87de",
-   "size": 26067
+   "sha256": "523b0d7416b9e5a19699b5cbdc71f6f1a5e9103f1d8af227fbfb5047492054ff",
+   "size": 26148
   },
   {
    "path": "tests/test_skeleton_arrow.c",
@@ -13778,13 +13983,13 @@
   },
   {
    "path": "tests/test_sort_presentation.c",
-   "sha256": "e83d4a3ceb21ad1635801edd17a512e4b1d4d24e3531b93ac3bb24d8ed81c287",
-   "size": 27466
+   "sha256": "8cc1a9d7770592b2203926ca4df362ae912482d291b143ccdfa85ffe21f44478",
+   "size": 28531
   },
   {
    "path": "tests/test_sort_session.c",
-   "sha256": "742c32cfe4d97427c681b627c70f50b5fd074473c7dbf9a7579abdbb53e6b0b9",
-   "size": 32352
+   "sha256": "ddeada84e88bbd4db24c8314ada8f512833f535770776df830a01deebbbf4404",
+   "size": 35587
   },
   {
    "path": "tests/test_sound_import_coverage.py",
@@ -13908,8 +14113,8 @@
   },
   {
    "path": "tests/test_split_actions_client.c",
-   "sha256": "094dab4ecbaa09e5a260e0e912c1664dee2aac78e80a9e7be955bbe767c27b88",
-   "size": 45189
+   "sha256": "bc226babb64dc674c851c44bdd95ea60bb3accdcce16937219dfbd03d21ec97c",
+   "size": 56298
   },
   {
    "path": "tests/test_split_actions_counters.c",
@@ -13928,8 +14133,8 @@
   },
   {
    "path": "tests/test_split_column_cap.c",
-   "sha256": "2ff481b5c9e7b99c65a716330fe6452d1ed79386fc5a0bba056762ad627c50b2",
-   "size": 93542
+   "sha256": "c68eeab127a0d5352783b5f7cabb97f7dc82b1e2463d4f7a9fca5199d9cfe0f2",
+   "size": 95526
   },
   {
    "path": "tests/test_split_death_freeze.c",
@@ -13940,6 +14145,11 @@
    "path": "tests/test_split_dims_collector.py",
    "sha256": "23ae3639c8d7d9e37b90c1948120c0efe551a971c41fe5561791e0893a0932db",
    "size": 28699
+  },
+  {
+   "path": "tests/test_split_dims_return_grade.py",
+   "sha256": "60fbca217cec6303be659e40668a324cd65a04bb767362d28d239d9fd2a160f1",
+   "size": 16725
   },
   {
    "path": "tests/test_split_fishing_owner.c",
@@ -13963,8 +14173,8 @@
   },
   {
    "path": "tests/test_split_live_seam.py",
-   "sha256": "255a3e658b25ecdc55762cb95273fc6653d791704f9e2b3a6d48a3deacadc32f",
-   "size": 62771
+   "sha256": "b9db8dff0419c85259c2fa605cb3c4483231c5231dbb1f21a1b0f1d7f6853ddc",
+   "size": 63529
   },
   {
    "path": "tests/test_split_live_toggle.c",
@@ -14017,6 +14227,11 @@
    "size": 13661
   },
   {
+   "path": "tests/test_split_powercut_proof.py",
+   "sha256": "0ef9dcf57d7cbaed76331b495230565f9effc8ffe7e24ddbfd63c50c06db950e",
+   "size": 7802
+  },
+  {
    "path": "tests/test_split_recovery_script.c",
    "sha256": "cd234d0c9a93788228118d61db76afce6e3083fda8dd2d78cf99ba376642efb8",
    "size": 101369
@@ -14032,6 +14247,11 @@
    "size": 22722
   },
   {
+   "path": "tests/test_split_separation.c",
+   "sha256": "99e236974e24e75476a846cc6f13883f67dbb36f67b56e3e3911f6c9e5cd17d6",
+   "size": 25967
+  },
+  {
    "path": "tests/test_split_sound_listeners.c",
    "sha256": "459b701b968ace74e7e484f4cb9020382153d5dd7e6f8a74d4512854e5c98f8b",
    "size": 17153
@@ -14040,6 +14260,11 @@
    "path": "tests/test_split_stale_reports.c",
    "sha256": "b491697beb1ac7959d6e87b43c2cfc760201ab5f0cc38b8d1e65fd12df5fcb21",
    "size": 6303
+  },
+  {
+   "path": "tests/test_split_tps_t1_equiv.c",
+   "sha256": "2d2651c80b213b6ed1c16ef0ab9d0ce802f6969a8e601d1507b3599b160d4945",
+   "size": 10823
   },
   {
    "path": "tests/test_split_view_radius_equiv.c",
@@ -14227,6 +14452,11 @@
    "size": 42882
   },
   {
+   "path": "tests/test_sworld_options_pending.c",
+   "sha256": "87fa3acebb321ba8e361977e770f921a24df9b0135781878fe1dc9023ab8c826",
+   "size": 7787
+  },
+  {
    "path": "tests/test_te_pool_growth.c",
    "sha256": "47422f5d0643e4e79ece8f31d66dbd7f2b15a73e1a2b75be546dcad52aeb35a8",
    "size": 12129
@@ -14328,8 +14558,8 @@
   },
   {
    "path": "tests/test_title_logo.py",
-   "sha256": "4e24be03501c7151c9403a57b73a5d505dbd584cf96798b369431982f5addab4",
-   "size": 34381
+   "sha256": "0dd116a6a6fe81ccef28ba15c409d0dc0cef1f92dffafb1eeff7bf6c4cf84884",
+   "size": 34693
   },
   {
    "path": "tests/test_title_logo_anim.c",
@@ -14345,6 +14575,11 @@
    "path": "tests/test_title_tutorial.c",
    "sha256": "79242ca83f3aaa84bd7100e231fd79a359c95b3ff719185df8d47e3a95a7781d",
    "size": 16506
+  },
+  {
+   "path": "tests/test_title_update_row.c",
+   "sha256": "6ab717752d480f064464b0c6dbc36f8852247538e7488f324cc91b561e08940c",
+   "size": 28145
   },
   {
    "path": "tests/test_tnt_evidence.py",
@@ -14448,8 +14683,8 @@
   },
   {
    "path": "tests/test_ui_geometry.c",
-   "sha256": "e263594146347ac122484c48ab692296b2b5225760b0a3038aff475f5a9e46a3",
-   "size": 221371
+   "sha256": "8e213d07595f80767d0d352c98d8e2196b31b3cdf6821279cb7beceeac3ef389",
+   "size": 221588
   },
   {
    "path": "tests/test_ui_lock_convert_panels.c",
@@ -14458,13 +14693,13 @@
   },
   {
    "path": "tests/test_ui_lock_craft_catalog.c",
-   "sha256": "e521562d22a463065818a7259f18e91e42e314ded69993a0eb78411ce02fdd93",
-   "size": 170457
+   "sha256": "6dad68237cceb7af791273b4fa5ec61d52db45ec4fa4d69b6efbdd2c23e21657",
+   "size": 174032
   },
   {
    "path": "tests/test_ui_lock_creative_pages.c",
-   "sha256": "6c20d099442844b0d619a4e9287d72609f700601c29177aafd25523bb4b918f1",
-   "size": 83082
+   "sha256": "b07da1696856957266fff3b95eebdd2451f26b55a5030dc662c14d43d6f630f9",
+   "size": 83174
   },
   {
    "path": "tests/test_ui_lock_focus_footer.c",
@@ -14518,8 +14753,8 @@
   },
   {
    "path": "tests/test_ui_lock_storage_views.c",
-   "sha256": "9bb83cc5c03cfba78c2c3e1258678cc53110b3c297c771ab3b196ab7a0c4dbc1",
-   "size": 84417
+   "sha256": "cd55a82255d989b27b911b14c303fbe1d7e397583b6966937eb1a29b6274370a",
+   "size": 101406
   },
   {
    "path": "tests/test_ui_lock_text_routes.c",
@@ -14542,6 +14777,31 @@
    "size": 4774
   },
   {
+   "path": "tests/test_update_apply.c",
+   "sha256": "b0cdf95763d3cb186b354c554c705b25cb9c69dfa852873ac2b54a7a74a943e9",
+   "size": 31233
+  },
+  {
+   "path": "tests/test_update_apply_race.c",
+   "sha256": "e20d4f4d96f43d8f2906c8d3e3d3c59d7a3c6af5333ffd1628b3d65b947ee7e4",
+   "size": 4973
+  },
+  {
+   "path": "tests/test_update_check.c",
+   "sha256": "e262eeede44167610ad952b908358e20060c103f2cd4866e85ebfbf82a0457b3",
+   "size": 23319
+  },
+  {
+   "path": "tests/test_update_crypto.c",
+   "sha256": "240a9c0cc6109e70687c1a9b582495289a9428bb99f51fc4b25c6abe8e7f6744",
+   "size": 19771
+  },
+  {
+   "path": "tests/test_update_manifest.c",
+   "sha256": "1e9978ccdaad2a8261ae719713d4c4fa16714f8ea050868c131957d50f89d95c",
+   "size": 31969
+  },
+  {
    "path": "tests/test_upgrade_screen.c",
    "sha256": "b43c03d6148cc6600ebe74bbd393639c1a28d3a2f134543fe66d04b311172a18",
    "size": 55701
@@ -14560,6 +14820,11 @@
    "path": "tests/test_upstream_side_by_side.py",
    "sha256": "18ded56dc461c8952f0c3bc814401449611b11da3197b97eb20cbcb0e15c8689",
    "size": 18731
+  },
+  {
+   "path": "tests/test_usb_wad_restart.c",
+   "sha256": "a3c7d55525881131085da49ea436f4cc003de476f2d289835cf99524226b8ce2",
+   "size": 8485
   },
   {
    "path": "tests/test_use_item_no_target.c",
@@ -14752,14 +15017,19 @@
    "size": 1518
   },
   {
+   "path": "tests/test_wii_self_restart.c",
+   "sha256": "b3262c30c3ac3f20b569418e19fc56ac4f0a12f8efe93b5f85d46a6de4eea1ff",
+   "size": 8886
+  },
+  {
    "path": "tests/test_wii_telemetry_seed.py",
    "sha256": "bf5d4efe1ada2f0482518f1460c852f9050c1742cc39bb42c2f1c238d2a457c5",
    "size": 2369
   },
   {
    "path": "tests/test_wii_viewport_coordinates.py",
-   "sha256": "62828652de503fa3c89d0248d3789a8a1cc58cf68e392ccb92f05eb0b2bf71f7",
-   "size": 2589
+   "sha256": "78f48cc818e0dacedcbd2aedacb8d0322b3b583c325555066576a332ef2c82f4",
+   "size": 12381
   },
   {
    "path": "tests/test_window_click_slot_bound.c",
@@ -14783,8 +15053,8 @@
   },
   {
    "path": "tests/test_wolf_anger_pack.c",
-   "sha256": "68fe323b44d844e7976794c087f3ba927480742664a30f2ce4ddb37e12177c10",
-   "size": 3781
+   "sha256": "c589f2e4b4a45a0f1307286dca451d826890eb79c6788a7a1066680504073e1c",
+   "size": 5120
   },
   {
    "path": "tests/test_wolf_attack.c",
@@ -14917,6 +15187,11 @@
    "size": 5016
   },
   {
+   "path": "tests/test_x1_x2_x5_split_ckpt.c",
+   "sha256": "425dde81e915690ab91449d6a429290f37bd25995172c3362f119ac525120613",
+   "size": 20206
+  },
+  {
    "path": "tests/test_zombie_melee.c",
    "sha256": "a31f8043226f9f9fb1ffc04013e7d63b478b11433f55d55bf78dcd91c2dff338",
    "size": 10402
@@ -14952,14 +15227,14 @@
    "size": 1328
   },
   {
-   "path": "third_party/greatest/LICENSE",
-   "sha256": "98a91cee50890ad55ea369d00932a0aecf31610ad6ae07468d451508e54f3553",
-   "size": 754
-  },
-  {
    "path": "third_party/greatest/greatest.h",
    "sha256": "1292593d95c35eeccc89ffa1c91d6fe53b49f81cbf2c2b7758842b7f3186fcc2",
    "size": 68870
+  },
+  {
+   "path": "third_party/greatest/LICENSE",
+   "sha256": "98a91cee50890ad55ea369d00932a0aecf31610ad6ae07468d451508e54f3553",
+   "size": 754
   },
   {
    "path": "third_party/libogc-kernel-heap/0001-lwp-kernel-heap-64k-to-256k.patch",
@@ -14995,16 +15270,6 @@
    "path": "third_party/m-lib/LICENSE.mlib",
    "sha256": "267856fe9ad2c7167733a598f93cbb2d230880864182cf600ac4bfbd3fd6ada0",
    "size": 1327
-  },
-  {
-   "path": "third_party/m-lib/PATCHES.md",
-   "sha256": "87e4db27ce0bce6d166e74d8aed970f13e34df21eabf9fb0a0f061e9dbb833b3",
-   "size": 2935
-  },
-  {
-   "path": "third_party/m-lib/README.md",
-   "sha256": "9dbec767dc919580574e1f3f25d2bf1efd5184fdc11e5bb3665cbb407ddd3045",
-   "size": 309
   },
   {
    "path": "third_party/m-lib/m-algo.h",
@@ -15152,14 +15417,24 @@
    "size": 30651
   },
   {
-   "path": "third_party/miniaudio/PATCHES.md",
-   "sha256": "324ac8f23ce3a5bfabd31d59b79003de625325aba44dd21da16852aa97260ccd",
-   "size": 1444
+   "path": "third_party/m-lib/PATCHES.md",
+   "sha256": "87e4db27ce0bce6d166e74d8aed970f13e34df21eabf9fb0a0f061e9dbb833b3",
+   "size": 2935
+  },
+  {
+   "path": "third_party/m-lib/README.md",
+   "sha256": "9dbec767dc919580574e1f3f25d2bf1efd5184fdc11e5bb3665cbb407ddd3045",
+   "size": 309
   },
   {
    "path": "third_party/miniaudio/miniaudio.h",
    "sha256": "ac7af4de748b7e26b777f37e01cee313a308a7296a3eb080e2906b320cc55c89",
    "size": 4108168
+  },
+  {
+   "path": "third_party/miniaudio/PATCHES.md",
+   "sha256": "324ac8f23ce3a5bfabd31d59b79003de625325aba44dd21da16852aa97260ccd",
+   "size": 1444
   },
   {
    "path": "third_party/stb/PATCHES.md",
@@ -15288,8 +15563,8 @@
   },
   {
    "path": "tools/check_header_hygiene.py",
-   "sha256": "b282bf1b4cbee1fa90e15589504cf1d52651de8c6fcfd44323538e952365fe7d",
-   "size": 37751
+   "sha256": "c28f036d35992b2625ca8e768b4e53a1ff53da5fac4ca9f59fbe3012d0390083",
+   "size": 38212
   },
   {
    "path": "tools/check_sd0_dma_buffer.sh",
@@ -15313,13 +15588,18 @@
   },
   {
    "path": "tools/clean_export.py",
-   "sha256": "68ee2a2102de63321c110ba2d07e3ff9995e708150eb59af5b2470aec3570a66",
-   "size": 7254
+   "sha256": "bc6ca975efe4a3f0eefe74d618f5478a84259779cf6b4e1c05a74cb57c4be689",
+   "size": 7965
+  },
+  {
+   "path": "tools/clean_workspace_bloat.py",
+   "sha256": "c5357a61e863feb53c476bd26e3688089e6c906a1ea13085647338aee5c2dbbc",
+   "size": 5252
   },
   {
    "path": "tools/collect_staged_wii.ps1",
-   "sha256": "575df717e88111c5ffc043158798277bf0775faf3d399e02afdf73178aef3f5e",
-   "size": 9459
+   "sha256": "f3df19d8fc3b4e40f00b2cc8373960e05b036076bc99b262a698022b20cf30b3",
+   "size": 10232
   },
   {
    "path": "tools/compass_capture_scratch.c",
@@ -15328,13 +15608,13 @@
   },
   {
    "path": "tools/cw_saves_common.ps1",
-   "sha256": "f9b1155c845a7e48f3f6b0250d4df57dbf92df6457389fcd491e953c17e6ba92",
-   "size": 152204
+   "sha256": "014647f3501b1e38935d8ef0be8e943d20fedcbccddd5d3530eba784e4b51788",
+   "size": 154063
   },
   {
    "path": "tools/cwbuild.ps1",
-   "sha256": "f209ea87186202cc9b047438bb24182e7e8b56f0aaed72b740693a74254056f0",
-   "size": 9684
+   "sha256": "b317bd4923e2ba1a279a25be7831f90d2d4ab048af4a92e96c9d1d90acfb8ac9",
+   "size": 14064
   },
   {
    "path": "tools/delete_wii_stage_path.ps1",
@@ -15487,11 +15767,6 @@
    "size": 251
   },
   {
-   "path": "tools/hw_card_package/TEST_PLAN.md",
-   "sha256": "8681864c66116d9f7c060c9dcaf33cf25c9cf10e22f182900575c2d50d950deb",
-   "size": 10836
-  },
-  {
    "path": "tools/hw_card_package/configs/free_play.json",
    "sha256": "7b1052a41bd8edf5c4417167f988a0c24b6fda91092d752ae7c3b86a0901e1c8",
    "size": 2044
@@ -15540,6 +15815,11 @@
    "path": "tools/hw_card_package/configs/world_reload_verify.json",
    "sha256": "33412249c15fbd5be486d9d8baa9a53cc01492381211f39375bea8235b93732f",
    "size": 2064
+  },
+  {
+   "path": "tools/hw_card_package/TEST_PLAN.md",
+   "sha256": "8681864c66116d9f7c060c9dcaf33cf25c9cf10e22f182900575c2d50d950deb",
+   "size": 10836
   },
   {
    "path": "tools/import_owned_beta_assets.py",
@@ -15633,8 +15913,8 @@
   },
   {
    "path": "tools/make_release.sh",
-   "sha256": "a41be2a19356a281f6c148153aa78f417fbe60ff8d8cb0aae8579568cb57ec76",
-   "size": 73130
+   "sha256": "5cd098fdc7429c59c4bff0bd8270922fdc76c0f114be8049aa1c21979a24af54",
+   "size": 74289
   },
   {
    "path": "tools/make_title_logo.py",
@@ -15763,13 +16043,13 @@
   },
   {
    "path": "tools/pack_helper/conversion_map.json",
-   "sha256": "36a0be066fb2682218e0f1721ab15ed04987ac819926671426a09d0999659f1b",
+   "sha256": "40c306b8227e30cc1e8867e1e599b3fdd98da1243d73190fb416471e3935bef7",
    "size": 14961
   },
   {
    "path": "tools/pack_helper/core.py",
-   "sha256": "6d555268f24ff3a223589ccc60899abdbe10ed5f157656f5bbc81082632822a8",
-   "size": 86717
+   "sha256": "5174e989708d078923ba43f9d298126a5f764c9e577c058b75b16c109082de9f",
+   "size": 87789
   },
   {
    "path": "tools/pack_helper/discovery.py",
@@ -15783,8 +16063,8 @@
   },
   {
    "path": "tools/pack_helper/gui.py",
-   "sha256": "c2884e4364d8f15d836fadd6d660419e5b5760d89548bf55801dfa84ee6b1305",
-   "size": 25044
+   "sha256": "987340335c16fd1676e6d9047e65a5be279f28307943f7a9b73b2c8d2e77ae22",
+   "size": 25088
   },
   {
    "path": "tools/pack_helper/launch.py",
@@ -15798,8 +16078,8 @@
   },
   {
    "path": "tools/pack_helper/owned_importer.py",
-   "sha256": "1683969c541a9a7b78b40aa60d7a820f8a30456347521500d1e7a529d7498619",
-   "size": 68824
+   "sha256": "27f380a8ee17f4e19e0e077a674447fb981727b5b2c713593f9eef9ad37fc5db",
+   "size": 68792
   },
   {
    "path": "tools/pack_helper/package_app.py",
@@ -15822,11 +16102,6 @@
    "size": 142
   },
   {
-   "path": "tools/pack_helper/scene_data/README.md",
-   "sha256": "70895db42e5927988b499f443490562abcda6115bfd1b02caeb1d685da530945",
-   "size": 4954
-  },
-  {
    "path": "tools/pack_helper/scene_data/nether_scene_map.bin",
    "sha256": "fc66c89946b9ffe38a330793d8688670dddea556b3a92ae36a183b603a2fbc11",
    "size": 682679
@@ -15835,6 +16110,11 @@
    "path": "tools/pack_helper/scene_data/nether_scene_map.json",
    "sha256": "23c6ce5d5877de67a0778de8add098f49d5ec997fd48b414ffa0239ee98c05a8",
    "size": 2246
+  },
+  {
+   "path": "tools/pack_helper/scene_data/README.md",
+   "sha256": "70895db42e5927988b499f443490562abcda6115bfd1b02caeb1d685da530945",
+   "size": 4954
   },
   {
    "path": "tools/pack_helper/selftest.py",
@@ -15862,11 +16142,6 @@
    "size": 71629
   },
   {
-   "path": "tools/presets/README.md",
-   "sha256": "dbb763049185ceb962b435a880395b22d6d7389021cfeac193ae91c5e120678e",
-   "size": 5659
-  },
-  {
    "path": "tools/presets/config_wii_developer.json",
    "sha256": "9175197dc0d904215e2b0a0d2d2c06a8a18fed9223a45f580d3c968e86f58860",
    "size": 1932
@@ -15877,6 +16152,11 @@
    "size": 1547
   },
   {
+   "path": "tools/presets/README.md",
+   "sha256": "dbb763049185ceb962b435a880395b22d6d7389021cfeac193ae91c5e120678e",
+   "size": 5659
+  },
+  {
    "path": "tools/provision_wii_sd.ps1",
    "sha256": "77336b5f713a0e9b7b40eb8c09d41893c2c67f52ef9131eaef370025dc2fee9d",
    "size": 13997
@@ -15885,6 +16165,11 @@
    "path": "tools/put_wii_stage_file.ps1",
    "sha256": "98695420aa0eefbdec77812ba29e75b1eb1e73c15c652b6afd9486e22a7d2b05",
    "size": 16426
+  },
+  {
+   "path": "tools/read_release_meta.sh",
+   "sha256": "766b19f2445c39f1d5af85082fbd87b8b47e0f2b0dd18ae3cdfbfc1302dd1803",
+   "size": 2838
   },
   {
    "path": "tools/rebind_soak_routes.py",
@@ -15903,7 +16188,7 @@
   },
   {
    "path": "tools/release-assets.json",
-   "sha256": "67f400a3882be38d04415f722ae7e38478b93549a7bf220f2cba4c592ae41840",
+   "sha256": "d51ef33347dd2973e23ff4d48ae1efd05ef6ad872b6faf6f80449a95e43ffa2e",
    "size": 125839
   },
   {
@@ -15953,18 +16238,23 @@
   },
   {
    "path": "tools/run_staged_wii_hardware.ps1",
-   "sha256": "8293872fdfdb95662b9cd0cec9692c6865cf3843e398f6a1f3c8868e6fa51408",
-   "size": 45596
+   "sha256": "8a43b27630c836f49b4142d94024a70a722ae1ae42566b1e78c4896e797bd5bc",
+   "size": 48748
   },
   {
    "path": "tools/run_wii_hardware.ps1",
-   "sha256": "3a2a1810011c532c742c89194611a62d432023ef72340b3ff11c18d7eb28db19",
-   "size": 34314
+   "sha256": "4c9ddb52045f0fbcfb130235e039485a5aa4273a40116e68374460b433a91e62",
+   "size": 34596
   },
   {
    "path": "tools/run_wii_lighting_bench.ps1",
    "sha256": "c437341ab55e0eab1df4381b00910ad173a4dca0c49553f12ceb0814651ecf1e",
    "size": 10897
+  },
+  {
+   "path": "tools/run_wii_master_stress.ps1",
+   "sha256": "ebf54b2487ba2ebaf30928235519c509c74a811c8d9bcf6c53b9a57e09db04a1",
+   "size": 19566
   },
   {
    "path": "tools/run_wii_profile_matrix.ps1",
@@ -15990,11 +16280,6 @@
    "path": "tools/seasonal/make_placeholders.py",
    "sha256": "8097a7ef28b7e3c06a74de45f0164985bdbe6c7a59271cf3dfe9078679be7ca8",
    "size": 2373
-  },
-  {
-   "path": "tools/seasonal/placeholder/README.txt",
-   "sha256": "7ee0ab912133c58dede3eb48edd5b748d90ccfba2f50d8c13bc265bcf4516ee0",
-   "size": 698
   },
   {
    "path": "tools/seasonal/placeholder/christmas_25.png",
@@ -16032,6 +16317,11 @@
    "size": 108
   },
   {
+   "path": "tools/seasonal/placeholder/README.txt",
+   "sha256": "7ee0ab912133c58dede3eb48edd5b748d90ccfba2f50d8c13bc265bcf4516ee0",
+   "size": 698
+  },
+  {
    "path": "tools/serve-menu-preview.cjs",
    "sha256": "1c819e0e21e3c79d979f7e918a9a535f910d824b69ae3acf0e962257e721866d",
    "size": 1890
@@ -16045,6 +16335,11 @@
    "path": "tools/setup_dolphin_ab_test.ps1",
    "sha256": "3636528c84039289b9f4bad075311c1d5cc8f6783d18560aed58f5bc2f59576b",
    "size": 3647
+  },
+  {
+   "path": "tools/sign_update_manifest.py",
+   "sha256": "2731057906b9e65b3350c7f5993521b09c5ffd163281c1c81dc76891cd4b5afa",
+   "size": 40007
   },
   {
    "path": "tools/soak_distance.py",
@@ -16097,6 +16392,11 @@
    "size": 3084
   },
   {
+   "path": "tools/split_dims_return_grade.py",
+   "sha256": "9871b3cb25585d7bfcbecc4182e3456725cdebdbd9d8f9b53bb73aaf3e5ab37b",
+   "size": 18737
+  },
+  {
    "path": "tools/split_menus_perf_evidence.py",
    "sha256": "057c45f5af9a4e38405fef51ea9fb20692b09c58284734ecc0b3ec05f44c6bb9",
    "size": 27780
@@ -16107,14 +16407,19 @@
    "size": 6634
   },
   {
+   "path": "tools/split_powercut_proof.py",
+   "sha256": "c7594acebc0b463b918eb7207e7837a1d53b11cbb379aaa7337f439e266f9a3f",
+   "size": 35778
+  },
+  {
    "path": "tools/stage_dolphin_app.ps1",
    "sha256": "ae09b02b3e5f125f40959657412b90532a6c3e94cf1483e1fb3265ec66b61ed7",
    "size": 5532
   },
   {
    "path": "tools/stage_wii_dol.ps1",
-   "sha256": "6030451e8e78972d2b86ae2880cc3d1662e181d24c971bde56b6f1b59ef4d433",
-   "size": 64762
+   "sha256": "e98c33b1878559c054602c716cd5d22401537a5b06f05394acabeb03c86f2bb5",
+   "size": 66420
   },
   {
    "path": "tools/sync_dolphin_controls.ps1",
@@ -16188,8 +16493,8 @@
   },
   {
    "path": "tools/validate_wii_pass.ps1",
-   "sha256": "f6f648ebce17cc75737f5d66da71a226400d418faa003a277b2b42c1935224ed",
-   "size": 32408
+   "sha256": "cc195b5e574112eda96b9393af3cc9174ed48ccb63b458285a4322b092bc9145",
+   "size": 32600
   },
   {
    "path": "tools/vehicle_smoke/make_vehicle_manifest.py",
@@ -16373,19 +16678,22 @@
   },
   {
    "path": "tools/wii_telemetry_server.py",
-   "sha256": "37793a6cb1a6d3ec77878ffd9d4206b776f2f53c57c777ab2b9881e3a9aea202",
-   "size": 1073589
+   "sha256": "1ff6d5efbea5f93e21e306aae1692caec91270ccded3b2f0dc94843a2632217b",
+   "size": 1105796
   },
   {
    "path": "tools/worktree-stamp.sh",
    "sha256": "c7f261d849fbd5536ea5774244e266bb31fdc1fa1a6bde3ee8a3a5c2242a57ce",
    "size": 1397
+  },
+  {
+   "path": "VERSION",
+   "sha256": "2d2454ef0edeb462a6ce8b25d387aaa74df08093d5cea0428a10ce55510c6326",
+   "size": 6
   }
  ],
- "inventory_representation": "git archive file bytes",
- "public_base_commit": "94b8ec653ac23ccf6f6169f63da8c24e7963fc66",
  "schema": 1,
- "source_commit": "9dab3f0b0d2982bdb5c98cec15cd294ed8debd1d",
- "source_tree": "a8cc37248342aa5c5f047995d56084f372a9f3a3",
- "status": "hardware-unconfirmed"
+ "source_commit": "5409d7d49aab2f325d19563e4be7aa8262dcfcd4",
+ "source_tree": "7bc8babc662289302f4799c46f82f34fc119b64e",
+ "status": "candidate-not-final-not-legally-cleared"
 }

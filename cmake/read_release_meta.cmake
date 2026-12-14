@@ -1,0 +1,51 @@
+# Strict release metadata reader/validator shared by CMakeLists.txt and tests.
+# Mirrors tools/sign_update_manifest.py (read_release_seq_file) and
+# tools/read_release_meta.sh:
+#   - regular file (not missing, not a directory), 1..64 bytes
+#   - strictly ASCII printable + [ \t\r\n] (rejects NUL, \v, \f, non-ASCII)
+#   - strips ONLY leading/trailing [ \t\r\n] (never deletes internal whitespace)
+#   - release_seq: ^[1-9][0-9]*$ and <= 9007199254740991 (2^53 - 1)
+#   - version:     ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9._-]+)?(\+[A-Za-z0-9._-]+)?$
+
+function(cw_read_release_meta mode path out_var)
+	if(NOT EXISTS "${path}" OR IS_DIRECTORY "${path}")
+		message(FATAL_ERROR "Missing or non-regular ${mode} file at ${path}")
+	endif()
+	file(SIZE "${path}" _cw_meta_sz)
+	if(_cw_meta_sz EQUAL 0 OR _cw_meta_sz GREATER 64)
+		message(FATAL_ERROR "${mode} file ${path} size ${_cw_meta_sz} outside [1, 64]")
+	endif()
+	file(READ "${path}" _cw_meta_hex HEX)
+	if(NOT _cw_meta_hex MATCHES "^(09|0a|0d|[2-6][0-9a-f]|7[0-9a-e])+$")
+		message(FATAL_ERROR "${mode} file ${path} contains invalid control or non-ASCII bytes")
+	endif()
+	file(READ "${path}" _cw_meta_val)
+	string(REGEX REPLACE "^[ \t\r\n]+" "" _cw_meta_val "${_cw_meta_val}")
+	string(REGEX REPLACE "[ \t\r\n]+$" "" _cw_meta_val "${_cw_meta_val}")
+	if(mode STREQUAL "release_seq")
+		if(NOT _cw_meta_val MATCHES "^[1-9][0-9]*$")
+			message(FATAL_ERROR "RELEASE_SEQ ('${_cw_meta_val}') must be a positive decimal integer")
+		endif()
+		string(LENGTH "${_cw_meta_val}" _cw_meta_len)
+		if(_cw_meta_len GREATER 16 OR (_cw_meta_len EQUAL 16 AND _cw_meta_val STRGREATER "9007199254740991"))
+			message(FATAL_ERROR "RELEASE_SEQ ('${_cw_meta_val}') exceeds max safe JSON integer 9007199254740991")
+		endif()
+	elseif(mode STREQUAL "version")
+		if(NOT _cw_meta_val MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?(-[A-Za-z0-9._-]+)?(\\+[A-Za-z0-9._-]+)?$")
+			message(FATAL_ERROR "VERSION ('${_cw_meta_val}') must be a valid SemVer")
+		endif()
+	else()
+		message(FATAL_ERROR "Unknown release metadata mode '${mode}'")
+	endif()
+	set(${out_var} "${_cw_meta_val}" PARENT_SCOPE)
+endfunction()
+
+# Script-mode entry point for unit tests:
+#   cmake -DCW_META_MODE=<version|release_seq> -DCW_META_FILE=<path> -P cmake/read_release_meta.cmake
+if(CMAKE_SCRIPT_MODE_FILE)
+	if(NOT DEFINED CW_META_MODE OR NOT DEFINED CW_META_FILE)
+		message(FATAL_ERROR "CW_META_MODE and CW_META_FILE are required")
+	endif()
+	cw_read_release_meta("${CW_META_MODE}" "${CW_META_FILE}" _cw_script_out)
+	message(STATUS "CW_META_VALUE=${_cw_script_out}")
+endif()

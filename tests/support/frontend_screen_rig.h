@@ -747,6 +747,14 @@ int net_socket_receive(net_socket_t socket, void* data, size_t length) {
 	(void)length;
 	return -1;
 }
+int net_socket_receive_timeout(net_socket_t socket, void* data, size_t length,
+							   unsigned timeout_ms) {
+	(void)socket;
+	(void)data;
+	(void)length;
+	(void)timeout_ms;
+	return -1;
+}
 int net_socket_send(net_socket_t socket, const void* data, size_t length) {
 	(void)socket;
 	(void)data;
@@ -768,6 +776,9 @@ bool thread_spawn_disposable(struct thread* t, void* (*entry)(void* arg),
 void thread_dispose(struct thread* t, bool completed) {
 	(void)t;
 	(void)completed;
+}
+void thread_msleep(size_t ms) {
+	fe_now += (uint64_t)ms;
 }
 bool thread_mutex_init(struct thread_mutex* m) { (void)m; return true; }
 void thread_mutex_destroy(struct thread_mutex* m) { (void)m; }

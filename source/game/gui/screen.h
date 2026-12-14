@@ -142,6 +142,7 @@ struct menu_rect;
  * composer. Defined in screen_sign.c. */
 void screen_menu_panel_draw(const struct menu_rect* panel);
 void screen_ingame_render3D_owned(struct client_session* owner, mat4 view);
+void screen_ingame_render_hand_owned(struct client_session* owner);
 void screen_ingame_render2D_owned(struct client_session* owner,
 	const struct input_player_frame* input, int width, int height);
 struct input_device;
@@ -293,6 +294,10 @@ extern struct screen* screen_multiplayer_connect;
 #define MPC_DISCONNECT_LOCAL 0x100u
 void screen_multiplayer_connect_show_disconnected(const char* reason,
 												  uint32_t kind);
+/* S3 (audit 2026-12-07 §11): non-NULL error text while the connect screen is
+ * in MPC_ERROR (e.g. missing mp.username or invalid mp.server before dialing),
+ * so heartbeat mp_end_reason never reports an empty string on pre-dial failures. */
+const char* screen_multiplayer_connect_error(void);
 
 // NEW multiplayer setup screen (carve-out #2, maintainer-requested
 // 2026-08-31): Beta 1.7.3's GuiMultiplayer is just one address field with
@@ -917,7 +922,41 @@ bool screen_mps_test_refresh_enabled(void);
 // in the gap), or 2 (abandon -- still not done and the deadline stands).
 int screen_mps_test_ping_toctou_decide(bool done_now,
 									   bool deadline_now_reached);
+/* Test-only: park a synthetic ping worker in s_ping_reap[] to verify shutdown
+ * reap joins completed workers (completed=true) and abandons blocked workers
+ * (completed=false) without hanging Wii LWP_JoinThread. */
+void screen_mps_test_park_worker(void* (*entry)(void* user), void* user,
+								 bool wait_until_done);
+/* Test-only seams for driving the production ping sweep/worker deterministically
+ * (Code Review 2026-12-11 findings 2, 3, and 8). */
+struct screen_mps_test_socket_ops {
+	intptr_t (*connect)(const char* host, uint16_t port, char* err,
+						size_t err_cap, void* user);
+	int (*send)(intptr_t sock, const void* data, size_t len, void* user);
+	int (*receive_timeout)(intptr_t sock, void* data, size_t len,
+						   unsigned timeout_ms, void* user);
+	void (*close)(intptr_t sock, void* user);
+	void* user;
+};
+void screen_mps_test_set_clock_fn(int64_t (*now_ms_fn)(void* user), void* user);
+void screen_mps_test_set_socket_ops(
+	const struct screen_mps_test_socket_ops* ops);
+void screen_mps_test_set_ping_net_ready(bool ready);
+void screen_mps_test_ping_reset_sweep(void);
+void screen_mps_test_ping_tick(void);
+void screen_mps_test_ping_reset_counters(void);
+void screen_mps_test_set_row_status(size_t row, int32_t latency_ms,
+									const char* motd, int online, int max);
+void screen_mps_test_ping_counters(uint32_t* active, uint32_t* reclaimed,
+								   uint32_t* overflow, size_t* cursor,
+								   bool* in_flight);
+bool screen_mps_test_row_ping(size_t idx, int* state, int32_t* latency_ms,
+							  bool* has_status, char* motd_out, size_t motd_cap,
+							  int32_t* online_out, int32_t* max_out,
+							  char* status_text_out, size_t status_text_cap,
+							  char* motd_fit_out, size_t motd_fit_cap);
 #endif
+bool screen_mps_ping_reap_poll(bool blocking_shutdown);
 
 // menus_dwell hardware profile (menu_autopilot.c): the bottom action-button
 // strip (Play/Rename/Delete/Create/Cancel) is pointer-only by design -- a

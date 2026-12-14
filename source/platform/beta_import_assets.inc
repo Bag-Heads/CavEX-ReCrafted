@@ -62,8 +62,11 @@ typedef struct {
 	FILE* f;
 	int c;
 	unsigned bytes, entries;
+	unsigned done, total;
+	unsigned materialized, missing;
 	uint64_t copied;
 	bool ok;
+	bool count_only;
 	bi_ctx* ctx;
 	const char* error;
 } asset_json;
@@ -213,12 +216,22 @@ static bool asset_copy(asset_json* j, const char* assets, const char* scratch,
 	if(snprintf(src, sizeof(src), "%s/objects/%.2s/%s", assets, hash, hash) >= (int)sizeof(src)
 	   || !join(dst, sizeof(dst), scratch, rel)) return asset_error(j, "Asset path too long");
 	if(is_file(dst)) return asset_error(j, "Duplicate asset path in index");
+	errno = 0;
+	FILE* in = fopen(src, "rb");
+	if(!in) {
+		if(errno == ENOENT) {
+			j->missing++;
+			fprintf(stderr, "[beta_import] skipping missing asset object %s (%s)\n",
+					hash, rel);
+			return true;
+		}
+		return asset_error(j, "Cannot read/write indexed sound object");
+	}
 	snprintf(parent, sizeof(parent), "%s", dst);
 	char* slash = strrchr(parent, '/'); *slash = 0;
-	if(!bi_mkdirs(parent)) return asset_error(j, "Cannot create asset scratch folder");
-	FILE* in = fopen(src, "rb");
-	FILE* out = in ? fopen(dst, "wb") : NULL;
-	if(!in || !out) { if(in) fclose(in); return asset_error(j, "Cannot read/write indexed sound object"); }
+	if(!bi_mkdirs(parent)) { fclose(in); return asset_error(j, "Cannot create asset scratch folder"); }
+	FILE* out = fopen(dst, "wb");
+	if(!out) { fclose(in); return asset_error(j, "Cannot read/write indexed sound object"); }
 	asset_sha1 sha = {{0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0}, 0, {0}, 0};
 	uint64_t total = 0; size_t got;
 	while(j->ok && (got = fread(buf, 1, 16384, in)) > 0) {
@@ -234,6 +247,7 @@ static bool asset_copy(asset_json* j, const char* assets, const char* scratch,
 	char actual[41]; asset_sha1_hex(&sha, actual);
 	if(j->ok && (total != size || strcmp(actual, hash)))
 		asset_error(j, "Asset object SHA-1 or size mismatch");
+	if(j->ok) j->materialized++;
 	j->copied += total;
 	return j->ok;
 }
@@ -265,46 +279,80 @@ static bool asset_objects(asset_json* j, const char* assets, const char* scratch
 		} while(j->ok);
 		if(!asset_take(j, '}')) return false;
 		if(asset_audio(rel)) {
-			bi_progress_set(j->ctx, BI_SOUNDS, 0, 0, "Verifying sounds in the asset store");
 			if(!have_hash || !have_size) return asset_error(j, "Indexed sound lacks hash or size");
-			if(!asset_copy(j, assets, scratch, rel, hash, size, buf)) return false;
+			if(j->count_only) {
+				j->total++;
+			} else {
+				j->done++;
+				bi_progress_set(j->ctx, BI_SOUNDS, (int)j->done, (int)j->total,
+								"Verifying sounds in the asset store");
+				if(!asset_copy(j, assets, scratch, rel, hash, size, buf)) return false;
+			}
 		}
 		asset_ws(j); if(j->c != ',') break; asset_next(j);
 	} while(j->ok);
 	return asset_take(j, '}');
 }
 
+static void asset_parse_index(asset_json* j, const char* assets_dir,
+							  const char* scratch, uint8_t* buf) {
+	bool objects = false;
+	asset_next(j);
+	if(asset_take(j, '{')) {
+		asset_ws(j);
+		if(j->c != '}') do {
+			char key[256];
+			if(!asset_string(j, key) || !asset_take(j, ':')) break;
+			if(!strcmp(key, "objects")) {
+				if(objects) { asset_error(j, "Duplicate objects map in asset index"); break; }
+				objects = true;
+				if(!asset_objects(j, assets_dir, scratch, buf)) break;
+			} else if(!asset_skip(j, 1)) break;
+			asset_ws(j); if(j->c != ',') break; asset_next(j);
+		} while(j->ok);
+		asset_take(j, '}'); asset_ws(j);
+		if(j->c != EOF || !objects) asset_error(j, "Malformed pre-1.6 asset index");
+	}
+}
+
 int bi_assets_import(const char* assets_dir, const char* staging_dir, bi_ctx* ctx) {
 	char path[BI_PATH_MAX], scratch[BI_PATH_MAX];
-	if(!join(path, sizeof(path), assets_dir, "indexes/pre-1.6.json")
-	   || !join(scratch, sizeof(scratch), staging_dir, ".beta-assets-read")) {
+	if(!join(scratch, sizeof(scratch), staging_dir, ".beta-assets-read")) {
 		bi_progress_set(ctx, BI_FAILED, 0, 0, "Asset path too long"); return -1;
 	}
-	FILE* f = fopen(path, "rb");
-	if(!f) {
-		if(errno == ENOENT) return 0;
-		bi_progress_set(ctx, BI_FAILED, 0, 0, "Cannot read pre-1.6 asset index"); return -1;
+	static const char* const index_names[] = {"indexes/pre-1.6.json", "indexes/legacy.json"};
+	FILE* f = NULL;
+	for(size_t i = 0; i < 2; i++) {
+		if(!join(path, sizeof(path), assets_dir, index_names[i])) {
+			bi_progress_set(ctx, BI_FAILED, 0, 0, "Asset path too long"); return -1;
+		}
+		errno = 0;
+		f = fopen(path, "rb");
+		if(f) break;
+		if(errno != ENOENT) {
+			bi_progress_set(ctx, BI_FAILED, 0, 0, "Cannot read pre-1.6 asset index"); return -1;
+		}
 	}
+	if(!f) return 0;
 	uint8_t* buf = malloc(16384);
-	asset_json j = {0}; j.f=f; j.ok=true; j.ctx=ctx;
-	bool objects = false;
+	asset_json j = {0}; j.f=f; j.ok=true; j.ctx=ctx; j.count_only=true;
 	if(!buf || !bi_mkdirs(scratch)) asset_error(&j, "Cannot create asset scratch (memory/card full?)");
-	asset_next(&j);
-	if(asset_take(&j, '{')) {
-		asset_ws(&j);
-		if(j.c != '}') do {
-			char key[256];
-			if(!asset_string(&j, key) || !asset_take(&j, ':')) break;
-			if(!strcmp(key, "objects")) {
-				if(objects) { asset_error(&j, "Duplicate objects map in asset index"); break; }
-				objects = true;
-				if(!asset_objects(&j, assets_dir, scratch, buf)) break;
-			} else if(!asset_skip(&j, 1)) break;
-			asset_ws(&j); if(j.c != ',') break; asset_next(&j);
-		} while(j.ok);
-		asset_take(&j, '}'); asset_ws(&j);
-		if(j.c != EOF || !objects) asset_error(&j, "Malformed pre-1.6 asset index");
+	if(j.ok) asset_parse_index(&j, assets_dir, scratch, buf);
+	if(j.ok && j.total > 0) {
+		if(fseek(f, 0, SEEK_SET) != 0) {
+			asset_error(&j, "Cannot read asset index");
+		} else {
+			j.bytes = 0;
+			j.entries = 0;
+			j.done = 0;
+			j.count_only = false;
+			bi_progress_set(ctx, BI_SOUNDS, 0, (int)j.total,
+							"Verifying sounds in the asset store");
+			asset_parse_index(&j, assets_dir, scratch, buf);
+		}
 	}
+	if(j.ok && j.materialized == 0 && j.missing > 0)
+		asset_error(&j, "Cannot find indexed sound objects");
 	if(ferror(f)) asset_error(&j, "Cannot read asset index");
 	fclose(f); free(buf);
 	int result = j.ok ? bi_sounds_import(scratch, staging_dir, ctx) : -1;

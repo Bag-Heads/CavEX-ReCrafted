@@ -138,43 +138,62 @@ static void test_failed_send_silent(void) {
 	puts("PASS back cue: a refused close send plays nothing");
 }
 
-/* Sort parked 2026-10-25 (maintainer: a CavEX addition, not Beta 1.7.3). No
- * input path may focus or open it, and stale state cannot resurrect it: the
- * chest closes like Beta's, D-pad UP off the top row, A, and the pointer on the
- * former header entry all leave Sort shut, silent, and request nothing. */
-static void test_sort_parked(void) {
-	assert(!container_menu_sort_supported(&wc) && !container_menu_sort_supported(&player));
+/* Milestone 2 #66: Sort UI active for wooden chests & player inventory.
+ * Verify D-pad UP / pointer entry focus & open, Close and the Sort panel's
+ * own Back button both emit MENU_SOUND_BACK (never MENU_SOUND_SECTION and
+ * never closing the chest), and local minecart chests exclude Sort. */
+static void test_sort_back_cue(void) {
+	assert(container_menu_sort_supported(&wc) && container_menu_sort_supported(&player));
 
+	/* D-pad UP off top row focuses Sort (FOCUS), A opens it (SECTION),
+	 * Close dismisses Sort (BACK) without closing the chest. */
 	reset_window();
-	menu.sort_open = true; /* stale: Back is the window's own close */
-	assert(step((struct container_input){.close = true}));
-	assert(!menu.sort_open && closed_sent());
-	assert(sound_count == 1 && sounds[0] == MENU_SOUND_BACK);
-
-	reset_window();
-	menu.sort_focus = true; /* stale: A must not open a Sort panel */
+	assert(!step((struct container_input){.up = true}));
+	assert(menu.sort_focus && !menu.sort_open && !sent_count);
+	assert(sound_count == 1 && sounds[0] == MENU_SOUND_FOCUS);
+	assert(!step((struct container_input){0}));
 	assert(!step((struct container_input){.pick = true}));
-	assert(!menu.sort_open && !menu.sort_focus);
-	assert(wc.sort.status == WINDOW_SORT_IDLE);
-	for(size_t k = 0; k < sent_count; k++) assert(sent[k].type == SRPC_WINDOW_CLICK); /* an ordinary slot click, as in Beta */
-	for(size_t k = 0; k < sound_count; k++) assert(sounds[k] != MENU_SOUND_SECTION); /* no panel opened */
+	assert(menu.sort_open && !sent_count);
+	assert(sound_count == 2 && sounds[1] == MENU_SOUND_SECTION);
+	assert(!step((struct container_input){.close = true}));
+	assert(!menu.sort_open && menu.sort_focus && !closed_sent());
+	assert(sound_count == 3 && sounds[2] == MENU_SOUND_BACK);
 
-	reset_window();
-	assert(!step((struct container_input){.up = true})); /* top row: no header target */
-	assert(!menu.sort_focus && !menu.sort_open && !sent_count);
-
+	/* Pointer click on the Sort entry opens Sort (SECTION), and clicking the
+	 * Sort panel's own Back control plays MENU_SOUND_BACK (never SECTION). */
 	reset_window();
 	struct gutil_button_bounds entry;
 	container_menu_sort_entry_bounds(&menu, &wc, 0, 0, &entry);
 	struct container_input input = {.pointer_valid = true,
-		.pointer_x = (float)(entry.x + entry.width / 2), .pointer_y = (float)(entry.y + 12)};
+		.pointer_x = (float)(entry.x + entry.width / 2),
+		.pointer_y = (float)(entry.y + entry.height / 2)};
 	assert(!step(input));
-	assert(!menu.sort_focus);
+	assert(menu.sort_focus && !menu.sort_open);
+	assert(sound_count == 1 && sounds[0] == MENU_SOUND_FOCUS);
 	input.pick = true;
 	assert(!step(input));
-	assert(!menu.sort_open && !menu.sort_focus && !sent_count);
-	assert(wc.sort.status == WINDOW_SORT_IDLE);
-	puts("PASS Sort parked: no input path focuses or opens Sort; stale state cannot");
+	assert(menu.sort_open && !sent_count);
+	assert(sound_count == 2 && sounds[1] == MENU_SOUND_SECTION);
+	int aw = 36 + gutil_font_width("Apply", 16);
+	int bw = 36 + gutil_font_width("Back", 16);
+	int gap = (616 - aw - bw - 8) / 3;
+	int bx = 12 + gap + aw + 8 + gap;
+	int fy = menu.sort_y + 326;
+	input = (struct container_input){.pointer_valid = true,
+		.pointer_x = (float)(bx + bw / 2), .pointer_y = (float)(fy + 16)};
+	assert(!step(input));
+	input.pick = true;
+	assert(!step(input));
+	assert(!menu.sort_open && !closed_sent() && !sent_count);
+	assert(sound_count == 3 && sounds[2] == MENU_SOUND_BACK);
+
+	/* Local minecart chest excludes Sort UI completely. */
+	reset_window();
+	assert(!container_menu_step(&menu, slots, 3, 0, 0, &wc,
+		WINDOWC_MINECART_CHEST, &(struct container_input){.up = true},
+		.016F, send_click, NULL));
+	assert(!menu.sort_focus && !menu.sort_open && !sound_count);
+	puts("PASS Sort UI: focus/open cues, Back button emits MENU_SOUND_BACK, minecart chest excluded");
 }
 
 int main(void) {
@@ -193,7 +212,7 @@ int main(void) {
 	test_safe_close_with_held_stack();
 	test_blocked_close_silent();
 	test_failed_send_silent();
-	test_sort_parked();
+	test_sort_back_cue();
 
 	session.windows[WINDOWC_INVENTORY] = session.windows[WINDOWC_CHEST] = NULL;
 	windowc_destroy(&wc);

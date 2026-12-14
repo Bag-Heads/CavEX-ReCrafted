@@ -17,6 +17,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 import uuid
 import zipfile
@@ -47,6 +48,30 @@ MODERN_MESSAGE = ("This is not Minecraft Beta 1.7.3 -- it is a newer version. Pi
 IMAGE_EXTENSIONS = {".png"}
 AUDIO_EXTENSIONS = {".ogg", ".wav"}
 _IMPORTER_LOCK = threading.Lock()
+
+
+# Windows briefly refuses to rename a folder (or file) while another process
+# -- typically Defender or the search indexer scanning a freshly written file
+# -- holds a handle inside it: ERROR_ACCESS_DENIED (5) or
+# ERROR_SHARING_VIOLATION (32). os.replace either renames or leaves both paths
+# exactly as they were, so a failed try changes nothing and can be repeated.
+# Only those two Windows codes are retried, 8 tries over ~1.85 s in all; any
+# other error, or the last denial, is raised unchanged (PACK-RENAME-RETRY).
+_RENAME_RETRY_WINERRORS = (5, 32)
+_RENAME_RETRY_DELAYS = (0.05, 0.1, 0.15, 0.2, 0.3, 0.45, 0.6)
+_rename_sleep = time.sleep
+
+
+def _replace_with_retry(src, dst) -> None:
+    for delay in _RENAME_RETRY_DELAYS:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in _RENAME_RETRY_WINERRORS:
+                raise
+        _rename_sleep(delay)
+    os.replace(src, dst)
 
 
 class PackError(Exception):
@@ -809,7 +834,6 @@ def prepare(source, destination, look="crisp", progress=None, *, resources_path=
                 # because nothing searched .minecraft/resources).
                 found, note = (_auto_resources(picked_source, Path(scratch) / "auto")
                                if (jar_scan["ok"] and is_client_jar("zip", jar_scan["files"])
-                                   and "net/minecraft/client/minecraft.class" in logical_paths
                                    and all(any(alias.casefold() in logical_paths
                                                for alias in spec.get("source_names", [dest]))
                                            for dest, spec in _load_conversion(mapping_path)[1]["assets"].items()
@@ -1107,7 +1131,7 @@ def _prepare(source, destination, look="crisp", progress=None, *, resources_path
         manifest_bytes = _manifest_bytes(manifest)
         (staging / MANIFEST_NAME).write_bytes(manifest_bytes)
         final = parent / (_unique_name(name) + "-" + uuid.uuid4().hex[:10])
-        os.replace(staging, final)
+        _replace_with_retry(staging, final)
         staging = None
         result.update({"ok": True, "path": str(final), "name": name, "files": report_files,
                        "hashes": {r["path"]: r["sha256"] for r in written},
@@ -1201,15 +1225,16 @@ def validate_destination(destination, select=True) -> Path:
     root_input = Path(destination).expanduser()
     _reject_reparse(root_input, "CavEX location")
     if not root_input.is_dir():
-        raise PackError("sd_root_missing", "Choose an existing SD card or CavEX folder.")
+        raise PackError("sd_root_missing", "Choose an existing SD card, USB drive, or CavEX folder.")
     root = root_input.resolve()
     data_home(root)
     boot = _boot_path(root)
     if boot is None:
         raise PackError("game_not_installed",
                         "Put CavEX on the SD card first: copy the release zip's files to the "
-                        "card's top folder (so sd:/apps/cavex-recrafted/boot.dol exists), then choose "
-                        "that SD card here. For the PC game, choose the folder with "
+                        "SD card or USB drive's top folder (so sd:/apps/cavex-recrafted/boot.dol "
+                        "or usb:/apps/cavex-recrafted/boot.dol exists), then choose "
+                        "that SD card or USB drive here. For the PC game, choose the folder with "
                         "CavEX-ReCrafted.exe and config.json.")
     if boot.parent.name == "cavex-recrafted":
         with boot.open("rb") as game:
@@ -1352,8 +1377,8 @@ def _read_only_error(path: Path) -> PackError:
         "config_read_only",
         "CavEX's settings file is read-only, so the new pack could not be switched on: {0}. "
         "On your PC, right-click that config.json, choose Properties, untick Read-only, "
-        "then run the import again. If it is on the SD card, also check the card's lock "
-        "switch.".format(path), str(path))
+        "then run the import again. If it is on an SD card or USB drive, also check "
+        "the SD card's lock switch.".format(path), str(path))
 
 
 def _plan_select(config_path: Path, default_name: str, pack_value: str, audio_select: bool,
@@ -1603,17 +1628,17 @@ def install(prepared, sd_root, select=True, *, progress=None, audio_select=False
             # Move the old copy aside (same volume, so atomic), publish the new
             # one, then delete the old: the game never sees a half-written pack.
             retired = data_home(root) / (".cavewii-replaced-" + uuid.uuid4().hex[:10])
-            os.replace(target, retired)
+            _replace_with_retry(target, retired)
             try:
-                os.replace(staging, target)
+                _replace_with_retry(staging, target)
             except OSError:
-                os.replace(retired, target)
+                _replace_with_retry(retired, target)
                 raise
             shutil.rmtree(retired, ignore_errors=True)
             result["replaced"] = True
             result["warnings"].append("Replaced the unchanged previous import in {0} (same source content).".format(target.name))
         else:
-            os.replace(staging, target)
+            _replace_with_retry(staging, target)
         staging = None
         result.update({"path": str(target), "pack_name": target.name})
         if select and (has_textures or audio_select_effective):

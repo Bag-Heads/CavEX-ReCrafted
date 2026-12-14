@@ -836,7 +836,7 @@ static void gray_cube(struct item* it, struct item_data* stack, mat4 base,
 		icon_quad(q, clip, (uint8_t)(gfx_lookup_light(lights[face]) * 255),
 				  alpha);
 	}
-	gfx_cull_func(MODE_NONE);
+	gfx_cull_func(MODE_BACK);
 }
 static void icon_art(const struct achievements_data* d, int id, int x, int y,
 					 int size, uint8_t alpha, const struct menu_rect* clip) {
@@ -856,7 +856,7 @@ static void icon_art(const struct achievements_data* d, int id, int x, int y,
 	if(!gray)
 		return;
 	gfx_bind_texture(gray);
-	gfx_depth_range(.1F, .2F);
+	gfx_depth_range(0.015F, 0.03F);
 	gfx_write_buffers(true, true, true);
 	gfx_texture(true);
 	gfx_lighting(false);
@@ -871,8 +871,10 @@ static void icon_art(const struct achievements_data* d, int id, int x, int y,
 	{
 		unsigned tx, ty;
 		if(stack.id >= 256) {
-			tx = it->render_data.item.texture_x * 16;
-			ty = it->render_data.item.texture_y * 16;
+			uint8_t cell_x, cell_y;
+			render_item_icon_cell(it, &stack, &cell_x, &cell_y);
+			tx = cell_x * 16;
+			ty = cell_y * 16;
 		} else {
 			struct block_data data = {.type = stack.id,
 									  .metadata = stack.durability,

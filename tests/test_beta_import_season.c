@@ -300,7 +300,7 @@ void __wrap_bi_progress_step(bi_ctx* ctx, int done) {
 		if(done > s_max_done)
 			s_max_done = done;
 		if(s_cancel_at && done == s_cancel_at) {
-			ctx->cancel = true;
+			bi_cancel_set(ctx);
 			s_cancel_fired = true;
 		}
 	}

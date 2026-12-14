@@ -500,6 +500,12 @@ struct server_local {
 	 * are active (server_local_two_anchor); single player keeps
 	 * MAX_VIEW_DISTANCE. Read through server_local_view_radius(). */
 	int split_view_radius;
+	/* Opt-in split-screen far-ring view distance (config "split.far_view_distance",
+	 * default 0 = far ring OFF in split-screen, matching the 2026-09-11 ruling).
+	 * When > split_view_radius (clamped to MAX_FAR_VIEW_DISTANCE_CAP), the far
+	 * ring stays active in split-screen while the near ring stays at
+	 * split_view_radius. */
+	int split_far_view_distance;
 	/* Single-player far view distance saved while the split policy runs the
 	 * far ring off (effective far = the split radius); restored on leave. */
 	int far_view_configured;
@@ -626,6 +632,15 @@ struct server_local {
 		 * not take. One request is live, so one grant at a time can need a
 		 * slot, and no RESERVE is sent while a slot is held. */
 		uint32_t cleanup_ticket[2];
+		/* P2JOIN B1: the client refused the RESERVE for memory (NO_MEM1/
+		 * NO_MEM2). The Join keeps waiting inside its ONE budget and asks
+		 * again from wait_ticks == retry_at (0 = no cool-down); mem_reason
+		 * is the last memory refusal's reason (the expiry names it). */
+		uint16_t retry_at;
+		uint8_t mem_reason;
+		/* the admission world's generation when the Join began: a reply
+		 * for a world that changed under the wait creates nothing */
+		uint32_t world_generation;
 	} guest_join_cap;
 	/* residency-1005/6 R2: a confirmed Join whose body's own column is not
 	 * yet published (guest_terrain_ready) waits for its terrain at most
@@ -1696,6 +1711,10 @@ struct server_local {
 	bool perf_stress;
 	/* Diagnostic v1 refill + lethal-debit guard. Default OFF; never gameplay. */
 	bool perf_guard_requested, perf_guard_local_arm, perf_guard_armed;
+	/* Stress-profile-only health hold (split_sep_* hardware profiles; never
+	 * armed in normal play or via config keys): prevents drowning/lava/fall
+	 * deaths from resetting distance during extreme-separation stress runs. */
+	bool split_sep_hold_health;
 	char perf_guard_root[256];
 	uint32_t perf_guard_words[47];
 	// M1 deep reach ("lod.far_mode"): when true (default), the far ring uses the
@@ -2092,6 +2111,10 @@ struct server_local {
 	bool a2w_host_marker_fresh_body;
 	uint32_t a2w_sent[SERVER_LOCAL_WORLD_SLOTS];	 /* columns streamed */
 	uint32_t a2w_evicted[SERVER_LOCAL_WORLD_SLOTS]; /* columns evicted */
+	/* Round-robin actor cursor per secondary slot so two actors in slot 1
+	 * (e.g. both in the Nether) share streaming bandwidth fairly even when
+	 * walking far apart. */
+	uint8_t a2w_rr[SERVER_LOCAL_WORLD_SLOTS];
 };
 
 
@@ -2100,6 +2123,24 @@ static inline bool server_local_guest_join_streaming(const struct server_local* 
 	return s && s->split_enabled && s->guest_owned && s->guest_confirmed
 		&& s->guest_actor && s->guest_actor->has_pos
 		&& !s->guest_actor->finished_loading && !s->guest_join_wait.failed;
+}
+
+/* Commit 10: suspend prio-65 G9 tick-wide boost during active portal transfers,
+ * post-commit A2-W presentation/streaming, or world/death switches so heavy
+ * transition ticks never starve Wii main rendering (prio 64) while steady-state
+ * 20 TPS boost stays intact. */
+static inline bool server_local_tick_boost_allowed(
+	const struct server_local* s, bool gameplay_tick) {
+	if(!s || !gameplay_tick)
+		return false;
+	if(s->world_switch_phase != SERVER_WORLD_SWITCH_IDLE)
+		return false;
+	if(s->transfer[0].open || s->transfer[1].open)
+		return false;
+	if(s->a2w_host_presentation || s->a2w_host_marker_pending
+	   || s->a2w_guest_presentation || s->death_world_evict)
+		return false;
+	return true;
 }
 
 /* TWO anchors serve the synthetic feasibility sweep, an admitted guest, or

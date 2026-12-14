@@ -655,25 +655,40 @@ static void case_player_world(enum shot shot) {
 			target->finished_loading = other->finished_loading = true;
 			target->health = other->health = MAX_PLAYER_HEALTH;
 			target->hurt_resist_time = target->last_damage = 0;
+			target->sleeping = (shot == SHOT_HOOK);
 			target->world_slot = 1 - slot;
 			other->world_slot = slot;
 			assert(server_local_damage_candidate(&s, guest_victim) == target);
 			struct entity* p = world_shot(shot, slot, other);
 			assert(!p->tick_server(p, &s) && "foreign player consumed projectile");
 			assert(target->health == MAX_PLAYER_HEALTH && target->hurt_resist_time == 0);
-			if(shot == SHOT_HOOK) assert(!p->data.fish.bobber_hooked);
+			if(shot == SHOT_HOOK) {
+				assert(!p->data.fish.bobber_hooked);
+				assert(target->sleeping && "foreign hook woke sleeping player");
+			}
 			assert(p->pos[0] > SX && "foreign player blocked flight");
 			/* Positive control: identical coordinates, now in projectile world. */
 			target->world_slot = slot;
 			p = world_shot(shot, slot, other);
 			bool consumed = p->tick_server(p, &s);
 			assert(consumed == (shot != SHOT_HOOK));
-			assert(target->hurt_resist_time > 0);
-			if(shot == SHOT_HOOK) {
-				/* Existing player damage core arms the zero-hit window but
-				 * returns accepted=false at apply<=0, so no player latch.
-				 * The window above proves selection; keep this behavior. */
-				assert(!p->data.fish.bobber_hooked);
+			if(shot == SHOT_ARROW || shot == SHOT_FIREBALL) {
+				assert(target->hurt_resist_time > 0);
+				assert(target->health < MAX_PLAYER_HEALTH);
+			} else {
+				/* Beta 1.7.3 EntityPlayer.attackEntityFrom:380-382 (client) /
+				 * 360-362 (server) rejects var2 == 0 before super.attackEntityFrom,
+				 * so 0-damage projectiles (egg, snowball, bobber) never open
+				 * player i-frames or hurt the player. For EGG/SNOWBALL,
+				 * consumed==true above proves own-world selection; for HOOK,
+				 * waking the sleeping target [EntityPlayer.java:362-364] proves
+				 * own-world selection while keeping bobber_hooked==false. */
+				assert(target->hurt_resist_time == 0);
+				assert(target->health == MAX_PLAYER_HEALTH);
+				if(shot == SHOT_HOOK) {
+					assert(!target->sleeping && "own-world hook must select player");
+					assert(!p->data.fish.bobber_hooked);
+				}
 			}
 		}
 	}

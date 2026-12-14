@@ -289,6 +289,9 @@ void lworld_render_loading_viewport(int width, int height,
  * Geometry is local to the caller's already-clipped viewport. */
 void lworld_render_loading_owner(unsigned owner, int width, int height,
 	uint64_t now_ms, size_t loaded_chunks);
+/* Pre-reset host portal-hold pane: shares s_tip_epoch with screen_load_world
+ * and draws the moving 3-square marker (-1) instead of stale source-world %. */
+void lworld_render_host_hold(int width, int height);
 
 /* Player 2's JOINING pane (DESIGN-BUILD 11-22 lane 3, r20 join-split): the
  * lower split pane while a join has no body yet -- backdrop, the world-type

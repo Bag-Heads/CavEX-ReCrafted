@@ -379,24 +379,75 @@ static void hooks_and_adapters(void) {
 	struct container_compact navigation;
 	assert(container_compact_open(&navigation, wc.type, wc.slot_count, 0, 640, 240));
 	navigation.menu.sort_owner = &session;
-	struct container_input nav = {.pointer_valid = true, .pointer_x = 590, .pointer_y = 24};
+	/* Milestone 2 #66: Sort UI active for wooden chests & player inventory. */
+	assert(container_menu_sort_supported(&wc));
+	assert(navigation.menu.sort_entry_w > 0 && navigation.menu.sort_entry_h > 0);
+	float sx = navigation.menu.sort_entry_x + navigation.menu.sort_entry_w * 0.5f;
+	float sy = navigation.menu.sort_entry_y + navigation.menu.sort_entry_h * 0.5f;
+	/* Card 02 settled-pointer rule: arrival-frame A on Sort does not open it. */
+	struct container_input nav = {.pointer_valid = true, .pointer_x = sx, .pointer_y = sy, .pick = true};
 	container_compact_step(&navigation, &wc, window, &nav, .016f, send_click, NULL);
-	/* Sort UI parked 2026-10-25 (maintainer): the former header entry is not a
-	 * target, and A there, D-pad UP and a plain A never open a panel or start a
-	 * sort. The executor below stays exercised through client_session_sort_*. */
-	assert(!container_menu_sort_supported(&wc));
-	assert(!navigation.menu.sort_focus && !navigation.menu.sort_open);
+	assert(!navigation.menu.sort_open && tail == 0);
+	/* Rested one full frame on Sort, then fresh A opens the Sort popup. */
+	nav.pick = false;
+	container_compact_step(&navigation, &wc, window, &nav, .016f, send_click, NULL);
+	assert(!navigation.menu.sort_open);
 	nav.pick = true;
 	container_compact_step(&navigation, &wc, window, &nav, .016f, send_click, NULL);
-	assert(!navigation.menu.sort_focus && !navigation.menu.sort_open);
-	nav = (struct container_input){.up=true};
+	assert(navigation.menu.sort_open && tail == 0);
+	/* Close dismisses the Sort popup without closing the chest. */
+	nav = (struct container_input){.close = true};
+	assert(!container_compact_step(&navigation, &wc, window, &nav, .016f, send_click, NULL));
+	assert(!navigation.menu.sort_open && navigation.menu.sort_focus && tail == 0);
+	/* D-pad DOWN leaves Sort focus; UP from top-row slot reaches Sort focus. */
+	nav = (struct container_input){.down = true};
 	container_compact_step(&navigation, &wc, window, &nav, .016f, send_click, NULL);
 	assert(!navigation.menu.sort_focus && !navigation.menu.sort_open);
+	nav = (struct container_input){0};
+	container_compact_step(&navigation, &wc, window, &nav, .016f, send_click, NULL);
+	assert(container_compact_focus_slot(&navigation, 0));
+	nav = (struct container_input){.up = true};
+	container_compact_step(&navigation, &wc, window, &nav, .016f, send_click, NULL);
+	assert(navigation.menu.sort_focus && !navigation.menu.sort_open);
+	nav = (struct container_input){0};
+	container_compact_step(&navigation, &wc, window, &nav, .016f, send_click, NULL);
+	nav = (struct container_input){.pick = true};
+	container_compact_step(&navigation, &wc, window, &nav, .016f, send_click, NULL);
+	assert(navigation.menu.sort_open && navigation.menu.sort_operation == INVENTORY_SORT_CHEST_GROUP);
+	/* Held item blocks Apply cleanly without closing the popup or sending RPCs. */
 	gstate.remote_session = true;
-	nav = (struct container_input){.pick=true};
+	windowc_get_latest(&wc)->picked_item = stack(1, 1);
+	nav = (struct container_input){.pick = true};
 	container_compact_step(&navigation, &wc, window, &nav, .016f, send_click, NULL);
-	assert(!navigation.menu.sort_open && wc.sort.status == WINDOW_SORT_IDLE);
+	assert(navigation.menu.sort_open && navigation.menu.send_failed
+		&& wc.sort.status == WINDOW_SORT_IDLE && tail == 0);
+	windowc_get_latest(&wc)->picked_item = (struct item_data){0};
+	/* Clear cursor -> D-pad A applies and completes the remote sort. */
+	nav = (struct container_input){.pick = true};
+	container_compact_step(&navigation, &wc, window, &nav, .016f, send_click, NULL);
+	assert(!navigation.menu.sort_open && !navigation.menu.sort_focus
+		&& wc.sort.status == WINDOW_SORT_RUNNING);
+	complete();
 	gstate.remote_session = false;
+	/* Local minecart chest (WINDOWC_MINECART_CHEST) excludes Sort UI. */
+	struct container_compact minecart;
+	assert(container_compact_open(&minecart, wc.type, wc.slot_count, 0, 640, 240));
+	minecart.menu.sort_owner = &session;
+	assert(container_compact_focus_slot(&minecart, 0));
+	nav = (struct container_input){.up = true};
+	container_compact_step(&minecart, &wc, WINDOWC_MINECART_CHEST, &nav, .016f, send_click, NULL);
+	assert(minecart.menu.sort_disabled && !minecart.menu.sort_focus && !minecart.menu.sort_open);
+	/* Split-screen isolation: opening Sort on P1 never touches P2's view. */
+	struct container_compact p1, p2;
+	assert(container_compact_open_pane(&p1, wc.type, wc.slot_count, 0, 640, 240, CONTAINER_COMPACT_PANE_UPPER));
+	assert(container_compact_open_pane(&p2, wc.type, wc.slot_count, 0, 640, 240, CONTAINER_COMPACT_PANE_LOWER));
+	struct container_compact p2_before = p2;
+	assert(container_compact_focus_slot(&p1, 0));
+	nav = (struct container_input){.up = true};
+	container_compact_step(&p1, &wc, window, &nav, .016f, send_click, NULL);
+	nav = (struct container_input){.pick = true};
+	container_compact_step(&p1, &wc, window, &nav, .016f, send_click, NULL);
+	assert(p1.menu.sort_open && !memcmp(&p2, &p2_before, sizeof(p2)));
 	cleanup();
 	for(unsigned imported = 0; imported < 2; imported++) {
 		setup(63, INVENTORY_SORT_CHEST_GROUP, true);

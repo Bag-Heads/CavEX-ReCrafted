@@ -58,8 +58,10 @@ void server_creative_handle_give_for(struct server_local* s,
 	if(!s->creative_mode)
 		return;
 
-	/* Registry validation: unregistered ids grant nothing. count is
-	 * server-chosen -- the client never controls stack size. */
+	/* Registry validation: unregistered ids and non-Beta BLOCK_IRON_CHEST
+	 * (maintainer 2026-12-12) grant nothing. count is server-chosen. */
+	if(call->payload.creative_give.id == BLOCK_IRON_CHEST)
+		return;
 	struct item_data give = {
 		.id = call->payload.creative_give.id,
 		.durability = call->payload.creative_give.durability,

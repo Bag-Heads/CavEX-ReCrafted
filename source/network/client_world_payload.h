@@ -265,6 +265,12 @@ struct clin_world_payload_memory {
 	 * dictionary capacity and the render-view pointer lists. No light
 	 * stacks, far skins, entities or fixed storage. Part of mem1_bytes. */
 	size_t need_class_mem1;
+	/* PORTAL-F1: the part of need_class_mem1 a drained world KEEPS: the
+	 * section dictionary's data buffer and the render-view pointer lists, at
+	 * their current capacities. Not the shells and not the dictionary index:
+	 * erasing columns shrinks the index, never the data buffer (m-dict.h
+	 * _i_resize_down: "h->index will shrink, but not h->data"). */
+	size_t need_class_tables;
 };
 bool clin_world_payload_memory(unsigned slot,
 							   struct clin_world_payload_memory* out);

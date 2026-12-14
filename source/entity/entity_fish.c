@@ -326,7 +326,7 @@ static bool fish_hook_mob(struct entity* mob, struct server_local* s,
 							 angler->z - mob->data.monster.motion_d.pos[2],
 							 server_local_sound_rng());
 		mob->data.monster.knockback_time = MOB_KNOCKBACK_TICKS;
-		if(!monster_is_passive(mob->data.monster.id)) {
+		if(!s->creative_mode && !monster_is_passive(mob->data.monster.id)) {
 			mob->data.monster.aggro_time = MOB_TARGET_RETENTION_TICKS;
 			mob->data.monster.target_actor = angler_id;
 		}

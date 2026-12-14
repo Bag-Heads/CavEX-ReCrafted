@@ -233,8 +233,14 @@ enum tex_skin_result tex_player_skin_face_load(unsigned picker, unsigned cell,
 											   const char* file);
 struct tex_gfx* tex_player_skin_faces(unsigned picker);
 void tex_player_skin_picker_free(unsigned picker);
-/* "<root>/skins" on Wii (launcher-independent), "skins" on PC. */
+/* "<home>/skins" on Wii (launcher-independent), "skins" on PC. */
 const char* tex_player_skin_dir(char* buf, size_t cap);
+/* "<storage_root()>/CavEX/skins" on Wii (SD or USB), "CavEX/skins" on PC. */
+const char* tex_player_skin_extra_dir(char* buf, size_t cap);
+/* Resolve a validated skin filename across primary (skins/) then extra
+ * (CavEX/skins/). Primary wins when both exist; falls back to the primary
+ * path if neither exists on disk. Returns false on invalid name or overflow. */
+bool tex_player_skin_resolve(const char* file, char* out, size_t cap);
 
 extern struct tex_gfx texture_armor_chain1;
 extern struct tex_gfx texture_armor_chain2;

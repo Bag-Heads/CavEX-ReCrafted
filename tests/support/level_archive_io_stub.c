@@ -8,6 +8,7 @@
 #include <stddef.h>
 
 struct region_io_call;
+struct region_logical_size_entry;
 
 bool region_archive_deferred_io_enabled(void) { return false; }
 struct region_io_call* region_archive_io_call_submit(bool (*fn)(void* ctx),
@@ -31,4 +32,17 @@ bool region_archive_logical_file_size(const char* path, unsigned long* bytes) {
 	(void)path;
 	(void)bytes;
 	return false;
+}
+bool region_archive_snapshot_logical_sizes(
+	struct region_logical_size_entry** out_entries, size_t* out_count) {
+	if(out_entries)
+		*out_entries = NULL;
+	if(out_count)
+		*out_count = 0;
+	return true;
+}
+void region_archive_free_logical_sizes(
+	struct region_logical_size_entry* entries, size_t count) {
+	(void)entries;
+	(void)count;
 }

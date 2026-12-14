@@ -325,14 +325,17 @@ static bool attack_ray_skips(const struct entity* e,
  * attack_pick_input.peer): present in this pane's entity view under its own
  * id, not this pane's body, alive, and boxed. */
 static const struct entity* attack_live_peer(const struct attack_pick_input* in) {
-	const struct entity* p = in->peer;
-	if(!p || p == in->self)
+	const struct entity* ent = in->peer;
+	const struct entity* e = in->self;
+	if(!ent || ent == e)
 		return NULL;
 	/* Membership first: only a body this view really holds is dereferenced. */
-	struct entity** slot = dict_entity_get(*in->entities, p->id);
-	if(!slot || *slot != p)
+	struct entity** slot = dict_entity_get(*in->entities, ent->id);
+	if(!slot || *slot != ent)
 		return NULL;
-	return p->health > 0 && p->getBoundingBox ? p : NULL;
+	if(e && ent->world && e->world && ent->world != e->world)
+		return NULL;
+	return ent->health > 0 && ent->getBoundingBox ? ent : NULL;
 }
 
 static float clampf(float v, float lo, float hi) {

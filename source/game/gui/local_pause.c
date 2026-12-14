@@ -594,7 +594,7 @@ struct gutil_button_bounds local_pause_leaving_box(int x,int y,int w,enum menu_p
 }
 static void render_locked(const struct local_pause* p,unsigned player,
  const struct input_player_frame* f,int x,int y,int w,int h) {
- gfx_texture(false);gutil_texquad_col(x,y,0,0,0,0,w,h,0,0,0,180);gfx_texture(true);
+ gfx_blending(MODE_BLEND);gfx_texture(false);gutil_texquad_col(x,y,0,0,0,0,w,h,0,0,0,180);gfx_texture(true);
  bool full=pause_lock_full(w,h);
  if(player<CLIENT_LOCAL_PLAYERS) {
   if(!p->exit_pending||full)leaving_shown[player]=false;
@@ -680,7 +680,7 @@ void local_pause_render(const struct local_pause* p,unsigned player,const struct
  if(p->page==LOCAL_PAUSE_OWNER_OPTIONS) {
   /* UI card 06 page (its own locked layout), ahead of card 10's locked
    * Pause render so the owner page is never drawn as the Game menu. */
-  gfx_texture(false);gutil_texquad_col(x,y,0,0,0,0,w,h,0,0,0,180);gfx_texture(true);
+  gfx_blending(MODE_BLEND);gfx_texture(false);gutil_texquad_col(x,y,0,0,0,0,w,h,0,0,0,180);gfx_texture(true);
   screen_owner_options_render(player,f,x,y,w,h);
   return;
  }
@@ -696,7 +696,7 @@ void local_pause_render(const struct local_pause* p,unsigned player,const struct
   return;
  }
  if(p->page!=LOCAL_PAUSE_OPTIONS) {render_locked(p,player,f,x,y,w,h);return;}
- gfx_texture(false);gutil_texquad_col(x,y,0,0,0,0,w,h,0,0,0,180);gfx_texture(true);
+ gfx_blending(MODE_BLEND);gfx_texture(false);gutil_texquad_col(x,y,0,0,0,0,w,h,0,0,0,180);gfx_texture(true);
  int rows=pause_rows(p);
  struct menu_composition c;local_pause_compose(&c,x,y,w,h,gutil_connection_notice_width(player,true,true),rows);
  bool full=c.layout==MENU_SCREEN_FULL;if(!full)panel(&c.window);
@@ -748,7 +748,7 @@ void local_pause_render(const struct local_pause* p,unsigned player,const struct
  else gutil_connection_notices(player,true,c.notice.x-8,c.notice.y-8,c.notice.w+16,c.notice.h+16);
  enum screen_options_split_off_phase phase=screen_options_split_off_phase();
  if(p->page==LOCAL_PAUSE_OPTIONS&&phase!=SCREEN_SPLIT_OFF_IDLE) {
-  gfx_texture(false);gutil_texquad_col(x,y,0,0,0,0,w,h,0,0,0,180);gfx_texture(true);
+  gfx_blending(MODE_BLEND);gfx_texture(false);gutil_texquad_col(x,y,0,0,0,0,w,h,0,0,0,180);gfx_texture(true);
   struct menu_rect modal=split_modal_panel(w,h);modal.x+=x;modal.y+=y;panel(&modal);
   const char* body="Player 2 will leave the local session.";
   if(phase==SCREEN_SPLIT_OFF_LEAVE_PENDING)body="Waiting for Player 2 to leave...";

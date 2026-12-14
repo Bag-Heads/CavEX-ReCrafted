@@ -23,6 +23,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 struct displaylist_backing;
 
@@ -30,8 +31,8 @@ struct displaylist {
 	void* data;
 	size_t length; // Wii: emit capacity; once finished, allocation incl. GX padding
 	size_t index;
-	/* Keep the seven ownership/emit flags in one byte: devkitPPC sizeof
-	 * stays 24 B despite the last-use stamp and backing lease. No stream bits. */
+	/* Keep all eight ownership/emit flags in one byte: devkitPPC sizeof
+	 * stays 24 B despite the last-use stamp and backing lease. */
 	bool finished : 1;
 	// Set true if an OOM (a mem2_alloc/mem2_realloc NULL during vertex emit) made an
 	// emit call early-return WITHOUT advancing index. The mesher still accumulated the
@@ -61,6 +62,11 @@ struct displaylist {
 	/* Ownership moves with the mesher's by-value publication. Only MAIN
 	 * submits; detached storage keeps this stamp until GPU retirement. */
 	bool submitted : 1;
+	/* T1 Wii GX_S8 vertex compaction: stays true while every emitted vertex
+	 * position has integer s16.8 coordinates ((x|y|z)&0xFF == 0), so
+	 * displaylist_finalize can compact POS from 3x s16.8 (6 B) to 3x s8.0
+	 * (3 B) in place using GX_VTXFMT5/6. Always false on PC. */
+	bool compact_pos : 1;
 	uint8_t tint[3];
 	uint32_t last_submit;
 	struct displaylist_backing* backing;
@@ -114,6 +120,60 @@ void displaylist_set_tinted(struct displaylist* l, bool tinted);
 // No-op on the byte stream of a non-tinted list. White = no tint.
 void displaylist_set_tint(struct displaylist* l, uint8_t r, uint8_t g,
 						  uint8_t b);
+
+/* T1 Wii GX_S8 integer-vertex compaction helpers (shared by the Wii finalizer
+ * and PC equivalence tests so the exact compaction logic is proven on PC). */
+static inline bool displaylist_is_compact_pos(const struct displaylist* l) {
+	return l && l->compact_pos;
+}
+
+static inline bool displaylist_pos_is_s8_exact(int16_t x, int16_t y,
+											   int16_t z) {
+	return ((((uint16_t)x | (uint16_t)y | (uint16_t)z) & 0xFFu) == 0u);
+}
+
+/* Compact `vtxcnt` Wii GX vertices in-place from s16.8 (9 B untinted / 12 B
+ * tinted) to s8.0 (6 B untinted / 9 B tinted) at `vtx_base`. Validates every
+ * vertex before mutating; returns compacted byte count (vtxcnt * dst_stride)
+ * on success, or 0 (leaving `vtx_base` untouched) if any coordinate has a
+ * non-zero fractional byte. Uses host-endian 16-bit loads matching MEM_U16
+ * writes in wii/displaylist.c. */
+static inline size_t displaylist_compact_s8_stream(uint8_t* vtx_base,
+												   uint16_t vtxcnt,
+												   bool tinted) {
+	if(!vtx_base || vtxcnt == 0)
+		return 0;
+	const size_t src_stride = tinted ? 12u : 9u;
+	const size_t dst_stride = tinted ? 9u : 6u;
+	const size_t tail_bytes = tinted ? 6u : 3u;
+
+	for(uint16_t k = 0; k < vtxcnt; k++) {
+		const uint8_t* s = vtx_base + (size_t)k * src_stride;
+		uint16_t ux, uy, uz;
+		memcpy(&ux, s + 0, 2);
+		memcpy(&uy, s + 2, 2);
+		memcpy(&uz, s + 4, 2);
+		if(((ux | uy | uz) & 0xFFu) != 0u)
+			return 0;
+	}
+
+	for(uint16_t k = 0; k < vtxcnt; k++) {
+		const uint8_t* s = vtx_base + (size_t)k * src_stride;
+		uint8_t* d = vtx_base + (size_t)k * dst_stride;
+		uint16_t ux, uy, uz;
+		memcpy(&ux, s + 0, 2);
+		memcpy(&uy, s + 2, 2);
+		memcpy(&uz, s + 4, 2);
+		d[0] = (uint8_t)(ux >> 8);
+		d[1] = (uint8_t)(uy >> 8);
+		d[2] = (uint8_t)(uz >> 8);
+		/* Forward byte copy: d + 3 <= s + 6 for all k >= 0 (handles k=0
+		 * tinted overlap at bytes [6..8] without UB). */
+		for(size_t b = 0; b < tail_bytes; b++)
+			d[3 + b] = s[6 + b];
+	}
+	return (size_t)vtxcnt * dst_stride;
+}
 
 // T1-c grow-churn gauge: cumulative mem2_realloc/realloc grow cycles across
 // every list since boot. Wii-meaningful (the mem2_realloc allocate+copy+free

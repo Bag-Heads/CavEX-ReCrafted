@@ -291,23 +291,32 @@ static enum recipe_craft_reason recipe_craft_plan_build(uint16_t recipe_index,
  *
  * Pinned stacks (nbt_record == 255, inventory.c's saved-scope pin) are never
  * eligible, matching inventory_consume's own refusal to decrement one. */
-static bool recipe_craft_take(struct inventory* inv, size_t main, size_t hotbar,
-	struct item_data ingredient, bool exact, struct item_data* selected) {
+static bool recipe_craft_take_slot(struct inventory* inv, size_t main,
+	size_t hotbar, struct item_data ingredient, bool exact,
+	struct item_data* selected, size_t* out_slot) {
 	const size_t begin[2] = {hotbar, main};
 	const size_t count[2] = {INVENTORY_SIZE_HOTBAR, INVENTORY_SIZE_MAIN};
 	for(size_t range = 0; range < 2; range++)
 		for(size_t k = 0; k < count[range]; k++) {
-			struct item_data* item = &inv->items[begin[range] + k];
+			size_t slot = begin[range] + k;
+			struct item_data* item = &inv->items[slot];
 			if(!item->id || item->id != ingredient.id || !item->count
 			   || (exact && item->durability != ingredient.durability)
 			   || item_data_pinned(item))
 				continue;
 			*selected = *item;
 			selected->count = 1;
-			inventory_consume(inv, begin[range] + k);
+			inventory_consume(inv, slot);
+			if(out_slot) *out_slot = slot;
 			return true;
 		}
 	return false;
+}
+
+static bool recipe_craft_take(struct inventory* inv, size_t main, size_t hotbar,
+	struct item_data ingredient, bool exact, struct item_data* selected) {
+	return recipe_craft_take_slot(inv, main, hotbar, ingredient, exact,
+		selected, NULL);
 }
 
 /* Can this one stack be merged into [begin, end) IN FULL?
@@ -575,6 +584,69 @@ enum recipe_craft_reason inventory_crafting_one_batch_preflight(const struct inv
 enum recipe_craft_reason inventory_crafting_recipe_eligibility(const struct inventory* inv,
  enum window_type type,uint16_t recipe_index) {
  struct recipe_craft_plan plan;return recipe_craft_preflight_do(inv,type,recipe_index,&plan,false);
+}
+
+enum recipe_craft_reason inventory_crafting_plan_one_batch(
+	const struct inventory* inv, enum window_type type, uint16_t recipe_index,
+	struct inventory_craft_click_plan* out) {
+	if(!out) return RECIPE_CRAFT_INVALID_REQUEST;
+	memset(out, 0, sizeof(*out));
+	struct recipe_craft_plan plan;
+	enum recipe_craft_reason reason
+		= recipe_craft_preflight_do(inv, type, recipe_index, &plan, true);
+	if(reason != RECIPE_CRAFT_OK) return reason;
+
+	struct item_data scratch_items[CRAFTING_SIZE];
+	struct inventory scratch;
+	uint16_t scratch_maps;
+	recipe_craft_scratch(&scratch, scratch_items, &scratch_maps, inv);
+
+	size_t main = type == WINDOW_TYPE_WORKBENCH ? CRAFTING_SLOT_MAIN
+												: INVENTORY_SLOT_MAIN;
+	size_t hotbar = type == WINDOW_TYPE_WORKBENCH ? CRAFTING_SLOT_HOTBAR
+												  : INVENTORY_SLOT_HOTBAR;
+	out->grid_size = (uint8_t)(type == WINDOW_TYPE_WORKBENCH ? 9 : 4);
+	out->result = plan.result;
+
+	/* Exact same two-pass (exact before wildcard), hotbar-ascending-then-main-
+	 * ascending, skip-pinned source selection as recipe_craft_run(). Group
+	 * placements by unique source slot so each source stack is picked up once. */
+	for(unsigned pass = 0; pass < 2; pass++) {
+		for(size_t logical = 0; logical < 9; logical++) {
+			int grid_slot = recipe_craft_grid_slot(type, logical);
+			if(!plan.cells[logical].id || grid_slot < 0
+			   || plan.exact[logical] != (pass == 0))
+				continue;
+			struct item_data selected;
+			size_t src_slot = 0;
+			if(!recipe_craft_take_slot(&scratch, main, hotbar,
+				   plan.cells[logical], plan.exact[logical], &selected,
+				   &src_slot))
+				return RECIPE_CRAFT_MISSING_INGREDIENTS;
+			size_t idx = out->source_count;
+			for(size_t i = 0; i < out->source_count; i++) {
+				if(out->sources[i].source_slot == (uint8_t)src_slot) {
+					idx = i;
+					break;
+				}
+			}
+			if(idx == out->source_count) {
+				if(out->source_count >= INVENTORY_CRAFT_MAX_SOURCES)
+					return RECIPE_CRAFT_INVALID_REQUEST;
+				out->sources[idx].source_slot = (uint8_t)src_slot;
+				out->sources[idx].initial_count = inv->items[src_slot].count;
+				out->sources[idx].item = inv->items[src_slot];
+				out->sources[idx].target_count = 0;
+				out->source_count++;
+			}
+			if(out->sources[idx].target_count >= 9)
+				return RECIPE_CRAFT_INVALID_REQUEST;
+			out->sources[idx].target_slots[out->sources[idx].target_count++]
+				= (uint8_t)grid_slot;
+		}
+	}
+	if(out->source_count == 0) return RECIPE_CRAFT_INVALID_REQUEST;
+	return RECIPE_CRAFT_OK;
 }
 
 enum recipe_craft_reason inventory_crafting_one_batch(struct inventory* inv,

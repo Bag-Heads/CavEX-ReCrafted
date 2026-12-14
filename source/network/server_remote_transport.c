@@ -720,6 +720,151 @@ static void handoff_unref(struct remote_connect_handoff* handoff) {
 	}
 }
 
+#define ABANDONED_CONNECTOR_SLOTS 8
+
+struct abandoned_connector_slot {
+	bool occupied;
+	struct thread thread;
+	struct remote_connect_handoff* handoff;
+};
+
+static uint32_t s_abandoned_connectors_lock;
+static uint32_t s_abandoned_connector_leaked;
+static struct abandoned_connector_slot
+	s_abandoned_connectors[ABANDONED_CONNECTOR_SLOTS];
+
+static void abandoned_connectors_lock(void) {
+	while(__atomic_exchange_n(&s_abandoned_connectors_lock, 1u,
+							  __ATOMIC_ACQUIRE) != 0u)
+		thread_msleep(1);
+}
+
+static void abandoned_connectors_unlock(void) {
+	__atomic_store_n(&s_abandoned_connectors_lock, 0u, __ATOMIC_RELEASE);
+}
+
+#define ABANDONED_CONNECTOR_SHUTDOWN_WAIT_MS 150u
+
+bool server_remote_connector_reap_poll(bool blocking_shutdown) {
+	struct abandoned_connector_slot ready[ABANDONED_CONNECTOR_SLOTS];
+	bool ready_done[ABANDONED_CONNECTOR_SLOTS];
+	size_t n_ready = 0;
+
+	if(blocking_shutdown) {
+		ptime_t deadline
+			= time_add_ms(time_get(), ABANDONED_CONNECTOR_SHUTDOWN_WAIT_MS);
+		for(;;) {
+			bool any_pending = false;
+			abandoned_connectors_lock();
+			for(size_t i = 0; i < ABANDONED_CONNECTOR_SLOTS; i++) {
+				if(!s_abandoned_connectors[i].occupied)
+					continue;
+				if(!__atomic_load_n(&s_abandoned_connectors[i].handoff->done,
+									__ATOMIC_ACQUIRE)) {
+					any_pending = true;
+					break;
+				}
+			}
+			abandoned_connectors_unlock();
+			if(!any_pending || time_reached(time_get(), deadline))
+				break;
+			thread_msleep(5);
+		}
+	}
+
+	abandoned_connectors_lock();
+	for(size_t i = 0; i < ABANDONED_CONNECTOR_SLOTS; i++) {
+		if(!s_abandoned_connectors[i].occupied)
+			continue;
+		bool done = __atomic_load_n(&s_abandoned_connectors[i].handoff->done,
+									__ATOMIC_ACQUIRE);
+		if(done || blocking_shutdown) {
+			ready[n_ready] = s_abandoned_connectors[i];
+			ready_done[n_ready] = done;
+			n_ready++;
+			memset(&s_abandoned_connectors[i], 0,
+				   sizeof(s_abandoned_connectors[i]));
+		}
+	}
+	abandoned_connectors_unlock();
+	for(size_t i = 0; i < n_ready; i++) {
+		/* Audit 2026-12-04 §1.1: never pass completed=true for a connector
+		 * still stuck in DNS/connect (that calls LWP_JoinThread on Wii and
+		 * hangs quit). Join completed workers; honestly abandon stuck ones. */
+		if(!ready_done[i])
+			__atomic_fetch_add(&s_abandoned_connector_leaked, 1u,
+							   __ATOMIC_RELAXED);
+		thread_dispose(&ready[i].thread, ready_done[i]);
+		handoff_unref(ready[i].handoff);
+	}
+	return __atomic_load_n(&s_abandoned_connector_leaked, __ATOMIC_ACQUIRE) == 0u;
+}
+
+static bool park_abandoned_connector(struct thread* connector,
+									 struct remote_connect_handoff* handoff) {
+	server_remote_connector_reap_poll(false);
+	bool parked = false;
+	abandoned_connectors_lock();
+	for(size_t i = 0; i < ABANDONED_CONNECTOR_SLOTS; i++) {
+		if(!s_abandoned_connectors[i].occupied) {
+			s_abandoned_connectors[i].occupied = true;
+			s_abandoned_connectors[i].thread = *connector;
+			s_abandoned_connectors[i].handoff = handoff;
+			parked = true;
+			break;
+		}
+	}
+	abandoned_connectors_unlock();
+	return parked;
+}
+
+#ifdef CAVEWII_CLIENT_INTERFACE_TEST
+struct connector_test_park_ctx {
+	struct remote_connect_handoff* handoff;
+	void* (*entry)(void* user);
+	void* user;
+};
+
+static void* connector_test_park_trampoline(void* arg) {
+	struct connector_test_park_ctx* ctx = arg;
+	struct remote_connect_handoff* h = ctx->handoff;
+	void* (*entry)(void*) = ctx->entry;
+	void* user = ctx->user;
+	free(ctx);
+	if(entry)
+		entry(user);
+	thread_mutex_lock(&h->lock);
+	__atomic_store_n(&h->done, true, __ATOMIC_RELEASE);
+	thread_mutex_unlock(&h->lock);
+	handoff_unref(h);
+	return NULL;
+}
+
+void server_remote_test_park_connector(void* (*entry)(void* user), void* user,
+									   bool wait_until_done) {
+	struct remote_connect_handoff* h = calloc(1, sizeof(*h));
+	assert(h && thread_mutex_init(&h->lock));
+	h->refs = 2;
+	h->abandoned = true;
+	h->socket = NET_SOCKET_INVALID;
+	struct connector_test_park_ctx* ctx = calloc(1, sizeof(*ctx));
+	assert(ctx);
+	ctx->handoff = h;
+	ctx->entry = entry;
+	ctx->user = user;
+	struct thread t = {0};
+	assert(thread_spawn_disposable(&t, connector_test_park_trampoline, ctx, 32));
+	if(wait_until_done) {
+		ptime_t deadline = time_add_ms(time_get(), 5000);
+		while(!__atomic_load_n(&h->done, __ATOMIC_ACQUIRE)
+			  && !time_reached(time_get(), deadline))
+			thread_msleep(1);
+		assert(__atomic_load_n(&h->done, __ATOMIC_ACQUIRE));
+	}
+	assert(park_abandoned_connector(&t, h));
+}
+#endif
+
 static void* remote_connector_thread(void* user) {
 	struct remote_connect_handoff* handoff = user;
 	char error[256] = {0};
@@ -745,8 +890,8 @@ static void* remote_connector_thread(void* user) {
 	} else {
 		handoff->socket = connected;
 		snprintf(handoff->error, sizeof(handoff->error), "%s", error);
-		handoff->done = true;
 	}
+	__atomic_store_n(&handoff->done, true, __ATOMIC_RELEASE);
 	thread_mutex_unlock(&handoff->lock);
 	handoff_unref(handoff);
 	if(session_pinned)
@@ -778,12 +923,13 @@ static void* remote_read_thread(void* user) {
 	bool connector_running = false;
 	/* S5: spawn/dispose through the platform seam -- PC detaches (OS reaps),
 	 * Wii keeps the handle so a COMPLETED connector's 64 KB stack is
-	 * reclaimed on join, while an ABANDONED one is leaked on purpose (the
-	 * documented disposable-connector contract, thread.h). Priority 32 =
-	 * the mesher band: connect-phase work never competes with a live
-	 * connection's read/write pair. */
+	 * reclaimed on join, while an ABANDONED one is parked in the deferred-reap
+	 * ring and joined once done == true. Priority 32 = the mesher band:
+	 * connect-phase work never competes with a live connection's read/write
+	 * pair. */
 	struct thread connector;
 	if(handoff && thread_mutex_init(&handoff->lock)) {
+		thread_mutex_set_name(&handoff->lock, "remote_handoff");
 		if(thread_spawn_disposable(&connector, remote_connector_thread,
 								   handoff, 32)) {
 			connector_running = true;
@@ -814,13 +960,26 @@ static void* remote_read_thread(void* user) {
 			handoff->abandoned = true;
 		}
 		thread_mutex_unlock(&handoff->lock);
-		if(done || stop) {
+		if(done) {
 			handoff_unref(handoff);
 			handoff = NULL;
 			/* done => the connector finished (its risky blocking phase is
-			 * over; join returns promptly). stop-without-done => abandoned
-			 * mid-connect: never join, walk away. */
-			thread_dispose(&connector, done);
+			 * over; join returns promptly). */
+			thread_dispose(&connector, true);
+			break;
+		}
+		if(stop) {
+			/* stop-without-done => abandoned mid-connect: park the handle +
+			 * handoff ref in the deferred-reap ring so the 64 KB Wii stack is
+			 * reclaimed once done == true. Fall back to walking away only if
+			 * all 8 slots are already occupied by unfinished connects. */
+			if(!park_abandoned_connector(&connector, handoff)) {
+				__atomic_fetch_add(&s_abandoned_connector_leaked, 1u,
+								   __ATOMIC_RELAXED);
+				handoff_unref(handoff);
+				thread_dispose(&connector, false);
+			}
+			handoff = NULL;
 			break;
 		}
 		thread_msleep(10);
@@ -1465,11 +1624,13 @@ bool server_remote_init(struct server_remote* remote) {
 		free(impl);
 		return false;
 	}
+	thread_mutex_set_name(&impl->lock, "remote_lock");
 	if(!thread_mutex_init(&impl->frame_lock)) {
 		thread_mutex_destroy(&impl->lock);
 		free(impl);
 		return false;
 	}
+	thread_mutex_set_name(&impl->frame_lock, "remote_frame");
 	if(!thread_cond_init(&impl->write_signal)) {
 		thread_mutex_destroy(&impl->frame_lock);
 		thread_mutex_destroy(&impl->lock);
@@ -1558,6 +1719,7 @@ void server_remote_cancel(struct server_remote* remote) {
 	thread_cond_broadcast(&impl->write_signal);
 	thread_mutex_unlock(&impl->lock);
 	join_workers(impl);
+	server_remote_connector_reap_poll(false);
 	/* Both workers have now actually returned (thread_join is synchronous),
 	 * so neither can issue another recv()/send() on this fd -- safe to
 	 * release the number to the OS now. Usually a no-op: a session whose

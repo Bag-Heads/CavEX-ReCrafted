@@ -69,6 +69,31 @@ int main(void) {
 	assert(!wolf_flag_get(owned->data.monster.wolf_flags, WOLF_FLAG_SITTING));
 	assert(owned->data.monster.wolf_target_id == UINT32_MAX); /* no retaliation */
 
+	/* Split-screen non-owner P2 attack_from target_actor latch [EntityWolf:278-284]:
+	 * When a non-owner player (P2) strikes an already-angry wild wolf or a tamed
+	 * wolf previously targeting P1, wolf_target_id == 0 AND target_actor MUST
+	 * latch P2 (not stale P1 / {0,0}). (Tamed-wolf follow-vs-PvP tick arbitration
+	 * in server_tick_monster is tracked separately.) */
+	const struct actor_ident guest_ident = {.slot = 1, .generation = 7};
+	owned->health = 20;
+	owned->data.monster.hurt_resist_time = 0;
+	owned->data.monster.target_actor = ACTOR_IDENT_HOST;
+	assert(entity_wolf_attack_from(owned, &s, 2, 0, true, false, false, guest_ident)
+		== MONSTER_DAMAGE_FRESH);
+	assert(owned->data.monster.wolf_target_id == 0);
+	assert(actor_ident_equal(owned->data.monster.target_actor, guest_ident)
+		&& "tamed wolf struck by non-owner P2 must target P2, not stale P1");
+
+	hit->health = 8;
+	hit->data.monster.hurt_resist_time = 0;
+	hit->data.monster.target_actor = ACTOR_IDENT_HOST;
+	assert(wolf_flag_get(hit->data.monster.wolf_flags, WOLF_FLAG_ANGRY));
+	assert(entity_wolf_attack_from(hit, &s, 2, 0, true, false, false, guest_ident)
+		== MONSTER_DAMAGE_FRESH);
+	assert(hit->data.monster.wolf_target_id == 0);
+	assert(actor_ident_equal(hit->data.monster.target_actor, guest_ident)
+		&& "already-angry wild wolf struck by P2 must retarget P2");
+
 	clin_drain_discard();
 	wolf_test_clear(&s);
 	puts("test_wolf_anger_pack: PASS");

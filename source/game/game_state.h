@@ -61,6 +61,9 @@ struct game_state {
 	// gates client input/physics; the timer drives the GuiIngame fade. They cannot
 	// be conflated because timer 100 also occurs after sleeping becomes false.
 	sig_atomic_t quit;
+	/* Wii post-update self-restart: set alongside quit=true when player picks
+	 * "Restart now" after an in-app update finishes installing. */
+	bool restart_after_update;
 	struct random_gen rand_src;
 	struct config config_user;
 	struct {
@@ -82,6 +85,10 @@ struct game_state {
 		/* Beta GameSettings.viewBobbing, default true ("bobView")
 		 * [740c583 GameSettings:21,331]; ours = "render.view_bobbing". */
 		bool view_bobbing;
+		/* Closed in-game multiplayer chat feed visibility ("ui.show_chat",
+		 * default ON -> hide_chat=false so zero-init tests show chat;
+		 * Options -> Display toggle, maintainer 2026-12-12). */
+		bool hide_chat;
 		/* TextureCompassFX/TextureWatchFX item-needle animation
 		 * (platform/texture.c's item_needle_fx_tick). Default ON on PC and
 		 * Wii for faithful animation; opt out with gfx.item_needle_anim=0. */
@@ -328,7 +335,8 @@ static inline void client_session_respawn_timing_press(struct client_session* s)
 	const unsigned p = s == &gstate.players[1] ? 1u : 0u;
 	struct client_respawn_timing* t = &gstate.respawn_timing[p];
 	if(t->done) { gstate.respawn_timing_dropped[p]++; return; }
-	*t = (struct client_respawn_timing){.armed = true, .press = time_get()};
+	*t = (struct client_respawn_timing){.armed = true, .press = time_get(),
+		.hint_had = s->respawn_hint_valid};
 }
 
 /* Client entity physics owns the live gameplay world only after loading and

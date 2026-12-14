@@ -1352,13 +1352,20 @@ static void server_world_history_store(struct server_chunk* sc, unsigned plane,
  * clear debt. */
 static bool s_pub_trial;
 static inline void server_chunk_pub_touch(struct server_chunk* sc) {
-	if(!s_pub_trial)
+	if(!s_pub_trial) {
 		sc->pub_debt = true;
+		sc->landing_terrain_clean = false;
+	}
 }
 
 static void (server_chunk_store)(struct server_chunk* sc, unsigned plane,
 	unsigned index, uint8_t value) {
 	G9B_STORE(sc, plane, index, value);
+	/* Any non-trial store (block ID, metadata, sky or torch light) invalidates
+	 * a prepared secondary-slot landing snapshot so post-COMMIT streaming
+	 * sends a fresh CRPC_CHUNK instead of skipping stage 0. */
+	if(!s_pub_trial)
+		sc->landing_terrain_clean = false;
 	/* Only the server writes these aliases. An identical light nibble cannot
 	 * diverge a presentation page or emit a mutation; keep changing writes
 	 * on the original separately locked SKY-before-TORCH path. */
@@ -3147,8 +3154,20 @@ static void server_world_publish(struct server_world* w,
 	}
 	if(w->session && clin_world_payloads_enabled()) {
 		if(!server_local_world_live(w)
-		   || (w->world_index != 0 && !w->session->a2w_stream_on[w->world_index]))
+		   || (w->world_index != 0 && !w->session->a2w_stream_on[w->world_index])) {
+			/* Any non-SET_BLOCK world mutation (e.g. moving-piston RPC) dropped
+			 * while a secondary slot's stream is still off invalidates prepared
+			 * landing snapshots so post-COMMIT re-streams stage 0 cleanly. */
+			if(w->world_index != 0 && rpc->type != CRPC_SET_BLOCK) {
+				for(size_t i = 0; i < 2; i++)
+					if(w->session->transfer[i].open
+					   && w->session->transfer[i].dst_slot == w->world_index) {
+						w->session->transfer[i].landing_terrain_clean_mask = 0;
+						w->session->transfer[i].landing_armed_unviewed = false;
+					}
+			}
 			return;
+		}
 		clin_rpc_stamp(rpc, w->world_index, w->generation);
 		clin_rpc_send(rpc);
 	} else if(!w->session || w == &w->session->worlds[0]) {
@@ -6043,7 +6062,8 @@ static void quad_fluid_set(void* ctx, int x, int y, int z, uint8_t type,
 		if(driver->immediate && quad_fluid_immediate_area_loaded(q, x, z))
 			quad_fluid_push_tick(driver, x, y, z, type, NULL);
 		else if(!driver->immediate && q->sl)
-			server_world_schedule_block_tick(&q->sl->world, x, y, z, type);
+			server_world_schedule_block_tick(
+				q->pop_world ? q->pop_world : &q->sl->world, x, y, z, type);
 		quad_fluid_push_notify(driver, x, y, z);
 		return;
 	}
@@ -10391,7 +10411,10 @@ void server_world_test_unsavable_chunk(bool on, w_coord_t x, w_coord_t z) {
 }
 #endif
 
-static bool server_world_checkpoint_chunks_uw_impl(struct server_world* w) {
+static bool server_world_save_batch_end_inline(struct server_world* w);
+
+static bool server_world_checkpoint_chunks_uw_impl(struct server_world* w,
+												   bool batched) {
 	assert(w);
 	w->ckpt_unsaved_count = 0; /* IMP-QUIT-UNSAVABLE: this pass's record */
 	w->ckpt_light_failed = false;
@@ -10400,6 +10423,9 @@ static bool server_world_checkpoint_chunks_uw_impl(struct server_world* w) {
 		w->ckpt_light_failed = true;
 		return false; /* nothing written, nothing settled: retry later */
 	}
+	bool opened_batch = batched && !w->save_batch_open;
+	if(opened_batch)
+		server_world_save_batch_begin(w);
 	bool succeeded = true;
 	unsigned uw_save = hw_update_span_enter(HW_US_SAVE_LOOP);
 	const ptime_t save_t0 = time_get();
@@ -10443,6 +10469,12 @@ static bool server_world_checkpoint_chunks_uw_impl(struct server_world* w) {
 		dict_server_chunks_next(it);
 	}
 	hw_update_span_leave(uw_save);
+	if(opened_batch && !server_world_save_batch_end_inline(w)) {
+		/* A batch-end publication failure affects the whole pass, never only
+		 * a previously excused unsavable chunk. */
+		w->ckpt_unsaved_count = 0;
+		succeeded = false;
+	}
 	server_world_light_ckpt_max(
 		&s_light_drain_hb.ckpt.save_us,
 		(uint32_t)(time_diff_s(save_t0, time_get()) * 1.0e6f));
@@ -10457,7 +10489,14 @@ static bool server_world_checkpoint_chunks_uw_impl(struct server_world* w) {
 
 bool server_world_checkpoint_chunks(struct server_world* w) {
 	unsigned uw_previous = hw_update_span_enter(HW_US_CHECKPOINT);
-	bool uw_result = server_world_checkpoint_chunks_uw_impl(w);
+	bool uw_result = server_world_checkpoint_chunks_uw_impl(w, false);
+	hw_update_span_leave(uw_previous);
+	return uw_result;
+}
+
+bool server_world_checkpoint_chunks_batched(struct server_world* w) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_CHECKPOINT);
+	bool uw_result = server_world_checkpoint_chunks_uw_impl(w, true);
 	hw_update_span_leave(uw_previous);
 	return uw_result;
 }
@@ -10522,24 +10561,36 @@ void server_world_save_batch_begin(struct server_world* w) {
 		region_archive_batch_begin(server_world_region_at(w, k));
 }
 
-static bool server_world_save_batch_end_uw_impl(struct server_world* w) {
+static bool server_world_save_batch_end_uw_impl(struct server_world* w,
+												bool allow_async) {
 	assert(w);
 	if(!w->save_batch_open)
 		return true;
 	w->save_batch_open = false;
 	bool ok = true;
-	for(size_t k = 0; k < server_world_region_count(w); k++)
-		if(!region_archive_batch_end(server_world_region_at(w, k)))
+	for(size_t k = 0; k < server_world_region_count(w); k++) {
+		struct region_archive* ra = server_world_region_at(w, k);
+		bool rok = allow_async ? region_archive_batch_end(ra)
+							   : region_archive_batch_end_inline(ra);
+		if(!rok)
 			ok = false;
+	}
 	/* Anything published INLINE here (async declined, or the batch overflowed)
 	 * is durable already: settle it now rather than a window later. */
 	server_world_reconcile_pending_saves(w);
 	return ok;
 }
 
+static bool server_world_save_batch_end_inline(struct server_world* w) {
+	unsigned uw_previous = hw_update_span_enter(HW_US_BATCH_END);
+	bool uw_result = server_world_save_batch_end_uw_impl(w, false);
+	hw_update_span_leave(uw_previous);
+	return uw_result;
+}
+
 bool server_world_save_batch_end(struct server_world* w) {
 	unsigned uw_previous = hw_update_span_enter(HW_US_BATCH_END);
-	bool uw_result = server_world_save_batch_end_uw_impl(w);
+	bool uw_result = server_world_save_batch_end_uw_impl(w, true);
 	hw_update_span_leave(uw_previous);
 	return uw_result;
 }

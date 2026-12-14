@@ -1,5 +1,6 @@
 /* Copyright (c) 2026 CavEX contributors. GPL-3.0-or-later. */
 #include "portal_notice.h"
+#include "../../platform/thread.h"
 #include "../../platform/time.h"
 #include <stdio.h>
 #include <string.h>
@@ -9,9 +10,13 @@ int usleep(useconds_t); /* newlib hides it under strict C99, as in gfx.c */
 
 static uint32_t enabled, active, displayed, late_count;
 static uint32_t serial; /* server only */
+/* PORTAL-NOTICE-PANE: one slot per token parity, written by the server before
+ * it publishes `active`. The next checkpoint uses the other slot, so main,
+ * which reads `active` first and this second, never gets the next trip's
+ * travellers for the token it holds. */
+static uint8_t who[2];
 #if CW_TEST_PROFILES
 #include "../../platform/hw_telemetry.h"
-#include "../../platform/thread.h"
 /* One checkpoint at a time. The server writes cur's row before it publishes
  * `active` and reads it after it clears it; in between only the retrace
  * (which runs to completion on the Wii's one core) writes it.
@@ -170,7 +175,11 @@ uint32_t portal_notice_late_count(void) {
 	return __atomic_load_n(&late_count, __ATOMIC_RELAXED);
 }
 
-uint32_t portal_notice_begin(bool nether) {
+unsigned portal_notice_travellers(uint32_t token) {
+	return __atomic_load_n(&who[token >> 1 & 1u], __ATOMIC_ACQUIRE);
+}
+
+uint32_t portal_notice_begin_for(bool nether, unsigned travellers) {
 	if(!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE)) return 0;
 	serial = (serial + 2u) & ~1u;
 	if(!serial) serial = 2;
@@ -180,12 +189,22 @@ uint32_t portal_notice_begin(bool nether) {
 #if CW_TEST_PROFILES
 	present_begin(token, start);
 #endif
+	/* Drop any active G9 prio-65 server tick boost before waiting on main's
+	 * 100 ms VI receipt: on Wii main is prio 64, so a boosted server would
+	 * starve the exact thread that has to present this notice. */
+	thread_g9_tick_boost_end();
+	__atomic_store_n(&who[token >> 1 & 1u], (uint8_t)travellers, __ATOMIC_RELEASE);
 	__atomic_store_n(&active, token, __ATOMIC_RELEASE);
 	/* Minecraft.changeWorld:1259-1263 presents before saveWorld. R2 permits
 	 * this bounded in-place scheduling delay, with no intervening tick.
-	 * No mutex/seqlock is acquired here; main's notice path never reads the
-	 * server's world, archive, population scratch or telemetry snapshots. */
+	 * No mutex/seqlock is held on the server side here: standalone notices
+	 * (solo / both travelling / paused) paint directly via portal_notice_frame,
+	 * while single-traveller split-screen checkpoints run main's normal live
+	 * client loop for the staying partner and paint portal_notice_draw_rect on
+	 * the traveller's pane before acknowledging via gfx_frame_notice. */
 	while(__atomic_load_n(&displayed, __ATOMIC_ACQUIRE) != token) {
+		if(!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE))
+			break;
 		if(time_reached(time_get(), deadline)) {
 			__atomic_fetch_add(&late_count, 1u, __ATOMIC_RELAXED);
 			fprintf(stderr, "[portal_notice] late receipt_ms=%d\n",

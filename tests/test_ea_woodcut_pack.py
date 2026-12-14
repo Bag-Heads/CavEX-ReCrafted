@@ -11,7 +11,10 @@ Checks, on the real files:
      them to a fixed-size GX texture, so the texel count is the memory).
   3. Beta indexes: the set of drawn terrain cells is the set the generator's
      cell table names (155), the drawn item cells are the item table's cells
-     (106) plus the four armour-slot outlines, nothing else.
+     (106) plus the four armour-slot outlines and the 15 dye colour cells
+     (EA-DYE-ART: colour d at column 14 + d / 8, row 4 + d % 8, ItemDye.java:25-29;
+     each opaque cutout art of at least 24 texels that is not the ink sac's
+     picture, and no two alike), nothing else.
   4. Tint contract: the cells the game colours at run time stay exactly grey
      (grass top 0, grass side overlay 38, tall grass 39, leaves 52, fern 56,
      spruce leaves 132, redstone wire 164 / 165).
@@ -163,8 +166,17 @@ def main():
     check(t_cells == set(full_terrain._specs()), f"terrain cells drawn != cell table: {sorted(t_cells ^ set(full_terrain._specs()))}")
     check(len(t_cells) == 155, f"terrain: {len(t_cells)} cells drawn, expected 155")
     i_cells = {(x, y) for y in range(16) for x in range(16) if cell(items, x, y).getbbox()}
-    want = set(full_items.SLOTS) | set(OUTLINES)
-    check(i_cells == want, f"item cells drawn != item table + outlines: {sorted(i_cells ^ want)}")
+    # EA-DYE-ART (maintainer 2026-12-02, "yes e&a new dye icons"): the 15 dye colour cells are drawn too
+    dye_want = {(14 + d // 8, 4 + d % 8) for d in range(1, 16)}
+    check(set(full_items.DYE_CELLS) == dye_want, "full_items.DYE_CELLS is not Beta's 15 dye colour cells")
+    want = set(full_items.SLOTS) | set(OUTLINES) | dye_want
+    check(i_cells == want, f"item cells drawn != item table + outlines + dye colours: {sorted(i_cells ^ want)}")
+    ink_sac = cell(items, 14, 4).tobytes(); seen = {ink_sac}
+    for x, y in sorted(dye_want):
+        px = texels(cell(items, x, y)); art = cell(items, x, y).tobytes()
+        check(sum(1 for p in px if p[3]) >= 24 and all(p[3] in (0, 255) for p in px), f"items ({x},{y}): dye colour icon missing or not a cutout")
+        check(art not in seen, f"items ({x},{y}): dye colour icon repeats the ink sac or another colour")
+        seen.add(art)
     check(len(full_items.SLOTS) == 106, "item table is no longer 106 cells")
     # 4. tint greys
     for i in TINTED:
@@ -504,7 +516,7 @@ def main():
             print("FAIL:", text)
         print(f"test_ea_woodcut_pack: {len(failures)} FAILED")
         return 1
-    print("test_ea_woodcut_pack: PASS (terrain 155 cells, items 106 + 4 outlines, 256x256 RGBA, reproducible; outline sheet == the 4 cells; anim.png in the still cells' colours)")
+    print("test_ea_woodcut_pack: PASS (terrain 155 cells, items 106 + 4 outlines + 15 dye colours, 256x256 RGBA, reproducible; outline sheet == the 4 cells; anim.png in the still cells' colours)")
     return 0
 
 

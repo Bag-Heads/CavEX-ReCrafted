@@ -33,6 +33,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef PLATFORM_PC
+#include <sched.h>
+#endif
 
 static unsigned failures;
 static inline void check(bool cond, const char* label) {
@@ -111,15 +114,27 @@ static void* update_server(void* ptr) {
 	__atomic_store_n(&update_done, 1, __ATOMIC_RELEASE);
 	return NULL;
 }
+static inline void harness_yield_or_sleep(unsigned* spins) {
+#ifdef PLATFORM_PC
+	if((*spins)++ < 4096u) {
+		sched_yield();
+		return;
+	}
+#else
+	(void)spins;
+#endif
+	thread_msleep(1);
+}
 static inline void step(struct server_local* s) {
 	struct thread worker;
 	update_done = 0;
 	assert(thread_create(&worker, update_server, s, 64));
 	ptime_t start = time_get();
+	unsigned spins = 0;
 	while(!__atomic_load_n(&update_done, __ATOMIC_ACQUIRE)) {
 		clin_update_drain();
 		assert(time_diff_s(start, time_get()) < 20);
-		thread_msleep(1);
+		harness_yield_or_sleep(&spins);
 	}
 	thread_join(&worker);
 	clin_update_drain();
@@ -130,9 +145,10 @@ static inline void step(struct server_local* s) {
 static int consumer_running;
 static void* consumer_entry(void* unused) {
 	(void)unused;
+	unsigned spins = 0;
 	while(__atomic_load_n(&consumer_running, __ATOMIC_ACQUIRE)) {
 		clin_update_drain();
-		thread_msleep(1);
+		harness_yield_or_sleep(&spins);
 	}
 	return NULL;
 }

@@ -395,8 +395,13 @@ void bi_progress_sound_skipped(bi_ctx* ctx) {
 	ctx_unlock(ctx);
 }
 
+void bi_cancel_set(bi_ctx* ctx) {
+	if(ctx)
+		__atomic_store_n(&ctx->cancel, true, __ATOMIC_RELEASE);
+}
+
 bool bi_cancel_requested(bi_ctx* ctx) {
-	return ctx->cancel;
+	return ctx && __atomic_load_n(&ctx->cancel, __ATOMIC_ACQUIRE);
 }
 
 /* ---- paths, jar discovery ---------------------------------------------- */
@@ -1446,15 +1451,21 @@ bi_state bi_run_import(const struct bi_paths* paths, bi_ctx* ctx) {
 		}
 	}
 	/* Resources first (legacy compatibility), then fixed whole-folder roots.
-	 * No merge: the first nonempty source defines the complete sound pack. */
+	 * No merge: the first nonempty source defines the complete sound pack.
+	 * Stop if an earlier root already attempted sounds and skipped them for
+	 * memory, so secondary roots never re-attempt and double-count OOM skips. */
 	char roots[3][BI_PATH_MAX];
 	source_roots(paths, roots);
-	for(size_t r = 0; r < 3 && sounds == 0; r++) {
+	for(size_t r = 0; r < 3 && sounds == 0 && ctx->p.sounds_skipped_memory == 0; r++) {
 		char input[BI_PATH_MAX];
 		if(join(input, sizeof(input), roots[r], "resources")
-		   && strcmp(input, paths->resources_dir) && is_dir(input))
+		   && strcmp(input, paths->resources_dir) && is_dir(input)) {
+			have_resources = true;
+			bi_progress_set(ctx, BI_SOUNDS, 0, 0, "Converting sounds");
 			sounds = bi_sounds_import(input, staging, ctx);
-		if(sounds == 0 && join(input, sizeof(input), roots[r], "assets"))
+		}
+		if(sounds == 0 && ctx->p.sounds_skipped_memory == 0
+		   && join(input, sizeof(input), roots[r], "assets"))
 			sounds = bi_assets_import(input, staging, ctx);
 		if(sounds < 0)
 			return finish(ctx, staging, bi_cancel_requested(ctx) ? BI_CANCELLED : BI_FAILED, NULL);
@@ -1535,10 +1546,10 @@ bi_state bi_run_import(const struct bi_paths* paths, bi_ctx* ctx) {
 			"Copy the full .minecraft/resources folder again (see help page).";
 	else
 		msg = storage_message(
-			"Textures imported. For sounds, copy .minecraft/resources "
-			"to sd:/apps/cavex-recrafted/beta/resources and import again.",
-			"Textures imported. For sounds, copy .minecraft/resources "
-			"to usb:/apps/cavex-recrafted/beta/resources and import again.");
+			"Textures imported. For sounds on SD: beta/resources, "
+			"beta/.minecraft/resources, or assets/indexes/pre-1.6.json + objects/.",
+			"Textures imported. For sounds on USB: beta/resources, "
+			"beta/.minecraft/resources, or assets/indexes/pre-1.6.json + objects/.");
 	return finish(ctx, NULL, BI_DONE, msg);
 }
 
@@ -1795,5 +1806,5 @@ void beta_import_poll(bi_progress* out) {
 }
 
 void beta_import_cancel(void) {
-	s_ctx.cancel = true;
+	bi_cancel_set(&s_ctx);
 }

@@ -709,12 +709,16 @@ static bool level_archive_write_internal(nbt_node* root,
 	}
 }
 
+static void level_archive_note_disk_size_write(struct level_archive* la);
+
 bool level_archive_write(struct level_archive* la, struct level_archive_tag tag,
 						 void* data) {
 	assert(la && data);
 	assert(la->data);
 
 	if(level_archive_write_internal(la->data, tag, data)) {
+		if(strcmp(tag.name, LEVEL_DISK_SIZE.name) == 0)
+			level_archive_note_disk_size_write(la);
 		la->modified = true;
 		return true;
 	}
@@ -2107,14 +2111,61 @@ static bool level_archive_flush(struct level_archive* la) {
 }
 
 /* ---- G9 R19: the background (autosave) level.dat save ------------------- */
+static int64_t level_archive_disk_size_path(
+	const char* path, bool use_logical,
+	const struct region_logical_size_entry* snap, size_t snap_count);
+
+/* Thread ownership per field (do NOT pack cross-thread bools into bitfields):
+ * - immutable after submit (server -> worker): exact (mutated only by worker),
+ *   file_name, compute_disk_size, retained_copy, retained_len,
+ *   logical_snap, logical_snap_count.
+ * - worker-only before call completion (worker -> server on wait):
+ *   new_snapshot, skipped_unchanged, computed_disk_size.
+ * - server-thread-only: call, skip_install_disk_size. */
 struct level_flush_job {
 	nbt_node* exact;
 	string_t file_name;
 	nbt_node* new_snapshot;
 	struct region_io_call* call;
+	bool compute_disk_size;
+	bool skip_install_disk_size;
+	bool skipped_unchanged;
+	int64_t computed_disk_size;
+	uint8_t* retained_copy;
+	size_t retained_len;
+	struct region_logical_size_entry* logical_snap;
+	size_t logical_snap_count;
 };
+static void level_archive_note_disk_size_write(struct level_archive* la) {
+	struct level_flush_job* job = la ? la->pending_job : NULL;
+	if(job && job->compute_disk_size)
+		job->skip_install_disk_size = true;
+}
 static bool level_flush_job_run(void* ctx) {
 	struct level_flush_job* job = ctx;
+	if(job->compute_disk_size) {
+		/* Runs strictly on the IO worker in FIFO order after all prior queued
+		 * region writes have hit disk; uses the immutable server-thread
+		 * snapshot for open fflush()-only handles (avoiding NTFS/libfat stale
+		 * stat() AND avoiding cross-thread reads of s_rio_live) and stat() for
+		 * closed .mcr files. */
+		int64_t sz = level_archive_disk_size_path(
+			string_get_cstr(job->file_name), false,
+			job->logical_snap, job->logical_snap_count);
+		job->computed_disk_size = sz;
+		if(!level_archive_write_internal(job->exact, LEVEL_DISK_SIZE, &sz))
+			return false;
+		if(job->retained_copy) {
+			struct buffer bytes = nbt_dump_binary(job->exact);
+			bool unchanged = bytes.data && bytes.len == job->retained_len
+				&& !memcmp(bytes.data, job->retained_copy, bytes.len);
+			buffer_free(&bytes);
+			if(unchanged) {
+				job->skipped_unchanged = true;
+				return true;
+			}
+		}
+	}
 	return level_archive_flush_write(job->exact,
 									 string_get_cstr(job->file_name),
 									 &job->new_snapshot, false);
@@ -2128,14 +2179,24 @@ static void level_archive_settle(struct level_archive* la, bool wait) {
 	if(!wait && !region_archive_io_call_poll(job->call, &ok))
 		return;
 	ok = region_archive_io_call_wait(job->call);
-	if(ok)
-		level_archive_flush_install(la, job->new_snapshot);
-	else {
+	if(ok) {
+		if(job->compute_disk_size && !job->skip_install_disk_size && la->data) {
+			int64_t sz = job->computed_disk_size;
+			if(!level_archive_write_internal(la->data, LEVEL_DISK_SIZE, &sz))
+				la->modified = true;
+		}
+		if(!job->skipped_unchanged)
+			level_archive_flush_install(la, job->new_snapshot);
+		else
+			nbt_free_scope_sentinel(job->new_snapshot);
+	} else {
 		/* Re-dirty, never clear: a newer modification may already have set
 		 * it, and the next save rewrites the CURRENT tree. */
 		la->modified = true;
 		nbt_free_scope_sentinel(job->new_snapshot);
 	}
+	region_archive_free_logical_sizes(job->logical_snap, job->logical_snap_count);
+	free(job->retained_copy);
 	nbt_free(job->exact);
 	string_clear(job->file_name);
 	free(job);
@@ -2202,13 +2263,88 @@ bool level_archive_save_background(struct level_archive* la) {
 	return true;
 }
 
+bool level_archive_save_background_disk_size(struct level_archive* la) {
+	assert(la && la->data);
+	level_archive_settle(la, true);
+	if(!region_archive_deferred_io_enabled()) {
+		int64_t sz = level_archive_disk_size(la);
+		if(!level_archive_write(la, LEVEL_DISK_SIZE, &sz))
+			return false;
+		return level_archive_save(la);
+	}
+	if(la->lossless_blocked || la->inventory_write_refused)
+		return false;
+	nbt_node* exact = item_nbt_clone_lossless(la->data);
+	if(!exact)
+		return false;
+	struct level_flush_job* job = calloc(1, sizeof(*job));
+	if(job) {
+		if(!region_archive_snapshot_logical_sizes(
+			   &job->logical_snap, &job->logical_snap_count)) {
+			free(job);
+			job = NULL;
+		}
+	}
+	if(job) {
+		job->exact = exact;
+		job->compute_disk_size = true;
+		string_init_set(job->file_name, la->file_name);
+		nbt_node* retained = la->data->type == TAG_COMPOUND
+			? la->data->payload.tag_compound->data : NULL;
+		if(retained && retained->type == TAG_RAW_COMPOUND
+		   && retained->payload.tag_byte_array.length > 0
+		   && retained->payload.tag_byte_array.data) {
+			size_t rlen = (size_t)retained->payload.tag_byte_array.length;
+			job->retained_copy = malloc(rlen);
+			if(job->retained_copy) {
+				memcpy(job->retained_copy,
+					   retained->payload.tag_byte_array.data, rlen);
+				job->retained_len = rlen;
+			}
+		}
+		job->call = region_archive_io_call_submit(level_flush_job_run, job);
+		if(job->call) {
+			la->pending_job = job;
+			la->modified = false;
+			la->lossless_blocked = false;
+			la->inventory_write_refused = false;
+			return true;
+		}
+		region_archive_free_logical_sizes(job->logical_snap, job->logical_snap_count);
+		free(job->retained_copy);
+		string_clear(job->file_name);
+		free(job);
+	}
+	/* Inline fallback when IO worker queue is full or unavailable. */
+	nbt_free(exact);
+	int64_t sz = level_archive_disk_size_path(
+		string_get_cstr(la->file_name), true, NULL, 0);
+	if(!level_archive_write(la, LEVEL_DISK_SIZE, &sz))
+		return false;
+	return level_archive_save(la);
+}
+
 // Sum st_size for regular .mcr files directly inside `dir` (non-recursive --
 // callers walk each subdirectory they care about themselves). Best-effort: a
 // directory that doesn't exist (e.g. no Nether visited yet) contributes 0,
 // never a failure. Portable stat()-based test, matching
 // screen_select_world.c's world_dir_is_directory (dirent.d_type is not
 // populated by every libc, notably the Windows dirent shim).
-static int64_t level_archive_dir_size(const char* dir) {
+static bool snapshot_logical_lookup(
+	const struct region_logical_size_entry* snap, size_t snap_count,
+	const char* path, unsigned long* out_bytes) {
+	for(size_t k = 0; k < snap_count; k++) {
+		if(snap[k].path && strcmp(snap[k].path, path) == 0) {
+			*out_bytes = snap[k].bytes;
+			return true;
+		}
+	}
+	return false;
+}
+
+static int64_t level_archive_dir_size_ex(
+	const char* dir, bool use_logical,
+	const struct region_logical_size_entry* snap, size_t snap_count) {
 	DIR* d = opendir(dir);
 	if(!d)
 		return 0;
@@ -2229,7 +2365,12 @@ static int64_t level_archive_dir_size(const char* dir) {
 		/* G9 R19: a region with deferred writes still queued is counted at
 		 * the length those writes give it -- what the synchronous path's
 		 * stat would already see. */
-		if(region_archive_logical_file_size(string_get_cstr(p), &logical))
+		if(snap_count > 0
+		   && snapshot_logical_lookup(snap, snap_count, string_get_cstr(p),
+									  &logical))
+			total += (int64_t)logical;
+		else if(use_logical
+				&& region_archive_logical_file_size(string_get_cstr(p), &logical))
 			total += (int64_t)logical;
 		else if(stat(string_get_cstr(p), &st) == 0 && S_ISREG(st.st_mode))
 			total += (int64_t)st.st_size;
@@ -2263,10 +2404,11 @@ static int64_t level_archive_dir_size(const char* dir) {
  * ruling 2026-10-05). If a byte-exact incremental
  * tracker is wanted later, it is a dedicated follow-up against
  * region_archive.c, not a rider on this fix. */
-int64_t level_archive_disk_size(struct level_archive* la) {
-	assert(la && la->file_name);
-
-	const char* path = string_get_cstr(la->file_name);
+static int64_t level_archive_disk_size_path(
+	const char* path, bool use_logical,
+	const struct region_logical_size_entry* snap, size_t snap_count) {
+	if(!path)
+		return 0;
 	size_t len = strlen(path);
 	const char* suffix = "/level.dat";
 	size_t suffix_len = strlen(suffix);
@@ -2291,17 +2433,29 @@ int64_t level_archive_disk_size(struct level_archive* la) {
 
 	string_t region_dir;
 	string_init_printf(region_dir, "%s/region", string_get_cstr(world_dir));
-	total += level_archive_dir_size(string_get_cstr(region_dir));
+	total += level_archive_dir_size_ex(string_get_cstr(region_dir), use_logical,
+									   snap, snap_count);
 	string_clear(region_dir);
 
 	string_t nether_region_dir;
 	string_init_printf(nether_region_dir, "%s/DIM-1/region",
 					   string_get_cstr(world_dir));
-	total += level_archive_dir_size(string_get_cstr(nether_region_dir));
+	total += level_archive_dir_size_ex(string_get_cstr(nether_region_dir),
+									   use_logical, snap, snap_count);
 	string_clear(nether_region_dir);
 
 	string_clear(world_dir);
 	return total;
+}
+
+int64_t level_archive_disk_size(struct level_archive* la) {
+	assert(la && la->file_name);
+	/* LEVEL-SIZEONDISK-PENDING: settle any in-flight background level.dat
+	 * rotation before stat()ing level.dat/_old/_new so deferred autosave
+	 * matches the synchronous path's exact SizeOnDisk. */
+	level_archive_settle(la, true);
+	return level_archive_disk_size_path(string_get_cstr(la->file_name), true,
+										NULL, 0);
 }
 
 static bool level_archive_save_impl(struct level_archive* la) {

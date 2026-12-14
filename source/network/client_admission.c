@@ -303,10 +303,62 @@ static bool cap_view_rings_outstanding(uint32_t need_shells, uint32_t request_id
 	return true;
 }
 
+/* PORTAL-F1 (merge/PORTAL-REFUSAL-1201.md; real Wii 2026-12-01, toast
+ * "no MEM1 n0.5 f4.5 h0.0M"): a NEW-branch request whose destination slot
+ * already holds exactly the requested world -- current, not retiring, payload
+ * ready, the same server generation -- with NO view bound to it (so it is not
+ * SHARE_RESIDENT) and no ticket naming it. That is the world a player left
+ * behind: slot 0 is never retired, its columns drain (to the arrival core or
+ * to none), and the landing joins it instead of rebuilding it
+ * (client_interface.c clin_world_payload_prepare_landing, "An existing
+ * UNVIEWED world"). What it still holds is measured now, never assumed
+ * (clin_world_payload_memory): its chunk shells (they need no pool slot and
+ * no malloc) and need_class_tables, its section-dictionary data buffer and
+ * render lists (erasing columns never shrinks them, so the refill does not
+ * allocate them again; the dictionary INDEX does shrink and stays charged).
+ * False = nothing is credited (today's rule). */
+static bool cap_return_resident(unsigned slot, uint32_t generation,
+								uint32_t* shells, uint64_t* tables) {
+	*shells = 0;
+	*tables = 0;
+	if(!generation || slot >= CLIENT_CTX_SLOT_COUNT)
+		return false;
+	const struct client_world_context* ctx
+		= client_ctx_registry_current(clin_world_contexts(), slot);
+	if(!ctx || ctx->retiring || ctx->server_generation != generation
+	   || ctx->bound_views || !client_ctx_payload_ready(ctx)
+	   || !clin_world_payload_ready(slot))
+		return false;
+	struct clin_world_payload_memory m;
+	if(!clin_world_payload_memory(slot, &m))
+		return false;
+	*shells = cap_u32(m.terrain.chunks);
+	*tables = m.need_class_tables;
+	return true;
+}
+
+/* A guard's (or the credited) outcome: credit_bytes off the need, recorded so
+ * charged_mem1 = req_mem1 - credit_bytes always holds (hw_tel_diag.h). */
+static uint64_t cap_charge_after(const struct clin_capacity_need* need,
+								 uint64_t credit_bytes) {
+	s_decision.credit_bytes = (uint32_t)credit_bytes;
+	s_decision.charged_mem1 = (uint32_t)(need->mem1_bytes - credit_bytes);
+	return need->mem1_bytes - credit_bytes;
+}
+
 /* ADMITREUSE: the MEM1 bytes a NEW-branch need is charged after the shell
- * credit (the full need when a guard holds; the guard is recorded). */
+ * credit (the full need when a guard holds; the guard is recorded).
+ * PORTAL-F1: res_shells / res_tables are what the destination world already
+ * holds (cap_return_resident; 0, 0 for a world that does not exist yet --
+ * then every result is exactly ADMITREUSE's). Resident shells count like
+ * free pooled slots (stride per shell, under the same pool guards); resident
+ * table bytes come off the need's NON-shell part, at most that part minus
+ * the dictionary-index charge (world_local_shared_capacity_index_charge: the
+ * index regrows), whatever the pool's state. A guest respawn, a request
+ * without a shell part and a shell count that is no whole ring get neither. */
 static uint64_t cap_shell_charged(const struct clin_capacity_need* need,
-								  bool respawn, uint32_t request_id) {
+								  bool respawn, uint32_t request_id,
+								  uint32_t res_shells, uint64_t res_tables) {
 	struct clin_capacity_shell_view v = {0};
 	(s_cap_shell_view ? s_cap_shell_view : cap_default_shell_view)(&v);
 	const struct chunk_shell_pool_stats st = v.pool;
@@ -327,14 +379,29 @@ static uint64_t cap_shell_charged(const struct clin_capacity_need* need,
 		s_decision.shell_guard = HW_ADMIT_SHELL_NO_SHELL_PART;
 		return need->mem1_bytes;
 	}
+	/* PORTAL-F1: the resident world's own tables, capped at the need's
+	 * non-shell part less its index charge (columns = shells / COLUMN_HEIGHT
+	 * - 1, as world_local_shared_capacity_shells) */
+	uint64_t table_credit = 0;
+	if(res_tables && need->mem1_shells % COLUMN_HEIGHT == 0
+	   && need->mem1_shells >= 2u * COLUMN_HEIGHT) {
+		uint64_t index_charge = world_local_shared_capacity_index_charge(
+			need->mem1_shells / COLUMN_HEIGHT - 1u);
+		uint64_t non_shell = need->mem1_bytes - shell_part;
+		table_credit = non_shell > index_charge ? non_shell - index_charge : 0;
+		if(table_credit > res_tables)
+			table_credit = res_tables;
+	}
+	if(res_shells > need->mem1_shells)
+		res_shells = need->mem1_shells;
 	if(st.fallback_live || !st.slabs || !st.slot_stride) {
 		s_decision.shell_guard = HW_ADMIT_SHELL_POOL_UNHEALTHY;
-		return need->mem1_bytes;
+		return cap_charge_after(need, table_credit);
 	}
 	uint64_t rings = 0;
 	if(!cap_view_rings_outstanding(need->mem1_shells, request_id, &rings)) {
 		s_decision.shell_guard = HW_ADMIT_SHELL_RING_UNKNOWN;
-		return need->mem1_bytes;
+		return cap_charge_after(need, table_credit);
 	}
 	s_decision.ring_read = true;
 	s_decision.ring_outstanding = cap_u32(rings);
@@ -344,19 +411,19 @@ static uint64_t cap_shell_charged(const struct clin_capacity_need* need,
 	 * viewed world may count twice: errs toward refusal) */
 	uint64_t taken = (uint64_t)CLIN_CAP_SHELL_HOLDBACK + promised + rings;
 	uint64_t avail = st.free_slots > taken ? st.free_slots - taken : 0;
+	/* PORTAL-F1: shells the world already holds need no free slot */
+	avail += res_shells;
 	uint64_t credit_sh = avail < need->mem1_shells ? avail : need->mem1_shells;
 	if(!credit_sh) {
 		s_decision.shell_guard = HW_ADMIT_SHELL_ZERO_AVAIL;
-		return need->mem1_bytes;
+		return cap_charge_after(need, table_credit);
 	}
 	uint64_t credit = credit_sh * st.slot_stride;
 	if(credit > shell_part)
 		credit = shell_part;
 	s_decision.shell_guard = HW_ADMIT_SHELL_APPLIED;
 	s_decision.credit_shells = (uint32_t)credit_sh;
-	s_decision.credit_bytes = (uint32_t)credit;
-	s_decision.charged_mem1 = (uint32_t)(need->mem1_bytes - credit);
-	return need->mem1_bytes - credit;
+	return cap_charge_after(need, credit + table_credit);
 }
 
 /* C43 diagnostics: plain stores of values the decision computed. */
@@ -519,7 +586,12 @@ static enum clin_capacity_result cap_reserve_world(unsigned slot,
 	}
 #endif
 	/* ADMITREUSE: free pooled shells credited against the shell part */
-	uint64_t charged1 = cap_shell_charged(need, respawn, request_id);
+	/* PORTAL-F1: a resident, unviewed destination world is not rebuilt */
+	uint32_t res_shells = 0;
+	uint64_t res_tables = 0;
+	(void)cap_return_resident(slot, generation, &res_shells, &res_tables);
+	uint64_t charged1 = cap_shell_charged(need, respawn, request_id,
+										  res_shells, res_tables);
 	if(!cap_fits(b.mem1_free, held1, CLIN_CAP_MEM1_MARGIN, charged1))
 		return CLIN_CAP_NO_MEM1;
 	if(!cap_fits(b.mem2_free, held2, CLIN_CAP_MEM2_MARGIN, need->mem2_bytes))

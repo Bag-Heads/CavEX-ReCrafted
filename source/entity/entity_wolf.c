@@ -308,6 +308,12 @@ enum monster_damage_result entity_wolf_attack_from(
 	if(result == MONSTER_DAMAGE_ABSORBED)
 		return result;
 
+	/* CREATIVE (docs/creative_mode.md): hitting or shooting a wolf in Creative
+	 * deals damage and unsits it as usual, but never angers the wolf or pack
+	 * toward a Creative player (non-player mob attackers remain unaffected). */
+	if(attacker_is_player && s->creative_mode)
+		return result;
+
 	uint8_t* flags = &wolf->data.monster.wolf_flags;
 	bool living_attacker = attacker_is_player || attacker_id != UINT32_MAX;
 	if(!wolf_flag_get(*flags, WOLF_FLAG_TAMED)
@@ -347,6 +353,8 @@ enum monster_damage_result entity_wolf_attack_from(
 	} else if(!owner_hit && attacker_id != wolf->id && living_attacker) {
 		wolf->data.monster.wolf_target_id = attacker_id;
 		wolf->data.monster.aggro_time = MOB_TARGET_RETENTION_TICKS;
+		if(attacker_is_player)
+			wolf->data.monster.target_actor = attacker_actor;
 	}
 	return result;
 }

@@ -280,11 +280,21 @@ static uint64_t hash_deps(const struct dep* deps, size_t n) {
 
 /* ---- common prologue ---- */
 
+static void end_recording(void) {
+	if(s_recording)
+		tex_set_read_observer(NULL);
+	free(s_deps);
+	s_deps = NULL;
+	s_deps_n = 0;
+	s_deps_overflow = false;
+	s_recording = false;
+}
+
 static bool session_begin(void) {
 	s_state = NULL;
 	s_reason = "";
 	s_key_us = s_read_us = s_write_us = 0;
-	s_recording = false;
+	end_recording();
 	if(!cache_wanted())
 		return false;
 	s_pack = config_read_path(&gstate.config_user, "paths.texturepack",
@@ -760,8 +770,10 @@ static bool write_target(uint32_t target, uint64_t dep_hash) {
 }
 
 void tex_cache_after_load(bool loaded_ok) {
-	if(!s_recording)
+	if(!s_recording) {
+		end_recording();
 		return;
+	}
 	s_recording = false;
 	tex_set_read_observer(NULL);
 	uint32_t targets = s_tool_targets ? s_tool_targets
@@ -774,19 +786,19 @@ void tex_cache_after_load(bool loaded_ok) {
 		fprintf(stderr, "[texture] pack cache: this load used a source "
 						"outside the pack (the player's jar); not published\n");
 		s_veto = NULL;
-		return;
+		goto cleanup;
 	}
 	if(s_veto) {
 		fprintf(stderr, "[texture] pack cache: %s; not published\n", s_veto);
 		s_veto = NULL;
-		return;
+		goto cleanup;
 	}
 	if(!loaded_ok || !slots_match || s_deps_overflow) {
 		/* Never publish an incomplete or unaccounted load. */
 		if(!slots_match)
 			fprintf(stderr, "[texture] pack cache: load sites do not match "
 							"the slot table; not published\n");
-		return;
+		goto cleanup;
 	}
 	ptime_t t0 = time_get();
 	uint64_t dep_hash = hash_deps(s_deps, s_deps_n);
@@ -801,6 +813,8 @@ void tex_cache_after_load(bool loaded_ok) {
 		fprintf(stderr, "[texture] pack cache: could not publish into "
 						"\"%s\"; caching disabled for this load\n",
 				s_dir);
+cleanup:
+	end_recording();
 }
 
 const char* tex_cache_status(void) {

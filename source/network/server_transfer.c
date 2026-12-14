@@ -25,6 +25,7 @@
 #include "client_admission.h" /* enum clin_capacity_op / clin_capacity_result */
 #include "client_interface.h" /* CRPC_INVENTORY_SLOT, the admission CRPCs */
 #include "client_world_payload.h" /* clin_world_payloads_enabled */
+#include "complex_block_archive.h"
 #include "level_archive.h"
 #include "piston_moving_transport.h" /* piston_moving_server_snapshot_w */
 #include "portal_teleporter.h"
@@ -150,6 +151,7 @@ void server_transfer_init(struct server_local* s) {
 	s->a2w_host_marker_fresh_body = false;
 	memset(s->a2w_sent, 0, sizeof(s->a2w_sent));
 	memset(s->a2w_evicted, 0, sizeof(s->a2w_evicted));
+	memset(s->a2w_rr, 0, sizeof(s->a2w_rr));
 	s->transfer_budget_phase = SERVER_TRANSFER_BUDGET_OFF;
 	s->transfer_column_reservation_n = 0;
 	s->transfer_column_cap_waits = 0;
@@ -325,6 +327,23 @@ struct server_world* server_local_world_admit(struct server_local* s,
 	w->local = s;
 	w->session = s;
 	w->world_index = slot;
+	struct te_store legacy = server_world_tile_store(w);
+	struct tile_restore_plan plan = {0};
+	bool restored
+		= complex_archive_prepare_w(&legacy, s->level_name, dimension, &plan)
+			== STORAGE_OK
+		&& te_restore_preflight(&legacy, &plan) == STORAGE_OK
+		&& te_restore_commit(&plan);
+	if(!restored) {
+		te_restore_abort(&plan);
+		fprintf(stderr, "[world_admit] dim %d REFUSED: legacy tile-entity "
+						"archive restore failed\n", (int)dimension);
+		server_world_discard(w);
+		server_local_release_slot_world_tables(s, slot);
+		s->world_slot_state[slot] = SERVER_WORLD_SLOT_EMPTY;
+		server_local_send_hud_message(s, "Cannot open the other dimension now");
+		return NULL;
+	}
 	server_local_entity_sections_reset_slot(s, slot);
 	s->world_slot_state[slot] = SERVER_WORLD_SLOT_LIVE;
 	fprintf(stderr, "[world_admit] dim %d LIVE in slot %u (generation %u) ms=%d\n",
@@ -400,7 +419,7 @@ bool server_local_world_retire(struct server_local* s, struct server_world* w) {
 	 * checkpoint may discard anything. A failed checkpoint RETAINS the world
 	 * exactly as it was -- LIVE, resident, every entity -- and reports; the
 	 * next retire (vacant-world drain, session release) retries. */
-	if(!server_world_checkpoint_chunks(w) || !server_world_sync_regions(w)) {
+	if(!server_world_checkpoint_chunks_batched(w) || !server_world_sync_regions(w)) {
 		s->world_slot_state[slot] = SERVER_WORLD_SLOT_LIVE;
 		fprintf(stderr, "[world_retire] slot %u generation %u RETAINED: checkpoint "
 						"failed, the world stays LIVE with its entities\n",
@@ -413,8 +432,10 @@ bool server_local_world_retire(struct server_local* s, struct server_world* w) {
 	(void)server_local_try_send_w(w, (struct client_rpc) {
 		.type = CRPC_WORLD_RELEASE, .payload.world_release.retiring = true});
 	server_world_discard(w);
+	server_local_release_slot_world_tables(s, slot);
 	s->world_slot_state[slot] = SERVER_WORLD_SLOT_EMPTY;
 	s->world_slot_admitted_by_transfer[slot] = false;
+	server_transfer_on_world_vacated(s, slot);
 	fprintf(stderr, "[world_retire] slot %u generation %u EMPTY: checkpointed, "
 					"%zu entities freed\n",
 			slot, generation, freed);
@@ -435,6 +456,7 @@ static void discard_secondary_slot(struct server_local* s, uint8_t slot,
 		free_slot_entities(s, slot, generation);
 		server_world_discard(w);
 	}
+	server_local_release_slot_world_tables(s, slot);
 	s->a2w_batch_owned[slot] = false;
 	s->world_slot_state[slot] = SERVER_WORLD_SLOT_EMPTY;
 	s->world_slot_admitted_by_transfer[slot] = false;
@@ -449,12 +471,9 @@ static void discard_secondary_slot(struct server_local* s, uint8_t slot,
 			generation, why);
 }
 
-bool server_local_worlds_checkpoint_secondary(struct server_local* s) {
+bool server_local_worlds_checkpoint_secondary_chunks(struct server_local* s) {
 	if(!s)
 		return false;
-	/* H1: all-or-nothing. Every held world checkpoints and syncs BEFORE any
-	 * is discarded; one failure retains them all (LIVE, resident, entities
-	 * intact) and the caller must not proceed as if saved. */
 	for(uint8_t slot = 1; slot < SERVER_LOCAL_WORLD_SLOTS; slot++) {
 		struct server_world* w = &s->worlds[slot];
 		if(!secondary_slot_held(s, slot) || !server_world_chunks_ready(w))
@@ -463,7 +482,7 @@ bool server_local_worlds_checkpoint_secondary(struct server_local* s) {
 			return false;
 		enum server_world_slot_state was = s->world_slot_state[slot];
 		s->world_slot_state[slot] = SERVER_WORLD_SLOT_RETIRING;
-		bool saved = server_world_checkpoint_chunks(w) && server_world_sync_regions(w);
+		bool saved = server_world_checkpoint_chunks_batched(w);
 		s->world_slot_state[slot] = was;
 		if(!saved) {
 			fprintf(stderr, "[world_release] slot %u generation %u RETAINED: "
@@ -473,6 +492,38 @@ bool server_local_worlds_checkpoint_secondary(struct server_local* s) {
 		}
 	}
 	return true;
+}
+
+bool server_local_worlds_sync_secondary(struct server_local* s) {
+	if(!s)
+		return false;
+	bool ok = true;
+	for(uint8_t slot = 1; slot < SERVER_LOCAL_WORLD_SLOTS; slot++) {
+		struct server_world* w = &s->worlds[slot];
+		if(!secondary_slot_held(s, slot) || !server_world_chunks_ready(w))
+			continue;
+		enum server_world_slot_state was = s->world_slot_state[slot];
+		s->world_slot_state[slot] = SERVER_WORLD_SLOT_RETIRING;
+		bool synced = server_world_sync_regions(w);
+		s->world_slot_state[slot] = was;
+		if(!synced) {
+			fprintf(stderr, "[world_release] slot %u generation %u RETAINED: "
+							"region sync failed; nothing released\n",
+					slot, w->generation);
+			ok = false;
+		}
+	}
+	return ok;
+}
+
+bool server_local_worlds_checkpoint_secondary(struct server_local* s) {
+	if(!s)
+		return false;
+	/* H1: all-or-nothing. Every held world checkpoints and syncs BEFORE any
+	 * is discarded; one failure retains them all (LIVE, resident, entities
+	 * intact) and the caller must not proceed as if saved. */
+	return server_local_worlds_checkpoint_secondary_chunks(s)
+		&& server_local_worlds_sync_secondary(s);
 }
 
 bool server_local_worlds_release_secondary(struct server_local* s) {
@@ -669,16 +720,10 @@ enum server_transfer_rc server_transfer_request(struct server_local* s,
 		*request_id = t->id; /* duplicate requests return the existing outcome */
 		return SERVER_TRANSFER_DUPLICATE;
 	}
-	/* C84 round 2 (Sol R102 P1): with the deferred save worker on
-	 * (experimental.g9_save_io_int=1, default 0) the live-world checkpoint
-	 * takes no undo journal (server_local.c server_local_ckpt_undo_begin), so
-	 * the destination step's checkpoint could make a picked-up stack's
-	 * removal durable before level.dat holds the inventory: a cut between
-	 * them loses it. In that mode either actor's travel is refused here,
-	 * before a world is admitted or anything is saved or moved, with the
-	 * existing BUSY answer ("cannot open" on the HUD). Mode 0 is unchanged. */
-	if(region_archive_deferred_io_enabled())
-		return SERVER_TRANSFER_REFUSED_BUSY;
+	/* Live-world checkpoints now take the undo journal in both sync and
+	 * deferred region IO modes (server_local_ckpt_undo_begin + region_archive
+	 * undo hooks), so split-screen portal travel is safe with background
+	 * autosave enabled. */
 	if((actor == &s->player && s->a2w_host_presentation)
 	   || (actor == s->guest_actor && s->a2w_guest_presentation))
 		return SERVER_TRANSFER_REFUSED_BUSY;
@@ -692,6 +737,8 @@ enum server_transfer_rc server_transfer_request(struct server_local* s,
 		return SERVER_TRANSFER_REFUSED_BUSY;
 	bool was_live = server_local_world_for_dimension(s, destination) != NULL
 		&& server_local_world_live(server_local_world_for_dimension(s, destination));
+	if(!was_live)
+		thread_g9_tick_boost_end(); /* drop prio-65 boost before destination SD/gen admit */
 	struct server_world* dst = server_local_world_admit(s, destination);
 	if(!dst)
 		return SERVER_TRANSFER_REFUSED_ADMISSION;
@@ -932,6 +979,7 @@ static void column_reservation_remove(struct server_local* s, unsigned i) {
 }
 
 static unsigned s_prepare_max_ticks = SERVER_TRANSFER_PREPARE_MAX_TICKS;
+static unsigned s_drain_max_ticks = SERVER_TRANSFER_DRAIN_MAX_TICKS;
 static uint32_t s_prepare_timeouts;
 static uint32_t s_cap_excursions, s_cap_excursion_peak;
 uint32_t server_transfer_prepare_timeouts(void) { return s_prepare_timeouts; }
@@ -944,6 +992,9 @@ void server_transfer_cap_excursions(uint32_t* count, uint32_t* peak) {
 #ifdef CAVEWII_SERVER_LOCAL_TEST
 void server_transfer_test_set_prepare_max_ticks(unsigned ticks) {
 	s_prepare_max_ticks = ticks ? ticks : SERVER_TRANSFER_PREPARE_MAX_TICKS;
+}
+void server_transfer_test_set_drain_max_ticks(unsigned ticks) {
+	s_drain_max_ticks = ticks ? ticks : SERVER_TRANSFER_DRAIN_MAX_TICKS;
 }
 #endif
 
@@ -1109,6 +1160,24 @@ static w_coord_t landing_floor_div16(w_coord_t v) {
  * sends again replaces the same data on the client). Sign text is not sent
  * (the session sign store is slot 0's; a secondary world's signs arrive with
  * its own stream). */
+/* Landing core bitmask must fit in uint16_t landing_sent_mask /
+ * landing_terrain_clean_mask. */
+_Static_assert((2 * SERVER_TRANSFER_LANDING_CORE_RADIUS + 1)
+			   * (2 * SERVER_TRANSFER_LANDING_CORE_RADIUS + 1) <= 16,
+			   "landing core bitmask must fit in uint16_t");
+
+void server_transfer_invalidate_landing_world(struct server_local* s, uint8_t slot) {
+	if(!s || slot == 0 || slot >= SERVER_LOCAL_WORLD_SLOTS)
+		return;
+	for(size_t i = 0; i < 2; i++) {
+		struct server_transfer_txn* t = &s->transfer[i];
+		if(t->open && t->dst_slot == slot) {
+			t->landing_terrain_clean_mask = 0;
+			t->landing_armed_unviewed = false;
+		}
+	}
+}
+
 static void landing_stream_step(struct server_local* s,
 								struct server_transfer_txn* t) {
 	struct server_world* dst = &s->worlds[t->dst_slot];
@@ -1165,7 +1234,21 @@ static void landing_stream_step(struct server_local* s,
 				clin_chunk_slot_release(slot);
 				return; /* the inbox is full: next step */
 			}
+			if(!sc->sent) {
+				sc->pub_debt = false; /* landing snapshot holds every prior store */
+				sc->pub_digest_valid = false;
+			}
 			t->landing_sent_mask |= (uint16_t)(1u << bit);
+			/* Only mark the landing terrain reusable when dst was unviewed at
+			 * CRPC_LANDING_ARM (landing_armed_unviewed) AND is still unviewed
+			 * (!a2w_stream_on): FIFO ordering guarantees clin_world_payload_prepare_landing
+			 * saw !cur->bound_views and stamped s_payload_prepared[dst] = gen,
+			 * so COMMIT's CRPC_WORLD_RESET will join rather than rebuild. */
+			if(t->landing_armed_unviewed && dst->world_index >= 1
+			   && !s->a2w_stream_on[dst->world_index] && !sc->sent) {
+				sc->landing_terrain_clean = true;
+				t->landing_terrain_clean_mask |= (uint16_t)(1u << bit);
+			}
 			t->landing_columns_sent++;
 			sent_now++;
 		}
@@ -1175,6 +1258,8 @@ static void landing_stream_step(struct server_local* s,
 /* Lane B's gate 1: an in-place guest WORLD_RESET binding the guest's view to
  * world `w` (guest_view 1); player 0's world, body and windows untouched. */
 static void a2w_guest_gate1(struct server_world* w) {
+	if(!w)
+		return;
 	clin_rpc_send(&(struct client_rpc) {
 		.type = CRPC_WORLD_RESET,
 		.payload.world_reset.dimension = w->dimension,
@@ -1185,11 +1270,33 @@ static void a2w_guest_gate1(struct server_world* w) {
 		/* O07 / R04 D2-1: a guest move is a new binding */
 		.payload.world_reset.guest_bind_seq = server_local_guest_bind_seq_bump(),
 	});
+	if(w->session) {
+		struct client_rpc time_rpc = {
+			.type = CRPC_TIME_SET,
+			.payload.time_set = w->session->world_time,
+		};
+		clin_rpc_stamp(&time_rpc, w->world_index, w->generation);
+		clin_rpc_send(&time_rpc);
+
+		struct client_rpc weather_rpc = {
+			.type = CRPC_WEATHER_SET,
+			.payload.weather_set.raining = w->session->weather.raining,
+			.payload.weather_set.thundering = w->session->weather.thundering,
+			.payload.weather_set.rain_strength = w->session->weather.rain_strength,
+			.payload.weather_set.thunder_strength = w->session->weather.thunder_strength,
+		};
+		clin_rpc_stamp(&weather_rpc, w->world_index, w->generation);
+		clin_rpc_send(&weather_rpc);
+	}
 }
 
 void server_transfer_stream_enable(struct server_local* s, uint8_t slot) {
 	if(!s || slot == 0 || slot >= SERVER_LOCAL_WORLD_SLOTS)
 		return;
+	/* Any OTHER open transaction still preparing `slot` can no longer assume
+	 * the slot remained unviewed/prepared (note: a committing transaction has
+	 * already closed via close_txn(), so its own clean mask is unaffected). */
+	server_transfer_invalidate_landing_world(s, slot);
 	if(!s->a2w_stream_on[slot]) {
 		struct server_world* w = &s->worlds[slot];
 		/* A new gate-1 view has no old client claims, even if this same live
@@ -1554,8 +1661,16 @@ static bool a2w_pinned(const struct server_local* s, const struct server_world* 
 	return false;
 }
 
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+static bool s_test_steady_pace_enabled = true;
+void server_transfer_test_set_steady_pace_enabled(bool enabled) {
+	s_test_steady_pace_enabled = enabled;
+}
+#endif
+
 static void a2w_evict(struct server_local* s, struct server_world* w,
-					  struct server_player* const* actors, size_t n, int r) {
+					  struct server_player* const* actors, size_t n, int r,
+					  bool steady_pace) {
 	/* The primary saver decrements this shared retry clock once per tick.
 	 * Honor it here too after a failed secondary batch publication. */
 	if(s->chunk_save_retry_delay > 0)
@@ -1572,8 +1687,17 @@ static void a2w_evict(struct server_local* s, struct server_world* w,
 		if(!a2w_wanted(s, actors, n, cx, cz, r) && !a2w_pinned(s, w, cx, cz)
 		   && !server_local_rz_evict_veto(s, w, cx, cz)
 		   /* MAPFILL S2: a held map's unsettled insertion (map_fill.c) */
-		   && !(server_world_evict_hold && server_world_evict_hold(w, cx, cz)))
+		   && !(server_world_evict_hold && server_world_evict_hold(w, cx, cz))) {
+			/* G9 (ASTRA-G9-REVIEW Required 5): skip light-pinned columns
+			 * during selection so a cluster of light-pinned trailing columns
+			 * at the head of the hash table cannot starve eviction of
+			 * non-pinned columns behind them. */
+			if(server_world_light_pinned(w, cx, cz)) {
+				server_world_light_note_evict_deferred();
+				continue;
+			}
 			victims[nv++] = id;
+		}
 	}
 	if(!nv)
 		return;
@@ -1585,10 +1709,15 @@ static void a2w_evict(struct server_local* s, struct server_world* w,
 		s->a2w_batch_owned[w->world_index] = true;
 	}
 	uint32_t refused_before = w->retiring_refused;
+	int dirty_evicts = 0;
 	for(int i = 0; i < nv; i++) {
 		w_coord_t cx = S_CHUNK_X(victims[i]), cz = S_CHUNK_Z(victims[i]);
 		struct server_chunk* sc = dict_server_chunks_get(w->chunks, victims[i]);
 		if(!sc)
+			continue;
+		const bool likely_write = sc->modified || sc->has_entities
+			|| sc->persisted_entities_nonempty;
+		if(steady_pace && likely_write && dirty_evicts >= 2)
 			continue;
 		/* G9 (ASTRA-G9-REVIEW Required 5): a column pinned by pending light
 		 * is not coherent; its eviction waits for the drain. Skip it BEFORE
@@ -1610,8 +1739,11 @@ static void a2w_evict(struct server_local* s, struct server_world* w,
 			  }))
 			break;
 		a2w_publication_clear(sc);
-		if(server_world_save_chunk(w, true, cx, cz))
+		if(server_world_save_chunk(w, true, cx, cz)) {
 			s->a2w_evicted[w->world_index]++;
+			if(likely_write)
+				dirty_evicts++;
+		}
 	}
 	if(w->retiring_refused != refused_before)
 		(void)server_transfer_flush_owned_batch(s, w);
@@ -1713,13 +1845,37 @@ void server_transfer_stream_step(struct server_local* s) {
 			s->a2w_stream_on[slot] = false;
 			continue;
 		}
+		/* Maintainer-approved split-screen streaming pacing (2026-12-09 X1,
+		 * local-authority slot >= 1 only; not tick-for-tick T1, settles to
+		 * byte-identical saved world state): pace heavy secondary-world chunk
+		 * saves/generation during steady-state gameplay (both actors alive, no
+		 * transfer/presentation/respawn transition), leaving landings,
+		 * presentation settles, and death/respawn vacates at full A2W speed. */
+		bool steady_pace = !s->a2w_host_presentation
+			&& !s->a2w_guest_presentation && !pending_guest
+			&& !server_transfer_active(s)
+			&& s->guest_respawn_phase == GUEST_RESPAWN_IDLE
+			&& !s->guest_respawn_cap.reserved
+			&& !s->guest_respawn_cap.cleanup_cancel
+			&& !(s->guest_actor && s->guest_actor->health <= 0)
+			&& s->player.health > 0;
+#ifdef CAVEWII_SERVER_LOCAL_TEST
+		if(!s_test_steady_pace_enabled)
+			steady_pace = false;
+#endif
 		server_diag_set(SERVER_DIAG_A2W_EVICT);
-		a2w_evict(s, w, actors, n, r);
+		a2w_evict(s, w, actors, n, r, steady_pace);
 		for(int k = 0; k < A2W_SENDS_PER_TICK; k++) {
 			server_diag_set(SERVER_DIAG_A2W_PICK);
-			/* nearest unsent column of the wanted set */
+			/* nearest unsent column of the wanted set, served round-robin across
+			 * present actors so two separated players in slot 1 (e.g. both in
+			 * the Nether) cannot starve each other. */
 			int best_d = INT32_MAX;
 			w_coord_t bx = 0, bz = 0;
+			int fallback_d = INT32_MAX;
+			w_coord_t fx = 0, fz = 0;
+			size_t picked_actor = n;
+			size_t fallback_actor = n;
 			/* residency-1005/2 S2: a body's destination request in this
 			 * world goes first (same per-tick send budget). */
 			int32_t rqx = 0, rqz = 0;
@@ -1728,7 +1884,9 @@ void server_transfer_stream_step(struct server_local* s) {
 				bx = rqx;
 				bz = rqz;
 			}
-			for(size_t a = 0; a < n && best_d != 0; a++) {
+			const size_t start = n ? (size_t)(s->a2w_rr[slot] % n) : 0;
+			for(size_t turn = 0; turn < n && best_d == INT32_MAX; turn++) {
+				size_t a = (start + turn) % n;
 				w_coord_t acx = landing_floor_div16((w_coord_t)floor(actors[a]->x));
 				w_coord_t acz = landing_floor_div16((w_coord_t)floor(actors[a]->z));
 				/* Transfer HOLD narrows a still-uncommitted landing; after COMMIT the
@@ -1742,19 +1900,46 @@ void server_transfer_stream_step(struct server_local* s) {
 						int d = dx < 0 ? -dx : dx;
 						int e = dz < 0 ? -dz : dz;
 						d = d > e ? d : e;
-						if(d >= best_d
-						   || a2w_publication_done(w, acx + dx, acz + dz))
+						w_coord_t cx = acx + dx, cz = acz + dz;
+						if(a2w_publication_done(w, cx, cz))
+							continue;
+						const struct server_chunk* sc_chk
+							= dict_server_chunks_get(w->chunks, S_CHUNK_ID(cx, cz));
+						bool lp = (!sc_chk || sc_chk->a2w_pub_stage == 0)
+							&& server_world_light_pinned(w, cx, cz);
+						if(lp) {
+							if(d < fallback_d) {
+								fallback_d = d;
+								fx = cx;
+								fz = cz;
+								fallback_actor = a;
+							}
+							continue;
+						}
+						if(d >= best_d)
 							continue;
 						best_d = d;
-						bx = acx + dx;
-						bz = acz + dz;
+						bx = cx;
+						bz = cz;
+						picked_actor = a;
 					}
+			}
+			if(best_d == INT32_MAX && fallback_d != INT32_MAX) {
+				best_d = fallback_d;
+				bx = fx;
+				bz = fz;
+				picked_actor = fallback_actor;
 			}
 			if(best_d == INT32_MAX)
 				break; /* the whole wanted set is streamed */
+			if(picked_actor < n)
+				s->a2w_rr[slot] = (uint8_t)((picked_actor + 1) % n);
 			if(two_actors && !server_world_chunk_resident(w, bx, bz)
 			   && server_transfer_resident_columns(s) >= cap)
 				break; /* over the column cap: wait for the old area to drain */
+			const struct server_chunk* pre
+				= dict_server_chunks_get(w->chunks, S_CHUNK_ID(bx, bz));
+			const bool was_populated = pre && pre->populated;
 			struct server_chunk* sc = NULL;
 			server_diag_set(SERVER_DIAG_A2W_ENSURE);
 			if(!server_world_ensure_populated(w, s, bx, bz, &sc) || !sc)
@@ -1763,6 +1948,13 @@ void server_transfer_stream_step(struct server_local* s) {
 			if(!a2w_send_column(s, w, sc, bx, bz))
 				break; /* the client is behind: next update */
 			s->a2w_sent[slot]++;
+			/* Split-screen streaming pacing (X1): server_world_ensure_populated
+			 * resets its own 14 ms / 6-attempt budget on each call; allow at
+			 * most one unpopulated/disk-loaded column per tick in slot >= 1
+			 * (matching the primary world's 1-column/tick cadence) while still
+			 * sending up to A2W_SENDS_PER_TICK already-populated columns. */
+			if(steady_pace && !was_populated)
+				break;
 		}
 		/* Match the primary's measured 40-tick publication window. This
 		 * stream step runs before the primary increments save_batch_ticks. */
@@ -1929,6 +2121,11 @@ static void commit(struct server_local* s, struct server_transfer_txn* t,
 	actor->time_in_portal = 1.0f;
 	actor->in_portal = false;
 	actor->portal_travel_requested = false;
+	actor->fall_distance = 0.0f;
+	actor->distance_walked = 0.0f;
+	actor->next_step_distance = 1;
+	actor->reject_pos_this_update = true;
+	actor->window_world = server_world_handle_of(dst);
 	actor->added_to_chunk = false;
 	if(actor == &s->player) {
 		server_local_refresh_player_membership(s);
@@ -1984,7 +2181,12 @@ static struct server_transfer_txn* pick_active(struct server_local* s) {
  * full radius-four ring; only the mover's outer source columns may be spent
  * on the destination. One bounded save/unload batch runs per server tick. */
 static bool source_drain_step(struct server_local* s,
-								struct server_transfer_txn* t) {
+								struct server_transfer_txn* t,
+								bool* made_progress) {
+	if(made_progress)
+		*made_progress = false;
+	if(s->chunk_save_retry_delay > 0)
+		return false; /* share the 20-tick retry backoff after a save/publish failure */
 	struct server_world* src = &s->worlds[t->src_slot];
 	struct server_player* partner = t->actor_slot == ACTOR_SLOT_HOST
 		? s->guest_actor : &s->player;
@@ -1996,6 +2198,7 @@ static bool source_drain_step(struct server_local* s,
 	}
 	int64_t victims[A2W_EVICTS_PER_TICK];
 	unsigned n = 0;
+	bool skipped_pinned = false;
 	dict_server_chunks_it_t it;
 	for(dict_server_chunks_it(it, src->chunks);
 		!dict_server_chunks_end_p(it) && n < A2W_EVICTS_PER_TICK;
@@ -2006,27 +2209,79 @@ static bool source_drain_step(struct server_local* s,
 		   || (partner_here && a2w_cheb(cx, cz, pcx, pcz)
 									<= server_local_view_radius(s)))
 			continue;
+		/* G9: skip light-pinned columns during selection so they stay coherent
+		 * and cannot starve eviction of non-pinned outer columns behind them. */
+		if(server_world_light_pinned(src, cx, cz)) {
+			server_world_light_note_evict_deferred();
+			skipped_pinned = true;
+			continue;
+		}
 		victims[n++] = id;
 	}
 	if(!n)
-		return true;
+		return !skipped_pinned;
+	/* Amortize region-header fsyncs across the up-to-8 evictions in this tick
+	 * instead of paying 3 synchronous fsyncs per chunk during live play.
+	 * Close a batch opened here; leave an outer-owned batch (e.g. slot 0's
+	 * 40-tick window or slot 1's a2w_batch_owned) open unless retiring-ring
+	 * pressure (retiring_refused) requires flushing it immediately. */
+	bool opened_batch = !src->save_batch_open;
+	if(opened_batch)
+		server_world_save_batch_begin(src);
+	uint32_t refused_before = src->retiring_refused;
+	unsigned evicted = 0;
 	for(unsigned i = 0; i < n; i++) {
 		w_coord_t cx = S_CHUNK_X(victims[i]), cz = S_CHUNK_Z(victims[i]);
 		struct server_chunk* sc = dict_server_chunks_get(src->chunks, victims[i]);
 		if(!sc)
 			continue;
+		if(server_world_light_pinned(src, cx, cz)) {
+			server_world_light_note_evict_deferred();
+			skipped_pinned = true;
+			continue;
+		}
 		if(a2w_client_claimed(sc)
 		   && !server_local_try_send_w(src, (struct client_rpc) {
 				.type = CRPC_UNLOAD_CHUNK,
 				.payload.unload_chunk.x = cx,
 				.payload.unload_chunk.z = cz,
 			}))
-			return false;
+			break;
 		a2w_publication_clear(sc);
-		if(!server_world_save_chunk(src, true, cx, cz))
-			return false;
+		if(!server_world_save_chunk(src, true, cx, cz)) {
+			if(!src->evict_retire_deferred
+			   && src->retiring_refused == refused_before) {
+				__atomic_fetch_add(&g_evict_stuck, 1, __ATOMIC_RELAXED);
+				if(s->chunk_save_retry_delay == 0)
+					s->chunk_save_retry_delay = 20;
+			}
+			break;
+		}
+		evicted++;
 	}
-	budget_publish(s);
+	if(opened_batch) {
+		if(!server_world_save_batch_end(src)) {
+			__atomic_fetch_add(&g_evict_stuck, 1, __ATOMIC_RELAXED);
+			if(s->chunk_save_retry_delay == 0)
+				s->chunk_save_retry_delay = 20;
+		}
+	} else if(src->retiring_refused != refused_before) {
+		if(src->world_index != 0 && s->a2w_batch_owned[src->world_index]) {
+			(void)server_transfer_flush_owned_batch(s, src);
+		} else if(src->world_index == 0 && src->save_batch_open) {
+			s->save_batch_ticks = 0;
+			if(!server_world_save_batch_end(src)) {
+				__atomic_fetch_add(&g_evict_stuck, 1, __ATOMIC_RELAXED);
+				if(s->chunk_save_retry_delay == 0)
+					s->chunk_save_retry_delay = 20;
+			}
+		}
+	}
+	if(evicted > 0) {
+		if(made_progress)
+			*made_progress = true;
+		budget_publish(s);
+	}
 	return false;
 }
 
@@ -2289,10 +2544,7 @@ bool server_transfer_step(struct server_local* s) {
 			rollback(s, o, SERVER_TRANSFER_ROLLBACK_ACTOR_DIED, "the acting body died");
 			continue;
 		}
-		if(o->hud_ticks++ % SERVER_TRANSFER_HUD_REFRESH_TICKS == 0) {
-			server_local_actor_hud_message(s, oa, SERVER_TRANSFER_HUD_TRAVELLING);
-			o->hud_shown = true;
-		}
+		o->hud_shown = true; /* arm cancellation toast for unexpected rollbacks */
 	}
 	server_diag_set(SERVER_DIAG_TRANSFER_PICK);
 	struct server_transfer_txn* t = pick_active(s);
@@ -2336,6 +2588,7 @@ bool server_transfer_step(struct server_local* s) {
 		 * full configured source radius (which has no HOLD/restore contract). */
 		if(!clin_world_payloads_enabled()) {
 			t->state = SERVER_TRANSFER_SOURCE_DRAINING;
+			t->drain_ticks = 0;
 			return false;
 		}
 		if(!t->hold_sent) {
@@ -2351,14 +2604,26 @@ bool server_transfer_step(struct server_local* s) {
 		if(!a2w_ring_sent(&s->worlds[t->src_slot], actor, 1))
 			return false; /* the actor's collision core stays loaded during drain */
 		t->state = SERVER_TRANSFER_SOURCE_DRAINING;
+		t->drain_ticks = 0;
 		budget_publish(s);
 		return false;
 	}
 	if(t->state == SERVER_TRANSFER_SOURCE_DRAINING) {
 		server_diag_set(SERVER_DIAG_TRANSFER_DRAIN);
 		server_local_portal_diag_publish(s);
-		if(clin_world_payloads_enabled() && !source_drain_step(s, t))
-			return false;
+		if(clin_world_payloads_enabled()) {
+			bool drain_progress = false;
+			if(!source_drain_step(s, t, &drain_progress)) {
+				if(drain_progress) {
+					t->drain_ticks = 0;
+				} else if(++t->drain_ticks > s_drain_max_ticks) {
+					rollback(s, t, SERVER_TRANSFER_ROLLBACK_DRAIN_TIMEOUT,
+						"source ring drain timed out");
+					return !server_transfer_active(s);
+				}
+				return false;
+			}
+		}
 		/* PREPARE: stage the reversible state. The source stays authoritative;
 		 * the actor's own window closes (Beta closes any GUI on portal contact). */
 		if(!server_local_close_active_inventory_for(s, actor)) {
@@ -2427,7 +2692,8 @@ bool server_transfer_step(struct server_local* s) {
 	/* Beta Minecraft.changeWorld:1259-1263 presents before saving. The
 	 * checkpoint subtitle is the maintainer's 2026-11-06 UI ruling. */
 	hw_update_reason(1); /* portal destination checkpoint */
-	uint32_t notice = portal_notice_begin(dst->dimension == WORLD_DIM_NETHER);
+	uint32_t notice = portal_notice_begin_for(dst->dimension == WORLD_DIM_NETHER,
+		PORTAL_NOTICE_PLAYER(t->actor_slot)); /* only the traveller's pane loads */
 	/* C84 GUEST-TRAVEL-DST-LOSS (save safety, no world rule): when a player
 	 * already stands in the destination (the split-screen partner), its
 	 * chunks may hold the other half of that player's unsaved inventory
@@ -2449,7 +2715,7 @@ bool server_transfer_step(struct server_local* s) {
 		dst_saved = server_local_checkpoint_travel_destination(dst);
 #else
 #line 2443
-		dst_saved = server_world_checkpoint_chunks(dst)
+		dst_saved = server_world_checkpoint_chunks_batched(dst)
 			&& server_world_sync_regions(dst);
 #endif
 #if CW_TEST_PROFILES
@@ -2490,6 +2756,46 @@ bool server_transfer_step(struct server_local* s) {
  * player 0's world at its current generation, binds it back into player 0's
  * world). Player 0's world, body and windows are untouched.
  */
+/* Prepared secondary-slot landings (dst_slot >= 1) already delivered
+ * CRPC_CHUNK for every bit in t->landing_terrain_clean_mask while dst was
+ * unviewed (!a2w_stream_on), and the client reuses that prepared context in
+ * place (b2_host_join / guest bind). Advance ONLY verified-unmodified columns
+ * (sc->landing_terrain_clean still true) straight to stage 1 so
+ * a2w_send_column() skips redundant stage-0 CRPC_CHUNK copies while still
+ * publishing signs, spawners (stage 1), and all entities (stage 2). Any column
+ * edited after landing_stream_step() or hit by a stream reset stays at stage 0
+ * and re-streams fresh terrain cleanly. */
+static void a2w_preserve_prepared_landing_terrain(
+	struct server_local* s, const struct server_transfer_txn* t) {
+	if(!s || !t || !t->landing_armed || !t->landing_terrain_clean_mask
+	   || t->dst_slot == 0 || t->dst_slot >= SERVER_LOCAL_WORLD_SLOTS)
+		return;
+	struct server_world* dst = &s->worlds[t->dst_slot];
+	if(!server_local_world_live(dst) || !s->a2w_stream_on[t->dst_slot]
+	   || s->a2w_reset_pending[t->dst_slot])
+		return;
+	const w_coord_t lcx = landing_floor_div16((w_coord_t)floor(t->pose.x));
+	const w_coord_t lcz = landing_floor_div16((w_coord_t)floor(t->pose.z));
+	const int r = SERVER_TRANSFER_LANDING_CORE_RADIUS;
+	for(int dz = -r; dz <= r; dz++)
+		for(int dx = -r; dx <= r; dx++) {
+			const unsigned bit = (unsigned)((dz + r) * (2 * r + 1) + (dx + r));
+			if(!(t->landing_terrain_clean_mask & (1u << bit)))
+				continue;
+			struct server_chunk* sc = dict_server_chunks_get(
+				dst->chunks, S_CHUNK_ID(lcx + dx, lcz + dz));
+			if(!sc)
+				continue;
+			if(sc->landing_terrain_clean && !sc->sent && sc->a2w_pub_stage == 0) {
+				sc->a2w_sign_cursor = 0;
+				sc->a2w_spawner_cursor = 0;
+				sc->a2w_entity_after_id = 0;
+				sc->a2w_pub_stage = 1;
+			}
+			sc->landing_terrain_clean = false;
+		}
+}
+
 static void guest_transfer_publish(struct server_local* s,
 								   const struct server_transfer_txn* t) {
 	struct server_world* dst = &s->worlds[t->dst_slot];
@@ -2505,14 +2811,22 @@ static void guest_transfer_publish(struct server_local* s,
 			t->joins_primary ? "join player 0's world" : "bind prepared slot");
 }
 
+static bool arm_landing(struct server_local* s, struct server_transfer_txn* t) {
+	if(!send_landing(s, t, false))
+		return false;
+	t->landing_armed = true;
+	t->landing_armed_unviewed = t->dst_slot >= 1
+		&& t->dst_slot < SERVER_LOCAL_WORLD_SLOTS
+		&& !s->a2w_stream_on[t->dst_slot] && !slot_has_member(s, t->dst_slot);
+	return true;
+}
+
 static bool step_client_wait(struct server_local* s, struct server_transfer_txn* t) {
 	if(!t->request_sent) {
 		t->request_sent = t->state == SERVER_TRANSFER_CAPACITY
 			? s->transfer_cap_release_n == 0
 				&& send_capacity(s, t, CLIN_CAP_OP_RESERVE)
-			: send_landing(s, t, false);
-		if(t->state == SERVER_TRANSFER_LANDING && t->request_sent)
-			t->landing_armed = true;
+			: arm_landing(s, t);
 	}
 	/* blocker 3: the ARM is ahead of the columns in the client FIFO (the
 	 * client prepares the slot's context on it) */
@@ -2557,28 +2871,17 @@ static bool step_commit(struct server_local* s, struct server_transfer_txn* t,
 	if(take_fault(SERVER_TRANSFER_FAULT_COMMIT_MARKER))
 		marker = false;
 	else if(t->actor_slot == ACTOR_SLOT_HOST) {
-		/* M1: the write mutates the in-memory record before the save can
-		 * fail; a refused save puts Pos/Rotation/Dimension and the modified
-		 * flag back verbatim, so no later bare level_archive_save persists
-		 * the destination while the host is still in the source. */
-		struct level_archive_player_record before;
-		server_diag_set(SERVER_DIAG_SAVE_SNAPSHOT);
-		bool snap = level_archive_player_record_snapshot(&s->level, &before);
-		marker = snap;
-		if(marker) {
-			server_diag_set(SERVER_DIAG_SAVE_WRITE_PLAYER);
-			marker = level_archive_write_player(
-				&s->level, (vec3) {t->pose.x, t->pose.y, t->pose.z},
-				(vec2) {t->pose.rx, t->pose.ry}, NULL, t->dst_dim);
-		}
-		if(marker) {
-			server_diag_set(SERVER_DIAG_SAVE_ENTRY);
-			marker = level_archive_save(&s->level);
-		}
+		/* Host A2-T COMMIT record (symmetric with C80 guest commit + M1):
+		 * runs the journaled live-world checkpoint staging Pos/Rotation/Dimension
+		 * at the destination alongside P1's live inventory, armor, health, fire,
+		 * oxygen, fall_distance, and held-world chunks. On any refusal (e.g.
+		 * lossless_blocked), the checkpoint restores the card and the in-memory
+		 * level.dat tree + modified flag verbatim before returning false. */
+		server_diag_set(SERVER_DIAG_SAVE_ENTRY);
+		marker = server_local_host_commit_record(
+			s, t->dst_dim, t->pose.x, t->pose.y, t->pose.z, t->pose.rx,
+			t->pose.ry);
 		server_diag_set(SERVER_DIAG_SAVE_RETURN);
-		if(!marker && snap && !level_archive_player_record_restore(&s->level, &before))
-			fprintf(stderr, "[transfer] request %u: Player record restore "
-							"FAILED after a refused save\n", (unsigned)t->id);
 	} else
 		marker = server_local_guest_commit_record(
 			s, t->dst_dim, t->pose.x, t->pose.y, t->pose.z, t->pose.rx,
@@ -2607,11 +2910,15 @@ static bool step_commit(struct server_local* s, struct server_transfer_txn* t,
 	 * about the host's new world; a single-world client (DISABLED) keeps the
 	 * server-side-only transfer it always had. */
 	server_diag_set(SERVER_DIAG_COMMIT_PUBLISH);
-	if(t->actor_slot == ACTOR_SLOT_HOST && t->capacity_reserved)
+	if(t->actor_slot == ACTOR_SLOT_HOST && t->capacity_reserved) {
 		server_local_host_transfer_publish(s, t->src_slot);
-	else if(t->actor_slot == ACTOR_SLOT_GUEST
-			&& (t->capacity_reserved || t->joins_primary))
+		a2w_preserve_prepared_landing_terrain(s, t);
+	} else if(t->actor_slot == ACTOR_SLOT_GUEST
+			&& (t->capacity_reserved || t->joins_primary)) {
 		guest_transfer_publish(s, t);
+		if(!t->joins_primary)
+			a2w_preserve_prepared_landing_terrain(s, t);
+	}
 	server_diag_set(SERVER_DIAG_COMMIT_HOLD_END);
 	if(t->hold_sent)
 		t->hold_end_pending = !send_transfer_hold(t, false);
@@ -2655,8 +2962,10 @@ void server_transfer_on_capacity_reply(struct server_local* s, uint32_t request_
 			t->state = SERVER_TRANSFER_LANDING;
 			t->wait_ticks = 0;
 			t->landing_sent_mask = 0;
-			t->request_sent = send_landing(s, t, false);
-			t->landing_armed = t->request_sent;
+			t->landing_terrain_clean_mask = 0;
+			t->landing_armed = false;
+			t->landing_armed_unviewed = false;
+			t->request_sent = arm_landing(s, t);
 		} else if(result == CLIN_CAP_DISABLED) {
 			/* a single-world client: no payload to reserve, no landing report
 			 * will ever come -- the server-side transfer proceeds */

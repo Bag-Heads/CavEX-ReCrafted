@@ -12,7 +12,7 @@ param(
     [switch]$HbcParity,
     [int]$Port = 39019,
     [int]$TelemetryPort = 39017,
-    [ValidateSet("none","heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m")]
+    [ValidateSet("none","heartbeat_selftest","far_idle_2m","far_walk_6m","perf_stress_5m","watchdog_inject","redstone_clock_2m","menus_dwell","menus_dwell_creative","save_migrate","mp_connect_smoke","mp_lan_walk_10m","mp_reconnect_soak","keepup_walk_6m","split_anchor_6m","split_play_2m","split_play_8m","split_actions_6m","split_recovery_6m","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","split_portal_quit_4m","split_dims_6m","mob_motion_2m","host_vehicle_smoke_8m","pool_selftest_3m","split_regrow_8m","split_offer_piston_2m","world_copy_convert","save_reload_3m","new_player_journey","split_nether_death_3m","split_guest_respawn_3m","pickup_reload_3m","split_menus_perf_5m","split_sep_ow_6m","split_sep_nether_6m","split_sep_dual_6m")]
     [string]$Profile = "heartbeat_selftest",
     [switch]$ServiceDiagnostic,
     [ValidateRange(0,180)]
@@ -892,6 +892,9 @@ if(-not $NoRunArgs) {
         "pickup_reload_3m" { if($AutoloadName) { 90 } else { 360 } }
         # colcap-1006 R5 item 3: six measured minutes on the readiness clock, like split_anchor_6m.
         "split_regrow_8m" { 360 }
+        "split_sep_ow_6m" { 240 }
+        "split_sep_nether_6m" { 240 }
+        "split_sep_dual_6m" { 240 }
         "keepup_walk_6m" { 360 }
         default { 60 }
     }
@@ -953,9 +956,12 @@ if(-not $NoRunArgs) {
     if(-not [string]::IsNullOrWhiteSpace($MpEndpoint)) {
         $argText += " --cw-mp-endpoint $MpEndpoint"
     }
-    # The chat-login run nonce (section 9 ruling 7): derived from the run id
-    # unless the caller pinned one, and staged only when it has a value.
-    if(@("mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m") -contains $Profile -and [string]::IsNullOrWhiteSpace($MpUsername)) {
+    # Required run settings live with the profile (AGENTS.md s8, audit S3):
+    # derive a deterministic username nonce for unattended MP profiles (including
+    # mp_connect_smoke, mp_lan_walk_10m, mp_reconnect_soak) unless the caller
+    # pinned -MpUsername explicitly, so a fresh card with no mp.username never
+    # stalls on the "Choose a player name" error screen.
+    if(@("mp_connect_smoke","mp_chat_login_3m","mp_chat_chord_1m","mp_play_10m","mp_pause_menu_3m","mp_lan_walk_10m","mp_reconnect_soak") -contains $Profile -and [string]::IsNullOrWhiteSpace($MpUsername)) {
         $MpUsername = Get-ChatLoginUsername $RunId
     }
     if(-not [string]::IsNullOrWhiteSpace($MpUsername)) {
@@ -988,6 +994,7 @@ if(-not $NoRunArgs) {
         if($option -match '\s') { throw "Staged -Journey option cannot contain whitespace: $option" }
         $argText += " --cw-npj $option"
     }
+    $setKeys = @{}
     foreach($kv in $Set) {
         foreach($part in ($kv -split ',')) {
             if(-not [string]::IsNullOrWhiteSpace($part)) {
@@ -998,7 +1005,29 @@ if(-not $NoRunArgs) {
                 if($ServiceDiagnostic -and $part -match '^debug\.(service_diagnostic_int|service_observer_int|music_continuous_int|perf_stress_hold_health_int|music_force|autopilot|autopilot_place)=') {
                     throw "-Set conflicts with service diagnostic card config: $part"
                 }
+                $setKeys[($part -split '=', 2)[0]] = $true
                 $argText += " --cw-set $part"
+            }
+        }
+    }
+    # AGENTS.md §8: required run settings live with the profile, not in memory.
+    # perf_stress_5m intentionally spawns MOB_SPAWN_CAP hostile mobs at midnight
+    # around the stationary host; arming debug.perf_stress_hold_health_int=1
+    # keeps the full hostile-mob storm alive under card Normal difficulty while
+    # preventing premature host death via the telemetry-disclosed survival guard
+    # (explicit caller -Set overrides still win; -ServiceDiagnostic sets it in
+    # card config instead).
+    if($Profile -eq "perf_stress_5m" -and -not $ServiceDiagnostic) {
+        if(-not $setKeys.ContainsKey("debug.perf_stress_hold_health_int") -and -not $setKeys.ContainsKey("game.difficulty")) {
+            if($setCount -lt 6) {
+                $setCount++
+                $argText += " --cw-set debug.perf_stress_hold_health_int=1"
+            }
+        }
+        if(-not $setKeys.ContainsKey("experimental.local_splitscreen")) {
+            if($setCount -lt 6) {
+                $setCount++
+                $argText += " --cw-set experimental.local_splitscreen=0"
             }
         }
     }

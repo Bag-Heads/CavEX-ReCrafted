@@ -67,10 +67,12 @@ struct thread_mutex {
 	bool initialized;
 	/* ci-1101/37 diagnostic: the stripe_thread_id() of the thread that holds
 	 * this mutex (0 when free). Set on every acquisition, cleared on release;
-	 * a plain store, no syscall. Read once by the drain owner just before it
-	 * blocks (and never after, when it would read itself), so a long drain
-	 * wait can name the holder. */
+	 * a plain store, no syscall. Read once before blocking (and never after,
+	 * when it would read itself), so a long wait can name the holder. */
 	uint32_t owner;
+	/* #77: stable borrowed operator-facing name for >10 ms contention
+	 * attribution (NULL if unnamed). Must outlive the mutex. */
+	const char* name;
 };
 
 struct thread_cond {
@@ -105,6 +107,8 @@ struct thread_mutex {
 	bool initialized;
 	/* ci-1101/37 diagnostic; see the PC arm above. */
 	uint32_t owner;
+	/* #77: stable borrowed operator-facing name; see the PC arm above. */
+	const char* name;
 };
 
 struct thread_cond {
@@ -142,6 +146,15 @@ void thread_set_priority(struct thread* t, uint8_t priority);
 bool thread_spawn_disposable(struct thread* t, void* (*entry)(void* arg),
 							 void* arg, uint8_t priority);
 void thread_dispose(struct thread* t, bool completed);
+#if defined(PLATFORM_PC) && defined(CAVEWII_CLIENT_INTERFACE_TEST)
+/* Test-only observer on PC (where thread_dispose is otherwise a detached
+ * no-op) so unit tests can assert whether a caller passed completed=true
+ * (Wii LWP_JoinThread) or completed=false (honest abandon). Excluded from
+ * shipping PC and Wii binaries. */
+void thread_dispose_test_hook_set(void (*hook)(const struct thread* t,
+											   bool completed, void* user),
+								  void* user);
+#endif
 
 // Portable mutex/condvar (S5: the server_remote family synchronizes with
 // these on both platforms — PC pthread underneath, Wii libogc LWP).
@@ -150,6 +163,10 @@ void thread_dispose(struct thread* t, bool completed);
 // on failure and the object stays safe to destroy.
 bool thread_mutex_init(struct thread_mutex* m);
 void thread_mutex_destroy(struct thread_mutex* m);
+/* #77: stable borrowed operator-facing name for >10 ms contention telemetry
+ * and drain_wait_record fallback when the mutex is not stripe-registered.
+ * Call once after thread_mutex_init; the string must outlive the mutex. */
+void thread_mutex_set_name(struct thread_mutex* m, const char* name);
 void thread_mutex_lock(struct thread_mutex* m);
 void thread_mutex_unlock(struct thread_mutex* m);
 
@@ -355,6 +372,25 @@ bool thread_drain_wait_active(void);
 void thread_drain_wait_begin(void);
 void thread_drain_wait_end(struct thread_drain_waits* out);
 void thread_drain_recovery_sleep(void);
+
+/* #77: generalized >10 ms mutex contention capture across ALL threads.
+ * Captured ONLY on the contended slow path (native TryLock busy AND
+ * waited_us >= THREAD_DRAIN_WAIT_ATTRIB_US); uncontended locks do zero
+ * time_get() syscalls. Never prints or allocates under lock. */
+struct thread_mutex_contention {
+	uint32_t count;       /* total waits >= THREAD_DRAIN_WAIT_ATTRIB_US */
+	uint32_t max_wait_us; /* longest wait_us since last reset */
+	uintptr_t mutex_ptr;  /* address of the worst-wait mutex */
+	uint32_t holder_id;   /* holder stripe_thread_id(), 0 if free/unknown */
+	uint32_t holder_tag;  /* enum thread_stripe_tag of holder */
+	uint32_t waiter_id;   /* waiter stripe_thread_id() */
+	uint32_t waiter_tag;  /* enum thread_stripe_tag of waiter */
+	char mutex_name[THREAD_DRAIN_WAIT_MUTEX_NAME_MAX];
+};
+/* Copies the global contention snapshot into `out` (if non-NULL) and clears it
+ * when `reset` is true. Returns true if count > 0 in the captured snapshot. */
+bool thread_mutex_contention_snapshot(struct thread_mutex_contention* out,
+									  bool reset);
 
 /* R19: experimental local-server drain lease. OFF is dormant. MAIN calls
  * service only at the completed draw-batch/input boundary, with no held

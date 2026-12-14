@@ -56,6 +56,8 @@ void ckpt_undo_suspend(void);
 void ckpt_undo_commit(string_t world_dir);
 bool ckpt_undo_capturing(void);
 uint32_t ckpt_undo_captured(void); /* entries of the current/last pass */
+/* X5: 32 KiB setvbuf write-buffer census: out[0] = granted, out[1] = fallback. */
+void ckpt_undo_buf_stats(uint32_t out[2]);
 
 typedef struct region_archive* (*ckpt_undo_region_fn)(void* ctx,
 	enum world_dim dim, w_coord_t x, w_coord_t z);

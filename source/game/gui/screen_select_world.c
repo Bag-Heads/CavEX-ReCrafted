@@ -174,6 +174,12 @@ static int pointer_button = -1;
  * closing review A6-1). Sticky: it moves only when the player does, never on
  * an IR validity transition. */
 static enum gutil_menu_origin sworld_origin;
+static struct gutil_menu_arrival sworld_arrival;
+static bool sworld_last_create_spawn_failed;
+
+bool screen_sworld_last_create_spawn_failed(void) {
+	return sworld_last_create_spawn_failed;
+}
 static int sworld_focus_target(void); /* defined next to the strip geometry */
 
 static size_t screen_sworld_count(void) {
@@ -377,6 +383,7 @@ static void screen_sworld_reset(struct screen* s, int width, int height) {
 	page_first = 0;
 	sworld_status[0] = '\0';
 	sworld_origin = GUTIL_MENU_ORIGIN_DEFAULT;
+	sworld_arrival = (struct gutil_menu_arrival) {0};
 	focus = (struct gutil_menu_focus) {0};
 	pointer_owns_focus = false;
 	pointer_available = false;
@@ -1037,6 +1044,7 @@ static bool sworld_finish_create(string_t dir, const char* display_name,
 	 * create-world dialog stays up with its failure line; the list screen
 	 * shows this status line). */
 	if(!spawn_ok) {
+		sworld_last_create_spawn_failed = true;
 		fprintf(stderr, "[world] spawn search failed for seed %lld -- world "
 						"%s not created\n",
 				(long long)seed, string_get_cstr(dir));
@@ -1298,6 +1306,7 @@ bool screen_sworld_create_split_offer_piston_rig(const char* display,
 bool screen_sworld_create_from_dialog(const char* display_name,
 									  const char* folder_base, bool seed_set,
 									  int64_t seed, bool creative) {
+	sworld_last_create_spawn_failed = false;
 	const char* saves_path
 		= config_read_string(&gstate.config_user, "paths.worlds", "saves");
 
@@ -1336,6 +1345,43 @@ static bool sworld_nested(const char* path) {
 	return matches == 1;
 }
 
+/* Resolve a single WORLD_ROW_PENDING entry by opening its level.dat once.
+ * Shared between the budgeted per-frame sweep and sworld_open_options() when a
+ * player opens World options on a row that has not yet been reached by the
+ * cursor (e.g. returning from Create/Join with a remembered world further down
+ * a 60-world list). */
+static void sworld_resolve_row(struct world_option* e) {
+	if(!e || e->state != WORLD_ROW_PENDING)
+		return;
+	archive_opens++;
+
+	struct level_archive la;
+	if(!level_archive_create(&la, e->path)) {
+		// Do NOT level_archive_destroy() a failed create: it already cleared
+		// file_name and left data NULL, and destroy asserts on data -- which the
+		// suite's forced -UNDEBUG would fire.
+		e->state = sworld_nested(string_get_cstr(e->path))
+			? WORLD_ROW_NESTED : WORLD_ROW_UNREADABLE;
+		return;
+	}
+	char name[64];
+	// string_set_str, NOT string_init_set_str: the string is already initialised from
+	// the directory name, and re-initialising would drop its heap pointer unfreed.
+	if(level_archive_read(&la, LEVEL_NAME, name, sizeof(name)) && name[0])
+		string_set_str(e->name, name);
+	/* Free with the level.dat this row already opens -- no extra archive
+	 * open, so the WORK-PER-CALL budget above is unchanged. */
+	e->creative = level_archive_is_creative(&la);
+	e->needs_convert = import_convert_notice_needed(&la);
+	if(!level_archive_read(&la, LEVEL_DISK_SIZE, &e->byte_size, 0))
+		e->byte_size = 0;
+	if(!level_archive_read(&la, LEVEL_LAST_PLAYED, &e->last_played_ms, 0))
+		e->last_played_ms = 0;
+	e->last_access = e->last_played_ms / 1000;
+	level_archive_destroy(&la);
+	e->state = WORLD_ROW_OK;
+}
+
 /* Resolve up to `budget` PENDING rows. Returns the number of level_archive_create calls
    made -- the WORK-PER-CALL unit the tests assert on. Never assert on elapsed time: a PC
    SSD hides the SD cost this exists to bound. */
@@ -1343,6 +1389,7 @@ static size_t screen_sworld_resolve_step(size_t budget) {
 	if(!worlds)
 		return 0;
 	size_t done = 0;
+	bool advanced = false;
 	ptime_t t0 = time_get();
 	while(done < budget && resolve_cursor < screen_sworld_count()) {
 		// POINTER into the backing array, NOT stack_at(). Safe here and only here: no
@@ -1353,44 +1400,22 @@ static size_t screen_sworld_resolve_step(size_t budget) {
 		struct world_option* e
 			= (struct world_option*)worlds->data + resolve_cursor;
 		resolve_cursor++;
+		advanced = true;
+		if(e->state != WORLD_ROW_PENDING)
+			continue; /* already resolved on demand (e.g. sworld_open_options) */
 		done++;
-		archive_opens++;
-
-		struct level_archive la;
-		if(!level_archive_create(&la, e->path)) {
-			// Do NOT level_archive_destroy() a failed create: it already cleared
-			// file_name and left data NULL, and destroy asserts on data -- which the
-			// suite's forced -UNDEBUG would fire.
-			e->state = sworld_nested(string_get_cstr(e->path))
-				? WORLD_ROW_NESTED : WORLD_ROW_UNREADABLE;
-			continue;
-		}
-		char name[64];
-		// string_set_str, NOT string_init_set_str: the string is already initialised from
-		// the directory name, and re-initialising would drop its heap pointer unfreed.
-		if(level_archive_read(&la, LEVEL_NAME, name, sizeof(name)) && name[0])
-			string_set_str(e->name, name);
-		/* Free with the level.dat this row already opens -- no extra archive
-		 * open, so the WORK-PER-CALL budget above is unchanged. */
-		e->creative = level_archive_is_creative(&la);
-		e->needs_convert = import_convert_notice_needed(&la);
-		if(!level_archive_read(&la, LEVEL_DISK_SIZE, &e->byte_size, 0))
-			e->byte_size = 0;
-		if(!level_archive_read(&la, LEVEL_LAST_PLAYED, &e->last_played_ms, 0))
-			e->last_played_ms = 0;
-		e->last_access = e->last_played_ms / 1000;
-		level_archive_destroy(&la);
-		e->state = WORLD_ROW_OK;
+		sworld_resolve_row(e);
 	}
 	if(done) {
 		int32_t ms = time_diff_ms(t0, time_get());
 		if(ms > 0 && (uint32_t)ms > resolve_step_max_ms)
 			resolve_step_max_ms = (uint32_t)ms;
+	}
+	if(advanced && resolve_cursor >= screen_sworld_count()) {
 		/* The LAST row just resolved: every LastPlayed is known, so the list
 		 * takes Beta's order now, ONCE (no push, no reallocation: the rows
 		 * only change places, after the last write-back above). */
-		if(resolve_cursor >= screen_sworld_count())
-			sworld_sort_rows(true);
+		sworld_sort_rows(true);
 	}
 	return done;
 }
@@ -1798,9 +1823,10 @@ static struct gutil_menu_focus modal_pfocus;
 static bool modal_can_rename;
 
 static void sworld_open_options(void) {
-	const struct world_option* e = sworld_selected_row();
-	if(!e)
+	if(gui_selection >= screen_sworld_count())
 		return;
+	struct world_option* e
+		= (struct world_option*)worlds->data + gui_selection;
 	const char* path = string_get_cstr(e->path);
 	if(strlen(path) >= sizeof(modal_path)) {
 		/* Refused BEFORE any dispatch could truncate it into the 512-byte
@@ -1812,6 +1838,14 @@ static void sworld_open_options(void) {
 				 "This world's folder path is too long to manage");
 		return;
 	}
+	/* If the player opens World options before the per-frame resolve sweep
+	 * reaches the selected row (e.g. returning from Create/Join with a
+	 * remembered world further down a long list), resolve THIS one row now
+	 * (one extra level.dat open, keeping the click frame at K+1=3 opens) so
+	 * Rename is enabled and LevelName is shown for valid saves, while
+	 * genuinely unreadable/nested saves still disable Rename. */
+	if(e->state == WORLD_ROW_PENDING)
+		sworld_resolve_row(e);
 	snprintf(modal_path, sizeof(modal_path), "%s", path);
 	snprintf(modal_name, sizeof(modal_name), "%s", string_get_cstr(e->name));
 	modal_can_rename = e->state == WORLD_ROW_OK;
@@ -2632,22 +2666,28 @@ static void screen_sworld_update(struct screen* s, float dt) {
 	pointer_owns_focus = gutil_menu_pointer_focus(&focus, pointer_available,
 												  pointer_x, pointer_y,
 												  navigating);
+	bool pointer_arrived = gutil_menu_pointer_arrived(
+		&sworld_arrival, pointer_available, pointer_x, pointer_y, navigating);
 	int hovered = sworld_pointer_target();
 	/* THE POINTER RULE's memory, every frame (see the header of this block). */
 	int rest = osk_pointer_rest_step(&sworld_rest, pointer_available,
 									 hovered == GUTIL_MENU_TARGET_NONE ? -1
 																	  : hovered);
-	/* While the pointer OWNS focus (it moved this frame) the ONE highlight
-	 * follows it onto an enabled control or row; a row it moves onto becomes
-	 * the selected world (one highlight: the selection IS the row focus). */
-	/* Only when the hovered target CHANGES (R-UI04a P2-1): ownership stays
-	 * true every frame the pointer rests, and re-selecting the same row would
-	 * re-remember it (a heap copy + free in play_session) every idle frame. */
-	if(pointer_owns_focus && hovered != GUTIL_MENU_TARGET_NONE
-	   && hovered != sworld_focus_target()
+	/* While the pointer OWNS focus (it moved this frame, or arrived onto a
+	 * row after D-pad use) the ONE highlight follows it onto an enabled
+	 * control or row; a row it moves onto becomes the selected world (one
+	 * highlight: the selection IS the row focus). */
+	/* Only call sworld_focus_target_set when the hovered target CHANGES
+	 * (R-UI04a P2-1): ownership stays true every frame the pointer rests, and
+	 * re-selecting the same row would re-remember it (a heap copy + free in
+	 * play_session) every idle frame. Still update sworld_origin to POINTER so
+	 * D-pad -> pointer onto the same/another row never keeps DIRECTIONAL. */
+	if((pointer_owns_focus || (pointer_arrived && sworld_target_is_row(hovered)))
+	   && hovered != GUTIL_MENU_TARGET_NONE
 	   && sworld_target_enabled(hovered)) {
 		sworld_origin = GUTIL_MENU_ORIGIN_POINTER;
-		sworld_focus_target_set(hovered);
+		if(hovered != sworld_focus_target())
+			sworld_focus_target_set(hovered);
 	}
 	if(navigating) {
 		sworld_origin = GUTIL_MENU_ORIGIN_DIRECTIONAL;

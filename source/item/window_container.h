@@ -95,6 +95,11 @@ enum window_type {
 
 struct window_container {
 	uint32_t generation;
+	/* Monotonically incremented on windowc_create() and
+	 * windowc_discard_pending_actions(), NEVER on normal windowc_slot_change().
+	 * Lets the online craft sequencer detect window close/reopen/replacement/
+	 * handoff without false-aborting on normal server 0x67 SetSlot updates. */
+	uint32_t instance_id;
 	struct window_sort_session sort;
 	enum window_type type;
 	size_t slot_count;
@@ -125,6 +130,11 @@ struct window_container {
 	/* windowc_expire_unanswered's no-progress clock (armed while waiting). */
 	ptime_t reply_deadline;
 	bool reply_deadline_armed;
+	/* True while client_session's online one-press craft sequencer owns this
+	 * window. Prevents windowc_expire_unanswered()'s 5000 ms silent-commit
+	 * fallback from committing an unanswered craft click before the sequencer's
+	 * own stricter per-click ACK timeout aborts cleanly. */
+	bool online_craft_active;
 	ilist_inventory_t invs;
 };
 

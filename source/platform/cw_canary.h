@@ -132,6 +132,7 @@ static inline int cw_canary_scan(const char* path, const char* label,
 static inline uint32_t* cw_stack_watermark_paint(uintptr_t floor,
 												  uintptr_t sp,
 												  uintptr_t margin) {
+#ifdef CAVEWII_S53_HUNT_PROBES
 	uintptr_t lo = (floor + 3u) & ~(uintptr_t)3u;
 	uintptr_t hi = (sp - margin) & ~(uintptr_t)3u;
 	if(hi <= lo)
@@ -139,6 +140,12 @@ static inline uint32_t* cw_stack_watermark_paint(uintptr_t floor,
 	for(uint32_t* p = (uint32_t*)lo; p < (uint32_t*)hi; p++)
 		*p = 0x5AFE5AFEu;
 	return (uint32_t*)lo;
+#else
+	(void)floor;
+	(void)sp;
+	(void)margin;
+	return NULL;
+#endif
 }
 
 /* ROUND 7 FIX (Codex static review + a second ambiguity caught while fixing
@@ -159,6 +166,7 @@ static inline uint32_t* cw_stack_watermark_paint(uintptr_t floor,
 static inline bool cw_stack_watermark_scan(uint32_t* paint_floor,
 										   uintptr_t sp,
 										   unsigned long* depth_from_floor) {
+#ifdef CAVEWII_S53_HUNT_PROBES
 	if(!paint_floor)
 		return false;
 	uint32_t* p = paint_floor;
@@ -170,6 +178,12 @@ static inline bool cw_stack_watermark_scan(uint32_t* paint_floor,
 		*depth_from_floor
 			= (unsigned long)((uintptr_t)p - (uintptr_t)paint_floor);
 	return true;
+#else
+	(void)paint_floor;
+	(void)sp;
+	(void)depth_from_floor;
+	return false;
+#endif
 }
 
 #endif /* PLATFORM_WII */

@@ -181,7 +181,8 @@ class AnalyzerTest(unittest.TestCase):
         anchor_gated = ('split_anchor_6m', 'split_play_2m', 'split_play_8m',
                         'split_actions_6m', 'split_recovery_6m',
                         'split_portal_quit_4m', 'split_dims_6m',
-                        'split_regrow_8m')
+                        'split_regrow_8m', 'split_sep_ow_6m',
+                        'split_sep_nether_6m', 'split_sep_dual_6m')
         for name, profile in profiles.items():
             self.assertEqual(profile['tps_settle_ms'],
                              None if name in anchor_gated else 5000)
