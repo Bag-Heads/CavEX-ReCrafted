@@ -1,0 +1,14 @@
+Project:  wiipax (part of The Homebrew Channel, fail0verflow / Team Twiizers)
+URL:      https://github.com/fail0verflow/hbc/tree/master/wiipax
+Commit:   13305cfbe5db47eebc5e62aeed14f7adfbb83a5a
+Licence:  GPL-2.0 (COPYING, copied from the hbc repo root). The LZMA SDK files
+          (client/Lz*.c/.h, client/LzmaDec.*, client/LzmaEnc.*, client/Types.h,
+          stub/LzmaDec.*, stub/Types.h) are by Igor Pavlov and are in the public
+          domain, as stated in each file's own header (kept unchanged).
+Vendored: wiipax/ (client + stub), plus the hbc root files COPYING, common.mk and
+          broadway.mk that wiipax's Makefiles include via ../../ (here they sit
+          at the wiipax folder root; channel/Makefile builds from a copy laid out
+          so those ../../ includes resolve). Exported from the git blobs with no
+          autocrlf conversion.
+Not vendored: client/stub_*.c (upstream git SYMLINKS to ../stub/stub_*.c, which
+          are generated build outputs; see PATCHES.md).

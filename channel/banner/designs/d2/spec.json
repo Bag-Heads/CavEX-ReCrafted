@@ -1,0 +1,490 @@
+{
+ "concept": "d2 THE LOGO BUILDS ITSELF",
+ "conventions": {
+  "coords": "BRLYT: translate relative to layout centre, +x right, +y up; pane origin centre",
+  "track_values": "absolute pane values; frame N == frame 0 (seamless)",
+  "interp": "step = hold value until next key; linear = straight line between keys",
+  "properties_used": [
+   "ty",
+   "alpha"
+  ],
+  "properties_unused_constant": {
+   "tx": 0,
+   "sx": 1,
+   "sy": 1,
+   "uv_tx": 0,
+   "uv_ty": 0
+  },
+  "material": "1 texmap, GX_NEAR min/mag, clamp; alpha via pane alpha; white vertex colours"
+ },
+ "banner": {
+  "layout_size": [
+   608,
+   456
+  ],
+  "safe_area": {
+   "margin_px": 60,
+   "rect_xywh": [
+    60,
+    60,
+    488,
+    336
+   ]
+  },
+  "loop_frames": 360,
+  "fps": 60,
+  "textures": {
+   "tex_banner_bg.png": {
+    "size": [
+     8,
+     8
+    ],
+    "format": "RGB5A3",
+    "filter": "nearest",
+    "wrap": "clamp"
+   },
+   "tex_banner_word.png": {
+    "size": [
+     256,
+     64
+    ],
+    "format": "RGB5A3",
+    "filter": "nearest",
+    "wrap": "clamp"
+   },
+   "tex_banner_tablet.png": {
+    "size": [
+     256,
+     32
+    ],
+    "format": "RGB5A3",
+    "filter": "nearest",
+    "wrap": "clamp"
+   }
+  },
+  "panes": [
+   {
+    "name": "P_bg",
+    "texture": "tex_banner_bg.png",
+    "draw_order": 0,
+    "translate": [
+     0,
+     0
+    ],
+    "size": [
+     608,
+     456
+    ],
+    "scale": [
+     1,
+     1
+    ],
+    "alpha": 255,
+    "texcoords": [
+     0.0,
+     0.0,
+     1.0,
+     1.0
+    ]
+   },
+   {
+    "name": "P_tablet",
+    "texture": "tex_banner_tablet.png",
+    "draw_order": 1,
+    "translate": [
+     0,
+     -72
+    ],
+    "size": [
+     296,
+     60
+    ],
+    "scale": [
+     1,
+     1
+    ],
+    "alpha": 255,
+    "texcoords": [
+     0.2109375,
+     0.03125,
+     0.7890625,
+     0.96875
+    ],
+    "texel_scale": 2
+   },
+   {
+    "name": "P_word",
+    "texture": "tex_banner_word.png",
+    "draw_order": 2,
+    "translate": [
+     0,
+     33
+    ],
+    "size": [
+     480,
+     138
+    ],
+    "scale": [
+     1,
+     1
+    ],
+    "alpha": 255,
+    "texcoords": [
+     0.1875,
+     0.140625,
+     0.8125,
+     0.859375
+    ],
+    "texel_scale": 3
+   }
+  ],
+  "tracks": {
+   "P_word": {
+    "ty": {
+     "interp": "step",
+     "keys": [
+      {
+       "frame": 0,
+       "value": 33
+      },
+      {
+       "frame": 326,
+       "value": 303
+      },
+      {
+       "frame": 327,
+       "value": 301
+      },
+      {
+       "frame": 328,
+       "value": 294
+      },
+      {
+       "frame": 329,
+       "value": 283
+      },
+      {
+       "frame": 330,
+       "value": 267
+      },
+      {
+       "frame": 331,
+       "value": 247
+      },
+      {
+       "frame": 332,
+       "value": 223
+      },
+      {
+       "frame": 333,
+       "value": 194
+      },
+      {
+       "frame": 334,
+       "value": 160
+      },
+      {
+       "frame": 335,
+       "value": 122
+      },
+      {
+       "frame": 336,
+       "value": 80
+      },
+      {
+       "frame": 337,
+       "value": 33
+      },
+      {
+       "frame": 338,
+       "value": 31
+      },
+      {
+       "frame": 339,
+       "value": 29
+      },
+      {
+       "frame": 340,
+       "value": 31
+      },
+      {
+       "frame": 341,
+       "value": 33
+      },
+      {
+       "frame": 342,
+       "value": 34
+      },
+      {
+       "frame": 343,
+       "value": 33
+      },
+      {
+       "frame": 360,
+       "value": 33
+      }
+     ]
+    },
+    "alpha": {
+     "interp": "linear",
+     "keys": [
+      {
+       "frame": 0,
+       "value": 255
+      },
+      {
+       "frame": 300,
+       "value": 255
+      },
+      {
+       "frame": 312,
+       "value": 0
+      },
+      {
+       "frame": 325,
+       "value": 0
+      },
+      {
+       "frame": 326,
+       "value": 255
+      },
+      {
+       "frame": 360,
+       "value": 255
+      }
+     ]
+    }
+   },
+   "P_tablet": {
+    "ty": {
+     "interp": "step",
+     "keys": [
+      {
+       "frame": 0,
+       "value": -72
+      },
+      {
+       "frame": 318,
+       "value": -90
+      },
+      {
+       "frame": 319,
+       "value": -84
+      },
+      {
+       "frame": 320,
+       "value": -78
+      },
+      {
+       "frame": 321,
+       "value": -73
+      },
+      {
+       "frame": 322,
+       "value": -69
+      },
+      {
+       "frame": 323,
+       "value": -68
+      },
+      {
+       "frame": 324,
+       "value": -70
+      },
+      {
+       "frame": 325,
+       "value": -72
+      },
+      {
+       "frame": 338,
+       "value": -74
+      },
+      {
+       "frame": 339,
+       "value": -76
+      },
+      {
+       "frame": 340,
+       "value": -74
+      },
+      {
+       "frame": 341,
+       "value": -72
+      },
+      {
+       "frame": 342,
+       "value": -71
+      },
+      {
+       "frame": 343,
+       "value": -72
+      },
+      {
+       "frame": 360,
+       "value": -72
+      }
+     ]
+    },
+    "alpha": {
+     "interp": "linear",
+     "keys": [
+      {
+       "frame": 0,
+       "value": 255
+      },
+      {
+       "frame": 300,
+       "value": 255
+      },
+      {
+       "frame": 312,
+       "value": 0
+      },
+      {
+       "frame": 318,
+       "value": 0
+      },
+      {
+       "frame": 322,
+       "value": 255
+      },
+      {
+       "frame": 360,
+       "value": 255
+      }
+     ]
+    }
+   }
+  },
+  "readable_frames": "0-299 and 343-359 at rest (317/360 = 88%)"
+ },
+ "icon": {
+  "layout_size": [
+   128,
+   96
+  ],
+  "loop_frames": 360,
+  "fps": 60,
+  "textures": {
+   "tex_icon_bg.png": {
+    "size": [
+     8,
+     8
+    ],
+    "format": "RGB5A3",
+    "filter": "nearest",
+    "wrap": "clamp"
+   },
+   "tex_icon_word.png": {
+    "size": [
+     128,
+     64
+    ],
+    "format": "RGB5A3",
+    "filter": "nearest",
+    "wrap": "clamp"
+   }
+  },
+  "panes": [
+   {
+    "name": "P_bg",
+    "texture": "tex_icon_bg.png",
+    "draw_order": 0,
+    "translate": [
+     0,
+     0
+    ],
+    "size": [
+     128,
+     96
+    ],
+    "scale": [
+     1,
+     1
+    ],
+    "alpha": 255,
+    "texcoords": [
+     0.0,
+     0.0,
+     1.0,
+     1.0
+    ]
+   },
+   {
+    "name": "P_word",
+    "texture": "tex_icon_word.png",
+    "draw_order": 1,
+    "translate": [
+     0,
+     0
+    ],
+    "size": [
+     128,
+     64
+    ],
+    "scale": [
+     1,
+     1
+    ],
+    "alpha": 255,
+    "texcoords": [
+     0.0,
+     0.0,
+     1.0,
+     1.0
+    ],
+    "texel_scale": 1
+   }
+  ],
+  "tracks": {
+   "P_word": {
+    "ty": {
+     "interp": "step",
+     "keys": [
+      {
+       "frame": 0,
+       "value": 0
+      },
+      {
+       "frame": 330,
+       "value": 1
+      },
+      {
+       "frame": 331,
+       "value": 2
+      },
+      {
+       "frame": 332,
+       "value": 3
+      },
+      {
+       "frame": 333,
+       "value": 3
+      },
+      {
+       "frame": 334,
+       "value": 2
+      },
+      {
+       "frame": 335,
+       "value": 0
+      },
+      {
+       "frame": 336,
+       "value": -1
+      },
+      {
+       "frame": 337,
+       "value": 0
+      },
+      {
+       "frame": 360,
+       "value": 0
+      }
+     ]
+    }
+   }
+  },
+  "readable_frames": "all 360 (hop is 3 px)"
+ }
+}

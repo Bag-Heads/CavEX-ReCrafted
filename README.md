@@ -66,6 +66,11 @@ Two small notes:
 
 Stuck? The [full install guide](docs/release-install.md) and [Troubleshooting](docs/troubleshooting.md) go deeper.
 
+## Optional: start it from the Wii Menu
+Want a CavEX tile on the Wii Menu itself? There is a small optional channel file, `CavEX-ReCrafted-channel.wad`, in its [own release](../../releases/tag/channel-v1.0), separate from the game download. Click the tile, press **Start**, and the game loads.
+
+It installs into the Wii's system memory, so it is for people who already have Priiloader and a NAND backup. **Read the [channel guide](docs/wii-menu-channel.md) first.** You do not need it to play.
+
 ## Updating from an older version
 Your worlds, settings, skins and packs are kept. The zip only holds the game's own files.
 

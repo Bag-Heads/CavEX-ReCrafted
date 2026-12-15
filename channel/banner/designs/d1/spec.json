@@ -1,0 +1,261 @@
+{
+  "designer": "d1",
+  "concept": "The logo in a living world: night sky, pixel clouds drift left behind the still CAVEX logo",
+  "conventions": {
+    "rect": "[x, y, w, h] in layout pixels, origin top-left, y down (for reading/preview)",
+    "brlyt_translate": "[x, y] pane centre relative to layout centre, y UP (what pan1/pic1 store)",
+    "uv": "material texcoords of the pane at frame 0 (u0,u1,v0,v1); uv_tx/uv_ty tracks are added (texture SRT translate)",
+    "texture_format": "RGB5A3, filter NEAREST (min+mag), wrap per texture entry",
+    "interp": "linear = straight line between keys (BRLAN hermite with slope = (v1-v0)/(f1-f0) on both keys); step = hold",
+    "draw_order": "lower first",
+    "loop": "frames 0..loop_frames-1 play; value at loop_frames equals value at 0 (seamless)"
+  },
+  "banner": {
+    "layout_size": [
+      608,
+      456
+    ],
+    "loop_frames": 480,
+    "textures": [
+      {
+        "name": "tex_banner_sky",
+        "file": "tex_banner_sky.png",
+        "size": [
+          128,
+          128
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "REPEAT",
+        "wrap_t": "CLAMP",
+        "bytes": 32768
+      },
+      {
+        "name": "tex_banner_logo_l",
+        "file": "tex_banner_logo_l.png",
+        "size": [
+          256,
+          128
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 65536
+      },
+      {
+        "name": "tex_banner_logo_r",
+        "file": "tex_banner_logo_r.png",
+        "size": [
+          64,
+          128
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 16384
+      }
+    ],
+    "panes": [
+      {
+        "name": "P_sky",
+        "texture": "tex_banner_sky",
+        "draw_order": 0,
+        "rect": [
+          0,
+          0,
+          608,
+          456
+        ],
+        "brlyt_translate": [
+          0,
+          0
+        ],
+        "size": [
+          608,
+          456
+        ],
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.1875,
+          "v0": 0.0,
+          "v1": 0.890625
+        },
+        "texel_scale": 4
+      },
+      {
+        "name": "P_logo_l",
+        "texture": "tex_banner_logo_l",
+        "draw_order": 1,
+        "rect": [
+          144,
+          166,
+          256,
+          128
+        ],
+        "brlyt_translate": [
+          -32,
+          -2
+        ],
+        "size": [
+          256,
+          128
+        ],
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 1
+      },
+      {
+        "name": "P_logo_r",
+        "texture": "tex_banner_logo_r",
+        "draw_order": 2,
+        "rect": [
+          400,
+          166,
+          64,
+          128
+        ],
+        "brlyt_translate": [
+          128,
+          -2
+        ],
+        "size": [
+          64,
+          128
+        ],
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 1
+      }
+    ],
+    "tracks": [
+      {
+        "pane": "P_sky",
+        "property": "uv_tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 480,
+            "value": 1.0
+          }
+        ],
+        "note": "+1.0 = one full texture width (128 texels = 512 px at 4x) per loop; REPEAT wrap makes frame 480 == frame 0; clouds drift left at 512/480 = 1.07 px per frame"
+      }
+    ]
+  },
+  "icon": {
+    "layout_size": [
+      128,
+      96
+    ],
+    "loop_frames": 480,
+    "textures": [
+      {
+        "name": "tex_icon_sky",
+        "file": "tex_icon_sky.png",
+        "size": [
+          64,
+          64
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "REPEAT",
+        "wrap_t": "CLAMP",
+        "bytes": 8192
+      },
+      {
+        "name": "tex_icon_logo",
+        "file": "tex_icon_logo.png",
+        "size": [
+          128,
+          64
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 16384
+      }
+    ],
+    "panes": [
+      {
+        "name": "P_sky",
+        "texture": "tex_icon_sky",
+        "draw_order": 0,
+        "rect": [
+          0,
+          0,
+          128,
+          96
+        ],
+        "brlyt_translate": [
+          0,
+          0
+        ],
+        "size": [
+          128,
+          96
+        ],
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0,
+          "v0": 0.0,
+          "v1": 0.75
+        },
+        "texel_scale": 2
+      },
+      {
+        "name": "P_logo",
+        "texture": "tex_icon_logo",
+        "draw_order": 1,
+        "rect": [
+          0,
+          16,
+          128,
+          64
+        ],
+        "brlyt_translate": [
+          0,
+          0
+        ],
+        "size": [
+          128,
+          64
+        ],
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 1
+      }
+    ],
+    "tracks": [
+      {
+        "pane": "P_sky",
+        "property": "uv_tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 480,
+            "value": 1.0
+          }
+        ],
+        "note": "+1.0 = 64 texels = 128 px at 2x per 8 s loop; 0.27 px per frame (subtle for the grid)"
+      }
+    ]
+  }
+}

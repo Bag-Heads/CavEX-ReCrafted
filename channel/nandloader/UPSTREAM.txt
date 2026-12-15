@@ -1,0 +1,9 @@
+Project:  OpenShopChannel nandloader (Cross Platform Nintendo Wii/vWii NANDLoader)
+URL:      https://github.com/OpenShopChannel/nandloader
+Commit:   944ddc7f6c2204e8efd04de74a016355eaa5c25b (2024-01-15)
+Licence:  GPL-2.0 (see LICENSE in this folder)
+Vendored: LICENSE, Makefile, README.md, source/ (exported from the git blobs,
+          LF line endings, no autocrlf conversion).
+Not vendored: data/stub.bin (prebuilt Homebrew Channel stub blob; see PATCHES.md).
+Local changes: see PATCHES.md. Built by channel/Makefile (out of tree, in
+          channel/build/nandloader/), then wiipax -s dkppcchannel, then elf2dol.

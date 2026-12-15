@@ -1,0 +1,5 @@
+# Build outputs (channel/Makefile, channel/forwarder/Makefile)
+/build/
+# Packer virtualenv and fetched certificate cache (never committed)
+/.venv/
+/.certcache/

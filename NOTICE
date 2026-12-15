@@ -131,12 +131,9 @@ license requires attribution:
   not Bonemouse's original files.
   The portal, cloud, ember and torch tiles in the banner and icon were drawn
   by this project with seeded scripts.
-  Banner sound: "Another August" by cynicmusic (The Cynic Project),
-  https://opengameart.org/content/another-august , licence CC0 1.0.
-  Credit line: "The Cynic Project / cynicmusic.com / pixelsphere.org". We use
-  the first 6 seconds (0:00-0:06), converted to mono 16 kHz, with a 0.15 s
-  fade in and a 1.2 s fade out. Channel sound only. The audio file is not
-  stored in this repository; it is supplied at build time.
+  Banner sound: "Four Stops", an original 12-second looping synth piece
+  made for this project (channel/banner/designs/d3/sound_score.py and
+  four-stops.wav). It uses no samples and is under the project licence.
   The channel contains no Mojang textures or audio.
 
 - Boot credit cards (assets/gui/startup-credits/)

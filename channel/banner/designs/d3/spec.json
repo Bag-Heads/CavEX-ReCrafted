@@ -1,0 +1,1672 @@
+{
+  "designer": "final-r6 (icon trip r6 + banner STOPS), CHANNEL-BUILD-PLAN.md 2026-11-09",
+  "concept": "Icon: the trip (valley, deep cave, portal, Nether, portal) scrolls past under the CAVEX logo. Banner: four still stops (valley, lava cavern, portal, Nether) cross-fade, each drifting slowly, with clouds, embers and a portal swirl; the CAVEX logo pops in once per loop",
+  "conventions": {
+    "rect": "[x, y, w, h] in layout pixels, origin top-left, y down (for reading/preview)",
+    "brlyt_translate": "[x, y] pane centre relative to layout centre, y UP",
+    "uv": "material texcoords at frame 0 (u0,u1,v0,v1); uv_tx/uv_ty tracks are added",
+    "texture_format": "RGB5A3, filter NEAREST (min+mag), wrap per texture entry",
+    "interp": "linear = straight line between keys; step = hold value until the next key",
+    "track_values": "tx/ty/sx/sy/alpha are ABSOLUTE; frame 0 == the pane's base value",
+    "loop": "frames 0..loop_frames-1 play; value at loop_frames equals value at 0"
+  },
+  "banner": {
+    "layout_size": [
+      608,
+      456
+    ],
+    "loop_frames": 2160,
+    "safe_area": {
+      "margin_px": 60,
+      "rect": [
+        60,
+        60,
+        488,
+        336
+      ]
+    },
+    "textures": [
+      {
+        "name": "tex_stop_valley",
+        "file": "tex_stop_valley.png",
+        "size": [
+          176,
+          116
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 40832
+      },
+      {
+        "name": "tex_stop_cavern",
+        "file": "tex_stop_cavern.png",
+        "size": [
+          176,
+          116
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 40832
+      },
+      {
+        "name": "tex_stop_portal",
+        "file": "tex_stop_portal.png",
+        "size": [
+          176,
+          116
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 40832
+      },
+      {
+        "name": "tex_stop_nether",
+        "file": "tex_stop_nether.png",
+        "size": [
+          176,
+          116
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 40832
+      },
+      {
+        "name": "tex_clouds",
+        "file": "tex_clouds.png",
+        "size": [
+          64,
+          16
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "REPEAT",
+        "wrap_t": "CLAMP",
+        "bytes": 2048
+      },
+      {
+        "name": "tex_embers",
+        "file": "tex_embers.png",
+        "size": [
+          64,
+          64
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "REPEAT",
+        "wrap_t": "REPEAT",
+        "bytes": 8192
+      },
+      {
+        "name": "tex_swirl",
+        "file": "tex_swirl.png",
+        "size": [
+          16,
+          16
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "REPEAT",
+        "wrap_t": "REPEAT",
+        "bytes": 512
+      },
+      {
+        "name": "tex_word",
+        "file": "tex_word.png",
+        "size": [
+          256,
+          64
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 32768
+      },
+      {
+        "name": "tex_tablet",
+        "file": "tex_tablet.png",
+        "size": [
+          256,
+          64
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 32768
+      }
+    ],
+    "panes": [
+      {
+        "name": "P_stop_valley",
+        "texture": "tex_stop_valley",
+        "draw_order": 0,
+        "brlyt_translate": [
+          38.4,
+          -4.0
+        ],
+        "size": [
+          704,
+          464
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 255,
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 4,
+        "strip_start_texel": 10
+      },
+      {
+        "name": "P_clouds",
+        "texture": "tex_clouds",
+        "draw_order": 1,
+        "brlyt_translate": [
+          38.4,
+          200.0
+        ],
+        "size": [
+          704,
+          56
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 255,
+        "uv": {
+          "u0": 0.0,
+          "u1": 2.75,
+          "v0": 0.0,
+          "v1": 0.875
+        },
+        "texel_scale": 4
+      },
+      {
+        "name": "P_stop_cavern",
+        "texture": "tex_stop_cavern",
+        "draw_order": 2,
+        "brlyt_translate": [
+          48.0,
+          -4.0
+        ],
+        "size": [
+          704,
+          464
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 0,
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 4,
+        "strip_start_texel": 648
+      },
+      {
+        "name": "P_ember_cav",
+        "texture": "tex_embers",
+        "draw_order": 3,
+        "brlyt_translate": [
+          48.0,
+          -4.0
+        ],
+        "size": [
+          704,
+          464
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 0,
+        "uv": {
+          "u0": 0.359375,
+          "u1": 3.109375,
+          "v0": 0.484375,
+          "v1": 2.296875
+        },
+        "texel_scale": 4
+      },
+      {
+        "name": "P_stop_portal",
+        "texture": "tex_stop_portal",
+        "draw_order": 4,
+        "brlyt_translate": [
+          48.0,
+          -4.0
+        ],
+        "size": [
+          704,
+          464
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 0,
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 4,
+        "strip_start_texel": 932
+      },
+      {
+        "name": "P_swirl",
+        "texture": "tex_swirl",
+        "draw_order": 5,
+        "brlyt_translate": [
+          0.0,
+          -68.0
+        ],
+        "size": [
+          256,
+          336
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 0,
+        "uv": {
+          "u0": 0.0,
+          "u1": 2.0,
+          "v0": 0.0,
+          "v1": 2.625
+        },
+        "texel_scale": 8
+      },
+      {
+        "name": "P_stop_nether",
+        "texture": "tex_stop_nether",
+        "draw_order": 6,
+        "brlyt_translate": [
+          -48.0,
+          -4.0
+        ],
+        "size": [
+          704,
+          464
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 0,
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 4,
+        "strip_start_texel": 1148
+      },
+      {
+        "name": "P_ember_neth",
+        "texture": "tex_embers",
+        "draw_order": 7,
+        "brlyt_translate": [
+          -48.0,
+          -4.0
+        ],
+        "size": [
+          704,
+          464
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 0,
+        "uv": {
+          "u0": 0.0,
+          "u1": 2.75,
+          "v0": 0.0,
+          "v1": 1.8125
+        },
+        "texel_scale": 4
+      },
+      {
+        "name": "P_tablet",
+        "texture": "tex_tablet",
+        "draw_order": 8,
+        "rect": [
+          152,
+          218,
+          304,
+          68
+        ],
+        "brlyt_translate": [
+          0.0,
+          -24.0
+        ],
+        "size": [
+          304,
+          68
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 0,
+        "uv": {
+          "u0": 0.203125,
+          "u1": 0.796875,
+          "v0": 0.234375,
+          "v1": 0.765625
+        },
+        "texel_scale": 2
+      },
+      {
+        "name": "P_word",
+        "texture": "tex_word",
+        "draw_order": 9,
+        "rect": [
+          140,
+          100,
+          328,
+          100
+        ],
+        "brlyt_translate": [
+          0.0,
+          78.0
+        ],
+        "size": [
+          328,
+          100
+        ],
+        "scale": [
+          0.88,
+          0.88
+        ],
+        "alpha": 0,
+        "uv": {
+          "u0": 0.1796875,
+          "u1": 0.8203125,
+          "v0": 0.109375,
+          "v1": 0.890625
+        },
+        "texel_scale": 2
+      }
+    ],
+    "tracks": [
+      {
+        "pane": "P_stop_valley",
+        "property": "alpha",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 255.0
+          },
+          {
+            "frame": 542,
+            "value": 255.0
+          },
+          {
+            "frame": 543,
+            "value": 0.0
+          },
+          {
+            "frame": 2096,
+            "value": 0.0
+          },
+          {
+            "frame": 2097,
+            "value": 255.0
+          },
+          {
+            "frame": 2160,
+            "value": 255.0
+          }
+        ]
+      },
+      {
+        "pane": "P_stop_valley",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 38.4
+          },
+          {
+            "frame": 540,
+            "value": -48.0
+          },
+          {
+            "frame": 550,
+            "value": -48.0
+          },
+          {
+            "frame": 551,
+            "value": 48.0
+          },
+          {
+            "frame": 2100,
+            "value": 48.0
+          },
+          {
+            "frame": 2160,
+            "value": 38.4
+          }
+        ],
+        "note": "drifts left 0.16 px/frame (9.6 px/s) while visible; jumps back at alpha 0"
+      },
+      {
+        "pane": "P_stop_cavern",
+        "property": "alpha",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 480,
+            "value": 0.0
+          },
+          {
+            "frame": 540,
+            "value": 255.0
+          },
+          {
+            "frame": 1082,
+            "value": 255.0
+          },
+          {
+            "frame": 1083,
+            "value": 0.0
+          },
+          {
+            "frame": 2160,
+            "value": 0.0
+          }
+        ]
+      },
+      {
+        "pane": "P_stop_cavern",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 48.0
+          },
+          {
+            "frame": 480,
+            "value": 48.0
+          },
+          {
+            "frame": 1080,
+            "value": -48.0
+          },
+          {
+            "frame": 1090,
+            "value": -48.0
+          },
+          {
+            "frame": 1091,
+            "value": 48.0
+          },
+          {
+            "frame": 2160,
+            "value": 48.0
+          }
+        ],
+        "note": "drifts left 0.16 px/frame (9.6 px/s) while visible; jumps back at alpha 0"
+      },
+      {
+        "pane": "P_stop_portal",
+        "property": "alpha",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 1020,
+            "value": 0.0
+          },
+          {
+            "frame": 1080,
+            "value": 255.0
+          },
+          {
+            "frame": 1622,
+            "value": 255.0
+          },
+          {
+            "frame": 1623,
+            "value": 0.0
+          },
+          {
+            "frame": 2160,
+            "value": 0.0
+          }
+        ]
+      },
+      {
+        "pane": "P_stop_portal",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 48.0
+          },
+          {
+            "frame": 1020,
+            "value": 48.0
+          },
+          {
+            "frame": 1620,
+            "value": -48.0
+          },
+          {
+            "frame": 1630,
+            "value": -48.0
+          },
+          {
+            "frame": 1631,
+            "value": 48.0
+          },
+          {
+            "frame": 2160,
+            "value": 48.0
+          }
+        ],
+        "note": "drifts left 0.16 px/frame (9.6 px/s) while visible; jumps back at alpha 0"
+      },
+      {
+        "pane": "P_stop_nether",
+        "property": "alpha",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 1560,
+            "value": 0.0
+          },
+          {
+            "frame": 1620,
+            "value": 255.0
+          },
+          {
+            "frame": 2100,
+            "value": 255.0
+          },
+          {
+            "frame": 2160,
+            "value": 0.0
+          }
+        ]
+      },
+      {
+        "pane": "P_stop_nether",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": -48.0
+          },
+          {
+            "frame": 10,
+            "value": -48.0
+          },
+          {
+            "frame": 11,
+            "value": 48.0
+          },
+          {
+            "frame": 1560,
+            "value": 48.0
+          },
+          {
+            "frame": 2160,
+            "value": -48.0
+          }
+        ],
+        "note": "drifts left 0.16 px/frame (9.6 px/s) while visible; jumps back at alpha 0"
+      },
+      {
+        "pane": "P_clouds",
+        "property": "alpha",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 255.0
+          },
+          {
+            "frame": 542,
+            "value": 255.0
+          },
+          {
+            "frame": 543,
+            "value": 0.0
+          },
+          {
+            "frame": 2096,
+            "value": 0.0
+          },
+          {
+            "frame": 2097,
+            "value": 255.0
+          },
+          {
+            "frame": 2160,
+            "value": 255.0
+          }
+        ]
+      },
+      {
+        "pane": "P_clouds",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 38.4
+          },
+          {
+            "frame": 540,
+            "value": -48.0
+          },
+          {
+            "frame": 550,
+            "value": -48.0
+          },
+          {
+            "frame": 551,
+            "value": 48.0
+          },
+          {
+            "frame": 2100,
+            "value": 48.0
+          },
+          {
+            "frame": 2160,
+            "value": 38.4
+          }
+        ]
+      },
+      {
+        "pane": "P_clouds",
+        "property": "uv_tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 2160,
+            "value": -1.0
+          }
+        ],
+        "note": "clouds move right against the land: 64 texels per loop (7.1 px/s)"
+      },
+      {
+        "pane": "P_ember_cav",
+        "property": "alpha",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 480,
+            "value": 0.0
+          },
+          {
+            "frame": 540,
+            "value": 255.0
+          },
+          {
+            "frame": 1082,
+            "value": 255.0
+          },
+          {
+            "frame": 1083,
+            "value": 0.0
+          },
+          {
+            "frame": 2160,
+            "value": 0.0
+          }
+        ]
+      },
+      {
+        "pane": "P_ember_cav",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 48.0
+          },
+          {
+            "frame": 480,
+            "value": 48.0
+          },
+          {
+            "frame": 1080,
+            "value": -48.0
+          },
+          {
+            "frame": 1090,
+            "value": -48.0
+          },
+          {
+            "frame": 1091,
+            "value": 48.0
+          },
+          {
+            "frame": 2160,
+            "value": 48.0
+          }
+        ]
+      },
+      {
+        "pane": "P_ember_cav",
+        "property": "uv_ty",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 2160,
+            "value": 2.0
+          }
+        ],
+        "note": "embers rise: 2 texture heights per loop (14.2 px/s)"
+      },
+      {
+        "pane": "P_swirl",
+        "property": "alpha",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 1020,
+            "value": 0.0
+          },
+          {
+            "frame": 1080,
+            "value": 255.0
+          },
+          {
+            "frame": 1622,
+            "value": 255.0
+          },
+          {
+            "frame": 1623,
+            "value": 0.0
+          },
+          {
+            "frame": 2160,
+            "value": 0.0
+          }
+        ]
+      },
+      {
+        "pane": "P_swirl",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 1020,
+            "value": 0.0
+          },
+          {
+            "frame": 1620,
+            "value": -96.0
+          },
+          {
+            "frame": 1630,
+            "value": -96.0
+          },
+          {
+            "frame": 1631,
+            "value": 0.0
+          },
+          {
+            "frame": 2160,
+            "value": 0.0
+          }
+        ]
+      },
+      {
+        "pane": "P_swirl",
+        "property": "uv_ty",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 2160,
+            "value": 6.0
+          }
+        ],
+        "note": "portal swirl flows up: 6 tile heights per loop (21.3 px/s)"
+      },
+      {
+        "pane": "P_ember_neth",
+        "property": "alpha",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 1560,
+            "value": 0.0
+          },
+          {
+            "frame": 1620,
+            "value": 255.0
+          },
+          {
+            "frame": 2100,
+            "value": 255.0
+          },
+          {
+            "frame": 2160,
+            "value": 0.0
+          }
+        ]
+      },
+      {
+        "pane": "P_ember_neth",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": -48.0
+          },
+          {
+            "frame": 10,
+            "value": -48.0
+          },
+          {
+            "frame": 11,
+            "value": 48.0
+          },
+          {
+            "frame": 1560,
+            "value": 48.0
+          },
+          {
+            "frame": 2160,
+            "value": -48.0
+          }
+        ]
+      },
+      {
+        "pane": "P_ember_neth",
+        "property": "uv_ty",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 2160,
+            "value": 3.0
+          }
+        ],
+        "note": "embers rise: 3 texture heights per loop (21.3 px/s)"
+      },
+      {
+        "pane": "P_tablet",
+        "property": "alpha",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 72,
+            "value": 0.0
+          },
+          {
+            "frame": 76,
+            "value": 255.0
+          },
+          {
+            "frame": 2100,
+            "value": 255.0
+          },
+          {
+            "frame": 2130,
+            "value": 0.0
+          },
+          {
+            "frame": 2160,
+            "value": 0.0
+          }
+        ]
+      },
+      {
+        "pane": "P_tablet",
+        "property": "ty",
+        "interp": "step",
+        "keys": [
+          {
+            "frame": 0,
+            "value": -24.0
+          },
+          {
+            "frame": 72,
+            "value": -24.0
+          },
+          {
+            "frame": 73,
+            "value": -20.0
+          },
+          {
+            "frame": 74,
+            "value": -15.0
+          },
+          {
+            "frame": 75,
+            "value": -11.0
+          },
+          {
+            "frame": 76,
+            "value": -8.0
+          },
+          {
+            "frame": 77,
+            "value": -5.0
+          },
+          {
+            "frame": 78,
+            "value": -4.0
+          },
+          {
+            "frame": 79,
+            "value": -5.0
+          },
+          {
+            "frame": 80,
+            "value": -7.0
+          },
+          {
+            "frame": 81,
+            "value": -8.0
+          },
+          {
+            "frame": 2132,
+            "value": -24.0
+          },
+          {
+            "frame": 2160,
+            "value": -24.0
+          }
+        ]
+      },
+      {
+        "pane": "P_word",
+        "property": "alpha",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.0
+          },
+          {
+            "frame": 20,
+            "value": 0.0
+          },
+          {
+            "frame": 60,
+            "value": 255.0
+          },
+          {
+            "frame": 2100,
+            "value": 255.0
+          },
+          {
+            "frame": 2130,
+            "value": 0.0
+          },
+          {
+            "frame": 2160,
+            "value": 0.0
+          }
+        ]
+      },
+      {
+        "pane": "P_word",
+        "property": "sx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.88
+          },
+          {
+            "frame": 20,
+            "value": 0.88
+          },
+          {
+            "frame": 60,
+            "value": 1.0
+          },
+          {
+            "frame": 66,
+            "value": 1.02
+          },
+          {
+            "frame": 72,
+            "value": 1.0
+          },
+          {
+            "frame": 2131,
+            "value": 1.0
+          },
+          {
+            "frame": 2132,
+            "value": 0.88
+          },
+          {
+            "frame": 2160,
+            "value": 0.88
+          }
+        ]
+      },
+      {
+        "pane": "P_word",
+        "property": "sy",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 0.88
+          },
+          {
+            "frame": 20,
+            "value": 0.88
+          },
+          {
+            "frame": 60,
+            "value": 1.0
+          },
+          {
+            "frame": 66,
+            "value": 1.02
+          },
+          {
+            "frame": 72,
+            "value": 1.0
+          },
+          {
+            "frame": 2131,
+            "value": 1.0
+          },
+          {
+            "frame": 2132,
+            "value": 0.88
+          },
+          {
+            "frame": 2160,
+            "value": 0.88
+          }
+        ]
+      },
+      {
+        "pane": "P_word",
+        "property": "ty",
+        "interp": "step",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 78.0
+          },
+          {
+            "frame": 76,
+            "value": 76.0
+          },
+          {
+            "frame": 78,
+            "value": 78.0
+          },
+          {
+            "frame": 2160,
+            "value": 78.0
+          }
+        ]
+      }
+    ],
+    "stops": {
+      "slot_frames": 540,
+      "fade_frames": 60,
+      "drift_px_per_frame": 0.16,
+      "sky_rows_full_width": 14,
+      "cloud_rows": 14
+    }
+  },
+  "icon": {
+    "layout_size": [
+      128,
+      96
+    ],
+    "loop_frames": 3840,
+    "textures": [
+      {
+        "name": "tex_icon_shelf",
+        "file": "tex_icon_shelf.png",
+        "size": [
+          8,
+          8
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 128
+      },
+      {
+        "name": "tex_icon_valley",
+        "file": "tex_icon_valley.png",
+        "size": [
+          104,
+          28
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 5824
+      },
+      {
+        "name": "tex_icon_deep",
+        "file": "tex_icon_deep.png",
+        "size": [
+          112,
+          28
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 6272
+      },
+      {
+        "name": "tex_icon_portal",
+        "file": "tex_icon_portal.png",
+        "size": [
+          64,
+          28
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 3584
+      },
+      {
+        "name": "tex_icon_nether",
+        "file": "tex_icon_nether.png",
+        "size": [
+          104,
+          28
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 5824
+      },
+      {
+        "name": "tex_icon_word",
+        "file": "tex_icon_word.png",
+        "size": [
+          128,
+          64
+        ],
+        "format": "RGB5A3",
+        "wrap_s": "CLAMP",
+        "wrap_t": "CLAMP",
+        "bytes": 16384
+      }
+    ],
+    "panes": [
+      {
+        "name": "P_shelf",
+        "texture": "tex_icon_shelf",
+        "draw_order": 0,
+        "rect": [
+          0,
+          0,
+          128,
+          96
+        ],
+        "brlyt_translate": [
+          0,
+          0
+        ],
+        "size": [
+          128,
+          96
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 255,
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0,
+          "v0": 0.0,
+          "v1": 0.75
+        },
+        "texel_scale": 16
+      },
+      {
+        "name": "P_valley",
+        "texture": "tex_icon_valley",
+        "draw_order": 1,
+        "rect": [
+          -2,
+          0,
+          212,
+          56
+        ],
+        "brlyt_translate": [
+          40.0,
+          20
+        ],
+        "size": [
+          212,
+          56
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 255,
+        "uv": {
+          "u0": -0.009615384615384616,
+          "u1": 1.0096153846153846,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 2,
+        "seam_guard_texels": [
+          1,
+          1
+        ]
+      },
+      {
+        "name": "P_deep",
+        "texture": "tex_icon_deep",
+        "draw_order": 2,
+        "rect": [
+          208,
+          0,
+          226,
+          56
+        ],
+        "brlyt_translate": [
+          257.0,
+          20
+        ],
+        "size": [
+          226,
+          56
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 255,
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0089285714285714,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 2,
+        "seam_guard_texels": [
+          0,
+          1
+        ]
+      },
+      {
+        "name": "P_portal1",
+        "texture": "tex_icon_portal",
+        "draw_order": 3,
+        "rect": [
+          432,
+          0,
+          130,
+          56
+        ],
+        "brlyt_translate": [
+          433.0,
+          20
+        ],
+        "size": [
+          130,
+          56
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 255,
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.015625,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 2,
+        "seam_guard_texels": [
+          0,
+          1
+        ]
+      },
+      {
+        "name": "P_nether",
+        "texture": "tex_icon_nether",
+        "draw_order": 4,
+        "rect": [
+          560,
+          0,
+          210,
+          56
+        ],
+        "brlyt_translate": [
+          601.0,
+          20
+        ],
+        "size": [
+          210,
+          56
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 255,
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0096153846153846,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 2,
+        "seam_guard_texels": [
+          0,
+          1
+        ]
+      },
+      {
+        "name": "P_portal2",
+        "texture": "tex_icon_portal",
+        "draw_order": 5,
+        "rect": [
+          768,
+          0,
+          128,
+          56
+        ],
+        "brlyt_translate": [
+          768.0,
+          20
+        ],
+        "size": [
+          128,
+          56
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 255,
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 2,
+        "seam_guard_texels": [
+          0,
+          0
+        ]
+      },
+      {
+        "name": "P_word",
+        "texture": "tex_icon_word",
+        "draw_order": 6,
+        "rect": [
+          0,
+          40,
+          128,
+          64
+        ],
+        "brlyt_translate": [
+          0,
+          -24
+        ],
+        "size": [
+          128,
+          64
+        ],
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "alpha": 255,
+        "uv": {
+          "u0": 0.0,
+          "u1": 1.0,
+          "v0": 0.0,
+          "v1": 1.0
+        },
+        "texel_scale": 1
+      }
+    ],
+    "tracks": [
+      {
+        "pane": "P_valley",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 40.0
+          },
+          {
+            "frame": 2092,
+            "value": -448.1333333333333
+          },
+          {
+            "frame": 2093,
+            "value": 447.6333333333333
+          },
+          {
+            "frame": 3840,
+            "value": 40.0
+          }
+        ],
+        "note": "x = 0 - 896*f/3840 (14 px/s left); +896 between frames 2092 and 2093, off screen"
+      },
+      {
+        "pane": "P_deep",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 257.0
+          },
+          {
+            "frame": 3018,
+            "value": -447.20000000000005
+          },
+          {
+            "frame": 3019,
+            "value": 448.5666666666667
+          },
+          {
+            "frame": 3840,
+            "value": 257.0
+          }
+        ],
+        "note": "x = 208 - 896*f/3840 (14 px/s left); +896 between frames 3018 and 3019, off screen"
+      },
+      {
+        "pane": "P_portal1",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 433.0
+          },
+          {
+            "frame": 3772,
+            "value": -447.1333333333333
+          },
+          {
+            "frame": 3773,
+            "value": 448.6333333333333
+          },
+          {
+            "frame": 3840,
+            "value": 433.0
+          }
+        ],
+        "note": "x = 432 - 896*f/3840 (14 px/s left); +896 between frames 3772 and 3773, off screen"
+      },
+      {
+        "pane": "P_nether",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 601.0
+          },
+          {
+            "frame": 3839,
+            "value": -294.76666666666665
+          },
+          {
+            "frame": 3840,
+            "value": 601.0
+          }
+        ],
+        "note": "x = 560 - 896*f/3840 (14 px/s left); +896 between frames 3839 and 3840, off screen"
+      },
+      {
+        "pane": "P_portal2",
+        "property": "tx",
+        "interp": "linear",
+        "keys": [
+          {
+            "frame": 0,
+            "value": 768.0
+          },
+          {
+            "frame": 3839,
+            "value": -127.76666666666665
+          },
+          {
+            "frame": 3840,
+            "value": 768.0
+          }
+        ],
+        "note": "x = 768 - 896*f/3840 (14 px/s left); +896 between frames 3839 and 3840, off screen"
+      },
+      {
+        "pane": "P_word",
+        "property": "ty",
+        "interp": "step",
+        "keys": [
+          {
+            "frame": 0,
+            "value": -24.0
+          },
+          {
+            "frame": 72,
+            "value": -23.0
+          },
+          {
+            "frame": 73,
+            "value": -22.0
+          },
+          {
+            "frame": 74,
+            "value": -21.0
+          },
+          {
+            "frame": 75,
+            "value": -21.0
+          },
+          {
+            "frame": 76,
+            "value": -22.0
+          },
+          {
+            "frame": 77,
+            "value": -24.0
+          },
+          {
+            "frame": 78,
+            "value": -25.0
+          },
+          {
+            "frame": 80,
+            "value": -24.0
+          },
+          {
+            "frame": 3840,
+            "value": -24.0
+          }
+        ],
+        "note": "one 3 px hop + 1 px landing per loop, in time with the banner clunk"
+      }
+    ]
+  },
+  "sound": {
+    "wav": "four-stops.wav",
+    "loop_start": 0
+  }
+}
